@@ -1,47 +1,48 @@
-# 每日模型调用与免费额度清零清单（Anchor Vault 工作区基线）
+# 模型定档与双 CLI 调用清单（Anti CLI + OpenCode CLI · 禁用 Orca）
 
-> 适用范围：人类、`commander`、`ux-lead`、`dev-worker`、`ux-worker`、`doc-worker`、`hungerg-worker`、`precheck`、`judge`、`pm-reviewer`、`researcher`。
-
----
-
-## 一、四条硬约束
-
-1. **OpenCode 只用白名单通道**：继承全局 `~/.config/opencode/opencode.json` 白名单（`enabled_providers: ["oc", "youzi", "auto", ...]`，`disabled_providers: ["opencode", "ollama", "ollama-cloud"]`），严禁触发禁用通道。
-2. **Free 模型开足推理档位**：
-   - `oc/beam-free`：`--variant max`（只读预审、全仓探索、轻量脚本，禁用于复杂架构拍板）
-   - `oc/hy4-flash-free`：`--variant high`（**仅限文档整理、KB 采集与调研报告，严禁用于任何指挥或工程施工/核验**）
-   - `oc/hungerg-free`：`--variant max`（通用工程/测试并行切片 Free Worker，1M 上下文/65.5K 输出）
-   - Cline 原生 Free：`baidu/ernie-5.5-flash-preview:free --thinking xhigh`（纯文档整理/采集优先消耗）
-3. **每日免费额度优先烧完再切主力计费档**：各 Free 池独立并发上限 **4**，禁止全堆单池。
-4. **模型掉档防护**：统一通过 `python -X utf8 scripts/role_launcher.py` 准备隔离配置或派发，防止动态会话无显式 model 时掉档。
+> 适用范围：Antigravity 客户端主控、所有 `agy` CLI 与 `opencode` CLI 执行会话。
 
 ---
 
-## 二、角色模型定档速查表
+## 一、强制模型与 CLI 分工铁律
 
-| 角色 | 运行载体 | Tier 0 主力 | Tier 1 / 兜底链 | 适用工作 |
-|---|---|---|---|---|
-| **PM (`oca-pm`)** | Antigravity | `gemini-4-neon` | — | 意图拆解、目标锚点、`flowctl intake`、产品验收 |
-| **Scrum / `researcher`** | OpenCode / Antigravity | `oc/hy4-flash-free` (`high`) | `gemini-3.8-flash` → `oc/deepseek-v4.1-flash` | KB/竞品调研、契约草稿（零写业务源码） |
-| **`commander`** (Rust/Architect) | OpenCode | `oc/deepseek-v4.1-flash` (`max`) | `oc/hungerg-free` → `oc/beam-free`（禁 `hy4`） | 契约签核、`schemas/`、`src-tauri/` 架构与拆片 |
-| **`ux-lead`** (Svelte 5 UX) | OpenCode | `oc/muse-spark-1.3-contributor` (`xhigh`) | `oc/deepseek-v4.1-flash` → `oc/hungerg-free` → `oc/beam-free` | 单画布 UI、矩阵、抽屉瞬移架构与拆片 |
-| **`dev-worker`** | OpenCode | `oc/deepseek-v4.1-flash` (`max`) | `oc/hungerg-free` → `oc/beam-free` | Rust Core / Tauri IPC / Bridge 切片施工 |
-| **`ux-worker`** | OpenCode | `oc/muse-spark-1.3-contributor` (`xhigh`) | `oc/hungerg-free` → `oc/beam-free` → `oc/deepseek-v4.1-flash` | Svelte 5 / Tailwind v4 / Bits UI / 交互排版切片 |
-| **`hungerg-worker`** | OpenCode | `oc/hungerg-free` (`max`) | `oc/beam-free` → `oc/deepseek-v4.1-flash` | 通用并发工程/测试切片（Free 池） |
-| **`precheck` / `quick-review`** | OpenCode | `oc/beam-free` (`max`) | `oc/hungerg-free` → `oc/deepseek-v4.1-flash` | 合并前只读 Diff 预审、外连/反造假扫描 |
-| **`doc-worker` / `doc-collect`** | OpenCode / Cline | `baidu/ernie-5.5-flash-preview:free` (`xhigh`) / `oc/hy4-flash-free` | `gemini-3.8-flash` → `oc/deepseek-v4.1-flash` | README / 台账 / 知识库文档同步（禁改源码） |
-| **`judge`** (红队验收) | Antigravity / OpenCode | `gemini-4-neon` (Solo) | `youzi/gpt-6.2-sol` (`max`, Solo) | 两段碰撞 + Judge Gate 验收（`edit: deny`） |
-| **`pm-reviewer`** (架构审计) | Antigravity / OpenCode | `gemini-4-hydrogen-xhigh` (Solo) | `oc/deepseek-v4.1-flash` (`max`) | L3 `arch` 冻结区前置审查 & 全景校准 |
+| 角色 | 唯一调度 CLI | 锁定模型与档位 | 职责边界 |
+|---|---|---|---|
+| **指挥 (`commander`)** | **`agy` CLI** | **`gemini-4-hydrogen-xhigh`** | 技术路线重制、架构契约签核、`schemas/` 与 `src-tauri/` 总控拆片 |
+| **UX 指挥与界面 (`ux-lead` / `ux-worker`)** | **`opencode` CLI** | **`oc/muse-spark-1.3-contributor#xhigh`** | Svelte 5 单画布反膨胀、虚拟滚动矩阵、抽屉链式瞬移与视觉切片 |
+| **工程施工 Worker (`dev-worker`)** | **`opencode` CLI** | **`oc/deepseek-v4.1-flash#max`** | Rust Core、Tauri IPC、解析器、测试切片施工 |
+| **调研 (`researcher` / `scrum-researcher`)** | **`opencode` CLI** | **`oc/hy4-flash-free#high`** | **仅限调研**（KB/竞品/依赖边界取证；**严禁用于指挥或写业务源码**） |
+| **文档同步 (`doc-worker`)** | **`opencode` CLI** | **`oc/hy4-flash-free#high`** | 文档整理与 `D:\Obsidian\程序开发\moneymoney` 同步（禁改源码与测试） |
+| **只读预审 (`precheck` / `quick-review`)** | **`opencode` CLI** | **`oc/beam-free#max`** | 合并前只读 Diff 预审、外连与反造假初筛 |
+| **独立红队终审 (`judge`)** | **`agy` CLI** (Solo) | **`gemini-4-neon-xhigh`** (备 `youzi/gpt-6.2-sol#max`) | 两段碰撞 + Anchor Vault Judge Gate 终审（只读 `--mode plan`，禁子代理） |
+| **全景架构审计 (`pm-reviewer`)** | **`agy` CLI** (Solo) | **`gemini-4-hydrogen-xhigh`** | L3 `arch` 冻结区前置审查 & 阶段校准审计（只读 `--mode plan`，禁子代理） |
 
-## 三、常用演练与启动命令
+> 兜底链原则：仅当主力模型上游限流/故障时，由 `scripts/role_launcher.py` 按 `config/role_presets.json` 自动切入同级别兜底（`oc/hungerg-free#max` / `oc/beam-free#max`），**严禁把 `oc/hy4-flash-free` 放到指挥或工程 Worker 链**。
+
+---
+
+## 二、标准调用命令（由 Anti 客户端直接拉起）
 
 ```powershell
-# 查看全部角色与模型链
-python -X utf8 scripts/role_launcher.py list
+# 1. 指挥（Hydrogen XHigh · agy CLI）
+python -X utf8 scripts/role_launcher.py launch --role commander --worktree . --spec-file .agent-bus/TASK_TICKET.md
 
-# 为指定工作树准备隔离配置（不污染仓库 opencode.json）
-python -X utf8 scripts/role_launcher.py prepare --role commander --worktree . --task-id WO-001
+# 2. UX 指挥 / 界面施工（MUSE Spark 1.3 · opencode CLI）
+python -X utf8 scripts/role_launcher.py launch --role ux-lead --worktree . --spec-file artifacts/specs/ux_slice.md
+python -X utf8 scripts/role_launcher.py launch --role ux-worker --worktree .worktrees/fe-ux --spec-file artifacts/tickets/ux_01.md
 
-# 干跑查看完整 Watchdog 注入指令
-python -X utf8 scripts/role_launcher.py launch --role commander --worktree . --spec-file .agent-bus/TASK_TICKET.md --dry-run
+# 3. 工程 Worker（DeepSeek 4.1 Flash MAX · opencode CLI）
+python -X utf8 scripts/role_launcher.py launch --role dev-worker --worktree .worktrees/be-core --spec-file artifacts/tickets/be_01.md
+
+# 4. 专项调研（HY4 Flash Free · opencode CLI）
+python -X utf8 scripts/role_launcher.py launch --role researcher --worktree . --spec-file requests/research_topic.md
+
+# 5. 独立 Judge / 架构审计（agy CLI 只读 plan 模式）
+python -X utf8 scripts/role_launcher.py launch --role judge --worktree . --spec-file reviews/judge_brief.md
 ```
+
+直接 CLI 原生形式（等价）：
+- `agy -p --model gemini-4-hydrogen-xhigh --mode accept-edits --output-format json --add-dir D:/租界/一号大楼/idea/moneymoney`
+- `opencode run --format json --agent ux-lead --model oc/muse-spark-1.3-contributor#xhigh --file <spec.md>`
+- `opencode run --format json --agent dev-worker --model oc/deepseek-v4.1-flash#max --file <spec.md>`
+- `opencode run --format json --agent researcher --model oc/hy4-flash-free#high --file <spec.md>`

@@ -1,6 +1,6 @@
 {
   "schema_version": "2.1",
-  "generated_at": 1795747751,
+  "generated_at": 1795748907,
   "repo_root": ".",
   "module_count": 17,
   "modules": {
@@ -99,15 +99,6 @@
         "main()"
       ]
     },
-    "scripts/orca_watchdog.py": {
-      "fingerprint": "ast:bd4e7baabd5d0200",
-      "symbol_count": 3,
-      "symbols": [
-        "read_flow_procs(db_path)",
-        "audit_once(db_path,stale_sec)",
-        "main()"
-      ]
-    },
     "scripts/orchestrator.py": {
       "fingerprint": "ast:80fd450a5aa122dd",
       "symbol_count": 2,
@@ -117,7 +108,7 @@
       ]
     },
     "scripts/role_launcher.py": {
-      "fingerprint": "ast:9c0f46050328ba07",
+      "fingerprint": "ast:f257f105fbe634d7",
       "symbol_count": 21,
       "symbols": [
         "load_presets()",
@@ -125,10 +116,10 @@
         "resolve_tier(role,tier)",
         "read_role_card(role)",
         "sync_skills_if_needed(worktree,is_root)",
-        "_normalize_worktree_input(raw_worktree,selector)",
+        "_normalize_worktree_input(raw_worktree)",
         "_normalize_opencode_model(model)",
         "build_opencode_config_dict(role,worktree,tier,force_primary)",
-        "ensure_worktree_opencode_json(role,worktree,tier,isolated,task_id)",
+        "ensure_worktree_role_config(role,worktree,tier,isolated,task_id)",
         "validate_dispatch_contract(spec_text,role,strict)",
         "build_prepared_spec(role,spec_text,tier,strict_contract)",
         "_register_runtime_proc(db_path,proc_id,task_id,batch_id,role,pid)",
@@ -137,7 +128,7 @@
         "run_with_watchdog(cmd,cwd,env,wall_timeout,silence_timeout,stdin_text,db_path,task_id,batch_id,role)",
         "cmd_list()",
         "cmd_prepare(role,worktree,spec_file,out_spec,tier,in_place,task_id,strict_contract)",
-        "cmd_launch(role,worktree,selector,spec_file,title,keep_open,dry_run,tier,async_run,exec_mode,task_id,batch_id,wall_timeout,silence_timeout,db_path,strict_contract)",
+        "cmd_launch(role,worktree,spec_file,title,dry_run,tier,exec_mode,task_id,batch_id,wall_timeout,silence_timeout,db_path,strict_contract)",
         "handle_mcp_call(name,args)",
         "run_mcp_stdio()",
         "main()"
@@ -152,6 +143,15 @@
         "_validate_node(val,schema,path,errors)",
         "validate_data(data,schema_name)",
         "validate_file(file_path,schema_name)"
+      ]
+    },
+    "scripts/sync_to_kb.py": {
+      "fingerprint": "ast:f03a59dc9ed57283",
+      "symbol_count": 3,
+      "symbols": [
+        "_render_note(title,tags,src_rel,body)",
+        "sync_docs(dst_root,dry_run,check_only)",
+        "main()"
       ]
     },
     "scripts/test_harness.py": {
@@ -194,10 +194,10 @@
       ]
     },
     "scripts/tests/test_flow_engine.py": {
-      "fingerprint": "ast:dd81ec16809af728",
+      "fingerprint": "ast:5fe763fca6d0eb77",
       "symbol_count": 1,
       "symbols": [
-        "class AnchorVaultCollabTests [setUp(self), tearDown(self), _install_release_gates(self,freeze_rc,zero_arg_rc), _write_json(self,name,data), test_l2_lifecycle_cross_lane_lease_and_judge_loop(self), test_anchor_vault_redline_gates_and_isolation(self), test_role_presets_isolated_config_and_watchdog(self), test_code_map_and_staging_harness(self)]"
+        "class AnchorVaultCollabTests [setUp(self), tearDown(self), _install_release_gates(self,freeze_rc,zero_arg_rc), _write_json(self,name,data), test_l2_lifecycle_cross_lane_lease_and_judge_loop(self), test_anchor_vault_redline_gates_and_isolation(self), test_dual_cli_model_assignments_isolated_config_and_watchdog(self), test_code_map_staging_harness_and_kb_sync(self)]"
       ]
     }
   }

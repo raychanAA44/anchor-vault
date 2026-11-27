@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Role Presets, Isolated Config Injection, Watchdog Launcher & Stdio MCP Server (Anchor Vault / mm)."""
+"""Role Presets, Isolated Config Injection, Watchdog Launcher (agy CLI + opencode CLI) & Stdio MCP Server."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from kill_process_tree import kill_pid_tree
 
 DEFAULT_WALL_TIMEOUTS = {
-    "commander": 480,
+    "commander": 600,
     "ux-lead": 480,
     "pm-reviewer": 480,
     "judge": 600,
@@ -36,6 +36,7 @@ DEFAULT_WALL_TIMEOUTS = {
     "hungerg-worker": 600,
     "doc-worker": 360,
     "precheck": 360,
+    "researcher": 360,
 }
 DEFAULT_SILENCE_TIMEOUT = 180
 
@@ -59,13 +60,15 @@ def resolve_tier(role: str, tier: int = 0) -> dict:
             raise ValueError(f"Tier {tier} out of range for '{role}' (0..{len(chain)-1})")
         entry = dict(chain[tier])
         entry.setdefault("opencode_agent", info.get("opencode_agent"))
+        entry.setdefault("cli_runner", info.get("cli_runner", "opencode"))
+        entry.setdefault("agy_mode", info.get("agy_mode", "accept-edits"))
         return entry
     return {
-        "orca_agent": info.get("orca_agent", "opencode"),
+        "cli_runner": info.get("cli_runner", "opencode"),
+        "agy_mode": info.get("agy_mode", "accept-edits"),
         "opencode_agent": info.get("opencode_agent"),
         "model": info["model"],
         "effort": info.get("effort"),
-        "thinking": info.get("thinking"),
         "variant": info.get("variant"),
     }
 
@@ -79,7 +82,7 @@ def read_role_card(role: str) -> str:
 
 
 def sync_skills_if_needed(worktree: pathlib.Path, is_root: bool) -> list[str]:
-    """Mirror .agents/skills junctions into a git worktree so OpenCode discovers skills there."""
+    """Mirror .agents/skills junctions into a git worktree so agy & opencode CLIs discover skills there."""
     linked: list[str] = []
     if is_root:
         return linked
@@ -110,34 +113,18 @@ def sync_skills_if_needed(worktree: pathlib.Path, is_root: bool) -> list[str]:
     return linked
 
 
-def _normalize_worktree_input(
-    raw_worktree: pathlib.Path | str | None,
-    selector: str | None = None,
-) -> tuple[pathlib.Path | None, str | None]:
-    sel = selector.strip() if isinstance(selector, str) and selector.strip() else None
+def _normalize_worktree_input(raw_worktree: pathlib.Path | str | None) -> pathlib.Path | None:
     if raw_worktree is None:
-        return None, sel
+        return None
     if isinstance(raw_worktree, pathlib.Path):
-        p = raw_worktree
-        return (p if p.is_absolute() else (WORKSPACE_ROOT / p).resolve()), sel
+        return raw_worktree if raw_worktree.is_absolute() else (WORKSPACE_ROOT / raw_worktree).resolve()
     raw = str(raw_worktree).strip()
     if not raw:
-        return None, sel
+        return None
     if raw.startswith("path:"):
-        fs_part = raw[len("path:"):].strip()
-        p = pathlib.Path(fs_part) if fs_part else None
-        if p and not p.is_absolute():
-            p = (WORKSPACE_ROOT / p).resolve()
-        return p, (sel or raw)
-    if raw.startswith("id:") or raw.startswith("name:"):
-        sel = sel or raw
-        if "::" in raw:
-            rhs = raw.split("::", 1)[1].strip()
-            if rhs and ((len(rhs) >= 2 and rhs[1] == ":") or rhs.startswith(("/", "\\", "~"))):
-                return pathlib.Path(rhs), sel
-        return None, sel
+        raw = raw[len("path:"):].strip()
     p = pathlib.Path(raw)
-    return (p if p.is_absolute() else (WORKSPACE_ROOT / p).resolve()), sel
+    return p if p.is_absolute() else (WORKSPACE_ROOT / p).resolve()
 
 
 def _normalize_opencode_model(model: str) -> str:
@@ -147,7 +134,7 @@ def _normalize_opencode_model(model: str) -> str:
 def build_opencode_config_dict(role: str, worktree: pathlib.Path | None, tier: int = 0, force_primary: bool = False) -> dict:
     info = get_role(role)
     tier_cfg = resolve_tier(role, tier)
-    oc_agent = tier_cfg.get("opencode_agent") or info["opencode_agent"]
+    oc_agent = tier_cfg.get("opencode_agent") or info.get("opencode_agent") or role
 
     base_oc = (worktree / "opencode.json") if (worktree is not None and (worktree / "opencode.json").exists()) else (WORKSPACE_ROOT / "opencode.json")
     cfg = json.loads(base_oc.read_text(encoding="utf-8")) if base_oc.exists() else {"$schema": "https://opencode.ai/config.json"}
@@ -192,7 +179,7 @@ def build_opencode_config_dict(role: str, worktree: pathlib.Path | None, tier: i
     return cfg
 
 
-def ensure_worktree_opencode_json(
+def ensure_worktree_role_config(
     role: str,
     worktree: pathlib.Path | str | None,
     tier: int = 0,
@@ -201,22 +188,16 @@ def ensure_worktree_opencode_json(
 ) -> dict:
     info = get_role(role)
     tier_cfg = resolve_tier(role, tier)
-    orca_agent = tier_cfg.get("orca_agent", "opencode")
-    oc_agent = tier_cfg.get("opencode_agent") or info["opencode_agent"]
-    wt_path, wt_sel = _normalize_worktree_input(worktree)
+    cli_runner = tier_cfg.get("cli_runner", "opencode")
+    oc_agent = tier_cfg.get("opencode_agent") or info.get("opencode_agent") or role
+    wt_path = _normalize_worktree_input(worktree)
 
-    if info["mode"] != "primary" and not isolated:
-        hint = " Use 'quick-review' for standalone CLI launch or pass isolated=True." if role == "precheck" else " Pass isolated=True or pick a primary role."
-        raise ValueError(f"Role '{role}' is mode=subagent and cannot be in-place default_agent.{hint}")
-
-    if orca_agent != "opencode":
+    if cli_runner == "agy":
         return {
-            "worktree": str(wt_path) if wt_path is not None else (wt_sel or str(worktree)),
-            "worktree_selector": wt_sel,
-            "orca_agent": orca_agent,
+            "worktree": str(wt_path) if wt_path is not None else str(WORKSPACE_ROOT),
+            "cli_runner": "agy",
+            "agy_mode": tier_cfg.get("agy_mode") or info.get("agy_mode", "accept-edits"),
             "model": tier_cfg["model"],
-            "effort": tier_cfg.get("effort") or tier_cfg.get("thinking") or tier_cfg.get("variant"),
-            "thinking": tier_cfg.get("thinking") or tier_cfg.get("effort") or tier_cfg.get("variant"),
             "tier": tier,
             "recommended_skills": info["recommended_skills"],
             "skills_synced": [],
@@ -224,11 +205,10 @@ def ensure_worktree_opencode_json(
             "isolated_config": None,
         }
 
-    worktree_dir = wt_path
-    if worktree_dir is None and not isolated:
-        raise ValueError(f"Selector '{wt_sel}' has no local filesystem path; cannot write in-place opencode.json.")
+    if info["mode"] != "primary" and not isolated:
+        raise ValueError(f"Role '{role}' is mode=subagent and cannot overwrite worktree opencode.json; use isolated=True.")
 
-    cfg = build_opencode_config_dict(role, worktree_dir, tier=tier, force_primary=(info["mode"] != "primary"))
+    cfg = build_opencode_config_dict(role, wt_path, tier=tier, force_primary=(info["mode"] != "primary"))
     if isolated:
         run_cfg_dir = WORKSPACE_ROOT / "tmp" / "run_configs"
         run_cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -236,10 +216,11 @@ def ensure_worktree_opencode_json(
         iso_path = run_cfg_dir / f"{tag}.json"
         iso_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         return {
-            "worktree": str(worktree_dir) if worktree_dir is not None else wt_sel,
-            "orca_agent": "opencode",
+            "worktree": str(wt_path) if wt_path is not None else str(WORKSPACE_ROOT),
+            "cli_runner": "opencode",
             "default_agent": oc_agent,
             "model": tier_cfg["model"],
+            "variant": tier_cfg.get("variant") or info.get("variant"),
             "tier": tier,
             "recommended_skills": info["recommended_skills"],
             "skills_synced": [],
@@ -248,16 +229,17 @@ def ensure_worktree_opencode_json(
             "isolated_config_json": json.dumps(cfg, ensure_ascii=False),
         }
 
-    assert worktree_dir is not None
-    oc_path = worktree_dir / "opencode.json"
+    assert wt_path is not None
+    oc_path = wt_path / "opencode.json"
     oc_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    is_root = worktree_dir.resolve() == WORKSPACE_ROOT.resolve()
-    linked = sync_skills_if_needed(worktree_dir, is_root)
+    is_root = wt_path.resolve() == WORKSPACE_ROOT.resolve()
+    linked = sync_skills_if_needed(wt_path, is_root)
     return {
-        "worktree": str(worktree_dir),
-        "orca_agent": "opencode",
+        "worktree": str(wt_path),
+        "cli_runner": "opencode",
         "default_agent": oc_agent,
         "model": tier_cfg["model"],
+        "variant": tier_cfg.get("variant") or info.get("variant"),
         "tier": tier,
         "recommended_skills": info["recommended_skills"],
         "skills_synced": linked,
@@ -279,33 +261,38 @@ def validate_dispatch_contract(spec_text: str, role: str, strict: bool = False) 
 def build_prepared_spec(role: str, spec_text: str, tier: int = 0, strict_contract: bool = False) -> str:
     info = get_role(role)
     tier_cfg = resolve_tier(role, tier)
-    orca_agent = tier_cfg.get("orca_agent", "opencode")
-    oc_agent = tier_cfg.get("opencode_agent") or info["opencode_agent"]
+    cli_runner = tier_cfg.get("cli_runner", "opencode")
+    oc_agent = tier_cfg.get("opencode_agent") or info.get("opencode_agent") or role
     card = read_role_card(role)
-    reason_level = tier_cfg.get("thinking") or tier_cfg.get("variant") or info.get("variant") or tier_cfg.get("effort")
-    effort_str = f", reasoning: `{reason_level}`" if reason_level else ""
+    reason_level = tier_cfg.get("variant") or info.get("variant") or tier_cfg.get("effort")
+    effort_str = f", variant/effort: `{reason_level}`" if reason_level else ""
 
     policy = info.get("subagent_policy", "leaf")
     subagent_override = ""
     if policy == "required":
-        if role in ("commander", "ux-lead") or oc_agent in ("commander", "ux-lead"):
+        if role == "commander":
             subagent_override = (
-                "- **EXPLICIT SUBAGENT OVERRIDE**: Split multi-file work into disjoint slices and spawn "
-                "`dev-worker` / `ux-worker` / `hungerg-worker` / `doc-worker` + `explore` + `precheck` via `task` (NEVER `general`).\n"
+                "- **WORKER DISPATCH**: Split implementation slices cleanly: Rust/Core slices via `opencode` `dev-worker` (`oc/deepseek-v4.1-flash#max`), "
+                "UI slices via `ux-lead` / `ux-worker` (`oc/muse-spark-1.3-contributor#xhigh`), research via `researcher` (`oc/hy4-flash-free#high`).\n"
+            )
+        elif role == "ux-lead" or oc_agent == "ux-lead":
+            subagent_override = (
+                "- **EXPLICIT SUBAGENT OVERRIDE**: Split multi-file UI slices and spawn `ux-worker` (`oc/muse-spark-1.3-contributor#xhigh`), "
+                "`dev-worker`, `explore`, `precheck` via `task` (NEVER `general`).\n"
             )
         else:
-            subagent_override = "- **SUBAGENT DISPATCH**: For >=3-file scans, spawn `explore` (`oc/beam-free max`) via `task`.\n"
+            subagent_override = "- **SUBAGENT DISPATCH**: For >=3-file scans, spawn `explore` (`oc/beam-free#max`) via `task`.\n"
     elif policy == "solo":
         subagent_override = "- **SOLO HIGH-REASONING MANDATE (NO SUBAGENTS)**: Complete verification SOLO; DO NOT spawn subagents.\n"
 
     validate_dispatch_contract(spec_text, role, strict=strict_contract)
     kb_block = (
         "- **按需知识与红线核查**: 必读 `docs/00-全局开发红线与多Agent协作契约.md`、`docs/specs/CURRENT_SLICE.md`；"
-        "如需技术参考先查 `state/KB_INDEX.md` 按具体问题抽读 1–2 篇（禁整库盲扫）。\n"
+        "参考知识库 `D:\\Obsidian\\程序开发\\moneymoney\\00-项目总览与知识索引.md` 与 `state/KB_INDEX.md`（最多抽读 2–3 篇，禁整库盲扫）。\n"
     )
     rec_skills = [str(s).strip() for s in info.get("recommended_skills", []) if str(s).strip()]
     skill_load_block = (
-        f"- **按需真实加载技能 (`skill` 工具)**: 动手/定方案前按需调用 `skill` 加载: **{', '.join(rec_skills)}**。\n"
+        f"- **按需真实加载技能**: 动手/定方案前按需调用 `skill`（或读取 `.agents/skills/<name>/SKILL.md`）加载: **{', '.join(rec_skills)}**。\n"
         if rec_skills else ""
     )
 
@@ -325,7 +312,7 @@ def build_prepared_spec(role: str, spec_text: str, tier: int = 0, strict_contrac
 
     header = (
         f"[AUTO-INJECTED ROLE CONTEXT]\n"
-        f"- Assigned Role: {role} (client/agent: `{orca_agent}`, opencode_agent: `{oc_agent}`, "
+        f"- Assigned Role: {role} (cli_runner: `{cli_runner}`, agent: `{oc_agent}`, "
         f"model: `{tier_cfg['model']}`{effort_str}, policy: `{policy}`, tier: {tier})\n"
         f"{kb_block}{skill_load_block}{subagent_override}{judge_mandate}{collab_block}\n"
         f"{card}\n\n---\n\n"
@@ -473,21 +460,22 @@ def cmd_list() -> int:
     roles = load_presets().get("roles", {})
     for name, info in roles.items():
         t0 = resolve_tier(name, 0)
-        eff = f" ({t0['effort']})" if t0.get("effort") else ""
+        var = t0.get("variant") or info.get("variant") or ""
+        model_disp = f"{t0['model']}#{var}" if var else t0["model"]
         chain_len = len(info.get("fallback_chain", [])) or 1
         print(
-            f"{name:17s} | mode={info['mode']:8s} | client={t0.get('orca_agent','opencode'):11s} "
-            f"| model={t0['model']}{eff:8s} | tiers={chain_len} | skills={','.join(info['recommended_skills'])}"
+            f"{name:17s} | mode={info['mode']:8s} | cli={t0.get('cli_runner','opencode'):8s} "
+            f"| model={model_disp:42s} | tiers={chain_len} | skills={','.join(info['recommended_skills'])}"
         )
     return 0
 
 
 def cmd_prepare(role: str, worktree: str, spec_file: str | None, out_spec: str | None, tier: int = 0, in_place: bool = False, task_id: str | None = None, strict_contract: bool = False) -> int:
-    wt, wt_sel = _normalize_worktree_input(worktree)
+    wt = _normalize_worktree_input(worktree)
     tier_cfg = resolve_tier(role, tier)
-    if wt is not None and tier_cfg.get("orca_agent", "opencode") == "opencode":
+    if wt is not None and tier_cfg.get("cli_runner", "opencode") == "opencode" and in_place:
         wt.mkdir(parents=True, exist_ok=True)
-    res = ensure_worktree_opencode_json(role, wt if wt is not None else wt_sel, tier=tier, isolated=not in_place, task_id=task_id)
+    res = ensure_worktree_role_config(role, wt, tier=tier, isolated=not in_place, task_id=task_id)
     res.pop("isolated_config_json", None)
     if spec_file:
         spec_body = pathlib.Path(spec_file).read_text(encoding="utf-8")
@@ -506,14 +494,11 @@ def cmd_prepare(role: str, worktree: str, spec_file: str | None, out_spec: str |
 def cmd_launch(
     role: str,
     worktree: str,
-    selector: str | None,
     spec_file: str,
     title: str | None,
-    keep_open: bool,
     dry_run: bool,
     tier: int = 0,
-    async_run: bool = False,
-    exec_mode: str = "auto",
+    exec_mode: str = "isolated",
     task_id: str | None = None,
     batch_id: str | None = None,
     wall_timeout: int | None = None,
@@ -524,92 +509,101 @@ def cmd_launch(
     info = get_role(role)
     chain = info.get("fallback_chain") or [resolve_tier(role, tier)]
     max_tier = len(chain) - 1
-    wt, parsed_sel = _normalize_worktree_input(worktree, selector)
-    if parsed_sel and not selector:
-        selector = parsed_sel
+    wt = _normalize_worktree_input(worktree)
     if wt is not None and not wt.exists():
         wt = WORKSPACE_ROOT
+    eff_wt = wt or WORKSPACE_ROOT
 
     spec_body = pathlib.Path(spec_file).read_text(encoding="utf-8")
-    contract_check = validate_dispatch_contract(spec_body, role, strict=strict_contract)
+    validate_dispatch_contract(spec_body, role, strict=strict_contract)
 
     w_cfg = info.get("watchdog") or {}
     eff_wall = wall_timeout or int(w_cfg.get("wall_timeout_sec") or DEFAULT_WALL_TIMEOUTS.get(role, 600))
     eff_silence = silence_timeout or int(w_cfg.get("silence_timeout_sec") or DEFAULT_SILENCE_TIMEOUT)
 
     tier_cfg = resolve_tier(role, tier)
-    orca_agent = tier_cfg.get("orca_agent", "opencode")
-    use_isolated = exec_mode != "orca-worker"
+    cli_runner = tier_cfg.get("cli_runner", "opencode")
+    use_isolated = exec_mode != "in-place"
 
-    prep = ensure_worktree_opencode_json(role, wt if wt is not None else selector, tier=tier, isolated=(use_isolated or orca_agent != "opencode" or dry_run), task_id=task_id)
+    prep = ensure_worktree_role_config(role, eff_wt, tier=tier, isolated=(use_isolated or dry_run or cli_runner == "agy"), task_id=task_id)
     prepared = build_prepared_spec(role, spec_body, tier=tier, strict_contract=strict_contract)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
-        tf.write(prepared)
-        temp_spec = tf.name
 
-    if use_isolated and orca_agent == "opencode":
-        oc_bin = shutil.which("opencode") or "opencode"
-        oc_agent = tier_cfg.get("opencode_agent") or info["opencode_agent"]
-        model_arg = _normalize_opencode_model(tier_cfg["model"])
+    run_spec_dir = WORKSPACE_ROOT / "tmp" / "run_specs"
+    run_spec_dir.mkdir(parents=True, exist_ok=True)
+    spec_tag = (task_id or f"{role}_{int(time.time())}_{os.getpid()}").replace("/", "_").replace(":", "_")
+    temp_spec_path = run_spec_dir / f"{spec_tag}.md"
+    temp_spec_path.write_text(prepared, encoding="utf-8", newline="\n")
+    temp_spec = str(temp_spec_path)
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+
+    if cli_runner == "agy":
+        agy_bin = shutil.which("agy") or "agy"
+        agy_mode = tier_cfg.get("agy_mode") or info.get("agy_mode", "accept-edits")
+        prompt_arg = f"Read and strictly execute the full role context and task instructions in: {temp_spec}"
         cmd = [
-            oc_bin, "run", "--format", "json",
-            "--agent", oc_agent, "--model", model_arg,
+            agy_bin, "-p", prompt_arg,
+            "--model", tier_cfg["model"],
+            "--mode", agy_mode,
+            "--output-format", "json",
+            "--add-dir", str(eff_wt),
         ]
-        variant = tier_cfg.get("variant") or info.get("variant")
-        if variant:
-            cmd.extend(["--variant", str(variant)])
-        cmd.extend([
-            "--title", title or f"{role} ({task_id or 'isolated'})",
-            "--file", temp_spec,
-            "Follow the attached role context and task instructions strictly.",
-        ])
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        if prep.get("isolated_config"):
-            env["OPENCODE_CONFIG"] = prep["isolated_config"]
-        if prep.get("isolated_config_json"):
-            env["OPENCODE_CONFIG_CONTENT"] = prep["isolated_config_json"]
+        if agy_mode == "accept-edits":
+            cmd.append("--dangerously-skip-permissions")
         if dry_run:
-            print(json.dumps({"exec_mode": "isolated", "prepared": {k: v for k, v in prep.items() if k != "isolated_config_json"}, "command": cmd, "env_injected": ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"], "watchdog": {"wall": eff_wall, "silence": eff_silence}}, ensure_ascii=False, indent=2))
+            print(json.dumps({"exec_mode": "agy-cli", "prepared": {k: v for k, v in prep.items() if k != "isolated_config_json"}, "command": cmd, "temp_spec": temp_spec, "watchdog": {"wall": eff_wall, "silence": eff_silence}}, ensure_ascii=False, indent=2))
+            temp_spec_path.unlink(missing_ok=True)
             return 0
-
         rc, out, fail_reason = run_with_watchdog(
-            cmd, wt or WORKSPACE_ROOT, env, eff_wall, eff_silence, stdin_text=None, db_path=db_path, task_id=task_id, batch_id=batch_id, role=role
+            cmd, eff_wt, env, eff_wall, eff_silence, stdin_text=None, db_path=db_path, task_id=task_id, batch_id=batch_id, role=role
         )
         sys.stdout.write(out)
         if rc != 0 and tier < max_tier:
-            sys.stderr.write(f"[role_launcher] isolated tier={tier} failed ({fail_reason or rc}), deterministic fallback -> tier={tier+1}\n")
-            return cmd_launch(role, worktree, selector, spec_file, title, keep_open, dry_run, tier + 1, async_run, exec_mode, task_id, batch_id, wall_timeout, silence_timeout, db_path)
+            sys.stderr.write(f"[role_launcher] agy tier={tier} failed ({fail_reason or rc}), deterministic fallback -> tier={tier+1}\n")
+            return cmd_launch(role, worktree, spec_file, title, dry_run, tier + 1, exec_mode, task_id, batch_id, wall_timeout, silence_timeout, db_path, strict_contract)
         return rc
 
-    orca_bin = shutil.which("orca") or "orca"
-    wt_sel = selector or (f"path:{str(wt).replace(chr(92), '/')}" if wt is not None else worktree)
+    oc_bin = shutil.which("opencode") or "opencode"
+    oc_agent = tier_cfg.get("opencode_agent") or info.get("opencode_agent") or role
+    model_arg = _normalize_opencode_model(tier_cfg["model"])
+    variant = tier_cfg.get("variant") or info.get("variant")
+    if variant and "#" not in model_arg:
+        model_arg = f"{model_arg}#{variant}"
     cmd = [
-        orca_bin, "orchestration", "worker-start",
-        "--worktree", wt_sel,
-        "--agent", orca_agent,
-        "--model", tier_cfg["model"],
-        "--spec-file", temp_spec,
-        "--timeout-ms", str(eff_wall * 1000),
+        oc_bin, "run", "--format", "json",
+        "--agent", oc_agent,
+        "--model", model_arg,
+        "--title", title or f"{role} ({task_id or 'isolated'})",
+        "--file", temp_spec,
+        "Follow the attached role context and task instructions strictly.",
     ]
-    if title:
-        cmd.extend(["--task-title", title])
-    if keep_open:
-        cmd.append("--keep-open")
-    cmd.append("--json")
-
+    if prep.get("isolated_config"):
+        env["OPENCODE_CONFIG"] = prep["isolated_config"]
+    if prep.get("isolated_config_json"):
+        env["OPENCODE_CONFIG_CONTENT"] = prep["isolated_config_json"]
     if dry_run:
-        print(json.dumps({"exec_mode": "orca-worker", "contract_check": contract_check, "prepared": {k: v for k, v in prep.items() if k != "isolated_config_json"}, "command": cmd, "temp_spec": temp_spec, "watchdog": {"wall": eff_wall, "silence": eff_silence}}, ensure_ascii=False, indent=2))
+        print(json.dumps({"exec_mode": "opencode-cli", "prepared": {k: v for k, v in prep.items() if k != "isolated_config_json"}, "command": cmd, "env_injected": ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT"], "temp_spec": temp_spec, "watchdog": {"wall": eff_wall, "silence": eff_silence}}, ensure_ascii=False, indent=2))
+        temp_spec_path.unlink(missing_ok=True)
+        if prep.get("isolated_config"):
+            pathlib.Path(prep["isolated_config"]).unlink(missing_ok=True)
         return 0
-    proc = subprocess.run(cmd, check=False)
-    return proc.returncode
+
+    rc, out, fail_reason = run_with_watchdog(
+        cmd, eff_wt, env, eff_wall, eff_silence, stdin_text=None, db_path=db_path, task_id=task_id, batch_id=batch_id, role=role
+    )
+    sys.stdout.write(out)
+    if rc != 0 and tier < max_tier:
+        sys.stderr.write(f"[role_launcher] opencode tier={tier} failed ({fail_reason or rc}), deterministic fallback -> tier={tier+1}\n")
+        return cmd_launch(role, worktree, spec_file, title, dry_run, tier + 1, exec_mode, task_id, batch_id, wall_timeout, silence_timeout, db_path, strict_contract)
+    return rc
 
 
 MCP_TOOLS = [
     {
         "name": "list_role_presets",
-        "description": "List all Anchor Vault project role presets including fallback model chains and watchdog thresholds.",
+        "description": "List all Anchor Vault project role presets (agy CLI + opencode CLI).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -623,7 +617,7 @@ MCP_TOOLS = [
     },
     {
         "name": "prepare_worktree_role",
-        "description": "Generate isolated role config before launching an OpenCode session.",
+        "description": "Generate isolated role config before launching an agy or OpenCode CLI session.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -645,9 +639,9 @@ def handle_mcp_call(name: str, args: dict) -> dict:
         role = str(args.get("role", "")).strip()
         info = get_role(role)
         card = read_role_card(role)
-        chain_desc = json.dumps(info.get("fallback_chain", [{"orca_agent": info.get("orca_agent", "opencode"), "model": info["model"]}]), ensure_ascii=False)
+        chain_desc = json.dumps(info.get("fallback_chain", [{"cli_runner": info.get("cli_runner", "opencode"), "model": info["model"]}]), ensure_ascii=False)
         text = (
-            f"Role: {role}\nPrimary Agent: {info.get('orca_agent', 'opencode')} / {info['opencode_agent']}\n"
+            f"Role: {role}\nCLI Runner: {info.get('cli_runner', 'opencode')} / {info.get('opencode_agent', role)}\n"
             f"Model Chain: {chain_desc}\n"
             f"Recommended Skills: {', '.join(info.get('recommended_skills', []))}\n"
             f"KB Index: state/KB_INDEX.md\n\n{card}"
@@ -658,7 +652,7 @@ def handle_mcp_call(name: str, args: dict) -> dict:
         wt = pathlib.Path(str(args.get("worktree_path", "")).strip())
         tier = int(args.get("tier", 0))
         isolated = bool(args.get("isolated", True))
-        res = ensure_worktree_opencode_json(role, wt, tier=tier, isolated=isolated)
+        res = ensure_worktree_role_config(role, wt, tier=tier, isolated=isolated)
         res.pop("isolated_config_json", None)
         return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]}
     raise ValueError(f"Unknown tool: {name}")
@@ -707,13 +701,13 @@ def run_mcp_stdio() -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Anchor Vault V2.1 role preset launcher, watchdog & MCP server")
+    p = argparse.ArgumentParser(description="Anchor Vault V2.1 dual-CLI (agy + opencode) role launcher & MCP server")
     p.add_argument("--mcp", action="store_true", help="Run as stdio MCP server")
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("list", help="List role presets")
 
-    sp = sub.add_parser("prepare", help="Prepare isolated (or --in-place) config & role card")
+    sp = sub.add_parser("prepare", help="Prepare isolated config & role card")
     sp.add_argument("--role", required=True)
     sp.add_argument("--worktree", required=True)
     sp.add_argument("--tier", type=int, default=0)
@@ -723,17 +717,14 @@ def main() -> int:
     sp.add_argument("--in-place", action="store_true")
     sp.add_argument("--strict-contract", action="store_true")
 
-    sl = sub.add_parser("launch", help="Launch supervised worker with Watchdog & isolated config")
+    sl = sub.add_parser("launch", help="Launch role via agy CLI or opencode CLI with Watchdog")
     sl.add_argument("--role", required=True)
     sl.add_argument("--worktree", required=True)
     sl.add_argument("--tier", type=int, default=0)
-    sl.add_argument("--selector")
     sl.add_argument("--spec-file", required=True)
     sl.add_argument("--task-title")
-    sl.add_argument("--keep-open", action="store_true")
     sl.add_argument("--dry-run", action="store_true")
-    sl.add_argument("--async", dest="async_run", action="store_true")
-    sl.add_argument("--exec-mode", choices=["auto", "isolated", "orca-worker"], default="auto")
+    sl.add_argument("--exec-mode", choices=["isolated", "in-place"], default="isolated")
     sl.add_argument("--task-id")
     sl.add_argument("--batch-id")
     sl.add_argument("--wall-timeout", type=int)
@@ -765,8 +756,8 @@ def main() -> int:
     if args.cmd == "launch":
         try:
             return cmd_launch(
-                args.role, args.worktree, args.selector, args.spec_file, args.task_title, args.keep_open, args.dry_run,
-                tier=args.tier, async_run=args.async_run, exec_mode=args.exec_mode, task_id=args.task_id,
+                args.role, args.worktree, args.spec_file, args.task_title, args.dry_run,
+                tier=args.tier, exec_mode=args.exec_mode, task_id=args.task_id,
                 batch_id=args.batch_id, wall_timeout=args.wall_timeout, silence_timeout=args.silence_timeout,
                 db_path=pathlib.Path(args.db), strict_contract=args.strict_contract,
             )

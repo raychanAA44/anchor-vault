@@ -44,9 +44,10 @@ def main() -> int:
             lines.append(f"\n## 最近门禁\n{gate_raw}")
 
     lines.append(
-        "\n## 核心门禁与铁律速查\n"
+        "\n## 核心门禁与双 CLI 调度速查（禁用 Orca）\n"
         "- 零外连(`connect-src 'none'`) / 无 SQLite / 顶栏 ≤5 控件 / 无居中弹窗 / 无明文 localStorage\n"
-        "- 状态机：`python -X utf8 scripts/flowctl.py status`\n"
+        "- 调度：指挥 `agy` (`gemini-4-hydrogen-xhigh`) | UX `opencode` (`oc/muse-spark-1.3-contributor#xhigh`) | Worker `opencode` (`oc/deepseek-v4.1-flash#max`) | 调研 `opencode` (`oc/hy4-flash-free#high`)\n"
+        "- 状态与同步：`python -X utf8 scripts/flowctl.py status` & `python -X utf8 scripts/sync_to_kb.py`\n"
         "- 门禁：`python -X utf8 scripts/verify_freeze_list.py` & `scripts/anti_mock_audit.py` & `scripts/verify_isolation.py`"
     )
     print("\n".join(lines))

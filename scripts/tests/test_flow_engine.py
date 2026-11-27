@@ -17,7 +17,8 @@ from code_map_gen import generate_code_map
 from gate_e2e_zero_arg import run_e2e_gate
 from gate_l0 import run_l0_gate
 from kill_process_tree import reap_batch
-from role_launcher import build_prepared_spec, ensure_worktree_opencode_json, get_role, resolve_tier, run_with_watchdog, validate_dispatch_contract
+from role_launcher import build_prepared_spec, ensure_worktree_role_config, get_role, resolve_tier, run_with_watchdog, validate_dispatch_contract
+from sync_to_kb import sync_docs
 from test_harness import start_staging_harness
 from verify_freeze_list import verify_repo
 from verify_isolation import scan_isolation
@@ -84,7 +85,6 @@ class AnchorVaultCollabTests(unittest.TestCase):
 
             flowctl.cmd_contract_ack(self.db_path, "BATCH-WO001", chash, "approve")
 
-            # Cross-lane scope rejected (backend touching src/App.svelte)
             bad_be_spec = self._write_json("bad_be.json", {
                 "schema_version": "2.1",
                 "spec_id": "SPEC-WO001-BAD",
@@ -200,11 +200,34 @@ class AnchorVaultCollabTests(unittest.TestCase):
         self.assertEqual(rc_bad, 1)
         self.assertGreaterEqual(len(rep_bad["errors"]), 3)
 
-    def test_role_presets_isolated_config_and_watchdog(self) -> None:
+    def test_dual_cli_model_assignments_isolated_config_and_watchdog(self) -> None:
+        # 1. Commander -> agy CLI + gemini-4-hydrogen-xhigh
         cmd_t0 = resolve_tier("commander", 0)
-        self.assertEqual(cmd_t0["model"], "oc/deepseek-v4.1-flash")
+        self.assertEqual(cmd_t0["cli_runner"], "agy")
+        self.assertEqual(cmd_t0["model"], "gemini-4-hydrogen-xhigh")
+
+        # 2. UX -> opencode CLI + oc/muse-spark-1.3-contributor xhigh
         ux_t0 = resolve_tier("ux-lead", 0)
+        self.assertEqual(ux_t0["cli_runner"], "opencode")
         self.assertEqual(ux_t0["model"], "oc/muse-spark-1.3-contributor")
+        self.assertEqual(ux_t0["variant"], "xhigh")
+        uxw_t0 = resolve_tier("ux-worker", 0)
+        self.assertEqual(uxw_t0["cli_runner"], "opencode")
+        self.assertEqual(uxw_t0["model"], "oc/muse-spark-1.3-contributor")
+
+        # 3. Dev Worker -> opencode CLI + oc/deepseek-v4.1-flash max
+        dw_t0 = resolve_tier("dev-worker", 0)
+        self.assertEqual(dw_t0["cli_runner"], "opencode")
+        self.assertEqual(dw_t0["model"], "oc/deepseek-v4.1-flash")
+        self.assertEqual(dw_t0["variant"], "max")
+
+        # 4. Researcher -> opencode CLI + oc/hy4-flash-free high
+        res_t0 = resolve_tier("researcher", 0)
+        self.assertEqual(res_t0["cli_runner"], "opencode")
+        self.assertEqual(res_t0["model"], "oc/hy4-flash-free")
+        self.assertEqual(res_t0["variant"], "high")
+
+        # Engineering roles never use hy4-flash-free
         for eng_role in ("commander", "ux-lead", "dev-worker", "ux-worker", "hungerg-worker", "precheck"):
             cfg = get_role(eng_role)
             self.assertNotIn("hy4-flash-free", str(cfg.get("model", "")))
@@ -212,7 +235,8 @@ class AnchorVaultCollabTests(unittest.TestCase):
         wt = self.root / "wt"
         wt.mkdir()
         (wt / "opencode.json").write_text('{"marker":"unchanged"}\n', encoding="utf-8")
-        prep = ensure_worktree_opencode_json("commander", wt, tier=0, isolated=True, task_id="T-TEST-ISO")
+        prep = ensure_worktree_role_config("ux-lead", wt, tier=0, isolated=True, task_id="T-TEST-ISO")
+        self.assertEqual(prep["cli_runner"], "opencode")
         self.assertTrue(pathlib.Path(prep["isolated_config"]).is_file())
         self.assertEqual((wt / "opencode.json").read_text(encoding="utf-8"), '{"marker":"unchanged"}\n')
         try:
@@ -233,7 +257,7 @@ class AnchorVaultCollabTests(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertEqual(reason, "SILENCE_TIMEOUT")
 
-    def test_code_map_and_staging_harness(self) -> None:
+    def test_code_map_staging_harness_and_kb_sync(self) -> None:
         cmap = generate_code_map(self.repo, self.root / "cmap")
         self.assertIn("src-tauri/src/main.rs", cmap["modules"])
         self.assertIn("src/App.svelte", cmap["modules"])
@@ -243,6 +267,14 @@ class AnchorVaultCollabTests(unittest.TestCase):
             self.assertTrue(res["ok"], res)
         finally:
             reap_batch(self.db_path, batch_id="BATCH-SMOKE")
+
+        kb_tmp = self.root / "kb_moneymoney"
+        rc_kb, rep_kb = sync_docs(kb_tmp, dry_run=False)
+        self.assertEqual(rc_kb, 0, rep_kb)
+        self.assertEqual(len(rep_kb["written"]), 7)
+        rc_kb2, rep_kb2 = sync_docs(kb_tmp, dry_run=False)
+        self.assertEqual(rc_kb2, 0)
+        self.assertEqual(rep_kb2["written"], [])
 
         rc_micro, rep_micro = run_l0_gate(self.repo, tier="micro", modified_files=["a.py", "b.py", "c.py"], skip_tests=True)
         self.assertEqual(rc_micro, 2)

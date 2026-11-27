@@ -2,7 +2,8 @@
 
 ## 环境准备（M0）
 - [x] **[DONE]** 按定位重命名并归位 4 份开发总纲/红线/工单/Mock 契约文档
-- [x] **[DONE]** 装配 V2.1 协作底座（`flowctl` + `role_launcher` + `gate_l0` + `orchestrator` + `verify_freeze_list` + `anti_mock_audit` + `verify_isolation`）
+- [x] **[DONE]** 装配 V2.1 协作底座（`flowctl` + `role_launcher` 双 CLI [`agy`+`opencode`] + `gate_l0` + `orchestrator` + `sync_to_kb` + `verify_freeze_list` + `anti_mock_audit` + `verify_isolation`，已禁用 Orca）
+- [x] **[DONE]** 同步核心开发文档至 `D:\Obsidian\程序开发\moneymoney`（7 篇带 Frontmatter 笔记）
 - [x] **[DONE]** 配置 `.agents/skills/` SSOT Junction、`opencode.json`、`.claude/settings.json` 与 `SessionStart` 黑板钩子
 
 ## Phase 1 (V0.1) · 单画布手感验证版

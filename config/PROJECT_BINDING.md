@@ -52,5 +52,5 @@
 
 ## 四、知识库必查策略
 
-- **核心参考 Vault**：`程序开发`、`产品经理`、`设计库`、`AI信息库`（通过 `obsidian-kb` MCP 定向检索，单次读取 `≤ 150` 行，每次任务最多抽读 3 篇锚点，严禁整库盲扫）。
-- **检索纪律**：架构选型或 UX 重制前先扫 [state/KB_INDEX.md](state/KB_INDEX.md)，再调用 `kb_search` / `kb_read` 取原文依据。
+- **核心参考 Vault**：`程序开发`（项目专库 `D:\Obsidian\程序开发\moneymoney\`）、`产品经理`、`设计库`、`AI信息库`（通过 `obsidian-kb` MCP 定向检索，单次读取 `≤ 150` 行，每次任务最多抽读 3 篇锚点，严禁整库盲扫）。
+- **检索与同步纪律**：架构选型或 UX 重制前先扫 [state/KB_INDEX.md](state/KB_INDEX.md) 并派 `researcher`（`opencode` `oc/hy4-flash-free#high`）取证；阶段文档变动后运行 `python -X utf8 scripts/sync_to_kb.py` 同步至 `D:\Obsidian\程序开发\moneymoney\` 并调用 `kb_sync(lib="程序开发")`。
