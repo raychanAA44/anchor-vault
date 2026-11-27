@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "required": [
+    "schema_version",
+    "contract_id",
+    "batch_id",
+    "version",
+    "endpoints_or_commands",
+    "events",
+    "models"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": "2.1"
+    },
+    "contract_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "batch_id": {
+      "type": "string",
+      "pattern": "^BATCH-[A-Za-z0-9_-]+$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "endpoints_or_commands": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "events": {
+      "type": "object"
+    },
+    "models": {
+      "type": "object"
+    },
+    "mock_fixture_path": {
+      "type": "string"
+    }
+  }
+}

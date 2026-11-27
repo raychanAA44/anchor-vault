@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "deny": [
+      "Read(./_future_specs_vault/**)",
+      "Edit(./.claude/**)",
+      "Edit(./config/PROJECT_BINDING.md)",
+      "Edit(./config/schemas/**)",
+      "Edit(./docs/specs/**)",
+      "Edit(./agentsplan/**)",
+      "Edit(./flow.db*)",
+      "Write(./.claude/**)",
+      "Write(./config/PROJECT_BINDING.md)",
+      "Write(./config/schemas/**)",
+      "Write(./docs/specs/**)",
+      "Write(./agentsplan/**)",
+      "Write(./flow.db*)",
+      "Bash(git push:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(rm -rf:*)",
+      "Bash(Remove-Item -Recurse:*)"
+    ],
+    "ask": [
+      "Edit(./AGENTS.md)",
+      "Bash(git commit:*)",
+      "Bash(python scripts/*:*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -X utf8 scripts/hooks/session_start.py"
+          }
+        ]
+      }
+    ]
+  }
+}

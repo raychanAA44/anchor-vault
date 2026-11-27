@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "required": [
+    "schema_version",
+    "query_id",
+    "task_id",
+    "decision",
+    "resolution"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": "2.1"
+    },
+    "query_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "enum": [
+        "accept_fallback",
+        "override",
+        "abort"
+      ]
+    },
+    "resolution": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

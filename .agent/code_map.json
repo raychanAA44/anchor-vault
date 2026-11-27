@@ -1,0 +1,204 @@
+{
+  "schema_version": "2.1",
+  "generated_at": 1795747751,
+  "repo_root": ".",
+  "module_count": 17,
+  "modules": {
+    "scripts/anti_mock_audit.py": {
+      "fingerprint": "ast:cffecb30452431e9",
+      "symbol_count": 2,
+      "symbols": [
+        "audit_project(project_root)",
+        "main()"
+      ]
+    },
+    "scripts/check_diff_whitelist.py": {
+      "fingerprint": "ast:afdc508cc17e3530",
+      "symbol_count": 3,
+      "symbols": [
+        "load_allowed_files(ticket_path)",
+        "git_changed_files(repo_root)",
+        "main()"
+      ]
+    },
+    "scripts/code_map_gen.py": {
+      "fingerprint": "ast:1456b5024a72428a",
+      "symbol_count": 6,
+      "symbols": [
+        "_is_reparse(path)",
+        "_sig_of_func(node)",
+        "extract_py_symbols(py_path)",
+        "extract_regex_symbols(file_path,pattern)",
+        "generate_code_map(repo_root,out_dir)",
+        "main()"
+      ]
+    },
+    "scripts/flowctl.py": {
+      "fingerprint": "ast:c6c3743c51f19f45",
+      "symbol_count": 29,
+      "symbols": [
+        "class FlowError []",
+        "now_ts()",
+        "_runtime_root(db_path)",
+        "connect_db(db_path)",
+        "init_db(db_path)",
+        "log_audit(conn,entity_type,entity_id,actor,from_state,to_state,payload)",
+        "emit_inbox(conn,event_type,entity_id,title,payload,root_dir)",
+        "cas_transition(conn,task_id,expected_state,next_state,expected_version,actor,extra_updates,audit_payload)",
+        "sync_active_state_md(db_path)",
+        "_run_merge_hard_gates(repo_root)",
+        "_role_for_lane(lane)",
+        "cmd_intake(db_path,file_path,repo_root)",
+        "cmd_contract_ack(db_path,batch_id,contract_hash,decision,reason)",
+        "cmd_contract_patch(db_path,batch_id,patch_file)",
+        "_check_lane_scope(lane,write_scope)",
+        "cmd_submit_spec(db_path,task_id,spec_file)",
+        "cmd_query_back(db_path,task_id,query_file)",
+        "cmd_answer_query(db_path,task_id,answer_file)",
+        "cmd_submit_ticket(db_path,task_id,ticket_file)",
+        "cmd_acquire_leases(db_path,task_id,ttl,files_override)",
+        "cmd_release_leases(db_path,task_id)",
+        "cmd_transition(db_path,task_id,from_state,to_state,actor,reason)",
+        "cmd_run_l0(db_path,task_id,repo_root,pytest_targets)",
+        "cmd_submit_judge(db_path,batch_id,judge_file,repo_root)",
+        "cmd_approve(db_path,entity,action,approver,repo_root)"
+      ]
+    },
+    "scripts/gate_e2e_zero_arg.py": {
+      "fingerprint": "ast:a8148e9efb980055",
+      "symbol_count": 3,
+      "symbols": [
+        "check_fixture_integrity(repo_root)",
+        "run_e2e_gate(repo_root)",
+        "main()"
+      ]
+    },
+    "scripts/gate_l0.py": {
+      "fingerprint": "ast:87aacaf4a7694e68",
+      "symbol_count": 3,
+      "symbols": [
+        "sha256_file(path)",
+        "run_l0_gate(repo_root,tier,modified_files,spec_path,boss_freeze_token,pytest_targets,skip_tests)",
+        "main()"
+      ]
+    },
+    "scripts/kill_process_tree.py": {
+      "fingerprint": "ast:cefa3d16a21bf1ab",
+      "symbol_count": 3,
+      "symbols": [
+        "kill_pid_tree(pid,pgid)",
+        "reap_batch(db_path,batch_id,task_id,pid,repo_root,staging_worktree)",
+        "main()"
+      ]
+    },
+    "scripts/ops_hygiene.py": {
+      "fingerprint": "ast:66a37d74613391ea",
+      "symbol_count": 2,
+      "symbols": [
+        "scan_hygiene(repo_root,db_path,stale_hours)",
+        "main()"
+      ]
+    },
+    "scripts/orca_watchdog.py": {
+      "fingerprint": "ast:bd4e7baabd5d0200",
+      "symbol_count": 3,
+      "symbols": [
+        "read_flow_procs(db_path)",
+        "audit_once(db_path,stale_sec)",
+        "main()"
+      ]
+    },
+    "scripts/orchestrator.py": {
+      "fingerprint": "ast:80fd450a5aa122dd",
+      "symbol_count": 2,
+      "symbols": [
+        "run_once(db_path,repo_root,dry_run,backend_cmd,frontend_cmd)",
+        "main()"
+      ]
+    },
+    "scripts/role_launcher.py": {
+      "fingerprint": "ast:9c0f46050328ba07",
+      "symbol_count": 21,
+      "symbols": [
+        "load_presets()",
+        "get_role(role)",
+        "resolve_tier(role,tier)",
+        "read_role_card(role)",
+        "sync_skills_if_needed(worktree,is_root)",
+        "_normalize_worktree_input(raw_worktree,selector)",
+        "_normalize_opencode_model(model)",
+        "build_opencode_config_dict(role,worktree,tier,force_primary)",
+        "ensure_worktree_opencode_json(role,worktree,tier,isolated,task_id)",
+        "validate_dispatch_contract(spec_text,role,strict)",
+        "build_prepared_spec(role,spec_text,tier,strict_contract)",
+        "_register_runtime_proc(db_path,proc_id,task_id,batch_id,role,pid)",
+        "_heartbeat_proc(db_path,proc_id)",
+        "_unregister_proc(db_path,proc_id)",
+        "run_with_watchdog(cmd,cwd,env,wall_timeout,silence_timeout,stdin_text,db_path,task_id,batch_id,role)",
+        "cmd_list()",
+        "cmd_prepare(role,worktree,spec_file,out_spec,tier,in_place,task_id,strict_contract)",
+        "cmd_launch(role,worktree,selector,spec_file,title,keep_open,dry_run,tier,async_run,exec_mode,task_id,batch_id,wall_timeout,silence_timeout,db_path,strict_contract)",
+        "handle_mcp_call(name,args)",
+        "run_mcp_stdio()",
+        "main()"
+      ]
+    },
+    "scripts/schema_validator.py": {
+      "fingerprint": "ast:764f502cca0122cb",
+      "symbol_count": 5,
+      "symbols": [
+        "load_schema(schema_name)",
+        "_check_type(val,expected)",
+        "_validate_node(val,schema,path,errors)",
+        "validate_data(data,schema_name)",
+        "validate_file(file_path,schema_name)"
+      ]
+    },
+    "scripts/test_harness.py": {
+      "fingerprint": "ast:67aba5cc1355e789",
+      "symbol_count": 8,
+      "symbols": [
+        "allocate_free_ports(count)",
+        "_spawn_service(cmd_str,cwd,env)",
+        "_register_proc(db_path,proc_id,batch_id,role_name,pid,ports)",
+        "poll_http_200(url,timeout_sec)",
+        "prepare_probe_dir(batch_id)",
+        "run_app_smoke(staging_dir)",
+        "start_staging_harness(batch_id,staging_dir,db_path,backend_cmd,frontend_cmd,health_path,health_timeout)",
+        "main()"
+      ]
+    },
+    "scripts/verify_freeze_list.py": {
+      "fingerprint": "ast:1ea304ce91627f37",
+      "symbol_count": 2,
+      "symbols": [
+        "verify_repo(repo_root)",
+        "main()"
+      ]
+    },
+    "scripts/verify_isolation.py": {
+      "fingerprint": "ast:97833eaf54e25a21",
+      "symbol_count": 3,
+      "symbols": [
+        "is_reparse_point(path)",
+        "scan_isolation(project_dir)",
+        "main()"
+      ]
+    },
+    "scripts/hooks/session_start.py": {
+      "fingerprint": "ast:dbebcc45a5fa75ce",
+      "symbol_count": 2,
+      "symbols": [
+        "_read(path,limit)",
+        "main()"
+      ]
+    },
+    "scripts/tests/test_flow_engine.py": {
+      "fingerprint": "ast:dd81ec16809af728",
+      "symbol_count": 1,
+      "symbols": [
+        "class AnchorVaultCollabTests [setUp(self), tearDown(self), _install_release_gates(self,freeze_rc,zero_arg_rc), _write_json(self,name,data), test_l2_lifecycle_cross_lane_lease_and_judge_loop(self), test_anchor_vault_redline_gates_and_isolation(self), test_role_presets_isolated_config_and_watchdog(self), test_code_map_and_staging_harness(self)]"
+      ]
+    }
+  }
+}

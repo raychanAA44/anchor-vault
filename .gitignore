@@ -1,0 +1,40 @@
+# --- 工作区硬隔离与运行时日志 ---
+.workspace/logs/
+.workspace/hardening.json
+.agents/skills/
+__pycache__/
+*.pyc
+_future_specs_vault/
+.pytest_cache/
+
+# --- 临时产物与探针 ---
+tmp/*
+!tmp/.gitkeep
+*.tmp
+*.bak
+
+# --- 密钥与私密数据（零明文入库） ---
+*.key
+*.pem
+.env*
+dev_sandbox.json
+.obsidian/
+
+# --- V2.1 状态机运行产物 ---
+flow.db
+flow.db-wal
+flow.db-shm
+tmp/run_configs/
+tmp/judge_probes/
+artifacts/inbox/
+artifacts/errors/
+.worktrees/
+
+# --- Anchor Vault (Tauri / Rust / Svelte / Node) 构建产物 ---
+node_modules/
+dist/
+build/
+.svelte-kit/
+src-tauri/target/
+target/
+*.log
