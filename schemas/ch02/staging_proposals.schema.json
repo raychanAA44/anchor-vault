@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/staging_proposals.schema.json",
+  "title": "AnchorVault CH-02 Staging Proposals · Zero-Trust Mutation Gate",
+  "description": "AI 零信任写入闸：解析器、IMAP、MCP、IDE 与导入产生的所有自动变更先写入待审提案，经人工审核后方可事务合库。payload_json 只承载结构化字段与冷块指针，严禁凭据原文。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/StagingProposal" } }
+  },
+  "$defs": {
+    "StagingSource": {
+      "type": "string",
+      "enum": ["parser", "imap", "mcp", "ide", "import"]
+    },
+    "StagingAction": {
+      "type": "string",
+      "enum": ["create", "update", "merge", "archive"]
+    },
+    "StagingStatus": {
+      "type": "string",
+      "enum": ["pending", "approved", "rejected"]
+    },
+    "StagingProposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "source",
+        "actor",
+        "action",
+        "payload_json",
+        "diff_summary_json",
+        "status",
+        "created_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "source": { "$ref": "#/$defs/StagingSource" },
+        "actor": { "$ref": "common.schema.json#/$defs/Actor" },
+        "target_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "action": { "$ref": "#/$defs/StagingAction" },
+        "payload_json": { "type": "string" },
+        "diff_summary_json": { "type": "string" },
+        "status": { "$ref": "#/$defs/StagingStatus" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "resolved_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "resolved_by": { "type": "string", "maxLength": 128 }
+      }
+    }
+  }
+}

@@ -999,7 +999,37 @@ mod tests {
     }
 
     #[test]
-    fn matrix_and_search_stay_under_10ms_at_500_nodes_1500_edges() {
+    fn matrix_and_search_topology_at_500_nodes_1500_edges() {
+        let store = synthetic_store(300, 5, 100, 95);
+        assert_eq!(store.node_count(), 500);
+        assert_eq!(store.edge_count(), 1500);
+
+        let projection = store.get_matrix(NodeType::Email, true);
+        assert_eq!(projection.rows.len(), 300);
+        assert_eq!(projection.columns.len(), 5);
+        assert_eq!(projection.rows.iter().filter(|row| row.is_out).count(), 12);
+
+        let populated_cells: usize = projection
+            .rows
+            .iter()
+            .map(|row| row.cells.values().filter(|cell| cell.is_some()).count())
+            .sum();
+        assert_eq!(populated_cells, 1500);
+
+        let hits = store.search("4829", Some(20));
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].id, "node_card_0");
+        assert!(hits.len() <= 20);
+
+        let username_hits = store.search("user0_plat0", Some(20));
+        assert!(!username_hits.is_empty());
+        assert_eq!(username_hits[0].id, "edge_0_0");
+        assert_eq!(username_hits[0].title, "user0_plat0");
+    }
+
+    #[test]
+    #[ignore = "wall-clock performance benchmark; run with cargo test --release -- --ignored"]
+    fn bench_matrix_and_search_under_10ms_at_500_nodes_1500_edges() {
         let store = synthetic_store(300, 5, 100, 95);
         assert_eq!(store.node_count(), 500);
         assert_eq!(store.edge_count(), 1500);

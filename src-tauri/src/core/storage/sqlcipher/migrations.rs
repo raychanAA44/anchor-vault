@@ -7,19 +7,26 @@
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 1;
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
+const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
 
 struct Migration {
     version: i64,
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_0001_CH02,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_0001_CH02,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_0002_STAGING,
+    },
+];
 
 pub fn apply_all(db: &mut SqlCipherDb) -> Result<i64, DbError> {
     db.execute_batch(

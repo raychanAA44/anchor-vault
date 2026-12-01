@@ -28,9 +28,14 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | 5 | `field_history` | `field_history.schema.json` | 字段旧值压栈，支持复制与一键恢复 |
 | 6 | `appeal_logs` | `appeal_logs.schema.json` | 申诉时间轴 + 本地敏感审计事件 |
 | 7 | `registration_drafts` | `registration_drafts.schema.json` | 6 类勾选、三源状态、`[临时]` 资产、回执草稿 |
+| 8 | `staging_proposals` | `staging_proposals.schema.json` | AI 零信任写入闸：解析器 / IMAP / MCP / IDE / 导入提案，人工审核后事务合库 |
 
 全品类专属字段（身份 / 地址簿 / 银行卡 / 手机 / 邮箱 / 代理节点 / 浏览器容器 / 平台账号 / 云账号 / SSH 密钥）
 集中在 `field_catalog.schema.json`，由 `entities.schema.json` 的 `if/then` 按 `entity_type` 绑定。
+
+`usage_events.kind` 是取用事件的语义细分（`usage` / `copy` / `private_copy` / `reveal` / `ssh_sign` /
+`totp_copy` / `otp_copy` / `field_restore` / `export` / `audit` / `system`），11 类元数据由
+`usage_event_kinds` 表统一登记（kind、category、description），不得在代码中散落硬编码分类。
 
 ## 2. 不可违背的契约规则
 
@@ -47,8 +52,11 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 ## 3. 版本与迁移
 
 - JSON 契约版本：`schema_version = "ch02.1"`（字符串，出现在每份文档顶层）。
-- SQLCipher 迁移版本：整数，存于 `_meta.schema_version`；两者独立，迁移脚本见
-  `src-tauri/src/core/storage/migrations/0001_ch02.sql`。
+- SQLCipher 迁移版本：整数，存于 `_meta.schema_version`；两者独立。
+- `schema_version = 1`：`src-tauri/src/core/storage/migrations/0001_ch02.sql`（七张本地真相表，已冻结不可改）。
+- `schema_version = 2`：`src-tauri/src/core/storage/migrations/0002_staging.sql` 增量新增
+  `staging_proposals`（含 3 条索引）、`usage_events.kind` 语义列与 `usage_event_kinds` 元数据表（11 行种子）。
+  迁移由 `sqlcipher/migrations.rs` 的 `LATEST_SCHEMA_VERSION = 2` 顺序执行，单事务失败整体回滚。
 - 任何字段增删必须先改本目录，再改 Rust 镜像与 SQL 迁移；禁止跨端私自加字段。
 
 ## 4. 校验方式
@@ -56,9 +64,11 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 `cargo test` 中的 `contract_tests` 会：
 
 1. 解析本目录全部 JSON Schema（Draft 2020-12）；
-2. 校验 Rust 样例序列化结果 100% 通过对应 Schema；
+2. 校验 Rust 样例序列化结果 100% 通过对应 Schema（含 `staging_proposals.schema.json`）；
 3. 校验七张表名 / 关键列在 SQL 迁移中存在；
-4. 校验 `entity_type` 与 `attributes.kind` 一致。
+4. 校验 `entity_type` 与 `attributes.kind` 一致；
+5. 真实打开加密 SQLCipher 并执行 `initialize()`，断言 `schema_version = 2`、`staging_proposals` /
+   `usage_event_kinds` 存在，且 `usage_events` 默认与显式 `kind` 写入均成功。
 
 前端仅消费 IPC DTO，不直接读取本目录之外的数据库文件。
 
@@ -84,4 +94,21 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 
 所有命令参数/返回值定义在 `src-tauri/src/ipc.rs`；查询命令当前明确返回
 `IpcErrorCode::NotImplemented`，不得用假空数组冒充已接通。
+
+### 5.1 S0-CONTRACT DTO 冻结（P1A / P1B）
+
+`src-tauri/src/ipc.rs` 已冻结后续切片依赖的全部写入、暂存、风险、图谱与信封 DTO：
+
+- **P1A 写入 / 暂存 / 风险 / 图谱**：`UpsertEntityRequest`、`DeleteEntityRequest/Response`、
+  `RestoreEntityRequest`、`UpsertEdgeRequest`、`DeleteEdgeRequest`、`RebindEdgeRequest/Response`、
+  `RollbackFieldRequest/Response`、`SaveRegistrationDraftRequest`、`CommitRegistrationRequest/Response`、
+  `StagingSource/Action/Status`、`StagingProposal`、`ListStagingQuery`、`ResolveStagingAction/Request/Response`、
+  `RiskSeverityTier`、`RiskPropagationReport`、`PreflightScoreRequest/Response`、`PreflightCandidateScore`、
+  `GraphNodeRiskState`、`GraphProjectionNode/Edge/Group/Response`。
+- **P1B 信封 / 锁屏 / 安全状态**：`EnvelopeStatus`、`Argon2Params`、`PassphraseStrengthLevel/Report`、
+  `RecoverySlot`、`ForgeMasterKeyRequest`、`UnlockVaultRequest/Result`、`LockVaultResult`、
+  `VaultSecurityStatus`（`dev_key_mode` 已被 `dev_mode` 取代）。
+- 含口令的请求结构体使用自定义 `Debug` 脱敏，并在 `Drop` 中调用 `zeroize::Zeroize` 清零。
+- `IpcErrorCode` 新增 `RateLimited` / `ValidationFailed` / `Storage`，并提供
+  `crypto_locked` / `rate_limited` / `validation_failed` / `conflict` / `not_found` 构造器。
 

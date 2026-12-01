@@ -12,17 +12,27 @@ use jsonschema::{Retrieve, Uri};
 use serde_json::Value;
 
 use crate::core::entities::{
-    contract_version, AddressAttributes, AddressSnapshot, AppealLog, AppealLogType, AppealStatus,
-    AppealTimelineEntry, AssetType, AuditChannel, BrowserContainerAttributes, CardAttributes,
-    CardBrand, CardStatus, Checklist, CloudAccountAttributes, CloudApiExportFormat, ContainerKind,
-    DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes, EmailLoginMethod,
-    EntitiesDocument, Entity, EntityAttributes, FingerprintAlgo, FormMode, Group,
-    IdentityAttributes, IpSnapshot, IpSource, LineType, MailChannel, MailEventClass,
+    contract_version, Actor, AddressAttributes, AddressSnapshot, AppealLog, AppealLogType,
+    AppealStatus, AppealTimelineEntry, AssetType, AuditChannel, BrowserContainerAttributes,
+    CardAttributes, CardBrand, CardStatus, Checklist, CloudAccountAttributes, CloudApiExportFormat,
+    ContainerKind, DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes,
+    EmailLoginMethod, EntitiesDocument, Entity, EntityAttributes, FingerprintAlgo, FormMode, Group,
+    EntityType, IdentityAttributes, IpSnapshot, IpSource, LineType, MailChannel, MailEventClass,
     MailLinkStatus, MailMessage, MailProtocol, Money, NetworkType, PasswordMode, PhoneAttributes,
-    PlatformAccountAttributes, PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol,
-    ProxyStatus, Receipt, RegistrationDraft, RiskPropagation, RiskTier, SecurityQuestion,
-    ServerEntry, ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType, Subscription,
-    SubscriptionCycle, TableDocument, TempAsset, UsageAction, UsageContext, UsageEvent,
+    PlatformAccountAttributes, PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol, ProxyStatus,
+    Receipt, RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, SecurityQuestion, ServerEntry,
+    ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType, Subscription, SubscriptionCycle,
+    TableDocument, TempAsset, UsageAction, UsageContext, UsageEvent,
+};
+use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
+use crate::ipc::{
+    Argon2Params, CommitRegistrationRequest, DeleteEntityRequest, EnvelopeStatus,
+    ForgeMasterKeyRequest, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
+    GraphProjectionNode, GraphProjectionResponse, IpcErrorCode, LockVaultResult,
+    PassphraseStrengthLevel, PassphraseStrengthReport, PreflightCandidateScore,
+    PreflightScoreResponse, RebindEdgeRequest, RecoverySlot, RiskSeverityTier, StagingAction,
+    StagingProposal, StagingSource, StagingStatus, UnlockVaultResult, UpsertEntityRequest,
+    VaultSecurityStatus,
 };
 
 const SCHEMA_FILES: &[&str] = &[
@@ -33,6 +43,7 @@ const SCHEMA_FILES: &[&str] = &[
     "field_history.schema.json",
     "appeal_logs.schema.json",
     "registration_drafts.schema.json",
+    "staging_proposals.schema.json",
     "field_catalog.schema.json",
     "common.schema.json",
 ];
@@ -710,4 +721,328 @@ fn sql_migration_contains_all_truth_tables_and_key_columns() {
     }
     assert!(SQL.contains("CREATE VIRTUAL TABLE entities_fts USING fts5"));
     assert!(!SQL.to_ascii_lowercase().contains("password_plain"));
+}
+
+fn assert_roundtrip<T>(value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let encoded = serde_json::to_value(value).unwrap();
+    let decoded: T = serde_json::from_value(encoded.clone())
+        .unwrap_or_else(|err| panic!("反序列化失败: {err}\n{encoded}"));
+    assert_eq!(&decoded, value, "roundtrip mismatch: {encoded}");
+}
+
+#[test]
+fn staging_proposals_match_schema() {
+    let proposal = StagingProposal {
+        id: "stage_proposal_001".to_string(),
+        source: StagingSource::Parser,
+        actor: Actor::Agent,
+        target_entity_id: Some("ent_platform_acme".to_string()),
+        action: StagingAction::Update,
+        payload_json: "{\"display_name\":\"Acme\"}".to_string(),
+        diff_summary_json: "{\"fields\":1}".to_string(),
+        status: StagingStatus::Pending,
+        created_at: 1_760_000_000_000,
+        resolved_at: None,
+        resolved_by: None,
+    };
+    assert_valid(
+        "staging_proposals.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![proposal])).unwrap(),
+    );
+}
+
+#[test]
+fn p1a_and_p1b_dtos_roundtrip() {
+    let upsert = UpsertEntityRequest {
+        id: None,
+        display_name: "Acme Secondary".to_string(),
+        region_code: Some("US".to_string()),
+        group_ids: vec!["grp_primary".to_string()],
+        status: Some(RiskStatus::Normal),
+        tags: vec!["saas".to_string()],
+        attributes: EntityAttributes::Identity(IdentityAttributes {
+            chinese_name: None,
+            first_name: Some("Alice".to_string()),
+            last_name: Some("Chen".to_string()),
+            subject_type: SubjectType::NaturalPerson,
+            date_of_birth: None,
+            incorporation_date: None,
+            nationality: Some("US".to_string()),
+            primary_address_id: None,
+            documents: vec![],
+            notes: None,
+        }),
+        change_source: None,
+        note: Some("contract roundtrip".to_string()),
+    };
+    assert_roundtrip(&upsert);
+
+    let delete = DeleteEntityRequest {
+        entity_id: "ent_platform_acme".to_string(),
+        reason: Some("duplicate".to_string()),
+        hard_delete: Some(false),
+    };
+    assert_roundtrip(&delete);
+
+    let rebind = RebindEdgeRequest {
+        edge_id: "edge_001".to_string(),
+        new_from_entity_id: None,
+        new_to_entity_id: Some("ent_email_primary".to_string()),
+        new_relation: Some(EdgeRelation::Uses),
+        group_id: Some("grp_primary".to_string()),
+        note: None,
+    };
+    assert_roundtrip(&rebind);
+
+    let commit = CommitRegistrationRequest {
+        draft_id: "draft_001".to_string(),
+        promote_temp_asset_ids: vec!["tmp_email_01".to_string()],
+        archive_remaining_temp_assets: true,
+        group_id: Some("grp_primary".to_string()),
+        ip_snapshot: None,
+        note: Some("commit".to_string()),
+    };
+    assert_roundtrip(&commit);
+
+    let preflight = PreflightScoreResponse {
+        overall_tier: RiskSeverityTier::Warn,
+        overall_score: 42,
+        candidates: vec![PreflightCandidateScore {
+            entity_id: "ent_email_primary".to_string(),
+            entity_type: EntityType::Email,
+            tier: RiskSeverityTier::Warn,
+            score: 42,
+            linked_count: 3,
+            cross_group_conflict: false,
+            reasons: vec!["shared_card_tail".to_string()],
+        }],
+        blocked_reasons: vec![],
+        warnings: vec!["implicit_link".to_string()],
+    };
+    assert_roundtrip(&preflight);
+
+    let graph = GraphProjectionResponse {
+        nodes: vec![GraphProjectionNode {
+            id: "ent_platform_acme".to_string(),
+            label: "Acme".to_string(),
+            entity_type: EntityType::PlatformAccount,
+            status: RiskStatus::RiskHold,
+            risk_state: GraphNodeRiskState::Taint,
+            risk_weight: 0.82,
+            group_ids: vec!["grp_primary".to_string()],
+            region_code: Some("US".to_string()),
+            degree: 4,
+            sensitive: true,
+            detail: "risk propagated".to_string(),
+        }],
+        edges: vec![GraphProjectionEdge {
+            id: "edge_001".to_string(),
+            source: "ent_email_primary".to_string(),
+            target: "ent_platform_acme".to_string(),
+            relation: EdgeRelation::RegisteredWith,
+            risk_state: GraphNodeRiskState::Shadow,
+            group_id: Some("grp_primary".to_string()),
+            cross_group_conflict: false,
+            implicit_link: true,
+        }],
+        groups: vec![GraphProjectionGroup {
+            id: "grp_primary".to_string(),
+            name: "Primary".to_string(),
+            cross_group_isolation: true,
+            member_count: 7,
+        }],
+        tainted_node_count: 1,
+        shadow_edge_count: 1,
+        conflict_edge_count: 0,
+    };
+    assert_roundtrip(&graph);
+
+    let argon2_params = Argon2Params {
+        memory_kib: 262_144,
+        iterations: 3,
+        parallelism: 2,
+    };
+    let forge = ForgeMasterKeyRequest {
+        passphrase: "correct horse battery staple".to_string(),
+        confirm_weak_ack: false,
+        strength_check: Some(PassphraseStrengthReport {
+            level: PassphraseStrengthLevel::VeryStrong,
+            score: 92,
+            length: 28,
+            char_classes: 3,
+            meets_minimum: true,
+            warnings: vec![],
+        }),
+        migrate_dev_vault: true,
+        recovery_slot: Some(RecoverySlot {
+            slot_id: "slot_01".to_string(),
+            kind: "recovery_phrase".to_string(),
+            enabled: true,
+            wrapped_root_key_b64: Some("AAAA".to_string()),
+        }),
+        argon2_params: Some(argon2_params),
+    };
+    assert_roundtrip(&forge);
+    assert!(
+        !format!("{forge:?}").contains("correct horse"),
+        "ForgeMasterKeyRequest Debug 必须脱敏口令"
+    );
+
+    let unlock = UnlockVaultResult {
+        unlocked: true,
+        envelope_status: EnvelopeStatus::Unlocked,
+        failed_attempts: 0,
+        retry_after_secs: 0,
+        message: None,
+    };
+    assert_roundtrip(&unlock);
+
+    let lock = LockVaultResult {
+        locked: true,
+        envelope_status: EnvelopeStatus::Locked,
+        zeroized: true,
+    };
+    assert_roundtrip(&lock);
+
+    let security = VaultSecurityStatus {
+        contract_version: contract_version(),
+        schema_version: LATEST_SCHEMA_VERSION,
+        sqlcipher_version: "4.6.0 community".to_string(),
+        sqlite_version: "3.46.0".to_string(),
+        cipher_integrity: true,
+        hot_store: "messagepack+zstd+xchacha20poly1305".to_string(),
+        cold_store: "sha256+zstd+xchacha20poly1305".to_string(),
+        locked: false,
+        dev_mode: false,
+        sqlcipher_wal: true,
+        envelope_version: Some(1),
+        argon2_params: Some(argon2_params),
+        outbound_connections: 0,
+        envelope_status: EnvelopeStatus::Unlocked,
+        csp_connect_src: "none".to_string(),
+        network_policy: "zero_outbound".to_string(),
+    };
+    assert_roundtrip(&security);
+
+    for code in [
+        IpcErrorCode::NotImplemented,
+        IpcErrorCode::InvalidArgument,
+        IpcErrorCode::NotFound,
+        IpcErrorCode::Conflict,
+        IpcErrorCode::CryptoLocked,
+        IpcErrorCode::RateLimited,
+        IpcErrorCode::ValidationFailed,
+        IpcErrorCode::Storage,
+        IpcErrorCode::StorageError,
+        IpcErrorCode::Forbidden,
+        IpcErrorCode::Internal,
+    ] {
+        assert_roundtrip(&code);
+    }
+}
+
+#[test]
+fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
+    const SQL_0002: &str = include_str!("storage/migrations/0002_staging.sql");
+    assert!(SQL_0002.contains("CREATE TABLE staging_proposals"));
+    assert!(SQL_0002.contains("CREATE TABLE usage_event_kinds"));
+    assert!(SQL_0002.contains("ALTER TABLE usage_events ADD COLUMN kind"));
+    for kind in [
+        "usage",
+        "copy",
+        "private_copy",
+        "reveal",
+        "ssh_sign",
+        "totp_copy",
+        "otp_copy",
+        "field_restore",
+        "export",
+        "audit",
+        "system",
+    ] {
+        assert!(
+            SQL_0002.contains(&format!("('{kind}',")),
+            "0002 迁移缺少 usage_event_kinds 种子 {kind}"
+        );
+    }
+    assert_eq!(LATEST_SCHEMA_VERSION, 2);
+
+    let dir = std::env::temp_dir().join(format!(
+        "anchor-vault-contract-v2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.db");
+    let key = [9u8; crate::core::crypto::KEY_LEN];
+    {
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'staging_proposals';",
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'usage_event_kinds';",
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM usage_event_kinds;").unwrap(),
+            11
+        );
+
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+             VALUES ('ent_contract_email', 'email', 'Contract Email', 'normal', '{}', 1760000000000, 1760000000000);",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('stage_sql_001', 'parser', 'agent', NULL, 'create', '{\"display_name\":\"Acme\"}', '{}', 'pending', 1760000000000);",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO usage_events (id, action, target_entity_id, context, occurred_at) \
+             VALUES ('use_default_kind', 'reveal', 'ent_contract_email', 'vault', 1760000000000);",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO usage_events (id, action, target_entity_id, context, occurred_at, kind) \
+             VALUES ('use_explicit_kind', 'totp_copy', 'ent_contract_email', 'vault', 1760000000001, 'totp_copy');",
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM staging_proposals;").unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_text("SELECT kind FROM usage_events WHERE id = 'use_default_kind';")
+                .unwrap(),
+            "usage"
+        );
+        assert_eq!(
+            db.query_text("SELECT kind FROM usage_events WHERE id = 'use_explicit_kind';")
+                .unwrap(),
+            "totp_copy"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
