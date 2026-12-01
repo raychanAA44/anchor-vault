@@ -17,98 +17,140 @@
 `D:\Obsidian\程序开发\moneymoney\02_data_model_fields.md`（CH-02）。
 Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-tauri/src/ipc.rs`。
 
-## 1. 文件与七张本地真相表
+## 1. 文件、7 张 CH-02 基础真相域表与独立暂存闸表
 
-| # | 真相表 | JSON Schema | 说明 |
+### 1.1 7 张 CH-02 基础真相域表（`0001_ch02.sql`）
+
+| # | 真相域表 | JSON Schema | 说明 |
 | :--- | :--- | :--- | :--- |
-| 1 | `entities & edges` | `entities.schema.json` | 全量实体、多对多关联边、用户隔离分组 |
+| 1 | `entities & edges` | `entities.schema.json` | 全量实体、多对多关联边、用户隔离分组（含 `groups` / `entity_groups` / `entities_fts`） |
 | 2 | `mail_messages` | `mail_messages.schema.json` | 邮件元数据；原始 EML / 正文 / 附件仅冷块指针 |
 | 3 | `ip_snapshots` | `ip_snapshots.schema.json` | 不可变 IP 快照、`/24` 网段、ASN、风险分 |
 | 4 | `usage_events` | `usage_events.schema.json` | 复制 / 显露 / 签名 / 验证码直拷事件流 |
 | 5 | `field_history` | `field_history.schema.json` | 字段旧值压栈，支持复制与一键恢复 |
 | 6 | `appeal_logs` | `appeal_logs.schema.json` | 申诉时间轴 + 本地敏感审计事件 |
 | 7 | `registration_drafts` | `registration_drafts.schema.json` | 6 类勾选、三源状态、`[临时]` 资产、回执草稿 |
-| 8 | `staging_proposals` | `staging_proposals.schema.json` | AI 零信任写入闸：解析器 / IMAP / MCP / IDE / 导入提案，人工审核后事务合库 |
+
+### 1.2 独立 AI 零信任暂存闸表与事件分类元数据表（由 `0002_staging.sql` 引入）
+
+| 表名 | JSON Schema | 说明 |
+| :--- | :--- | :--- |
+| `staging_proposals` | `staging_proposals.schema.json` | 独立 AI 零信任暂存闸表：解析器 / IMAP / MCP / IDE / 导入提案，人工审核（全量或按项）后事务合库 |
+| `usage_event_kinds` | `usage_events.schema.json` | `usage_events.kind` 语义分类元数据表（11 行种子，对齐 `UsageKind` 枚举） |
 
 全品类专属字段（身份 / 地址簿 / 银行卡 / 手机 / 邮箱 / 代理节点 / 浏览器容器 / 平台账号 / 云账号 / SSH 密钥）
-集中在 `field_catalog.schema.json`，由 `entities.schema.json` 的 `if/then` 按 `entity_type` 绑定。
+集中在 `field_catalog.schema.json`，由 `entities.schema.json` 与 `staging_proposals.schema.json` 的 `if/then` 按 `entity_type` 绑定。
 
-`usage_events.kind` 是取用事件的语义细分（`usage` / `copy` / `private_copy` / `reveal` / `ssh_sign` /
-`totp_copy` / `otp_copy` / `field_restore` / `export` / `audit` / `system`），11 类元数据由
-`usage_event_kinds` 表统一登记（kind、category、description），不得在代码中散落硬编码分类。
+### 1.3 `usage_events.action` 与 `usage_events.kind` 语义分工及 v1 兼容
+
+- **`action`（`UsageAction`，12 枚举）**：保留 `0001_ch02.sql` 冻结的底层交互原语约束（`private_copy` / `reveal` / `ssh_sign` / `totp_copy` / `password_copy` / `card_pan_copy` / `cvv_copy` / `address_copy` / `phone_copy` / `email_copy` / `field_restore` / `export`）。
+- **`kind`（`UsageKind`，11 枚举）**：v2 新增语义细分列，与 `usage_event_kinds` 元数据表 1:1 对齐（`usage` / `copy` / `private_copy` / `reveal` / `ssh_sign` / `totp_copy` / `otp_copy` / `field_restore` / `export` / `audit` / `system`）。
+- **v1 历史记录兼容与双向映射**：
+  - 由 v1 升级至 v2 的历史行，由 `0002_staging.sql` `DEFAULT 'usage'` 自动落为 `kind = 'usage'`；缺省 `kind` 的旧版 JSON 在反序列化时同样归入 `UsageKind::Usage`（`'usage'`）。
+  - `UsageKind::from_action(action)` 提供 `action → kind` 标准归类；写入仅含 v2 `kind`（如 `otp_copy` / `audit` / `system`）的事件时，通过 `UsageKind::compat_action()` 映射为兼容 `action`（如 `otp_copy → private_copy`、`audit/system → export`）以满足冻结的 v1 列约束并完整保留 `kind` 语义。
 
 ## 2. 不可违背的契约规则
 
-1. **敏感原文零入表**：密码、完整卡号、CVV、私钥、TOTP Secret、OAuth Token、邮箱原文/验证码/附件正文
-   一律只以 `SecretRef.cold_blob_id` 或 `ColdBlobRef.blob_id` 进入关系表与 IPC DTO。
+1. **敏感原文零入表与提案冷块白名单**：密码、完整卡号、CVV、私钥、TOTP Secret、OAuth Token、邮箱原文/验证码/附件正文
+   一律只以 `SecretRef` 或 `ColdBlobRef` 进入关系表、`staging_proposals.payload_json` 与 IPC DTO。`StagingPayload` 仅开放 `ColdBlobPointerField`（21 个指针白名单）与 `AllowedMetadataFieldPath`（非密元数据路径白名单），Schema 与 Rust `#[serde(deny_unknown_fields)]` 双重阻断明文密料字段。
 2. **随卡账单单一事实源**：`CardAttributes.billing_address_id` 必填，指向 `address` 实体；
    历史注册地址使用不可变 `AddressSnapshot`，不得随地址簿更新而回写。
 3. **多对多不落数组**：账号↔银行卡/邮箱/手机/地址等关系一律由 `edges` 表达；
    `bound_*_ids` 仅用于 IP 快照等不可变事件的事实固化，不作为第二写入口。
 4. **聚合字段不存储**：身份名下资产、卡包、30 日取用频次、关联度数由图谱/事件实时推导。
-5. **主键由后端签发**：前端不得自行生成 `EntityId`；所有写入必须经 `Staging Inbox` 人工确认。
+5. **主键由后端签发**：前端不得自行生成 `EntityId`；所有自动/外部写入必须经 `staging_proposals` 人工确认。
 6. **风险传导只写权重**：`risk_propagation` 的源实体状态必须是 `banned` / `risk_hold`。
+7. **暂存提案并发锁与审计约束**：
+   - `staging_proposals` 携带 `expected_target_revision`（`update` / `merge` / `archive` 且指定 `target_entity_id` 时 SQL 与 Schema 强制非空），`ResolveStagingRequest` 传入 `selection` 与 `expected_target_revision`，防止审批期间目标实体被并发改写后静默覆盖；
+   - SQL 级硬约束保证 `payload_json` / `diff_summary_json` 非空且为合法 JSON 对象（`json_valid` + `json_type = 'object'`），且 `pending` 态 `resolved_at`/`resolved_by` 必为空、`approved`/`rejected` 态必双非空；
+   - 支持部分批准（`ResolveStagingResponse.remaining_items > 0` 时保留残余待审项并维持 `pending` 状态，待全部项审批完毕才置 `approved` 并清零 `remaining_items`）。
 
 ## 3. 版本与迁移
 
 - JSON 契约版本：`schema_version = "ch02.1"`（字符串，出现在每份文档顶层）。
 - SQLCipher 迁移版本：整数，存于 `_meta.schema_version`；两者独立。
-- `schema_version = 1`：`src-tauri/src/core/storage/migrations/0001_ch02.sql`（七张本地真相表，已冻结不可改）。
-- `schema_version = 2`：`src-tauri/src/core/storage/migrations/0002_staging.sql` 增量新增
-  `staging_proposals`（含 3 条索引）、`usage_events.kind` 语义列与 `usage_event_kinds` 元数据表（11 行种子）。
-  迁移由 `sqlcipher/migrations.rs` 的 `LATEST_SCHEMA_VERSION = 2` 顺序执行，单事务失败整体回滚。
+- `schema_version = 1`：`src-tauri/src/core/storage/migrations/0001_ch02.sql`（7 张 CH-02 基础真相域表，已冻结不可改）。
+- `schema_version = 2`：`src-tauri/src/core/storage/migrations/0002_staging.sql` 增量引入
+  独立暂存闸表 `staging_proposals`（含 3 条索引与 JSON/审计/版本锚点硬约束）、`usage_events.kind` 语义列与 `usage_event_kinds` 元数据表（11 行种子）。
+  `sqlcipher/migrations.rs` 先获取 `BEGIN IMMEDIATE` SQLite 写锁再读取 `_meta.schema_version`，所有待执行迁移的 DDL 与版本写入在单事务内原子提交，任一失败整体回滚。
 - 任何字段增删必须先改本目录，再改 Rust 镜像与 SQL 迁移；禁止跨端私自加字段。
 
 ## 4. 校验方式
 
-`cargo test` 中的 `contract_tests` 会：
+`cargo test` 中的 `contract_tests` 与 `migrations::tests` 会：
 
 1. 解析本目录全部 JSON Schema（Draft 2020-12）；
-2. 校验 Rust 样例序列化结果 100% 通过对应 Schema（含 `staging_proposals.schema.json`）；
-3. 校验七张表名 / 关键列在 SQL 迁移中存在；
+2. 校验 Rust 样例序列化结果 100% 通过对应 Schema（含 `staging_proposals.schema.json`、`usage_events.schema.json` 与明文密料拒绝反例）；
+3. 校验 7 张 CH-02 基础真相域表 + `staging_proposals` / `usage_event_kinds` 关键列与 CHECK 约束在 SQL 迁移中存在；
 4. 校验 `entity_type` 与 `attributes.kind` 一致；
-5. 真实打开加密 SQLCipher 并执行 `initialize()`，断言 `schema_version = 2`、`staging_proposals` /
-   `usage_event_kinds` 存在，且 `usage_events` 默认与显式 `kind` 写入均成功。
+5. 真实打开加密 SQLCipher 执行带数据 `v1 → v2` 升级、重开幂等跳过、双连接并发竞争初始化与失败事务原子回滚；
+6. 校验 P1A + P1B 全量线协议 JSON 样例与脱敏 `Debug` / `ZeroizeOnDrop` / 统一错误码规则。
 
 前端仅消费 IPC DTO，不直接读取本目录之外的数据库文件。
 
-## 5. CH-02 IPC 命令（Phase 1 基线）
+## 5. CH-02 IPC 线协议与错误码规范
 
-| 命令 | 状态 | 说明 |
-| :--- | :--- | :--- |
-| `vault_initialize_database` | 已实现 | 惰性打开 SQLCipher 并执行迁移 |
-| `vault_security_status` | 已实现 | 返回 cipher/SQLite 版本、完整性、热/冷存储算法 |
-| `vault_address_fingerprint` | 已实现 | CH-16 地址指纹 v1 |
-| `vault_list_entities` | 签名冻结 | 实体分页查询（未接 SQL） |
-| `vault_get_entity` | 签名冻结 | 实体详情 + 邻边 + 风险 |
-| `vault_query_edges` | 签名冻结 | N 跳邻域 |
-| `vault_list_mail_messages` | 签名冻结 | 邮件元数据分页 |
-| `vault_list_ip_snapshots` | 签名冻结 | IP 快照分页 |
-| `vault_list_usage_events` | 签名冻结 | 取用事件分页 |
-| `vault_list_field_history` | 签名冻结 | 字段历史分页 |
-| `vault_list_appeal_logs` | 签名冻结 | 申诉/审计日志分页 |
-| `vault_list_registration_drafts` | 签名冻结 | 注册草稿分页 |
-| `vault_get_registration_draft` | 签名冻结 | 草稿详情 |
-| `vault_get_overview_snapshot` | 签名冻结 | 总览聚合 |
-| `vault_get_mail_hub_snapshot` | 签名冻结 | 邮箱中枢聚合 |
+### 5.1 统一错误结构与存储线码迁移规则
 
-所有命令参数/返回值定义在 `src-tauri/src/ipc.rs`；查询命令当前明确返回
-`IpcErrorCode::NotImplemented`，不得用假空数组冒充已接通。
+所有 CH-02 命令失败统一返回 `IpcError { code: IpcErrorCode, message: String, detail?: String }`：
 
-### 5.1 S0-CONTRACT DTO 冻结（P1A / P1B）
+- **规范线码枚举（10 项，`snake_case`）**：`not_implemented`、`invalid_argument`、`not_found`、`conflict`、`crypto_locked`、`rate_limited`、`validation_failed`、`storage`、`forbidden`、`internal`。
+- **存储错误线码统一声明（`storage_error` → `storage`）**：
+  - 本契约已移除冗余枚举项 `IpcErrorCode::StorageError`，**唯一规范存储错误线码为 `"storage"`（`IpcErrorCode::Storage`）**；
+  - `IpcErrorCode::Storage` 保留 `#[serde(alias = "storage_error")]` 仅用于向后兼容反序列化历史旧报文（输入 `"storage_error"` 归一为 `Storage`，序列化输出永远为 `"storage"`）；
+  - 前后端代码及测试**禁止**再主动发射或分支判断 `"storage_error"`，一律以 `"storage"` 为唯一判据。
 
-`src-tauri/src/ipc.rs` 已冻结后续切片依赖的全部写入、暂存、风险、图谱与信封 DTO：
+### 5.2 完整命令映射总表（Baseline + P1A + P1B）
 
-- **P1A 写入 / 暂存 / 风险 / 图谱**：`UpsertEntityRequest`、`DeleteEntityRequest/Response`、
-  `RestoreEntityRequest`、`UpsertEdgeRequest`、`DeleteEdgeRequest`、`RebindEdgeRequest/Response`、
-  `RollbackFieldRequest/Response`、`SaveRegistrationDraftRequest`、`CommitRegistrationRequest/Response`、
-  `StagingSource/Action/Status`、`StagingProposal`、`ListStagingQuery`、`ResolveStagingAction/Request/Response`、
-  `RiskSeverityTier`、`RiskPropagationReport`、`PreflightScoreRequest/Response`、`PreflightCandidateScore`、
-  `GraphNodeRiskState`、`GraphProjectionNode/Edge/Group/Response`。
-- **P1B 信封 / 锁屏 / 安全状态**：`EnvelopeStatus`、`Argon2Params`、`PassphraseStrengthLevel/Report`、
-  `RecoverySlot`、`ForgeMasterKeyRequest`、`UnlockVaultRequest/Result`、`LockVaultResult`、
-  `VaultSecurityStatus`（`dev_key_mode` 已被 `dev_mode` 取代）。
-- 含口令的请求结构体使用自定义 `Debug` 脱敏，并在 `Drop` 中调用 `zeroize::Zeroize` 清零。
-- `IpcErrorCode` 新增 `RateLimited` / `ValidationFailed` / `Storage`，并提供
-  `crypto_locked` / `rate_limited` / `validation_failed` / `conflict` / `not_found` 构造器。
+> 调用参数列明 Tauri `invoke(cmd, args)` 顶层 JSON 键名；`-` 表示空参数 `{}`（或省略）。
 
+#### A. Phase 0 基线命令（已注册于 `commands_ch02.rs`）
+
+| 命令名称 | 阶段 | 状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vault_initialize_database` | P0 | 已实现 | `-` | `DatabaseInitResult` | `storage` |
+| `vault_security_status` | P0/P1B | 已实现（P1B 补齐锁态无开库） | `-` | `VaultSecurityStatus`（`cipher_integrity: Option<bool>`） | `storage` |
+| `vault_address_fingerprint` | P0 | 已实现 | `request: AddressFingerprintRequest` | `AddressFingerprintResponse` | `invalid_argument` |
+| `vault_list_entities` | P0/P1A | 签名冻结 | `query: EntityQuery` | `Page<EntitySummary>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_get_entity` | P0/P1A | 签名冻结 | `entity_id: String` | `EntityDetail` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `storage`） |
+| `vault_query_edges` | P0/P1A | 签名冻结 | `query: EdgeQuery` | `EdgeNeighborhood` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `invalid_argument`, `storage`） |
+| `vault_list_mail_messages` | P0/P1A | 签名冻结 | `query: MailMessageQuery` | `Page<MailMessage>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_list_ip_snapshots` | P0/P1A | 签名冻结 | `query: IpSnapshotQuery` | `Page<IpSnapshot>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_list_usage_events` | P0/P1A | 签名冻结 | `query: UsageEventQuery`（含 `kind`） | `Page<UsageEvent>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_list_field_history` | P0/P1A | 签名冻结 | `query: FieldHistoryQuery` | `Page<FieldHistoryEntry>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_list_appeal_logs` | P0/P1A | 签名冻结 | `query: AppealLogQuery` | `Page<AppealLog>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_list_registration_drafts` | P0/P1A | 签名冻结 | `query: RegistrationDraftQuery` | `Page<RegistrationDraft>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
+| `vault_get_registration_draft` | P0/P1A | 签名冻结 | `draft_id: String` | `RegistrationDraft` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `storage`） |
+| `vault_get_overview_snapshot` | P0/P1A | 签名冻结 | `-` | `OverviewSnapshot` | `not_implemented`（P1A: `crypto_locked`, `storage`） |
+| `vault_get_mail_hub_snapshot` | P0/P2A | 签名冻结 | `-` | `MailHubSnapshot` | `not_implemented`（P2A: `crypto_locked`, `storage`） |
+
+#### B. P1A 写入 / 暂存 / 风险 / 图谱命令（DTO 已于 `ipc.rs` 冻结）
+
+| 命令名称 | 阶段 | 契约状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vault_upsert_entity` | P1A | DTO 冻结 | `request: UpsertEntityRequest` | `Entity` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_delete_entity` | P1A | DTO 冻结（替换 V0.1） | `request: DeleteEntityRequest` | `DeleteEntityResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
+| `vault_restore_entity` | P1A | DTO 冻结 | `request: RestoreEntityRequest` | `Entity` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
+| `vault_upsert_edge` | P1A | DTO 冻结（替换 V0.1） | `request: UpsertEdgeRequest` | `Edge` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_delete_edge` | P1A | DTO 冻结 | `request: DeleteEdgeRequest` | `DeleteEdgeResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_rebind_edge` | P1A | DTO 冻结 | `request: RebindEdgeRequest` | `RebindEdgeResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
+| `vault_rollback_field` | P1A | DTO 冻结 | `request: RollbackFieldRequest` | `RollbackFieldResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
+| `vault_save_registration_draft` | P1A | DTO 冻结 | `request: SaveRegistrationDraftRequest` | `RegistrationDraft` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `storage` |
+| `vault_commit_registration` | P1A | DTO 冻结 | `request: CommitRegistrationRequest` | `CommitRegistrationResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_list_staging_proposals` | P1A | DTO 冻结 | `query: ListStagingQuery` | `Page<StagingProposal>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_resolve_staging_proposal` | P1A | DTO 冻结 | `request: ResolveStagingRequest` | `ResolveStagingResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_get_risk_propagation` | P1A | DTO 冻结 | `entity_id: String` | `RiskPropagationReport` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_preflight_score` | P1A | DTO 冻结 | `request: PreflightScoreRequest` | `PreflightScoreResponse` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_graph_projection` | P1A | DTO 冻结 | `-` | `GraphProjectionResponse` | `crypto_locked`, `storage` |
+
+#### C. P1B 信封 / 口令强度 / 锁屏命令（DTO 已于 `ipc.rs` 冻结）
+
+| 命令名称 | 阶段 | 契约状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vault_probe_envelope` | P1B | DTO 冻结（无开库探测） | `-` | `VaultEnvelopeProbeResponse` | `storage`, `internal` |
+| `vault_check_passphrase_strength` | P1B | DTO 冻结（`ZeroizeOnDrop`） | `request: CheckPassphraseStrengthRequest` | `CheckPassphraseStrengthResponse` | `invalid_argument` |
+| `vault_forge_master_key` | P1B | DTO 冻结（`ZeroizeOnDrop`） | `request: ForgeMasterKeyRequest` | `ForgeMasterKeyResponse` | `invalid_argument`, `validation_failed`, `conflict`, `storage`, `internal` |
+| `vault_unlock` | P1B | DTO 冻结（`ZeroizeOnDrop`） | `request: UnlockVaultRequest` | `UnlockVaultResult` | `rate_limited`, `invalid_argument`, `crypto_locked`, `storage` |
+| `vault_lock` | P1B | DTO 冻结 | `-` | `LockVaultResult` | `storage`, `internal` |
+
+> 含口令或恢复短语的 DTO（`ForgeMasterKeyRequest`、`ForgeMasterKeyResponse`、`CheckPassphraseStrengthRequest`、`UnlockVaultRequest`）一律直接 `#[derive(Zeroize, ZeroizeOnDrop)]`，并配备脱敏 `Debug` 永不打印明文密料。

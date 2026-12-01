@@ -15,24 +15,30 @@ use crate::core::entities::{
     contract_version, Actor, AddressAttributes, AddressSnapshot, AppealLog, AppealLogType,
     AppealStatus, AppealTimelineEntry, AssetType, AuditChannel, BrowserContainerAttributes,
     CardAttributes, CardBrand, CardStatus, Checklist, CloudAccountAttributes, CloudApiExportFormat,
-    ContainerKind, DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes,
-    EmailLoginMethod, EntitiesDocument, Entity, EntityAttributes, FingerprintAlgo, FormMode, Group,
-    EntityType, IdentityAttributes, IpSnapshot, IpSource, LineType, MailChannel, MailEventClass,
-    MailLinkStatus, MailMessage, MailProtocol, Money, NetworkType, PasswordMode, PhoneAttributes,
-    PlatformAccountAttributes, PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol, ProxyStatus,
-    Receipt, RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, SecurityQuestion, ServerEntry,
-    ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType, Subscription, SubscriptionCycle,
-    TableDocument, TempAsset, UsageAction, UsageContext, UsageEvent,
+    ColdBlobRef, ContainerKind, DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation,
+    EmailAttributes, EmailLoginMethod, EntitiesDocument, Entity, EntityAttributes, EntityType,
+    FingerprintAlgo, FormMode, Group, IdentityAttributes, IpSnapshot, IpSource, LineType,
+    MailChannel, MailEventClass, MailLinkStatus, MailMessage, MailProtocol, Money, NetworkType,
+    PasswordMode, PhoneAttributes, PlatformAccountAttributes, PlatformLoginMethod,
+    ProxyNodeAttributes, ProxyProtocol, ProxyStatus, Receipt, RegistrationDraft, RiskPropagation,
+    RiskStatus, RiskTier, SecretKind, SecretRef, SecurityQuestion, ServerEntry, ServiceType,
+    SshAlgorithm, SshKeyAttributes, SubjectType, Subscription, SubscriptionCycle, TableDocument,
+    TempAsset, UsageAction, UsageContext, UsageEvent, UsageKind,
 };
 use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
 use crate::ipc::{
-    Argon2Params, CommitRegistrationRequest, DeleteEntityRequest, EnvelopeStatus,
-    ForgeMasterKeyRequest, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
-    GraphProjectionNode, GraphProjectionResponse, IpcErrorCode, LockVaultResult,
-    PassphraseStrengthLevel, PassphraseStrengthReport, PreflightCandidateScore,
-    PreflightScoreResponse, RebindEdgeRequest, RecoverySlot, RiskSeverityTier, StagingAction,
-    StagingProposal, StagingSource, StagingStatus, UnlockVaultResult, UpsertEntityRequest,
-    VaultSecurityStatus,
+    AllowedMetadataFieldPath, Argon2Params, CheckPassphraseStrengthRequest,
+    CheckPassphraseStrengthResponse, ColdBlobPointerField, CommitRegistrationRequest,
+    DeleteEdgeResponse, DeleteEntityRequest, EnvelopeStatus, ForgeMasterKeyRequest,
+    ForgeMasterKeyResponse, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
+    GraphProjectionNode, GraphProjectionResponse, IpcError, IpcErrorCode, LockVaultResult,
+    MetadataPatchValue, PassphraseStrengthLevel, PassphraseStrengthReport, PreflightCandidateScore,
+    PreflightScoreResponse, RebindEdgeRequest, RecoverySlot, ResolveStagingAction,
+    ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier, StagingAction,
+    StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
+    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
+    StagingStatus, UnlockVaultRequest, UnlockVaultResult, UpsertEntityRequest, UsageEventQuery,
+    VaultEnvelopeProbeResponse, VaultSecurityStatus,
 };
 
 const SCHEMA_FILES: &[&str] = &[
@@ -115,6 +121,43 @@ fn assert_valid(schema_file: &str, instance: &Value) {
         "{schema_file} 校验失败（{} 条）:\n{}\n实例:\n{}",
         errors.len(),
         errors.join("\n"),
+        serde_json::to_string_pretty(instance).unwrap()
+    );
+}
+
+fn validate_def(schema_file: &str, def_name: &str, instance: &Value) -> Vec<String> {
+    let schemas = load_schemas();
+    let wrapper = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("{}#/$defs/{}", schema_id(schema_file), def_name)
+    });
+    let validator = jsonschema::options()
+        .with_retriever(InMemoryRetriever { schemas })
+        .build(&wrapper)
+        .unwrap_or_else(|err| panic!("构建 {schema_file}#/$defs/{def_name} 校验器失败: {err}"));
+
+    validator
+        .iter_errors(instance)
+        .map(|err| format!("{} at {}", err, err.instance_path()))
+        .collect()
+}
+
+fn assert_def_valid(schema_file: &str, def_name: &str, instance: &Value) {
+    let errors = validate_def(schema_file, def_name, instance);
+    assert!(
+        errors.is_empty(),
+        "{schema_file}#/$defs/{def_name} 校验失败（{} 条）:\n{}\n实例:\n{}",
+        errors.len(),
+        errors.join("\n"),
+        serde_json::to_string_pretty(instance).unwrap()
+    );
+}
+
+fn assert_def_invalid(schema_file: &str, def_name: &str, instance: &Value, reason: &str) {
+    let errors = validate_def(schema_file, def_name, instance);
+    assert!(
+        !errors.is_empty(),
+        "{schema_file}#/$defs/{def_name} 应拒绝非法样例（{reason}），却通过了:\n{}",
         serde_json::to_string_pretty(instance).unwrap()
     );
 }
@@ -521,6 +564,7 @@ fn all_seven_truth_tables_match_schema() {
     let usage = UsageEvent {
         id: "use_001".to_string(),
         action: UsageAction::TotpCopy,
+        kind: UsageKind::TotpCopy,
         target_entity_id: "ent_platform_acme".to_string(),
         target_field: Some("attributes.totp_secret_ref".to_string()),
         platform_id: Some("ent_platform_acme".to_string()),
@@ -734,23 +778,344 @@ where
 }
 
 #[test]
+fn usage_event_kind_roundtrip_and_v1_compat_match_schema() {
+    let ts = 1_760_000_000_000i64;
+    let all_kinds = [
+        UsageKind::Usage,
+        UsageKind::Copy,
+        UsageKind::PrivateCopy,
+        UsageKind::Reveal,
+        UsageKind::SshSign,
+        UsageKind::TotpCopy,
+        UsageKind::OtpCopy,
+        UsageKind::FieldRestore,
+        UsageKind::Export,
+        UsageKind::Audit,
+        UsageKind::System,
+    ];
+
+    for (idx, kind) in all_kinds.iter().enumerate() {
+        let event = UsageEvent {
+            id: format!("use_kind_{idx}"),
+            action: kind.compat_action(),
+            kind: *kind,
+            target_entity_id: "ent_platform_acme".to_string(),
+            target_field: Some("attributes.verification_code_ref".to_string()),
+            platform_id: Some("ent_platform_acme".to_string()),
+            group_id: Some("grp_primary".to_string()),
+            context: UsageContext::MailHub,
+            occurred_at: ts + idx as i64,
+            session_id: None,
+            detail: Some("otp_copy / semantic kind check".to_string()),
+        };
+        assert_roundtrip(&event);
+        assert_valid(
+            "usage_events.schema.json",
+            &serde_json::to_value(TableDocument::new(vec![event])).unwrap(),
+        );
+    }
+
+    // 显式校验 action -> kind 与 v1 缺省 JSON（不含 kind 字段）默认落入 'usage'。
+    assert_eq!(UsageKind::from_action(UsageAction::PasswordCopy), UsageKind::PrivateCopy);
+    assert_eq!(UsageKind::from_action(UsageAction::EmailCopy), UsageKind::Copy);
+    assert_eq!(UsageKind::from_action(UsageAction::TotpCopy), UsageKind::TotpCopy);
+
+    let legacy_v1_doc = serde_json::json!({
+        "schema_version": "ch02.1",
+        "items": [{
+            "id": "use_legacy_v1",
+            "action": "reveal",
+            "target_entity_id": "ent_platform_acme",
+            "context": "vault",
+            "occurred_at": ts
+        }]
+    });
+    assert_valid("usage_events.schema.json", &legacy_v1_doc);
+    let parsed_doc: TableDocument<UsageEvent> = serde_json::from_value(legacy_v1_doc).unwrap();
+    assert_eq!(parsed_doc.items[0].kind, UsageKind::Usage);
+
+    // 非法 kind 必须被 Schema 拒绝。
+    let invalid_kind = serde_json::json!({
+        "id": "use_bad_kind",
+        "action": "private_copy",
+        "kind": "plaintext_dump",
+        "target_entity_id": "ent_platform_acme",
+        "context": "vault",
+        "occurred_at": ts
+    });
+    assert_def_invalid(
+        "usage_events.schema.json",
+        "UsageEvent",
+        &invalid_kind,
+        "未知 usage kind 必须被拒绝",
+    );
+
+    let query = UsageEventQuery {
+        target_entity_id: Some("ent_platform_acme".to_string()),
+        action: Some(UsageAction::PrivateCopy),
+        kind: Some(UsageKind::OtpCopy),
+        context: Some(UsageContext::MailHub),
+        from: Some(ts),
+        to: Some(ts + 60_000),
+        page: Default::default(),
+    };
+    assert_roundtrip(&query);
+}
+
+#[test]
 fn staging_proposals_match_schema() {
-    let proposal = StagingProposal {
+    let ts = 1_760_000_000_000i64;
+    let blob_id = "c".repeat(64);
+
+    let pending_proposal = StagingProposal {
         id: "stage_proposal_001".to_string(),
         source: StagingSource::Parser,
         actor: Actor::Agent,
         target_entity_id: Some("ent_platform_acme".to_string()),
+        expected_target_revision: Some("rev_1760000000000".to_string()),
         action: StagingAction::Update,
-        payload_json: "{\"display_name\":\"Acme\"}".to_string(),
-        diff_summary_json: "{\"fields\":1}".to_string(),
+        payload: StagingPayload {
+            entity_items: vec![StagingEntityItem {
+                item_id: "item_ent_001".to_string(),
+                action: StagingAction::Update,
+                target_entity_id: Some("ent_platform_acme".to_string()),
+                expected_target_revision: Some("rev_1760000000000".to_string()),
+                entity_type: EntityType::PlatformAccount,
+                display_name: Some("Acme Cloud".to_string()),
+                region_code: Some("US".to_string()),
+                group_ids: vec!["grp_primary".to_string()],
+                status: Some(RiskStatus::Normal),
+                tags: vec!["cloud".to_string()],
+                attributes: None,
+                field_patches: vec![StagingFieldPatch {
+                    field_path: AllowedMetadataFieldPath::AttributesLoginUrl,
+                    op: StagingFieldPatchOp::Set,
+                    value: Some(MetadataPatchValue::Text(
+                        "https://console.example.com/login".to_string(),
+                    )),
+                }],
+                cold_blob_refs: vec![
+                    StagingColdBlobSlot {
+                        pointer_field: ColdBlobPointerField::PasswordRef,
+                        secret_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: blob_id.clone(),
+                            hint: Some("A••••9".to_string()),
+                        }),
+                        cold_blob_ref: None,
+                    },
+                    StagingColdBlobSlot {
+                        pointer_field: ColdBlobPointerField::RawEmlRef,
+                        secret_ref: None,
+                        cold_blob_ref: Some(ColdBlobRef {
+                            blob_id: blob_id.clone(),
+                            byte_len: 1024,
+                            mime: Some("message/rfc822".to_string()),
+                            created_at: ts,
+                        }),
+                    },
+                ],
+            }],
+            edge_items: vec![StagingEdgeItem {
+                item_id: "item_edge_001".to_string(),
+                action: StagingAction::Create,
+                target_edge_id: None,
+                from_entity_id: "ent_email_primary".to_string(),
+                to_entity_id: "ent_platform_acme".to_string(),
+                relation: EdgeRelation::RegisteredWith,
+                group_id: Some("grp_primary".to_string()),
+                metadata: Some(EdgeMetadata {
+                    registration_at: Some(ts),
+                    note: Some("parsed signup link".to_string()),
+                    weight: Some(1.0),
+                    source: Some(crate::core::entities::SourceTag::Assistant),
+                }),
+            }],
+            note: Some("parsed welcome mail".to_string()),
+        },
+        diff_summary: StagingDiffSummary {
+            total_items: 2,
+            entity_creates: Some(0),
+            entity_updates: Some(1),
+            entity_merges: Some(0),
+            entity_archives: Some(0),
+            edge_changes: Some(1),
+            changed_fields: vec!["attributes.login_url".to_string(), "password_ref".to_string()],
+            cold_blob_pointer_count: Some(1),
+            summary_text: Some("Update Acme login URL + password cold pointer + edge".to_string()),
+            warnings: vec![],
+        },
         status: StagingStatus::Pending,
-        created_at: 1_760_000_000_000,
+        created_at: ts,
         resolved_at: None,
         resolved_by: None,
     };
+    assert_roundtrip(&pending_proposal);
     assert_valid(
         "staging_proposals.schema.json",
-        &serde_json::to_value(TableDocument::new(vec![proposal])).unwrap(),
+        &serde_json::to_value(TableDocument::new(vec![pending_proposal.clone()])).unwrap(),
+    );
+
+    let approved_proposal = StagingProposal {
+        status: StagingStatus::Approved,
+        resolved_at: Some(ts + 5_000),
+        resolved_by: Some("human:primary".to_string()),
+        ..pending_proposal.clone()
+    };
+    assert_valid(
+        "staging_proposals.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![approved_proposal.clone()])).unwrap(),
+    );
+
+    let resolve_req = ResolveStagingRequest {
+        proposal_id: "stage_proposal_001".to_string(),
+        action: ResolveStagingAction::Approve,
+        selection: Some(StagingSelection {
+            entity_item_ids: vec!["item_ent_001".to_string()],
+            edge_item_ids: vec![],
+        }),
+        expected_target_revision: Some("rev_1760000000000".to_string()),
+        resolved_by: Some("human:primary".to_string()),
+        note: Some("partial approve entity first".to_string()),
+    };
+    assert_roundtrip(&resolve_req);
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "ResolveStagingRequest",
+        &serde_json::to_value(&resolve_req).unwrap(),
+    );
+
+    let resolve_res = ResolveStagingResponse {
+        proposal: pending_proposal,
+        applied_entity_ids: vec!["ent_platform_acme".to_string()],
+        applied_edge_ids: vec![],
+        remaining_items: 1,
+    };
+    assert_roundtrip(&resolve_res);
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "ResolveStagingResponse",
+        &serde_json::to_value(&resolve_res).unwrap(),
+    );
+
+    // 反例校验：pending 态不得带 resolved_at；approved 态必须带 resolved_at & resolved_by；
+    // update+target 缺 expected_target_revision 必拒；明文密料与非白名单字段必拒。
+    let pending_with_resolved = serde_json::json!({
+        "id": "stage_bad_1",
+        "source": "mcp",
+        "actor": "agent",
+        "action": "create",
+        "payload": {
+            "entity_items": [{
+                "item_id": "item_1",
+                "action": "create",
+                "entity_type": "email",
+                "display_name": "a@example.com"
+            }]
+        },
+        "diff_summary": { "total_items": 1 },
+        "status": "pending",
+        "created_at": ts,
+        "resolved_at": ts + 1
+    });
+    assert_def_invalid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &pending_with_resolved,
+        "pending 态不得包含 resolved_at",
+    );
+
+    let approved_without_resolver = serde_json::json!({
+        "id": "stage_bad_2",
+        "source": "mcp",
+        "actor": "agent",
+        "action": "create",
+        "payload": {
+            "entity_items": [{
+                "item_id": "item_1",
+                "action": "create",
+                "entity_type": "email",
+                "display_name": "a@example.com"
+            }]
+        },
+        "diff_summary": { "total_items": 1 },
+        "status": "approved",
+        "created_at": ts,
+        "resolved_at": ts + 1
+    });
+    assert_def_invalid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &approved_without_resolver,
+        "approved 态缺少 resolved_by 必须拒绝",
+    );
+
+    let update_missing_revision = serde_json::json!({
+        "id": "stage_bad_3",
+        "source": "ide",
+        "actor": "agent",
+        "target_entity_id": "ent_platform_acme",
+        "action": "update",
+        "payload": {
+            "entity_items": [{
+                "item_id": "item_1",
+                "action": "update",
+                "target_entity_id": "ent_platform_acme",
+                "entity_type": "platform_account"
+            }]
+        },
+        "diff_summary": { "total_items": 1 },
+        "status": "pending",
+        "created_at": ts
+    });
+    assert_def_invalid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &update_missing_revision,
+        "update 且指定 target_entity_id 时缺少 expected_target_revision 必须拒绝",
+    );
+
+    let plaintext_secret_in_patch = serde_json::json!({
+        "id": "stage_bad_4",
+        "source": "parser",
+        "actor": "agent",
+        "action": "create",
+        "payload": {
+            "entity_items": [{
+                "item_id": "item_1",
+                "action": "create",
+                "entity_type": "platform_account",
+                "field_patches": [{
+                    "field_path": "attributes.password",
+                    "op": "set",
+                    "value": "hunter2"
+                }]
+            }]
+        },
+        "diff_summary": { "total_items": 1 },
+        "status": "pending",
+        "created_at": ts
+    });
+    assert_def_invalid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &plaintext_secret_in_patch,
+        "禁止明文 password 路径进入提案字段补丁",
+    );
+
+    let non_whitelisted_cold_slot = serde_json::json!({
+        "pointer_field": "plaintext_cvv",
+        "cold_blob_ref": {
+            "blob_id": blob_id,
+            "byte_len": 3,
+            "created_at": ts
+        }
+    });
+    assert_def_invalid(
+        "staging_proposals.schema.json",
+        "StagingColdBlobSlot",
+        &non_whitelisted_cold_slot,
+        "非白名单冷块指针字段必须拒绝",
     );
 }
 
@@ -860,29 +1225,58 @@ fn p1a_and_p1b_dtos_roundtrip() {
     };
     assert_roundtrip(&graph);
 
+    let delete_edge = DeleteEdgeResponse {
+        edge_id: "edge_001".to_string(),
+        deleted: true,
+    };
+    assert_roundtrip(&delete_edge);
+
     let argon2_params = Argon2Params {
         memory_kib: 262_144,
         iterations: 3,
         parallelism: 2,
     };
+    let check_req = CheckPassphraseStrengthRequest {
+        passphrase: "correct horse battery staple".to_string(),
+    };
+    assert_roundtrip(&check_req);
+    assert!(
+        !format!("{check_req:?}").contains("correct horse"),
+        "CheckPassphraseStrengthRequest Debug 必须脱敏口令"
+    );
+
+    let strength_report = PassphraseStrengthReport {
+        level: PassphraseStrengthLevel::VeryStrong,
+        score: 92,
+        length: 28,
+        char_classes: 3,
+        meets_minimum: true,
+        warnings: vec![],
+    };
+    let check_res = CheckPassphraseStrengthResponse {
+        report: strength_report.clone(),
+        requires_weak_ack: false,
+        min_length_met: true,
+    };
+    assert_roundtrip(&check_res);
+
+    let recovery_slot = RecoverySlot {
+        slot_id: "slot_01".to_string(),
+        kind: "recovery_phrase".to_string(),
+        enabled: true,
+        wrapped_root_key_b64: Some("AAAA_SECRET_WRAPPED_KEY".to_string()),
+    };
+    assert!(
+        !format!("{recovery_slot:?}").contains("AAAA_SECRET_WRAPPED_KEY"),
+        "RecoverySlot Debug 必须脱敏 wrapped_root_key_b64"
+    );
+
     let forge = ForgeMasterKeyRequest {
         passphrase: "correct horse battery staple".to_string(),
         confirm_weak_ack: false,
-        strength_check: Some(PassphraseStrengthReport {
-            level: PassphraseStrengthLevel::VeryStrong,
-            score: 92,
-            length: 28,
-            char_classes: 3,
-            meets_minimum: true,
-            warnings: vec![],
-        }),
+        strength_check: Some(strength_report),
         migrate_dev_vault: true,
-        recovery_slot: Some(RecoverySlot {
-            slot_id: "slot_01".to_string(),
-            kind: "recovery_phrase".to_string(),
-            enabled: true,
-            wrapped_root_key_b64: Some("AAAA".to_string()),
-        }),
+        recovery_slot: Some(recovery_slot.clone()),
         argon2_params: Some(argon2_params),
     };
     assert_roundtrip(&forge);
@@ -890,6 +1284,63 @@ fn p1a_and_p1b_dtos_roundtrip() {
         !format!("{forge:?}").contains("correct horse"),
         "ForgeMasterKeyRequest Debug 必须脱敏口令"
     );
+
+    let forge_res = ForgeMasterKeyResponse {
+        forged: true,
+        envelope_version: 1,
+        envelope_status: EnvelopeStatus::Unlocked,
+        argon2_params,
+        migrated_from_dev: true,
+        recovery_phrase_words: vec!["anchor".to_string(), "cedar".to_string()],
+        recovery_slots: vec![recovery_slot],
+    };
+    assert_roundtrip(&forge_res);
+    assert!(
+        !format!("{forge_res:?}").contains("anchor"),
+        "ForgeMasterKeyResponse Debug 必须脱敏恢复短语"
+    );
+
+    let unlock_req = UnlockVaultRequest {
+        passphrase: "correct horse battery staple".to_string(),
+    };
+    assert_roundtrip(&unlock_req);
+    assert!(
+        !format!("{unlock_req:?}").contains("correct horse"),
+        "UnlockVaultRequest Debug 必须脱敏口令"
+    );
+
+    for status in [
+        EnvelopeStatus::Uninitialized,
+        EnvelopeStatus::DevMigrationNeeded,
+        EnvelopeStatus::Locked,
+        EnvelopeStatus::Unlocked,
+        EnvelopeStatus::IntegrityUnchecked,
+    ] {
+        let probe = VaultEnvelopeProbeResponse {
+            envelope_status: status,
+            locked: status != EnvelopeStatus::Unlocked,
+            dev_mode: status == EnvelopeStatus::DevMigrationNeeded,
+            db_exists: status != EnvelopeStatus::Uninitialized,
+            envelope_exists: matches!(
+                status,
+                EnvelopeStatus::Locked
+                    | EnvelopeStatus::Unlocked
+                    | EnvelopeStatus::IntegrityUnchecked
+            ),
+            envelope_version: Some(1),
+            argon2_params: Some(argon2_params),
+            recovery_slot_kinds: vec!["recovery_phrase".to_string()],
+            failed_attempts: 0,
+            retry_after_secs: 0,
+            cipher_integrity_checked: status == EnvelopeStatus::Unlocked,
+            integrity_detail: if status == EnvelopeStatus::IntegrityUnchecked {
+                Some("locked: cipher_integrity_check deferred until unlock".to_string())
+            } else {
+                None
+            },
+        };
+        assert_roundtrip(&probe);
+    }
 
     let unlock = UnlockVaultResult {
         unlocked: true,
@@ -907,12 +1358,12 @@ fn p1a_and_p1b_dtos_roundtrip() {
     };
     assert_roundtrip(&lock);
 
-    let security = VaultSecurityStatus {
+    let security_unlocked = VaultSecurityStatus {
         contract_version: contract_version(),
-        schema_version: LATEST_SCHEMA_VERSION,
-        sqlcipher_version: "4.6.0 community".to_string(),
+        schema_version: Some(LATEST_SCHEMA_VERSION),
+        sqlcipher_version: Some("4.6.0 community".to_string()),
         sqlite_version: "3.46.0".to_string(),
-        cipher_integrity: true,
+        cipher_integrity: Some(true),
         hot_store: "messagepack+zstd+xchacha20poly1305".to_string(),
         cold_store: "sha256+zstd+xchacha20poly1305".to_string(),
         locked: false,
@@ -925,7 +1376,17 @@ fn p1a_and_p1b_dtos_roundtrip() {
         csp_connect_src: "none".to_string(),
         network_policy: "zero_outbound".to_string(),
     };
-    assert_roundtrip(&security);
+    assert_roundtrip(&security_unlocked);
+
+    let security_locked = VaultSecurityStatus {
+        schema_version: None,
+        sqlcipher_version: None,
+        cipher_integrity: None,
+        locked: true,
+        envelope_status: EnvelopeStatus::IntegrityUnchecked,
+        ..security_unlocked
+    };
+    assert_roundtrip(&security_locked);
 
     for code in [
         IpcErrorCode::NotImplemented,
@@ -936,12 +1397,94 @@ fn p1a_and_p1b_dtos_roundtrip() {
         IpcErrorCode::RateLimited,
         IpcErrorCode::ValidationFailed,
         IpcErrorCode::Storage,
-        IpcErrorCode::StorageError,
         IpcErrorCode::Forbidden,
         IpcErrorCode::Internal,
     ] {
         assert_roundtrip(&code);
     }
+
+    // 统一存储线码断言：仅输出 "storage"，并兼容反序列化旧别名 "storage_error" -> Storage。
+    assert_eq!(
+        serde_json::to_value(IpcErrorCode::Storage).unwrap(),
+        serde_json::json!("storage")
+    );
+    let legacy_err: IpcErrorCode = serde_json::from_str("\"storage_error\"").unwrap();
+    assert_eq!(legacy_err, IpcErrorCode::Storage);
+    assert_eq!(
+        serde_json::to_value(legacy_err).unwrap(),
+        serde_json::json!("storage")
+    );
+}
+
+#[test]
+fn wire_protocol_samples_match_p1a_p1b_contract() {
+    // P1A 线协议 JSON 样例校验
+    let resolve_wire = r#"{
+        "proposal_id": "stage_proposal_001",
+        "action": "approve",
+        "selection": {
+            "entity_item_ids": ["item_ent_001"],
+            "edge_item_ids": []
+        },
+        "expected_target_revision": "rev_1760000000000",
+        "resolved_by": "human:primary"
+    }"#;
+    let resolve_req: ResolveStagingRequest = serde_json::from_str(resolve_wire).unwrap();
+    assert_eq!(resolve_req.action, ResolveStagingAction::Approve);
+    assert_eq!(
+        resolve_req.expected_target_revision.as_deref(),
+        Some("rev_1760000000000")
+    );
+
+    let usage_query_wire = r#"{
+        "kind": "otp_copy",
+        "context": "mail_hub",
+        "page": { "limit": 25 }
+    }"#;
+    let usage_query: UsageEventQuery = serde_json::from_str(usage_query_wire).unwrap();
+    assert_eq!(usage_query.kind, Some(UsageKind::OtpCopy));
+    assert_eq!(usage_query.page.limit, 25);
+
+    // P1B 线协议 JSON 样例校验
+    let probe_wire = r#"{
+        "envelope_status": "integrity_unchecked",
+        "locked": true,
+        "dev_mode": false,
+        "db_exists": true,
+        "envelope_exists": true,
+        "envelope_version": 1,
+        "argon2_params": { "memory_kib": 65536, "iterations": 3, "parallelism": 4 },
+        "recovery_slot_kinds": ["recovery_phrase"],
+        "failed_attempts": 2,
+        "retry_after_secs": 0,
+        "cipher_integrity_checked": false,
+        "integrity_detail": "awaiting passphrase"
+    }"#;
+    let probe: VaultEnvelopeProbeResponse = serde_json::from_str(probe_wire).unwrap();
+    assert_eq!(probe.envelope_status, EnvelopeStatus::IntegrityUnchecked);
+    assert!(!probe.cipher_integrity_checked);
+
+    let strength_wire = r#"{ "passphrase": "vault-wire-check-passphrase" }"#;
+    let strength_req: CheckPassphraseStrengthRequest =
+        serde_json::from_str(strength_wire).unwrap();
+    assert!(!format!("{strength_req:?}").contains("vault-wire-check-passphrase"));
+
+    let forge_wire = r#"{
+        "passphrase": "vault-forge-wire-passphrase",
+        "confirm_weak_ack": false,
+        "migrate_dev_vault": true
+    }"#;
+    let forge_req: ForgeMasterKeyRequest = serde_json::from_str(forge_wire).unwrap();
+    assert!(!format!("{forge_req:?}").contains("vault-forge-wire-passphrase"));
+
+    let unlock_wire = r#"{ "passphrase": "vault-unlock-wire-passphrase" }"#;
+    let unlock_req: UnlockVaultRequest = serde_json::from_str(unlock_wire).unwrap();
+    assert!(!format!("{unlock_req:?}").contains("vault-unlock-wire-passphrase"));
+
+    let ipc_err = IpcError::storage("cipher check failed");
+    let err_json = serde_json::to_value(&ipc_err).unwrap();
+    assert_eq!(err_json["code"], serde_json::json!("storage"));
+    assert_eq!(err_json["message"], serde_json::json!("cipher check failed"));
 }
 
 #[test]
@@ -1014,10 +1557,39 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
         )
         .unwrap();
         db.execute_batch(
-            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
-             VALUES ('stage_sql_001', 'parser', 'agent', NULL, 'create', '{\"display_name\":\"Acme\"}', '{}', 'pending', 1760000000000);",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('stage_sql_001', 'parser', 'agent', NULL, NULL, 'create', '{\"entity_items\":[{\"item_id\":\"item_1\",\"action\":\"create\",\"entity_type\":\"platform_account\",\"display_name\":\"Acme\"}]}', '{\"total_items\":1}', 'pending', 1760000000000);",
         )
         .unwrap();
+        db.execute_batch(
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by) \
+             VALUES ('stage_sql_002', 'mcp', 'agent', 'ent_contract_email', 'rev_1760000000000', 'update', '{\"entity_items\":[{\"item_id\":\"item_2\",\"action\":\"update\",\"target_entity_id\":\"ent_contract_email\",\"expected_target_revision\":\"rev_1760000000000\",\"entity_type\":\"email\"}]}', '{\"total_items\":1}', 'approved', 1760000000000, 1760000005000, 'human:primary');",
+        )
+        .unwrap();
+
+        // SQLite CHECK 硬约束必须拦截非法 JSON、审核元数据残缺、update 缺版本锚点及未知 usage kind。
+        for bad_sql in [
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('bad_json_payload', 'parser', 'agent', NULL, 'create', 'not-json', '{}', 'pending', 1760000000000);",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('bad_empty_diff', 'parser', 'agent', NULL, 'create', '{}', '', 'pending', 1760000000000);",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('bad_array_diff', 'parser', 'agent', NULL, 'create', '{}', '[]', 'pending', 1760000000000);",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at, resolved_at) \
+             VALUES ('bad_pending_resolved_at', 'parser', 'agent', NULL, 'create', '{}', '{}', 'pending', 1760000000000, 1760000001000);",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by) \
+             VALUES ('bad_approved_blank_by', 'parser', 'agent', NULL, 'create', '{}', '{}', 'approved', 1760000000000, 1760000001000, '   ');",
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('bad_update_no_rev', 'mcp', 'agent', 'ent_contract_email', 'update', '{}', '{}', 'pending', 1760000000000);",
+            "INSERT INTO usage_events (id, action, target_entity_id, context, occurred_at, kind) \
+             VALUES ('bad_usage_kind', 'reveal', 'ent_contract_email', 'vault', 1760000000002, 'bogus_kind');",
+        ] {
+            assert!(
+                db.execute_batch(bad_sql).is_err(),
+                "SQLite CHECK 约束应拒绝非法语句: {bad_sql}"
+            );
+        }
+
         db.execute_batch(
             "INSERT INTO usage_events (id, action, target_entity_id, context, occurred_at) \
              VALUES ('use_default_kind', 'reveal', 'ent_contract_email', 'vault', 1760000000000);",
@@ -1031,7 +1603,7 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
 
         assert_eq!(
             db.query_i64("SELECT COUNT(*) FROM staging_proposals;").unwrap(),
-            1
+            2
         );
         assert_eq!(
             db.query_text("SELECT kind FROM usage_events WHERE id = 'use_default_kind';")

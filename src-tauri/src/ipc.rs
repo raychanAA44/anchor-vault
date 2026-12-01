@@ -10,11 +10,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 use crate::core::entities::{
-    Actor, AppealLogType, AppealStatus, ChangeSource, Checklist, DraftField, DraftStatus, Edge,
-    EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType, FormMode, MailEventClass,
-    MailLinkStatus, PasswordPolicy, Receipt, RiskPropagation, RiskStatus, RiskTier, TempAsset,
-    UsageAction, UsageContext,
+    Actor, AppealLogType, AppealStatus, ChangeSource, Checklist, ColdBlobRef, DraftField,
+    DraftStatus, Edge, EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType, FormMode,
+    MailEventClass, MailLinkStatus, PasswordPolicy, Receipt, RiskPropagation, RiskStatus,
+    RiskTier, SecretRef, TempAsset, UsageAction, UsageContext, UsageKind,
 };
 
 pub use crate::core::entities::{
@@ -132,6 +134,8 @@ pub struct UsageEventQuery {
     pub target_entity_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<UsageAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<UsageKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<UsageContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,10 +271,14 @@ pub struct MailHubSnapshot {
 #[serde(deny_unknown_fields)]
 pub struct VaultSecurityStatus {
     pub contract_version: String,
-    pub schema_version: i64,
-    pub sqlcipher_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlcipher_version: Option<String>,
     pub sqlite_version: String,
-    pub cipher_integrity: bool,
+    /// `Some(true)` = 完整通过；`Some(false)` = 校验异常；`None` = 锁屏未开库未检查（`IntegrityUnchecked`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher_integrity: Option<bool>,
     pub hot_store: String,
     pub cold_store: String,
     pub locked: bool,
@@ -381,6 +389,13 @@ pub struct DeleteEdgeRequest {
     pub edge_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteEdgeResponse {
+    pub edge_id: String,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,7 +514,302 @@ pub enum StagingStatus {
     Rejected,
 }
 
+/// 提案 JSON 中唯一允许承载敏感原文引用的冷块/密料指针白名单字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColdBlobPointerField {
+    PanRef,
+    CvvRef,
+    PasswordRef,
+    TotpSecretRef,
+    BackupCodesRef,
+    SessionStateRef,
+    PrivateKeyRef,
+    RootCredentialRef,
+    IamCredentialRef,
+    MfaRecoveryRef,
+    ApiExportRef,
+    MailCredentialRef,
+    ProxyUsernameRef,
+    ProxyPasswordRef,
+    ProxyFullUriRef,
+    IdentityScanRef,
+    SecurityAnswerRef,
+    VerificationCodeRef,
+    RawEmlRef,
+    BodyTextRef,
+    AttachmentContentRef,
+}
+
+/// 提案字段补丁白名单路径（仅非密元数据，严禁任何明文密码/卡号/CVV/私钥/验证码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AllowedMetadataFieldPath {
+    #[serde(rename = "display_name")]
+    DisplayName,
+    #[serde(rename = "region_code")]
+    RegionCode,
+    #[serde(rename = "status")]
+    Status,
+    #[serde(rename = "tags")]
+    Tags,
+    #[serde(rename = "group_ids")]
+    GroupIds,
+    #[serde(rename = "attributes.label")]
+    AttributesLabel,
+    #[serde(rename = "attributes.notes")]
+    AttributesNotes,
+    #[serde(rename = "attributes.chinese_name")]
+    AttributesChineseName,
+    #[serde(rename = "attributes.first_name")]
+    AttributesFirstName,
+    #[serde(rename = "attributes.last_name")]
+    AttributesLastName,
+    #[serde(rename = "attributes.subject_type")]
+    AttributesSubjectType,
+    #[serde(rename = "attributes.date_of_birth")]
+    AttributesDateOfBirth,
+    #[serde(rename = "attributes.incorporation_date")]
+    AttributesIncorporationDate,
+    #[serde(rename = "attributes.nationality")]
+    AttributesNationality,
+    #[serde(rename = "attributes.primary_address_id")]
+    AttributesPrimaryAddressId,
+    #[serde(rename = "attributes.country_code")]
+    AttributesCountryCode,
+    #[serde(rename = "attributes.region_code")]
+    AttributesRegionCode,
+    #[serde(rename = "attributes.admin_area")]
+    AttributesAdminArea,
+    #[serde(rename = "attributes.city")]
+    AttributesCity,
+    #[serde(rename = "attributes.line1")]
+    AttributesLine1,
+    #[serde(rename = "attributes.line2")]
+    AttributesLine2,
+    #[serde(rename = "attributes.postal_code")]
+    AttributesPostalCode,
+    #[serde(rename = "attributes.is_default_billing")]
+    AttributesIsDefaultBilling,
+    #[serde(rename = "attributes.holder_identity_id")]
+    AttributesHolderIdentityId,
+    #[serde(rename = "attributes.brand")]
+    AttributesBrand,
+    #[serde(rename = "attributes.last4")]
+    AttributesLast4,
+    #[serde(rename = "attributes.expiry_month")]
+    AttributesExpiryMonth,
+    #[serde(rename = "attributes.expiry_year")]
+    AttributesExpiryYear,
+    #[serde(rename = "attributes.billing_address_id")]
+    AttributesBillingAddressId,
+    #[serde(rename = "attributes.bin_country")]
+    AttributesBinCountry,
+    #[serde(rename = "attributes.currency")]
+    AttributesCurrency,
+    #[serde(rename = "attributes.status")]
+    AttributesStatus,
+    #[serde(rename = "attributes.number_digits")]
+    AttributesNumberDigits,
+    #[serde(rename = "attributes.number_formatted")]
+    AttributesNumberFormatted,
+    #[serde(rename = "attributes.carrier")]
+    AttributesCarrier,
+    #[serde(rename = "attributes.line_type")]
+    AttributesLineType,
+    #[serde(rename = "attributes.owner_identity_id")]
+    AttributesOwnerIdentityId,
+    #[serde(rename = "attributes.address")]
+    AttributesAddress,
+    #[serde(rename = "attributes.provider")]
+    AttributesProvider,
+    #[serde(rename = "attributes.login_method")]
+    AttributesLoginMethod,
+    #[serde(rename = "attributes.recovery_email")]
+    AttributesRecoveryEmail,
+    #[serde(rename = "attributes.recovery_phone")]
+    AttributesRecoveryPhone,
+    #[serde(rename = "attributes.mail_channel.protocol")]
+    AttributesMailChannelProtocol,
+    #[serde(rename = "attributes.mail_channel.proxy_node_id")]
+    AttributesMailChannelProxyNodeId,
+    #[serde(rename = "attributes.mail_channel.online_status")]
+    AttributesMailChannelOnlineStatus,
+    #[serde(rename = "attributes.name")]
+    AttributesName,
+    #[serde(rename = "attributes.host")]
+    AttributesHost,
+    #[serde(rename = "attributes.port")]
+    AttributesPort,
+    #[serde(rename = "attributes.protocol")]
+    AttributesProtocol,
+    #[serde(rename = "attributes.asn")]
+    AttributesAsn,
+    #[serde(rename = "attributes.asn_org")]
+    AttributesAsnOrg,
+    #[serde(rename = "attributes.target_postal_code")]
+    AttributesTargetPostalCode,
+    #[serde(rename = "attributes.group_id")]
+    AttributesGroupId,
+    #[serde(rename = "attributes.container_kind")]
+    AttributesContainerKind,
+    #[serde(rename = "attributes.profile_hint")]
+    AttributesProfileHint,
+    #[serde(rename = "attributes.fingerprint_hash")]
+    AttributesFingerprintHash,
+    #[serde(rename = "attributes.platform_name")]
+    AttributesPlatformName,
+    #[serde(rename = "attributes.service_type")]
+    AttributesServiceType,
+    #[serde(rename = "attributes.login_url")]
+    AttributesLoginUrl,
+    #[serde(rename = "attributes.primary_email_id")]
+    AttributesPrimaryEmailId,
+    #[serde(rename = "attributes.handle")]
+    AttributesHandle,
+    #[serde(rename = "attributes.password_hint")]
+    AttributesPasswordHint,
+    #[serde(rename = "attributes.registration_identity_id")]
+    AttributesRegistrationIdentityId,
+    #[serde(rename = "attributes.registration_postal_code")]
+    AttributesRegistrationPostalCode,
+    #[serde(rename = "attributes.registration_ip_snapshot_id")]
+    AttributesRegistrationIpSnapshotId,
+    #[serde(rename = "attributes.registered_at")]
+    AttributesRegisteredAt,
+    #[serde(rename = "attributes.container_id")]
+    AttributesContainerId,
+    #[serde(rename = "attributes.console_url")]
+    AttributesConsoleUrl,
+    #[serde(rename = "attributes.account_id")]
+    AttributesAccountId,
+    #[serde(rename = "attributes.tenancy_id")]
+    AttributesTenancyId,
+    #[serde(rename = "attributes.api_export_format")]
+    AttributesApiExportFormat,
+    #[serde(rename = "attributes.algorithm")]
+    AttributesAlgorithm,
+    #[serde(rename = "attributes.public_key")]
+    AttributesPublicKey,
+    #[serde(rename = "attributes.fingerprint")]
+    AttributesFingerprint,
+    #[serde(rename = "attributes.comment")]
+    AttributesComment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagingFieldPatchOp {
+    Set,
+    Clear,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MetadataPatchValue {
+    Bool(bool),
+    Integer(i64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingFieldPatch {
+    pub field_path: AllowedMetadataFieldPath,
+    pub op: StagingFieldPatchOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<MetadataPatchValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingColdBlobSlot {
+    pub pointer_field: ColdBlobPointerField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_blob_ref: Option<ColdBlobRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingEntityItem {
+    pub item_id: String,
+    pub action: StagingAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<String>,
+    pub entity_type: EntityType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RiskStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<EntityAttributes>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_patches: Vec<StagingFieldPatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_blob_refs: Vec<StagingColdBlobSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingEdgeItem {
+    pub item_id: String,
+    pub action: StagingAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_edge_id: Option<String>,
+    pub from_entity_id: String,
+    pub to_entity_id: String,
+    pub relation: EdgeRelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<EdgeMetadata>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingPayload {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entity_items: Vec<StagingEntityItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_items: Vec<StagingEdgeItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingDiffSummary {
+    pub total_items: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_creates: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_updates: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_merges: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_archives: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_changes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_blob_pointer_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StagingProposal {
     pub id: String,
@@ -507,9 +817,11 @@ pub struct StagingProposal {
     pub actor: Actor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<String>,
     pub action: StagingAction,
-    pub payload_json: String,
-    pub diff_summary_json: String,
+    pub payload: StagingPayload,
+    pub diff_summary: StagingDiffSummary,
     pub status: StagingStatus,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +843,15 @@ pub struct ListStagingQuery {
     pub page: PageRequest,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagingSelection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entity_item_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_item_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolveStagingAction {
@@ -544,12 +865,16 @@ pub struct ResolveStagingRequest {
     pub proposal_id: String,
     pub action: ResolveStagingAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<StagingSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveStagingResponse {
     pub proposal: StagingProposal,
@@ -557,6 +882,7 @@ pub struct ResolveStagingResponse {
     pub applied_entity_ids: Vec<String>,
     #[serde(default)]
     pub applied_edge_ids: Vec<String>,
+    pub remaining_items: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,9 +1024,11 @@ pub enum EnvelopeStatus {
     DevMigrationNeeded,
     Locked,
     Unlocked,
+    /// 锁屏态 / 尚未打开 SQLCipher 库前，未执行 `PRAGMA cipher_integrity_check`。
+    IntegrityUnchecked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub struct Argon2Params {
     pub memory_kib: u32,
@@ -729,7 +1057,7 @@ pub struct PassphraseStrengthReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoverySlot {
     pub slot_id: String,
@@ -739,16 +1067,56 @@ pub struct RecoverySlot {
     pub wrapped_root_key_b64: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for RecoverySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoverySlot")
+            .field("slot_id", &self.slot_id)
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field(
+                "wrapped_root_key_b64",
+                &self.wrapped_root_key_b64.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPassphraseStrengthRequest {
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for CheckPassphraseStrengthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckPassphraseStrengthRequest")
+            .field("passphrase", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPassphraseStrengthResponse {
+    pub report: PassphraseStrengthReport,
+    pub requires_weak_ack: bool,
+    pub min_length_met: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ForgeMasterKeyRequest {
     pub passphrase: String,
+    #[zeroize(skip)]
     pub confirm_weak_ack: bool,
+    #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strength_check: Option<PassphraseStrengthReport>,
+    #[zeroize(skip)]
     pub migrate_dev_vault: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_slot: Option<RecoverySlot>,
+    #[zeroize(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argon2_params: Option<Argon2Params>,
 }
@@ -766,14 +1134,43 @@ impl std::fmt::Debug for ForgeMasterKeyRequest {
     }
 }
 
-impl Drop for ForgeMasterKeyRequest {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.passphrase.zeroize();
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeMasterKeyResponse {
+    #[zeroize(skip)]
+    pub forged: bool,
+    #[zeroize(skip)]
+    pub envelope_version: u32,
+    #[zeroize(skip)]
+    pub envelope_status: EnvelopeStatus,
+    #[zeroize(skip)]
+    pub argon2_params: Argon2Params,
+    #[zeroize(skip)]
+    pub migrated_from_dev: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_phrase_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_slots: Vec<RecoverySlot>,
+}
+
+impl std::fmt::Debug for ForgeMasterKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgeMasterKeyResponse")
+            .field("forged", &self.forged)
+            .field("envelope_version", &self.envelope_version)
+            .field("envelope_status", &self.envelope_status)
+            .field("argon2_params", &self.argon2_params)
+            .field("migrated_from_dev", &self.migrated_from_dev)
+            .field(
+                "recovery_phrase_words",
+                &format!("<redacted {} words>", self.recovery_phrase_words.len()),
+            )
+            .field("recovery_slots", &self.recovery_slots)
+            .finish()
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct UnlockVaultRequest {
     pub passphrase: String,
@@ -787,11 +1184,27 @@ impl std::fmt::Debug for UnlockVaultRequest {
     }
 }
 
-impl Drop for UnlockVaultRequest {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.passphrase.zeroize();
-    }
+/// 锁屏态无开库探测响应：供前端在不打开 SQLCipher 库的前提下区分
+/// `Uninitialized` / `DevMigrationNeeded` / `Locked` / `Unlocked` / `IntegrityUnchecked`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultEnvelopeProbeResponse {
+    pub envelope_status: EnvelopeStatus,
+    pub locked: bool,
+    pub dev_mode: bool,
+    pub db_exists: bool,
+    pub envelope_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argon2_params: Option<Argon2Params>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_slot_kinds: Vec<String>,
+    pub failed_attempts: u32,
+    pub retry_after_secs: u64,
+    pub cipher_integrity_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -823,8 +1236,9 @@ pub enum IpcErrorCode {
     CryptoLocked,
     RateLimited,
     ValidationFailed,
+    /// 唯一规范存储错误线码 `"storage"`（反序列化兼容历史别名 `"storage_error"` 并归一为 `Storage`）。
+    #[serde(alias = "storage_error")]
     Storage,
-    StorageError,
     Forbidden,
     Internal,
 }

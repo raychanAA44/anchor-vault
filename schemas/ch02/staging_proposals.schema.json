@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://anchor-vault.local/schemas/ch02/staging_proposals.schema.json",
   "title": "AnchorVault CH-02 Staging Proposals · Zero-Trust Mutation Gate",
-  "description": "AI 零信任写入闸：解析器、IMAP、MCP、IDE 与导入产生的所有自动变更先写入待审提案，经人工审核后方可事务合库。payload_json 只承载结构化字段与冷块指针，严禁凭据原文。",
+  "description": "独立 AI 零信任写入闸（由 0002_staging.sql 引入）：解析器、IMAP、MCP、IDE 与导入产生的所有自动变更先写入待审提案，经人工按全量或项选确认后方可事务合库。payload 仅承载结构化非密元字段与冷块/密料指针白名单（ColdBlobRef / SecretRef），严禁明文凭据进入提案 JSON。",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "items"],
@@ -23,6 +23,348 @@
       "type": "string",
       "enum": ["pending", "approved", "rejected"]
     },
+    "ColdBlobPointerField": {
+      "type": "string",
+      "description": "提案 JSON 中唯一允许承载敏感原文引用的冷块/密料指针白名单字段。",
+      "enum": [
+        "pan_ref",
+        "cvv_ref",
+        "password_ref",
+        "totp_secret_ref",
+        "backup_codes_ref",
+        "session_state_ref",
+        "private_key_ref",
+        "root_credential_ref",
+        "iam_credential_ref",
+        "mfa_recovery_ref",
+        "api_export_ref",
+        "mail_credential_ref",
+        "proxy_username_ref",
+        "proxy_password_ref",
+        "proxy_full_uri_ref",
+        "identity_scan_ref",
+        "security_answer_ref",
+        "verification_code_ref",
+        "raw_eml_ref",
+        "body_text_ref",
+        "attachment_content_ref"
+      ]
+    },
+    "AllowedMetadataFieldPath": {
+      "type": "string",
+      "description": "提案字段补丁白名单路径；严禁明文密码、卡号、CVV、私钥、TOTP、OAuth、邮件正文或验证码路径。",
+      "enum": [
+        "display_name",
+        "region_code",
+        "status",
+        "tags",
+        "group_ids",
+        "attributes.label",
+        "attributes.notes",
+        "attributes.chinese_name",
+        "attributes.first_name",
+        "attributes.last_name",
+        "attributes.subject_type",
+        "attributes.date_of_birth",
+        "attributes.incorporation_date",
+        "attributes.nationality",
+        "attributes.primary_address_id",
+        "attributes.country_code",
+        "attributes.region_code",
+        "attributes.admin_area",
+        "attributes.city",
+        "attributes.line1",
+        "attributes.line2",
+        "attributes.postal_code",
+        "attributes.is_default_billing",
+        "attributes.holder_identity_id",
+        "attributes.brand",
+        "attributes.last4",
+        "attributes.expiry_month",
+        "attributes.expiry_year",
+        "attributes.billing_address_id",
+        "attributes.bin_country",
+        "attributes.currency",
+        "attributes.status",
+        "attributes.number_digits",
+        "attributes.number_formatted",
+        "attributes.carrier",
+        "attributes.line_type",
+        "attributes.owner_identity_id",
+        "attributes.address",
+        "attributes.provider",
+        "attributes.login_method",
+        "attributes.recovery_email",
+        "attributes.recovery_phone",
+        "attributes.mail_channel.protocol",
+        "attributes.mail_channel.proxy_node_id",
+        "attributes.mail_channel.online_status",
+        "attributes.name",
+        "attributes.host",
+        "attributes.port",
+        "attributes.protocol",
+        "attributes.asn",
+        "attributes.asn_org",
+        "attributes.target_postal_code",
+        "attributes.group_id",
+        "attributes.container_kind",
+        "attributes.profile_hint",
+        "attributes.fingerprint_hash",
+        "attributes.platform_name",
+        "attributes.service_type",
+        "attributes.login_url",
+        "attributes.primary_email_id",
+        "attributes.handle",
+        "attributes.password_hint",
+        "attributes.registration_identity_id",
+        "attributes.registration_postal_code",
+        "attributes.registration_ip_snapshot_id",
+        "attributes.registered_at",
+        "attributes.container_id",
+        "attributes.console_url",
+        "attributes.account_id",
+        "attributes.tenancy_id",
+        "attributes.api_export_format",
+        "attributes.algorithm",
+        "attributes.public_key",
+        "attributes.fingerprint",
+        "attributes.comment"
+      ]
+    },
+    "StagingFieldPatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field_path", "op"],
+      "properties": {
+        "field_path": { "$ref": "#/$defs/AllowedMetadataFieldPath" },
+        "op": { "type": "string", "enum": ["set", "clear"] },
+        "value": {
+          "oneOf": [
+            { "type": "string", "maxLength": 2048 },
+            { "type": "integer" },
+            { "type": "boolean" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "op": { "const": "set" } }, "required": ["op"] },
+          "then": { "required": ["value"] }
+        },
+        {
+          "if": { "properties": { "op": { "const": "clear" } }, "required": ["op"] },
+          "then": { "not": { "required": ["value"] } }
+        }
+      ]
+    },
+    "StagingColdBlobSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pointer_field"],
+      "properties": {
+        "pointer_field": { "$ref": "#/$defs/ColdBlobPointerField" },
+        "secret_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "cold_blob_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" }
+      },
+      "oneOf": [
+        { "required": ["secret_ref"] },
+        { "required": ["cold_blob_ref"] }
+      ]
+    },
+    "StagingEntityItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item_id", "action", "entity_type"],
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "action": { "$ref": "#/$defs/StagingAction" },
+        "target_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "expected_target_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "entity_type": { "$ref": "entities.schema.json#/$defs/EntityType" },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "group_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/GroupId" },
+          "uniqueItems": true
+        },
+        "status": { "$ref": "common.schema.json#/$defs/RiskStatus" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 },
+          "uniqueItems": true
+        },
+        "attributes": { "type": "object" },
+        "field_patches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StagingFieldPatch" }
+        },
+        "cold_blob_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StagingColdBlobSlot" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "entity_type": { "const": "identity" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/IdentityAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "address" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/AddressAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "card" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/CardAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "phone" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/PhoneAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "email" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/EmailAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "proxy_node" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/ProxyNodeAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "browser_container" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/BrowserContainerAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "platform_account" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/PlatformAccountAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "cloud_account" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/CloudAccountAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "ssh_key" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/SshKeyAttributes" } } }
+        }
+      ]
+    },
+    "EdgeMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "registration_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "note": { "type": "string", "maxLength": 1024 },
+        "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "source": { "$ref": "common.schema.json#/$defs/SourceTag" }
+      }
+    },
+    "StagingEdgeItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item_id", "action", "from_entity_id", "to_entity_id", "relation"],
+      "properties": {
+        "item_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "action": { "$ref": "#/$defs/StagingAction" },
+        "target_edge_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "from_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "to_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "relation": { "$ref": "entities.schema.json#/$defs/EdgeRelation" },
+        "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "metadata": { "$ref": "#/$defs/EdgeMetadata" }
+      }
+    },
+    "StagingPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entity_items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StagingEntityItem" }
+        },
+        "edge_items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StagingEdgeItem" }
+        },
+        "note": { "type": "string", "maxLength": 1024 }
+      },
+      "anyOf": [
+        { "properties": { "entity_items": { "minItems": 1 } }, "required": ["entity_items"] },
+        { "properties": { "edge_items": { "minItems": 1 } }, "required": ["edge_items"] }
+      ]
+    },
+    "StagingDiffSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_items"],
+      "properties": {
+        "total_items": { "type": "integer", "minimum": 1 },
+        "entity_creates": { "type": "integer", "minimum": 0 },
+        "entity_updates": { "type": "integer", "minimum": 0 },
+        "entity_merges": { "type": "integer", "minimum": 0 },
+        "entity_archives": { "type": "integer", "minimum": 0 },
+        "edge_changes": { "type": "integer", "minimum": 0 },
+        "changed_fields": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "uniqueItems": true
+        },
+        "cold_blob_pointer_count": { "type": "integer", "minimum": 0 },
+        "summary_text": { "type": "string", "maxLength": 512 },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 256 }
+        }
+      }
+    },
+    "StagingSelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entity_item_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "edge_item_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "ResolveStagingAction": {
+      "type": "string",
+      "enum": ["approve", "reject"]
+    },
+    "ResolveStagingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proposal_id", "action"],
+      "properties": {
+        "proposal_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "action": { "$ref": "#/$defs/ResolveStagingAction" },
+        "selection": { "$ref": "#/$defs/StagingSelection" },
+        "expected_target_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resolved_by": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "ResolveStagingResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proposal", "applied_entity_ids", "applied_edge_ids", "remaining_items"],
+      "properties": {
+        "proposal": { "$ref": "#/$defs/StagingProposal" },
+        "applied_entity_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" }
+        },
+        "applied_edge_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" }
+        },
+        "remaining_items": { "type": "integer", "minimum": 0 }
+      }
+    },
     "StagingProposal": {
       "type": "object",
       "additionalProperties": false,
@@ -31,8 +373,8 @@
         "source",
         "actor",
         "action",
-        "payload_json",
-        "diff_summary_json",
+        "payload",
+        "diff_summary",
         "status",
         "created_at"
       ],
@@ -41,14 +383,42 @@
         "source": { "$ref": "#/$defs/StagingSource" },
         "actor": { "$ref": "common.schema.json#/$defs/Actor" },
         "target_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "expected_target_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
         "action": { "$ref": "#/$defs/StagingAction" },
-        "payload_json": { "type": "string" },
-        "diff_summary_json": { "type": "string" },
+        "payload": { "$ref": "#/$defs/StagingPayload" },
+        "diff_summary": { "$ref": "#/$defs/StagingDiffSummary" },
         "status": { "$ref": "#/$defs/StagingStatus" },
         "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
         "resolved_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
-        "resolved_by": { "type": "string", "maxLength": 128 }
-      }
+        "resolved_by": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "pending" } }, "required": ["status"] },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["resolved_at"] },
+                { "required": ["resolved_by"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "enum": ["approved", "rejected"] } },
+            "required": ["status"]
+          },
+          "then": { "required": ["resolved_at", "resolved_by"] }
+        },
+        {
+          "if": {
+            "properties": { "action": { "enum": ["update", "merge", "archive"] } },
+            "required": ["action", "target_entity_id"]
+          },
+          "then": { "required": ["expected_target_revision"] }
+        }
+      ]
     }
   }
 }

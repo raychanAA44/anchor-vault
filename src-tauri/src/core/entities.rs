@@ -1023,7 +1023,7 @@ pub struct IpSnapshot {
 // 表 4：usage_events
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageAction {
     PrivateCopy,
@@ -1040,7 +1040,62 @@ pub enum UsageAction {
     Export,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// v2 语义事件分类（对齐 `0002_staging.sql` 的 `usage_events.kind` 与 `usage_event_kinds` 表）。
+///
+/// * `action` 保留 `0001_ch02.sql` 冻结的底层 UI 交互原语；
+/// * `kind` 承载细粒度语义分类（含 `otp_copy` / `audit` / `system`）；
+/// * v1 历史记录或缺省 JSON 反序列化时默认落入 `UsageKind::Usage`（`'usage'`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageKind {
+    #[default]
+    Usage,
+    Copy,
+    PrivateCopy,
+    Reveal,
+    SshSign,
+    TotpCopy,
+    OtpCopy,
+    FieldRestore,
+    Export,
+    Audit,
+    System,
+}
+
+impl UsageKind {
+    /// 从 v1 `UsageAction` 推导规范的 v2 `UsageKind`。
+    pub fn from_action(action: UsageAction) -> Self {
+        match action {
+            UsageAction::PrivateCopy
+            | UsageAction::PasswordCopy
+            | UsageAction::CardPanCopy
+            | UsageAction::CvvCopy => Self::PrivateCopy,
+            UsageAction::AddressCopy | UsageAction::PhoneCopy | UsageAction::EmailCopy => Self::Copy,
+            UsageAction::Reveal => Self::Reveal,
+            UsageAction::SshSign => Self::SshSign,
+            UsageAction::TotpCopy => Self::TotpCopy,
+            UsageAction::FieldRestore => Self::FieldRestore,
+            UsageAction::Export => Self::Export,
+        }
+    }
+
+    /// 当以 `UsageKind` 为主产生事件（如 `otp_copy`、`audit`、`system`）并写入冻结的 v1
+    /// `usage_events.action` 列时，映射为语义最接近且满足 v1 CHECK 约束的兼容 `UsageAction`。
+    pub fn compat_action(self) -> UsageAction {
+        match self {
+            Self::Usage | Self::Copy | Self::PrivateCopy | Self::OtpCopy => {
+                UsageAction::PrivateCopy
+            }
+            Self::Reveal => UsageAction::Reveal,
+            Self::SshSign => UsageAction::SshSign,
+            Self::TotpCopy => UsageAction::TotpCopy,
+            Self::FieldRestore => UsageAction::FieldRestore,
+            Self::Export | Self::Audit | Self::System => UsageAction::Export,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageContext {
     Overview,
@@ -1057,6 +1112,8 @@ pub enum UsageContext {
 pub struct UsageEvent {
     pub id: EntityId,
     pub action: UsageAction,
+    #[serde(default)]
+    pub kind: UsageKind,
     pub target_entity_id: EntityId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_field: Option<String>,
@@ -1386,7 +1443,7 @@ pub struct RegistrationDraft {
 pub struct TableDocument<T> {
     #[serde(default = "contract_version")]
     pub schema_version: String,
-    #[serde(default)]
+    #[serde(default = "Vec::new")]
     pub items: Vec<T>,
 }
 

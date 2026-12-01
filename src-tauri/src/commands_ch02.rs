@@ -42,10 +42,10 @@ pub fn vault_security_status(
 
     Ok(VaultSecurityStatus {
         contract_version: CONTRACT_VERSION.to_string(),
-        schema_version,
-        sqlcipher_version,
+        schema_version: Some(schema_version),
+        sqlcipher_version: Some(sqlcipher_version),
         sqlite_version: linked_sqlite_version(),
-        cipher_integrity,
+        cipher_integrity: Some(cipher_integrity),
         hot_store: "messagepack+zstd+xchacha20poly1305".to_string(),
         cold_store: "sha256+zstd+xchacha20poly1305".to_string(),
         locked: false,

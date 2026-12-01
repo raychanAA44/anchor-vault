@@ -3,17 +3,24 @@
 -- 0001_ch02.sql 保持冻结，本文件只做增量变更。
 
 CREATE TABLE staging_proposals (
-    id                  TEXT PRIMARY KEY NOT NULL,
-    source              TEXT NOT NULL CHECK (source IN ('parser', 'imap', 'mcp', 'ide', 'import')),
-    actor               TEXT NOT NULL CHECK (actor IN ('human', 'agent', 'import', 'migration', 'system')),
-    target_entity_id    TEXT REFERENCES entities(id) ON DELETE SET NULL,
-    action              TEXT NOT NULL CHECK (action IN ('create', 'update', 'merge', 'archive')),
-    payload_json        TEXT NOT NULL,
-    diff_summary_json   TEXT NOT NULL DEFAULT '{}',
-    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
-    created_at          INTEGER NOT NULL,
-    resolved_at         INTEGER,
-    resolved_by         TEXT
+    id                       TEXT PRIMARY KEY NOT NULL,
+    source                   TEXT NOT NULL CHECK (source IN ('parser', 'imap', 'mcp', 'ide', 'import')),
+    actor                    TEXT NOT NULL CHECK (actor IN ('human', 'agent', 'import', 'migration', 'system')),
+    target_entity_id         TEXT REFERENCES entities(id) ON DELETE SET NULL,
+    expected_target_revision TEXT CHECK (expected_target_revision IS NULL OR length(trim(expected_target_revision)) > 0),
+    action                   TEXT NOT NULL CHECK (action IN ('create', 'update', 'merge', 'archive')),
+    payload_json             TEXT NOT NULL CHECK (length(trim(payload_json)) > 0 AND json_valid(payload_json) AND json_type(payload_json) = 'object'),
+    diff_summary_json        TEXT NOT NULL DEFAULT '{}' CHECK (length(trim(diff_summary_json)) > 0 AND json_valid(diff_summary_json) AND json_type(diff_summary_json) = 'object'),
+    status                   TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+    created_at               INTEGER NOT NULL CHECK (created_at >= 0),
+    resolved_at              INTEGER CHECK (resolved_at IS NULL OR resolved_at >= 0),
+    resolved_by              TEXT,
+    CHECK (action = 'create' OR target_entity_id IS NULL OR expected_target_revision IS NOT NULL),
+    CHECK (
+        (status = 'pending' AND resolved_at IS NULL AND resolved_by IS NULL)
+        OR
+        (status IN ('approved', 'rejected') AND resolved_at IS NOT NULL AND resolved_by IS NOT NULL AND length(trim(resolved_by)) > 0)
+    )
 ) STRICT;
 
 CREATE INDEX idx_staging_status_time ON staging_proposals (status, created_at DESC);

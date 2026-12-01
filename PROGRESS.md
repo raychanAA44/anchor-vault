@@ -8,7 +8,7 @@
 ## 一、历史基座与视觉壳现状（诚实边界）
 
 ### 后端基座（已筑底，业务读写待接通）
-- [x] **[DONE] CH-02 契约与底层加密骨架**：`schemas/ch02/*.schema.json`、`entities.rs`、`0001_ch02.sql`（10 表）、`SqlCipherDb`（ADR-001 `bundled-sqlcipher-vendored-openssl`）、`crypto.rs`（`Argon2id`/`HKDF`/`ZeroizeOnDrop`）、`cold.rs`、`fingerprint.rs`、`contract_tests.rs`。
+- [x] **[DONE] CH-02 契约与底层加密骨架**：`schemas/ch02/*.schema.json`、`entities.rs`、`0001_ch02.sql`（7 张 CH-02 基础真相域表，含分组/关联物理子表共 10 表）、`SqlCipherDb`（ADR-001 `bundled-sqlcipher-vendored-openssl`）、`crypto.rs`（`Argon2id`/`HKDF`/`ZeroizeOnDrop`）、`cold.rs`、`fingerprint.rs`、`contract_tests.rs`。
 - [ ] **[GAP] 业务空心化与双模型未收口**：`commands_ch02.rs` 查询当前多为 `NotImplemented`；仍遗留 V0.1 `GraphStore` / `hot.rs` / `commands.rs`；`keys.rs` 使用随机 dev key，`lib.rs` 首启仍灌 `mock_vault_v01.json`。
 
 ### 视觉轨 S0–S6（2026-11-30 交付：**视觉壳 / Mock 态**）
@@ -24,10 +24,10 @@
 
 ### Phase 0 · 止血与契约统一
 - [x] **[DONE] S0-GIT**：建立 `archive/v2.1-collab-hub` 留档分支、加固 `.gitignore` 敏感文件防护、统一全仓 SSOT 文档（消除 v4.0/v4.4、`PlainSandboxStorage` 与 `rusqlite` 口径漂移）、冻结干净源码基线。
-- [ ] **[NEXT] S0-CONTRACT**：新增 `0002_staging.sql`（`staging_proposals` STRICT 表）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。
+- [x] **[SUBMITTED · AWAITING_P1A_GATE] S0-CONTRACT**：已完成 `0002_staging.sql`（`staging_proposals` STRICT 强约束表 + `usage_events.kind`）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）与命令映射总表（`schemas/ch02/README.md`）、事务原子并发迁移、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。`S0-CONTRACT` 已提交（含本轮 `S0-CONTRACT-FIX` 整改），**尚未放行；待 PM 关口签收放行后再启动 Phase 1A**。
 
 ### 后续待放行阶段（严禁跨关口抢跑）
-- [ ] **Phase 1A（V0.1 真数据闭环）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE`（SQLCipher 7 表 CRUD、单真源收口退役 `hot.rs`/`commands.rs`、前后端 IPC 全接线与假数据清理）。
+- [ ] **Phase 1A（V0.1 真数据闭环 · 待 PM 放行）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE`（SQLCipher 7 张 CH-02 基础真相域表 + `staging_proposals` CRUD、单真源收口退役 `hot.rs`/`commands.rs`、前后端 IPC 全接线与假数据清理）。
 - [ ] **Phase 1B（真安全与 UX 深化）**：`P1B-SEC-LOCK` + `P1B-UX-DEPTH`（`vault.envelope` 原子信封 + 真锁屏 + `zeroize` + `ViewOverview` 去渐变 + 宣纸 WCAG AA 修复 + TOTP 微环 + 资产库星阵热图/历史回滚）。
 - [ ] **Phase 2A–2B（邮箱中枢与本地智能）**：独立 `ViewMail.svelte`、独立审计 crate `mail-bridge`、注册台被动验证码条、真实本地 IDE 引擎与 SSH/OAuth 扩展。
 - [ ] **Phase 3–4（灾备同步与双向 MCP）**：24 词 BIP-39 复活、多端冲突 Diff、`<300KB` 离线 HTML、受限双向 MCP Server。

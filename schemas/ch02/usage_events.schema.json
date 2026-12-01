@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://anchor-vault.local/schemas/ch02/usage_events.schema.json",
   "title": "AnchorVault CH-02 Truth Table 04 · Usage Events",
-  "description": "隐私复制、显露、SSH 签名、验证码直拷等精确时间戳事件流。事件只记录目标指针与动作，严禁记录明文值。",
+  "description": "隐私复制、显露、SSH 签名、验证码直拷等精确时间戳事件流。action 保留 v1 交互原语枚举（12 项），kind 表达 v2 语义事件分类（11 项，对齐 usage_event_kinds，v1 历史缺省行默认 'usage'）。事件只记录目标指针与动作，严禁记录明文值。",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "items"],
@@ -13,6 +13,7 @@
   "$defs": {
     "UsageAction": {
       "type": "string",
+      "description": "v1 冻结交互原语（0001_ch02.sql usage_events.action 列约束）。",
       "enum": [
         "private_copy",
         "reveal",
@@ -28,6 +29,23 @@
         "export"
       ]
     },
+    "UsageKind": {
+      "type": "string",
+      "description": "v2 语义事件分类（0002_staging.sql usage_events.kind 列与 usage_event_kinds 元数据表）。v1 升级旧行默认 'usage'。",
+      "enum": [
+        "usage",
+        "copy",
+        "private_copy",
+        "reveal",
+        "ssh_sign",
+        "totp_copy",
+        "otp_copy",
+        "field_restore",
+        "export",
+        "audit",
+        "system"
+      ]
+    },
     "UsageEvent": {
       "type": "object",
       "additionalProperties": false,
@@ -35,6 +53,11 @@
       "properties": {
         "id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "action": { "$ref": "#/$defs/UsageAction" },
+        "kind": {
+          "$ref": "#/$defs/UsageKind",
+          "default": "usage",
+          "description": "v2 语义分类（缺省时按 v1 兼容语义归为 'usage'）。"
+        },
         "target_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "target_field": { "type": "string", "maxLength": 256 },
         "platform_id": { "$ref": "common.schema.json#/$defs/EntityId" },

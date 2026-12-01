@@ -126,15 +126,47 @@ impl SqlCipherDb {
     }
 
     fn apply_pragmas(&self) -> Result<(), DbError> {
+        self.execute_batch("PRAGMA cipher_memory_security = ON;")?;
+        self.ensure_wal_mode()?;
         self.execute_batch(
-            "PRAGMA cipher_memory_security = ON;\
-             PRAGMA journal_mode = WAL;\
-             PRAGMA synchronous = NORMAL;\
+            "PRAGMA synchronous = NORMAL;\
              PRAGMA foreign_keys = ON;\
              PRAGMA secure_delete = ON;\
              PRAGMA temp_store = MEMORY;\
              PRAGMA trusted_schema = OFF;",
         )
+    }
+
+    /// 双连接并发首次建库同时执行 `PRAGMA journal_mode = WAL` 时可能触发
+    /// SQLite `SHARED -> RESERVED` 升级死锁而绕过 `busy_timeout` 直接返回 `SQLITE_BUSY`；
+    /// 先探查当前模式并在忙时退避重试以消除建库竞态。
+    fn ensure_wal_mode(&self) -> Result<(), DbError> {
+        for attempt in 0..25 {
+            match self
+                .conn
+                .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            {
+                Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+                Ok(_) => {}
+                Err(err) if is_busy(&err) && attempt < 24 => {
+                    std::thread::sleep(Duration::from_millis(10 + (attempt as u64) * 5));
+                    continue;
+                }
+                Err(err) => return Err(DbError::Query(err.to_string())),
+            }
+
+            match self
+                .conn
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get::<_, String>(0))
+            {
+                Ok(_) => return Ok(()),
+                Err(err) if is_busy(&err) && attempt < 24 => {
+                    std::thread::sleep(Duration::from_millis(10 + (attempt as u64) * 5));
+                }
+                Err(err) => return Err(DbError::Exec(err.to_string())),
+            }
+        }
+        Err(DbError::Exec("切换 WAL 模式超时".to_string()))
     }
 
     fn verify_key(&self) -> Result<(), DbError> {
@@ -159,6 +191,13 @@ fn set_key(conn: &Connection, key: &[u8]) -> Result<(), DbError> {
 
 fn is_invalid_key(err: &rusqlite::Error) -> bool {
     matches!(err.sqlite_error_code(), Some(ErrorCode::NotADatabase))
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 /// 编译进二进制的 SQLite/SQLCipher 版本（不打开数据库）。

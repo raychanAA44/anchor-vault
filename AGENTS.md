@@ -23,7 +23,7 @@
    - 前端 `src/**` 严禁 `fetch`、`XMLHttpRequest`、`WebSocket` 访问公网，严禁引用外部 CDN 字体/图标/脚本。
 2. **SQLCipher 单真源 + 冷热物理隔离（ADR-001 明确例外）**
    - **严禁明文 SQLite 落盘**（禁 `sqlx`、`libsql`、`tauri-plugin-sql` 及未启用加密特性的 `rusqlite`）。
-   - **ADR-001 明确例外**：经项目所有者批准，**唯一允许 `rusqlite`（仅限 `bundled-sqlcipher-vendored-openssl` 加密特性）** 作为 `SQLCipher (WAL)` 关系数据库封装；7 张本地真相表（含 `0002_staging.sql` 的 `staging_proposals`）为唯一权威后端真源。
+   - **ADR-001 明确例外**：经项目所有者批准，**唯一允许 `rusqlite`（仅限 `bundled-sqlcipher-vendored-openssl` 加密特性）** 作为 `SQLCipher (WAL)` 关系数据库封装；**7 张 CH-02 基础真相域表 + 独立 AI 零信任暂存闸表（`staging_proposals`，由 `0002_staging.sql` 引入）**为唯一权威后端真源。
    - 敏感原文（密码、完整卡号、CVV、私钥、TOTP Secret、OAuth Token、邮件原文/验证码/附件）零入关系表，统一存入独立 `SHA-256 + Zstd + XChaCha20-Poly1305` 加密冷块并按需懒加载。
    - 持有明文密钥的 Rust 结构体必须派生 `zeroize::ZeroizeOnDrop`；主口令通过 `vault.envelope`（`Argon2id` + `HKDF` 包裹随机 `RootKey`）派生子密钥。
 3. **禁触碰杀毒红线（Anti-InfoStealer）**
