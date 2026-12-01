@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/graph.schema.json",
+  "title": "AnchorVaultGraphDocument",
+  "description": "Anchor Vault 纯离线热图谱与冷资产索引契约（V0.1 核心 + V0.2~V1.0 向前兼容槽位）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["meta", "nodes", "edges"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "vault_id", "updated_at", "cold_blobs_index"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "vault_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "updated_at": {
+          "type": "integer",
+          "description": "Unix 时间戳（秒）"
+        },
+        "cold_blobs_index": {
+          "type": "object",
+          "description": "冷资产分块索引（V0.1 默认为空对象，V0.5+ 存放登录态与 SSH 私钥指针）",
+          "additionalProperties": {
+            "$ref": "#/$defs/ColdBlobMeta"
+          }
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VaultNode"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/VaultEdge"
+      }
+    }
+  },
+  "$defs": {
+    "NodeType": {
+      "type": "string",
+      "enum": [
+        "email",
+        "phone",
+        "card",
+        "identity",
+        "proxy",
+        "server",
+        "ssh_key",
+        "person",
+        "platform"
+      ]
+    },
+    "AccountStatus": {
+      "type": "string",
+      "enum": ["active", "cooldown", "appealing", "out", "migrated"]
+    },
+    "ColdBlobMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "size_bytes", "sha256", "updated_at"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["session_json", "ssh_key"]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "updated_at": {
+          "type": "integer"
+        }
+      }
+    },
+    "VaultNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "label", "alias_l0", "status", "attrs"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^node_[a-z0-9_]+$"
+        },
+        "type": {
+          "$ref": "#/$defs/NodeType"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "人类可读主标识，如邮箱、脱敏卡尾号、平台名"
+        },
+        "alias_l0": {
+          "type": "string",
+          "minLength": 1,
+          "description": "L0 级脱敏代号，用于防窥模式及零明文 AI 拓扑分析"
+        },
+        "status": {
+          "$ref": "#/$defs/AccountStatus"
+        },
+        "isolation_group": {
+          "type": ["string", "null"],
+          "description": "防关联隔离组标签，跨组复用同卡/同手机/同网段将触发冲突雷达"
+        },
+        "region_tag": {
+          "type": ["string", "null"],
+          "description": "ISO 地区代码或自定义地区标签，如 US / JP / CN / DE"
+        },
+        "attrs": {
+          "type": "object",
+          "description": "动态非空扩展字段（严禁写入空字符串占位，遵循空白即隐藏）",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cold_ref": {
+          "type": ["string", "null"],
+          "description": "指向 meta.cold_blobs_index 的键名（如 SSH 私钥原文）"
+        }
+      }
+    },
+    "IncidentRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "opened_at", "trigger_tags"],
+      "properties": {
+        "id": { "type": "string" },
+        "error_id": { "type": ["string", "null"] },
+        "case_id": { "type": ["string", "null"] },
+        "trigger_tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "opened_at": { "type": "integer" },
+        "followup_due": { "type": ["integer", "null"] },
+        "summary": { "type": ["string", "null"] }
+      }
+    },
+    "RuntimeSecretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "name", "scopes"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": {
+          "type": "string",
+          "enum": ["api_key", "mcp_token", "oauth", "webhook"]
+        },
+        "name": { "type": "string" },
+        "scopes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "secret_hint": {
+          "type": ["string", "null"],
+          "description": "仅用于界面展示的前后缀脱敏提示，如 sk-proj-***9a2f"
+        },
+        "local_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "expires_at": { "type": ["string", "null"] }
+      }
+    },
+    "SessionBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cold_blob_id", "env_lock", "captured_at"],
+      "properties": {
+        "cold_blob_id": { "type": "string" },
+        "env_lock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["proxy_node_id", "browser_profile"],
+          "properties": {
+            "proxy_node_id": { "type": ["string", "null"] },
+            "ua_hash": { "type": ["string", "null"] },
+            "browser_profile": { "type": "string" }
+          }
+        },
+        "captured_at": { "type": "integer" },
+        "expires_at": { "type": ["integer", "null"] }
+      }
+    },
+    "VaultEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "source_hub_id",
+        "platform_id",
+        "linked_asset_ids",
+        "status",
+        "account_meta"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^edge_[a-z0-9_]+$"
+        },
+        "source_hub_id": {
+          "type": "string",
+          "description": "主轴资产节点 ID（通常为 email 或 phone）"
+        },
+        "platform_id": {
+          "type": "string",
+          "description": "对应平台节点 ID（type 必须为 platform）"
+        },
+        "linked_asset_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string" },
+          "description": "该平台账号互链的所有外围资产节点 ID（银行卡、辅助手机、使用者、代理、身份地址）"
+        },
+        "status": {
+          "$ref": "#/$defs/AccountStatus"
+        },
+        "account_meta": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "username": { "type": "string" },
+            "registered_at": { "type": "string" },
+            "common_ip": { "type": "string" },
+            "kyc_status": { "type": "string" },
+            "notes": { "type": "string" }
+          }
+        },
+        "incidents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IncidentRecord" }
+        },
+        "runtime_secrets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RuntimeSecretRef" }
+        },
+        "session_binding": {
+          "anyOf": [
+            { "$ref": "#/$defs/SessionBinding" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

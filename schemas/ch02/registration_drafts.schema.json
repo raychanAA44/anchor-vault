@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/registration_drafts.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 07 · Registration Drafts",
+  "description": "注册台尚未转正的草稿：6 类资产勾选、手动/规则/助手三源状态、[临时] 资产暂存、注册回执与密码策略。草稿绝不污染主资产库，转正前必须经人工确认。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/RegistrationDraft" } }
+  },
+  "$defs": {
+    "ChecklistSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checked"],
+      "properties": {
+        "checked": { "type": "boolean" },
+        "asset_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "is_temporary": { "type": "boolean" },
+        "source": { "$ref": "common.schema.json#/$defs/SourceTag" }
+      }
+    },
+    "Checklist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["email", "phone", "ip_container", "identity", "card", "billing_address"],
+      "properties": {
+        "email": { "$ref": "#/$defs/ChecklistSlot" },
+        "phone": { "$ref": "#/$defs/ChecklistSlot" },
+        "ip_container": { "$ref": "#/$defs/ChecklistSlot" },
+        "identity": { "$ref": "#/$defs/ChecklistSlot" },
+        "card": { "$ref": "#/$defs/ChecklistSlot" },
+        "billing_address": { "$ref": "#/$defs/ChecklistSlot" }
+      }
+    },
+    "DraftField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "source"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "value_masked": { "$ref": "common.schema.json#/$defs/MaskedText" },
+        "value_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "source": { "$ref": "common.schema.json#/$defs/SourceTag" },
+        "locked": { "type": "boolean" }
+      }
+    },
+    "TempAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["temp_id", "asset_type", "label", "created_at"],
+      "properties": {
+        "temp_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "asset_type": {
+          "type": "string",
+          "enum": ["email", "phone", "ip_container", "identity", "card", "billing_address"]
+        },
+        "label": { "type": "string", "maxLength": 128 },
+        "payload_masked": { "$ref": "common.schema.json#/$defs/MaskedText" },
+        "payload_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "promoted_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" }
+      }
+    },
+    "Receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "confirmation_no": { "type": "string", "maxLength": 128 },
+        "submitted_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "notes": { "type": "string", "maxLength": 2048 },
+        "screenshot_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" }
+      }
+    },
+    "RegistrationDraft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "target_platform_name",
+        "status",
+        "checklist",
+        "form_mode",
+        "fields",
+        "temp_assets",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "target_platform_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "platform_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "status": { "type": "string", "enum": ["draft", "ready", "submitted", "promoted", "discarded"] },
+        "checklist": { "$ref": "#/$defs/Checklist" },
+        "form_mode": { "type": "string", "enum": ["basic", "full"] },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/DraftField" } },
+        "password_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["pattern", "random", "manual"] },
+            "pattern_note": { "type": "string", "maxLength": 256 }
+          }
+        },
+        "temp_assets": { "type": "array", "items": { "$ref": "#/$defs/TempAsset" } },
+        "receipt": { "$ref": "#/$defs/Receipt" },
+        "risk_tier": { "type": "string", "enum": ["low", "medium", "high"] },
+        "promoted_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

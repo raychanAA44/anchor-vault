@@ -1,0 +1,252 @@
+<!-- Anchor Vault v4.4 · 本地秒搜 / 命令面板（S6）
+     规格书 CH-09/CH-13：纯本地索引，0 网络请求；⌘K / Ctrl+K 全局呼出。
+-->
+<script lang="ts">
+  import { tick } from "svelte";
+  import { appState, showToast, showNotice } from "../stores/appState.svelte";
+  import { t } from "../i18n";
+  import { isMac, modCombo } from "../platform";
+
+  interface Item {
+    id: string;
+    group: "nav" | "asset" | "action";
+    label: string;
+    hint: string;
+    action: () => void;
+  }
+
+  let query = $state("");
+  let selected = $state(0);
+  let inputEl = $state<HTMLInputElement | null>(null);
+
+  const navItems = $derived<Item[]>([
+    { id: "nav-ov", group: "nav", label: t("nav_ov"), hint: modCombo("1"), action: () => { appState.page = "overview"; } },
+    { id: "nav-va", group: "nav", label: t("nav_va"), hint: modCombo("2"), action: () => { appState.page = "vault"; } },
+    { id: "nav-re", group: "nav", label: t("nav_re"), hint: modCombo("3"), action: () => { appState.page = "register"; } },
+    { id: "nav-gr", group: "nav", label: t("nav_gr"), hint: modCombo("4"), action: () => { appState.page = "graph"; } },
+  ]);
+
+  const assetItems: Item[] = [
+    { id: "as-1", group: "asset", label: "Oracle · Old-US", hint: "Cloud · US-CA · banned", action: () => { appState.focusVaultId = "a-4"; appState.page = "vault"; } },
+    { id: "as-2", group: "asset", label: "OpenAI · Main", hint: "AI · US-CA · conflict", action: () => { appState.focusVaultId = "a-3"; appState.page = "vault"; } },
+    { id: "as-3", group: "asset", label: "AWS · us-east-1", hint: "Cloud · US-CA", action: () => { appState.focusVaultId = "a-2"; appState.page = "vault"; } },
+    { id: "as-4", group: "asset", label: "Stripe · DE", hint: "Finance · US-DE", action: () => { appState.focusVaultId = "a-1"; appState.page = "vault"; } },
+    { id: "as-5", group: "asset", label: "GitHub · ray", hint: "Dev · 2FA", action: () => { appState.focusVaultId = "a-5"; appState.page = "vault"; } },
+    { id: "as-6", group: "asset", label: "Cloudflare · anchor.studio", hint: "DNS · 5 zones", action: () => { appState.focusVaultId = "a-6"; appState.page = "vault"; } },
+    { id: "as-7", group: "asset", label: "Brex Corporate *1185", hint: "Card · US-DE", action: () => { appState.focusVaultId = "a-1"; appState.page = "vault"; } },
+    { id: "as-9", group: "asset", label: "Mercury Visa *4829", hint: "Card · US-CA · conflict", action: () => { appState.page = "vault"; } },
+    { id: "as-8", group: "asset", label: "Dover DE 19901", hint: "Address · ZIP matched", action: () => { appState.focusVaultId = "a-2"; appState.page = "vault"; } },
+  ];
+
+  const actionItems = $derived<Item[]>([
+    {
+      id: "ac-keymap", group: "action", label: t("settings_keymap"), hint: modCombo("/"),
+      action: () => { appState.keymapOpen = true; },
+    },
+    {
+      id: "ac-console", group: "action", label: t("k_console"), hint: modCombo("J"),
+      action: () => { appState.consoleOpen = true; appState.consoleTab = "cmd"; },
+    },
+    {
+      id: "ac-tools", group: "action", label: t("tab_tools"), hint: isMac ? "⌘⇧2" : "Ctrl+Shift+2",
+      action: () => { appState.consoleOpen = true; appState.consoleTab = "tools"; },
+    },
+    {
+      id: "ac-boot", group: "action", label: t("settings_replay_boot"), hint: "S6",
+      action: () => { appState.coldStartOpen = true; },
+    },
+    {
+      id: "ac-empty", group: "action", label: t("settings_empty_toggle"), hint: appState.demoEmpty ? "ON" : "OFF",
+      action: () => {
+        appState.demoEmpty = !appState.demoEmpty;
+        showToast(appState.demoEmpty ? t("settings_empty_toggle") : t("nav_ov"));
+      },
+    },
+    {
+      id: "ac-error", group: "action", label: t("settings_error_demo"), hint: "S6",
+      action: () => showNotice({
+        tone: "error",
+        title: t("err_channel_title"),
+        message: t("err_channel_msg"),
+        retry: true,
+        switchProxy: true,
+      }),
+    },
+    {
+      id: "ac-lock", group: "action", label: t("k_lock"), hint: modCombo("L"),
+      action: () => { appState.locked = true; showToast(t("lock_locked_toast")); },
+    },
+  ]);
+
+  const results = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    const all = [...navItems, ...assetItems, ...actionItems];
+    if (!q) return all;
+    return all.filter((i) => `${i.label} ${i.hint}`.toLowerCase().includes(q));
+  });
+
+  const grouped = $derived.by(() => {
+    const groups: Array<{ key: "nav" | "asset" | "action"; label: string; items: Item[] }> = [
+      { key: "nav", label: t("palette_nav"), items: [] },
+      { key: "asset", label: t("palette_assets"), items: [] },
+      { key: "action", label: t("palette_actions"), items: [] },
+    ];
+    for (const item of results) groups.find((g) => g.key === item.group)?.items.push(item);
+    return groups.filter((g) => g.items.length > 0);
+  });
+
+  function close() {
+    appState.paletteOpen = false;
+    query = "";
+    selected = 0;
+  }
+
+  function run(item: Item) {
+    close();
+    item.action();
+  }
+
+  function onInputKey(e: KeyboardEvent) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      selected = results.length ? (selected + 1) % results.length : 0;
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      selected = results.length ? (selected - 1 + results.length) % results.length : 0;
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const item = results[selected];
+      if (item) run(item);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && appState.paletteOpen) {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  $effect(() => {
+    if (appState.paletteOpen) {
+      tick().then(() => inputEl?.focus());
+    }
+  });
+
+  function onQuery() {
+    selected = 0;
+  }
+
+  function indexOfItem(id: string): number {
+    return results.findIndex((i) => i.id === id);
+  }
+</script>
+
+<svelte:window onkeydown={onWindowKey} />
+
+{#if appState.paletteOpen}
+  <button class="cp-backdrop" aria-label={t("palette_hint")} onclick={close}></button>
+  <div class="cp-panel" role="dialog" aria-modal="true" aria-label={t("palette_title")} tabindex="-1">
+    <div class="cp-search">
+      <span class="cp-mark f-mono" aria-hidden="true">›</span>
+      <input
+        bind:this={inputEl}
+        class="cp-input"
+        bind:value={query}
+        oninput={onQuery}
+        onkeydown={onInputKey}
+        placeholder={t("palette_placeholder")}
+        aria-label={t("palette_title")}
+      />
+      <span class="cp-kbd f-mono">ESC</span>
+    </div>
+
+    <div class="cp-results" role="listbox" aria-label={t("palette_title")}>
+      {#if results.length === 0}
+        <div class="cp-empty">{t("palette_empty")}</div>
+      {:else}
+        {#each grouped as group (group.key)}
+          <div class="cp-group-title f-mono">{group.label}</div>
+          {#each group.items as item (item.id)}
+            {@const idx = indexOfItem(item.id)}
+            <button
+              class="cp-item"
+              class:on={idx === selected}
+              role="option"
+              aria-selected={idx === selected}
+              onclick={() => run(item)}
+              onpointerenter={() => { selected = idx; }}
+            >
+              <span class={`cp-kind ${item.group}`}>{item.group === "nav" ? "VIEW" : item.group === "asset" ? "ASSET" : "ACT"}</span>
+              <span class="cp-label">{item.label}</span>
+              <span class="cp-hint f-mono">{item.hint}</span>
+            </button>
+          {/each}
+        {/each}
+      {/if}
+    </div>
+
+    <footer class="cp-foot f-mono">{t("palette_hint")}</footer>
+  </div>
+{/if}
+
+<style>
+  .cp-backdrop {
+    position: fixed; inset: 0; z-index: 190;
+    border: none; background: rgba(6, 5, 4, 0.58); cursor: default;
+  }
+  .cp-panel {
+    position: fixed; z-index: 191; left: 50%; top: 12vh; transform: translateX(-50%);
+    width: min(620px, calc(100vw - 80px)); max-height: 66vh;
+    display: flex; flex-direction: column;
+    background: var(--bg-1); border: 1px solid var(--l-g);
+    box-shadow: 0 24px 80px rgba(0,0,0,0.5);
+    animation: cp-in 0.16s ease both;
+  }
+  @keyframes cp-in { from { opacity: 0; transform: translateX(-50%) translateY(5px); } to { opacity: 1; transform: translateX(-50%); } }
+
+  .cp-search {
+    display: flex; align-items: center; gap: 9px; height: 42px;
+    padding: 0 14px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
+  }
+  .cp-mark { color: var(--gold); font-size: 14px; }
+  .cp-input {
+    flex: 1; border: none; background: transparent; color: var(--t-1);
+    font-family: var(--font-serif); font-size: 13px; outline: none;
+  }
+  .cp-input::placeholder { color: var(--t-4); }
+  .cp-kbd {
+    font-size: 9px; color: var(--t-4); border: 1px solid var(--l-1);
+    padding: 1px 4px; border-radius: 2px;
+  }
+
+  .cp-results { overflow-y: auto; padding: 5px 0 8px; }
+  .cp-group-title {
+    font-size: 8.5px; letter-spacing: 0.14em; color: var(--gold);
+    padding: 7px 14px 3px;
+  }
+  .cp-item {
+    width: 100%; display: flex; align-items: center; gap: 9px;
+    border: none; border-left: 2px solid transparent; background: transparent;
+    padding: 5px 14px; cursor: pointer; text-align: left;
+  }
+  .cp-item.on { background: var(--act); border-left-color: var(--gold); }
+  .cp-kind {
+    font-family: var(--font-mono); font-size: 8px; letter-spacing: 0.06em;
+    width: 38px; flex-shrink: 0; color: var(--t-4);
+  }
+  .cp-kind.nav { color: var(--gold); }
+  .cp-kind.asset { color: var(--ok); }
+  .cp-kind.action { color: var(--warn); }
+  .cp-label { font-size: 12px; color: var(--t-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cp-item.on .cp-label { color: var(--t-1); }
+  .cp-hint { font-size: 9px; color: var(--t-4); flex-shrink: 0; }
+  .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-4); }
+  .cp-foot {
+    padding: 6px 14px; border-top: 1px solid var(--l-1); background: var(--bg-0);
+    font-size: 9px; color: var(--t-4);
+  }
+</style>

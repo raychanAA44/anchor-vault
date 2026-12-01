@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/field_history.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 05 · Field History",
+  "description": "任意字段原地编辑、批量导入、图谱换绑与 AI 提案合并前的旧值压栈。敏感旧值/新值原文只允许存放于冷块，表中仅保留掩码与指针。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/FieldHistoryEntry" } }
+  },
+  "$defs": {
+    "ChangeSource": {
+      "type": "string",
+      "enum": ["manual_edit", "bulk_import", "graph_rebind", "migration", "ai_proposal", "field_restore"]
+    },
+    "FieldHistoryEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "entity_id", "field_path", "change_source", "actor", "changed_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "field_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "点分路径，如 attributes.line1 或 attributes.billing_address_id。"
+        },
+        "old_value_masked": { "$ref": "common.schema.json#/$defs/MaskedText" },
+        "new_value_masked": { "$ref": "common.schema.json#/$defs/MaskedText" },
+        "old_value_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "new_value_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "change_source": { "$ref": "#/$defs/ChangeSource" },
+        "actor": { "$ref": "common.schema.json#/$defs/Actor" },
+        "changed_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "batch_id": { "type": "string", "maxLength": 64 },
+        "restored_from_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "note": { "type": "string", "maxLength": 512 }
+      }
+    }
+  }
+}

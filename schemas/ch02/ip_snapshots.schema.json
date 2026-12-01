@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/ip_snapshots.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 03 · IP Snapshots",
+  "description": "不可变动态 IP 快照事件：精确 IP、/24（IPv6 为等价前缀）网段、ASN、网络性质、纯净度风险分与地理邮编校准。账号绑定关系通过 bound_* 与 edges 双重可追溯。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/IpSnapshot" } }
+  },
+  "$defs": {
+    "IpSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "exact_ip",
+        "cidr",
+        "network_type",
+        "risk_score",
+        "country_code",
+        "captured_at",
+        "source",
+        "created_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "exact_ip": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "IPv4 或 IPv6 字面量；不做任何在线反查。"
+        },
+        "cidr": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9A-Fa-f:.]+/[0-9]{1,3}$",
+          "description": "IPv4 固定 /24；IPv6 使用等价聚合前缀（如 /48）。"
+        },
+        "asn": { "type": "integer", "minimum": 0 },
+        "asn_org": { "type": "string", "maxLength": 128 },
+        "network_type": {
+          "type": "string",
+          "enum": ["residential_isp", "business_isp", "datacenter", "proxy", "mobile", "unknown"]
+        },
+        "risk_score": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "country_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "city": { "type": "string", "maxLength": 128 },
+        "postal_code": { "type": "string", "maxLength": 32 },
+        "captured_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "source": {
+          "type": "string",
+          "enum": ["registration", "appeal", "login", "health_check", "manual", "import"]
+        },
+        "proxy_node_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "bound_platform_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "bound_registration_draft_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

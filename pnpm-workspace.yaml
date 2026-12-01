@@ -1,0 +1,7 @@
+onlyBuiltDependencies:
+  - esbuild
+allowBuilds:
+  esbuild: true
+# packages/ subdirs activated when browser-bridge / mobile-capsule-ui go live (V0.8+)
+# packages:
+#   - "packages/*"

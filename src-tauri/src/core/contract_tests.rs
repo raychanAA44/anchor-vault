@@ -1,0 +1,713 @@
+//! CH-02 契约一致性测试：
+//! 1. 所有 JSON Schema 均可解析且带 `$id`；
+//! 2. Rust DTO 序列化结果 100% 通过对应 Schema（含跨文件 `$ref`）；
+//! 3. 七张真相表与关键列存在于 SQLCipher 迁移；
+//! 4. `entity_type` 与 `attributes.kind` 永不漂移。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use jsonschema::{Retrieve, Uri};
+use serde_json::Value;
+
+use crate::core::entities::{
+    contract_version, AddressAttributes, AddressSnapshot, AppealLog, AppealLogType, AppealStatus,
+    AppealTimelineEntry, AssetType, AuditChannel, BrowserContainerAttributes, CardAttributes,
+    CardBrand, CardStatus, Checklist, CloudAccountAttributes, CloudApiExportFormat, ContainerKind,
+    DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes, EmailLoginMethod,
+    EntitiesDocument, Entity, EntityAttributes, FingerprintAlgo, FormMode, Group,
+    IdentityAttributes, IpSnapshot, IpSource, LineType, MailChannel, MailEventClass,
+    MailLinkStatus, MailMessage, MailProtocol, Money, NetworkType, PasswordMode, PhoneAttributes,
+    PlatformAccountAttributes, PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol,
+    ProxyStatus, Receipt, RegistrationDraft, RiskPropagation, RiskTier, SecurityQuestion,
+    ServerEntry, ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType, Subscription,
+    SubscriptionCycle, TableDocument, TempAsset, UsageAction, UsageContext, UsageEvent,
+};
+
+const SCHEMA_FILES: &[&str] = &[
+    "entities.schema.json",
+    "mail_messages.schema.json",
+    "ip_snapshots.schema.json",
+    "usage_events.schema.json",
+    "field_history.schema.json",
+    "appeal_logs.schema.json",
+    "registration_drafts.schema.json",
+    "field_catalog.schema.json",
+    "common.schema.json",
+];
+
+#[derive(Clone)]
+struct InMemoryRetriever {
+    schemas: HashMap<String, Value>,
+}
+
+impl Retrieve for InMemoryRetriever {
+    fn retrieve(
+        &self,
+        uri: &Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.schemas
+            .get(uri.as_str())
+            .cloned()
+            .ok_or_else(|| format!("未解析的 Schema 引用: {uri}").into())
+    }
+}
+
+fn schema_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../schemas/ch02")
+}
+
+fn load_schemas() -> HashMap<String, Value> {
+    let dir = schema_dir();
+    let mut schemas = HashMap::new();
+    for entry in
+        fs::read_dir(&dir).unwrap_or_else(|err| panic!("读取 {} 失败: {err}", dir.display()))
+    {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|err| panic!("{} JSON 解析失败: {err}", path.display()));
+        let id = value
+            .get("$id")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{} 缺少 $id", path.display()));
+        schemas.insert(id.to_string(), value);
+    }
+    schemas
+}
+
+fn schema_id(file: &str) -> String {
+    format!("https://anchor-vault.local/schemas/ch02/{file}")
+}
+
+fn assert_valid(schema_file: &str, instance: &Value) {
+    let schemas = load_schemas();
+    let schema = schemas
+        .get(&schema_id(schema_file))
+        .unwrap_or_else(|| panic!("未加载 {schema_file}"))
+        .clone();
+    let validator = jsonschema::options()
+        .with_retriever(InMemoryRetriever { schemas })
+        .build(&schema)
+        .unwrap_or_else(|err| panic!("构建 {schema_file} 校验器失败: {err}"));
+
+    let errors: Vec<String> = validator
+        .iter_errors(instance)
+        .map(|err| format!("{} at {}", err, err.instance_path()))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{schema_file} 校验失败（{} 条）:\n{}\n实例:\n{}",
+        errors.len(),
+        errors.join("\n"),
+        serde_json::to_string_pretty(instance).unwrap()
+    );
+}
+
+fn sample_entities_document() -> EntitiesDocument {
+    let ts = 1_760_000_000_000i64;
+    let address_fp = format!("avfp1_{}", "a".repeat(32));
+
+    let identity = Entity::new(
+        "ent_identity_alice",
+        "Alice Chen",
+        EntityAttributes::Identity(IdentityAttributes {
+            chinese_name: Some("陈爱丽丝".to_string()),
+            first_name: Some("Alice".to_string()),
+            last_name: Some("Chen".to_string()),
+            subject_type: SubjectType::NaturalPerson,
+            date_of_birth: Some("1990-01-01".to_string()),
+            incorporation_date: None,
+            nationality: Some("US".to_string()),
+            primary_address_id: Some("ent_address_us_west".to_string()),
+            documents: vec![DocumentRef {
+                document_type: crate::core::entities::DocumentType::Passport,
+                last4: "X123".to_string(),
+                issuing_region: Some("US".to_string()),
+                expires_on: Some("2032-01-01".to_string()),
+                scan_ref: None,
+            }],
+            notes: None,
+        }),
+        ts,
+    );
+
+    let address = Entity::new(
+        "ent_address_us_west",
+        "US West Delaware Warehouse",
+        EntityAttributes::Address(AddressAttributes {
+            label: Some("US West".to_string()),
+            country_code: "US".to_string(),
+            region_code: Some("US-DE".to_string()),
+            admin_area: Some("DE".to_string()),
+            city: Some("Wilmington".to_string()),
+            line1: Some("1 Main Street".to_string()),
+            line2: None,
+            postal_code: "19801".to_string(),
+            fingerprint: Some(address_fp.clone()),
+            fingerprint_algo: Some(FingerprintAlgo::LatinV1),
+            is_default_billing: Some(true),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let card = Entity::new(
+        "ent_card_visa_4829",
+        "Visa 4829",
+        EntityAttributes::Card(CardAttributes {
+            label: Some("Primary Visa".to_string()),
+            holder_identity_id: Some("ent_identity_alice".to_string()),
+            brand: CardBrand::Visa,
+            last4: "4829".to_string(),
+            pan_ref: None,
+            expiry_month: Some(12),
+            expiry_year: Some(2030),
+            cvv_ref: None,
+            billing_address_id: "ent_address_us_west".to_string(),
+            bin_country: Some("US".to_string()),
+            currency: Some("USD".to_string()),
+            status: Some(CardStatus::Active),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let phone = Entity::new(
+        "ent_phone_us_01",
+        "+1 213 555 0100",
+        EntityAttributes::Phone(PhoneAttributes {
+            country_code: "+1".to_string(),
+            number_digits: "2135550100".to_string(),
+            number_formatted: Some("+1 (213) 555-0100".to_string()),
+            carrier: Some("T-Mobile".to_string()),
+            line_type: Some(LineType::Esim),
+            monthly_fee: Some(Money {
+                amount_minor: 1500,
+                currency: "USD".to_string(),
+            }),
+            owner_identity_id: Some("ent_identity_alice".to_string()),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let email = Entity::new(
+        "ent_email_primary",
+        "alice@example.com",
+        EntityAttributes::Email(EmailAttributes {
+            address: "alice@example.com".to_string(),
+            provider: Some("Example Mail".to_string()),
+            login_method: Some(EmailLoginMethod::Password),
+            recovery_email: Some("recovery@example.com".to_string()),
+            recovery_phone: Some("+1 213 555 0101".to_string()),
+            totp_secret_ref: None,
+            backup_codes_ref: None,
+            session_state_ref: None,
+            owner_identity_id: Some("ent_identity_alice".to_string()),
+            mail_channel: Some(MailChannel {
+                protocol: MailProtocol::Imap,
+                proxy_node_id: Some("ent_proxy_socks5".to_string()),
+                credential_ref: None,
+                last_sync_at: Some(ts),
+                online_status: Some(crate::core::entities::MailOnlineStatus::Online),
+            }),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let proxy = Entity::new(
+        "ent_proxy_socks5",
+        "US-DE SOCKS5 01",
+        EntityAttributes::ProxyNode(ProxyNodeAttributes {
+            name: "US-DE SOCKS5 01".to_string(),
+            host: Some("10.0.0.10".to_string()),
+            port: Some(1080),
+            protocol: ProxyProtocol::Socks5,
+            username_ref: None,
+            password_ref: None,
+            full_uri_ref: None,
+            asn: Some(7922),
+            asn_org: Some("Comcast".to_string()),
+            region_code: Some("US-DE".to_string()),
+            target_postal_code: Some("19801".to_string()),
+            group_id: Some("grp_primary".to_string()),
+            status: Some(ProxyStatus::Active),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let container = Entity::new(
+        "ent_container_chrome_us",
+        "Chrome Profile: US-DE",
+        EntityAttributes::BrowserContainer(BrowserContainerAttributes {
+            label: "Chrome Profile: US-DE".to_string(),
+            container_kind: Some(ContainerKind::ChromeProfile),
+            profile_hint: Some("Profile 4".to_string()),
+            fingerprint_hash: Some("fp_hash_demo".to_string()),
+            group_id: Some("grp_primary".to_string()),
+            status: Some(crate::core::entities::ContainerStatus::Active),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let platform = Entity::new(
+        "ent_platform_acme",
+        "Acme Cloud",
+        EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+            platform_name: "Acme Cloud".to_string(),
+            service_type: ServiceType::CloudServers,
+            login_url: Some("https://console.example.com/login".to_string()),
+            login_method: Some(PlatformLoginMethod::Password),
+            primary_email_id: Some("ent_email_primary".to_string()),
+            handle: Some("alice-ops".to_string()),
+            password_ref: None,
+            password_hint: Some("A••••••9".to_string()),
+            totp_secret_ref: None,
+            backup_codes_ref: None,
+            security_questions: vec![SecurityQuestion {
+                question: "First pet?".to_string(),
+                answer_ref: crate::core::entities::SecretRef {
+                    kind: crate::core::entities::SecretKind::SecurityAnswer,
+                    cold_blob_id: "b".repeat(64),
+                    hint: None,
+                },
+            }],
+            registration_identity_id: Some("ent_identity_alice".to_string()),
+            registration_address_snapshot: Some(AddressSnapshot {
+                address_id: Some("ent_address_us_west".to_string()),
+                country_code: "US".to_string(),
+                region_code: Some("US-DE".to_string()),
+                admin_area: Some("DE".to_string()),
+                city: Some("Wilmington".to_string()),
+                line1: Some("1 Main Street".to_string()),
+                line2: None,
+                postal_code: "19801".to_string(),
+                fingerprint: address_fp.clone(),
+                fingerprint_algo: Some(FingerprintAlgo::LatinV1),
+                captured_at: ts,
+            }),
+            registration_postal_code: Some("19801".to_string()),
+            registration_ip_snapshot_id: Some("ip_68_132_44_17".to_string()),
+            registered_at: Some(ts),
+            container_id: Some("ent_container_chrome_us".to_string()),
+            status: Some(crate::core::entities::PlatformAccountStatus::Active),
+            subscription: Some(Subscription {
+                plan: Some("Pro".to_string()),
+                amount_minor: Some(2000),
+                currency: Some("USD".to_string()),
+                cycle: Some(SubscriptionCycle::Monthly),
+                store_region_lock: Some("US".to_string()),
+                renew_at: Some(ts + 86_400_000),
+                note: None,
+            }),
+            notes: None,
+        }),
+        ts,
+    );
+
+    let cloud = Entity::new(
+        "ent_cloud_acme_tenancy",
+        "Acme Tenancy",
+        EntityAttributes::CloudAccount(CloudAccountAttributes {
+            console_url: "https://console.example.com".to_string(),
+            account_id: Some("acct-001".to_string()),
+            tenancy_id: Some("tenancy-001".to_string()),
+            root_credential_ref: None,
+            iam_credential_refs: vec![],
+            mfa_recovery_refs: vec![],
+            api_export_format: Some(CloudApiExportFormat::Mcp),
+            api_export_ref: None,
+            servers: vec![ServerEntry {
+                host: "10.0.0.20".to_string(),
+                ssh_user: "root".to_string(),
+                port: Some(22),
+                os: Some("Ubuntu 24.04".to_string()),
+                region_code: Some("US-DE".to_string()),
+                ssh_key_id: Some("ent_ssh_ed25519".to_string()),
+            }],
+            notes: None,
+        }),
+        ts,
+    );
+
+    let ssh = Entity::new(
+        "ent_ssh_ed25519",
+        "ed25519 ops key",
+        EntityAttributes::SshKey(SshKeyAttributes {
+            algorithm: SshAlgorithm::Ed25519,
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemo".to_string(),
+            fingerprint: "SHA256:demoFingerprint".to_string(),
+            private_key_ref: None,
+            comment: Some("ops".to_string()),
+            created_at: Some(ts),
+        }),
+        ts,
+    );
+
+    let mut platform = platform;
+    platform.risk_propagation.push(RiskPropagation {
+        source_entity_id: "ent_platform_banned".to_string(),
+        source_status: crate::core::entities::RiskSourceStatus::Banned,
+        weight: 0.75,
+        propagated_at: ts,
+        reason: Some("shared /24".to_string()),
+    });
+
+    let group = Group {
+        id: "grp_primary".to_string(),
+        name: "Primary Daily".to_string(),
+        cross_group_isolation: true,
+        sort_order: Some(1),
+        created_at: ts,
+        updated_at: Some(ts),
+    };
+
+    let edge = Edge {
+        id: "edge_card_to_platform".to_string(),
+        from_entity_id: "ent_card_visa_4829".to_string(),
+        to_entity_id: "ent_platform_acme".to_string(),
+        relation: EdgeRelation::BilledTo,
+        group_id: Some("grp_primary".to_string()),
+        first_seen_at: Some(ts),
+        last_seen_at: Some(ts),
+        metadata: Some(EdgeMetadata {
+            registration_at: Some(ts),
+            note: None,
+            weight: Some(0.9),
+            source: Some(crate::core::entities::SourceTag::Manual),
+        }),
+        risk_propagation: vec![],
+        created_at: ts,
+    };
+
+    EntitiesDocument {
+        schema_version: contract_version(),
+        meta: None,
+        groups: vec![group],
+        entities: vec![
+            identity, address, card, phone, email, proxy, container, platform, cloud, ssh,
+        ],
+        edges: vec![edge],
+    }
+}
+
+#[test]
+fn all_ch02_schemas_parse_and_have_ids() {
+    let schemas = load_schemas();
+    assert_eq!(schemas.len(), SCHEMA_FILES.len());
+    for file in SCHEMA_FILES {
+        assert!(schemas.contains_key(&schema_id(file)), "缺少 {file} 的 $id");
+    }
+}
+
+#[test]
+fn every_ch02_schema_compiles() {
+    let schemas = load_schemas();
+    for (id, schema) in &schemas {
+        let retriever = InMemoryRetriever {
+            schemas: schemas.clone(),
+        };
+        jsonschema::options()
+            .with_retriever(retriever)
+            .build(schema)
+            .unwrap_or_else(|err| panic!("Schema {id} 编译失败: {err}"));
+    }
+}
+
+#[test]
+fn entities_document_matches_schema_and_kind_never_drifts() {
+    let doc = sample_entities_document();
+    let value = serde_json::to_value(&doc).unwrap();
+    assert_valid("entities.schema.json", &value);
+
+    let roundtrip: EntitiesDocument = serde_json::from_value(value).unwrap();
+    assert_eq!(roundtrip, doc, "Rust DTO 必须可无损反序列化");
+
+    for entity in &doc.entities {
+        let attr_kind = serde_json::to_value(&entity.attributes).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let type_kind = serde_json::to_value(&entity.entity_type).unwrap();
+        assert_eq!(attr_kind, type_kind.as_str().unwrap());
+        assert_eq!(entity.attributes.entity_type(), entity.entity_type);
+    }
+}
+
+#[test]
+fn all_seven_truth_tables_match_schema() {
+    let ts = 1_760_000_000_000i64;
+
+    let mail = MailMessage {
+        id: "mail_001".to_string(),
+        mailbox_entity_id: "ent_email_primary".to_string(),
+        remote_uid: "INBOX:1001".to_string(),
+        folder: Some("INBOX".to_string()),
+        from: Some(crate::core::entities::MailFrom {
+            address: "noreply@example.com".to_string(),
+            name: Some("Acme".to_string()),
+        }),
+        to_addresses: vec!["alice@example.com".to_string()],
+        subject: "Your verification code".to_string(),
+        received_at: ts,
+        event_class: MailEventClass::VerificationCode,
+        extracted_summary: Some(crate::core::entities::ExtractedSummary {
+            summary_text: Some("Acme login verification".to_string()),
+            merchant: Some("Acme".to_string()),
+            amount_minor: None,
+            currency: None,
+            event_at: Some(ts),
+        }),
+        verification_code_ref: None,
+        verification_expires_at: Some(ts + 600_000),
+        raw_eml_ref: None,
+        body_text_ref: None,
+        attachments: vec![],
+        linked_platform_ids: vec!["ent_platform_acme".to_string()],
+        link_status: MailLinkStatus::Linked,
+        risk_flags: vec![crate::core::entities::MailRiskFlag::TrackingPixel],
+        is_read: false,
+        labels: vec!["security".to_string()],
+        created_at: ts,
+    };
+    assert_valid(
+        "mail_messages.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![mail])).unwrap(),
+    );
+
+    let ip = IpSnapshot {
+        id: "ip_68_132_44_17".to_string(),
+        exact_ip: "68.132.44.17".to_string(),
+        cidr: "68.132.44.0/24".to_string(),
+        asn: Some(7922),
+        asn_org: Some("Comcast".to_string()),
+        network_type: NetworkType::ResidentialIsp,
+        risk_score: 18,
+        country_code: "US".to_string(),
+        region_code: Some("US-DE".to_string()),
+        city: Some("Wilmington".to_string()),
+        postal_code: Some("19801".to_string()),
+        captured_at: ts,
+        source: IpSource::Registration,
+        proxy_node_id: Some("ent_proxy_socks5".to_string()),
+        bound_platform_ids: vec!["ent_platform_acme".to_string()],
+        bound_registration_draft_ids: vec![],
+        created_at: ts,
+    };
+    assert_valid(
+        "ip_snapshots.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![ip])).unwrap(),
+    );
+
+    let usage = UsageEvent {
+        id: "use_001".to_string(),
+        action: UsageAction::TotpCopy,
+        target_entity_id: "ent_platform_acme".to_string(),
+        target_field: Some("attributes.totp_secret_ref".to_string()),
+        platform_id: Some("ent_platform_acme".to_string()),
+        group_id: Some("grp_primary".to_string()),
+        context: UsageContext::Overview,
+        occurred_at: ts,
+        session_id: Some("session_demo".to_string()),
+        detail: Some("hold-to-copy".to_string()),
+    };
+    assert_valid(
+        "usage_events.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![usage])).unwrap(),
+    );
+
+    let history = crate::core::entities::FieldHistoryEntry {
+        id: "hist_001".to_string(),
+        entity_id: "ent_address_us_west".to_string(),
+        field_path: "attributes.line1".to_string(),
+        old_value_masked: Some("1 Ma•••• St".to_string()),
+        new_value_masked: Some("2 Ma•••• St".to_string()),
+        old_value_ref: None,
+        new_value_ref: None,
+        change_source: crate::core::entities::ChangeSource::ManualEdit,
+        actor: crate::core::entities::Actor::Human,
+        changed_at: ts,
+        batch_id: None,
+        restored_from_id: None,
+        note: None,
+    };
+    assert_valid(
+        "field_history.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![history])).unwrap(),
+    );
+
+    let appeal = AppealLog {
+        id: "appeal_001".to_string(),
+        log_type: AppealLogType::Appeal,
+        platform_entity_id: Some("ent_platform_acme".to_string()),
+        error_code: Some("ACCOUNT_SUSPENDED".to_string()),
+        ticket_no: Some("CASE-19482710".to_string()),
+        status: AppealStatus::AwaitingReply,
+        opened_at: ts,
+        closed_at: None,
+        timeline: vec![AppealTimelineEntry {
+            at: ts,
+            actor: crate::core::entities::Actor::Human,
+            channel: AuditChannel::WebForm,
+            summary: "Submitted appeal".to_string(),
+            attachment_ref: None,
+        }],
+        template: Some(crate::core::entities::AppealTemplate {
+            lang: Some(crate::core::entities::AppealLang::ZhCn),
+            tone: Some(crate::core::entities::AppealTone::Firm),
+        }),
+        sensitive_audit: false,
+        related_usage_event_ids: vec![],
+        summary: Some("Suspended after payment review".to_string()),
+        notes: None,
+        created_at: ts,
+    };
+    assert_valid(
+        "appeal_logs.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![appeal])).unwrap(),
+    );
+
+    let draft = RegistrationDraft {
+        id: "draft_001".to_string(),
+        title: "Acme registration".to_string(),
+        target_platform_name: "Acme Cloud".to_string(),
+        platform_entity_id: None,
+        status: DraftStatus::Draft,
+        checklist: Checklist::empty(),
+        form_mode: FormMode::Basic,
+        fields: vec![crate::core::entities::DraftField {
+            key: "email".to_string(),
+            value_masked: Some("a•••@example.com".to_string()),
+            value_ref: None,
+            source: crate::core::entities::SourceTag::Manual,
+            locked: Some(true),
+        }],
+        password_policy: Some(crate::core::entities::PasswordPolicy {
+            mode: Some(PasswordMode::Pattern),
+            pattern_note: Some("Word+Year+Symbol".to_string()),
+        }),
+        temp_assets: vec![TempAsset {
+            temp_id: "temp_01".to_string(),
+            asset_type: AssetType::Email,
+            label: "Temp mailbox".to_string(),
+            payload_masked: Some("t•••@example.com".to_string()),
+            payload_ref: None,
+            created_at: ts,
+            promoted_entity_id: None,
+        }],
+        receipt: Some(Receipt {
+            confirmation_no: Some("RCPT-001".to_string()),
+            submitted_at: Some(ts),
+            notes: None,
+            screenshot_ref: None,
+        }),
+        risk_tier: Some(RiskTier::Low),
+        promoted_entity_id: None,
+        created_at: ts,
+        updated_at: ts,
+    };
+    assert_valid(
+        "registration_drafts.schema.json",
+        &serde_json::to_value(TableDocument::new(vec![draft])).unwrap(),
+    );
+}
+
+#[test]
+fn csp_and_dependency_manifest_remain_zero_outbound() {
+    const TAURI_CONF: &str = include_str!("../../tauri.conf.json");
+    let conf: Value = serde_json::from_str(TAURI_CONF).unwrap();
+    let csp = conf["app"]["security"]["csp"]
+        .as_str()
+        .expect("tauri.conf.json 必须显式声明 CSP");
+    assert!(
+        csp.contains("connect-src 'none'"),
+        "CSP 必须锁死 connect-src 'none'，实际: {csp}"
+    );
+
+    const CARGO: &str = include_str!("../../Cargo.toml");
+    // ADR-001：rusqlite 已被项目所有者明确批准用于 SQLCipher；
+    // 这里仍禁止网络客户端、sqlx、tauri-plugin-sql 与明文 SQLite 路径。
+    let banned = [
+        "reqwest",
+        "ureq",
+        "surf",
+        "hyper",
+        "tokio-tungstenite",
+        "sqlx",
+        "libsql",
+        "tauri-plugin-sql",
+    ];
+    for (index, line) in CARGO.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        for name in banned {
+            assert!(
+                !trimmed.contains(name),
+                "Cargo.toml 第 {} 行引入红线禁用依赖 {name}: {trimmed}",
+                index + 1
+            );
+        }
+    }
+    assert!(
+        CARGO.contains("bundled-sqlcipher-vendored-openssl"),
+        "ADR-001 要求 rusqlite 必须启用 bundled-sqlcipher-vendored-openssl"
+    );
+}
+
+#[test]
+fn sql_migration_contains_all_truth_tables_and_key_columns() {
+    const SQL: &str = include_str!("storage/migrations/0001_ch02.sql");
+    let expectations: &[(&str, &[&str])] = &[
+        (
+            "entities",
+            &["id", "entity_type", "attributes_json", "risk_json"],
+        ),
+        ("edges", &["from_entity_id", "to_entity_id", "relation"]),
+        (
+            "mail_messages",
+            &["mailbox_entity_id", "raw_eml_ref_json", "link_status"],
+        ),
+        (
+            "ip_snapshots",
+            &["exact_ip", "cidr", "risk_score", "source"],
+        ),
+        (
+            "usage_events",
+            &["action", "target_entity_id", "occurred_at"],
+        ),
+        (
+            "field_history",
+            &["field_path", "old_value_ref_json", "change_source"],
+        ),
+        (
+            "appeal_logs",
+            &["ticket_no", "timeline_json", "sensitive_audit"],
+        ),
+        (
+            "registration_drafts",
+            &["checklist_json", "temp_assets_json", "receipt_json"],
+        ),
+    ];
+
+    for (table, columns) in expectations {
+        assert!(
+            SQL.contains(&format!("CREATE TABLE {table}")),
+            "迁移缺少表 {table}"
+        );
+        for column in *columns {
+            assert!(SQL.contains(column), "表 {table} 缺少关键列 {column}");
+        }
+    }
+    assert!(SQL.contains("CREATE VIRTUAL TABLE entities_fts USING fts5"));
+    assert!(!SQL.to_ascii_lowercase().contains("password_plain"));
+}

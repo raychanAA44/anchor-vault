@@ -1,0 +1,323 @@
+/* ============================================================
+   Anchor Vault v4.4 · 全局设计令牌与骨架样式
+   视觉权威源：mm4.4..html（深渊墨金 Dark / 宣纸暗金 Light 双主题）
+   切片：S0 — 全局外壳与设计令牌
+   ============================================================ */
+
+@import "tailwindcss";
+
+/* ---- Tailwind v4 @theme — Design Tokens ---- */
+@theme {
+  /* 字体族 */
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  --font-mono:  "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  /* 深渊墨金 (Dark) 底板 */
+  --color-bg-0:  #0A0908;
+  --color-bg-1:  #100F0D;
+  --color-bg-2:  #161411;
+  --color-bg-3:  #1D1A16;
+  --color-bg-in: #080706;
+
+  /* 悬停 / 激活叠层 */
+  --color-hov: rgba(202, 168, 98, 0.055);
+  --color-act: rgba(202, 168, 98, 0.115);
+
+  /* 发丝线层次 */
+  --color-l1: rgba(240, 235, 226, 0.075);
+  --color-l2: rgba(240, 235, 226, 0.15);
+  --color-lg: rgba(202, 168, 98, 0.45);  /* 金色发丝 */
+
+  /* 文字层次 */
+  --color-t1: #F0ECE3;
+  --color-t2: #C8C2B6;
+  --color-t3: #8D877B;
+  --color-t4: #5C574E;
+
+  /* 四阶语义色 */
+  --color-gold:  #CAA862;
+  --color-ivory: #DCD5C7;
+  --color-err:   #D45B5B;
+  --color-warn:  #DDA03B;
+  --color-ok:    #4AA678;
+
+  /* 拟态卡包专属 */
+  --color-pocket-bg:    #12110F;
+  --color-pocket-edge:  rgba(202, 168, 98, 0.28);
+  --color-pocket-stitch:rgba(202, 168, 98, 0.22);
+
+  /* 圆角阶梯（规格书 1.3.3） */
+  --radius-card:    10px;   /* 拟态实体卡面 */
+  --radius-control: 2px;    /* 按钮/输入框/标签 */
+  --radius-layer:   3px;    /* 卡片容器/浮层 */
+
+  /* 定高锁死（规格书 1.3） */
+  --h-topbar:    44px;
+  --h-subbar:    40px;
+  --h-row:       32px;      /* 表单行 / 速拷行 */
+  --h-cell:      24px;      /* 行内控件 */
+  --h-bottombar: 28px;
+  --h-console-default: 196px;
+}
+
+/* ---- CSS 自定义属性：Dark 主题（默认） ---- */
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-0:  var(--color-bg-0);
+  --bg-1:  var(--color-bg-1);
+  --bg-2:  var(--color-bg-2);
+  --bg-3:  var(--color-bg-3);
+  --bg-in: var(--color-bg-in);
+  --hov:   var(--color-hov);
+  --act:   var(--color-act);
+  --l-1:   var(--color-l1);
+  --l-2:   var(--color-l2);
+  --l-g:   var(--color-lg);
+  --t-1:   var(--color-t1);
+  --t-2:   var(--color-t2);
+  --t-3:   var(--color-t3);
+  --t-4:   var(--color-t4);
+  --gold:  var(--color-gold);
+  --ivory: var(--color-ivory);
+  --err:   var(--color-err);
+  --warn:  var(--color-warn);
+  --ok:    var(--color-ok);
+  --pocket-bg:     var(--color-pocket-bg);
+  --pocket-edge:   var(--color-pocket-edge);
+  --pocket-stitch: var(--color-pocket-stitch);
+}
+
+/* ---- CSS 自定义属性：Light 主题（宣纸暗金） ---- */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-0:  #F4F0E7;
+  --bg-1:  #ECE7DC;
+  --bg-2:  #FAF7F1;
+  --bg-3:  #FFFFFF;
+  --bg-in: #EAE3D5;
+  --hov:   rgba(140, 102, 32, 0.055);
+  --act:   rgba(140, 102, 32, 0.11);
+  --l-1:   rgba(28, 24, 18, 0.09);
+  --l-2:   rgba(28, 24, 18, 0.17);
+  --l-g:   rgba(140, 102, 32, 0.48);
+  --t-1:   #1C1A16;
+  --t-2:   #433E35;
+  --t-3:   #736C5F;
+  --t-4:   #9E9689;
+  --gold:  #8F6922;
+  --ivory: #3E3931;
+  --err:   #BA3A3A;
+  --warn:  #B57816;
+  --ok:    #207F50;
+  --pocket-bg:      #DFD8C8;
+  --pocket-edge:    rgba(140, 102, 32, 0.35);
+  --pocket-stitch:  rgba(140, 102, 32, 0.3);
+}
+
+/* ---- 基础重置 ---- */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100vh; width: 100vw; overflow: hidden;
+  background: var(--bg-0); color: var(--t-2);
+  font-family: var(--font-serif); font-size: 13px; line-height: 1.5;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+}
+
+/* ---- 四段骨架：44px 顶栏 / 1fr 主舞台 / auto IDE 控制台 / 28px 底栏 ---- */
+#app {
+  display: grid;
+  grid-template-rows: var(--h-topbar) 1fr auto var(--h-bottombar);
+  height: 100vh; width: 100vw;
+  overflow: hidden;
+}
+
+/* ---- 防窥遮蔽激活状态——顶栏底边亮金线 ---- */
+body.masked #top { border-bottom-color: var(--gold); }
+
+/* ---- 进度脉冲条（顶部 1.5px 金线） ---- */
+#pulse-line {
+  position: fixed; top: 0; left: 0; height: 1.5px; width: 0; z-index: 99;
+  background: var(--gold); opacity: 0; pointer-events: none; transition: width 0.3s ease, opacity 0.25s;
+}
+
+/* ---- 顶栏 44px 锁死 ---- */
+#top {
+  height: var(--h-topbar);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 22px;
+  background: var(--bg-0); border-bottom: 1px solid var(--l-1);
+  user-select: none; flex-shrink: 0;
+}
+
+/* ---- 主舞台：flex column，min-height: 0 确保子视图可正确收缩 ---- */
+#main-stage {
+  display: flex; flex-direction: column;
+  min-height: 0; overflow: hidden;
+}
+
+/* ---- 底栏 28px 锁死 ---- */
+#foot {
+  height: var(--h-bottombar);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 18px;
+  background: var(--bg-0); border-top: 1px solid var(--l-1);
+  font-size: 11px; color: var(--t-4); user-select: none; flex-shrink: 0;
+}
+
+/* ---- 次级工具栏 40px（五大主视图各自的次级栏） ---- */
+.sub-bar {
+  height: var(--h-subbar); flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 0 22px;
+  background: var(--bg-1); border-bottom: 1px solid var(--l-1);
+  position: relative;
+}
+
+/* ---- 底部 IDE 控制台 ---- */
+.ide-console {
+  display: flex; flex-direction: column;
+  background: var(--bg-1); border-top: 1px solid var(--l-g);
+  overflow: hidden; position: relative;
+  transition: height 0.16s ease;
+}
+.ide-console.closed { height: 0 !important; border-top-width: 0; }
+.ide-console.resizing { transition: none; }
+
+/* ---- 滚动条 ---- */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-thumb { background: var(--l-2); border-radius: 2px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ============================================================
+   通用原子组件样式
+   ============================================================ */
+
+/* 字体辅助类 */
+.f-serif  { font-family: var(--font-serif); }
+.f-mono   { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* 语义色点 */
+.dot-ok   { width: 6px; height: 6px; border-radius: 50%; background: var(--ok);   display: inline-block; flex-shrink: 0; }
+.dot-warn { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); display: inline-block; flex-shrink: 0; }
+.dot-err  { width: 6px; height: 6px; border-radius: 50%; background: var(--err);  display: inline-block; flex-shrink: 0; }
+
+/* 标签 / Tag（2px 圆角） */
+.tag     { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 2px; border: 1px solid var(--l-1); font-size: 10.5px; color: var(--t-3); white-space: nowrap; }
+.tag-g   { border-color: var(--l-g);                   color: var(--gold); background: var(--act); }
+.tag-r   { border-color: rgba(212,91,91,0.45);          color: var(--err);  background: rgba(212,91,91,0.08); }
+.tag-w   { border-color: rgba(221,160,59,0.45);         color: var(--warn); background: rgba(221,160,59,0.08); }
+.tag-ok  { border-color: rgba(74,166,120,0.4);          color: var(--ok);   background: rgba(74,166,120,0.08); }
+
+/* 按钮（2px 圆角） */
+.btn {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+  border-radius: 2px; border: 1px solid var(--l-2); background: var(--bg-2);
+  color: var(--t-2); font-family: var(--font-serif); font-size: 12px;
+  cursor: pointer; transition: all 0.13s; white-space: nowrap;
+}
+.btn:hover   { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+.btn-gold    { background: var(--gold); border-color: var(--gold); color: #12100C; font-weight: 600; }
+.btn-gold:hover { background: #D8B975; border-color: #D8B975; color: #12100C; }
+.btn-xs      { padding: 2px 7px; font-size: 11.5px; }
+
+/* 轻链接按钮 */
+.lnk {
+  border: none; background: transparent; color: var(--t-3);
+  font-family: var(--font-serif); font-size: 12px; padding: 3px 8px;
+  border-radius: 2px; cursor: pointer; transition: all 0.13s;
+}
+.lnk:hover { color: var(--t-1); background: var(--hov); }
+
+/* 底栏按钮 */
+.f-btn {
+  border: none; background: transparent; color: var(--t-3);
+  font-family: var(--font-serif); font-size: 11px;
+  cursor: pointer; padding: 2px 7px; border-radius: 2px;
+}
+.f-btn:hover { color: var(--t-1); background: var(--hov); }
+.f-btn.on    { color: var(--gold); background: var(--act); font-weight: 500; }
+
+/* 速拷行复制按钮 (cp) */
+.cp {
+  display: inline-flex; align-items: center; gap: 3px;
+  border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
+  font-family: var(--font-serif); font-size: 11px;
+  height: 22px; padding: 0 7px; border-radius: 2px;
+  cursor: pointer; transition: all 0.13s; white-space: nowrap; user-select: none;
+}
+.cp:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+.cp.ok    { border-color: var(--ok); color: var(--ok); }
+.cp.gold  { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+
+/* 分段控件 (seg) */
+.seg   { display: inline-flex; padding: 2px; background: var(--bg-0); border: 1px solid var(--l-2); border-radius: 2px; }
+.seg-b {
+  border: none; background: transparent; color: var(--t-3);
+  font-family: var(--font-serif); font-size: 11.5px;
+  padding: 2px 9px; border-radius: 2px; cursor: pointer; transition: all 0.13s;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.seg-b:hover { color: var(--t-1); }
+.seg-b.on    { background: var(--act); color: var(--gold); font-weight: 600; box-shadow: inset 0 0 0 1px var(--l-g); }
+
+/* 胶囊按钮 (pill) */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px;
+  border-radius: 2px; border: 1px solid var(--l-1); background: var(--bg-1);
+  color: var(--t-3); font-size: 11.5px; cursor: pointer;
+}
+.pill:hover { border-color: var(--l-2); color: var(--t-1); }
+.pill.on    { border-color: var(--gold); background: var(--act); color: var(--t-1); font-weight: 500; }
+
+/* 表单行内控件 — 0px 抖动规范（规格书 1.3.2） */
+.sh-val, .sh-input, .sh-select {
+  width: 100%;
+  height: var(--h-cell); line-height: calc(var(--h-cell) - 2px);
+  padding: 0 6px;
+  font-family: var(--font-mono); font-size: 12px; color: var(--t-1);
+  border-radius: 2px; border: 1px solid transparent;
+  background: transparent; box-sizing: border-box; outline: none;
+}
+.sh-val    { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.sh-val:hover { background: var(--hov); border-color: var(--l-1); }
+.sh-input  { background: var(--bg-in); border-color: var(--gold); }
+.sh-select { font-family: var(--font-serif); padding: 0 4px; cursor: pointer; }
+.sh-select option { background: var(--bg-2); color: var(--t-1); }
+
+/* 通用 input / select */
+input[type="text"], input[type="search"], select {
+  background: var(--bg-in); border: 1px solid var(--l-2); color: var(--t-1);
+  border-radius: 2px; padding: 3px 8px;
+  font-family: var(--font-serif); font-size: 12px; outline: none;
+}
+input:focus, select:focus { border-color: var(--gold); }
+
+/* ---- 统一焦点环（规格书 12.4）：1px 暗金、outline-offset -1px、零抖动 ---- */
+:focus-visible {
+  outline: 1px solid var(--gold);
+  outline-offset: -1px;
+}
+
+/* 高亮左边框（激活行/选中行）——0px 抖动，统一用 box-shadow inset ---- */
+.row-active { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
+
+/* Toast 轻提示 */
+#toast {
+  position: fixed; bottom: 36px; left: 50%;
+  transform: translateX(-50%) translateY(6px);
+  background: var(--bg-3); border: 1px solid var(--gold); color: var(--t-1);
+  padding: 5px 14px; border-radius: 2px; font-size: 12px;
+  opacity: 0; pointer-events: none; transition: all 0.15s; z-index: 99;
+}
+#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ---- 防窥遮蔽：高敏字段 ---- */
+.masked-field {
+  letter-spacing: 0.18em; color: var(--t-4);
+  font-family: var(--font-mono);
+}
+body.masked .mask-target { filter: blur(5px); pointer-events: none; }

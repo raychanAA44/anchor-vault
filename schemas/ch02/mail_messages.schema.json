@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/mail_messages.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 02 · Mail Messages",
+  "description": "邮箱中枢邮件元数据。原始 EML、正文与附件只以 SHA-256 加密冷块指针存在；验证码原文同样不得进入关系表或 FTS5 索引。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/MailMessage" } }
+  },
+  "$defs": {
+    "EventClass": {
+      "type": "string",
+      "enum": [
+        "verification_code",
+        "security_alert",
+        "billing_receipt",
+        "appeal_update",
+        "account_notice",
+        "marketing",
+        "other"
+      ]
+    },
+    "Attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "byte_len", "cold_blob_id"],
+      "properties": {
+        "filename": { "type": "string", "maxLength": 256 },
+        "mime": { "type": "string", "maxLength": 128 },
+        "byte_len": { "type": "integer", "minimum": 0 },
+        "cold_blob_id": { "$ref": "common.schema.json#/$defs/BlobId" }
+      }
+    },
+    "MailMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "mailbox_entity_id",
+        "remote_uid",
+        "subject",
+        "received_at",
+        "event_class",
+        "link_status",
+        "created_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "mailbox_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "remote_uid": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "folder": { "type": "string", "maxLength": 128 },
+        "from": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["address"],
+          "properties": {
+            "address": { "type": "string", "format": "email", "maxLength": 320 },
+            "name": { "type": "string", "maxLength": 256 }
+          }
+        },
+        "to_addresses": {
+          "type": "array",
+          "items": { "type": "string", "format": "email", "maxLength": 320 }
+        },
+        "subject": { "type": "string", "maxLength": 1024 },
+        "received_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "event_class": { "$ref": "#/$defs/EventClass" },
+        "extracted_summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "仅存放脱敏结构摘要；验证码原文只允许进入 verification_code_ref 指向的冷块。",
+          "properties": {
+            "summary_text": { "type": "string", "maxLength": 1024 },
+            "merchant": { "type": "string", "maxLength": 128 },
+            "amount_minor": { "type": "integer", "minimum": 0 },
+            "currency": { "$ref": "common.schema.json#/$defs/CurrencyCode" },
+            "event_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+          }
+        },
+        "verification_code_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "verification_expires_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "raw_eml_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "body_text_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "attachments": { "type": "array", "items": { "$ref": "#/$defs/Attachment" } },
+        "linked_platform_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "link_status": { "type": "string", "enum": ["linked", "pending", "ignored", "unmatched"] },
+        "risk_flags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["tracking_pixel", "remote_image", "suspicious_link", "spoofed_sender"]
+          },
+          "uniqueItems": true
+        },
+        "is_read": { "type": "boolean" },
+        "labels": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 },
+          "uniqueItems": true
+        },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

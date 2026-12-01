@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/common.schema.json",
+  "title": "AnchorVault CH-02 Common Definitions",
+  "description": "CH-02 七张本地真相表与全品类字段契约的公共原子类型。所有时间戳均为 Unix 毫秒（UTC）。",
+  "$defs": {
+    "ContractVersion": {
+      "type": "string",
+      "const": "ch02.1",
+      "description": "CH-02 数据契约版本；与 SQLCipher _meta.schema_version 的整数迁移版本相互独立。"
+    },
+    "EntityId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+      "description": "实体/边/分组主键。前端不得自行生成，统一由后端签发。"
+    },
+    "GroupId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4102444800000,
+      "description": "Unix 毫秒时间戳（UTC），上限 2100-01-01。"
+    },
+    "RegionCode": {
+      "type": "string",
+      "pattern": "^[A-Z]{2}(-[A-Z0-9]{1,3})?$",
+      "description": "ISO 3166-1 两位国家码，可附加用户细分区域码（如 US-CA、JP-TYO、UK-LDN）。"
+    },
+    "CurrencyCode": {
+      "type": "string",
+      "pattern": "^[A-Z]{3}$"
+    },
+    "BlobId": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 内容寻址冷块 ID（明文哈希的 64 位小写十六进制）。"
+    },
+    "MaskedText": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "仅用于展示的掩码文本；严禁存放完整密码、完整卡号、CVV、私钥、TOTP Secret 或 OAuth Token。"
+    },
+    "SecretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "cold_blob_id"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "password",
+            "totp_secret",
+            "backup_codes",
+            "api_key",
+            "oauth_token",
+            "private_key",
+            "session_state",
+            "pan",
+            "cvv",
+            "security_answer"
+          ]
+        },
+        "cold_blob_id": { "$ref": "#/$defs/BlobId" },
+        "hint": { "$ref": "#/$defs/MaskedText" }
+      },
+      "description": "敏感原文一律只以冷块指针形式进入关系表与 IPC DTO；明文仅在解锁内存中按需解封。"
+    },
+    "ColdBlobRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blob_id", "byte_len", "created_at"],
+      "properties": {
+        "blob_id": { "$ref": "#/$defs/BlobId" },
+        "byte_len": { "type": "integer", "minimum": 0 },
+        "mime": { "type": "string", "maxLength": 128 },
+        "created_at": { "$ref": "#/$defs/TimestampMs" }
+      }
+    },
+    "RiskStatus": {
+      "type": "string",
+      "enum": ["normal", "expiring", "appealing", "banned", "risk_hold", "archived"]
+    },
+    "RiskPropagation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_entity_id", "source_status", "weight", "propagated_at"],
+      "properties": {
+        "source_entity_id": { "$ref": "#/$defs/EntityId" },
+        "source_status": { "type": "string", "enum": ["banned", "risk_hold"] },
+        "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "propagated_at": { "$ref": "#/$defs/TimestampMs" },
+        "reason": { "type": "string", "maxLength": 512 }
+      },
+      "description": "风险传导引擎写回的确定性权重；源账号必须是 banned / risk_hold。"
+    },
+    "Actor": {
+      "type": "string",
+      "enum": ["human", "agent", "import", "migration", "system"]
+    },
+    "SourceTag": {
+      "type": "string",
+      "enum": ["manual", "rule", "assistant", "import", "migration", "system"]
+    },
+    "ServiceType": {
+      "type": "string",
+      "enum": [
+        "cloud_servers",
+        "ai_compute",
+        "finance_payments",
+        "dev_ops",
+        "subscriptions",
+        "network_proxies",
+        "social_custom"
+      ]
+    },
+    "Subscription": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plan": { "type": "string", "maxLength": 128 },
+        "amount_minor": { "type": "integer", "minimum": 0 },
+        "currency": { "$ref": "#/$defs/CurrencyCode" },
+        "cycle": { "type": "string", "enum": ["monthly", "quarterly", "yearly", "one_time", "unknown"] },
+        "store_region_lock": { "type": "string", "maxLength": 64 },
+        "renew_at": { "$ref": "#/$defs/TimestampMs" },
+        "note": { "type": "string", "maxLength": 512 }
+      }
+    }
+  }
+}

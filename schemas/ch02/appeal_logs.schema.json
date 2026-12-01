@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/appeal_logs.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 06 · Appeal Logs",
+  "description": "账号异常错误码、工单号、申诉时间轴，以及外部 MCP 调用、恢复短语复查等本地敏感审计事件。只记录事件事实，不记录凭据原文。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/AppealLog" } }
+  },
+  "$defs": {
+    "TimelineEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["at", "actor", "channel", "summary"],
+      "properties": {
+        "at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "actor": { "$ref": "common.schema.json#/$defs/Actor" },
+        "channel": {
+          "type": "string",
+          "enum": ["email", "web_form", "chat", "phone", "internal", "mcp"]
+        },
+        "summary": { "type": "string", "maxLength": 1024 },
+        "attachment_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" }
+      }
+    },
+    "AppealLog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "log_type", "status", "opened_at", "timeline", "created_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "log_type": { "type": "string", "enum": ["appeal", "local_audit"] },
+        "platform_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "error_code": { "type": "string", "maxLength": 64 },
+        "ticket_no": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["open", "awaiting_reply", "resolved", "rejected", "closed"]
+        },
+        "opened_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "closed_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "timeline": { "type": "array", "items": { "$ref": "#/$defs/TimelineEntry" } },
+        "template": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "lang": { "type": "string", "enum": ["en", "zh-CN"] },
+            "tone": { "type": "string", "enum": ["calm", "firm", "urgent"] }
+          }
+        },
+        "sensitive_audit": { "type": "boolean" },
+        "related_usage_event_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "summary": { "type": "string", "maxLength": 1024 },
+        "notes": { "type": "string", "maxLength": 2048 },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

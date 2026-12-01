@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/usage_events.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 04 · Usage Events",
+  "description": "隐私复制、显露、SSH 签名、验证码直拷等精确时间戳事件流。事件只记录目标指针与动作，严禁记录明文值。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/UsageEvent" } }
+  },
+  "$defs": {
+    "UsageAction": {
+      "type": "string",
+      "enum": [
+        "private_copy",
+        "reveal",
+        "ssh_sign",
+        "totp_copy",
+        "password_copy",
+        "card_pan_copy",
+        "cvv_copy",
+        "address_copy",
+        "phone_copy",
+        "email_copy",
+        "field_restore",
+        "export"
+      ]
+    },
+    "UsageEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action", "target_entity_id", "context", "occurred_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "action": { "$ref": "#/$defs/UsageAction" },
+        "target_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "target_field": { "type": "string", "maxLength": 256 },
+        "platform_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "context": {
+          "type": "string",
+          "enum": ["overview", "vault", "registration", "mail_hub", "graph", "console", "system"]
+        },
+        "occurred_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "session_id": { "type": "string", "maxLength": 64 },
+        "detail": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "脱敏说明（如 'hold-to-reveal 1.2s'），不得包含任何敏感原文。"
+        }
+      }
+    }
+  }
+}

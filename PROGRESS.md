@@ -1,17 +1,33 @@
 # PROGRESS · Anchor Vault (`mm`) 研发进度看板
 
-## 环境准备（M0）
-- [x] **[DONE]** 按定位重命名并归位 4 份开发总纲/红线/工单/Mock 契约文档
-- [x] **[DONE]** 装配 V2.1 协作底座（`flowctl` + `role_launcher` 双 CLI [`agy`+`opencode`] + `gate_l0` + `orchestrator` + `sync_to_kb` + `verify_freeze_list` + `anti_mock_audit` + `verify_isolation`，已禁用 Orca）
-- [x] **[DONE]** 同步核心开发文档至 `D:\Obsidian\程序开发\moneymoney`（7 篇带 Frontmatter 笔记）
-- [x] **[DONE]** 配置 `.agents/skills/` SSOT Junction、`opencode.json`、`.claude/settings.json` 与 `SessionStart` 黑板钩子
+> **SSOT**：`D:\Obsidian\程序开发\moneymoney\00_master_outline.md`（v4.4）  
+> **归档说明**：原 V2.1 协作底座脚本与历史配置已完整归档于分支 `archive/v2.1-collab-hub`（`5624fa1`）。
 
-## Phase 1 (V0.1) · 单画布手感验证版
-- [ ] **[TODO] WO-001**：工程脚手架（Tauri 2.0 + Svelte 5 + Tailwind v4 + Bits UI）、CSP 零外连加固与 `schemas/` 冻结
-- [ ] **[TODO] WO-002**：Rust 内存图引擎、`VaultStorage` Trait 与多维轴心投影
-- [ ] **[TODO] WO-003**：离线 Excel/CSV 与剪贴板解析器 + `Staging Inbox`
-- [ ] **[TODO] WO-004**：单画布壳、44px 极简顶栏（`≤5` 控件）与全局指令/脱敏系统
-- [ ] **[TODO] WO-005**：`MatrixCanvas` 虚拟滚动二维关联矩阵与十字高亮
-- [ ] **[TODO] WO-006**：`InspectorDrawer` 毛玻璃侧滑抽屉与 4 跳链式瞬移
-- [ ] **[TODO] WO-007**：`IngestBar` 全画布万能导入条与暂存 Diff 确认箱
-- [ ] **[TODO] WO-008**：前后端联调与 Judge V0.1 门禁验收
+---
+
+## 一、历史基座与视觉壳现状（诚实边界）
+
+### 后端基座（已筑底，业务读写待接通）
+- [x] **[DONE] CH-02 契约与底层加密骨架**：`schemas/ch02/*.schema.json`、`entities.rs`、`0001_ch02.sql`（10 表）、`SqlCipherDb`（ADR-001 `bundled-sqlcipher-vendored-openssl`）、`crypto.rs`（`Argon2id`/`HKDF`/`ZeroizeOnDrop`）、`cold.rs`、`fingerprint.rs`、`contract_tests.rs`。
+- [ ] **[GAP] 业务空心化与双模型未收口**：`commands_ch02.rs` 查询当前多为 `NotImplemented`；仍遗留 V0.1 `GraphStore` / `hot.rs` / `commands.rs`；`keys.rs` 使用随机 dev key，`lib.rs` 首启仍灌 `mock_vault_v01.json`。
+
+### 视觉轨 S0–S6（2026-11-30 交付：**视觉壳 / Mock 态**）
+- [x] **[MOCK_SHELL] S0–S3 视觉壳**：`TopBar`、`BottomBar`、`ViewOverview`、`ViewVault`、`ViewRegister` 组件骨架落位（组件层 **0 处真实 Tauri `invoke`**；`ViewOverview` 卡包仍含 `linear-gradient` 待去渐变；`ViewRegister` `liveOtp` 写死 `'749208'`；`ViewMail` 第五主视图尚未创建）。
+- [x] **[MOCK_SHELL] S4 关联图谱**：Canvas 2D + 四滤镜 + 三布局 + Verlet 物理 + 450ms 形变 + Inspector（纯前端 Mock 图数据，换绑尚未写回 SQLCipher `field_history`）。
+- [x] **[MOCK_SHELL] S5 底部 IDE 控制台**：三标签（`指令台` 7 态 FSM / `本地工具` / `外部协议`）+ 高度拖拽 `120px–60vh`（内部确定性 Mock 产物与静态提案，未接真实后端与 `staging_proposals`）。
+- [x] **[MOCK_SHELL] S6 冷启动/空态/错误态/快捷键**：五步冷启动（含硬编码假 24 词）、四视图空态、顶沿错误条、键位图谱、命令面板、设置抽屉（静态安全绿灯）、锁屏视觉壳（当前任意非空密码即进）。
+- [x] **[VERIFIED] S3 注册台 06 账单地址**：在默认 `196px` 控制台高度下 6 块全部可见，非渲染缺陷；详见 [docs/HANDOFF_VISUAL_S4_S6.md](docs/HANDOFF_VISUAL_S4_S6.md)。
+
+---
+
+## 二、v4.4 重制执行路线（当前阶段）
+
+### Phase 0 · 止血与契约统一
+- [x] **[DONE] S0-GIT**：建立 `archive/v2.1-collab-hub` 留档分支、加固 `.gitignore` 敏感文件防护、统一全仓 SSOT 文档（消除 v4.0/v4.4、`PlainSandboxStorage` 与 `rusqlite` 口径漂移）、冻结干净源码基线。
+- [ ] **[NEXT] S0-CONTRACT**：新增 `0002_staging.sql`（`staging_proposals` STRICT 表）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。
+
+### 后续待放行阶段（严禁跨关口抢跑）
+- [ ] **Phase 1A（V0.1 真数据闭环）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE`（SQLCipher 7 表 CRUD、单真源收口退役 `hot.rs`/`commands.rs`、前后端 IPC 全接线与假数据清理）。
+- [ ] **Phase 1B（真安全与 UX 深化）**：`P1B-SEC-LOCK` + `P1B-UX-DEPTH`（`vault.envelope` 原子信封 + 真锁屏 + `zeroize` + `ViewOverview` 去渐变 + 宣纸 WCAG AA 修复 + TOTP 微环 + 资产库星阵热图/历史回滚）。
+- [ ] **Phase 2A–2B（邮箱中枢与本地智能）**：独立 `ViewMail.svelte`、独立审计 crate `mail-bridge`、注册台被动验证码条、真实本地 IDE 引擎与 SSH/OAuth 扩展。
+- [ ] **Phase 3–4（灾备同步与双向 MCP）**：24 词 BIP-39 复活、多端冲突 Diff、`<300KB` 离线 HTML、受限双向 MCP Server。

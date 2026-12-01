@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/entities.schema.json",
+  "title": "AnchorVault CH-02 Truth Table 01 · Entities & Edges",
+  "description": "全量实体（身份/地址簿/银行卡/手机/邮箱/代理节点/浏览器容器/平台账号/云账号/SSH 密钥）、多对多关联边与用户自定义隔离分组。实体类型与 field_catalog attributes.kind 必须一致。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "groups", "entities", "edges"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vault_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "generated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "address_fingerprint_algo": {
+          "type": "string",
+          "enum": ["latin_v1", "cjk_zh_v1", "cjk_ja_v1", "fallback_sha256_v1"]
+        }
+      }
+    },
+    "groups": { "type": "array", "items": { "$ref": "#/$defs/Group" } },
+    "entities": { "type": "array", "items": { "$ref": "#/$defs/Entity" } },
+    "edges": { "type": "array", "items": { "$ref": "#/$defs/Edge" } }
+  },
+  "$defs": {
+    "EntityType": {
+      "type": "string",
+      "enum": [
+        "identity",
+        "address",
+        "card",
+        "phone",
+        "email",
+        "proxy_node",
+        "browser_container",
+        "platform_account",
+        "cloud_account",
+        "ssh_key"
+      ]
+    },
+    "Group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "cross_group_isolation", "created_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cross_group_isolation": { "type": "boolean" },
+        "sort_order": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    },
+    "Entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "entity_type",
+        "display_name",
+        "status",
+        "attributes",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "entity_type": { "$ref": "#/$defs/EntityType" },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "group_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/GroupId" },
+          "uniqueItems": true
+        },
+        "status": { "$ref": "common.schema.json#/$defs/RiskStatus" },
+        "risk_propagation": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/RiskPropagation" }
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 },
+          "uniqueItems": true
+        },
+        "attributes": { "type": "object" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "archived_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "entity_type": { "const": "identity" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/IdentityAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "address" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/AddressAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "card" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/CardAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "phone" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/PhoneAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "email" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/EmailAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "proxy_node" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/ProxyNodeAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "browser_container" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/BrowserContainerAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "platform_account" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/PlatformAccountAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "cloud_account" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/CloudAccountAttributes" } } }
+        },
+        {
+          "if": { "properties": { "entity_type": { "const": "ssh_key" } }, "required": ["entity_type"] },
+          "then": { "properties": { "attributes": { "$ref": "field_catalog.schema.json#/$defs/SshKeyAttributes" } } }
+        }
+      ]
+    },
+    "EdgeRelation": {
+      "type": "string",
+      "enum": [
+        "owns",
+        "uses",
+        "registered_with",
+        "billed_to",
+        "recovery_of",
+        "bound_to",
+        "same_address",
+        "same_ip_cidr",
+        "same_container",
+        "ssh_fingerprint_match",
+        "member_of_group",
+        "subscription_of",
+        "appeal_of",
+        "derived_from",
+        "custom"
+      ]
+    },
+    "Edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "from_entity_id", "to_entity_id", "relation", "created_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "from_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "to_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "relation": { "$ref": "#/$defs/EdgeRelation" },
+        "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "first_seen_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "last_seen_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "registration_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+            "note": { "type": "string", "maxLength": 1024 },
+            "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+            "source": { "$ref": "common.schema.json#/$defs/SourceTag" }
+          }
+        },
+        "risk_propagation": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/RiskPropagation" }
+        },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

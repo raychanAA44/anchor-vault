@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/field_catalog.schema.json",
+  "title": "AnchorVault CH-02 Full-Category Field Catalog",
+  "description": "CH-02 §2.3 全品类专属字段表。每一类实体使用独立 attributes 对象；跨实体聚合（名下卡包/账号列表）一律由 edges 推导，不在本对象重复存储，避免双事实源。",
+  "$defs": {
+    "DocumentRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["document_type", "last4"],
+      "properties": {
+        "document_type": {
+          "type": "string",
+          "enum": ["passport", "drivers_license", "residence_card", "brp", "ein", "national_id", "other"]
+        },
+        "last4": { "type": "string", "pattern": "^[A-Za-z0-9]{1,8}$" },
+        "issuing_region": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "expires_on": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "scan_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" }
+      }
+    },
+    "AddressSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["country_code", "postal_code", "fingerprint", "captured_at"],
+      "description": "注册时固化的不可变地址快照；后续修改独立地址簿不得回写历史注册审计事实。",
+      "properties": {
+        "address_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "country_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "admin_area": { "type": "string", "maxLength": 128 },
+        "city": { "type": "string", "maxLength": 128 },
+        "line1": { "type": "string", "maxLength": 256 },
+        "line2": { "type": "string", "maxLength": 256 },
+        "postal_code": { "type": "string", "maxLength": 32 },
+        "fingerprint": { "type": "string", "pattern": "^avfp1_[a-f0-9]{32,64}$" },
+        "fingerprint_algo": {
+          "type": "string",
+          "enum": ["latin_v1", "cjk_zh_v1", "cjk_ja_v1", "fallback_sha256_v1"]
+        },
+        "captured_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    },
+    "SecurityQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "answer_ref"],
+      "properties": {
+        "question": { "type": "string", "maxLength": 256 },
+        "answer_ref": { "$ref": "common.schema.json#/$defs/SecretRef" }
+      }
+    },
+    "MailChannel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol"],
+      "description": "邮箱中枢同步通道；凭证只以冷块指针存储，独立代理节点强制隔离。",
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": ["imap", "pop3", "jmap", "microsoft_graph", "google_gmail", "none"]
+        },
+        "proxy_node_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "credential_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "last_sync_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "online_status": {
+          "type": "string",
+          "enum": ["unknown", "online", "offline", "auth_failed", "disabled"]
+        }
+      }
+    },
+    "ServerEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "ssh_user"],
+      "properties": {
+        "host": { "type": "string", "maxLength": 255 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "ssh_user": { "type": "string", "maxLength": 64 },
+        "os": { "type": "string", "maxLength": 64 },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "ssh_key_id": { "$ref": "common.schema.json#/$defs/EntityId" }
+      }
+    },
+    "IdentityAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "subject_type"],
+      "properties": {
+        "kind": { "const": "identity" },
+        "chinese_name": { "type": "string", "maxLength": 128 },
+        "first_name": { "type": "string", "maxLength": 128 },
+        "last_name": { "type": "string", "maxLength": 128 },
+        "subject_type": { "type": "string", "enum": ["natural_person", "company"] },
+        "date_of_birth": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "incorporation_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "nationality": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "primary_address_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "documents": { "type": "array", "items": { "$ref": "#/$defs/DocumentRef" } },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "AddressAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "country_code", "postal_code"],
+      "properties": {
+        "kind": { "const": "address" },
+        "label": { "type": "string", "maxLength": 128 },
+        "country_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "admin_area": { "type": "string", "maxLength": 128 },
+        "city": { "type": "string", "maxLength": 128 },
+        "line1": { "type": "string", "maxLength": 256 },
+        "line2": { "type": "string", "maxLength": 256 },
+        "postal_code": { "type": "string", "maxLength": 32 },
+        "fingerprint": { "type": "string", "pattern": "^avfp1_[a-f0-9]{32,64}$" },
+        "fingerprint_algo": {
+          "type": "string",
+          "enum": ["latin_v1", "cjk_zh_v1", "cjk_ja_v1", "fallback_sha256_v1"]
+        },
+        "is_default_billing": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "CardAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "brand", "last4", "billing_address_id"],
+      "description": "随卡账单单一事实源：billing_address_id 必须指向独立地址簿实体。",
+      "properties": {
+        "kind": { "const": "card" },
+        "label": { "type": "string", "maxLength": 128 },
+        "holder_identity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "brand": {
+          "type": "string",
+          "enum": ["visa", "mastercard", "amex", "unionpay", "jcb", "discover", "other"]
+        },
+        "last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+        "pan_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "expiry_month": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "expiry_year": { "type": "integer", "minimum": 2000, "maximum": 2100 },
+        "cvv_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "billing_address_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "bin_country": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "currency": { "$ref": "common.schema.json#/$defs/CurrencyCode" },
+        "status": { "type": "string", "enum": ["active", "expiring", "frozen", "cancelled", "archived"] },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "PhoneAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "country_code", "number_digits"],
+      "properties": {
+        "kind": { "const": "phone" },
+        "country_code": { "type": "string", "pattern": "^\\+[0-9]{1,3}$" },
+        "number_digits": { "type": "string", "pattern": "^[0-9]{4,20}$" },
+        "number_formatted": { "type": "string", "maxLength": 32 },
+        "carrier": { "type": "string", "maxLength": 64 },
+        "line_type": { "type": "string", "enum": ["physical_sim", "esim", "voip", "unknown"] },
+        "monthly_fee": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "amount_minor": { "type": "integer", "minimum": 0 },
+            "currency": { "$ref": "common.schema.json#/$defs/CurrencyCode" }
+          }
+        },
+        "owner_identity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "EmailAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "address"],
+      "properties": {
+        "kind": { "const": "email" },
+        "address": { "type": "string", "format": "email", "maxLength": 320 },
+        "provider": { "type": "string", "maxLength": 64 },
+        "login_method": {
+          "type": "string",
+          "enum": ["password", "passkey", "yubikey", "oauth_google", "oauth_github", "oauth_apple", "unknown"]
+        },
+        "recovery_email": { "type": "string", "format": "email", "maxLength": 320 },
+        "recovery_phone": { "type": "string", "maxLength": 32 },
+        "totp_secret_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "backup_codes_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "session_state_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "owner_identity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "mail_channel": { "$ref": "#/$defs/MailChannel" },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "ProxyNodeAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name", "protocol"],
+      "properties": {
+        "kind": { "const": "proxy_node" },
+        "name": { "type": "string", "maxLength": 128 },
+        "host": { "type": "string", "maxLength": 255 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "protocol": { "type": "string", "enum": ["socks5", "http", "wireguard", "other"] },
+        "username_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "password_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "full_uri_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "asn": { "type": "integer", "minimum": 0 },
+        "asn_org": { "type": "string", "maxLength": 128 },
+        "region_code": { "$ref": "common.schema.json#/$defs/RegionCode" },
+        "target_postal_code": { "type": "string", "maxLength": 32 },
+        "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "status": { "type": "string", "enum": ["active", "degraded", "offline", "retired"] },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "BrowserContainerAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "label"],
+      "properties": {
+        "kind": { "const": "browser_container" },
+        "label": { "type": "string", "maxLength": 128 },
+        "container_kind": {
+          "type": "string",
+          "enum": ["chrome_profile", "firefox_profile", "safari_container", "adspower", "other"]
+        },
+        "profile_hint": { "type": "string", "maxLength": 128 },
+        "fingerprint_hash": { "type": "string", "maxLength": 128 },
+        "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
+        "status": { "type": "string", "enum": ["active", "burned", "retired"] },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "PlatformAccountAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "platform_name", "service_type"],
+      "description": "主流平台账号；银行卡/邮箱/手机为多对多 edges，不在此重复存 ID 数组。",
+      "properties": {
+        "kind": { "const": "platform_account" },
+        "platform_name": { "type": "string", "maxLength": 128 },
+        "service_type": { "$ref": "common.schema.json#/$defs/ServiceType" },
+        "login_url": { "type": "string", "maxLength": 2048, "pattern": "^https?://" },
+        "login_method": {
+          "type": "string",
+          "enum": ["password", "google", "github", "apple", "passkey", "sso", "unknown"]
+        },
+        "primary_email_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "handle": { "type": "string", "maxLength": 128 },
+        "password_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "password_hint": { "$ref": "common.schema.json#/$defs/MaskedText" },
+        "totp_secret_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "backup_codes_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "security_questions": { "type": "array", "items": { "$ref": "#/$defs/SecurityQuestion" } },
+        "registration_identity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "registration_address_snapshot": { "$ref": "#/$defs/AddressSnapshot" },
+        "registration_postal_code": { "type": "string", "maxLength": 32 },
+        "registration_ip_snapshot_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "registered_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "container_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "status": {
+          "type": "string",
+          "enum": ["active", "expiring", "appealing", "banned", "risk_hold", "archived"]
+        },
+        "subscription": { "$ref": "common.schema.json#/$defs/Subscription" },
+        "notes": { "type": "string", "maxLength": 4096 }
+      }
+    },
+    "CloudAccountAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "console_url"],
+      "properties": {
+        "kind": { "const": "cloud_account" },
+        "console_url": { "type": "string", "maxLength": 2048, "pattern": "^https?://" },
+        "account_id": { "type": "string", "maxLength": 128 },
+        "tenancy_id": { "type": "string", "maxLength": 128 },
+        "root_credential_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "iam_credential_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/SecretRef" } },
+        "mfa_recovery_refs": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/SecretRef" } },
+        "api_export_format": { "type": "string", "enum": ["json", "env", "mcp", "raw"] },
+        "api_export_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "servers": { "type": "array", "items": { "$ref": "#/$defs/ServerEntry" } },
+        "notes": { "type": "string", "maxLength": 2048 }
+      }
+    },
+    "SshKeyAttributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "algorithm", "public_key", "fingerprint"],
+      "properties": {
+        "kind": { "const": "ssh_key" },
+        "algorithm": { "type": "string", "enum": ["ed25519", "rsa4096", "rsa2048", "ecdsa_p256"] },
+        "public_key": { "type": "string", "maxLength": 4096 },
+        "fingerprint": { "type": "string", "maxLength": 256 },
+        "private_key_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "comment": { "type": "string", "maxLength": 256 },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

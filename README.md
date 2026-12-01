@@ -1,49 +1,104 @@
-# Anchor Vault (`mm`) · 开发与多 Agent 协作工作区
+# Anchor Vault (mm)
 
-本工作区同时承载 **Anchor Vault（mm 软件）** 源码开发与 **V2.1 确定性多 Agent 协作中枢**（禁用 Orca，由 **Antigravity 客户端** 调起 **`agy` CLI** 与 **`opencode` CLI** 协同驱动，知识库同步至 `D:\Obsidian\程序开发\moneymoney`）。
+> 纯离线优先个人多账号、身份资产、凭据管理、独立邮件收件与双向 AI 协同中枢  
+> **v4.4 · 基线整备中 · 2026-12**
 
-## 快速启动顺序
+---
 
-1. 通读一页宪法 [AGENTS.md](AGENTS.md) 与 [工程红线原文](docs/00-全局开发红线与多Agent协作契约.md)。
-2. 核对当前状态 [state/CURRENT.md](state/CURRENT.md)、[.agent/01_ACTIVE_STATE.md](.agent/01_ACTIVE_STATE.md) 与 [docs/specs/CURRENT_SLICE.md](docs/specs/CURRENT_SLICE.md)。
-3. 阅读本阶段规格 [Phase 1 (V0.1) 开发工单与接口契约](docs/specs/Phase1-V0.1-开发工单与接口契约.md) 与首单契约 [WO-001 数据契约与 Mock 测试套件](contracts/WO-001-数据契约与Mock测试套件.md)。
+## 技术栈
 
-## 角色与模型定档（Anti + OpenCode 双 CLI）
+| 层 | 技术 |
+| :--- | :--- |
+| 桌面壳 | Tauri 2.0 |
+| 后端 | Rust Edition 2021 |
+| 前端 | Svelte 5 (Runes) + TypeScript strict |
+| 样式 | Tailwind CSS v4 + Bits UI |
+| 本地存储与加密 | `SQLCipher (WAL)`（`rusqlite` `bundled-sqlcipher-vendored-openssl`，ADR-001）+ `Argon2id`/`HKDF`/`XChaCha20-Poly1305` + `SHA-256 + Zstd` 加密冷块 |
 
-| 角色 | 调度 CLI | 锁定模型 |
-| :--- | :--- | :--- |
-| **指挥 (`commander`)** | `agy` CLI | `gemini-4-hydrogen-xhigh` |
-| **UX (`ux-lead` / `ux-worker`)** | `opencode` CLI | `oc/muse-spark-1.3-contributor#xhigh` |
-| **Worker (`dev-worker`)** | `opencode` CLI | `oc/deepseek-v4.1-flash#max` |
-| **调研 (`researcher`)** | `opencode` CLI | `oc/hy4-flash-free#high` |
-| **红队终审 (`judge` / `pm-reviewer`)** | `agy` CLI (Solo 只读) | `gemini-4-neon-xhigh` / `gemini-4-hydrogen-xhigh` |
+## 五大主视图 + 底部 IDE 控制台
 
-## 原开发文档重命名映射
+- **五大主视图**：`总览` / `资产库` / `注册台` / `邮箱中枢` / `关联图谱`
+- **底部可拖拽 IDE 控制台**（`⌘J` / `Ctrl+J`，默认 `196px`）：`指令台` / `本地工具` / `外部协议`
 
-| 原文件名 | 现归位路径 | 知识库镜像 (`D:\Obsidian\程序开发\moneymoney\`) |
-| :--- | :--- | :--- |
-| `agents_md_agent.md` | [docs/00-全局开发红线与多Agent协作契约.md](docs/00-全局开发红线与多Agent协作契约.md) | `01-全局开发红线与多Agent协作契约.md` |
-| `anchor_vault_v0_1_v1_0.md` | [agentsplan/AnchorVault-产品总纲-V0.1至V1.0.md](agentsplan/AnchorVault-产品总纲-V0.1至V1.0.md) | `02-产品总纲-V0.1至V1.0.md` |
-| `v0_1.md` | [docs/specs/Phase1-V0.1-开发工单与接口契约.md](docs/specs/Phase1-V0.1-开发工单与接口契约.md) | `03-Phase1-V0.1开发工单与接口契约.md` |
-| `wo_001_mock.md` | [contracts/WO-001-数据契约与Mock测试套件.md](contracts/WO-001-数据契约与Mock测试套件.md) | `04-WO-001-数据契约与Mock测试套件.md` |
-
-## 常用控制命令
+## 快速启动
 
 ```powershell
-# 查看状态机与角色预设
-python -X utf8 scripts/flowctl.py status
-python -X utf8 scripts/role_launcher.py list
+# 安装前端依赖
+pnpm install
 
-# 演练 / 拉起指挥 (agy)、UX (opencode MUSE 1.3)、Worker (opencode DeepSeek 4.1)、调研 (opencode HY4)
-python -X utf8 scripts/role_launcher.py launch --role commander --worktree . --spec-file .agent-bus/TASK_TICKET.md --dry-run
-python -X utf8 scripts/role_launcher.py launch --role ux-lead --worktree . --spec-file .agent-bus/TASK_TICKET.md --dry-run
-python -X utf8 scripts/role_launcher.py launch --role dev-worker --worktree . --spec-file .agent-bus/TASK_TICKET.md --dry-run
-python -X utf8 scripts/role_launcher.py launch --role researcher --worktree . --spec-file .agent-bus/TASK_TICKET.md --dry-run
+# 开发模式（如系统未默认注入 MSVC，见下方环境说明）
+pnpm tauri dev
 
-# 同步知识库与运行门禁
-python -X utf8 scripts/sync_to_kb.py
-python -X utf8 scripts/verify_freeze_list.py
-python -X utf8 scripts/verify_isolation.py --project .
-python -X utf8 scripts/anti_mock_audit.py --project .
-python -X utf8 -m unittest discover -s scripts/tests -v
+# 仅前端开发预览
+pnpm dev
+
+# Rust 类型检查与单测
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+# 前端类型检查与构建
+pnpm exec svelte-check --tsconfig ./tsconfig.json
+pnpm run build
 ```
+
+## MSVC 环境说明
+
+如本机 `cl.exe` 未在默认 `PATH` 中，可在 PowerShell 会话中注入：
+
+```powershell
+# 方式 A：手动注入（PowerShell 会话级）
+$vs_base = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+$msvc_ver = "14.44.35207"
+$sdk_ver  = "10.0.26100.0"
+$env:PATH    = "$vs_base\VC\Tools\MSVC\$msvc_ver\bin\Hostx64\x64;" + $env:PATH
+$env:INCLUDE = "$vs_base\VC\Tools\MSVC\$msvc_ver\include;C:\Program Files (x86)\Windows Kits\10\Include\$sdk_ver\ucrt;C:\Program Files (x86)\Windows Kits\10\Include\$sdk_ver\um;C:\Program Files (x86)\Windows Kits\10\Include\$sdk_ver\shared"
+$env:LIB     = "$vs_base\VC\Tools\MSVC\$msvc_ver\lib\x64;C:\Program Files (x86)\Windows Kits\10\Lib\$sdk_ver\ucrt\x64;C:\Program Files (x86)\Windows Kits\10\Lib\$sdk_ver\um\x64"
+
+# 方式 B：cmd 环境
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+```
+
+## 目录结构
+
+```
+moneymoney/
+├── src/                         # Svelte 5 前端五视图、控制台与组件
+│   ├── lib/
+│   │   ├── components/          # 视图、控制台、冷启动、锁屏、浮层组件
+│   │   ├── graph/               # 图谱模型、布局与四叉树索引
+│   │   └── stores/              # Svelte 5 状态（Runes）
+│   ├── App.svelte
+│   ├── main.ts
+│   └── app.css                  # v4.4 Design Tokens (@theme)
+├── src-tauri/                   # Rust 后端与 Tauri 壳
+│   ├── src/
+│   │   ├── core/                # 实体契约、SQLCipher 迁移、密码学、冷块、指纹
+│   │   ├── commands_ch02.rs     # CH-02 IPC Commands
+│   │   ├── commands.rs          # 待整合退役的 V0.1 命令（Phase 1A 收口）
+│   │   ├── ipc.rs               # 冻结的 IPC DTO 与错误码
+│   │   └── runtime.rs           # 应用运行时与 SQLCipher 连接管理
+│   ├── Cargo.toml
+│   └── tauri.conf.json          # CSP connect-src 'none'
+├── schemas/                     # JSON Schema 数据契约与测试夹具
+│   ├── ch02/                    # CH-02 真相表 Schema 与 ADR-001 说明
+│   ├── fixtures/                # 开发态示例夹具（release 禁编入）
+│   └── graph.schema.json
+├── tests/                       # Judge 端到端与验收测试目录
+├── packages/                    # V0.8+ 桥接与离线扩展占位
+│   ├── browser-bridge/
+│   └── mobile-capsule-ui/
+├── docs/                        # 交接与专项记录（如 HANDOFF_VISUAL_S4_S6.md）
+└── tmp/                         # 临时产物与截图（gitignored）
+```
+
+## 规格真源（SSOT）
+
+唯一权威产品/架构/UX 规格位于 `D:\Obsidian\程序开发\moneymoney\`，核心入口：`00_master_outline.md`（v4.4）。
+
+## 开发红线速查
+
+详见 [AGENTS.md](AGENTS.md) 与 [src/AGENTS.md](src/AGENTS.md)，核心四条：
+1. CSP `connect-src 'none'`；主 `src-tauri` crate 禁引入 `reqwest`/`ureq`/`surf`/`hyper` client/`tokio-tungstenite`（Phase 2A 受控邮箱网络仅限独立审计 crate `mail-bridge`）。
+2. 禁明文 SQLite 落盘；唯一允许 `rusqlite`（仅限 `bundled-sqlcipher-vendored-openssl`，ADR-001）+ SHA-256 加密冷块。
+3. 前端 `src/**` 严禁 `fetch`/`XMLHttpRequest`/`WebSocket` 与 `localStorage` 存业务数据；严禁以未标注假数据冒充持久化。
+4. AI/外部/导入写入必须进入 `staging_proposals`（`待审变更`），人工审核前禁止直写主库。

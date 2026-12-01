@@ -2,6 +2,8 @@
 .workspace/logs/
 .workspace/hardening.json
 .agents/skills/
+.agents/skills.json
+.agents/mcp_config.json
 __pycache__/
 *.pyc
 _future_specs_vault/
@@ -13,17 +15,21 @@ tmp/*
 *.tmp
 *.bak
 
-# --- 密钥与私密数据（零明文入库） ---
+# --- 密钥、数据库与私密数据（零明文/零密库入仓） ---
 *.key
 *.pem
 .env*
+vault.master
+vault.kdf-salt
+*.avh
+*.db
+*.db-wal
+*.db-shm
+*.envelope
 dev_sandbox.json
 .obsidian/
 
 # --- V2.1 状态机运行产物 ---
-flow.db
-flow.db-wal
-flow.db-shm
 tmp/run_configs/
 tmp/judge_probes/
 artifacts/inbox/

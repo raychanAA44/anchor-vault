@@ -1,0 +1,681 @@
+{
+  "meta": {
+    "version": "1.0",
+    "vault_id": "vault-dev-v01-anchor",
+    "updated_at": 1764192000,
+    "cold_blobs_index": {}
+  },
+  "nodes": [
+    {
+      "id": "node_email_01",
+      "type": "email",
+      "label": "rayyy@example.com",
+      "alias_l0": "Email_01",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "provider": "Google Workspace",
+        "recovery_email": "wears-proton@example.com",
+        "common_ip": "US-LA-Resi (198.51.100.24)",
+        "2fa_method": "Hardware Key + TOTP"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_02",
+      "type": "email",
+      "label": "wears-qq@example.com",
+      "alias_l0": "Email_02",
+      "status": "active",
+      "isolation_group": "personal_cn",
+      "region_tag": "CN",
+      "attrs": {
+        "provider": "QQ Mail",
+        "common_ip": "CN-Shanghai"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_03",
+      "type": "email",
+      "label": "raylay@example.com",
+      "alias_l0": "Email_03",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "provider": "Gmail",
+        "common_ip": "US-LA-Resi (198.51.100.24)"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_04",
+      "type": "email",
+      "label": "jinnan@example.com",
+      "alias_l0": "Email_04",
+      "status": "active",
+      "isolation_group": "team_jp",
+      "region_tag": "JP",
+      "attrs": {
+        "provider": "Gmail",
+        "common_ip": "JP-TYO-Static (203.0.113.88)",
+        "notes": "团队日区投放与云服务账号"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_05",
+      "type": "email",
+      "label": "wearsyourloveray@example.com",
+      "alias_l0": "Email_05",
+      "status": "active",
+      "isolation_group": "personal_us",
+      "region_tag": "US",
+      "attrs": {
+        "provider": "Gmail"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_06",
+      "type": "email",
+      "label": "490515661-qq@example.com",
+      "alias_l0": "Email_06",
+      "status": "cooldown",
+      "isolation_group": "personal_cn",
+      "region_tag": "CN",
+      "attrs": {
+        "provider": "QQ Mail",
+        "cooldown_reason": "频繁切换异地登录，冷却观察 7 天"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_07",
+      "type": "email",
+      "label": "wears-fox@example.com",
+      "alias_l0": "Email_07",
+      "status": "active",
+      "isolation_group": "work_eu",
+      "region_tag": "DE",
+      "attrs": {
+        "provider": "Foxmail"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_08",
+      "type": "email",
+      "label": "wears-proton@example.com",
+      "alias_l0": "Email_08",
+      "status": "active",
+      "isolation_group": "privacy_ch",
+      "region_tag": "CH",
+      "attrs": {
+        "provider": "Proton Mail",
+        "role": "核心辅助恢复邮箱"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_09",
+      "type": "email",
+      "label": "wearsyouloverray@example.com",
+      "alias_l0": "Email_09_OUT",
+      "status": "out",
+      "isolation_group": "legacy_out",
+      "region_tag": "US",
+      "attrs": {
+        "out_date": "2026-04-12",
+        "out_reason": "关联旧机房 IP 触发风控，已弃用勿复用"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_email_10",
+      "type": "email",
+      "label": "wearsyourlovework@example.com",
+      "alias_l0": "Email_10_OUT",
+      "status": "out",
+      "isolation_group": "legacy_out",
+      "region_tag": "US",
+      "attrs": {
+        "out_date": "2026-06-01",
+        "out_reason": "已迁移至 rayyy@example.com"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_plat_ms",
+      "type": "platform",
+      "label": "微软",
+      "alias_l0": "Plat_Microsoft",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": null,
+      "attrs": {
+        "domain": "account.microsoft.com"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_plat_aws",
+      "type": "platform",
+      "label": "AWS",
+      "alias_l0": "Plat_AWS",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": null,
+      "attrs": {
+        "domain": "console.aws.amazon.com"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_plat_muse",
+      "type": "platform",
+      "label": "MUSE",
+      "alias_l0": "Plat_MUSE",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": null,
+      "attrs": {
+        "category": "Creative / SaaS"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_plat_google",
+      "type": "platform",
+      "label": "GOOGLE",
+      "alias_l0": "Plat_Google",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": null,
+      "attrs": {
+        "domain": "myaccount.google.com"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_person_ray",
+      "type": "person",
+      "label": "Ray (本人)",
+      "alias_l0": "User_A",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": "US",
+      "attrs": {
+        "role": "Owner"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_person_jinnan",
+      "type": "person",
+      "label": "Jinnan",
+      "alias_l0": "User_B",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": "JP",
+      "attrs": {
+        "role": "Ops Partner"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_person_ops",
+      "type": "person",
+      "label": "Ops-02 (协作)",
+      "alias_l0": "User_C",
+      "status": "active",
+      "isolation_group": null,
+      "region_tag": "CN",
+      "attrs": {
+        "role": "Contractor"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_card_01",
+      "type": "card",
+      "label": "Visa *4829 (Mercury)",
+      "alias_l0": "Card_US_01",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "issuer": "Mercury Bank",
+        "expires_at": "2028-09",
+        "billing_zip": "19801"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_card_02",
+      "type": "card",
+      "label": "Master *9012 (Wise)",
+      "alias_l0": "Card_US_02",
+      "status": "active",
+      "isolation_group": "personal_us",
+      "region_tag": "US",
+      "attrs": {
+        "issuer": "Wise US",
+        "expires_at": "2027-11",
+        "billing_zip": "90015"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_card_03",
+      "type": "card",
+      "label": "Amex *3310 (JP)",
+      "alias_l0": "Card_JP_01",
+      "status": "active",
+      "isolation_group": "team_jp",
+      "region_tag": "JP",
+      "attrs": {
+        "issuer": "Amex Japan",
+        "expires_at": "2027-04"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_card_04",
+      "type": "card",
+      "label": "UnionPay *7741 (CMB)",
+      "alias_l0": "Card_CN_01",
+      "status": "active",
+      "isolation_group": "personal_cn",
+      "region_tag": "CN",
+      "attrs": {
+        "issuer": "招商银行",
+        "expires_at": "2029-02"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_phone_01",
+      "type": "phone",
+      "label": "+1 (415) ***-8821",
+      "alias_l0": "Phone_US_01",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "carrier": "T-Mobile eSIM"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_phone_02",
+      "type": "phone",
+      "label": "+81 90-****-4410",
+      "alias_l0": "Phone_JP_01",
+      "status": "active",
+      "isolation_group": "team_jp",
+      "region_tag": "JP",
+      "attrs": {
+        "carrier": "Rakuten Mobile"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_phone_03",
+      "type": "phone",
+      "label": "+86 138-****-1092",
+      "alias_l0": "Phone_CN_01",
+      "status": "active",
+      "isolation_group": "personal_cn",
+      "region_tag": "CN",
+      "attrs": {
+        "carrier": "China Mobile"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_proxy_01",
+      "type": "proxy",
+      "label": "US-LA-Resi-01",
+      "alias_l0": "Proxy_US_01",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "protocol": "socks5",
+        "host": "198.51.100.24",
+        "port": "10808",
+        "ip_type": "Static Residential",
+        "expires_at": "2027-01-15"
+      },
+      "cold_ref": null
+    },
+    {
+      "id": "node_proxy_02",
+      "type": "proxy",
+      "label": "JP-TYO-Static-02",
+      "alias_l0": "Proxy_JP_01",
+      "status": "active",
+      "isolation_group": "team_jp",
+      "region_tag": "JP",
+      "attrs": {
+        "protocol": "socks5",
+        "host": "203.0.113.88",
+        "port": "20808",
+        "ip_type": "Native ISP",
+        "expires_at": "2026-12-20"
+      },
+      "cold_ref": null
+    },
+
+    {
+      "id": "node_id_01",
+      "type": "identity",
+      "label": "US-DE 公司账单地址 A",
+      "alias_l0": "Identity_US_01",
+      "status": "active",
+      "isolation_group": "work_us",
+      "region_tag": "US",
+      "attrs": {
+        "address": "800 N King St, Wilmington, DE 19801",
+        "kyc_doc": "EIN + Utility Bill"
+      },
+      "cold_ref": null
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_01",
+      "source_hub_id": "node_email_01",
+      "platform_id": "node_plat_aws",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_01",
+        "node_phone_01",
+        "node_proxy_01",
+        "node_id_01"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "rayyy-aws-prod",
+        "registered_at": "2025-02-14",
+        "common_ip": "198.51.100.24",
+        "kyc_status": "Verified (US Business)",
+        "notes": "主力生产环境，已开 MFA"
+      },
+      "runtime_secrets": [
+        {
+          "id": "sec_aws_01",
+          "kind": "api_key",
+          "name": "AWS_ACCESS_KEY_PROD",
+          "scopes": ["s3:read", "ec2:manage"],
+          "secret_hint": "AKIA****7X9Q",
+          "local_paths": ["~/.aws/credentials"]
+        }
+      ],
+      "session_binding": null
+    },
+    {
+      "id": "edge_02",
+      "source_hub_id": "node_email_01",
+      "platform_id": "node_plat_google",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_01",
+        "node_phone_01",
+        "node_proxy_01"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "rayyy",
+        "registered_at": "2024-08-03",
+        "common_ip": "198.51.100.24",
+        "kyc_status": "Verified",
+        "notes": "辅助邮箱绑定 wears-proton"
+      }
+    },
+    {
+      "id": "edge_03",
+      "source_hub_id": "node_email_01",
+      "platform_id": "node_plat_ms",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_01",
+        "node_phone_01"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "rayyy_ms",
+        "registered_at": "2024-11-20"
+      }
+    },
+    {
+      "id": "edge_04",
+      "source_hub_id": "node_email_01",
+      "platform_id": "node_plat_muse",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_02"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "rayyy_muse",
+        "registered_at": "2025-05-10"
+      }
+    },
+    {
+      "id": "edge_05",
+      "source_hub_id": "node_email_02",
+      "platform_id": "node_plat_ms",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_04",
+        "node_phone_03"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wears_qq",
+        "registered_at": "2023-03-01"
+      }
+    },
+    {
+      "id": "edge_06",
+      "source_hub_id": "node_email_02",
+      "platform_id": "node_plat_muse",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_04"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wears_qq_muse"
+      }
+    },
+    {
+      "id": "edge_07",
+      "source_hub_id": "node_email_03",
+      "platform_id": "node_plat_aws",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_01",
+        "node_phone_01",
+        "node_proxy_01"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "raylay-staging",
+        "registered_at": "2025-09-12",
+        "notes": "与 rayyy 同属 work_us 组，共用企业卡 *4829"
+      }
+    },
+    {
+      "id": "edge_08",
+      "source_hub_id": "node_email_03",
+      "platform_id": "node_plat_google",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_phone_01",
+        "node_proxy_01"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "raylay"
+      }
+    },
+    {
+      "id": "edge_09",
+      "source_hub_id": "node_email_04",
+      "platform_id": "node_plat_aws",
+      "linked_asset_ids": [
+        "node_person_jinnan",
+        "node_card_01",
+        "node_phone_02",
+        "node_proxy_02"
+      ],
+      "status": "appealing",
+      "account_meta": {
+        "username": "jinnan-aws-jp",
+        "registered_at": "2026-01-18",
+        "common_ip": "203.0.113.88",
+        "notes": "误绑了美区企业卡 *4829，触发地区漂移风控，正在申诉"
+      },
+      "incidents": [
+        {
+          "id": "inc_aws_01",
+          "error_id": "AWS-SUSP-403",
+          "case_id": "CASE-19482710",
+          "trigger_tags": ["card_region_drift", "cross_group_card"],
+          "opened_at": 1764019200,
+          "followup_due": 1764192000,
+          "summary": "账单卡归属 US 但登录代理位于 JP，已提交公司说明材料"
+        }
+      ]
+    },
+    {
+      "id": "edge_10",
+      "source_hub_id": "node_email_04",
+      "platform_id": "node_plat_google",
+      "linked_asset_ids": [
+        "node_person_jinnan",
+        "node_card_03",
+        "node_phone_02",
+        "node_proxy_02"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "jinnan_jp",
+        "registered_at": "2025-11-05"
+      }
+    },
+    {
+      "id": "edge_11",
+      "source_hub_id": "node_email_05",
+      "platform_id": "node_plat_google",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_02"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wearsyourloveray"
+      }
+    },
+    {
+      "id": "edge_12",
+      "source_hub_id": "node_email_05",
+      "platform_id": "node_plat_muse",
+      "linked_asset_ids": [
+        "node_person_ray",
+        "node_card_02"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wyl_muse"
+      }
+    },
+    {
+      "id": "edge_13",
+      "source_hub_id": "node_email_06",
+      "platform_id": "node_plat_ms",
+      "linked_asset_ids": [
+        "node_person_ops",
+        "node_phone_03"
+      ],
+      "status": "cooldown",
+      "account_meta": {
+        "username": "490515661_ms",
+        "notes": "外包异地登录触发风控保护，暂停使用至下周"
+      }
+    },
+    {
+      "id": "edge_14",
+      "source_hub_id": "node_email_07",
+      "platform_id": "node_plat_aws",
+      "linked_asset_ids": [
+        "node_person_ops",
+        "node_card_02"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wears-fox-eu"
+      }
+    },
+    {
+      "id": "edge_15",
+      "source_hub_id": "node_email_07",
+      "platform_id": "node_plat_ms",
+      "linked_asset_ids": [
+        "node_person_ops"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wears_fox_ms"
+      }
+    },
+    {
+      "id": "edge_16",
+      "source_hub_id": "node_email_08",
+      "platform_id": "node_plat_google",
+      "linked_asset_ids": [
+        "node_person_ray"
+      ],
+      "status": "active",
+      "account_meta": {
+        "username": "wears_proton_backup"
+      }
+    },
+    {
+      "id": "edge_17",
+      "source_hub_id": "node_email_09",
+      "platform_id": "node_plat_aws",
+      "linked_asset_ids": [
+        "node_person_ray"
+      ],
+      "status": "out",
+      "account_meta": {
+        "username": "legacy_aws_09",
+        "notes": "已封禁报废，保留记录防重复踩坑"
+      }
+    },
+    {
+      "id": "edge_18",
+      "source_hub_id": "node_email_10",
+      "platform_id": "node_plat_ms",
+      "linked_asset_ids": [
+        "node_person_ray"
+      ],
+      "status": "out",
+      "account_meta": {
+        "username": "legacy_ms_10",
+        "notes": "账号已停用归档"
+      }
+    }
+  ]
+}
