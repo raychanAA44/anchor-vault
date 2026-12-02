@@ -27,14 +27,15 @@ use crate::core::entities::{
 };
 use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
 use crate::ipc::{
-    AllowedMetadataFieldPath, Argon2Params, CheckPassphraseStrengthRequest,
+    ActivityHeartbeatResponse, AllowedMetadataFieldPath, Argon2Params, CheckPassphraseStrengthRequest,
     CheckPassphraseStrengthResponse, ColdBlobPointerField, CommitRegistrationRequest,
     DeleteEdgeResponse, DeleteEntityRequest, EnvelopeStatus, ForgeMasterKeyRequest,
     ForgeMasterKeyResponse, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
     GraphProjectionNode, GraphProjectionResponse, IpcError, IpcErrorCode, LockVaultResult,
     MetadataPatchValue, PassphraseStrengthLevel, PassphraseStrengthReport, PreflightCandidateScore,
-    PreflightScoreResponse, RebindEdgeRequest, RecoverySlot, ResolveStagingAction,
-    ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier, StagingAction,
+    PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse, RebindEdgeRequest, RecoverySlot,
+    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier,
+    RotatePassphraseRequest, RotatePassphraseResponse, SecurityPrefs, StagingAction,
     StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
     StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
     StagingStatus, UnlockVaultRequest, UnlockVaultResult, UpsertEntityRequest, UsageEventQuery,
@@ -1729,4 +1730,80 @@ fn p1a_closure_dtos_roundtrip_and_redaction() {
         serde_json::from_value::<CreateStagingProposalRequest>(proposal_wire).unwrap(),
         proposal
     );
+}
+
+#[test]
+fn p1b_lock_rotate_and_clipboard_dtos_roundtrip() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<ForgeMasterKeyRequest>();
+    assert_zeroize_on_drop::<UnlockVaultRequest>();
+    assert_zeroize_on_drop::<CheckPassphraseStrengthRequest>();
+    assert_zeroize_on_drop::<RotatePassphraseRequest>();
+    assert_zeroize_on_drop::<PrivateCopyRequest>();
+
+    let rotate = RotatePassphraseRequest {
+        current_passphrase: "current-rotate-passphrase".to_string(),
+        new_passphrase: "next-rotate-passphrase".to_string(),
+        confirm_weak_ack: true,
+        strength_check: None,
+    };
+    assert_roundtrip(&rotate);
+    let rotate_debug = format!("{rotate:?}");
+    assert!(!rotate_debug.contains("current-rotate-passphrase"));
+    assert!(!rotate_debug.contains("next-rotate-passphrase"));
+    assert!(rotate_debug.contains("<redacted>"));
+
+    let rotate_response = RotatePassphraseResponse {
+        rotated: true,
+        envelope_version: 1,
+        envelope_status: EnvelopeStatus::Unlocked,
+        failed_attempts: 0,
+        retry_after_secs: 0,
+    };
+    assert_roundtrip(&rotate_response);
+
+    let prefs = SecurityPrefs {
+        idle_lock_minutes: 15,
+        clipboard_ttl_secs: 30,
+        lock_on_suspend: true,
+    };
+    assert_roundtrip(&prefs);
+    assert_eq!(SecurityPrefs::default(), prefs);
+    assert!(
+        serde_json::from_str::<SecurityPrefs>(
+            r#"{"idle_lock_minutes":15,"clipboard_ttl_secs":30,"lock_on_suspend":true,"extra":1}"#
+        )
+        .is_err(),
+        "SecurityPrefs 必须拒绝未知字段"
+    );
+
+    let private = PrivateCopyRequest {
+        text: Some("clipboard-wire-secret".to_string()),
+        cold_blob_id: None,
+        target_entity_id: Some("ent_wire".to_string()),
+        target_field: Some("attributes.password".to_string()),
+        action: Some(UsageAction::PrivateCopy),
+        kind: Some(UsageKind::PrivateCopy),
+        context: Some(UsageContext::Vault),
+        ttl_secs: Some(30),
+    };
+    assert_roundtrip(&private);
+    let private_debug = format!("{private:?}");
+    assert!(!private_debug.contains("clipboard-wire-secret"));
+    assert!(private_debug.contains("<redacted>"));
+
+    let private_response = PrivateCopyResponse {
+        copied: true,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string(),
+        ttl_secs: 30,
+        usage_event_id: Some("evt_wire".to_string()),
+    };
+    assert_roundtrip(&private_response);
+
+    let heartbeat = ActivityHeartbeatResponse {
+        last_activity_ms: 1_760_000_000_000,
+        idle_lock_minutes: 15,
+        locked: false,
+    };
+    assert_roundtrip(&heartbeat);
 }

@@ -7,10 +7,9 @@
 //! * 严禁明文 JSON / 明文 SQLite 落盘（`PlainSandboxStorage` 仅在 `cargo test` 的临时目录启用）。
 
 pub mod cold;
+pub mod envelope;
 pub mod keys;
 pub mod sqlcipher;
-
-pub use keys::VaultKeys;
 
 #[cfg(test)]
 use crate::core::models::VaultDocument;

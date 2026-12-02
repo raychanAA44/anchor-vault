@@ -1413,3 +1413,119 @@ pub struct CreateStagingProposalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_summary: Option<StagingDiffSummary>,
 }
+
+// ---------------------------------------------------------------------------
+// P1B 锁屏 / 口令轮换 / 隐私剪贴板 / 空闲安全偏好
+// ---------------------------------------------------------------------------
+
+/// 口令轮换请求：仅重新包裹同一 `RootKey`，绝不重写 `vault.db` 或冷块。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RotatePassphraseRequest {
+    pub current_passphrase: String,
+    pub new_passphrase: String,
+    #[zeroize(skip)]
+    pub confirm_weak_ack: bool,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength_check: Option<PassphraseStrengthReport>,
+}
+
+impl std::fmt::Debug for RotatePassphraseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotatePassphraseRequest")
+            .field("current_passphrase", &"<redacted>")
+            .field("new_passphrase", &"<redacted>")
+            .field("confirm_weak_ack", &self.confirm_weak_ack)
+            .field("strength_check", &self.strength_check)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotatePassphraseResponse {
+    pub rotated: bool,
+    pub envelope_version: u32,
+    pub envelope_status: EnvelopeStatus,
+    pub failed_attempts: u32,
+    pub retry_after_secs: u64,
+}
+
+/// 非密安全偏好：空闲锁定时长、剪贴板私有拷贝 TTL、挂起自动锁定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityPrefs {
+    pub idle_lock_minutes: u32,
+    pub clipboard_ttl_secs: u64,
+    pub lock_on_suspend: bool,
+}
+
+impl Default for SecurityPrefs {
+    fn default() -> Self {
+        Self {
+            idle_lock_minutes: 15,
+            clipboard_ttl_secs: 30,
+            lock_on_suspend: true,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateCopyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_blob_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<UsageAction>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<UsageKind>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<UsageContext>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for PrivateCopyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateCopyRequest")
+            .field("text", &self.text.as_ref().map(|_| "<redacted>"))
+            .field("cold_blob_id", &self.cold_blob_id)
+            .field("target_entity_id", &self.target_entity_id)
+            .field("target_field", &self.target_field)
+            .field("action", &self.action)
+            .field("kind", &self.kind)
+            .field("context", &self.context)
+            .field("ttl_secs", &self.ttl_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateCopyResponse {
+    pub copied: bool,
+    /// 仅回传 SHA-256（十六进制），绝不回传明文。
+    pub sha256: String,
+    pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityHeartbeatResponse {
+    pub last_activity_ms: i64,
+    pub idle_lock_minutes: u32,
+    pub locked: bool,
+}

@@ -54,6 +54,16 @@ impl MasterKey {
         Self(bytes)
     }
 
+    /// 从不定长明文字节构造主密钥；长度不符一律拒绝，避免截断/填充歧义。
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != KEY_LEN {
+            return Err(CryptoError::InvalidPayload);
+        }
+        let mut out = [0u8; KEY_LEN];
+        out.copy_from_slice(bytes);
+        Ok(Self(out))
+    }
+
     pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
@@ -199,6 +209,47 @@ pub fn open(key: &[u8; KEY_LEN], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, C
         .map_err(|_| CryptoError::DecryptFailed)
 }
 
+/// 使用调用方显式提供的 XNonce 封装：返回 `ciphertext || tag`（**不含 nonce**）。
+///
+/// `vault.envelope` 需要把 nonce 作为不可变头部字段单独持久化，并纳入 AAD，
+/// 因此不能复用 `seal` 的 `nonce || ciphertext` 布局。
+pub fn seal_with_nonce(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    nonce: &[u8; NONCE_LEN],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::EncryptFailed)?;
+    cipher
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::EncryptFailed)
+}
+
+/// 使用显式 XNonce 解封 `ciphertext || tag`。AEAD 失败统一返回 `DecryptFailed`。
+pub fn open_with_nonce(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    nonce: &[u8; NONCE_LEN],
+    sealed: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    if sealed.len() < TAG_LEN {
+        return Err(CryptoError::InvalidPayload);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::DecryptFailed)?;
+    cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload { msg: sealed, aad },
+        )
+        .map_err(|_| CryptoError::DecryptFailed)
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -217,6 +268,122 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// 口令强度等级（与 IPC `PassphraseStrengthLevel` 一一映射）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassphraseLevel {
+    Weak,
+    Medium,
+    Strong,
+    VeryStrong,
+}
+
+/// 口令强度评估结果（纯内存，不落盘、不打印原文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassphraseAssessment {
+    pub level: PassphraseLevel,
+    pub score: u8,
+    pub length: usize,
+    pub char_classes: u8,
+    pub meets_minimum: bool,
+    pub warnings: Vec<String>,
+}
+
+/// P1B 硬门槛：长度 ≥ 12 且字符类别 ≥ 3，且不得是常见弱口令/单字符重复。
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
+pub const MIN_PASSPHRASE_CLASSES: u8 = 3;
+
+const COMMON_WEAK_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "qwerty",
+    "qwertyuiop",
+    "123456",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "letmein",
+    "admin",
+    "administrator",
+    "abc123",
+    "iloveyou",
+    "welcome",
+    "monkey",
+    "dragon",
+];
+
+/// 对明文口令做确定性强度评估。调用方负责在返回后立即丢弃原始口令。
+pub fn assess_passphrase(passphrase: &str) -> PassphraseAssessment {
+    let chars: Vec<char> = passphrase.chars().collect();
+    let length = chars.len();
+    let has_lower = chars.iter().any(|c| c.is_lowercase());
+    let has_upper = chars.iter().any(|c| c.is_uppercase());
+    let has_digit = chars.iter().any(|c| c.is_ascii_digit());
+    let has_symbol = chars.iter().any(|c| !c.is_alphanumeric());
+    let char_classes = [has_lower, has_upper, has_digit, has_symbol]
+        .into_iter()
+        .filter(|hit| *hit)
+        .count() as u8;
+
+    let single_repeated = length > 0 && chars.iter().all(|c| *c == chars[0]);
+    let normalized: String = passphrase
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let common_hit = !normalized.is_empty()
+        && COMMON_WEAK_WORDS
+            .iter()
+            .any(|word| normalized == *word || normalized.contains(word));
+    let trivial = single_repeated || common_hit;
+
+    let meets_minimum =
+        length >= MIN_PASSPHRASE_CHARS && char_classes >= MIN_PASSPHRASE_CLASSES && !trivial;
+
+    let mut warnings = Vec::new();
+    if length < MIN_PASSPHRASE_CHARS {
+        warnings.push(format!("长度至少 {MIN_PASSPHRASE_CHARS} 个字符"));
+    }
+    if char_classes < MIN_PASSPHRASE_CLASSES {
+        warnings.push("至少包含三类字符（小写 / 大写 / 数字 / 符号）".to_string());
+    }
+    if single_repeated {
+        warnings.push("禁止单一字符重复".to_string());
+    } else if common_hit {
+        warnings.push("疑似常见弱口令".to_string());
+    }
+
+    let mut score: i32 = (length as i32 * 4).min(56) + i32::from(char_classes) * 9;
+    if length >= 16 {
+        score += 4;
+    }
+    if trivial {
+        score = score.min(20);
+    }
+    if length < MIN_PASSPHRASE_CHARS {
+        score = score.min(40);
+    }
+    let score = score.clamp(0, 100) as u8;
+
+    let level = if !meets_minimum {
+        PassphraseLevel::Weak
+    } else if length >= 24 && char_classes == 4 {
+        PassphraseLevel::VeryStrong
+    } else if length >= 16 {
+        PassphraseLevel::Strong
+    } else {
+        PassphraseLevel::Medium
+    };
+
+    PassphraseAssessment {
+        level,
+        score,
+        length,
+        char_classes,
+        meets_minimum,
+        warnings,
+    }
 }
 
 #[cfg(test)]

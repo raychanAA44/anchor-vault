@@ -4,27 +4,36 @@
 //! * 批 2 `P1A-BE-RISK` 暂存/风险/图谱入口已全部接入真实 SQLCipher 实现；
 //! * 命令层不持有任何 SQL 字符串，仅做 DTO 映射与邻接索引刷新。
 
-use tauri::State;
+use tauri::{Emitter, State};
+use zeroize::Zeroizing;
 
-use crate::core::entities::{SecretRef, CONTRACT_VERSION};
+use crate::core::entities::{
+    SecretRef, UsageAction, UsageContext, UsageKind, CONTRACT_VERSION,
+};
 use crate::core::fingerprint;
 use crate::core::risk;
 use crate::core::staging;
 use crate::core::storage::sqlcipher::linked_sqlite_version;
 use crate::core::storage::sqlcipher::repo;
+use crate::core::{clipboard, crypto};
 use crate::ipc::{
-    AddressFingerprintRequest, AddressFingerprintResponse, AppealLog, AppealLogQuery,
+    ActivityHeartbeatResponse, AddressFingerprintRequest, AddressFingerprintResponse, AppealLog,
+    AppealLogQuery, CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
     CommitRegistrationRequest, CommitRegistrationResponse, CreateStagingProposalRequest,
     DatabaseInitResult, DeleteEdgeRequest, DeleteEdgeResponse, DeleteEntityRequest,
     DeleteEntityResponse, EdgeNeighborhood, EdgeQuery, EntityDetail, EntityQuery, EntitySummary,
-    EnvelopeStatus, FieldHistoryEntry, FieldHistoryQuery, GraphProjectionResponse, Group, IpSnapshot,
-    IpSnapshotQuery, IpcError, ListStagingQuery, MailHubSnapshot, MailMessage, MailMessageQuery,
-    OverviewSnapshot, Page, PreflightScoreRequest, PreflightScoreResponse, RebindEdgeRequest,
-    RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraft, RegistrationDraftQuery,
-    ResolveStagingRequest, ResolveStagingResponse, RestoreEntityRequest, RevealSecretRequest,
-    RevealSecretResponse, RiskPropagationReport, RollbackFieldRequest, RollbackFieldResponse,
-    SaveRegistrationDraftRequest, SealSecretRequest, StagingProposal, UpsertEdgeRequest,
-    UpsertEntityRequest, UpsertGroupRequest, UsageEvent, UsageEventQuery, VaultSecurityStatus,
+    EnvelopeStatus, FieldHistoryEntry, FieldHistoryQuery, ForgeMasterKeyRequest,
+    ForgeMasterKeyResponse, GraphProjectionResponse, Group, IpSnapshot, IpSnapshotQuery, IpcError,
+    IpcErrorCode, ListStagingQuery, LockVaultResult, MailHubSnapshot, MailMessage, MailMessageQuery,
+    OverviewSnapshot, Page, PassphraseStrengthLevel, PassphraseStrengthReport,
+    PreflightScoreRequest, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
+    RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraft,
+    RegistrationDraftQuery, ResolveStagingRequest, ResolveStagingResponse, RestoreEntityRequest,
+    RevealSecretRequest, RevealSecretResponse, RiskPropagationReport, RollbackFieldRequest,
+    RollbackFieldResponse, RotatePassphraseRequest, RotatePassphraseResponse,
+    SaveRegistrationDraftRequest, SealSecretRequest, SecurityPrefs, StagingProposal,
+    UnlockVaultRequest, UnlockVaultResult, UpsertEdgeRequest, UpsertEntityRequest, UpsertGroupRequest,
+    UsageEvent, UsageEventQuery, VaultEnvelopeProbeResponse, VaultSecurityStatus,
 };
 use crate::runtime::{VaultRuntime, VaultSession};
 
@@ -64,7 +73,274 @@ pub fn vault_security_status(
     security_status(&state)
 }
 
+// ---------------------------------------------------------------------------
+// P1B：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 空闲安全偏好
+// ---------------------------------------------------------------------------
+
+fn strength_report(assessment: crypto::PassphraseAssessment) -> PassphraseStrengthReport {
+    let level = match assessment.level {
+        crypto::PassphraseLevel::Weak => PassphraseStrengthLevel::Weak,
+        crypto::PassphraseLevel::Medium => PassphraseStrengthLevel::Medium,
+        crypto::PassphraseLevel::Strong => PassphraseStrengthLevel::Strong,
+        crypto::PassphraseLevel::VeryStrong => PassphraseStrengthLevel::VeryStrong,
+    };
+    PassphraseStrengthReport {
+        level,
+        score: assessment.score,
+        length: assessment.length,
+        char_classes: assessment.char_classes,
+        meets_minimum: assessment.meets_minimum,
+        warnings: assessment.warnings,
+    }
+}
+
+fn join_error(err: tauri::Error) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Internal,
+        format!("后台 Argon2id 任务失败: {err}"),
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_probe_envelope(
+    state: State<'_, VaultRuntime>,
+) -> Result<VaultEnvelopeProbeResponse, IpcError> {
+    state.probe_envelope()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_check_passphrase_strength(
+    request: CheckPassphraseStrengthRequest,
+) -> Result<CheckPassphraseStrengthResponse, IpcError> {
+    let report = strength_report(crypto::assess_passphrase(&request.passphrase));
+    Ok(CheckPassphraseStrengthResponse {
+        requires_weak_ack: !report.meets_minimum,
+        min_length_met: report.length >= 12,
+        report,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_forge_master_key(
+    state: State<'_, VaultRuntime>,
+    request: ForgeMasterKeyRequest,
+) -> Result<ForgeMasterKeyResponse, IpcError> {
+    VaultRuntime::enforce_passphrase_strength(
+        &request.passphrase,
+        request.confirm_weak_ack,
+    )?;
+    let params = request
+        .argon2_params
+        .unwrap_or_else(VaultRuntime::default_argon2_params);
+    let slots = request.recovery_slot.iter().cloned().collect::<Vec<_>>();
+    let migrate_dev_vault = request.migrate_dev_vault;
+    let confirm_weak_ack = request.confirm_weak_ack;
+    let data_dir = state.data_dir().to_path_buf();
+    let passphrase = Zeroizing::new(request.passphrase.clone());
+    let response_slots = slots.clone();
+
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        VaultRuntime::prepare_forge(
+            &data_dir,
+            passphrase.as_str(),
+            params,
+            &slots,
+            migrate_dev_vault,
+            confirm_weak_ack,
+        )
+    })
+    .await
+    .map_err(join_error)??;
+
+    let envelope_version = prepared.envelope().version;
+    let argon2_params = prepared.envelope().argon2_params;
+    state.install_unlocked(prepared)?;
+    Ok(ForgeMasterKeyResponse {
+        forged: true,
+        envelope_version,
+        envelope_status: EnvelopeStatus::Unlocked,
+        argon2_params,
+        migrated_from_dev: migrate_dev_vault,
+        recovery_phrase_words: Vec::new(),
+        recovery_slots: response_slots,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_unlock(
+    state: State<'_, VaultRuntime>,
+    request: UnlockVaultRequest,
+) -> Result<UnlockVaultResult, IpcError> {
+    let data_dir = state.data_dir().to_path_buf();
+    let passphrase = Zeroizing::new(request.passphrase.clone());
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        VaultRuntime::prepare_unlock(&data_dir, passphrase.as_str())
+    })
+    .await
+    .map_err(join_error)??;
+    state.install_unlocked(prepared)?;
+    Ok(UnlockVaultResult {
+        unlocked: true,
+        envelope_status: EnvelopeStatus::Unlocked,
+        failed_attempts: 0,
+        retry_after_secs: 0,
+        message: None,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_lock(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+) -> Result<LockVaultResult, IpcError> {
+    let result = state.lock();
+    let _ = app.emit("vault://locked", result.clone());
+    Ok(result)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_rotate_passphrase(
+    state: State<'_, VaultRuntime>,
+    request: RotatePassphraseRequest,
+) -> Result<RotatePassphraseResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked(
+            "口令轮换要求金库处于已解锁状态",
+        ));
+    }
+    VaultRuntime::enforce_passphrase_strength(&request.new_passphrase, request.confirm_weak_ack)?;
+    let data_dir = state.data_dir().to_path_buf();
+    let current_passphrase = Zeroizing::new(request.current_passphrase.clone());
+    let new_passphrase = Zeroizing::new(request.new_passphrase.clone());
+    let confirm_weak_ack = request.confirm_weak_ack;
+
+    let envelope = tauri::async_runtime::spawn_blocking(move || {
+        VaultRuntime::rotate_envelope(
+            &data_dir,
+            current_passphrase.as_str(),
+            new_passphrase.as_str(),
+            confirm_weak_ack,
+        )
+    })
+    .await
+    .map_err(join_error)??;
+
+    let envelope_version = envelope.version;
+    state.replace_envelope(envelope)?;
+    let _ = state.touch_activity();
+    Ok(RotatePassphraseResponse {
+        rotated: true,
+        envelope_version,
+        envelope_status: EnvelopeStatus::Unlocked,
+        failed_attempts: 0,
+        retry_after_secs: 0,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_private_copy(
+    state: State<'_, VaultRuntime>,
+    mut request: PrivateCopyRequest,
+) -> Result<PrivateCopyResponse, IpcError> {
+    let ttl_secs = match request.ttl_secs {
+        Some(ttl) if crate::runtime::CLIPBOARD_TTL_SECS_CHOICES.contains(&ttl) => ttl,
+        Some(_) => {
+            return Err(IpcError::invalid_argument(
+                "ttl_secs 必须是 15 / 30 / 60 秒",
+            ))
+        }
+        None => state.security_prefs().clipboard_ttl_secs,
+    };
+    let target_entity_id = request.target_entity_id.clone();
+    let target_field = request.target_field.clone();
+    let cold_blob_id = request.cold_blob_id.clone();
+    let action = request.action.unwrap_or(UsageAction::PrivateCopy);
+    let kind = request.kind.unwrap_or(UsageKind::PrivateCopy);
+    let context = request.context.unwrap_or(UsageContext::Vault);
+
+    let (sha256, usage_event_id) = state.with_session(|session| {
+        let plaintext: Zeroizing<String> = match cold_blob_id.as_deref() {
+            Some(blob_id) => {
+                let bytes = session.cold.get(blob_id).map_err(IpcError::storage)?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| IpcError::invalid_argument("冷块内容不是 UTF-8 明文"))?;
+                Zeroizing::new(text)
+            }
+            None => match request.text.take() {
+                Some(text) if !text.is_empty() => Zeroizing::new(text),
+                _ => {
+                    return Err(IpcError::invalid_argument(
+                        "text 与 cold_blob_id 至少提供一个非空值",
+                    ))
+                }
+            },
+        };
+
+        let usage_event_id = if let Some(entity_id) = target_entity_id {
+            let record = RecordUsageEventRequest {
+                action: Some(action),
+                kind: Some(kind),
+                target_entity_id: entity_id,
+                target_field,
+                platform_id: None,
+                group_id: None,
+                context,
+                occurred_at: None,
+                session_id: None,
+                detail: Some(format!("private_clipboard ttl={ttl_secs}s")),
+            };
+            let event = repo::record_usage_event(&session.db, &record).map_err(IpcError::from)?;
+            Some(event.id)
+        } else {
+            None
+        };
+
+        let sha256 = clipboard::copy_private(plaintext.as_str(), ttl_secs)
+            .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
+        Ok((sha256, usage_event_id))
+    })?;
+
+    Ok(PrivateCopyResponse {
+        copied: true,
+        sha256,
+        ttl_secs,
+        usage_event_id,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_get_security_prefs(
+    state: State<'_, VaultRuntime>,
+) -> Result<SecurityPrefs, IpcError> {
+    Ok(state.security_prefs())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_security_prefs(
+    state: State<'_, VaultRuntime>,
+    request: SecurityPrefs,
+) -> Result<SecurityPrefs, IpcError> {
+    state.update_security_prefs(request)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_touch_activity(
+    state: State<'_, VaultRuntime>,
+) -> Result<ActivityHeartbeatResponse, IpcError> {
+    let last_activity_ms = state.touch_activity();
+    Ok(ActivityHeartbeatResponse {
+        last_activity_ms,
+        idle_lock_minutes: state.security_prefs().idle_lock_minutes,
+        locked: state.is_locked(),
+    })
+}
+
 fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatus, IpcError> {
+    // 只读信封 JSON，不打开 SQLCipher；锁定态也能报告真实版本与参数。
+    let envelope = state.envelope_snapshot()?;
+    let envelope_version = envelope.as_ref().map(|value| value.version);
+    let argon2_params = envelope.as_ref().map(|value| value.argon2_params);
+
     if state.is_locked() {
         return Ok(VaultSecurityStatus {
             contract_version: CONTRACT_VERSION.to_string(),
@@ -77,8 +353,8 @@ fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatus, IpcError
             locked: true,
             dev_mode: state.dev_mode(),
             sqlcipher_wal: false,
-            envelope_version: None,
-            argon2_params: None,
+            envelope_version,
+            argon2_params,
             outbound_connections: 0,
             envelope_status: EnvelopeStatus::IntegrityUnchecked,
             csp_connect_src: "none".to_string(),
@@ -115,8 +391,8 @@ fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatus, IpcError
             locked: false,
             dev_mode: state.dev_mode(),
             sqlcipher_wal: journal_mode.eq_ignore_ascii_case("wal"),
-            envelope_version: None,
-            argon2_params: None,
+            envelope_version,
+            argon2_params,
             outbound_connections: 0,
             envelope_status: EnvelopeStatus::Unlocked,
             csp_connect_src: "none".to_string(),
@@ -512,7 +788,7 @@ mod tests {
     #[test]
     fn unlocked_security_status_reports_live_sqlcipher_facts() {
         let dir = temp_dir("unlocked");
-        let keys = crate::core::storage::VaultKeys::load_or_create_dev(&dir).unwrap();
+        let keys = crate::core::storage::keys::VaultKeys::load_or_create_dev(&dir).unwrap();
         let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
         let status = security_status(&runtime).unwrap();
         assert!(!status.locked);
@@ -526,6 +802,69 @@ mod tests {
         assert_eq!(status.envelope_status, EnvelopeStatus::Unlocked);
         assert_eq!(status.hot_store, "sqlcipher_single_source");
         assert_eq!(status.outbound_connections, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_envelope(dir: &std::path::Path, passphrase: &str) {
+        use crate::core::crypto::MasterKey;
+        use crate::core::storage::envelope::{self, ENVELOPE_FILE};
+        use crate::ipc::Argon2Params;
+
+        let envelope = envelope::forge_with_test_params(
+            passphrase.as_bytes(),
+            Argon2Params {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            &[],
+            &MasterKey::from_bytes([51u8; 32]),
+        )
+        .unwrap();
+        envelope
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+    }
+
+    #[test]
+    fn locked_status_reports_envelope_metadata_without_opening_database() {
+        let dir = temp_dir("envelope-locked");
+        write_test_envelope(&dir, "status passphrase 1!");
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let status = security_status(&runtime).unwrap();
+        assert!(status.locked);
+        assert_eq!(status.envelope_status, EnvelopeStatus::IntegrityUnchecked);
+        assert_eq!(status.envelope_version, Some(1));
+        assert!(status.argon2_params.is_some());
+        assert_eq!(status.schema_version, None);
+        assert_eq!(status.cipher_integrity, None);
+        assert!(
+            !dir.join("vault.db").exists(),
+            "锁定态状态查询绝不能创建 vault.db"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlocked_status_reports_active_envelope_metadata() {
+        let dir = temp_dir("envelope-unlocked");
+        write_test_envelope(&dir, "status passphrase 2!");
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let prepared = VaultRuntime::prepare_unlock(&dir, "status passphrase 2!").unwrap();
+        runtime.install_unlocked(prepared).unwrap();
+        let status = security_status(&runtime).unwrap();
+        assert!(!status.locked);
+        assert_eq!(status.envelope_status, EnvelopeStatus::Unlocked);
+        assert_eq!(status.envelope_version, Some(1));
+        assert_eq!(
+            status.argon2_params,
+            Some(crate::ipc::Argon2Params {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            })
+        );
+        runtime.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

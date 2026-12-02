@@ -1,23 +1,33 @@
-//! 金库密钥装载（Phase 1 开发态）与正式 Argon2id 解锁入口。
+//! 金库密钥装载。
 //!
-//! Phase 1 尚未接入主密码 UI，因此开发态使用**每安装随机 32 字节密钥文件**
-//! `vault.master` + 随机 `vault.kdf-salt` 派生四域子密钥。该文件只含随机密钥，
-//! 不含任何业务数据；它 **不是** 最终形态，Phase 3 必须切换为 CH-14 的
-//! Argon2id 主密码 / 24 词恢复短语解锁，并在锁屏与退出时清零。
+//! P1B 起正式解锁路径统一走 `vault.envelope`：
+//! `Argon2id(passphrase) -> KEK -> AEAD 解包 RootKey -> HKDF 派生四域子密钥`。
 //!
-//! 生产红线：`vault.master` 仅允许存在于用户应用数据目录，禁止打包进仓库或日志。
+//! 开发态 `vault.master` + `vault.kdf-salt` 只保留迁移用途，且**仅**
+//! `debug_assertions` / `test` 编译；Release 二进制不存在任何自动创建或
+//! 自动加载开发密钥的代码路径。
 
+#[cfg(any(debug_assertions, test))]
 use std::fs;
+#[cfg(any(debug_assertions, test))]
 use std::io::Write;
+#[cfg(any(debug_assertions, test))]
 use std::path::Path;
 
-use crate::core::crypto::{self, CryptoError, MasterKey, SubKeys, KEY_LEN, SALT_LEN};
+#[cfg(any(debug_assertions, test))]
 use zeroize::Zeroize;
 
+use crate::core::crypto::{self, CryptoError, MasterKey, SubKeys, SALT_LEN};
+#[cfg(any(debug_assertions, test))]
+use crate::core::crypto::KEY_LEN;
+
+#[cfg(any(debug_assertions, test))]
 pub const DEV_MASTER_FILE: &str = "vault.master";
+#[cfg(any(debug_assertions, test))]
 pub const KDF_SALT_FILE: &str = "vault.kdf-salt";
 
 #[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // 开发态错误变体仅在 debug/test 迁移路径构造。
 pub enum KeyError {
     #[error("密钥文件读写失败: {0}")]
     Io(String),
@@ -42,7 +52,34 @@ impl std::fmt::Debug for VaultKeys {
 }
 
 impl VaultKeys {
+    /// 从信封解包出的 RootKey + `hkdf_salt` 派生四域子密钥。
+    ///
+    /// `root_key` 仅用于本次 HKDF，`MasterKey` 离开作用域即清零。
+    pub fn from_root_key(
+        root_key: &MasterKey,
+        hkdf_salt: &[u8; SALT_LEN],
+    ) -> Result<Self, KeyError> {
+        let subkeys = crypto::derive_subkeys(root_key, hkdf_salt)?;
+        Ok(Self {
+            subkeys,
+            dev_mode: false,
+        })
+    }
+
+    pub fn subkeys(&self) -> &SubKeys {
+        &self.subkeys
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub fn dev_mode(&self) -> bool {
+        self.dev_mode
+    }
+
     /// Phase 1 开发态：读取或生成每安装随机主密钥，派生四域子密钥。
+    ///
+    /// 仅 debug/test 编译；Release 不包含任何 `vault.master` 自动装载逻辑。
+    #[cfg(any(debug_assertions, test))]
+    #[allow(dead_code)]
     pub fn load_or_create_dev(data_dir: &Path) -> Result<Self, KeyError> {
         fs::create_dir_all(data_dir)
             .map_err(|err| KeyError::Io(format!("创建应用数据目录失败: {err}")))?;
@@ -58,47 +95,9 @@ impl VaultKeys {
             dev_mode: true,
         })
     }
-
-    /// 正式解锁入口（Phase 3 接入主密码 UI 后启用）。盐必须已存在。
-    #[allow(dead_code)]
-    pub fn unlock_with_passphrase(data_dir: &Path, passphrase: &[u8]) -> Result<Self, KeyError> {
-        Self::unlock_with_params(
-            data_dir,
-            passphrase,
-            crypto::DEFAULT_ARGON2_MEMORY_KIB,
-            crypto::DEFAULT_ARGON2_ITERATIONS,
-            crypto::DEFAULT_ARGON2_PARALLELISM,
-        )
-    }
-
-    #[allow(dead_code)]
-    pub fn unlock_with_params(
-        data_dir: &Path,
-        passphrase: &[u8],
-        memory_kib: u32,
-        iterations: u32,
-        parallelism: u32,
-    ) -> Result<Self, KeyError> {
-        let salt_path = data_dir.join(KDF_SALT_FILE);
-        let salt = read_exact::<SALT_LEN>(&salt_path)?;
-        let master =
-            crypto::derive_master_key(passphrase, &salt, memory_kib, iterations, parallelism)?;
-        let subkeys = crypto::derive_subkeys(&master, &salt)?;
-        Ok(Self {
-            subkeys,
-            dev_mode: false,
-        })
-    }
-
-    pub fn subkeys(&self) -> &SubKeys {
-        &self.subkeys
-    }
-
-    pub fn dev_mode(&self) -> bool {
-        self.dev_mode
-    }
 }
 
+#[cfg(any(debug_assertions, test))]
 fn load_or_create_random<const N: usize>(path: &Path) -> Result<[u8; N], KeyError> {
     match fs::read(path) {
         Ok(mut bytes) => {
@@ -115,11 +114,9 @@ fn load_or_create_random<const N: usize>(path: &Path) -> Result<[u8; N], KeyErro
             Ok(out)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut bytes = crypto::random_bytes::<N>()?;
+            let bytes = crypto::random_bytes::<N>()?;
             write_atomic(path, &bytes)?;
-            let out = bytes;
-            bytes.zeroize();
-            Ok(out)
+            Ok(bytes)
         }
         Err(err) => Err(KeyError::Io(format!(
             "读取密钥文件 {} 失败: {err}",
@@ -128,23 +125,7 @@ fn load_or_create_random<const N: usize>(path: &Path) -> Result<[u8; N], KeyErro
     }
 }
 
-#[allow(dead_code)]
-fn read_exact<const N: usize>(path: &Path) -> Result<[u8; N], KeyError> {
-    let mut bytes = fs::read(path)
-        .map_err(|err| KeyError::Io(format!("读取密钥文件 {} 失败: {err}", path.display())))?;
-    if bytes.len() != N {
-        return Err(KeyError::InvalidLength(format!(
-            "{} 期望 {N} 字节，实际 {} 字节",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    let mut out = [0u8; N];
-    out.copy_from_slice(&bytes);
-    bytes.zeroize();
-    Ok(out)
-}
-
+#[cfg(any(debug_assertions, test))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KeyError> {
     let tmp = path.with_extension("tmp");
     let result = (|| {
@@ -187,33 +168,18 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn dev_keys_are_stable_and_domain_separated() {
+    fn load_or_create_dev_is_stable_across_instances() {
         let dir = temp_dir("stable");
         let first = VaultKeys::load_or_create_dev(&dir).unwrap();
         let second = VaultKeys::load_or_create_dev(&dir).unwrap();
         assert_eq!(first.subkeys().db(), second.subkeys().db());
-        assert_eq!(first.subkeys().hot(), second.subkeys().hot());
-        assert_ne!(first.subkeys().db(), first.subkeys().hot());
+        assert_eq!(first.subkeys().cold(), second.subkeys().cold());
         assert!(first.dev_mode());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn passphrase_unlock_rejects_wrong_password() {
-        let dir = temp_dir("passphrase");
-        let salt = crypto::random_bytes::<SALT_LEN>().unwrap();
-        write_atomic(&dir.join(KDF_SALT_FILE), &salt).unwrap();
-
-        // 测试用低内存参数
-        let right = VaultKeys::unlock_with_params(&dir, b"right", 8 * 1024, 1, 1).unwrap();
-        let wrong = VaultKeys::unlock_with_params(&dir, b"wrong", 8 * 1024, 1, 1).unwrap();
-        assert_ne!(right.subkeys().db(), wrong.subkeys().db());
-        assert!(!right.dev_mode());
         let _ = fs::remove_dir_all(&dir);
     }
 

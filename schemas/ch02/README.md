@@ -165,8 +165,13 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_forge_master_key` | P1B | DTO 冻结（`ZeroizeOnDrop`） | `request: ForgeMasterKeyRequest` | `ForgeMasterKeyResponse` | `invalid_argument`, `validation_failed`, `conflict`, `storage`, `internal` |
 | `vault_unlock` | P1B | DTO 冻结（`ZeroizeOnDrop`） | `request: UnlockVaultRequest` | `UnlockVaultResult` | `rate_limited`, `invalid_argument`, `crypto_locked`, `storage` |
 | `vault_lock` | P1B | DTO 冻结 | `-` | `LockVaultResult` | `storage`, `internal` |
+| `vault_rotate_passphrase` | P1B | DTO 冻结（`ZeroizeOnDrop`，仅重包裹 RootKey） | `request: RotatePassphraseRequest` | `RotatePassphraseResponse` | `crypto_locked`, `rate_limited`, `validation_failed`, `invalid_argument`, `storage` |
+| `vault_private_copy` | P1B | DTO 冻结（`ZeroizeOnDrop`，隐私剪贴板） | `request: PrivateCopyRequest` | `PrivateCopyResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_get_security_prefs` | P1B | 已实现（非密偏好） | `-` | `SecurityPrefs` | `storage` |
+| `vault_update_security_prefs` | P1B | 已实现（非密偏好） | `request: SecurityPrefs` | `SecurityPrefs` | `invalid_argument`, `storage` |
+| `vault_touch_activity` | P1B | 已实现（空闲心跳） | `-` | `ActivityHeartbeatResponse` | `storage` |
 
-> 含口令或恢复短语的 DTO（`ForgeMasterKeyRequest`、`ForgeMasterKeyResponse`、`CheckPassphraseStrengthRequest`、`UnlockVaultRequest`）一律直接 `#[derive(Zeroize, ZeroizeOnDrop)]`，并配备脱敏 `Debug` 永不打印明文密料。
+> 含口令或恢复短语的 DTO（`ForgeMasterKeyRequest`、`ForgeMasterKeyResponse`、`CheckPassphraseStrengthRequest`、`UnlockVaultRequest`、`RotatePassphraseRequest`、`PrivateCopyRequest`）一律直接 `#[derive(Zeroize, ZeroizeOnDrop)]`，并配备脱敏 `Debug` 永不打印明文密料。`SecurityPrefs` 只允许 `idle_lock_minutes ∈ {5,15,30,60}` 与 `clipboard_ttl_secs ∈ {15,30,60}`；`vault.envelope`、`vault.db` 与冷块互不越界改写。
 
 #### D. P1A 批 1 后端闭环增量命令（只增不改既有 29 个命令形状）
 

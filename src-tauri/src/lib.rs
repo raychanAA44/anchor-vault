@@ -1,23 +1,239 @@
-//! Anchor Vault Tauri 入口：SQLCipher 单真源运行时装载与 CH-02 IPC 注册。
+//! Anchor Vault Tauri 入口：锁定态启动、P1B 信封/锁屏命令注册与系统级自动锁定。
 //!
-//! 启动策略（Phase 1A）：
-//! 1. 从应用数据目录装载/生成每安装随机主密钥，派生四域子密钥；
-//! 2. 打开 SQLCipher 并原子执行迁移，冷块存储独立初始化；
-//! 3. **零假种子**：空数据目录首次启动实体数严格为 0，不注入任何 Mock 数据；
-//! 4. 注册 CH-02 全部命令（P1A 批 2 暂存/风险/图谱入口已接入真实实现）。
+//! 启动策略（Phase 1B）：
+//! 1. `setup` 恒以 `VaultRuntime::new_locked` 启动，绝不自动打开 `vault.db`；
+//! 2. 只有 `vault_forge_master_key` / `vault_unlock` 成功后才装载 SQLCipher 会话；
+//! 3. 后台空闲监控 + Windows 会话锁定/系统挂起监听统一走 `lock_and_emit`；
+//! 4. 注册 CH-02 全部命令（含 P1B 锁屏、口令轮换、隐私剪贴板与安全偏好）。
 
 mod commands_ch02;
 mod core;
 mod ipc;
 mod runtime;
 
-use tauri::Manager;
+use std::time::Duration;
 
-use crate::core::storage::VaultKeys;
+use tauri::{Emitter, Manager};
+
+use crate::core::storage::envelope;
 use crate::runtime::VaultRuntime;
 
-fn startup_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
-    Box::new(std::io::Error::other(message.into()))
+/// 统一真锁入口：锁会话并向前端广播 `vault://locked`。
+fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
+    if runtime.is_locked() {
+        return;
+    }
+    let result = runtime.lock();
+    let _ = app.emit("vault://locked", result);
+}
+
+fn spawn_idle_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(runtime) = app.try_state::<VaultRuntime>() else {
+            continue;
+        };
+        if runtime.should_idle_lock(envelope::now_millis()) {
+            lock_and_emit(&app, runtime.inner());
+        }
+    });
+}
+
+#[cfg(windows)]
+static SESSION_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn spawn_windows_session_watcher(app: tauri::AppHandle) {
+    let _ = SESSION_APP.set(app);
+    std::thread::spawn(win32_session::run_message_loop);
+}
+
+#[cfg(windows)]
+mod win32_session {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use tauri::Manager;
+
+    use crate::runtime::VaultRuntime;
+
+    type Hwnd = *mut c_void;
+    type Handle = *mut c_void;
+    type Hinstance = *mut c_void;
+    type Uint = u32;
+    type Dword = u32;
+    type Wparam = usize;
+    type Lparam = isize;
+    type Lresult = isize;
+    type Bool = i32;
+
+    const WM_DESTROY: Uint = 0x0002;
+    const WM_POWERBROADCAST: Uint = 0x0218;
+    const WM_WTSSESSION_CHANGE: Uint = 0x02B1;
+    const PBT_APMSUSPEND: Wparam = 0x0004;
+    const WTS_SESSION_LOCK: Wparam = 0x0007;
+    const NOTIFY_FOR_THIS_SESSION: Dword = 0;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: Dword = 0;
+    const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: Uint,
+        w_param: Wparam,
+        l_param: Lparam,
+        time: Dword,
+        pt: Point,
+        private: Dword,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: Uint,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, Uint, Wparam, Lparam) -> Lresult>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: Handle,
+        h_cursor: Handle,
+        hbr_background: Handle,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: Dword,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: Dword,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: Handle,
+            instance: Hinstance,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(hwnd: Hwnd, msg: Uint, wparam: Wparam, lparam: Lparam) -> Lresult;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: Uint, max: Uint) -> Bool;
+        fn TranslateMessage(msg: *const Msg) -> Bool;
+        fn DispatchMessageW(msg: *const Msg) -> Lresult;
+        fn PostQuitMessage(code: i32);
+        fn RegisterSuspendResumeNotification(recipient: Handle, flags: Dword) -> Handle;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Hinstance;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: Hwnd, flags: Dword) -> Bool;
+    }
+
+    pub(super) fn run_message_loop() {
+        // SAFETY: 全部调用均使用有效的进程模块句柄与自注册窗口类。
+        unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let class_name = wide("AnchorVaultSessionWindow");
+            let class = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(window_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            if RegisterClassW(&class) == 0 {
+                return;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                instance,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+            let _ = RegisterSuspendResumeNotification(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+            let mut message: Msg = std::mem::zeroed();
+            while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+                let _ = TranslateMessage(&message);
+                let _ = DispatchMessageW(&message);
+            }
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: Hwnd,
+        msg: Uint,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult {
+        match msg {
+            WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK => {
+                notify_session_lock();
+            }
+            WM_POWERBROADCAST if wparam == PBT_APMSUSPEND => {
+                notify_suspend();
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn notify_session_lock() {
+        let Some(app) = super::SESSION_APP.get() else {
+            return;
+        };
+        if let Some(runtime) = app.try_state::<VaultRuntime>() {
+            super::lock_and_emit(app, runtime.inner());
+        }
+    }
+
+    fn notify_suspend() {
+        let Some(app) = super::SESSION_APP.get() else {
+            return;
+        };
+        if let Some(runtime) = app.try_state::<VaultRuntime>() {
+            if runtime.security_prefs().lock_on_suspend {
+                super::lock_and_emit(app, runtime.inner());
+            }
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = value.encode_utf16().collect();
+        out.push(0);
+        out
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -25,19 +241,28 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-
-            let keys = VaultKeys::load_or_create_dev(&data_dir)
-                .map_err(|err| startup_error(format!("金库密钥装载失败: {err}")))?;
-
-            let runtime = VaultRuntime::open_dev(&data_dir, keys)
-                .map_err(|err| startup_error(format!("SQLCipher 单真源初始化失败: {err}")))?;
-
+            let runtime = VaultRuntime::new_locked(&data_dir, cfg!(debug_assertions));
             app.manage(runtime);
+
+            let handle = app.handle().clone();
+            spawn_idle_watcher(handle.clone());
+            #[cfg(windows)]
+            spawn_windows_session_watcher(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands_ch02::vault_initialize_database,
             commands_ch02::vault_security_status,
+            commands_ch02::vault_probe_envelope,
+            commands_ch02::vault_check_passphrase_strength,
+            commands_ch02::vault_forge_master_key,
+            commands_ch02::vault_unlock,
+            commands_ch02::vault_lock,
+            commands_ch02::vault_rotate_passphrase,
+            commands_ch02::vault_private_copy,
+            commands_ch02::vault_get_security_prefs,
+            commands_ch02::vault_update_security_prefs,
+            commands_ch02::vault_touch_activity,
             commands_ch02::vault_address_fingerprint,
             commands_ch02::vault_list_entities,
             commands_ch02::vault_get_entity,
