@@ -3,86 +3,242 @@
      布局：二段式 grid-rows(1fr / 158px)
        上半：左翼无框清单 (1.15fr) + 右翼拟态卡包 (1.05fr)
        下半：三联行为遥测带
+     P1A-FE-WIRE：全量接真实 vaultStore，0 假数据；空库诚实空态。
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import {
+    hasTauriRuntime,
+    vaultStore,
+    getEntity,
+    listEntities,
+    refreshOverview,
+    revealSecret,
+    recordUsageEvent,
+  } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
-
-  // ---- Mock 数据（开发态，后续由 Rust IPC 替换） ----
-  const mockAccounts = [
-    { id: "a-1", code: "ST", name: "Stripe · DE",     cat: "Finance", region: "US-DE", group: "Overseas A", cardId: "c-6", status: "ok",     uses: 29, deg: 5, val: "Anchor_Stri#2026", key: "rk_live_51Pq" },
-    { id: "a-2", code: "AW", name: "AWS · us-east-1", cat: "Cloud",   region: "US-CA", group: "Overseas A", cardId: "c-1", status: "ok",     uses: 34, deg: 6, val: "Anchor_Aws#2026",  key: "AKIAIOSFODNN7" },
-    { id: "a-3", code: "OA", name: "OpenAI · Main",   cat: "AI",      region: "US-CA", group: "Daily",      cardId: "c-1", status: "err",    uses: 42, deg: 5, val: "Anchor_Open#2026", key: "sk-proj-9aK4" },
-    { id: "a-4", code: "OC", name: "Oracle · Tokyo",  cat: "Cloud",   region: "JP-TYO",group: "APAC Node",  cardId: "c-4", status: "warn",   uses: 18, deg: 4, val: "Anchor_Orac#2026", key: "138.2.44.19" },
-    { id: "a-5", code: "OB", name: "Oracle · Old-US", cat: "Cloud",   region: "US-CA", group: "Overseas A", cardId: "c-1", status: "banned", uses: 0,  deg: 4, val: "Old_Banned#24",   key: "" },
-  ];
-
-  const mockCards = [
-    { id: "c-6", owner: "id-3", bank: "Brex Corporate", last4: "1185", num: "5412 7534 9081 1185", exp: "07/29", cvv: "921", zip: "19901", mat: "mat-carbon",  status: "ok" },
-    { id: "c-1", owner: "id-1", bank: "Mercury Visa",   last4: "4829", num: "4532 8810 4920 4829", exp: "12/26", cvv: "842", zip: "93035", mat: "mat-obsidian", status: "err" },
-    { id: "c-4", owner: "id-2", bank: "Wise Japan",     last4: "9910", num: "5289 3014 7721 9910", exp: "01/28", cvv: "319", zip: "150-0043", mat: "mat-forest", status: "ok" },
-  ];
-
-  const mockIdentities = [
-    { id: "id-3", name: "Anchor LLC"  },
-    { id: "id-1", name: "Ray Chen"    },
-    { id: "id-2", name: "Kenji Sato"  },
-  ];
-
-  // 60 日取用脉冲数据（开发 Mock）
-  const pulse60: number[] = Array.from({ length: 60 }, (_, i) =>
-    i === 59 ? 12 : Math.round(3 + (Math.sin(i * 0.45) + 1) * 4 + ((i * 13) % 6))
-  );
 
   // ---- 本地 UI 状态 ----
   let activeOwner = $state("all");
-  let activeCardId = $state("c-6");
-
-  // 按 owner 过滤卡片
-  const cards = $derived(
-    activeOwner === "all" ? mockCards : mockCards.filter(c => c.owner === activeOwner)
-  );
-  const activeCard = $derived(
-    cards.find(c => c.id === activeCardId) ?? cards[0]
-  );
-  // 堆叠顺序：非激活在下、激活在最上
-  const stack = $derived([
-    ...cards.filter(c => c.id !== activeCard.id),
-    activeCard,
-  ]);
-
-  const maxPulse = $derived(Math.max(16, ...pulse60));
-
-  // ---- 防窥辅助 ----
-  function masked(v: string): string {
-    return appState.mask ? "••••••" : v;
-  }
-
-  // ---- 隐私复制 ----
-  function copyText(val: string, label: string) {
-    if (appState.mask) { showToast(t("mask_blocked")); return; }
-    navigator.clipboard?.writeText(val).catch(() => {});
-    showToast(`${t("copied")}: ${label}`);
-    // 未来接 IPC 更新 pulse60[59]
-  }
-
-  // ---- 按住显露（高敏字段：卡号/CVV/邮编，常态均默认遮码） ----
+  let activeCardId = $state<string | null>(null);
   let revealing = $state(false);
-  function startReveal() { if (!appState.mask) revealing = true; }
-  function endReveal()   { revealing = false; }
+  let revealedPan = $state<string | null>(null);
+  let revealedCvv = $state<string | null>(null);
+  let cardExp = $state<string | null>(null);
+  let cardZip = $state<string | null>(null);
 
-  // 四个速拷格：display 随 revealing / appState.mask 响应式更新
-  const copyFields = $derived([
-    { key: "c_num", val: activeCard.num,  display: revealing ? activeCard.num : `•••• •••• •••• ${activeCard.last4}` },
-    { key: "c_exp", val: activeCard.exp,  display: revealing ? activeCard.exp : "••/••" },
-    { key: "c_cvv", val: activeCard.cvv,  display: revealing ? activeCard.cvv : "•••"   },
-    { key: "c_zip", val: activeCard.zip,  display: revealing ? activeCard.zip : "•••••" },
-  ]);
+  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const entities = $derived(vaultStore.entities);
+  const overview = $derived(vaultStore.overview);
+
+  const accounts = $derived(
+    entities.filter((e) => e.entity_type === "platform_account" || e.entity_type === "cloud_account"),
+  );
+  const cards = $derived.by(() => {
+    const list = entities.filter((e) => e.entity_type === "card");
+    if (activeOwner === "all") return list;
+    const ownerIds = entities
+      .filter((e) => e.entity_type === "identity" && e.id === activeOwner)
+      .map((e) => e.id);
+    void ownerIds;
+    // 持卡主体：卡详情 holder_identity_id 需 getEntity；列表先按全部展示，详情就绪后过滤
+    return list;
+  });
+  const identities = $derived(entities.filter((e) => e.entity_type === "identity"));
+
+  const useCounts = $derived.by(() => {
+    const m = new Map<string, number>();
+    for (const u of overview?.recent_usage ?? []) {
+      m.set(u.target_entity_id, (m.get(u.target_entity_id) ?? 0) + 1);
+    }
+    return m;
+  });
+
+  const activeCard = $derived(
+    cards.find((c) => c.id === activeCardId) ?? cards[0] ?? null,
+  );
+  $effect(() => {
+    if (!activeCardId && cards[0]) activeCardId = cards[0].id;
+    if (activeCardId && !cards.some((c) => c.id === activeCardId)) {
+      activeCardId = cards[0]?.id ?? null;
+    }
+  });
+
+  const stack = $derived.by(() => {
+    if (!activeCard) return [];
+    return [...cards.filter((c) => c.id !== activeCard.id), activeCard];
+  });
+
+  const pulse: number[] = $derived.by(() => {
+    const raw = overview?.usage_pulse_60d ?? [];
+    const out = Array.from({ length: 60 }, (_, i) => raw[i] ?? 0);
+    return out;
+  });
+  const maxPulse = $derived(Math.max(16, ...pulse));
+  const conflicts = $derived(overview?.cross_group_conflicts ?? 0);
+
+  function matFor(id: string): string {
+    const mats = ["mat-carbon", "mat-obsidian", "mat-forest"];
+    let h = 0;
+    for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 997;
+    return mats[h % mats.length];
+  }
+  function codeFor(name: string): string {
+    const clean = name.replace(/[^A-Za-z]/g, "").toUpperCase();
+    return (clean.slice(0, 2) || "··").padEnd(2, "·");
+  }
+
+  onMount(() => {
+    if (hasTauriRuntime()) {
+      void listEntities({}).catch(() => {});
+      void refreshOverview().catch(() => {});
+    }
+  });
+
+  // ---- 隐私复制（高敏字段经 revealSecret 解封，用后即清） ----
+  async function copySecret(
+    blobId: string | undefined,
+    entityId: string,
+    field: string,
+    action: "password_copy" | "card_pan_copy" | "cvv_copy" | "totp_copy" | "private_copy",
+    label: string,
+  ) {
+    if (appState.mask) { showToast(t("mask_blocked")); return; }
+    if (!blobId) {
+      showToast(appState.lang === "zh" ? "该字段暂无密文" : "No secret for this field");
+      return;
+    }
+    try {
+      const plain = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
+      const text = plain.plaintext;
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      showToast(`${t("copied")}: ${label}`);
+      try {
+        await recordUsageEvent({ action, target_entity_id: entityId, target_field: field, context: "overview" });
+      } catch { /* 遥测失败不打断复制 */ }
+    } catch {
+      showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
+    }
+  }
+
+  async function copyAccountPassword(entityId: string, label: string) {
+    try {
+      const detail = await getEntity(entityId);
+      const attrs = detail?.entity.attributes;
+      const ref = attrs && attrs.kind === "platform_account" ? attrs.password_ref
+        : attrs && attrs.kind === "cloud_account" ? attrs.root_credential_ref : undefined;
+      const blob = typeof ref === "string" ? undefined : ref?.cold_blob_id;
+      await copySecret(blob, entityId, "password", "password_copy", label);
+    } catch {
+      showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
+    }
+  }
+
+  async function loadCardSecrets(cardId: string) {
+    revealedPan = null;
+    revealedCvv = null;
+    cardExp = null;
+    cardZip = null;
+    try {
+      const detail = await getEntity(cardId);
+      const attrs = detail?.entity.attributes;
+      if (!attrs || attrs.kind !== "card") return;
+      if (attrs.expiry_month && attrs.expiry_year) {
+        cardExp = `${String(attrs.expiry_month).padStart(2, "0")}/${String(attrs.expiry_year).slice(-2)}`;
+      }
+      if (attrs.billing_address_id) {
+        try {
+          const addrDetail = await getEntity(attrs.billing_address_id);
+          const addrAttrs = addrDetail?.entity.attributes;
+          if (addrAttrs && addrAttrs.kind === "address" && addrAttrs.postal_code) {
+            cardZip = addrAttrs.postal_code;
+          }
+        } catch { /* ignore */ }
+      }
+      if (!appState.mask) {
+        if (attrs.pan_ref) {
+          try {
+            const r = await revealSecret({ cold_blob_id: attrs.pan_ref.cold_blob_id, target_entity_id: cardId, target_field: "pan" });
+            revealedPan = r.plaintext;
+          } catch { revealedPan = null; }
+        }
+        if (attrs.cvv_ref) {
+          try {
+            const r = await revealSecret({ cold_blob_id: attrs.cvv_ref.cold_blob_id, target_entity_id: cardId, target_field: "cvv" });
+            revealedCvv = r.plaintext;
+          } catch { revealedCvv = null; }
+        }
+        try {
+          await recordUsageEvent({ action: "reveal", target_entity_id: cardId, context: "overview" });
+        } catch { /* ignore */ }
+      }
+    } catch { /* 详情加载失败保持遮码 */ }
+  }
+
+  function startReveal() {
+    if (appState.mask || !activeCard) return;
+    revealing = true;
+    void loadCardSecrets(activeCard.id);
+  }
+  function endReveal() {
+    revealing = false;
+    revealedPan = null;
+    revealedCvv = null;
+  }
+
+  const copyFields = $derived.by(() => {
+    if (!activeCard) return [];
+    const last4 = activeCard.display_name.slice(-4);
+    return [
+      { key: "c_num", kind: "pan" as const, display: revealing && revealedPan ? revealedPan : `•••• •••• •••• ${last4}` },
+      { key: "c_exp", kind: "exp" as const, display: revealing && cardExp ? cardExp : "••/••" },
+      { key: "c_cvv", kind: "cvv" as const, display: revealing && revealedCvv ? revealedCvv : "•••" },
+      { key: "c_zip", kind: "zip" as const, display: cardZip ?? "•••••" },
+    ];
+  });
+
+  async function copyCardField(kind: "pan" | "exp" | "cvv" | "zip", label: string) {
+    if (!activeCard) return;
+    if (appState.mask) { showToast(t("mask_blocked")); return; }
+    if (kind === "exp") {
+      if (!cardExp) await loadCardSecrets(activeCard.id);
+      const v = cardExp ?? (revealing ? cardExp : null);
+      if (!v) { showToast(appState.lang === "zh" ? "暂无有效期" : "No expiry"); return; }
+      await navigator.clipboard?.writeText(v).catch(() => {});
+      showToast(`${t("copied")}: ${label}`);
+      return;
+    }
+    if (kind === "zip") {
+      if (!cardZip) { showToast(appState.lang === "zh" ? "暂无邮编" : "No postal code"); return; }
+      await navigator.clipboard?.writeText(cardZip).catch(() => {});
+      showToast(`${t("copied")}: ${label}`);
+      return;
+    }
+    try {
+      const detail = await getEntity(activeCard.id);
+      const attrs = detail?.entity.attributes;
+      if (!attrs || attrs.kind !== "card") return;
+      const ref = kind === "pan" ? attrs.pan_ref : attrs.cvv_ref;
+      await copySecret(ref?.cold_blob_id, activeCard.id, kind, kind === "pan" ? "card_pan_copy" : "cvv_copy", label);
+    } catch {
+      showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
+    }
+  }
 </script>
 
 <!-- 总览二段式容器 -->
 <div class="ov">
-
+  {#if !isPreview && entities.length === 0}
+    <div class="ov-empty" role="status">
+      <strong>{appState.lang === "zh" ? "暂无资产 · 从注册台开始" : "No assets yet · start at Register"}</strong>
+      <span>{appState.lang === "zh" ? "当前库为空，前往注册台新建第一条资产，或去资产库查看。" : "Library is empty. Create your first asset at Register or visit Vault."}</span>
+      <div class="ov-empty-actions">
+        <button class="btn btn-xs" onclick={() => { appState.page = "register"; }}>{appState.lang === "zh" ? "前往注册台" : "Go Register"}</button>
+        <button class="btn btn-xs" onclick={() => { appState.page = "vault"; }}>{appState.lang === "zh" ? "前往资产库" : "Go Vault"}</button>
+      </div>
+    </div>
+  {:else}
   <!-- 上半：左翼清单 + 右翼拟态卡包 -->
   <div class="ov-up">
 
@@ -91,48 +247,45 @@
       <div class="sub-bar">
         <span class="sub-title">{t("qa_title")}</span>
         <span class="sub-hint">{t("qa_sub")}</span>
+        {#if isPreview}
+          <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
+        {/if}
       </div>
       <div class="ledger" role="list">
-        {#each mockAccounts as a (a.id)}
+        {#each accounts as a (a.id)}
+          {@const uses = useCounts.get(a.id) ?? 0}
           <div
             class="l-row"
-            class:hit={a.cardId === activeCard.id}
+            class:hit={activeCard !== null && a.id === activeCard.id}
             role="listitem"
           >
             <!-- 字母印章 -->
-            <span class="monogram" aria-hidden="true">{a.code}</span>
+            <span class="monogram" aria-hidden="true">{codeFor(a.display_name)}</span>
 
             <!-- 名称 + 状态 -->
             <div class="l-info">
               <div class="l-name">
-                <span>{masked(a.name)}</span>
-                <span class="l-region f-mono">{a.region}</span>
-                {#if a.status === "err" || a.status === "banned"}
+                <span>{appState.mask ? "••••••" : a.display_name}</span>
+                {#if a.region_code}<span class="l-region f-mono">{a.region_code}</span>{/if}
+                {#if a.status === "banned"}
                   <span class="dot-err" title={t("risk_banned")}></span>
-                {:else if a.status === "warn"}
+                {:else if a.status === "expiring" || a.status === "appealing" || a.status === "risk_hold"}
                   <span class="dot-warn" title={t("risk_dormant")}></span>
                 {/if}
               </div>
-              <div class="l-sub">{a.cat} · {a.group}</div>
+              <div class="l-sub">{a.entity_type} · {(a.group_ids ?? []).join(", ")}</div>
             </div>
 
             <!-- 使用次数 -->
-            <span class="l-uses f-mono">{a.uses}x</span>
+            <span class="l-uses f-mono">{uses}x</span>
 
             <!-- 速拷按钮 -->
             <div class="l-actions">
               <button
                 class="cp"
-                onclick={() => copyText(a.val, `${a.name} ${t("copy_pwd")}`)}
-                aria-label={`${t("masked_copy")} · ${a.name} 密码`}
+                onclick={() => copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`)}
+                aria-label={`${t("masked_copy")} · ${a.display_name} 密码`}
               >{t("copy_pwd")}</button>
-              {#if a.key}
-                <button
-                  class="cp"
-                  onclick={() => copyText(a.key, `${a.name} ${t("copy_key")}`)}
-                  aria-label={`${t("masked_copy")} · ${a.name} 密钥`}
-                >{t("copy_key")}</button>
-              {/if}
             </div>
           </div>
         {/each}
@@ -151,16 +304,16 @@
             class:on={activeOwner === "all"}
             role="tab"
             aria-selected={activeOwner === "all"}
-            onclick={() => { activeOwner = "all"; activeCardId = cards[0]?.id ?? activeCardId; }}
-          >{t("all_cards")} ({mockCards.length})</button>
-          {#each mockIdentities as id (id.id)}
+            onclick={() => { activeOwner = "all"; }}
+          >{t("all_cards")} ({cards.length})</button>
+          {#each identities as id (id.id)}
             <button
               class="seg-b"
               class:on={activeOwner === id.id}
               role="tab"
               aria-selected={activeOwner === id.id}
-              onclick={() => { activeOwner = id.id; activeCardId = cards[0]?.id ?? activeCardId; }}
-            >{masked(id.name)}</button>
+              onclick={() => { activeOwner = id.id; }}
+            >{appState.mask ? "••••••" : id.display_name}</button>
           {/each}
         </div>
 
@@ -170,6 +323,8 @@
           onmousedown={startReveal}
           onmouseup={endReveal}
           onmouseleave={endReveal}
+          ontouchstart={startReveal}
+          ontouchend={endReveal}
           aria-label={t("hold_reveal")}
         >{t("hold_reveal")}</button>
       </div>
@@ -181,32 +336,31 @@
         <div class="pocket-zone" aria-label="实体卡堆叠">
           <div class="card-stack">
             {#each stack as c, idx (c.id)}
-              {@const isFront = c.id === activeCard.id}
+              {@const isFront = activeCard !== null && c.id === activeCard.id}
               <div
-                class="phys-card {c.mat}"
+                class="phys-card {matFor(c.id)}"
                 class:tucked={!isFront}
                 style="top:{idx * 24}px; z-index:{idx + 1};"
                 onclick={() => { activeCardId = c.id; }}
                 role="button"
                 tabindex="0"
-                aria-label="{c.bank} 末四位 {c.last4}"
+                aria-label="{c.display_name}"
                 onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") activeCardId = c.id; }}
               >
                 <!-- 卡头 -->
                 <div class="card-head">
-                  <span class="card-bank">{c.bank}</span>
-                  <span class="f-mono card-last4">*{c.last4}</span>
+                  <span class="card-bank">{appState.mask ? "••••••" : c.display_name}</span>
+                  <span class="f-mono card-last4">*{c.display_name.slice(-4)}</span>
                 </div>
-
                 {#if isFront}
                   <!-- 卡号（高敏字段：常态遮码，按住显露） -->
                   <div class="f-mono card-num">
-                    {revealing ? c.num : `•••• •••• •••• ${c.last4}`}
+                    {revealing && revealedPan ? revealedPan : `•••• •••• •••• ${c.display_name.slice(-4)}`}
                   </div>
                   <!-- 效期 + CVV -->
                   <div class="card-footer f-mono">
-                    <span>EXP {revealing ? c.exp : "••/••"}</span>
-                    <span>CVV {revealing ? c.cvv : "•••"}</span>
+                    <span>EXP {revealing && cardExp ? cardExp : "••/••"}</span>
+                    <span>CVV {revealing && revealedCvv ? revealedCvv : "•••"}</span>
                   </div>
                 {/if}
               </div>
@@ -227,13 +381,13 @@
         <!-- 右：速拷区 -->
         <div class="card-ins" aria-label="卡片字段速拷">
           <div class="card-ins-title">
-            {activeCard.bank} · {activeCard.last4}
+            {activeCard ? `${appState.mask ? "••••••" : activeCard.display_name}` : "—"}
           </div>
           <div class="copy-grid">
             {#each copyFields as field (field.key)}
               <button
                 class="cm-btn"
-                onclick={() => copyText(field.val, t(field.key))}
+                onclick={() => copyCardField(field.kind, t(field.key))}
                 aria-label={`${t("masked_copy")} ${t(field.key)}`}
               >
                 <div class="cm-label">{t(field.key)}</div>
@@ -253,11 +407,11 @@
     <div class="t-cell">
       <div class="t-head">
         <strong class="t-title">{t("tel_pulse")}</strong>
-        <span class="f-mono t-val" style="color:var(--gold);">TODAY {pulse60[59]}x</span>
+        <span class="f-mono t-val" style="color:var(--gold);">TODAY {pulse[59]}x</span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 420 96" preserveAspectRatio="none" aria-hidden="true">
         <line x1="6" y1="84" x2="414" y2="84" stroke="var(--l-2)"/>
-        {#each pulse60 as v, i}
+        {#each pulse as v, i}
           {@const x = 6 + (i / 59) * 408}
           {@const h = Math.max(4, (v / maxPulse) * 68)}
           <line
@@ -279,12 +433,13 @@
       <svg width="100%" height="100%" viewBox="0 0 280 96" aria-hidden="true">
         <line x1="18" y1="82" x2="268" y2="82" stroke="var(--l-2)"/>
         <line x1="18" y1="10" x2="18"  y2="82" stroke="var(--l-2)"/>
-        {#each mockAccounts as a}
+        {#each accounts as a}
+          {@const uses = useCounts.get(a.id) ?? 0}
           <circle
-            cx={24 + Math.min(230, a.uses * 5)}
-            cy={78 - a.deg * 10}
+            cx={24 + Math.min(230, uses * 5)}
+            cy={78 - Math.min(6, a.risk_weight_max) * 10}
             r="3.6"
-            fill={a.status === "err" || a.status === "banned" ? "var(--err)" : "var(--gold)"}
+            fill={a.status === "banned" ? "var(--err)" : "var(--gold)"}
           />
         {/each}
       </svg>
@@ -294,20 +449,16 @@
     <div class="t-cell" style="border-right:none;">
       <div class="t-head">
         <strong class="t-title">{t("tel_hub")}</strong>
-        <span class="f-mono t-val" style="color:var(--err);">1 Conflict</span>
+        <span class="f-mono t-val" style="color:var(--err);">{conflicts} Conflict</span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 300 96" aria-hidden="true">
-        <path d="M 88 24 C 150 24, 150 24, 212 24" fill="none" stroke="var(--err)"  stroke-width="1.4" stroke-dasharray="4 3"/>
-        <path d="M 88 24 C 150 24, 150 54, 212 54" fill="none" stroke="var(--gold)" stroke-opacity="0.7" stroke-width="1.3"/>
-        <path d="M 88 64 C 150 64, 150 78, 212 78" fill="none" stroke="var(--gold)" stroke-opacity="0.5" stroke-width="1.1"/>
-        <text x="82"  y="28" text-anchor="end" fill="var(--t-2)" font-size="10.5" font-family="JetBrains Mono, monospace">Mercury *4829</text>
-        <text x="82"  y="68" text-anchor="end" fill="var(--t-2)" font-size="10.5" font-family="JetBrains Mono, monospace">Brex *1185</text>
-        <text x="218" y="28" fill="var(--t-3)" font-size="10.5">AI</text>
-        <text x="218" y="58" fill="var(--t-3)" font-size="10.5">Cloud</text>
-        <text x="218" y="82" fill="var(--t-3)" font-size="10.5">Finance</text>
+        <path d="M 88 24 C 150 24, 150 24, 212 24" fill="none" stroke={conflicts > 0 ? "var(--err)" : "var(--l-2)"}  stroke-width="1.4" stroke-dasharray="4 3"/>
+        <path d="M 88 48 C 150 48, 150 48, 212 48" fill="none" stroke="var(--gold)" stroke-width="1.4"/>
+        <path d="M 88 72 C 150 72, 150 72, 212 72" fill="none" stroke="var(--l-2)" stroke-width="1.4"/>
       </svg>
     </div>
   </section>
+  {/if}
 </div>
 
 <style>

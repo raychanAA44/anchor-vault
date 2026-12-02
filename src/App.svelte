@@ -26,12 +26,32 @@
   import LockScreen      from "./lib/components/LockScreen.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, showToast } from "./lib/stores/appState.svelte";
+  import { appState, clearNotice, showNotice, showToast } from "./lib/stores/appState.svelte";
   import { t } from "./lib/i18n";
+  import {
+    bootstrap,
+    hasTauriRuntime,
+    listMailMessages,
+    revealSecret,
+  } from "./lib/stores/vaultStore.svelte";
 
   let isMac = false;
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    // P1A-FE-WIRE：桌面端真实 bootstrap，失败经 Notice 呈现，绝不回退假数据。
+    if (hasTauriRuntime()) {
+      bootstrap().catch((raw) => {
+        const msg = raw && typeof raw === "object" && "message" in raw
+          ? String((raw as { message: unknown }).message)
+          : String(raw ?? "");
+        showNotice({
+          tone: "error",
+          title: appState.lang === "zh" ? "保险库加载失败" : "Vault load failed",
+          message: msg,
+          retry: true,
+        });
+      });
+    }
   });
 
   // 视图切换时滚动到顶部（无动画——避免 layout shift）
@@ -66,6 +86,37 @@
     if (appState.settingsOpen) { appState.settingsOpen = false; return true; }
     if (appState.notice) { clearNotice(); return true; }
     return false;
+  }
+
+  /** 读取真实活跃验证码：最新未过期 verification_code_ref，经 revealSecret 解封。无命中返回 null。 */
+  async function readActiveOtp(): Promise<{ code: string; from: string } | null> {
+    if (!hasTauriRuntime()) return null;
+    try {
+      const page = await listMailMessages({});
+      const now = Date.now();
+      const items = (page.items ?? []).filter((m) => m.verification_code_ref);
+      // 最新优先：received_at 倒序
+      items.sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
+      for (const m of items) {
+        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
+        const ref = m.verification_code_ref;
+        if (!ref) continue;
+        try {
+          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
+          const code = plain.plaintext?.trim();
+          if (!code) continue;
+          const from = m.from && typeof m.from === "object"
+            ? String((m.from as { address?: unknown }).address ?? "")
+            : "";
+          return { code, from };
+        } catch {
+          continue;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -133,12 +184,18 @@
       return;
     }
 
-    // ⌘/Ctrl + Shift + C · 复制最新验证码（注册台）
+    // ⌘/Ctrl + Shift + C · 复制最新验证码（注册台真实 OTP，无则轻提示）
     if (mod && e.shiftKey && e.key.toLowerCase() === "c" && !inField) {
       e.preventDefault();
       if (appState.page === "register") {
-        navigator.clipboard?.writeText("749208").catch(() => {});
-        showToast(t("copied"));
+        void readActiveOtp().then((otp) => {
+          if (otp && !appState.mask) {
+            navigator.clipboard?.writeText(otp.code).catch(() => {});
+            showToast(t("copied"));
+          } else {
+            showToast(appState.lang === "zh" ? "无可用验证码" : "No verification code available");
+          }
+        });
       }
       return;
     }
@@ -192,7 +249,6 @@
   <!-- 底栏 28px -->
   <BottomBar />
 
-  <!-- Toast 轻提示 -->
   <Toast />
 
   <!-- S6 浮层 -->

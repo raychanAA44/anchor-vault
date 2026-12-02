@@ -24,10 +24,10 @@
 
 ### Phase 0 · 止血与契约统一
 - [x] **[DONE] S0-GIT**：建立 `archive/v2.1-collab-hub` 留档分支、加固 `.gitignore` 敏感文件防护、统一全仓 SSOT 文档（消除 v4.0/v4.4、`PlainSandboxStorage` 与 `rusqlite` 口径漂移）、冻结干净源码基线。
-- [x] **[SUBMITTED · AWAITING_P1A_GATE] S0-CONTRACT**：已完成 `0002_staging.sql`（`staging_proposals` STRICT 强约束表 + `usage_events.kind`）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）与命令映射总表（`schemas/ch02/README.md`）、事务原子并发迁移、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。`S0-CONTRACT` 已提交（含本轮 `S0-CONTRACT-FIX` 整改），**尚未放行；待 PM 关口签收放行后再启动 Phase 1A**。
+- [x] **[DONE] S0-CONTRACT**：已完成 `0002_staging.sql`（`staging_proposals` STRICT 强约束表 + `usage_events.kind`）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）与命令映射总表（`schemas/ch02/README.md`）、事务原子并发迁移、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。PM 关口已放行 Phase 1A。
 
 ### 后续待放行阶段（严禁跨关口抢跑）
-- [ ] **Phase 1A（V0.1 真数据闭环 · 待 PM 放行）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE`（SQLCipher 7 张 CH-02 基础真相域表 + `staging_proposals` CRUD、单真源收口退役 `hot.rs`/`commands.rs`、前后端 IPC 全接线与假数据清理）。
-- [ ] **Phase 1B（真安全与 UX 深化）**：`P1B-SEC-LOCK` + `P1B-UX-DEPTH`（`vault.envelope` 原子信封 + 真锁屏 + `zeroize` + `ViewOverview` 去渐变 + 宣纸 WCAG AA 修复 + TOTP 微环 + 资产库星阵热图/历史回滚）。
+- [x] **[SUBMITTED · AWAITING_P1A_GATE] Phase 1A（V0.1 真数据闭环 · 待异构红队验收）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE`（SQLCipher 7 张 CH-02 基础真相域表 + `staging_proposals` CRUD、单真源收口退役 `hot.rs`/`commands.rs`、前后端 IPC 全接线与假数据清理）。**已完成批 1 与批 2 并通过全量门禁，停机待 `youzi/gpt-6.2-sol#max` 异构验收**。
+- [ ] **Phase 1B（真安全与 UX 深化 · 待 PM 放行）**：`P1B-SEC-LOCK` + `P1B-UX-DEPTH`（`vault.envelope` 原子信封 + 真锁屏 + `zeroize` + `ViewOverview` 去渐变 + 宣纸 WCAG AA 修复 + TOTP 微环 + 资产库星阵热图/历史回滚）。
 - [ ] **Phase 2A–2B（邮箱中枢与本地智能）**：独立 `ViewMail.svelte`、独立审计 crate `mail-bridge`、注册台被动验证码条、真实本地 IDE 引擎与 SSH/OAuth 扩展。
 - [ ] **Phase 3–4（灾备同步与双向 MCP）**：24 词 BIP-39 复活、多端冲突 Diff、`<300KB` 离线 HTML、受限双向 MCP Server。

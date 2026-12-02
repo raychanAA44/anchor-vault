@@ -14,9 +14,7 @@
   import { appState, showToast } from "../stores/appState.svelte";
   import { t } from "../i18n";
   import {
-    graphNodes,
-    graphEdges,
-    GROUPS,
+    projectFromBackend,
     computeActiveSet,
     computeForceLayout,
     computeLayeredLayout,
@@ -27,7 +25,14 @@
     type LayoutMode,
     type GraphNode,
     type GraphEdge,
+    type GraphGroup,
   } from "../graph/graphModel";
+  import {
+    hasTauriRuntime,
+    refreshGraphProjection,
+    rebindEdge,
+    getRiskPropagation,
+  } from "../stores/vaultStore.svelte";
 
   type Palette = {
     gold: string; err: string; warn: string; ok: string;
@@ -35,14 +40,68 @@
     bg0: string; bg1: string; line: string; lineGold: string;
   };
 
-  const nodes: GraphNode[] = graphNodes.map((n) => ({ ...n }));
-  const edges: GraphEdge[] = graphEdges.map((e) => ({ ...e }));
+  let nodes: GraphNode[] = $state([]);
+  let edges: GraphEdge[] = $state([]);
+  let groups: GraphGroup[] = $state([]);
+  let graphEmpty = $state(false);
+  let graphError: string | null = $state(null);
+  let riskInfo: string | null = $state(null);
   const hitIndex = new GraphHitIndex();
 
-  const degree = new Map<string, number>();
-  for (const e of edges) {
-    degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
-    degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+  const degree = $derived.by(() => {
+    const m = new Map<string, number>();
+    for (const e of edges) {
+      m.set(e.source, (m.get(e.source) ?? 0) + 1);
+      m.set(e.target, (m.get(e.target) ?? 0) + 1);
+    }
+    return m;
+  });
+
+  async function loadProjection() {
+    graphError = null;
+    riskInfo = null;
+    if (!hasTauriRuntime()) {
+      nodes = [];
+      edges = [];
+      groups = [];
+      graphEmpty = true;
+      return;
+    }
+    try {
+      const resp = await refreshGraphProjection();
+      if (!resp) {
+        nodes = [];
+        edges = [];
+        groups = [];
+        graphEmpty = true;
+        return;
+      }
+      const proj = projectFromBackend(resp);
+      nodes = proj.nodes;
+      edges = proj.edges;
+      groups = proj.groups;
+      resizePhysics();
+      graphEmpty = nodes.length === 0;
+      if (!graphEmpty) {
+        const initial = computeForceLayout(nodes, edges, groups, 300);
+        for (const n of nodes) {
+          const q = initial.get(n.id);
+          if (q) { n.x = q.x; n.y = q.y; }
+        }
+        computeAccelerations();
+        hitIndex.rebuild(nodes);
+        fitView(false);
+      }
+    } catch (raw) {
+      const msg = raw && typeof raw === "object" && "message" in raw
+        ? String((raw as { message?: unknown }).message ?? "")
+        : String(raw ?? "");
+      graphError = msg;
+      nodes = [];
+      edges = [];
+      groups = [];
+      graphEmpty = true;
+    }
   }
 
   // ---- UI 状态 ----
@@ -56,8 +115,27 @@
   let hoverScreen = $state({ x: 0, y: 0 });
   let fps = $state(60);
 
-  const activeSet = $derived(computeActiveSet(filter));
+  const activeSet = $derived(computeActiveSet(nodes, edges, filter));
   const selectedNode = $derived(nodes.find((n) => n.id === selectedId) ?? null);
+  $effect(() => {
+    const id = selectedNode?.vaultId ?? selectedNode?.id;
+    if (!id || !hasTauriRuntime()) {
+      riskInfo = null;
+      return;
+    }
+    let cancelled = false;
+    void getRiskPropagation(id)
+      .then((rep) => {
+        if (cancelled || !rep) return;
+        riskInfo = `${rep.tier} · weight ${rep.max_weight}` +
+          (rep.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : "") +
+          (rep.implicit_link_count ? ` · implicit×${rep.implicit_link_count}` : "");
+      })
+      .catch(() => {
+        if (!cancelled) riskInfo = null;
+      });
+    return () => { cancelled = true; };
+  });
   const hoverNode = $derived(nodes.find((n) => n.id === hoverId) ?? null);
   const selectedEdges = $derived(
     selectedNode
@@ -66,9 +144,9 @@
   );
   const filterCount = $derived.by(() => ({
     all: nodes.length,
-    taint: computeActiveSet("taint").nodes.size,
-    shadow: computeActiveSet("shadow").nodes.size,
-    conflict: computeActiveSet("conflict").nodes.size,
+    taint: computeActiveSet(nodes, edges, "taint").nodes.size,
+    shadow: computeActiveSet(nodes, edges, "shadow").nodes.size,
+    conflict: computeActiveSet(nodes, edges, "conflict").nodes.size,
   }));
 
   // ---- Canvas / 相机 ----
@@ -105,9 +183,14 @@
 
   // ---- 物理 ----
   let alpha = 1;
-  const ax = new Float64Array(nodes.length);
-  const ay = new Float64Array(nodes.length);
-  const indexOf = new Map(nodes.map((n, i) => [n.id, i]));
+  let ax = new Float64Array(0);
+  let ay = new Float64Array(0);
+  let indexOf = new Map<string, number>();
+  function resizePhysics() {
+    ax = new Float64Array(nodes.length);
+    ay = new Float64Array(nodes.length);
+    indexOf = new Map(nodes.map((n, i) => [n.id, i]));
+  }
   let lastFrame = 0;
   let lastFpsAt = 0;
   let frameAvg = 16.7;
@@ -250,7 +333,7 @@
       if (!b.pinned) { ax[ib] -= fx / b.mass; ay[ib] -= fy / b.mass; }
     }
 
-    const groupCenter = new Map(GROUPS.map((g) => [g.label, g]));
+    const groupCenter = new Map(groups.map((g) => [g.label, g]));
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       if (n.pinned) continue;
@@ -304,8 +387,8 @@
     const from = capturePositions();
     let to: Map<string, { x: number; y: number }>;
     if (next === "layered") to = computeLayeredLayout(nodes);
-    else if (next === "wells") to = computeWellLayout(nodes);
-    else to = computeForceLayout(nodes, edges, 280);
+    else if (next === "wells") to = computeWellLayout(nodes, groups);
+    else to = computeForceLayout(nodes, edges, groups, 280);
 
     layout = next;
     alpha = next === "force" ? 0.9 : 0.12;
@@ -974,7 +1057,7 @@
     pointer.lastY = p.y;
   }
 
-  function onPointerUp(e: PointerEvent) {
+  async function onPointerUp(e: PointerEvent) {
     if (canvasEl?.hasPointerCapture(e.pointerId)) canvasEl.releasePointerCapture(e.pointerId);
 
     if (rewireFrom) {
@@ -989,16 +1072,20 @@
         if (exists) {
           showToast(t("gr_rewire_exists"));
         } else {
-          edges.push({
-            id: `${from.id}>${to}~rewire`,
-            source: from.id,
-            target: to,
-            kind: "ok",
-            relation: "rewired",
-          });
-          appState.consoleDraft = `为 ${from.label} 与 ${to} 建立隐性关联复核`;
-          appState.consoleDraftSeq++;
-          showToast(t("gr_rewire_done"));
+          const anchor = edges.find((x) => x.source === from.id || x.target === from.id);
+          if (!anchor) {
+            showToast(appState.lang === "zh" ? "该节点暂无可换绑的边" : "No edge to rebind on this node");
+          } else {
+            try {
+              await rebindEdge({ edge_id: anchor.id, new_from_entity_id: from.id, new_to_entity_id: to });
+              await loadProjection();
+              appState.consoleDraft = `为 ${from.label} 与 ${to} 建立隐性关联复核`;
+              appState.consoleDraftSeq++;
+              showToast(t("gr_rewire_done"));
+            } catch {
+              showToast(appState.lang === "zh" ? "换绑落库失败" : "Rebind failed");
+            }
+          }
         }
       }
       return;
@@ -1102,13 +1189,10 @@
   // ---- 生命周期 ----
   onMount(() => {
     readPalette();
-    const initial = computeForceLayout(nodes, edges, 300);
-    for (const n of nodes) {
-      const p = initial.get(n.id);
-      if (p) { n.x = p.x; n.y = p.y; }
-    }
-    computeAccelerations();
-    hitIndex.rebuild(nodes);
+    void loadProjection().finally(() => {
+      computeAccelerations();
+      hitIndex.rebuild(nodes);
+    });
     requestAnimationFrame(() => { fitView(false); lastFrame = 0; rafId = requestAnimationFrame(loop); });
 
     resizeObserver = new ResizeObserver(() => {
@@ -1168,6 +1252,15 @@
     </div>
   </div>
 
+  <button class="cp" onclick={() => { void loadProjection(); }}>
+    {appState.lang === "zh" ? "刷新" : "Refresh"}
+  </button>
+  {#if graphEmpty}
+    <span class="f-mono" style="font-size:11px;color:var(--t-4);">{appState.lang === "zh" ? "暂无图谱数据" : "No graph data"}</span>
+  {/if}
+  {#if graphError}
+    <span class="f-mono" style="font-size:11px;color:var(--err);">{graphError}</span>
+  {/if}
   <button class="cp gold" onclick={sendAdvice}>
     {t("gr_adv")}
   </button>
@@ -1259,6 +1352,9 @@
       </div>
 
       <div class="insp-body">
+        {#if riskInfo}
+          <div class="f-mono insp-risk-note">{riskInfo}</div>
+        {/if}
         <div class="insp-risk" class:bad={selectedNode.risk !== "ok"}>
           <span class={`lg-shape ${selectedNode.risk}`}></span>
           <strong>{riskLabel(selectedNode.risk)}</strong>

@@ -2,11 +2,34 @@
      规格书 CH-01 § 1.2 & 1.3.5：
      - 左：设置 / 按键图谱
      - 右：待审变更·N / 本地加密状态 / 版本号
+     P1A-FE-WIRE：待审计数绑定真实 staging；状态芯片区分预览/桌面真实 securityStatus。
 -->
 <script lang="ts">
   import { appState } from "../stores/appState.svelte";
+  import { vaultStore } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
   import { isMac } from "../platform";
+
+  const statusText = $derived.by(() => {
+    if (appState.isPreviewMode) {
+      return appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent";
+    }
+    const s = vaultStore.securityStatus;
+    if (!s) return appState.lang === "zh" ? "未检查" : "Unchecked";
+    if (s.locked) return appState.lang === "zh" ? "已锁定" : "Locked";
+    if (s.cipher_integrity === false) return appState.lang === "zh" ? "完整性异常" : "Integrity error";
+    if (s.sqlcipher_wal) return "SQLCipher · WAL";
+    return appState.lang === "zh" ? "已解锁" : "Unlocked";
+  });
+
+  const statusDot = $derived.by(() => {
+    if (appState.isPreviewMode) return "dot-warn";
+    const s = vaultStore.securityStatus;
+    if (!s) return "dot-warn";
+    if (s.cipher_integrity === false) return "dot-err";
+    if (s.locked) return "dot-warn";
+    return "dot-ok";
+  });
 </script>
 
 <footer id="foot">
@@ -35,7 +58,7 @@
 
   <!-- 右侧 -->
   <div class="f-right">
-    <!-- 待审变更气泡 -->
+    <!-- 待审变更气泡：真实待审计数，点击切到 IdeConsole mcp 协议审批 tab -->
     {#if appState.pendingCount > 0}
       <button
         class="f-btn pending-btn"
@@ -46,10 +69,10 @@
       </button>
     {/if}
 
-    <!-- 本地加密状态 -->
+    <!-- 状态指示芯片：预览显式 warn；桌面绑定真实 securityStatus -->
     <span class="status-chip">
-      <span class="dot-ok"></span>
-      <span>本地加密</span>
+      <span class={statusDot}></span>
+      <span>{statusText}</span>
     </span>
 
     <!-- 版本号 -->

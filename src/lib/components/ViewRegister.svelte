@@ -2,63 +2,47 @@
      布局/交互参照：注册区.html（v4.3）
      视觉 Token 参照：mm4.4..html（v4.4，含 --ivory / --pocket-* 变量）
      规格书：CH-03 §3.3
+     P1A-FE-WIRE：全量接真实 vaultStore，0 假数据；OTP 初始 null，无命中隐藏。
 
      布局：左右二分（1.04fr / 1fr）
        左翼：6 类常驻可勾选资产底座 + 风险三梯队选择器 + IP 健康体检仪表 + 联N透视徽标
        右翼：预填清单 + 密码策略切换 + OTP 被动展示条 + 3秒关联边核对摘要 + 确认入库
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import {
+    hasTauriRuntime,
+    vaultStore,
+    listEntities,
+    listGroups,
+    listIpSnapshots,
+    listMailMessages,
+    getEntity,
+    preflightScore,
+    saveRegistrationDraft,
+    commitRegistration,
+    sealSecret,
+    revealSecret,
+    refreshOverview,
+    refreshGraphProjection,
+  } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
-
-  // ---- 数据类型 ----
-  interface SlotItem { id: string; label: string; region: string; risk: number; linked: number; }
-
-  // ---- Mock 底座数据（后续由 Rust IPC 替换） ----
-  const mockEmails: SlotItem[] = [
-    { id: "em-3", label: "ops@anchor.studio",  region: "US-DE",  risk: 4,  linked: 3 },
-    { id: "em-1", label: "rayyy@gmail.com",    region: "US-CA",  risk: 19, linked: 5 },
-    { id: "em-2", label: "jinnan@outlook.jp",  region: "JP-TYO", risk: 11, linked: 2 },
-  ];
-  const mockPhones: SlotItem[] = [
-    { id: "ph-2", label: "+1 (302) 555-0194",  region: "US-DE",  risk: 4,  linked: 2 },
-    { id: "ph-1", label: "+1 (805) 555-8821",  region: "US-CA",  risk: 19, linked: 4 },
-    { id: "ph-3", label: "+1 (415) 555-0019",  region: "US-CA",  risk: 35, linked: 3 }, // VoIP
-  ];
-  const mockProxies: SlotItem[] = [
-    { id: "px-2", label: "特拉华家宽 68.132.44.91", region: "US-DE",  risk: 4,  linked: 2 },
-    { id: "px-3", label: "东京家宽 103.144.22.19",  region: "JP-TYO", risk: 11, linked: 1 },
-    { id: "px-1", label: "美西住宅 76.170.82.11",   region: "US-CA",  risk: 19, linked: 5 },
-  ];
-  const mockIdentities: SlotItem[] = [
-    { id: "id-3", label: "Anchor Studio LLC · US-DE",  region: "US-DE",  risk: 4,  linked: 3 },
-    { id: "id-1", label: "Ray Chen · US-CA",           region: "US-CA",  risk: 19, linked: 6 },
-    { id: "id-2", label: "Kenji Sato · JP-TYO",        region: "JP-TYO", risk: 11, linked: 2 },
-  ];
-  const mockCards: SlotItem[] = [
-    { id: "c-6", label: "Brex Corporate *1185",  region: "US-DE",  risk: 4,  linked: 3 },
-    { id: "c-4", label: "Wise Japan *9910",       region: "JP-TYO", risk: 11, linked: 1 },
-    { id: "c-1", label: "Mercury Visa *4829",     region: "US-CA",  risk: 25, linked: 5 },
-  ];
-  const mockAddresses: SlotItem[] = [
-    { id: "ad-2", label: "Dover DE 19901",        region: "US-DE",  risk: 4,  linked: 2 },
-    { id: "ad-1", label: "Oxnard CA 93035",       region: "US-CA",  risk: 19, linked: 3 },
-    { id: "ad-3", label: "Tokyo 150-0043",        region: "JP-TYO", risk: 11, linked: 1 },
-  ];
+  import type { EntitySummary } from "../types";
 
   // ---- 注册台 UI 状态 ----
   let platform = $state("Oracle Cloud");
-  let regGroup  = $state("海外业务 A");
-  let source    = $state<"manual"|"rule"|"ai">("manual");
-  let authMode  = $state<"password"|"google"|"github"|"passkey">("password");
-  let pwdMode   = $state<"habit"|"phrase"|"random">("habit");
+  let regGroup = $state("");
+  let source = $state<"manual"|"rule"|"ai">("manual");
+  let authMode = $state<"password"|"google"|"github"|"passkey">("password");
+  let pwdMode = $state<"habit"|"phrase"|"random">("habit");
   let isFullPreset = $state(true);
 
   // 6 类勾选状态（永不隐藏任何块）
   let checked = $state({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
 
-  // 6 类当前选中槽位
-  let slots = $state({ email: "em-3", phone: "ph-2", proxy: "px-2", id: "id-3", card: "c-6", addr: "ad-2" });
+  // 6 类当前选中槽位（真实 entity id，无则 ""）
+  let slots = $state({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
 
   // 账单地址联动：默认随卡账单锁定
   let addrLockedToCard = $state(true);
@@ -66,20 +50,131 @@
   // 展开选择器
   let expandedSlot = $state<string|null>(null);
 
-  // 被动 OTP 条（模拟实时命中）
-  let liveOtp = $state<{ code: string; from: string } | null>({ code: "749208", from: "noreply@oracle.com" });
+  // 被动 OTP 条：初始 null，无真实命中隐藏渲染
+  let liveOtp = $state<{ code: string; from: string } | null>(null);
 
   // 确认入库摘要弹出
   let showConfirm = $state(false);
 
-  // IP 健康体检结果（模拟）
-  const proxyHealth = {
-    "px-2": { kind: "ISP 原生家宽", asn: "AS7922 Comcast", risk: 4,  city: "Dover, DE",   zip_ok: true  },
-    "px-3": { kind: "ISP 原生家宽", asn: "AS17676 SoftBank", risk: 11, city: "Tokyo",      zip_ok: true  },
-    "px-1": { kind: "ISP 原生家宽", asn: "AS20001 Charter",  risk: 19, city: "Oxnard, CA", zip_ok: false },
-  } as Record<string, { kind: string; asn: string; risk: number; city: string; zip_ok: boolean }>;
+  // [临时] 勾选与归档语义
+  let tempMarks = $state({ email: false, phone: false, proxy: false, id: false, card: false, addr: false });
+  let archiveTemp = $state(true);
 
-  // ---- 密码生成 ----
+  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const entities: EntitySummary[] = $derived(vaultStore.entities);
+  const groups = $derived(vaultStore.groups);
+  const preflight = $derived(vaultStore.preflight);
+  let ipSnaps = $state<Array<{ id: string; exact_ip: string; cidr: string; country_code: string; risk_score: number }>>([]);
+
+  function byType(type: string): EntitySummary[] {
+    return entities.filter((e) => e.entity_type === type);
+  }
+  const emails = $derived(byType("email"));
+  const phones = $derived(byType("phone"));
+  const proxies = $derived(byType("proxy_node"));
+  const identities = $derived(byType("identity"));
+  const cards = $derived(byType("card"));
+  const addresses = $derived(byType("address"));
+
+  function labelOf(id: string): string {
+    return entities.find((e) => e.id === id)?.display_name ?? "—";
+  }
+  function linkedOf(id: string): number {
+    if (!id) return 0;
+    const e = entities.find((x) => x.id === id);
+    const g = e?.group_ids?.[0];
+    if (!g) return 0;
+    return entities.filter((x) => x.group_ids?.includes(g)).length;
+  }
+  function riskOf(id: string): number {
+    return entities.find((x) => x.id === id)?.risk_weight_max ?? 0;
+  }
+
+  // 默认选中每类首个
+  $effect(() => {
+    if (!slots.email && emails[0]) slots.email = emails[0].id;
+    if (!slots.phone && phones[0]) slots.phone = phones[0].id;
+    if (!slots.proxy && proxies[0]) slots.proxy = proxies[0].id;
+    if (!slots.id && identities[0]) slots.id = identities[0].id;
+    if (!slots.card && cards[0]) slots.card = cards[0].id;
+    if (!slots.addr && addresses[0]) slots.addr = addresses[0].id;
+  });
+
+  // 随卡账单 SSOT：选卡且启用随卡账单时自动定位卡的 billing_address_id
+  $effect(() => {
+    if (!addrLockedToCard || !slots.card || !hasTauriRuntime()) return;
+    let cancelled = false;
+    void getEntity(slots.card).then((d) => {
+      if (cancelled) return;
+      const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+      const bid = typeof attrs?.["billing_address_id"] === "string" ? String(attrs["billing_address_id"]) : "";
+      if (bid && entities.some((e) => e.id === bid)) {
+        slots.addr = bid;
+      }
+    });
+    return () => { cancelled = true; };
+  });
+
+  // 风险分 / 三梯队 / IP 快照：真实 IPC
+  async function refreshRisk() {
+    if (!hasTauriRuntime()) return;
+    const ids = [slots.email, slots.phone, slots.proxy, slots.id, slots.card, slots.addr].filter(Boolean);
+    try {
+      await preflightScore({
+        target_platform_name: platform,
+        group_id: regGroup || undefined,
+        candidate_entity_ids: ids,
+      });
+    } catch { /* 保持空态 */ }
+    try {
+      const pg = await listIpSnapshots({});
+      ipSnaps = (pg.items ?? []).map((s) => ({ id: s.id, exact_ip: s.exact_ip, cidr: s.cidr, country_code: s.country_code, risk_score: s.risk_score }));
+    } catch { /* 保持空态 */ }
+  }
+
+  async function refreshOtp() {
+    liveOtp = null;
+    if (!hasTauriRuntime()) return;
+    try {
+      const page = await listMailMessages({});
+      const now = Date.now();
+      const items = [...(page.items ?? [])]
+        .filter((m) => m.verification_code_ref)
+        .sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
+      for (const m of items) {
+        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
+        const ref = m.verification_code_ref;
+        if (!ref) continue;
+        try {
+          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
+          const code = plain.plaintext.trim();
+          if (!code) continue;
+          const from = m.from && typeof m.from === "object"
+            ? String((m.from as { address?: unknown }).address ?? "")
+            : "";
+          liveOtp = { code, from };
+          return;
+        } catch { continue; }
+      }
+    } catch { liveOtp = null; }
+  }
+
+  onMount(() => {
+    if (!hasTauriRuntime()) return;
+    void listGroups().catch(() => {});
+    void listEntities({}).catch(() => {});
+    void refreshOtp();
+    void refreshRisk();
+  });
+
+  $effect(() => {
+    void slots.email; void slots.phone; void slots.proxy;
+    void slots.id; void slots.card; void slots.addr;
+    void platform; void regGroup;
+    void refreshRisk();
+  });
+
+  // ---- 密码生成（本地习惯公式，不写盘） ----
   function genPassword(plat: string, mode: string): string {
     const slug = plat.replace(/[^a-zA-Z0-9]/g, "").slice(0, 5);
     const cap = slug.charAt(0).toUpperCase() + slug.slice(1).toLowerCase();
@@ -103,8 +198,6 @@
     if (risk <= 20) return "tag-w";
     return "tag-r";
   }
-
-  // ---- 联N徽标（使用该底座的账号数） ----
   function linkBadgeClass(linked: number, risk: number): string {
     if (risk > 20) return "lin-badge err";
     if (risk > 10) return "lin-badge warn";
@@ -121,406 +214,266 @@
     }
   }
 
-  // ---- 确认入库 ----
-  function commitReg() {
-    showToast(`${platform} → 已入库`);
+  function slotList(kind: "email"|"phone"|"proxy"|"id"|"card"|"addr"): EntitySummary[] {
+    if (kind === "email") return emails;
+    if (kind === "phone") return phones;
+    if (kind === "proxy") return proxies;
+    if (kind === "id") return identities;
+    if (kind === "card") return cards;
+    return addresses;
+  }
+
+  // ---- 保存草稿 ----
+  async function saveDraft(fields: Array<{ key: string; value_masked?: string; value_ref?: Awaited<ReturnType<typeof sealSecret>>; source: "manual" | "rule" | "assistant" }> = []) {
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·草稿不持久化" : "Preview · draft not persisted");
+      return null;
+    }
+    try {
+      const draft = await saveRegistrationDraft({
+        title: platform,
+        target_platform_name: platform,
+        checklist: {
+          email: { checked: checked.email, asset_id: slots.email || undefined, is_temporary: tempMarks.email, source: source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant" },
+          phone: { checked: checked.phone, asset_id: slots.phone || undefined, is_temporary: tempMarks.phone },
+          ip_container: { checked: checked.proxy, asset_id: slots.proxy || undefined, is_temporary: tempMarks.proxy },
+          identity: { checked: checked.id, asset_id: slots.id || undefined, is_temporary: tempMarks.id },
+          card: { checked: checked.card, asset_id: slots.card || undefined, is_temporary: tempMarks.card },
+          billing_address: { checked: checked.addr, asset_id: slots.addr || undefined, is_temporary: tempMarks.addr },
+        },
+        form_mode: isFullPreset ? "full" : "basic",
+        fields,
+      });
+      showToast(appState.lang === "zh" ? "草稿已保存" : "Draft saved");
+      return draft;
+    } catch {
+      showToast(appState.lang === "zh" ? "草稿保存失败" : "Draft save failed");
+      return null;
+    }
+  }
+
+  // ---- 确认入库（账密模式经 sealSecret 封装密码再转正） ----
+  async function commitReg() {
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·不持久化" : "Preview · not persisted");
+      showConfirm = false;
+      return;
+    }
+    try {
+      const srcTag = source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant";
+      const fields: Array<{ key: string; value_masked?: string; value_ref?: Awaited<ReturnType<typeof sealSecret>>; source: "manual" | "rule" | "assistant" }> = [];
+      if (authMode === "password" && password) {
+        const pwRef = await sealSecret({ kind: "password", plaintext: password, hint: `${platform} login` });
+        fields.push({ key: "password", value_masked: "••••••", value_ref: pwRef, source: srcTag });
+      }
+      const draft = await saveDraft(fields);
+      if (!draft) { showConfirm = false; return; }
+      const tempIds = Object.entries(tempMarks)
+        .filter(([, v]) => v)
+        .map(([k]) => slots[k as keyof typeof slots])
+        .filter(Boolean);
+      await commitRegistration({
+        draft_id: draft.id,
+        promote_temp_asset_ids: tempIds,
+        archive_remaining_temp_assets: archiveTemp,
+        group_id: regGroup || undefined,
+        note: `${source} / ${authMode} / ${pwdMode}`,
+      });
+      showToast(`${platform} → ${appState.lang === "zh" ? "已入库" : "Committed"}`);
+      await listEntities({}).catch(() => {});
+      await refreshOverview().catch(() => {});
+      await refreshGraphProjection().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "入库失败" : "Commit failed");
+    }
     showConfirm = false;
   }
+
+  const tier = $derived(preflight?.overall_tier ?? null);
+  const tierScore = $derived(preflight?.overall_score ?? null);
 </script>
 
-<!-- 次级工具栏 40px -->
-<div class="sub-bar">
-  <div style="display:flex;align-items:center;gap:10px;">
+<div class="reg">
+  <div class="sub-bar">
     <strong class="sub-title">{t("nav_re")}</strong>
-    <input
-      class="plat-input"
-      class:invalid={appState.demoFieldError}
-      bind:value={platform}
-      placeholder="目标平台"
-      aria-label={t("reg_plat")}
-      oninput={() => { appState.demoFieldError = false; }}
-    />
-    <span class="tag">{regGroup}</span>
-    {#if appState.demoFieldError}
-      <span class="field-err-pop" role="alert">{t("err_field_platform")}</span>
+    <span class="sub-hint">{appState.lang === "zh" ? "六槽位 · 真实资产" : "Six slots · live assets"}</span>
+    {#if isPreview}
+      <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
     {/if}
+    <span style="flex:1;"></span>
+    <button class="btn btn-xs" onclick={() => { void saveDraft(); }}>{appState.lang === "zh" ? "保存草稿" : "Save draft"}</button>
+    <button class="btn btn-xs" onclick={() => { void refreshOtp(); }}>{appState.lang === "zh" ? "刷新 OTP" : "Refresh OTP"}</button>
   </div>
-  <div style="display:flex;gap:6px;">
-    <span class="tag" style="color:var(--t-4);">规格已就绪</span>
-  </div>
-</div>
 
-<!-- 注册台主体：左右二分 -->
-<div class="reg-split">
-
-  <!-- 左翼：6 类常驻资产底座 -->
-  <section class="compose-pane" aria-label="6 类资产配装台">
-
-    <!-- 三源同步指示条 -->
-    <div class="sync-bar">
-      <span>数据源</span>
-      <div class="seg" role="tablist">
-        {#each [["manual", t("src_manual")], ["rule", t("src_rule")], ["ai", t("src_ai")]] as [k, l] (k)}
-          <button class="seg-b" class:on={source === k}
-            role="tab" aria-selected={source === k}
-            onclick={() => { source = k as typeof source; }}>
-            {l}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <!-- 01 邮箱 -->
-    <div class="block" class:unchecked={!checked.email}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.email} aria-label="启用邮箱槽位" />
-          <span>{t("slot_email")}</span>
-        </label>
-        {#if checked.email}
-          {@const sel = mockEmails.find(e => e.id === slots.email)}
-          {#if sel}
-            <span class="lin-badge {linkBadgeClass(sel.linked, sel.risk)}"
-              title="{t('link_badge')}{sel.linked} 个关联账号">
-              {t("link_badge")}{sel.linked}
-            </span>
-          {/if}
+  <div class="reg-split">
+    <!-- 左翼：6 槽位 -->
+    <section class="compose-pane">
+      <div class="sync-bar">
+        <button class="seg-b" class:on={isFullPreset} onclick={() => applyPreset(true)}>{appState.lang === "zh" ? "完整档案" : "Full"}</button>
+        <button class="seg-b" class:on={!isFullPreset} onclick={() => applyPreset(false)}>{appState.lang === "zh" ? "基础注册" : "Basic"}</button>
+        {#if tier}
+          <span class={riskTag(tierScore ?? 0)}>{tier} · {tierScore}</span>
         {/if}
       </div>
-      <div class="blk-pills">
-        {#each mockEmails as e (e.id)}
-          <button class="pill" class:on={slots.email === e.id && checked.email}
-            onclick={() => { slots.email = e.id; checked.email = true; source = "manual"; }}
-            aria-label="{e.label} · 风险{e.risk}">
-            <span class="dot-{riskColor(e.risk)}"></span>
-            {masked(e.label)}
-          </button>
-        {/each}
-        <button class="pill pill-dashed" title="临时新建邮箱">+ 新建</button>
-      </div>
-    </div>
 
-    <!-- 02 手机 -->
-    <div class="block" class:unchecked={!checked.phone}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.phone} aria-label="启用手机槽位" />
-          <span>{t("slot_phone")}</span>
-        </label>
-      </div>
-      <div class="blk-pills">
-        {#each mockPhones as p (p.id)}
-          <button class="pill" class:on={slots.phone === p.id && checked.phone}
-            onclick={() => { slots.phone = p.id; checked.phone = true; source = "manual"; }}>
-            <span class="dot-{riskColor(p.risk)}"></span>
-            {masked(p.label)}
-          </button>
-        {/each}
-        <button class="pill pill-dashed">+ 新建</button>
-      </div>
-    </div>
-
-    <!-- 03 出口 IP 与容器 + IP 健康体检仪表 -->
-    <div class="block" class:unchecked={!checked.proxy}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.proxy} aria-label="启用出口IP槽位" />
-          <span>{t("slot_proxy")}</span>
-        </label>
-        <button class="cp btn-xs" onclick={() => showToast("IP 健康探测中…（联网沙盒）")}>
-          检测 IP 健康
-        </button>
-      </div>
-      <div class="blk-pills">
-        {#each mockProxies as px (px.id)}
-          <button class="pill" class:on={slots.proxy === px.id && checked.proxy}
-            onclick={() => { slots.proxy = px.id; checked.proxy = true; source = "manual"; }}>
-            <span class="dot-{riskColor(px.risk)}"></span>
-            {px.label}
-          </button>
-        {/each}
-      </div>
-      <!-- IP 健康体检仪表（选中代理时显示） -->
-      {#if checked.proxy && proxyHealth[slots.proxy]}
-        {@const h = proxyHealth[slots.proxy]}
-        <div class="ip-meter" aria-label="IP 健康体检结果">
-          <span class="f-mono">{h.kind}</span>
-          <span class="f-mono" style="color:var(--t-3);">{h.asn}</span>
-          <span class="f-mono {h.risk <= 10 ? 'c-ok' : h.risk <= 20 ? 'c-warn' : 'c-err'}">
-            风险分 {h.risk}
-          </span>
-          <span class="f-mono" style="color:var(--t-3);">{h.city}</span>
-          <span class="f-mono {h.zip_ok ? 'c-ok' : 'c-warn'}">
-            邮编校准 {h.zip_ok ? "吻合" : "偏差"}
-          </span>
-        </div>
-      {/if}
-    </div>
-
-    <!-- 04 主体 -->
-    <div class="block" class:unchecked={!checked.id}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.id} aria-label="启用主体槽位" />
-          <span>{t("slot_entity")}</span>
-        </label>
-      </div>
-      <div class="blk-pills">
-        {#each mockIdentities as id (id.id)}
-          <button class="pill" class:on={slots.id === id.id && checked.id}
-            onclick={() => { slots.id = id.id; checked.id = true; source = "manual"; }}>
-            <span class="dot-{riskColor(id.risk)}"></span>
-            {masked(id.label)}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <!-- 05 银行卡 -->
-    <div class="block" class:unchecked={!checked.card}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.card} aria-label="启用银行卡槽位" />
-          <span>{t("slot_card")}</span>
-        </label>
-      </div>
-      <div class="blk-pills">
-        {#each mockCards as c (c.id)}
-          <button class="pill" class:on={slots.card === c.id && checked.card}
-            onclick={() => { slots.card = c.id; checked.card = true; source = "manual"; }}>
-            <span class="dot-{riskColor(c.risk)}"></span>
-            {c.label}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <!-- 06 账单地址 -->
-    <div class="block" class:unchecked={!checked.addr}>
-      <div class="blk-head">
-        <label class="blk-title">
-          <input type="checkbox" bind:checked={checked.addr} aria-label="启用账单地址槽位" />
-          <span>{t("slot_addr")}</span>
-          {#if checked.card && addrLockedToCard}
-            <span class="tag tag-g">{t("card_bill")}</span>
-          {/if}
-        </label>
-        {#if checked.card}
-          <button class="cp btn-xs"
-            onclick={() => { addrLockedToCard = !addrLockedToCard; }}>
-            {addrLockedToCard ? t("custom_addr") : t("card_bill")}
-          </button>
-        {/if}
-      </div>
-      {#if !addrLockedToCard || !checked.card}
-        <div class="blk-pills">
-          {#each mockAddresses as a (a.id)}
-            <button class="pill" class:on={slots.addr === a.id && checked.addr}
-              onclick={() => { slots.addr = a.id; checked.addr = true; source = "manual"; }}>
-              {masked(a.label)}
+      {#each (["email","phone","proxy","id","card","addr"] as Array<"email"|"phone"|"proxy"|"id"|"card"|"addr">) as kind}
+        {@const list = slotList(kind)}
+        {@const cur = slots[kind]}
+        {@const rk = riskOf(cur)}
+        {@const lk = linkedOf(cur)}
+        <div class="block" class:unchecked={!checked[kind]}>
+          <div class="blk-head">
+            <label class="blk-title">
+              <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; }} />
+              <b>{kind}</b>
+            </label>
+            {#if preflight?.candidates?.some((c) => c.entity_id === cur)}
+              <span class={linkBadgeClass(lk, rk)}>联 {lk}</span>
+            {:else if cur}
+              <span class={linkBadgeClass(lk, rk)}>联 {lk}</span>
+            {/if}
+            <span class={riskTag(rk)}>{rk}</span>
+            <span style="flex:1;"></span>
+            <label class="temp-check" title="[临时]">
+              <input type="checkbox" checked={tempMarks[kind]} onchange={() => { tempMarks[kind] = !tempMarks[kind]; }} />
+              [{appState.lang === "zh" ? "临时" : "temp"}]
+            </label>
+            <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
+              {masked(labelOf(cur))}
             </button>
-          {/each}
+          </div>
+          {#if expandedSlot === kind}
+            <div class="blk-pills">
+              {#each list as item (item.id)}
+                <button class="cp pill-dashed"
+                  onclick={() => { slots[kind] = item.id; expandedSlot = null; }}>
+                  <span>{masked(item.display_name)}</span>
+                  <span class="f-mono" style="color:var(--t-4);font-size:10px;">{item.entity_type} · {item.risk_weight_max}</span>
+                </button>
+              {/each}
+              {#if list.length === 0}
+                <span class="c-warn">{appState.lang === "zh" ? "暂无该类资产" : "No assets of this kind"}</span>
+              {/if}
+            </div>
+          {/if}
         </div>
-      {:else}
-        <!-- 随卡账单：显示绑定地址 -->
-        {@const cd = mockCards.find(c => c.id === slots.card)}
-        {#if cd}
-          {@const ad = mockAddresses.find(a => a.id === slots.addr)}
-          <div class="addr-locked f-mono">{ad ? masked(ad.label) : "—"}</div>
-        {/if}
-      {/if}
-    </div>
+      {/each}
 
-  </section>
-
-  <!-- 右翼：预填注册单 -->
-  <section class="sheet-pane" aria-label="预填注册单">
-
-    <!-- 右翼顶部：预设 + 数据源切换 -->
-    <div class="sheet-head">
-      <div class="seg" role="group" aria-label="注册预设">
-        <button class="seg-b" class:on={!isFullPreset}
-          onclick={() => applyPreset(false)}>{t("reg_basic")}</button>
-        <button class="seg-b" class:on={isFullPreset}
-          onclick={() => applyPreset(true)}>{t("reg_full")}</button>
-      </div>
-      <div class="seg" role="group" aria-label="数据来源">
-        {#each [["manual", t("src_manual")], ["rule", t("src_rule")], ["ai", t("src_ai")]] as [k, l] (k)}
-          <button class="seg-b" class:on={source === k}
-            onclick={() => { source = k as typeof source; }}>
-            {l}
-          </button>
+      <!-- IP 快照体检 -->
+      <div class="ip-meter" aria-label="IP 健康体检结果">
+        <div class="blk-head">
+          <b>{appState.lang === "zh" ? "IP 快照体检" : "IP snapshots"}</b>
+          <span class="f-mono" style="font-size:10px;color:var(--t-4);">{ipSnaps.length}</span>
+        </div>
+        {#each ipSnaps.slice(0, 3) as snap (snap.id)}
+          <div class="ip-row">
+            <span class="f-mono">{snap.exact_ip}</span>
+            <span class="f-mono" style="color:var(--t-4);">{snap.cidr} · {snap.country_code} · {snap.risk_score}</span>
+          </div>
         {/each}
+        {#if ipSnaps.length === 0}
+          <span class="c-warn">{appState.lang === "zh" ? "暂无 IP 快照" : "No IP snapshots"}</span>
+        {/if}
       </div>
-    </div>
 
-    <!-- 字段清单 -->
-    <div class="sheet-list">
+      {#if checked.card && addrLockedToCard}
+        <div class="addr-locked">{appState.lang === "zh" ? "账单地址随卡账单锁定" : "Billing locked to card"}</div>
+      {/if}
+      <button class="lnk btn-xs" onclick={() => { addrLockedToCard = !addrLockedToCard; }}>
+        {addrLockedToCard ? t("custom_addr") : t("card_bill")}
+      </button>
+    </section>
 
-      <!-- AUTH 组 -->
+    <!-- 右翼：预填清单 + 确认 -->
+    <section class="sheet-pane">
       <div class="sh-group">
-        <span>AUTH</span>
-        <div style="display:flex;gap:3px;">
-          {#each [["password", t("auth_pwd")], ["google", "Google"], ["github", "GitHub"], ["passkey", "Passkey"]] as [k, l] (k)}
-            <button class="cp" class:gold={authMode === k}
-              style="height:18px;font-size:10px;"
-              onclick={() => { authMode = k as typeof authMode; }}>
-              {l}
-            </button>
+        <span>platform</span>
+        <span class="sh-acts"><input class="plat-input" bind:value={platform} /></span>
+      </div>
+      <div class="sh-group">
+        <span>group</span>
+        <span class="sh-acts">
+        <select class="sh-select" bind:value={regGroup}>
+          <option value="">—</option>
+          {#each groups as g (g.id)}
+            <option value={g.id}>{g.name}</option>
           {/each}
-        </div>
-      </div>
-
-      <!-- Email -->
-      {#if checked.email}
-        {@const em = mockEmails.find(e => e.id === slots.email)}
-        {#if em}
-          <div class="sh-row">
-            <span class="sh-k">Email</span>
-            <div class="sh-cell">
-              <span class="sh-val">{masked(em.label)}</span>
-            </div>
-            <button class="cp" onclick={() => !appState.mask && navigator.clipboard?.writeText(em.label)}>
-              {t("va_copy")}
-            </button>
-          </div>
-        {/if}
-      {/if}
-
-      <!-- 密码（仅账密模式） -->
-      {#if authMode === "password"}
-        <div class="sh-row">
-          <span class="sh-k">{t("copy_pwd")}</span>
-          <div class="sh-cell">
-            <span class="sh-val f-mono">••••••••••••</span>
-          </div>
-          <div class="sh-acts">
-            <!-- 密码策略选择 -->
-            <select class="sh-select" bind:value={pwdMode} aria-label="密码策略">
-              <option value="habit">{t("pwd_habit")}</option>
-              <option value="phrase">{t("pwd_phrase")}</option>
-              <option value="random">{t("pwd_rand")}</option>
-            </select>
-            <button class="cp gold" onclick={() => !appState.mask && navigator.clipboard?.writeText(password)}>
-              {t("va_copy")}
-            </button>
-          </div>
-        </div>
-      {/if}
-
-      <!-- 银行卡 -->
-      {#if checked.card}
-        {@const cd = mockCards.find(c => c.id === slots.card)}
-        {#if cd}
-          <div class="sh-row">
-            <span class="sh-k">Card</span>
-            <div class="sh-cell">
-              <span class="sh-val f-mono">•••• •••• •••• {cd.label.slice(-4)}</span>
-            </div>
-            <span class="tag">{t("masked_copy")}</span>
-          </div>
-        {/if}
-      {/if}
-
-      <!-- 账单地址 ZIP -->
-      {#if checked.addr}
-        {@const ad = mockAddresses.find(a => a.id === slots.addr)}
-        {#if ad}
-          <div class="sh-row">
-            <span class="sh-k">ZIP</span>
-            <div class="sh-cell">
-              <span class="sh-val f-mono">{masked(ad.label)}</span>
-            </div>
-            <button class="cp" onclick={() => !appState.mask && navigator.clipboard?.writeText(ad.label)}>
-              {t("va_copy")}
-            </button>
-          </div>
-        {/if}
-      {/if}
-
-      <!-- 手机 -->
-      {#if checked.phone}
-        {@const ph = mockPhones.find(p => p.id === slots.phone)}
-        {#if ph}
-          <div class="sh-row">
-            <span class="sh-k">Phone</span>
-            <div class="sh-cell">
-              <span class="sh-val">{masked(ph.label)}</span>
-            </div>
-            <button class="cp" onclick={() => !appState.mask && navigator.clipboard?.writeText(ph.label)}>
-              {t("va_copy")}
-            </button>
-          </div>
-        {/if}
-      {/if}
-
-    </div>
-    <!-- end sheet-list -->
-
-    <!-- 被动 OTP 验证码条（严格解耦，仅当命中时显示） -->
-    {#if liveOtp}
-      <div class="otp-hint" role="status" aria-live="polite">
-        <span>
-          OTP：<strong class="f-mono" style="color:var(--t-1);">
-            {appState.mask ? "••••••" : liveOtp.code}
-          </strong>
-          <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({liveOtp.from})</span>
+        </select>
         </span>
-        <button class="cp gold"
-          onclick={() => !appState.mask && (navigator.clipboard?.writeText(liveOtp!.code), showToast("OTP 已复制"))}>
-          {t("va_copy")}
-        </button>
+        <span>source</span>
+        <span class="sh-acts">
+        <select class="sh-select" bind:value={source}>
+          <option value="manual">{appState.lang === "zh" ? "手动" : "Manual"}</option>
+          <option value="rule">{appState.lang === "zh" ? "规则" : "Rule"}</option>
+          <option value="ai">{appState.lang === "zh" ? "助手" : "Assistant"}</option>
+        </select>
+        </span>
       </div>
-    {/if}
+      <div class="sh-group">
+        <span>auth</span>
+        <span class="sh-acts">
+        <select class="sh-select" bind:value={authMode}>
+          <option value="password">password</option>
+          <option value="google">google</option>
+          <option value="github">github</option>
+          <option value="passkey">passkey</option>
+        </select>
+        {#if authMode === "password"}
+          <select class="sh-select" bind:value={pwdMode}>
+            <option value="habit">{t("pwd_habit")}</option>
+            <option value="phrase">{t("pwd_phrase")}</option>
+            <option value="random">{t("pwd_random")}</option>
+          </select>
+        {/if}
+        </span>
+        {#if authMode === "password"}
+          <span class="f-mono">{masked(password)}</span>
+        {/if}
+      </div>
 
-    <!-- 确认入库按钮 + 3 秒核对摘要 -->
-    {#if !showConfirm}
-      <div style="margin-top:8px;">
-        <button class="btn btn-gold" style="width:100%;justify-content:center;"
-          onclick={() => { showConfirm = true; }}>
-          {t("commit_reg")}
-        </button>
+      <div class="cs-body">
+        <div class="cs-head"><span>checklist</span></div>
+        <div class="cs-row"><span class="cs-k">email</span><span>{masked(labelOf(slots.email))}</span></div>
+        <div class="cs-row"><span class="cs-k">card</span><span>{masked(labelOf(slots.card))}</span></div>
+        <div class="cs-row"><span class="cs-k">proxy</span><span>{masked(labelOf(slots.proxy))}</span></div>
+        <div class="cs-row"><span class="cs-k">{t(`pwd_${pwdMode}`)}</span><span class="f-mono">{masked(password)}</span></div>
+        <label class="cs-row" style="cursor:pointer;">
+          <input type="checkbox" checked={archiveTemp} onchange={() => { archiveTemp = !archiveTemp; }} />
+          <span class="cs-k">{appState.lang === "zh" ? "归档其余临时资产" : "Archive remaining temp assets"}</span>
+        </label>
       </div>
-    {:else}
-      <!-- 3 秒核对摘要（内联展开，非居中弹窗） -->
-      <div class="confirm-summary" role="dialog" aria-label="关联边核对摘要">
-        <div class="cs-head">3 秒核对摘要 — 即将建立关联边</div>
-        <div class="cs-body">
-          <div class="cs-row">
-            <span class="f-mono cs-k">平台</span>
-            <span>{platform} · {regGroup}</span>
-          </div>
-          {#if checked.email}
-            <div class="cs-row">
-              <span class="f-mono cs-k">邮箱</span>
-              <span>{masked(mockEmails.find(e => e.id === slots.email)?.label ?? "—")}</span>
-            </div>
-          {/if}
-          {#if checked.card}
-            <div class="cs-row">
-              <span class="f-mono cs-k">银行卡</span>
-              <span>{mockCards.find(c => c.id === slots.card)?.label ?? "—"}</span>
-            </div>
-          {/if}
-          {#if checked.proxy}
-            <div class="cs-row">
-              <span class="f-mono cs-k">出口 IP</span>
-              <span>{mockProxies.find(p => p.id === slots.proxy)?.label ?? "—"}</span>
-            </div>
-          {/if}
-          <div class="cs-row">
-            <span class="f-mono cs-k">密码策略</span>
-            <span>{t(`pwd_${pwdMode}`)}</span>
+
+      {#if liveOtp}
+        <div class="otp-hint" role="status" aria-live="polite">
+          <span class="f-mono" style="font-size:15px;letter-spacing:0.12em;">
+            {appState.mask ? "••••••" : liveOtp.code}
+          </span>
+          <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({liveOtp.from})</span>
+          <span style="flex:1;"></span>
+          <button class="cp"
+            onclick={() => { if (!appState.mask && liveOtp) { navigator.clipboard?.writeText(liveOtp.code).catch(() => {}); showToast("OTP 已复制"); } }}>
+            {t("va_copy")}
+          </button>
+        </div>
+      {/if}
+
+      <div class="cs-actions">
+        <button class="btn btn-xs btn-gold" onclick={() => { showConfirm = true; }}>{t("commit_reg")}</button>
+      </div>
+
+      {#if showConfirm}
+        <div class="confirm-summary" role="dialog" aria-label="关联边核对摘要">
+          <div class="cs-row"><span class="cs-k">platform</span><b>{platform}</b></div>
+          <div class="cs-row"><span class="cs-k">group</span><b>{regGroup || "—"}</b></div>
+          <div class="cs-row"><span class="cs-k">tier</span><b>{tier ?? "—"}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
+          <div class="cs-actions">
+            <button class="btn btn-xs btn-gold" onclick={() => { void commitReg(); }}>{t("commit_reg")}</button>
+            <button class="btn btn-xs" onclick={() => { showConfirm = false; }}>✕</button>
           </div>
         </div>
-        <div class="cs-actions">
-          <button class="btn btn-xs" onclick={() => { showConfirm = false; }}>返回修改</button>
-          <button class="btn btn-xs btn-gold" onclick={commitReg}>{t("commit_reg")}</button>
-        </div>
-      </div>
-    {/if}
-
-  </section>
+      {/if}
+    </section>
+  </div>
 </div>
 
 <style>

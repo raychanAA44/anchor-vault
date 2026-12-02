@@ -65,6 +65,10 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
    - SQL 级硬约束保证 `payload_json` / `diff_summary_json` 非空且为合法 JSON 对象（`json_valid` + `json_type = 'object'`），且 `pending` 态 `resolved_at`/`resolved_by` 必为空、`approved`/`rejected` 态必双非空；
    - 支持部分批准（`ResolveStagingResponse.remaining_items > 0` 时保留残余待审项并维持 `pending` 状态，待全部项审批完毕才置 `approved` 并清零 `remaining_items`）。
 
+8. **风险传导确定性权重（`core::risk`）**：封禁源系数 `1.0`、高危拒付源系数 `0.8`；七类资产命中权重为地址指纹 `0.9`、银行卡 `0.85`、邮箱 `0.8`、手机 `0.75`、`/24`（IPv6 `/48`）`0.7`、SSH 指纹 `0.65`、浏览器容器 `0.6`，直接边基数 `1.0`（以上权重再乘源系数）。`preflight_score` 严格按 CH-05 §5.2 的 `100/80/45/20/12/3` 计分并饱和至 `0..=255`；`Err >= 80`、`Warn >= 28`，其余 `Ok`。
+9. **图谱投影口径**：`Taint` 优先于 `Conflict` 优先于 `Shadow` 优先于 `Ok`；`tainted_node_count` 按节点 `risk_state` 统计，`shadow_edge_count` / `conflict_edge_count` 按边 `risk_state` 统计；`sensitive` 覆盖身份/卡/邮箱/手机/SSH/云账号及任意密料指针。
+10. **全量批准保留审计快照**：`remaining_items == 0` 时提案置 `approved`，但保留原 `payload_json`（`StagingPayload` Schema 要求至少 1 项）作为已应用变更的可追溯快照；`edges` 表无 `archived` 列，边 `archive` 项按删除该关系实现；审批合库后命令层同步重建 `AdjacencyIndex`。
+
 ## 3. 版本与迁移
 
 - JSON 契约版本：`schema_version = "ch02.1"`（字符串，出现在每份文档顶层）。
@@ -137,14 +141,15 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_rollback_field` | P1A | DTO 冻结 | `request: RollbackFieldRequest` | `RollbackFieldResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
 | `vault_save_registration_draft` | P1A | DTO 冻结 | `request: SaveRegistrationDraftRequest` | `RegistrationDraft` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `storage` |
 | `vault_commit_registration` | P1A | DTO 冻结 | `request: CommitRegistrationRequest` | `CommitRegistrationResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
-| `vault_list_staging_proposals` | P1A | DTO 冻结 | `query: ListStagingQuery` | `Page<StagingProposal>` | `crypto_locked`, `invalid_argument`, `storage` |
-| `vault_resolve_staging_proposal` | P1A | DTO 冻结 | `request: ResolveStagingRequest` | `ResolveStagingResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
-| `vault_get_risk_propagation` | P1A | DTO 冻结 | `entity_id: String` | `RiskPropagationReport` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
-| `vault_preflight_score` | P1A | DTO 冻结 | `request: PreflightScoreRequest` | `PreflightScoreResponse` | `crypto_locked`, `invalid_argument`, `storage` |
-| `vault_get_graph_projection` | P1A | DTO 冻结 | `-` | `GraphProjectionResponse` | `crypto_locked`, `storage` |
+| `vault_list_staging_proposals` | P1A | 已实现（批 2） | `query: ListStagingQuery` | `Page<StagingProposal>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_resolve_staging_proposal` | P1A | 已实现（批 2） | `request: ResolveStagingRequest` | `ResolveStagingResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_get_risk_propagation` | P1A | 已实现（批 2） | `entity_id: String` | `RiskPropagationReport` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_preflight_score` | P1A | 已实现（批 2） | `request: PreflightScoreRequest` | `PreflightScoreResponse` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_graph_projection` | P1A | 已实现（批 2） | `-` | `GraphProjectionResponse` | `crypto_locked`, `storage` |
 
 > 上表 9 项核心写入（实体 / 回收站 / 边 / 字段回滚 / 注册草稿与提交）已在 P1A 批 1 全部接入 SQLCipher 真实事务；
-> 暂存闸 3 项与风险/图谱 3 项保持 DTO 冻结，由批 2 `P1A-BE-RISK` 实现并暂返 `not_implemented`。
+> 暂存闸 3 项与风险/图谱 3 项已由批 2 `P1A-BE-RISK` 接入真实 SQLCipher 实现（风险传导七类资产特征、
+> 注册预检三梯队公式、图谱风险投影、`BEGIN IMMEDIATE` 原子审批与部分批准残余回槽）。
 
 #### C. P1B 信封 / 口令强度 / 锁屏命令（DTO 已于 `ipc.rs` 冻结）
 
@@ -167,9 +172,9 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_reveal_secret` | P1A | 已实现 | `request: RevealSecretRequest` | `RevealSecretResponse`（`ZeroizeOnDrop`） | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
 | `vault_list_groups` | P1A | 已实现 | `-` | `Vec<Group>` | `crypto_locked`, `storage` |
 | `vault_upsert_group` | P1A | 已实现 | `request: UpsertGroupRequest` | `Group` | `crypto_locked`, `invalid_argument`, `storage` |
-| `vault_create_staging_proposal` | P1A | DTO 冻结 / 批 2 实现 | `request: CreateStagingProposalRequest` | `StagingProposal` | 批 1 暂返 `not_implemented` |
+| `vault_create_staging_proposal` | P1A | 已实现（批 2） | `request: CreateStagingProposalRequest` | `StagingProposal` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
 
 - `RecordUsageEventRequest`：`action` 与 `kind` 至少提供一个；缺省 `action` 走 `kind.compat_action()`，缺省 `kind` 走 `UsageKind::from_action(action)`，后端签发 `id` 写入 `usage_events.kind`。
 - `SealSecretRequest.plaintext` 与 `RevealSecretResponse.plaintext` 均参与 `Zeroize`，脱敏 `Debug` 永不打印明文；`kind` / `hint` 通过 `#[zeroize(skip)]` 保留非密语义。
 - 本批同时收口 12 项读查询与 9 项核心写命令：仅在 `VaultSessionState::Unlocked` 开库，`Locked` 态 `vault_security_status` 不读库、不创建 `vault.db`，统一返回 `locked: true` / `cipher_integrity: null` / `envelope_status: integrity_unchecked`。
-- 批 2 `P1A-BE-RISK` 预留入口（`vault_list_staging_proposals`、`vault_create_staging_proposal`、`vault_resolve_staging_proposal`、`vault_get_risk_propagation`、`vault_preflight_score`、`vault_get_graph_projection`）已在 `lib.rs` 注册并暂返 `not_implemented`，前端 Store 可先行对齐。
+- 批 2 `P1A-BE-RISK` 入口（`vault_list_staging_proposals`、`vault_create_staging_proposal`、`vault_resolve_staging_proposal`、`vault_get_risk_propagation`、`vault_preflight_score`、`vault_get_graph_projection`）已在 `lib.rs` 注册并全部接入真实实现；`Locked` 态统一返回 `crypto_locked`，审批合库后同步重建 `AdjacencyIndex`。

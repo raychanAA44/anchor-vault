@@ -3,6 +3,10 @@
 //! 字段与 `schemas/graph.schema.json`、`src/lib/types.ts` 逐项对齐；
 //! `additionalProperties: false` 的契约对象一律使用强类型结构体，
 //! 可空可选字段使用 `Option` 并在序列化时省略 `None`，避免写入 `null` 破坏 schema。
+//!
+//! V0.1 冻结夹具：生产启动路径不引用本模块，仅保留 V0.1 契约镜像回归。
+
+#![allow(dead_code)] // 冻结测试夹具：保留 V0.1 契约镜像回归，生产启动路径不引用。
 
 use std::collections::HashMap;
 

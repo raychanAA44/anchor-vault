@@ -1,13 +1,15 @@
 //! CH-02 IPC 命令层：薄封装，所有真相读写下沉到 `core::storage::sqlcipher::repo`。
 //!
 //! * 查询与写入命令在 `Locked` 态统一返回 `crypto_locked`，绝不触达 SQLCipher；
-//! * 批 2 `P1A-BE-RISK` 预留的暂存/风险/图谱命令暂返 `not_implemented`；
+//! * 批 2 `P1A-BE-RISK` 暂存/风险/图谱入口已全部接入真实 SQLCipher 实现；
 //! * 命令层不持有任何 SQL 字符串，仅做 DTO 映射与邻接索引刷新。
 
 use tauri::State;
 
 use crate::core::entities::{SecretRef, CONTRACT_VERSION};
 use crate::core::fingerprint;
+use crate::core::risk;
+use crate::core::staging;
 use crate::core::storage::sqlcipher::linked_sqlite_version;
 use crate::core::storage::sqlcipher::repo;
 use crate::ipc::{
@@ -415,59 +417,61 @@ pub fn vault_upsert_group(
 }
 
 // ---------------------------------------------------------------------------
-// 批 2 P1A-BE-RISK 预留入口
+// 批 2 P1A-BE-RISK 真实入口
 // ---------------------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_list_staging_proposals(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     query: ListStagingQuery,
 ) -> Result<Page<StagingProposal>, IpcError> {
-    let _ = query;
-    Err(IpcError::not_implemented("vault_list_staging_proposals"))
+    state.with_session(|session| staging::list_staging_proposals(&session.db, &query))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_create_staging_proposal(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     request: CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
-    let _ = request;
-    Err(IpcError::not_implemented("vault_create_staging_proposal"))
+    state.with_session(|session| staging::create_staging_proposal(&session.db, &request))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_resolve_staging_proposal(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     request: ResolveStagingRequest,
 ) -> Result<ResolveStagingResponse, IpcError> {
-    let _ = request;
-    Err(IpcError::not_implemented("vault_resolve_staging_proposal"))
+    state.with_session(|session| {
+        let response =
+            staging::resolve_staging_proposal(&session.db, &session.cold, &request)?;
+        refresh_index(session)?;
+        Ok(response)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_get_risk_propagation(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     entity_id: String,
 ) -> Result<RiskPropagationReport, IpcError> {
-    let _ = entity_id;
-    Err(IpcError::not_implemented("vault_get_risk_propagation"))
+    state.with_session(|session| risk::compute_risk_propagation(&session.db, &entity_id))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_preflight_score(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     request: PreflightScoreRequest,
 ) -> Result<PreflightScoreResponse, IpcError> {
-    let _ = request;
-    Err(IpcError::not_implemented("vault_preflight_score"))
+    state.with_session(|session| {
+        risk::preflight_score(&session.db, &session.index, &request)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_get_graph_projection(
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
 ) -> Result<GraphProjectionResponse, IpcError> {
-    Err(IpcError::not_implemented("vault_get_graph_projection"))
+    state.with_session(|session| risk::project_graph(&session.db, &session.index))
 }
 
 #[cfg(test)]

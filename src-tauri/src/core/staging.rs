@@ -1,1404 +1,2315 @@
-//! WO-003 AI/导入零直写闸：内存暂存箱 + 人类审核后合库。
+//! CH-02 独立 AI 零信任写入闸：真实 SQLCipher `staging_proposals` 审批合库。
 //!
-//! 解析器与外部 Agent 只能把 `MutationProposal` 放进这里；
-//! 只有收到 `StagingResolveAction::Commit` 才允许改动 `GraphStore` 并落盘。
+//! 红线：
+//! * 提案只承载非密元数据与 `SecretRef` / `ColdBlobRef` 白名单指针，绝不接受明文密料；
+//! * 创建、列表、审批全部走参数化 SQL；审批在单事务 `BEGIN IMMEDIATE` 内原子完成；
+//! * 部分批准时保留残余项并维持 `pending`，全部批准后才置 `approved`；
+//! * 目标实体并发修改由 `expected_target_revision`（`rev_{updated_at}`）乐观锁拦截；
+//! * 更新既有实体时同事务写 `field_history`，高敏字段只落掩码与冷块指针。
 
-use std::collections::{HashSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeSet, HashSet};
 
-use crate::core::graph::GraphStore;
-use crate::core::models::{
-    ItemSelection, MutationProposal, StagingResolveAction, StagingResolveResult, VaultDocument,
-    VaultEdge, VaultNode,
+use rusqlite::types::{Type, Value as SqlValue};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
-use crate::core::storage::VaultStorage;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{Map, Value};
 
-/// `recent` 裁决台账上限（仅内存）。
-const RECENT_LIMIT: usize = 256;
+use crate::core::crypto;
+use crate::core::entities::{
+    Actor, CardAttributes, ChangeSource, ColdBlobRef, Edge, EdgeMetadata, EdgeRelation, Entity,
+    EntityAttributes, EntityType, FieldHistoryEntry, RiskStatus,
+};
+use crate::core::fingerprint;
+use crate::core::storage::cold::ColdStore;
+use crate::core::storage::sqlcipher::SqlCipherDb;
+use crate::ipc::{
+    ColdBlobPointerField, CreateStagingProposalRequest, IpcError, ListStagingQuery,
+    MetadataPatchValue, Page, PageRequest, ResolveStagingAction, ResolveStagingRequest,
+    ResolveStagingResponse, StagingAction, StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem,
+    StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp, StagingPayload, StagingProposal,
+    StagingSelection, StagingStatus,
+};
 
-/// 单次裁决的幂等重放记录。
-#[derive(Debug, Clone)]
-struct ResolutionRecord {
-    proposal_id: String,
-    action: StagingResolveAction,
-    fingerprint: String,
-    result: StagingResolveResult,
+const PAGE_MAX: usize = 200;
+const ID_MAX: usize = 128;
+const MASK: &str = "••••••";
+
+const PROPOSAL_COLUMNS: &str = "id, source, actor, target_entity_id, expected_target_revision, \
+     action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by";
+
+// ---------------------------------------------------------------------------
+// 基础工具
+// ---------------------------------------------------------------------------
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
-/// 待人类审核的提案队列（纯内存，重启即清空）。
-#[derive(Default)]
-pub struct StagingInbox {
-    proposals: Vec<MutationProposal>,
-    /// 已裁决的提案 ID：外部再次 `push` 同 ID 一律拒绝，防旧幽灵草稿复活。
-    sealed: HashSet<String>,
-    /// 最近裁决台账（有界），用于同指纹幂等重放与 `[committed|discarded]` 分流。
-    recent: VecDeque<ResolutionRecord>,
+fn new_id(prefix: &str) -> Result<String, IpcError> {
+    let bytes = crypto::random_bytes::<16>()
+        .map_err(|err| IpcError::storage(format!("安全随机数不可用: {err}")))?;
+    Ok(format!("{prefix}_{}", crypto::hex_encode(&bytes)))
 }
 
-impl StagingInbox {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 入箱；同一提案 ID 覆盖，避免重复提交产生双份审核条目。
-    /// 已裁决（sealed）的 ID 拒绝覆写，防止交付后旧草稿复活。
-    pub fn push(&mut self, proposal: MutationProposal) -> Result<(), String> {
-        if self.sealed.contains(&proposal.id) {
-            return Err(format!("draft_sealed:{}", proposal.id));
-        }
-        self.insert_unchecked(proposal);
-        Ok(())
-    }
-
-    /// 槽位覆写：内部残余回槽绕过 `sealed` 检查（对外 `push` 仍受封存约束）。
-    fn insert_unchecked(&mut self, proposal: MutationProposal) {
-        if let Some(slot) = self
-            .proposals
-            .iter_mut()
-            .find(|existing| existing.id == proposal.id)
-        {
-            *slot = proposal;
-        } else {
-            self.proposals.push(proposal);
-        }
-    }
-
-    pub fn list(&self) -> Vec<MutationProposal> {
-        self.proposals.clone()
-    }
-
-    /// 裁决：`commit` 才合并并落盘；`discard` 只出箱，绝不触碰主库与存储。
-    ///
-    /// `selection` 省略/`None` 表示全提案提交（旧行为）；`Some` 时仅提交选集 +
-    /// 依赖闭包，残余条目保留在原 `proposal_id` 槽位。同指纹重放直接返回原结果。
-    pub fn resolve(
-        &mut self,
-        proposal_id: &str,
-        action: StagingResolveAction,
-        selection: Option<ItemSelection>,
-        store: &mut GraphStore,
-        storage: &dyn VaultStorage,
-    ) -> Result<StagingResolveResult, String> {
-        let normalized = selection.map(|sel| ItemSelection {
-            node_ids: dedupe_ids(sel.node_ids),
-            edge_ids: dedupe_ids(sel.edge_ids),
-        });
-        let fingerprint = fingerprint_of(&normalized);
-
-        // 真幂等重放：不改主库、不改暂存箱，直接返回历史结果。
-        if let Some(record) = self.recent.iter().rev().find(|record| {
-            record.proposal_id == proposal_id
-                && record.action == action
-                && record.fingerprint == fingerprint
-        }) {
-            return Ok(record.result);
-        }
-
-        let Some(index) = self
-            .proposals
-            .iter()
-            .position(|proposal| proposal.id == proposal_id)
-        else {
-            let branch = self
-                .recent
-                .iter()
-                .rev()
-                .find(|record| record.proposal_id == proposal_id)
-                .map(|record| match record.action {
-                    StagingResolveAction::Commit => "committed",
-                    StagingResolveAction::Discard => "discarded",
-                })
-                .unwrap_or("unknown");
-            return Err(format!("proposal not found: {proposal_id} [{branch}]"));
-        };
-
-        match action {
-            StagingResolveAction::Discard => {
-                if let Some(sel) = &normalized {
-                    if !sel.node_ids.is_empty() || !sel.edge_ids.is_empty() {
-                        return Err("selection_not_supported_for_discard".to_string());
-                    }
-                }
-                self.proposals.remove(index);
-                let result = StagingResolveResult {
-                    merged: false,
-                    applied_nodes: 0,
-                    applied_edges: 0,
-                    remaining_items: 0,
-                };
-                self.seal_and_record(proposal_id, action, fingerprint, result);
-                Ok(result)
-            }
-            StagingResolveAction::Commit => {
-                let proposal = self.proposals[index].clone();
-                let snapshot = store.to_doc();
-                let narrowed = match &normalized {
-                    Some(sel) if sel.node_ids.is_empty() && sel.edge_ids.is_empty() => {
-                        return Err("selection_empty".to_string());
-                    }
-                    Some(sel) => narrow_proposal(&proposal, sel, &snapshot)?,
-                    None => proposal.clone(),
-                };
-                if let Err(err) = commit(&mut *store, storage, &narrowed, &snapshot) {
-                    *store = GraphStore::from_doc(snapshot);
-                    return Err(err);
-                }
-                let applied_nodes = narrowed.add_nodes.len() + narrowed.update_nodes.len();
-                let applied_edges = narrowed.add_edges.len() + narrowed.update_edges.len();
-                let remaining_items = self.apply_residual(index, &narrowed);
-                let result = StagingResolveResult {
-                    merged: true,
-                    applied_nodes,
-                    applied_edges,
-                    remaining_items,
-                };
-                self.seal_and_record(proposal_id, action, fingerprint, result);
-                Ok(result)
-            }
-        }
-    }
-
-    /// 从原提案剔除本次已提交条目，残余留在原槽；四表全空则出箱。
-    fn apply_residual(&mut self, index: usize, narrowed: &MutationProposal) -> usize {
-        let committed_nodes: HashSet<&str> = narrowed
-            .add_nodes
-            .iter()
-            .chain(narrowed.update_nodes.iter())
-            .map(|node| node.id.as_str())
-            .collect();
-        let committed_edges: HashSet<&str> = narrowed
-            .add_edges
-            .iter()
-            .chain(narrowed.update_edges.iter())
-            .map(|edge| edge.id.as_str())
-            .collect();
-        let remaining_items = {
-            let slot = &mut self.proposals[index];
-            slot.add_nodes
-                .retain(|node| !committed_nodes.contains(node.id.as_str()));
-            slot.update_nodes
-                .retain(|node| !committed_nodes.contains(node.id.as_str()));
-            slot.add_edges
-                .retain(|edge| !committed_edges.contains(edge.id.as_str()));
-            slot.update_edges
-                .retain(|edge| !committed_edges.contains(edge.id.as_str()));
-            slot.add_nodes.len()
-                + slot.update_nodes.len()
-                + slot.add_edges.len()
-                + slot.update_edges.len()
-        };
-        if remaining_items == 0 {
-            self.proposals.remove(index);
-        }
-        remaining_items
-    }
-
-    fn seal_and_record(
-        &mut self,
-        proposal_id: &str,
-        action: StagingResolveAction,
-        fingerprint: String,
-        result: StagingResolveResult,
-    ) {
-        self.sealed.insert(proposal_id.to_string());
-        self.recent.push_back(ResolutionRecord {
-            proposal_id: proposal_id.to_string(),
-            action,
-            fingerprint,
-            result,
-        });
-        while self.recent.len() > RECENT_LIMIT {
-            self.recent.pop_front();
-        }
+fn enum_key<T: Serialize>(value: &T) -> Result<String, IpcError> {
+    match serde_json::to_value(value).map_err(|err| IpcError::storage(err.to_string()))? {
+        Value::String(text) => Ok(text),
+        other => Err(IpcError::storage(format!("枚举序列化异常: {other}"))),
     }
 }
 
-/// 去重并保留首次出现顺序。
-fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut deduped = Vec::with_capacity(ids.len());
-    for id in ids {
-        if seen.insert(id.clone()) {
-            deduped.push(id);
-        }
-    }
-    deduped
+fn parse_enum<T: DeserializeOwned>(raw: String, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_value(Value::String(raw))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(err)))
 }
 
-/// 与前端 Mock 相同口径：空选集/缺省统一记 `full`，其余按排序后的 ID 记账。
-fn fingerprint_of(selection: &Option<ItemSelection>) -> String {
-    match selection {
-        None => "full".to_string(),
-        Some(sel) if sel.node_ids.is_empty() && sel.edge_ids.is_empty() => "full".to_string(),
-        Some(sel) => {
-            let mut nodes = sel.node_ids.clone();
-            nodes.sort();
-            let mut edges = sel.edge_ids.clone();
-            edges.sort();
-            format!("nodes:{}|edges:{}", nodes.join(","), edges.join(","))
-        }
-    }
+fn parse_json<T: DeserializeOwned>(raw: String, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(&raw)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(err)))
 }
 
-fn proposal_node<'a>(proposal: &'a MutationProposal, id: &str) -> Option<&'a VaultNode> {
-    proposal
-        .update_nodes
+fn to_json<T: Serialize>(value: &T) -> Result<String, IpcError> {
+    serde_json::to_string(value).map_err(|err| IpcError::storage(err.to_string()))
+}
+
+fn validate_id(value: &str, label: &str) -> Result<(), IpcError> {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > ID_MAX {
+        return Err(IpcError::invalid_argument(format!(
+            "{label} 长度必须在 1..={ID_MAX} 之间"
+        )));
+    }
+    let first_ok = bytes[0].is_ascii_alphanumeric();
+    let rest_ok = bytes[1..]
         .iter()
-        .find(|node| node.id == id)
-        .or_else(|| proposal.add_nodes.iter().find(|node| node.id == id))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'.' | b':' | b'-'));
+    if !first_ok || !rest_ok {
+        return Err(IpcError::invalid_argument(format!(
+            "{label} 必须匹配 ^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+        )));
+    }
+    Ok(())
 }
 
-fn proposal_edge<'a>(proposal: &'a MutationProposal, id: &str) -> Option<&'a VaultEdge> {
-    proposal
-        .update_edges
-        .iter()
-        .find(|edge| edge.id == id)
-        .or_else(|| proposal.add_edges.iter().find(|edge| edge.id == id))
+fn page_limit(page: &PageRequest) -> usize {
+    (page.limit as usize).clamp(1, PAGE_MAX)
 }
 
-/// 将选集 + 依赖闭包裁剪为可提交子提案；未知 ID / dangling FK 在触碰主库前报错。
-fn narrow_proposal(
-    proposal: &MutationProposal,
-    selection: &ItemSelection,
-    snapshot: &VaultDocument,
-) -> Result<MutationProposal, String> {
-    for id in &selection.node_ids {
-        if proposal_node(proposal, id).is_none() {
-            return Err(format!("selection_unknown:node:{id}"));
-        }
+fn page_offset(page: &PageRequest) -> Result<usize, IpcError> {
+    match page.cursor.as_deref() {
+        None => Ok(0),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| IpcError::invalid_argument("分页游标必须是十进制偏移量")),
     }
-    for id in &selection.edge_ids {
-        if proposal_edge(proposal, id).is_none() {
-            return Err(format!("selection_unknown:edge:{id}"));
-        }
+}
+
+fn revision_of(entity: &Entity) -> String {
+    format!("rev_{}", entity.updated_at)
+}
+
+// ---------------------------------------------------------------------------
+// 行映射与读取
+// ---------------------------------------------------------------------------
+
+fn map_proposal(row: &Row<'_>) -> rusqlite::Result<StagingProposal> {
+    Ok(StagingProposal {
+        id: row.get(0)?,
+        source: parse_enum(row.get(1)?, 1)?,
+        actor: parse_enum(row.get(2)?, 2)?,
+        target_entity_id: row.get(3)?,
+        expected_target_revision: row.get(4)?,
+        action: parse_enum(row.get(5)?, 5)?,
+        payload: parse_json(row.get(6)?, 6)?,
+        diff_summary: parse_json(row.get(7)?, 7)?,
+        status: parse_enum(row.get(8)?, 8)?,
+        created_at: row.get(9)?,
+        resolved_at: row.get(10)?,
+        resolved_by: row.get(11)?,
+    })
+}
+
+fn load_proposal(conn: &Connection, id: &str) -> Result<Option<StagingProposal>, IpcError> {
+    conn.query_row(
+        &format!("SELECT {PROPOSAL_COLUMNS} FROM staging_proposals WHERE id = ?1;"),
+        params![id],
+        map_proposal,
+    )
+    .optional()
+    .map_err(|err| IpcError::storage(err.to_string()))
+}
+
+fn group_ids_for(conn: &Connection, entity_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT group_id FROM entity_groups WHERE entity_id = ?1 ORDER BY group_id;")?;
+    let rows = stmt.query_map(params![entity_id], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+fn map_entity(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Entity> {
+    let id: String = row.get(0)?;
+    let entity_type: EntityType = parse_enum(row.get(1)?, 1)?;
+    let status: RiskStatus = parse_enum(row.get(4)?, 4)?;
+    let group_ids = group_ids_for(conn, &id)?;
+    Ok(Entity {
+        id,
+        entity_type,
+        display_name: row.get(2)?,
+        region_code: row.get(3)?,
+        group_ids,
+        status,
+        risk_propagation: parse_json(row.get(6)?, 6)?,
+        tags: parse_json(row.get(7)?, 7)?,
+        attributes: parse_json(row.get(5)?, 5)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        archived_at: row.get(10)?,
+    })
+}
+
+fn load_entity(conn: &Connection, id: &str) -> Result<Option<Entity>, IpcError> {
+    conn.query_row(
+        "SELECT id, entity_type, display_name, region_code, status, attributes_json, risk_json, \
+         tags_json, created_at, updated_at, archived_at FROM entities WHERE id = ?1;",
+        params![id],
+        |row| map_entity(conn, row),
+    )
+    .optional()
+    .map_err(|err| IpcError::storage(err.to_string()))
+}
+
+fn load_edge(conn: &Connection, id: &str) -> Result<Option<Edge>, IpcError> {
+    conn.query_row(
+        "SELECT id, from_entity_id, to_entity_id, relation, group_id, first_seen_at, last_seen_at, \
+         metadata_json, risk_json, created_at FROM edges WHERE id = ?1;",
+        params![id],
+        |row| {
+            let relation: EdgeRelation = parse_enum(row.get(3)?, 3)?;
+            let metadata_json: String = row.get(7)?;
+            let metadata = if metadata_json.trim().is_empty() || metadata_json.trim() == "{}" {
+                None
+            } else {
+                Some(parse_json::<EdgeMetadata>(metadata_json, 7)?)
+            };
+            Ok(Edge {
+                id: row.get(0)?,
+                from_entity_id: row.get(1)?,
+                to_entity_id: row.get(2)?,
+                relation,
+                group_id: row.get(4)?,
+                first_seen_at: row.get(5)?,
+                last_seen_at: row.get(6)?,
+                metadata,
+                risk_propagation: parse_json(row.get(8)?, 8)?,
+                created_at: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| IpcError::storage(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 列表
+// ---------------------------------------------------------------------------
+
+pub fn list_staging_proposals(
+    db: &SqlCipherDb,
+    query: &ListStagingQuery,
+) -> Result<Page<StagingProposal>, IpcError> {
+    let conn = db.conn();
+    let mut where_parts: Vec<&str> = Vec::new();
+    let mut filters: Vec<SqlValue> = Vec::new();
+    if let Some(status) = &query.status {
+        where_parts.push("status = ?");
+        filters.push(SqlValue::Text(enum_key(status)?));
     }
-
-    let mut selected_nodes: HashSet<String> = selection.node_ids.iter().cloned().collect();
-    for edge_id in &selection.edge_ids {
-        let edge = proposal_edge(proposal, edge_id)
-            .expect("edge id validated as part of this proposal above");
-        for reference in std::iter::once(&edge.source_hub_id)
-            .chain(std::iter::once(&edge.platform_id))
-            .chain(edge.linked_asset_ids.iter())
-        {
-            if proposal_node(proposal, reference.as_str()).is_some() {
-                selected_nodes.insert(reference.to_string());
-            }
-        }
+    if let Some(source) = &query.source {
+        where_parts.push("source = ?");
+        filters.push(SqlValue::Text(enum_key(source)?));
     }
+    if let Some(target) = &query.target_entity_id {
+        validate_id(target, "target_entity_id")?;
+        where_parts.push("target_entity_id = ?");
+        filters.push(SqlValue::Text(target.clone()));
+    }
+    let where_sql = if where_parts.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        where_parts.join(" AND ")
+    };
+    let limit = page_limit(&query.page);
+    let offset = page_offset(&query.page)?;
 
-    let mut narrowed = proposal.clone();
-    narrowed.add_nodes.clear();
-    narrowed.update_nodes.clear();
-    narrowed.add_edges.clear();
-    narrowed.update_edges.clear();
-    narrowed.add_nodes.extend(
-        proposal
-            .add_nodes
-            .iter()
-            .filter(|node| selected_nodes.contains(&node.id))
-            .cloned(),
-    );
-    narrowed.update_nodes.extend(
-        proposal
-            .update_nodes
-            .iter()
-            .filter(|node| selected_nodes.contains(&node.id))
-            .cloned(),
-    );
-    narrowed.add_edges.extend(
-        proposal
-            .add_edges
-            .iter()
-            .filter(|edge| selection.edge_ids.contains(&edge.id))
-            .cloned(),
-    );
-    narrowed.update_edges.extend(
-        proposal
-            .update_edges
-            .iter()
-            .filter(|edge| selection.edge_ids.contains(&edge.id))
-            .cloned(),
-    );
+    let count_sql = format!("SELECT COUNT(*) FROM staging_proposals WHERE {where_sql};");
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(filters.iter()), |row| {
+            row.get(0)
+        })
+        .map_err(|err| IpcError::storage(err.to_string()))?;
 
-    let narrowed_node_ids: HashSet<&str> = narrowed
-        .add_nodes
-        .iter()
-        .chain(narrowed.update_nodes.iter())
-        .map(|node| node.id.as_str())
-        .collect();
-    let main_node_ids: HashSet<&str> = snapshot.nodes.iter().map(|node| node.id.as_str()).collect();
-    for edge in narrowed
-        .add_edges
-        .iter()
-        .chain(narrowed.update_edges.iter())
+    let list_sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM staging_proposals WHERE {where_sql} \
+         ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?;"
+    );
+    let mut list_params = filters;
+    list_params.push(SqlValue::Integer((limit + 1) as i64));
+    list_params.push(SqlValue::Integer(offset as i64));
+    let mut stmt = conn
+        .prepare(&list_sql)
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let rows = stmt
+        .query_map(params_from_iter(list_params.iter()), map_proposal)
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|err| IpcError::storage(err.to_string()))?);
+    }
+    let has_more = items.len() > limit;
+    if has_more {
+        items.truncate(limit);
+    }
+    Ok(Page {
+        items,
+        next_cursor: has_more.then(|| (offset + limit).to_string()),
+        total: total.max(0) as u64,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 创建提案
+// ---------------------------------------------------------------------------
+
+fn validate_payload(payload: &StagingPayload) -> Result<(), IpcError> {
+    let total = payload.entity_items.len() + payload.edge_items.len();
+    if total == 0 {
+        return Err(IpcError::invalid_argument(
+            "entity_items 与 edge_items 至少需要 1 项",
+        ));
+    }
+    if payload
+        .note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > 1024)
     {
-        for reference in std::iter::once(&edge.source_hub_id)
-            .chain(std::iter::once(&edge.platform_id))
-            .chain(edge.linked_asset_ids.iter())
+        return Err(IpcError::invalid_argument("payload.note 不得超过 1024 个字符"));
+    }
+    let mut seen = HashSet::new();
+    for item in &payload.entity_items {
+        validate_id(&item.item_id, "entity item_id")?;
+        if !seen.insert(item.item_id.clone()) {
+            return Err(IpcError::invalid_argument(format!(
+                "item_id 重复: {}",
+                item.item_id
+            )));
+        }
+        if item.action == StagingAction::Create && item.attributes.is_none() {
+            return Err(IpcError::invalid_argument(format!(
+                "create 项 {} 必须提供 attributes",
+                item.item_id
+            )));
+        }
+        if item.action != StagingAction::Create
+            && item.target_entity_id.as_deref().is_some_and(|id| id.trim().is_empty())
         {
-            if !narrowed_node_ids.contains(reference.as_str())
-                && !main_node_ids.contains(reference.as_str())
-            {
-                return Err(format!(
-                    "selection_dangling_ref:edge:{}:{reference}",
-                    edge.id
+            return Err(IpcError::invalid_argument("target_entity_id 不得为空"));
+        }
+        if let Some(target) = &item.target_entity_id {
+            validate_id(target, "entity target_entity_id")?;
+        }
+        if item.action != StagingAction::Create
+            && item.target_entity_id.is_some()
+            && item.expected_target_revision.is_none()
+        {
+            return Err(IpcError::invalid_argument(format!(
+                "非 create 项 {} 必须提供 expected_target_revision",
+                item.item_id
+            )));
+        }
+        if let Some(revision) = &item.expected_target_revision {
+            let revision = revision.trim();
+            if revision.is_empty() || revision.chars().count() > 128 {
+                return Err(IpcError::invalid_argument(format!(
+                    "项 {} 的 expected_target_revision 必须为 1..=128 个字符",
+                    item.item_id
+                )));
+            }
+        }
+        if item
+            .display_name
+            .as_ref()
+            .is_some_and(|name| name.chars().count() > 256)
+        {
+            return Err(IpcError::invalid_argument(format!(
+                "项 {} 的 display_name 不得超过 256 个字符",
+                item.item_id
+            )));
+        }
+        let mut tags = HashSet::new();
+        for tag in &item.tags {
+            if tag.chars().count() > 64 || !tags.insert(tag.clone()) {
+                return Err(IpcError::invalid_argument(format!(
+                    "项 {} 的 tags 必须唯一且不超过 64 个字符",
+                    item.item_id
+                )));
+            }
+        }
+        for group_id in &item.group_ids {
+            validate_id(group_id, "group_id")?;
+        }
+        for patch in &item.field_patches {
+            match patch.op {
+                StagingFieldPatchOp::Set if patch.value.is_none() => {
+                    return Err(IpcError::invalid_argument("set 补丁必须携带 value"))
+                }
+                StagingFieldPatchOp::Clear if patch.value.is_some() => {
+                    return Err(IpcError::invalid_argument("clear 补丁不得携带 value"))
+                }
+                _ => {}
+            }
+            if let Some(MetadataPatchValue::Text(text)) = &patch.value {
+                if text.chars().count() > 2048 {
+                    return Err(IpcError::invalid_argument(
+                        "字段补丁文本不得超过 2048 个字符",
+                    ));
+                }
+            }
+        }
+        for slot in &item.cold_blob_refs {
+            if slot.secret_ref.is_some() == slot.cold_blob_ref.is_some() {
+                return Err(IpcError::invalid_argument(
+                    "cold_blob_refs 单项必须且只能提供 secret_ref 或 cold_blob_ref",
                 ));
             }
         }
     }
-
-    Ok(narrowed)
-}
-
-fn commit(
-    store: &mut GraphStore,
-    storage: &dyn VaultStorage,
-    proposal: &MutationProposal,
-    snapshot: &VaultDocument,
-) -> Result<(), String> {
-    for node in &proposal.add_nodes {
-        store.upsert_node(node.clone())?;
-    }
-    for node in &proposal.update_nodes {
-        merge_node(store, node, snapshot)?;
-    }
-    for edge in &proposal.add_edges {
-        store.upsert_edge(edge.clone())?;
-    }
-    for edge in &proposal.update_edges {
-        merge_edge(store, edge, snapshot)?;
-    }
-
-    let mut doc = store.to_doc();
-    doc.meta.updated_at = unix_millis();
-    storage.save(&doc)?;
-    // `GraphStore` 未暴露 meta setter，重建一次以固化写入时间戳（索引重建幂等）。
-    *store = GraphStore::from_doc(doc);
-    Ok(())
-}
-
-/// 更新节点：保留主库已有 attrs 与更严重的状态，再整条覆盖。
-fn merge_node(
-    store: &mut GraphStore,
-    incoming: &VaultNode,
-    snapshot: &VaultDocument,
-) -> Result<(), String> {
-    let mut node = incoming.clone();
-    if let Some(existing) = snapshot.nodes.iter().find(|item| item.id == incoming.id) {
-        for (key, value) in &existing.attrs {
-            node.attrs
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
+    for item in &payload.edge_items {
+        validate_id(&item.item_id, "edge item_id")?;
+        if !seen.insert(item.item_id.clone()) {
+            return Err(IpcError::invalid_argument(format!(
+                "item_id 重复: {}",
+                item.item_id
+            )));
         }
-        node.status = existing.status.keep_worst(node.status);
-    }
-    store.upsert_node(node)?;
-    Ok(())
-}
-
-/// 更新边：合并资产引用（去重）并保留更严重状态。
-fn merge_edge(
-    store: &mut GraphStore,
-    incoming: &VaultEdge,
-    snapshot: &VaultDocument,
-) -> Result<(), String> {
-    let mut edge = incoming.clone();
-    if let Some(existing) = snapshot.edges.iter().find(|item| item.id == incoming.id) {
-        edge.status = existing.status.keep_worst(edge.status);
-        for asset in &existing.linked_asset_ids {
-            if !edge.linked_asset_ids.iter().any(|item| item == asset) {
-                edge.linked_asset_ids.push(asset.clone());
+        validate_id(&item.from_entity_id, "from_entity_id")?;
+        validate_id(&item.to_entity_id, "to_entity_id")?;
+        if item.from_entity_id == item.to_entity_id {
+            return Err(IpcError::invalid_argument("边两端不得为同一实体"));
+        }
+        if let Some(target) = &item.target_edge_id {
+            validate_id(target, "target_edge_id")?;
+        }
+        if item.action != StagingAction::Create && item.target_edge_id.is_none() {
+            return Err(IpcError::invalid_argument(format!(
+                "非 create 边项 {} 必须提供 target_edge_id",
+                item.item_id
+            )));
+        }
+        if let Some(group_id) = &item.group_id {
+            validate_id(group_id, "edge group_id")?;
+        }
+        if let Some(metadata) = &item.metadata {
+            if metadata.weight.is_some_and(|weight| !(0.0..=1.0).contains(&weight)) {
+                return Err(IpcError::invalid_argument(format!(
+                    "边项 {} 的 metadata.weight 必须在 0..=1 之间",
+                    item.item_id
+                )));
             }
         }
-        if edge.account_meta.notes.is_none() {
-            edge.account_meta.notes = existing.account_meta.notes.clone();
-        }
     }
-    store.upsert_edge(edge)?;
     Ok(())
 }
 
-fn unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
+fn generate_diff_summary(payload: &StagingPayload) -> StagingDiffSummary {
+    let mut entity_creates = 0_u32;
+    let mut entity_updates = 0_u32;
+    let mut entity_merges = 0_u32;
+    let mut entity_archives = 0_u32;
+    let mut changed_fields = BTreeSet::new();
+    let mut cold_blob_pointer_count = 0_u32;
+    for item in &payload.entity_items {
+        match item.action {
+            StagingAction::Create => entity_creates += 1,
+            StagingAction::Update => entity_updates += 1,
+            StagingAction::Merge => entity_merges += 1,
+            StagingAction::Archive => entity_archives += 1,
+        }
+        for patch in &item.field_patches {
+            if let Ok(Value::String(path)) = serde_json::to_value(&patch.field_path) {
+                changed_fields.insert(path);
+            }
+        }
+        cold_blob_pointer_count += item.cold_blob_refs.len() as u32;
+    }
+    let total_items = (payload.entity_items.len() + payload.edge_items.len()) as u32;
+    StagingDiffSummary {
+        total_items,
+        entity_creates: Some(entity_creates),
+        entity_updates: Some(entity_updates),
+        entity_merges: Some(entity_merges),
+        entity_archives: Some(entity_archives),
+        edge_changes: Some(payload.edge_items.len() as u32),
+        changed_fields: changed_fields.into_iter().collect(),
+        cold_blob_pointer_count: Some(cold_blob_pointer_count),
+        summary_text: Some(format!(
+            "{total_items} 项待审变更（实体 {} / 边 {}）",
+            payload.entity_items.len(),
+            payload.edge_items.len()
+        )),
+        warnings: Vec::new(),
+    }
+}
+
+pub fn create_staging_proposal(
+    db: &SqlCipherDb,
+    request: &CreateStagingProposalRequest,
+) -> Result<StagingProposal, IpcError> {
+    validate_payload(&request.payload)?;
+    let expected_target_revision = request
+        .expected_target_revision
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string);
+    if let Some(revision) = &expected_target_revision {
+        if revision.is_empty() || revision.chars().count() > 128 {
+            return Err(IpcError::invalid_argument(
+                "expected_target_revision 必须为 1..=128 个字符",
+            ));
+        }
+    }
+    if request.action != StagingAction::Create && request.target_entity_id.is_some() {
+        if expected_target_revision.is_none() {
+            return Err(IpcError::invalid_argument(
+                "非 create 提案指定 target_entity_id 时必须提供 expected_target_revision",
+            ));
+        }
+    }
+    if let Some(target) = &request.target_entity_id {
+        validate_id(target, "target_entity_id")?;
+        let entity = load_entity(db.conn(), target)?
+            .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+        if let Some(expected) = &expected_target_revision {
+            if revision_of(&entity) != *expected {
+                return Err(IpcError::conflict(
+                    "目标实体版本与 expected_target_revision 不一致",
+                ));
+            }
+        }
+    }
+    let diff_summary = match &request.diff_summary {
+        Some(summary) => {
+            if summary.total_items as usize != request.payload.entity_items.len()
+                + request.payload.edge_items.len()
+            {
+                return Err(IpcError::invalid_argument(
+                    "diff_summary.total_items 与实际条目数不一致",
+                ));
+            }
+            summary.clone()
+        }
+        None => generate_diff_summary(&request.payload),
+    };
+
+    let id = new_id("stage")?;
+    let created_at = now_millis();
+    let payload_json = to_json(&request.payload)?;
+    let diff_json = to_json(&diff_summary)?;
+    db.conn()
+        .execute(
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, \
+             expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
+             resolved_at, resolved_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, NULL);",
+            params![
+                id,
+                enum_key(&request.source)?,
+                enum_key(&request.actor)?,
+                request.target_entity_id,
+                expected_target_revision,
+                enum_key(&request.action)?,
+                payload_json,
+                diff_json,
+                created_at,
+            ],
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+
+    load_proposal(db.conn(), &id)?
+        .ok_or_else(|| IpcError::storage("暂存提案写入后回读失败"))
+}
+
+// ---------------------------------------------------------------------------
+// 审批合库
+// ---------------------------------------------------------------------------
+
+fn selection_non_empty(selection: Option<&StagingSelection>) -> bool {
+    selection.is_some_and(|selection| {
+        !selection.entity_item_ids.is_empty() || !selection.edge_item_ids.is_empty()
+    })
+}
+
+fn selected_ids(
+    proposal: &StagingProposal,
+    selection: Option<&StagingSelection>,
+) -> Result<(HashSet<String>, HashSet<String>), IpcError> {
+    let entity_ids: HashSet<String> = proposal
+        .payload
+        .entity_items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect();
+    let edge_ids: HashSet<String> = proposal
+        .payload
+        .edge_items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect();
+
+    match selection {
+        None => Ok((entity_ids, edge_ids)),
+        Some(selection) => {
+            if selection.entity_item_ids.is_empty() && selection.edge_item_ids.is_empty() {
+                return Err(IpcError::invalid_argument("selection 不得为全空"));
+            }
+            let mut selected_entities = HashSet::new();
+            for id in &selection.entity_item_ids {
+                if !entity_ids.contains(id) {
+                    return Err(IpcError::invalid_argument(format!(
+                        "selection 含未知实体条目: {id}"
+                    )));
+                }
+                if !selected_entities.insert(id.clone()) {
+                    return Err(IpcError::invalid_argument(format!(
+                        "selection 实体条目重复: {id}"
+                    )));
+                }
+            }
+            let mut selected_edges = HashSet::new();
+            for id in &selection.edge_item_ids {
+                if !edge_ids.contains(id) {
+                    return Err(IpcError::invalid_argument(format!(
+                        "selection 含未知边条目: {id}"
+                    )));
+                }
+                if !selected_edges.insert(id.clone()) {
+                    return Err(IpcError::invalid_argument(format!(
+                        "selection 边条目重复: {id}"
+                    )));
+                }
+            }
+            Ok((selected_entities, selected_edges))
+        }
+    }
+}
+
+fn default_display_name(entity_type: &EntityType, attributes: &EntityAttributes) -> String {
+    let name = match attributes {
+        EntityAttributes::Identity(identity) => identity
+            .chinese_name
+            .clone()
+            .or_else(|| identity.first_name.clone())
+            .unwrap_or_else(|| "身份".to_string()),
+        EntityAttributes::Address(address) => address
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("{} {}", address.country_code, address.postal_code)),
+        EntityAttributes::Card(card) => card
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("卡尾号 {}", card.last4)),
+        EntityAttributes::Phone(phone) => phone
+            .number_formatted
+            .clone()
+            .unwrap_or_else(|| format!("{}{}", phone.country_code, phone.number_digits)),
+        EntityAttributes::Email(email) => email.address.clone(),
+        EntityAttributes::ProxyNode(proxy) => proxy.name.clone(),
+        EntityAttributes::BrowserContainer(container) => container.label.clone(),
+        EntityAttributes::PlatformAccount(platform) => platform.platform_name.clone(),
+        EntityAttributes::CloudAccount(cloud) => cloud.console_url.clone(),
+        EntityAttributes::SshKey(ssh) => format!("SSH {}", ssh.fingerprint),
+    };
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        format!("{entity_type:?}")
+    } else {
+        name
+    }
+}
+
+fn ensure_group_row(conn: &Connection, group_id: &str, now: i64) -> Result<(), IpcError> {
+    validate_id(group_id, "group_id")?;
+    conn.execute(
+        "INSERT OR IGNORE INTO groups (id, name, cross_group_isolation, sort_order, created_at, updated_at) \
+         VALUES (?1, ?1, 0, 0, ?2, ?2);",
+        params![group_id, now],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
+fn normalize_group_ids(
+    conn: &Connection,
+    group_ids: &mut Vec<String>,
+    now: i64,
+) -> Result<(), IpcError> {
+    let mut seen = BTreeSet::new();
+    group_ids.retain(|id| seen.insert(id.clone()));
+    for group_id in group_ids.iter() {
+        ensure_group_row(conn, group_id, now)?;
+    }
+    Ok(())
+}
+
+fn replace_entity_groups(
+    conn: &Connection,
+    entity_id: &str,
+    group_ids: &[String],
+) -> Result<(), IpcError> {
+    conn.execute(
+        "DELETE FROM entity_groups WHERE entity_id = ?1;",
+        params![entity_id],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    for group_id in group_ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO entity_groups (entity_id, group_id) VALUES (?1, ?2);",
+            params![entity_id, group_id],
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn write_entity_row(conn: &Connection, entity: &Entity) -> Result<(), IpcError> {
+    conn.execute(
+        "INSERT INTO entities (id, entity_type, display_name, region_code, status, attributes_json, \
+         risk_json, tags_json, created_at, updated_at, archived_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(id) DO UPDATE SET entity_type = excluded.entity_type, \
+             display_name = excluded.display_name, region_code = excluded.region_code, \
+             status = excluded.status, attributes_json = excluded.attributes_json, \
+             risk_json = excluded.risk_json, tags_json = excluded.tags_json, \
+             created_at = excluded.created_at, updated_at = excluded.updated_at, \
+             archived_at = excluded.archived_at;",
+        params![
+            entity.id,
+            enum_key(&entity.entity_type)?,
+            entity.display_name,
+            entity.region_code,
+            enum_key(&entity.status)?,
+            to_json(&entity.attributes)?,
+            to_json(&entity.risk_propagation)?,
+            to_json(&entity.tags)?,
+            entity.created_at,
+            entity.updated_at,
+            entity.archived_at,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
+fn fill_address_fingerprint(attributes: &mut EntityAttributes) {
+    if let EntityAttributes::Address(address) = attributes {
+        let parts = [
+            address.country_code.as_str(),
+            address.region_code.as_deref().unwrap_or(""),
+            address.admin_area.as_deref().unwrap_or(""),
+            address.city.as_deref().unwrap_or(""),
+            address.line1.as_deref().unwrap_or(""),
+            address.line2.as_deref().unwrap_or(""),
+            address.postal_code.as_str(),
+        ];
+        let composed = parts
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (algo, _normalized, fingerprint) =
+            fingerprint::fingerprint_address(&address.country_code, &composed);
+        address.fingerprint = Some(fingerprint);
+        address.fingerprint_algo = Some(algo);
+    }
+}
+
+fn validate_card_billing(conn: &Connection, attributes: &EntityAttributes) -> Result<(), IpcError> {
+    if let EntityAttributes::Card(CardAttributes {
+        billing_address_id,
+        ..
+    }) = attributes
+    {
+        let billing = load_entity(conn, billing_address_id)?.ok_or_else(|| {
+            IpcError::validation_failed(format!(
+                "billing_address_id 指向的地址不存在: {billing_address_id}"
+            ))
+        })?;
+        if !matches!(billing.attributes, EntityAttributes::Address(_)) {
+            return Err(IpcError::validation_failed(format!(
+                "billing_address_id 必须指向 address 实体: {billing_address_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn json_path(path: &str) -> Vec<&str> {
+    path.split('.').collect()
+}
+
+fn set_json_path(root: &mut Value, path: &str, value: Value) -> Result<(), IpcError> {
+    let segments = json_path(path);
+    let (last, parents) = segments
+        .split_last()
+        .ok_or_else(|| IpcError::invalid_argument("字段路径不得为空"))?;
+    let mut current = root;
+    for segment in parents {
+        if let Ok(index) = segment.parse::<usize>() {
+            let array = current.as_array_mut().ok_or_else(|| {
+                IpcError::validation_failed(format!("字段路径数组下标非法: {path}"))
+            })?;
+            current = array.get_mut(index).ok_or_else(|| {
+                IpcError::validation_failed(format!("字段路径数组下标越界: {path}"))
+            })?;
+        } else {
+            let object = current.as_object_mut().ok_or_else(|| {
+                IpcError::validation_failed(format!("字段路径不可写: {path}"))
+            })?;
+            current = object
+                .entry((*segment).to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+        }
+    }
+    if let Ok(index) = last.parse::<usize>() {
+        let array = current
+            .as_array_mut()
+            .ok_or_else(|| IpcError::validation_failed(format!("字段路径数组下标非法: {path}")))?;
+        let slot = array.get_mut(index).ok_or_else(|| {
+            IpcError::validation_failed(format!("字段路径数组下标越界: {path}"))
+        })?;
+        *slot = value;
+        return Ok(());
+    }
+    let object = current
+        .as_object_mut()
+        .ok_or_else(|| IpcError::validation_failed(format!("字段路径不可写: {path}")))?;
+    object.insert((*last).to_string(), value);
+    Ok(())
+}
+
+fn clear_json_path(root: &mut Value, path: &str) {
+    let segments = json_path(path);
+    let Some((last, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut current = root;
+    for segment in parents {
+        if let Ok(index) = segment.parse::<usize>() {
+            let Some(array) = current.as_array_mut() else {
+                return;
+            };
+            let Some(child) = array.get_mut(index) else {
+                return;
+            };
+            current = child;
+        } else {
+            let Some(object) = current.as_object_mut() else {
+                return;
+            };
+            let Some(child) = object.get_mut(*segment) else {
+                return;
+            };
+            current = child;
+        }
+    }
+    if let Ok(index) = last.parse::<usize>() {
+        if let Some(array) = current.as_array_mut() {
+            if index < array.len() {
+                array.remove(index);
+            }
+        }
+        return;
+    }
+    if let Some(object) = current.as_object_mut() {
+        object.remove(*last);
+    }
+}
+
+fn patch_value(patch: &StagingFieldPatch) -> Result<Value, IpcError> {
+    match (&patch.op, &patch.value) {
+        (StagingFieldPatchOp::Clear, None) => Ok(Value::Null),
+        (StagingFieldPatchOp::Clear, Some(_)) => Err(IpcError::invalid_argument(
+            "clear 补丁不得携带 value",
+        )),
+        (StagingFieldPatchOp::Set, None) => Err(IpcError::invalid_argument(
+            "set 补丁必须携带 value",
+        )),
+        (StagingFieldPatchOp::Set, Some(MetadataPatchValue::Bool(value))) => {
+            Ok(Value::Bool(*value))
+        }
+        (StagingFieldPatchOp::Set, Some(MetadataPatchValue::Integer(value))) => {
+            Ok(Value::Number((*value).into()))
+        }
+        (StagingFieldPatchOp::Set, Some(MetadataPatchValue::Text(value))) => {
+            Ok(Value::String(value.clone()))
+        }
+    }
+}
+
+fn apply_field_patch(
+    entity_value: &mut Value,
+    patch: &StagingFieldPatch,
+) -> Result<(), IpcError> {
+    let path = match serde_json::to_value(&patch.field_path) {
+        Ok(Value::String(path)) => path,
+        _ => return Err(IpcError::invalid_argument("字段补丁路径非法")),
+    };
+    if patch.op == StagingFieldPatchOp::Clear {
+        clear_json_path(entity_value, &path);
+        return Ok(());
+    }
+    let mut value = patch_value(patch)?;
+    if matches!(path.as_str(), "tags" | "group_ids") {
+        let text = value
+            .as_str()
+            .ok_or_else(|| IpcError::invalid_argument(format!("{path} 必须是逗号分隔文本")))?;
+        let array = text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| Value::String(item.to_string()))
+            .collect();
+        value = Value::Array(array);
+    }
+    set_json_path(entity_value, &path, value)
+}
+
+fn pointer_path(field: ColdBlobPointerField) -> Result<(&'static str, bool), IpcError> {
+    let path = match field {
+        ColdBlobPointerField::PanRef => ("attributes.pan_ref", false),
+        ColdBlobPointerField::CvvRef => ("attributes.cvv_ref", false),
+        ColdBlobPointerField::PasswordRef => ("attributes.password_ref", false),
+        ColdBlobPointerField::TotpSecretRef => ("attributes.totp_secret_ref", false),
+        ColdBlobPointerField::BackupCodesRef => ("attributes.backup_codes_ref", false),
+        ColdBlobPointerField::SessionStateRef => ("attributes.session_state_ref", false),
+        ColdBlobPointerField::PrivateKeyRef => ("attributes.private_key_ref", false),
+        ColdBlobPointerField::RootCredentialRef => ("attributes.root_credential_ref", false),
+        ColdBlobPointerField::IamCredentialRef => ("attributes.iam_credential_refs", true),
+        ColdBlobPointerField::MfaRecoveryRef => ("attributes.mfa_recovery_refs", true),
+        ColdBlobPointerField::ApiExportRef => ("attributes.api_export_ref", false),
+        ColdBlobPointerField::MailCredentialRef => ("attributes.mail_channel.credential_ref", false),
+        ColdBlobPointerField::ProxyUsernameRef => ("attributes.username_ref", false),
+        ColdBlobPointerField::ProxyPasswordRef => ("attributes.password_ref", false),
+        ColdBlobPointerField::ProxyFullUriRef => ("attributes.full_uri_ref", false),
+        ColdBlobPointerField::IdentityScanRef => ("attributes.documents.0.scan_ref", false),
+        ColdBlobPointerField::SecurityAnswerRef => {
+            ("attributes.security_questions.0.answer_ref", false)
+        }
+        ColdBlobPointerField::VerificationCodeRef
+        | ColdBlobPointerField::RawEmlRef
+        | ColdBlobPointerField::BodyTextRef
+        | ColdBlobPointerField::AttachmentContentRef => {
+            return Err(IpcError::invalid_argument(
+                "邮件正文/验证码冷块指针不得写入实体属性提案",
+            ))
+        }
+    };
+    Ok(path)
+}
+
+fn pointer_value(slot: &StagingColdBlobSlot) -> Result<Value, IpcError> {
+    match (&slot.secret_ref, &slot.cold_blob_ref) {
+        (Some(secret), None) => {
+            serde_json::to_value(secret).map_err(|err| IpcError::storage(err.to_string()))
+        }
+        (None, Some(blob)) => {
+            serde_json::to_value(blob).map_err(|err| IpcError::storage(err.to_string()))
+        }
+        (Some(_), Some(_)) => Err(IpcError::invalid_argument(
+            "cold_blob_refs 单项不得同时提供 secret_ref 与 cold_blob_ref",
+        )),
+        (None, None) => Err(IpcError::invalid_argument(
+            "cold_blob_refs 单项必须提供 secret_ref 或 cold_blob_ref",
+        )),
+    }
+}
+
+fn apply_pointer_slot(
+    entity_value: &mut Value,
+    slot: &StagingColdBlobSlot,
+) -> Result<(), IpcError> {
+    let (path, append) = pointer_path(slot.pointer_field)?;
+    let value = pointer_value(slot)?;
+    if append {
+        let attributes = entity_value
+            .get_mut("attributes")
+            .ok_or_else(|| IpcError::validation_failed("实体 attributes 缺失"))?;
+        let object = attributes
+            .as_object_mut()
+            .ok_or_else(|| IpcError::validation_failed("实体 attributes 必须是对象"))?;
+        let field = path.trim_start_matches("attributes.");
+        let array = object
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let array = array
+            .as_array_mut()
+            .ok_or_else(|| IpcError::validation_failed(format!("{field} 必须是数组")))?;
+        array.push(value);
+        return Ok(());
+    }
+    if matches!(slot.pointer_field, ColdBlobPointerField::IdentityScanRef)
+        && !has_non_empty_array(entity_value, "attributes.documents")
+    {
+        return Err(IpcError::validation_failed(
+            "identity_scan_ref 需要先提供 documents 条目",
+        ));
+    }
+    if matches!(slot.pointer_field, ColdBlobPointerField::SecurityAnswerRef)
+        && !has_non_empty_array(entity_value, "attributes.security_questions")
+    {
+        return Err(IpcError::validation_failed(
+            "security_answer_ref 需要先提供 security_questions 条目",
+        ));
+    }
+    if matches!(slot.pointer_field, ColdBlobPointerField::MailCredentialRef)
+        && entity_value
+            .pointer("/attributes/mail_channel")
+            .is_none()
+    {
+        return Err(IpcError::validation_failed(
+            "mail_credential_ref 需要先提供 attributes.mail_channel",
+        ));
+    }
+    set_json_path(entity_value, path, value)
+}
+
+fn has_non_empty_array(root: &Value, pointer: &str) -> bool {
+    root.pointer(pointer)
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+}
+
+fn apply_entity_patches(
+    entity: &mut Entity,
+    item: &StagingEntityItem,
+) -> Result<(), IpcError> {
+    let mut value = serde_json::to_value(&*entity)
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    for patch in &item.field_patches {
+        apply_field_patch(&mut value, patch)?;
+    }
+    for slot in &item.cold_blob_refs {
+        apply_pointer_slot(&mut value, slot)?;
+    }
+    let updated: Entity = serde_json::from_value(value).map_err(|err| {
+        IpcError::validation_failed(format!("提案字段补丁与实体契约不兼容: {err}"))
+    })?;
+    *entity = updated;
+    Ok(())
+}
+
+fn is_sensitive_attribute(key: &str) -> bool {
+    let lowered = key.to_lowercase();
+    lowered.contains("password")
+        || lowered.contains("secret")
+        || lowered.contains("credential")
+        || lowered.contains("token")
+        || lowered.ends_with("_ref")
+        || lowered.ends_with("_refs")
+        || matches!(
+            lowered.as_str(),
+            "pan_ref"
+                | "cvv_ref"
+                | "private_key_ref"
+                | "session_state_ref"
+                | "backup_codes_ref"
+                | "documents"
+                | "security_questions"
+                | "mail_channel"
+        )
+}
+
+fn extract_cold_ref(value: &Value) -> Option<ColdBlobRef> {
+    let object = value.as_object()?;
+    if let (Some(blob_id), Some(byte_len), Some(created_at)) = (
+        object.get("blob_id").and_then(Value::as_str),
+        object.get("byte_len").and_then(Value::as_u64),
+        object.get("created_at").and_then(Value::as_i64),
+    ) {
+        return Some(ColdBlobRef {
+            blob_id: blob_id.to_string(),
+            byte_len,
+            mime: object
+                .get("mime")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            created_at,
+        });
+    }
+    if let Some(blob_id) = object.get("cold_blob_id").and_then(Value::as_str) {
+        return Some(ColdBlobRef {
+            blob_id: blob_id.to_string(),
+            byte_len: 0,
+            mime: None,
+            created_at: 0,
+        });
+    }
+    None
+}
+
+fn masked_value(value: Option<&Value>, sensitive: bool) -> Option<String> {
+    let value = value?;
+    if sensitive {
+        return Some(MASK.to_string());
+    }
+    let rendered = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    Some(rendered.chars().take(256).collect())
+}
+
+fn history_entries(
+    old: &Entity,
+    new: &Entity,
+    actor: &Actor,
+    batch_id: &str,
+    note: Option<String>,
+    now: i64,
+) -> Result<Vec<FieldHistoryEntry>, IpcError> {
+    let mut entries = Vec::new();
+    let mut push = |field_path: String,
+                    old_masked: Option<String>,
+                    new_masked: Option<String>,
+                    old_ref: Option<ColdBlobRef>,
+                    new_ref: Option<ColdBlobRef>| {
+        entries.push(FieldHistoryEntry {
+            id: String::new(),
+            entity_id: new.id.clone(),
+            field_path,
+            old_value_masked: old_masked,
+            new_value_masked: new_masked,
+            old_value_ref: old_ref,
+            new_value_ref: new_ref,
+            change_source: ChangeSource::AiProposal,
+            actor: actor.clone(),
+            changed_at: now,
+            batch_id: Some(batch_id.to_string()),
+            restored_from_id: None,
+            note: note.clone(),
+        });
+    };
+
+    if old.display_name != new.display_name {
+        push(
+            "display_name".to_string(),
+            Some(old.display_name.chars().take(256).collect()),
+            Some(new.display_name.chars().take(256).collect()),
+            None,
+            None,
+        );
+    }
+    if old.region_code != new.region_code {
+        push(
+            "region_code".to_string(),
+            old.region_code.clone(),
+            new.region_code.clone(),
+            None,
+            None,
+        );
+    }
+    if old.status != new.status {
+        push(
+            "status".to_string(),
+            Some(enum_key(&old.status)?),
+            Some(enum_key(&new.status)?),
+            None,
+            None,
+        );
+    }
+    if old.tags != new.tags {
+        push(
+            "tags".to_string(),
+            masked_value(Some(&Value::Array(old.tags.iter().cloned().map(Value::String).collect())), false),
+            masked_value(Some(&Value::Array(new.tags.iter().cloned().map(Value::String).collect())), false),
+            None,
+            None,
+        );
+    }
+    if old.group_ids != new.group_ids {
+        push(
+            "group_ids".to_string(),
+            masked_value(Some(&Value::Array(old.group_ids.iter().cloned().map(Value::String).collect())), false),
+            masked_value(Some(&Value::Array(new.group_ids.iter().cloned().map(Value::String).collect())), false),
+            None,
+            None,
+        );
+    }
+
+    let old_attrs = serde_json::to_value(&old.attributes)
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let new_attrs = serde_json::to_value(&new.attributes)
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let empty = Map::new();
+    let old_map = old_attrs.as_object().unwrap_or(&empty);
+    let new_map = new_attrs.as_object().unwrap_or(&empty);
+    let mut keys = BTreeSet::new();
+    keys.extend(old_map.keys().cloned());
+    keys.extend(new_map.keys().cloned());
+    for key in keys {
+        if key == "kind" {
+            continue;
+        }
+        let old_value = old_map.get(&key);
+        let new_value = new_map.get(&key);
+        if old_value == new_value {
+            continue;
+        }
+        let sensitive = is_sensitive_attribute(&key);
+        push(
+            format!("attributes.{key}"),
+            masked_value(old_value, sensitive),
+            masked_value(new_value, sensitive),
+            old_value.and_then(extract_cold_ref),
+            new_value.and_then(extract_cold_ref),
+        );
+    }
+
+    for entry in &mut entries {
+        entry.id = new_id("hist")?;
+    }
+    Ok(entries)
+}
+
+fn insert_history_row(conn: &Connection, entry: &FieldHistoryEntry) -> Result<(), IpcError> {
+    conn.execute(
+        "INSERT INTO field_history (id, entity_id, field_path, old_value_masked, new_value_masked, \
+         old_value_ref_json, new_value_ref_json, change_source, actor, changed_at, batch_id, \
+         restored_from_id, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
+        params![
+            entry.id,
+            entry.entity_id,
+            entry.field_path,
+            entry.old_value_masked,
+            entry.new_value_masked,
+            entry.old_value_ref.as_ref().map(to_json).transpose()?,
+            entry.new_value_ref.as_ref().map(to_json).transpose()?,
+            enum_key(&entry.change_source)?,
+            enum_key(&entry.actor)?,
+            entry.changed_at,
+            entry.batch_id,
+            entry.restored_from_id,
+            entry.note,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
+fn normalize_tags(tags: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    tags.retain(|tag| {
+        let tag = tag.trim();
+        !tag.is_empty() && tag.chars().count() <= 64 && seen.insert(tag.to_string())
+    });
+    for tag in tags.iter_mut() {
+        *tag = tag.trim().to_string();
+    }
+}
+
+fn apply_entity_item(
+    conn: &Connection,
+    proposal: &StagingProposal,
+    item: &StagingEntityItem,
+    now: i64,
+    note: Option<&str>,
+) -> Result<String, IpcError> {
+    let mut old_entity: Option<Entity> = None;
+    let mut entity = match item.action {
+        StagingAction::Create => {
+            if let Some(target) = &item.target_entity_id {
+                validate_id(target, "target_entity_id")?;
+                if load_entity(conn, target)?.is_some() {
+                    return Err(IpcError::conflict(format!(
+                        "create 目标实体已存在: {target}"
+                    )));
+                }
+            }
+            let attributes = item
+                .attributes
+                .clone()
+                .ok_or_else(|| IpcError::invalid_argument("create 项必须提供 attributes"))?;
+            if attributes.entity_type() != item.entity_type {
+                return Err(IpcError::validation_failed(format!(
+                    "entity_type {:?} 与 attributes.kind {:?} 不一致",
+                    item.entity_type,
+                    attributes.entity_type()
+                )));
+            }
+            let id = match &item.target_entity_id {
+                Some(target) => target.clone(),
+                None => new_id("ent")?,
+            };
+            let display_name = item
+                .display_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| default_display_name(&item.entity_type, &attributes));
+            Entity {
+                id,
+                entity_type: item.entity_type.clone(),
+                display_name,
+                region_code: item.region_code.clone(),
+                group_ids: item.group_ids.clone(),
+                status: item.status.clone().unwrap_or(RiskStatus::Normal),
+                risk_propagation: Vec::new(),
+                tags: item.tags.clone(),
+                attributes,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            }
+        }
+        StagingAction::Update | StagingAction::Merge | StagingAction::Archive => {
+            let target = item
+                .target_entity_id
+                .as_deref()
+                .or(proposal.target_entity_id.as_deref())
+                .ok_or_else(|| IpcError::invalid_argument("更新/归档项必须提供 target_entity_id"))?;
+            validate_id(target, "target_entity_id")?;
+            let existing = load_entity(conn, target)?
+                .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+            if existing.entity_type != item.entity_type {
+                return Err(IpcError::validation_failed(format!(
+                    "既有实体类型 {:?} 与提案类型 {:?} 不一致",
+                    existing.entity_type, item.entity_type
+                )));
+            }
+            if let Some(expected) = &item.expected_target_revision {
+                if revision_of(&existing) != expected.trim() {
+                    return Err(IpcError::conflict(
+                        "目标实体已被并发修改，提案版本锚点已过期",
+                    ));
+                }
+            }
+            old_entity = Some(existing.clone());
+            if item.action == StagingAction::Archive {
+                Entity {
+                    status: RiskStatus::Archived,
+                    archived_at: Some(now),
+                    updated_at: now,
+                    ..existing
+                }
+            } else {
+                Entity {
+                    entity_type: item.entity_type.clone(),
+                    display_name: item
+                        .display_name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or(existing.display_name),
+                    region_code: item.region_code.clone().or(existing.region_code),
+                    group_ids: if item.group_ids.is_empty() {
+                        existing.group_ids
+                    } else {
+                        item.group_ids.clone()
+                    },
+                    status: item.status.clone().unwrap_or(existing.status),
+                    tags: if item.tags.is_empty() {
+                        existing.tags
+                    } else {
+                        item.tags.clone()
+                    },
+                    attributes: item.attributes.clone().unwrap_or(existing.attributes),
+                    updated_at: now,
+                    archived_at: None,
+                    ..existing
+                }
+            }
+        }
+    };
+
+    if item.action != StagingAction::Archive {
+        apply_entity_patches(&mut entity, item)?;
+        fill_address_fingerprint(&mut entity.attributes);
+        validate_card_billing(conn, &entity.attributes)?;
+    }
+    if entity.entity_type != entity.attributes.entity_type() {
+        return Err(IpcError::validation_failed(format!(
+            "entity_type {:?} 与 attributes.kind {:?} 不一致",
+            entity.entity_type,
+            entity.attributes.entity_type()
+        )));
+    }
+    normalize_group_ids(conn, &mut entity.group_ids, now)?;
+    normalize_tags(&mut entity.tags);
+    if entity.status == RiskStatus::Archived {
+        entity.archived_at.get_or_insert(now);
+    } else {
+        entity.archived_at = None;
+    }
+    if old_entity.is_some() {
+        entity.created_at = old_entity.as_ref().map(|old| old.created_at).unwrap_or(now);
+    }
+    if entity.display_name.trim().is_empty() {
+        return Err(IpcError::invalid_argument("display_name 不得为空"));
+    }
+    if entity.display_name.chars().count() > 256 {
+        return Err(IpcError::invalid_argument(
+            "display_name 不得超过 256 个字符",
+        ));
+    }
+
+    write_entity_row(conn, &entity)?;
+    replace_entity_groups(conn, &entity.id, &entity.group_ids)?;
+    if let Some(old) = &old_entity {
+        for entry in history_entries(
+            old,
+            &entity,
+            &proposal.actor,
+            &proposal.id,
+            note.map(str::to_string),
+            now,
+        )? {
+            insert_history_row(conn, &entry)?;
+        }
+    }
+    Ok(entity.id)
+}
+
+fn validate_edge_endpoints(
+    conn: &Connection,
+    from_entity_id: &str,
+    to_entity_id: &str,
+) -> Result<(), IpcError> {
+    if from_entity_id == to_entity_id {
+        return Err(IpcError::invalid_argument("边两端不得为同一实体"));
+    }
+    if load_entity(conn, from_entity_id)?.is_none() {
+        return Err(IpcError::not_found(format!(
+            "边起点实体不存在: {from_entity_id}"
+        )));
+    }
+    if load_entity(conn, to_entity_id)?.is_none() {
+        return Err(IpcError::not_found(format!(
+            "边终点实体不存在: {to_entity_id}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_edge_row(conn: &Connection, edge: &Edge) -> Result<(), IpcError> {
+    conn.execute(
+        "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, group_id, first_seen_at, \
+         last_seen_at, metadata_json, risk_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(id) DO UPDATE SET from_entity_id = excluded.from_entity_id, \
+             to_entity_id = excluded.to_entity_id, relation = excluded.relation, \
+             group_id = excluded.group_id, first_seen_at = excluded.first_seen_at, \
+             last_seen_at = excluded.last_seen_at, metadata_json = excluded.metadata_json, \
+             risk_json = excluded.risk_json;",
+        params![
+            edge.id,
+            edge.from_entity_id,
+            edge.to_entity_id,
+            enum_key(&edge.relation)?,
+            edge.group_id,
+            edge.first_seen_at,
+            edge.last_seen_at,
+            edge.metadata
+                .as_ref()
+                .map(to_json)
+                .transpose()?
+                .unwrap_or_else(|| "{}".to_string()),
+            to_json(&edge.risk_propagation)?,
+            edge.created_at,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
+fn apply_edge_item(
+    conn: &Connection,
+    item: &StagingEdgeItem,
+    now: i64,
+) -> Result<String, IpcError> {
+    match item.action {
+        StagingAction::Create => {
+            let id = item
+                .target_edge_id
+                .clone()
+                .unwrap_or(new_id("edge")?);
+            validate_id(&id, "edge_id")?;
+            if load_edge(conn, &id)?.is_some() {
+                return Err(IpcError::conflict(format!("边已存在: {id}")));
+            }
+            validate_edge_endpoints(conn, &item.from_entity_id, &item.to_entity_id)?;
+            if let Some(group_id) = &item.group_id {
+                ensure_group_row(conn, group_id, now)?;
+            }
+            let edge = Edge {
+                id: id.clone(),
+                from_entity_id: item.from_entity_id.clone(),
+                to_entity_id: item.to_entity_id.clone(),
+                relation: item.relation.clone(),
+                group_id: item.group_id.clone(),
+                first_seen_at: None,
+                last_seen_at: None,
+                metadata: item.metadata.clone(),
+                risk_propagation: Vec::new(),
+                created_at: now,
+            };
+            write_edge_row(conn, &edge)?;
+            Ok(id)
+        }
+        StagingAction::Update | StagingAction::Merge => {
+            let target = item
+                .target_edge_id
+                .as_deref()
+                .ok_or_else(|| IpcError::invalid_argument("更新边项必须提供 target_edge_id"))?;
+            let existing = load_edge(conn, target)?
+                .ok_or_else(|| IpcError::not_found(format!("边不存在: {target}")))?;
+            validate_edge_endpoints(conn, &item.from_entity_id, &item.to_entity_id)?;
+            if let Some(group_id) = &item.group_id {
+                ensure_group_row(conn, group_id, now)?;
+            }
+            let edge = Edge {
+                from_entity_id: item.from_entity_id.clone(),
+                to_entity_id: item.to_entity_id.clone(),
+                relation: item.relation.clone(),
+                group_id: item.group_id.clone().or(existing.group_id),
+                metadata: item.metadata.clone().or(existing.metadata),
+                ..existing
+            };
+            write_edge_row(conn, &edge)?;
+            Ok(target.to_string())
+        }
+        StagingAction::Archive => {
+            let target = item
+                .target_edge_id
+                .as_deref()
+                .ok_or_else(|| IpcError::invalid_argument("归档边项必须提供 target_edge_id"))?;
+            if load_edge(conn, target)?.is_none() {
+                return Err(IpcError::not_found(format!("边不存在: {target}")));
+            }
+            conn.execute("DELETE FROM edges WHERE id = ?1;", params![target])
+                .map_err(|err| IpcError::storage(err.to_string()))?;
+            Ok(target.to_string())
+        }
+    }
+}
+
+fn remaining_payload(
+    payload: &StagingPayload,
+    selected_entity_ids: &HashSet<String>,
+    selected_edge_ids: &HashSet<String>,
+) -> StagingPayload {
+    StagingPayload {
+        entity_items: payload
+            .entity_items
+            .iter()
+            .filter(|item| !selected_entity_ids.contains(&item.item_id))
+            .cloned()
+            .collect(),
+        edge_items: payload
+            .edge_items
+            .iter()
+            .filter(|item| !selected_edge_ids.contains(&item.item_id))
+            .cloned()
+            .collect(),
+        note: payload.note.clone(),
+    }
+}
+
+fn dedupe_preserve_order(values: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .into_iter()
+        .filter(|value| seen.insert(value.clone()))
+        .collect()
+}
+
+pub fn resolve_staging_proposal(
+    db: &SqlCipherDb,
+    _cold: &ColdStore,
+    request: &ResolveStagingRequest,
+) -> Result<ResolveStagingResponse, IpcError> {
+    validate_id(&request.proposal_id, "proposal_id")?;
+    if let Some(revision) = &request.expected_target_revision {
+        let revision = revision.trim();
+        if revision.is_empty() || revision.chars().count() > 128 {
+            return Err(IpcError::invalid_argument(
+                "expected_target_revision 必须为 1..=128 个字符",
+            ));
+        }
+    }
+    let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)
+        .map_err(|err| IpcError::storage(format!("开启 BEGIN IMMEDIATE 事务失败: {err}")))?;
+
+    let mut proposal = load_proposal(&tx, &request.proposal_id)?
+        .ok_or_else(|| IpcError::not_found(format!("暂存提案不存在: {}", request.proposal_id)))?;
+    if proposal.status != StagingStatus::Pending {
+        return Err(IpcError::conflict("暂存提案已处理，不能重复审批"));
+    }
+
+    let expected_revision = match (
+        proposal.expected_target_revision.as_deref(),
+        request.expected_target_revision.as_deref(),
+    ) {
+        (Some(left), Some(right)) if left.trim() != right.trim() => {
+            return Err(IpcError::conflict(
+                "请求版本锚点与提案版本锚点不一致",
+            ))
+        }
+        (Some(revision), _) | (_, Some(revision)) => Some(revision.trim().to_string()),
+        (None, None) => None,
+    };
+
+    if let (Some(target), Some(revision)) = (&proposal.target_entity_id, &expected_revision) {
+        let entity = load_entity(&tx, target)?
+            .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+        if revision_of(&entity) != *revision {
+            return Err(IpcError::conflict(
+                "目标实体已被并发修改，提案版本锚点已过期",
+            ));
+        }
+    }
+
+    let resolved_by = request
+        .resolved_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("human")
+        .to_string();
+    if resolved_by.chars().count() > 128 {
+        return Err(IpcError::invalid_argument("resolved_by 不得超过 128 个字符"));
+    }
+    let now = now_millis();
+
+    if request.action == ResolveStagingAction::Reject {
+        if selection_non_empty(request.selection.as_ref()) {
+            return Err(IpcError::invalid_argument("驳回动作不得携带非空 selection"));
+        }
+        tx.execute(
+            "UPDATE staging_proposals SET status = 'rejected', resolved_at = ?1, resolved_by = ?2 \
+             WHERE id = ?3;",
+            params![now, resolved_by, proposal.id],
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+        proposal.status = StagingStatus::Rejected;
+        proposal.resolved_at = Some(now);
+        proposal.resolved_by = Some(resolved_by);
+        tx.commit()
+            .map_err(|err| IpcError::storage(format!("提交审批事务失败: {err}")))?;
+        return Ok(ResolveStagingResponse {
+            proposal,
+            applied_entity_ids: Vec::new(),
+            applied_edge_ids: Vec::new(),
+            remaining_items: 0,
+        });
+    }
+
+    let (selected_entities, selected_edges) =
+        selected_ids(&proposal, request.selection.as_ref())?;
+
+    if proposal.target_entity_id.is_none() {
+        if let Some(revision) = &expected_revision {
+            for item in proposal
+                .payload
+                .entity_items
+                .iter()
+                .filter(|item| selected_entities.contains(&item.item_id))
+            {
+                if let Some(target) = &item.target_entity_id {
+                    let entity = load_entity(&tx, target)?
+                        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+                    if revision_of(&entity) != *revision {
+                        return Err(IpcError::conflict(
+                            "目标实体已被并发修改，提案版本锚点已过期",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut applied_entity_ids = Vec::new();
+    for item in proposal
+        .payload
+        .entity_items
+        .iter()
+        .filter(|item| selected_entities.contains(&item.item_id))
+    {
+        applied_entity_ids.push(apply_entity_item(
+            &tx,
+            &proposal,
+            item,
+            now,
+            request.note.as_deref(),
+        )?);
+    }
+    let mut applied_edge_ids = Vec::new();
+    for item in proposal
+        .payload
+        .edge_items
+        .iter()
+        .filter(|item| selected_edges.contains(&item.item_id))
+    {
+        applied_edge_ids.push(apply_edge_item(&tx, item, now)?);
+    }
+
+    let remaining = remaining_payload(&proposal.payload, &selected_entities, &selected_edges);
+    let remaining_items = remaining.entity_items.len() + remaining.edge_items.len();
+    let (payload_json, diff_json, status, resolved_at, resolved_by_value) = if remaining_items > 0 {
+        (
+            to_json(&remaining)?,
+            to_json(&generate_diff_summary(&remaining))?,
+            "pending",
+            None,
+            None,
+        )
+    } else {
+        (
+            to_json(&proposal.payload)?,
+            to_json(&proposal.diff_summary)?,
+            "approved",
+            Some(now),
+            Some(resolved_by.clone()),
+        )
+    };
+    tx.execute(
+        "UPDATE staging_proposals SET payload_json = ?1, diff_summary_json = ?2, status = ?3, \
+         resolved_at = ?4, resolved_by = ?5 WHERE id = ?6;",
+        params![
+            payload_json,
+            diff_json,
+            status,
+            resolved_at,
+            resolved_by_value,
+            proposal.id
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+
+    if remaining_items > 0 {
+        proposal.payload = remaining;
+        proposal.diff_summary = generate_diff_summary(&proposal.payload);
+    }
+    // 全量批准时保留原 payload 作为审计快照：`StagingPayload` Schema 要求至少 1 项，
+    // 且已应用的条目仍需可追溯，因此不写入空 payload。
+    proposal.status = if remaining_items > 0 {
+        StagingStatus::Pending
+    } else {
+        StagingStatus::Approved
+    };
+    proposal.resolved_at = (remaining_items == 0).then_some(now);
+    proposal.resolved_by = (remaining_items == 0).then_some(resolved_by);
+    tx.commit()
+        .map_err(|err| IpcError::storage(format!("提交审批事务失败: {err}")))?;
+
+    Ok(ResolveStagingResponse {
+        proposal,
+        applied_entity_ids: dedupe_preserve_order(applied_entity_ids),
+        applied_edge_ids: dedupe_preserve_order(applied_edge_ids),
+        remaining_items,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::models::{
-        AccountMeta, AccountStatus, NodeType, ProposalSource, SuggestedColumnKind, TablePreview,
-        VaultNode,
+    use crate::core::entities::{
+        Actor as EntityActor, AddressAttributes, EmailAttributes, PlatformAccountAttributes,
+        PlatformAccountStatus, SecretKind, SecretRef, ServiceType,
     };
-    use crate::core::storage::PlainSandboxStorage;
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::core::storage::cold::ColdStore;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use crate::ipc::{
+        AllowedMetadataFieldPath, CreateStagingProposalRequest, ListStagingQuery, PageRequest,
+        ResolveStagingAction, ResolveStagingRequest, StagingAction, StagingEntityItem, StagingPayload,
+        StagingSelection, StagingSource,
+    };
 
-    fn sandbox_path() -> PathBuf {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock must be after epoch")
-            .as_nanos();
-        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("anchor_vault_staging_{stamp}_{seq}.json"))
+    struct Harness {
+        dir: std::path::PathBuf,
+        db: SqlCipherDb,
+        cold: ColdStore,
     }
 
-    fn node(id: &str, label: &str, status: AccountStatus) -> VaultNode {
-        VaultNode {
-            id: id.to_string(),
-            node_type: NodeType::Email,
-            label: label.to_string(),
-            alias_l0: "e***".to_string(),
-            status,
-            isolation_group: None,
-            region_tag: None,
-            attrs: HashMap::new(),
-            cold_ref: None,
+    impl Harness {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "anchor-vault-staging-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[6u8; 32]).unwrap();
+            db.initialize().unwrap();
+            let cold = ColdStore::new(&dir, [8u8; 32]).unwrap();
+            Self { dir, db, cold }
+        }
+
+        fn reopen(&mut self) {
+            let dir = self.dir.clone();
+            let path = dir.join("vault.db");
+            let db = SqlCipherDb::open(&path, &[6u8; 32]).unwrap();
+            self.db = db;
+        }
+
+        fn insert_platform(&self, id: &str, platform: &str, updated_at: i64) {
+            let attributes = EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                platform_name: platform.to_string(),
+                service_type: ServiceType::Subscriptions,
+                login_url: None,
+                login_method: None,
+                primary_email_id: None,
+                handle: None,
+                password_ref: None,
+                password_hint: None,
+                totp_secret_ref: None,
+                backup_codes_ref: None,
+                security_questions: Vec::new(),
+                registration_identity_id: None,
+                registration_address_snapshot: None,
+                registration_postal_code: None,
+                registration_ip_snapshot_id: None,
+                registered_at: None,
+                container_id: None,
+                status: Some(PlatformAccountStatus::Active),
+                subscription: None,
+                notes: None,
+            });
+            self.db
+                .conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, \
+                     created_at, updated_at) VALUES (?1, 'platform_account', ?2, 'normal', ?3, 1, ?4);",
+                    params![id, platform, serde_json::to_string(&attributes).unwrap(), updated_at],
+                )
+                .unwrap();
         }
     }
 
-    fn proposal(id: &str, nodes: Vec<VaultNode>, edges: Vec<VaultEdge>) -> MutationProposal {
-        proposal_with(id, nodes, Vec::new(), edges, Vec::new())
-    }
-
-    fn proposal_with(
-        id: &str,
-        add_nodes: Vec<VaultNode>,
-        update_nodes: Vec<VaultNode>,
-        add_edges: Vec<VaultEdge>,
-        update_edges: Vec<VaultEdge>,
-    ) -> MutationProposal {
-        MutationProposal {
-            id: id.to_string(),
-            source: ProposalSource::ExcelImport,
-            summary: "test proposal".to_string(),
-            created_at: 1,
-            add_nodes,
-            update_nodes,
-            add_edges,
-            update_edges,
-            warnings: Vec::new(),
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    fn platform_node(id: &str, label: &str) -> VaultNode {
-        let mut node = node(id, label, AccountStatus::Active);
-        node.node_type = NodeType::Platform;
-        node
-    }
-
-    fn edge_fixture(id: &str, hub: &str, platform: &str) -> VaultEdge {
-        VaultEdge {
-            id: id.to_string(),
-            source_hub_id: hub.to_string(),
-            platform_id: platform.to_string(),
-            linked_asset_ids: Vec::new(),
-            status: AccountStatus::Active,
-            account_meta: AccountMeta::default(),
-            incidents: Vec::new(),
-            runtime_secrets: Vec::new(),
-            session_binding: None,
+    fn email_item(item_id: &str, address: &str) -> StagingEntityItem {
+        StagingEntityItem {
+            item_id: item_id.to_string(),
+            action: StagingAction::Create,
+            target_entity_id: None,
+            expected_target_revision: None,
+            entity_type: EntityType::Email,
+            display_name: Some(address.to_string()),
+            region_code: None,
+            group_ids: Vec::new(),
+            status: None,
+            tags: Vec::new(),
+            attributes: Some(EntityAttributes::Email(EmailAttributes {
+                address: address.to_string(),
+                provider: None,
+                login_method: None,
+                recovery_email: None,
+                recovery_phone: None,
+                totp_secret_ref: None,
+                backup_codes_ref: None,
+                session_state_ref: None,
+                owner_identity_id: None,
+                mail_channel: None,
+                notes: None,
+            })),
+            field_patches: Vec::new(),
+            cold_blob_refs: Vec::new(),
         }
     }
 
-    fn seeded_store(nodes: Vec<VaultNode>, edges: Vec<VaultEdge>) -> GraphStore {
-        let mut doc = PlainSandboxStorage::empty_document();
-        doc.nodes = nodes;
-        doc.edges = edges;
-        GraphStore::from_doc(doc)
+    fn create_request(items: Vec<StagingEntityItem>) -> CreateStagingProposalRequest {
+        CreateStagingProposalRequest {
+            source: StagingSource::Parser,
+            actor: EntityActor::Agent,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload {
+                entity_items: items,
+                edge_items: Vec::new(),
+                note: Some("batch test".to_string()),
+            },
+            diff_summary: None,
+        }
     }
 
-    /// 只读失败注入：任何 `save` 必须回滚，不允许“内存成功、磁盘失败”。
-    struct FailingStorage;
-
-    impl VaultStorage for FailingStorage {
-        fn load(&self) -> Result<VaultDocument, String> {
-            Ok(PlainSandboxStorage::empty_document())
-        }
-
-        fn save(&self, _doc: &VaultDocument) -> Result<(), String> {
-            Err("simulated save failure".to_string())
-        }
+    fn list_all(harness: &Harness) -> Page<StagingProposal> {
+        list_staging_proposals(
+            &harness.db,
+            &ListStagingQuery {
+                status: None,
+                source: None,
+                target_entity_id: None,
+                page: PageRequest::default(),
+            },
+        )
+        .unwrap()
     }
 
     #[test]
-    fn commit_merges_and_persists_then_reloads_identically() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        let email = node("node_email_a", "a@example.com", AccountStatus::Out);
-        let platform = VaultNode {
-            id: "node_plat_ms".to_string(),
-            node_type: NodeType::Platform,
-            label: "微软".to_string(),
-            alias_l0: "微软".to_string(),
-            status: AccountStatus::Active,
-            isolation_group: None,
-            region_tag: None,
-            attrs: HashMap::new(),
-            cold_ref: None,
-        };
-        let edge = VaultEdge {
-            id: "edge_a_ms".to_string(),
-            source_hub_id: "node_email_a".to_string(),
-            platform_id: "node_plat_ms".to_string(),
-            linked_asset_ids: Vec::new(),
-            status: AccountStatus::Out,
-            account_meta: AccountMeta::default(),
-            incidents: Vec::new(),
-            runtime_secrets: Vec::new(),
-            session_binding: None,
-        };
-        inbox
-            .push(proposal("proposal_1", vec![email, platform], vec![edge]))
-            .expect("fresh proposal must be accepted");
-        assert_eq!(inbox.list().len(), 1);
-
-        let result = inbox
-            .resolve(
-                "proposal_1",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect("commit must succeed");
-        assert!(result.merged);
-        assert!(inbox.list().is_empty(), "合库后提案必须出箱");
-        assert_eq!(store.node_count(), 2);
-        assert_eq!(store.edge_count(), 1);
-        assert_eq!(
-            store.node("node_email_a").unwrap().status,
-            AccountStatus::Out
-        );
-
-        let reloaded = storage.load().expect("persisted sandbox must load");
-        assert_eq!(reloaded.nodes.len(), store.node_count());
-        assert_eq!(reloaded.edges.len(), store.edge_count());
-        assert!(reloaded.meta.updated_at > 0, "落盘必须刷新 updated_at");
-        assert_eq!(
-            reloaded
-                .nodes
-                .iter()
-                .find(|item| item.id == "node_email_a")
-                .unwrap()
-                .status,
-            AccountStatus::Out
-        );
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn discard_leaves_store_and_storage_untouched() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "proposal_2",
-                vec![node("node_email_b", "b@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .expect("fresh proposal must be accepted");
-
-        let result = inbox
-            .resolve(
-                "proposal_2",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect("discard must succeed");
-        assert!(!result.merged);
-        assert!(inbox.list().is_empty());
-        assert_eq!(store.node_count(), 0, "discard 不得改动主库");
-        assert!(!path.exists(), "discard 不得写盘");
-    }
-
-    #[test]
-    fn commit_rolls_back_on_invalid_payload_and_keeps_proposal() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        // 非法 ID：graph 校验必须拒绝，且不得留下半成品节点。
-        inbox
-            .push(proposal(
-                "proposal_3",
-                vec![
-                    node("node_email_ok", "ok@example.com", AccountStatus::Active),
-                    node("node_EMAIL_BAD", "bad@example.com", AccountStatus::Active),
-                ],
-                Vec::new(),
-            ))
-            .expect("fresh proposal must be accepted");
-
-        let err = inbox
-            .resolve(
-                "proposal_3",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect_err("非法节点必须整单失败");
-        assert!(err.contains("node.id must match"));
-        assert_eq!(store.node_count(), 0, "失败必须整单回滚");
-        assert_eq!(inbox.list().len(), 1, "失败提案保留待人类修正");
-        assert!(!path.exists());
-
-        // 未知提案 ID 必须报错而不是静默成功。
-        let missing = inbox
-            .resolve(
-                "proposal_missing",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect_err("未知提案必须报错");
-        assert!(missing.contains("proposal not found"));
-        assert!(missing.contains("[unknown]"));
-    }
-
-    #[test]
-    fn contract_types_roundtrip_through_json() {
-        let preview = TablePreview {
-            headers: vec!["邮箱".to_string()],
-            sample_rows: vec![vec!["a@example.com".to_string()]],
-            total_rows: 1,
-            suggested_mapping: HashMap::from([("邮箱".to_string(), SuggestedColumnKind::Email)]),
-        };
-        let json = serde_json::to_value(&preview).unwrap();
-        assert_eq!(json["suggested_mapping"]["邮箱"], "email");
-        let parsed: TablePreview = serde_json::from_value(json).unwrap();
-        assert_eq!(parsed, preview);
-
-        let args: crate::core::models::CreateProposalArgs =
-            serde_json::from_str(r#"{"mode":"paste","raw_text":"a@example.com"}"#).unwrap();
-        assert_eq!(
-            args,
-            crate::core::models::CreateProposalArgs::Paste {
-                raw_text: "a@example.com".to_string()
-            }
-        );
-        let table_args: crate::core::models::CreateProposalArgs = serde_json::from_str(
-            r#"{"mode":"table","file_path":"a.csv","mapping":{"邮箱":"email"}}"#,
+    fn create_list_and_filter_proposals() {
+        let harness = Harness::new("list");
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![email_item("item_1", "a@example.com")]),
         )
         .unwrap();
-        assert!(matches!(
-            table_args,
-            crate::core::models::CreateProposalArgs::Table { .. }
-        ));
+        assert_eq!(proposal.status, StagingStatus::Pending);
+        assert_eq!(proposal.diff_summary.total_items, 1);
+        assert_eq!(proposal.diff_summary.entity_creates, Some(1));
 
-        let result: StagingResolveResult = serde_json::from_str(r#"{"merged":true}"#).unwrap();
-        assert!(result.merged);
-        let action: StagingResolveAction = serde_json::from_str(r#""discard""#).unwrap();
-        assert_eq!(action, StagingResolveAction::Discard);
+        let page = list_all(&harness);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, proposal.id);
+
+        let filtered = list_staging_proposals(
+            &harness.db,
+            &ListStagingQuery {
+                status: Some(StagingStatus::Approved),
+                source: Some(StagingSource::Parser),
+                target_entity_id: None,
+                page: PageRequest::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.total, 0);
+
+        let invalid = create_staging_proposal(&harness.db, &create_request(Vec::new()))
+            .unwrap_err();
+        assert_eq!(invalid.code, crate::ipc::IpcErrorCode::InvalidArgument);
     }
 
-    // --- T0：旧 JSON / 缺省选集兼容 ---
-
     #[test]
-    fn t0_legacy_result_json_defaults_and_null_selection_equals_omitted() {
-        let legacy: StagingResolveResult = serde_json::from_str(r#"{"merged":true}"#).unwrap();
+    fn partial_approval_keeps_residue_then_full_approval() {
+        let harness = Harness::new("partial");
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![
+                email_item("item_1", "a@example.com"),
+                email_item("item_2", "b@example.com"),
+            ]),
+        )
+        .unwrap();
+
+        let first = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: Some(StagingSelection {
+                    entity_item_ids: vec!["item_1".to_string()],
+                    edge_item_ids: Vec::new(),
+                }),
+                expected_target_revision: None,
+                resolved_by: Some("human:tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(first.remaining_items, 1);
+        assert_eq!(first.proposal.status, StagingStatus::Pending);
+        assert_eq!(first.proposal.payload.entity_items.len(), 1);
+        assert!(first.proposal.resolved_at.is_none());
+        assert_eq!(first.applied_entity_ids.len(), 1);
         assert_eq!(
-            legacy,
-            StagingResolveResult {
-                merged: true,
-                applied_nodes: 0,
-                applied_edges: 0,
-                remaining_items: 0,
-            }
-        );
-        let null_selection: Option<ItemSelection> = serde_json::from_str("null").unwrap();
-        assert_eq!(null_selection, None);
-
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "proposal_omitted",
-                vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        let omitted = inbox
-            .resolve(
-                "proposal_omitted",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        inbox
-            .push(proposal(
-                "proposal_null",
-                vec![node("node_email_b", "b@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        let explicit_null = inbox
-            .resolve(
-                "proposal_null",
-                StagingResolveAction::Commit,
-                null_selection,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(omitted, explicit_null);
-        assert_eq!(omitted.applied_nodes, 1);
-        assert_eq!(omitted.remaining_items, 0);
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn t0_discard_accepts_empty_selection_but_rejects_non_empty() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "proposal_empty_discard",
-                vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        let result = inbox
-            .resolve(
-                "proposal_empty_discard",
-                StagingResolveAction::Discard,
-                Some(ItemSelection::default()),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert!(!result.merged);
-        assert!(inbox.list().is_empty());
-
-        inbox
-            .push(proposal(
-                "proposal_bad_discard",
-                vec![node("node_email_b", "b@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        let err = inbox
-            .resolve(
-                "proposal_bad_discard",
-                StagingResolveAction::Discard,
-                Some(ItemSelection {
-                    node_ids: vec!["node_email_b".to_string()],
-                    edge_ids: Vec::new(),
-                }),
-                &mut store,
-                &storage,
-            )
-            .expect_err("discard 携带非空 selection 必须拒绝");
-        assert_eq!(err, "selection_not_supported_for_discard");
-        assert_eq!(inbox.list().len(), 1, "拒绝后提案必须原样保留");
-        std::fs::remove_file(path).ok();
-    }
-
-    // --- T1：部分提交 / 纯更新 ---
-
-    #[test]
-    fn t1a_shared_platform_selection_keeps_residual_then_deep_equals_full_commit() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        let full = proposal(
-            "ghost:s:1",
-            vec![
-                node("node_email_a", "a@example.com", AccountStatus::Out),
-                node("node_email_b", "b@example.com", AccountStatus::Active),
-                platform_node("node_plat_ms", "微软"),
-            ],
-            vec![
-                edge_fixture("edge_a_ms", "node_email_a", "node_plat_ms"),
-                edge_fixture("edge_b_ms", "node_email_b", "node_plat_ms"),
-            ],
-        );
-        inbox.push(full.clone()).unwrap();
-
-        let partial = inbox
-            .resolve(
-                "ghost:s:1",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: Vec::new(),
-                    edge_ids: vec!["edge_a_ms".to_string()],
-                }),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert!(partial.merged);
-        assert_eq!(partial.applied_nodes, 2, "边闭包带入 email_a + platform");
-        assert_eq!(partial.applied_edges, 1);
-        assert_eq!(partial.remaining_items, 2);
-        assert_eq!(inbox.list().len(), 1);
-        assert_eq!(inbox.list()[0].id, "ghost:s:1");
-        assert_eq!(inbox.list()[0].add_nodes.len(), 1);
-        assert_eq!(inbox.list()[0].add_nodes[0].id, "node_email_b");
-        assert_eq!(inbox.list()[0].add_edges.len(), 1);
-        assert_eq!(inbox.list()[0].add_edges[0].id, "edge_b_ms");
-        assert_eq!(store.node_count(), 2);
-
-        let residual = inbox
-            .resolve(
-                "ghost:s:1",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(residual.remaining_items, 0);
-        assert!(inbox.list().is_empty(), "残余清零后必须出箱");
-
-        let mut reference_store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut reference_inbox = StagingInbox::new();
-        let reference_path = sandbox_path();
-        let reference_storage = PlainSandboxStorage::new(reference_path.clone());
-        reference_inbox.push(full).unwrap();
-        reference_inbox
-            .resolve(
-                "ghost:s:1",
-                StagingResolveAction::Commit,
-                None,
-                &mut reference_store,
-                &reference_storage,
-            )
-            .unwrap();
-        let committed = store.to_doc();
-        let reference = reference_store.to_doc();
-        assert_eq!(committed.nodes, reference.nodes, "节点集需与全量提交深等");
-        assert_eq!(committed.edges, reference.edges, "边集需与全量提交深等");
-
-        let reloaded = PlainSandboxStorage::new(path.clone()).load().unwrap();
-        assert_eq!(reloaded, committed, "磁盘重读必须与内存逐字节一致");
-        std::fs::remove_file(path).ok();
-        std::fs::remove_file(reference_path).ok();
-    }
-
-    #[test]
-    fn t1b_pure_update_counts_one_but_total_and_attrs_stay() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut existing = node("node_email_a", "old@example.com", AccountStatus::Out);
-        existing
-            .attrs
-            .insert("handle".to_string(), "old".to_string());
-        existing.attrs.insert("kept".to_string(), "yes".to_string());
-        let mut store = seeded_store(vec![existing], Vec::new());
-        let before_total = store.node_count() + store.edge_count();
-
-        let mut incoming = node("node_email_a", "new@example.com", AccountStatus::Active);
-        incoming
-            .attrs
-            .insert("handle".to_string(), "new".to_string());
-        incoming.attrs.insert("extra".to_string(), "x".to_string());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal_with(
-                "ghost:s:2",
-                Vec::new(),
-                vec![incoming],
-                Vec::new(),
-                Vec::new(),
-            ))
-            .unwrap();
-
-        let result = inbox
-            .resolve(
-                "ghost:s:2",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: vec!["node_email_a".to_string()],
-                    edge_ids: Vec::new(),
-                }),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(result.applied_nodes, 1);
-        assert_eq!(result.applied_edges, 0);
-        assert_eq!(result.remaining_items, 0);
-        assert_eq!(store.node_count() + store.edge_count(), before_total);
-        let merged = store.node("node_email_a").unwrap();
-        assert_eq!(merged.label, "new@example.com");
-        assert_eq!(
-            merged.attrs.get("handle").map(String::as_str),
-            Some("new"),
-            "显式更新字段以提案为准"
-        );
-        assert_eq!(
-            merged.attrs.get("kept").map(String::as_str),
-            Some("yes"),
-            "提案未覆盖的原 attrs 必须保留"
-        );
-        assert_eq!(merged.attrs.get("extra").map(String::as_str), Some("x"));
-        assert_eq!(merged.status, AccountStatus::Out, "严重度只升不降");
-        std::fs::remove_file(path).ok();
-    }
-
-    // --- T2：选集校验失败不落任何副作用 ---
-
-    #[test]
-    fn t2_selection_errors_leave_store_inbox_and_disk_untouched() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "ghost:s:3",
-                vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-                vec![edge_fixture(
-                    "edge_a_missing",
-                    "node_email_a",
-                    "node_plat_missing",
-                )],
-            ))
-            .unwrap();
-        let baseline_doc = serde_json::to_vec(&store.to_doc()).unwrap();
-        let baseline_inbox = inbox.list();
-
-        let unknown = inbox
-            .resolve(
-                "ghost:s:3",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: vec!["node_nope".to_string()],
-                    edge_ids: Vec::new(),
-                }),
-                &mut store,
-                &storage,
-            )
-            .expect_err("未知节点必须报错");
-        assert_eq!(unknown, "selection_unknown:node:node_nope");
-
-        let unknown_edge = inbox
-            .resolve(
-                "ghost:s:3",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: Vec::new(),
-                    edge_ids: vec!["edge_nope".to_string()],
-                }),
-                &mut store,
-                &storage,
-            )
-            .expect_err("未知边必须报错");
-        assert_eq!(unknown_edge, "selection_unknown:edge:edge_nope");
-
-        let empty = inbox
-            .resolve(
-                "ghost:s:3",
-                StagingResolveAction::Commit,
-                Some(ItemSelection::default()),
-                &mut store,
-                &storage,
-            )
-            .expect_err("空选集必须报错");
-        assert_eq!(empty, "selection_empty");
-
-        let dangling = inbox
-            .resolve(
-                "ghost:s:3",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: Vec::new(),
-                    edge_ids: vec!["edge_a_missing".to_string()],
-                }),
-                &mut store,
-                &storage,
-            )
-            .expect_err("dangling FK 必须报错");
-        assert_eq!(
-            dangling,
-            "selection_dangling_ref:edge:edge_a_missing:node_plat_missing"
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM entities;")
+                .unwrap(),
+            1
         );
 
-        assert_eq!(
-            serde_json::to_vec(&store.to_doc()).unwrap(),
-            baseline_doc,
-            "失败路径禁止改动主库"
-        );
-        assert_eq!(inbox.list(), baseline_inbox, "失败路径禁止改动暂存箱");
-        assert!(!path.exists(), "失败路径禁止写盘");
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn t2_duplicate_selection_ids_dedupe_and_commit_once() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "ghost:s:4",
-                vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        let result = inbox
-            .resolve(
-                "ghost:s:4",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: vec!["node_email_a".to_string(), "node_email_a".to_string()],
-                    edge_ids: Vec::new(),
-                }),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(result.applied_nodes, 1);
-        assert_eq!(store.node_count(), 1);
-        std::fs::remove_file(path).ok();
-    }
-
-    // --- T3：落盘失败快照回滚，不 seal ---
-
-    #[test]
-    fn t3_storage_failure_rolls_back_and_does_not_seal() {
-        let storage = FailingStorage;
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        let snapshot = proposal(
-            "ghost:s:5",
-            vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-            Vec::new(),
-        );
-        inbox.push(snapshot.clone()).unwrap();
-        let baseline = serde_json::to_vec(&store.to_doc()).unwrap();
-
-        let err = inbox
-            .resolve(
-                "ghost:s:5",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect_err("落盘失败必须整单回滚");
-        assert!(err.contains("simulated save failure"));
-        assert_eq!(serde_json::to_vec(&store.to_doc()).unwrap(), baseline);
-        assert_eq!(inbox.list(), vec![snapshot.clone()], "暂存箱不得收缩");
-        inbox
-            .push(snapshot)
-            .expect("失败未 seal，同 ID 应仍可重新入箱");
-    }
-
-    // --- T4：draft_id 覆写 / 封存 / 按槽计数 ---
-
-    #[test]
-    fn t4_same_draft_id_recompute_keeps_one_slot_and_seals_after_resolve() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        for count in 1..=3 {
-            let nodes: Vec<VaultNode> = (0..count)
-                .map(|index| {
-                    node(
-                        &format!("node_email_{index}"),
-                        &format!("user{index}@example.com"),
-                        AccountStatus::Active,
-                    )
-                })
-                .collect();
-            inbox
-                .push(proposal("ghost:s:6", nodes, Vec::new()))
-                .unwrap();
-            assert_eq!(inbox.list().len(), 1, "同 draft_id 必须恒为 1 条");
-        }
-        assert_eq!(inbox.list()[0].add_nodes.len(), 3, "槽位保留最后一次内容");
-
-        let discard = inbox
-            .resolve(
-                "ghost:s:6",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert!(!discard.merged);
-        let err = inbox
-            .push(proposal(
-                "ghost:s:6",
-                vec![node(
-                    "node_email_late",
-                    "late@example.com",
-                    AccountStatus::Active,
-                )],
-                Vec::new(),
-            ))
-            .expect_err("丢弃后旧 draft_id 必须封存");
-        assert_eq!(err, "draft_sealed:ghost:s:6");
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn t4_overwritten_slot_then_frontend_cancel_counts_per_slot() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "ghost:s:7",
-                vec![node("node_email_a", "a@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        // 第二次重算覆写槽位（前端尚未确认）。
-        inbox
-            .push(proposal(
-                "ghost:s:7",
-                vec![
-                    node("node_email_a", "a@example.com", AccountStatus::Active),
-                    node("node_email_b", "b@example.com", AccountStatus::Active),
-                ],
-                Vec::new(),
-            ))
-            .unwrap();
-        inbox
-            .push(proposal(
-                "proposal_second",
-                vec![node("node_email_c", "c@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-
-        // 前端取消只丢弃本地预览，不调用 resolve：槽位必须保持 Rust 最后一次覆写。
-        let listed = inbox.list();
-        assert_eq!(listed.len(), 2);
-        let ghost = listed.iter().find(|item| item.id == "ghost:s:7").unwrap();
-        assert_eq!(ghost.add_nodes.len(), 2);
-        let second = listed
-            .iter()
-            .find(|item| item.id == "proposal_second")
-            .unwrap();
-        assert_eq!(second.add_nodes.len(), 1);
-
-        inbox
-            .resolve(
-                "ghost:s:7",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        let remaining = inbox.list();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, "proposal_second");
-        std::fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn t4_partial_commit_seals_old_draft_id_while_keeping_residual() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "ghost:s:10",
-                vec![
-                    node("node_email_a", "a@example.com", AccountStatus::Active),
-                    node("node_email_b", "b@example.com", AccountStatus::Active),
-                ],
-                Vec::new(),
-            ))
-            .unwrap();
-        let partial = inbox
-            .resolve(
-                "ghost:s:10",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: vec!["node_email_a".to_string()],
-                    edge_ids: Vec::new(),
-                }),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(partial.remaining_items, 1);
-        assert_eq!(inbox.list().len(), 1, "残余必须留在原槽");
-
-        let err = inbox
-            .push(proposal(
-                "ghost:s:10",
-                vec![node("node_email_c", "c@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .expect_err("部分提交后旧 draft_id 必须封存");
-        assert_eq!(err, "draft_sealed:ghost:s:10");
-        let residual = inbox.list();
-        assert_eq!(residual.len(), 1);
-        assert_eq!(residual[0].add_nodes[0].id, "node_email_b");
-        std::fs::remove_file(path).ok();
-    }
-
-    // --- T5：幂等重放与三分支错误区分 ---
-
-    #[test]
-    fn t5_partial_then_residual_then_replay_and_branch_errors() {
-        let path = sandbox_path();
-        let storage = PlainSandboxStorage::new(path.clone());
-        let mut store = GraphStore::from_doc(PlainSandboxStorage::empty_document());
-        let mut inbox = StagingInbox::new();
-        inbox
-            .push(proposal(
-                "ghost:s:8",
-                vec![
-                    node("node_email_a", "a@example.com", AccountStatus::Active),
-                    node("node_email_b", "b@example.com", AccountStatus::Active),
-                    platform_node("node_plat_ms", "微软"),
-                ],
-                vec![
-                    edge_fixture("edge_a_ms", "node_email_a", "node_plat_ms"),
-                    edge_fixture("edge_b_ms", "node_email_b", "node_plat_ms"),
-                ],
-            ))
-            .unwrap();
-        let selection_a = ItemSelection {
-            node_ids: Vec::new(),
-            edge_ids: vec!["edge_a_ms".to_string()],
-        };
-        let first = inbox
-            .resolve(
-                "ghost:s:8",
-                StagingResolveAction::Commit,
-                Some(selection_a.clone()),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(first.remaining_items, 2);
-
-        let second = inbox
-            .resolve(
-                "ghost:s:8",
-                StagingResolveAction::Commit,
-                Some(ItemSelection {
-                    node_ids: Vec::new(),
-                    edge_ids: vec!["edge_b_ms".to_string()],
-                }),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
+        let second = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("human:tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
         assert_eq!(second.remaining_items, 0);
-        let after_residual_doc = serde_json::to_vec(&store.to_doc()).unwrap();
-        let after_residual_counts = (store.node_count(), store.edge_count());
-
-        let replay = inbox
-            .resolve(
-                "ghost:s:8",
-                StagingResolveAction::Commit,
-                Some(selection_a),
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert_eq!(replay, first, "同指纹重放必须返回原结果");
+        assert_eq!(second.proposal.status, StagingStatus::Approved);
+        assert!(second.proposal.resolved_at.is_some());
+        assert_eq!(second.proposal.resolved_by.as_deref(), Some("human:tester"));
         assert_eq!(
-            serde_json::to_vec(&store.to_doc()).unwrap(),
-            after_residual_doc,
-            "重放禁止改动主库"
+            second.proposal.payload.entity_items.len(),
+            1,
+            "全量批准必须保留原 payload 作为非空审计快照"
         );
         assert_eq!(
-            (store.node_count(), store.edge_count()),
-            after_residual_counts,
-            "重放计数不得上涨"
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM entities;")
+                .unwrap(),
+            2
         );
-        assert!(inbox.list().is_empty());
+    }
 
-        let committed_branch = inbox
-            .resolve(
-                "ghost:s:8",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
+    #[test]
+    fn reject_rejects_non_empty_selection() {
+        let harness = Harness::new("reject");
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![email_item("item_1", "a@example.com")]),
+        )
+        .unwrap();
+        let err = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Reject,
+                selection: Some(StagingSelection {
+                    entity_item_ids: vec!["item_1".to_string()],
+                    edge_item_ids: Vec::new(),
+                }),
+                expected_target_revision: None,
+                resolved_by: None,
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::InvalidArgument);
+
+        let rejected = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Reject,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: None,
+                note: Some("not acceptable".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.proposal.status, StagingStatus::Rejected);
+        assert_eq!(rejected.proposal.resolved_by.as_deref(), Some("human"));
+    }
+
+    #[test]
+    fn version_conflict_is_rejected() {
+        let harness = Harness::new("revision");
+        harness.insert_platform("ent_platform", "Acme", 1_000);
+
+        let request = CreateStagingProposalRequest {
+            source: StagingSource::Mcp,
+            actor: EntityActor::Agent,
+            target_entity_id: Some("ent_platform".to_string()),
+            expected_target_revision: Some("rev_1000".to_string()),
+            action: StagingAction::Update,
+            payload: StagingPayload {
+                entity_items: vec![StagingEntityItem {
+                    action: StagingAction::Update,
+                    target_entity_id: Some("ent_platform".to_string()),
+                    expected_target_revision: Some("rev_1000".to_string()),
+                    attributes: None,
+                    ..email_item("item_update", "a@example.com")
+                }],
+                edge_items: Vec::new(),
+                note: None,
+            },
+            diff_summary: None,
+        };
+        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE entities SET updated_at = 2000 WHERE id = 'ent_platform';",
+                [],
             )
-            .expect_err("已提交 ID 再丢弃必须分流提示");
+            .unwrap();
+
+        let err = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_1000".to_string()),
+                resolved_by: Some("human:tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
+    }
+
+    #[test]
+    fn proposal_persists_across_sqlcipher_reopen() {
+        let mut harness = Harness::new("reopen");
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![email_item("item_1", "persist@example.com")]),
+        )
+        .unwrap();
+        harness.reopen();
+        let page = list_all(&harness);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, proposal.id);
+        assert_eq!(page.items[0].payload.entity_items.len(), 1);
+    }
+
+    #[test]
+    fn sensitive_pointer_never_writes_plaintext() {
+        let harness = Harness::new("secret");
+        harness.insert_platform("ent_platform", "Acme", 1_000);
+
+        let secret = SecretRef {
+            kind: SecretKind::Password,
+            cold_blob_id: "a".repeat(64),
+            hint: Some("hint-only".to_string()),
+        };
+        let request = CreateStagingProposalRequest {
+            source: StagingSource::Mcp,
+            actor: EntityActor::Agent,
+            target_entity_id: Some("ent_platform".to_string()),
+            expected_target_revision: Some("rev_1000".to_string()),
+            action: StagingAction::Update,
+            payload: StagingPayload {
+                entity_items: vec![StagingEntityItem {
+                    item_id: "item_secret".to_string(),
+                    action: StagingAction::Update,
+                    target_entity_id: Some("ent_platform".to_string()),
+                    expected_target_revision: Some("rev_1000".to_string()),
+                    entity_type: EntityType::PlatformAccount,
+                    display_name: None,
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: None,
+                    field_patches: vec![StagingFieldPatch {
+                        field_path: AllowedMetadataFieldPath::AttributesNotes,
+                        op: StagingFieldPatchOp::Set,
+                        value: Some(MetadataPatchValue::Text("rotated via proposal".to_string())),
+                    }],
+                    cold_blob_refs: vec![StagingColdBlobSlot {
+                        pointer_field: ColdBlobPointerField::PasswordRef,
+                        secret_ref: Some(secret),
+                        cold_blob_ref: None,
+                    }],
+                }],
+                edge_items: Vec::new(),
+                note: None,
+            },
+            diff_summary: None,
+        };
+        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+        let response = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_1000".to_string()),
+                resolved_by: Some("human:tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(response.remaining_items, 0);
+
+        let attributes: String = harness
+            .db
+            .conn()
+            .query_row(
+                "SELECT attributes_json FROM entities WHERE id = 'ent_platform';",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(attributes.contains("cold_blob_id"));
+        assert!(attributes.contains(&"a".repeat(64)));
+        assert!(!attributes.contains("SuperSecret"));
+        assert!(attributes.contains("rotated via proposal"));
+
+        let history: Vec<(Option<String>, Option<String>)> = {
+            let mut stmt = harness
+                .db
+                .conn()
+                .prepare(
+                    "SELECT old_value_masked, new_value_masked FROM field_history \
+                     WHERE entity_id = 'ent_platform' AND field_path = 'attributes.password_ref';",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        };
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, None);
+        assert_eq!(history[0].1.as_deref(), Some(MASK));
+        assert!(!history[0]
+            .1
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn edge_items_create_apply_in_same_transaction() {
+        let harness = Harness::new("edge");
+        harness.insert_platform("ent_a", "Acme", 1_000);
+        harness.insert_platform("ent_b", "Bravo", 1_000);
+        let request = CreateStagingProposalRequest {
+            source: StagingSource::Import,
+            actor: EntityActor::Import,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload {
+                entity_items: Vec::new(),
+                edge_items: vec![StagingEdgeItem {
+                    item_id: "edge_item_1".to_string(),
+                    action: StagingAction::Create,
+                    target_edge_id: Some("edge_created".to_string()),
+                    from_entity_id: "ent_a".to_string(),
+                    to_entity_id: "ent_b".to_string(),
+                    relation: EdgeRelation::Owns,
+                    group_id: None,
+                    metadata: None,
+                }],
+                note: None,
+            },
+            diff_summary: None,
+        };
+        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+        let response = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(response.applied_edge_ids, vec!["edge_created".to_string()]);
         assert_eq!(
-            committed_branch,
-            "proposal not found: ghost:s:8 [committed]"
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM edges WHERE id = 'edge_created';")
+                .unwrap(),
+            1
         );
+    }
 
-        inbox
-            .push(proposal(
-                "ghost:s:9",
-                vec![node("node_email_c", "c@example.com", AccountStatus::Active)],
-                Vec::new(),
-            ))
-            .unwrap();
-        inbox
-            .resolve(
-                "ghost:s:9",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        let discard_replay = inbox
-            .resolve(
-                "ghost:s:9",
-                StagingResolveAction::Discard,
-                None,
-                &mut store,
-                &storage,
-            )
-            .unwrap();
-        assert!(!discard_replay.merged, "同指纹丢弃重放必须幂等");
-        let discarded_branch = inbox
-            .resolve(
-                "ghost:s:9",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
-            )
-            .expect_err("已丢弃 ID 再提交必须分流提示");
-        assert_eq!(
-            discarded_branch,
-            "proposal not found: ghost:s:9 [discarded]"
-        );
+    #[test]
+    fn duplicate_item_ids_are_rejected() {
+        let harness = Harness::new("duplicate");
+        let err = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![
+                email_item("item_same", "a@example.com"),
+                email_item("item_same", "b@example.com"),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::InvalidArgument);
+    }
 
-        let unknown_branch = inbox
-            .resolve(
-                "ghost:s:404",
-                StagingResolveAction::Commit,
-                None,
-                &mut store,
-                &storage,
+    #[test]
+    fn address_fingerprint_is_recomputed_and_card_billing_validated() {
+        let harness = Harness::new("address");
+        let address_item = StagingEntityItem {
+            item_id: "item_addr".to_string(),
+            action: StagingAction::Create,
+            target_entity_id: Some("ent_addr".to_string()),
+            expected_target_revision: None,
+            entity_type: EntityType::Address,
+            display_name: Some("Billing".to_string()),
+            region_code: None,
+            group_ids: Vec::new(),
+            status: None,
+            tags: Vec::new(),
+            attributes: Some(EntityAttributes::Address(AddressAttributes {
+                label: None,
+                country_code: "US".to_string(),
+                region_code: Some("CA".to_string()),
+                admin_area: None,
+                city: Some("San Francisco".to_string()),
+                line1: Some("1 Market St".to_string()),
+                line2: None,
+                postal_code: "94107".to_string(),
+                fingerprint: None,
+                fingerprint_algo: None,
+                is_default_billing: None,
+                notes: None,
+            })),
+            field_patches: Vec::new(),
+            cold_blob_refs: Vec::new(),
+        };
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &create_request(vec![address_item]),
+        )
+        .unwrap();
+        resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        let attributes: String = harness
+            .db
+            .conn()
+            .query_row(
+                "SELECT attributes_json FROM entities WHERE id = 'ent_addr';",
+                [],
+                |row| row.get(0),
             )
-            .expect_err("未知 ID 必须分流提示");
-        assert_eq!(unknown_branch, "proposal not found: ghost:s:404 [unknown]");
-        std::fs::remove_file(path).ok();
+            .unwrap();
+        let parsed: EntityAttributes = serde_json::from_str(&attributes).unwrap();
+        match parsed {
+            EntityAttributes::Address(address) => {
+                assert!(address.fingerprint.is_some());
+                assert!(address.fingerprint_algo.is_some());
+            }
+            other => panic!("unexpected attributes: {other:?}"),
+        }
     }
 }

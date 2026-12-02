@@ -1,6 +1,7 @@
 <!-- Anchor Vault v4.4 · 资产库视图（S2）
      视觉权威源：mm4.4..html .vault-grid 段
      规格书：CH-03 §3.2 / CH-02 §2.4 field_history 契约
+     P1A-FE-WIRE：全量接真实 vaultStore，0 假数据。
 
      布局：三栏定屏
        左栏 (210px)   · 严格父子分层目录
@@ -8,133 +9,354 @@
        右栏 (1fr)     · 结果优先本体页 + 右侧弹出历史抽屉
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import {
+    hasTauriRuntime,
+    vaultStore,
+    listEntities,
+    listGroups,
+    getEntity,
+    upsertEntity,
+    deleteEntity,
+    restoreEntity,
+    listFieldHistory,
+    rollbackField,
+    sealSecret,
+    revealSecret,
+    recordUsageEvent,
+    refreshOverview,
+    refreshGraphProjection,
+  } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
+  import type { EntityType, EntitySummary } from "../types";
 
-  // ---- 类型 ----
-  interface FieldHistory { field: string; old_val: string; new_val: string; ts: number; }
-  interface VaultRecord {
-    id: string; code: string; name: string; cat: string; group: string;
-    region: string; status: "ok" | "warn" | "err" | "banned" | "cooldown";
-    email: string; card_last4: string; password: string; api_key: string;
-    history: FieldHistory[];
-    [key: string]: unknown;   // 允许字符串索引，支持 field_history 动态读写
-  }
-
-  // ---- Mock 数据（开发态，后续由 Rust IPC 替换） ----
-  const mockRecords: VaultRecord[] = [
-    {
-      id: "a-1", code: "ST", name: "Stripe · DE",     cat: "Finance", group: "Overseas A", region: "US-DE", status: "ok",
-      email: "ops@anchor.studio", card_last4: "1185", password: "Anchor_Stri#2026", api_key: "rk_live_51Pq…",
-      history: [
-        { field: "password", old_val: "Anchor_Stri#2025", new_val: "Anchor_Stri#2026", ts: 1748822400 },
-        { field: "api_key",  old_val: "rk_live_49Lm…",   new_val: "rk_live_51Pq…",   ts: 1748736000 },
-      ],
-    },
-    {
-      id: "a-2", code: "AW", name: "AWS · us-east-1", cat: "Cloud",   group: "Overseas A", region: "US-CA", status: "ok",
-      email: "rayyy@gmail.com", card_last4: "4829", password: "Anchor_Aws#2026", api_key: "AKIAIOSFODNN7…",
-      history: [
-        { field: "password", old_val: "Aws_Init2025#88", new_val: "Anchor_Aws#2026", ts: 1747872000 },
-      ],
-    },
-    {
-      id: "a-3", code: "OA", name: "OpenAI · Main",   cat: "AI",      group: "Daily",      region: "US-CA", status: "err",
-      email: "rayyy@gmail.com", card_last4: "4829", password: "Anchor_Open#2026", api_key: "sk-proj-9aK4…",
-      history: [
-        { field: "password", old_val: "Op_Legacy#99",    new_val: "Anchor_Open#2026", ts: 1746662400 },
-      ],
-    },
-    {
-      id: "a-4", code: "OC", name: "Oracle · Tokyo",  cat: "Cloud",   group: "APAC Node",  region: "JP-TYO", status: "warn",
-      email: "jinnan@outlook.jp", card_last4: "9910", password: "Anchor_Orac#2026", api_key: "138.2.44.19",
-      history: [],
-    },
-    {
-      id: "a-5", code: "OB", name: "Oracle · Old-US", cat: "Cloud",   group: "Overseas A", region: "US-CA", status: "banned",
-      email: "rayyy@gmail.com", card_last4: "4829", password: "Old_Banned#24", api_key: "",
-      history: [],
-    },
-  ];
-
-  const categories = ["All", "Finance", "Cloud", "AI"];
+  type Cat = "All" | EntityType | "recycle";
+  const categories: Cat[] = ["All", "platform_account", "card", "identity", "email", "phone", "address", "proxy_node", "browser_container", "cloud_account", "ssh_key"];
 
   // ---- UI 状态 ----
-  let selectedCat = $state("All");
-  let selectedId  = $state("a-1");
+  let selectedCat = $state<Cat>("All");
+  let selectedGroup = $state<string | null>(null);
+  let selectedId = $state<string | null>(null);
   let showHistory = $state(false);
+  let showCreate = $state(false);
 
-  // 编辑状态：当前正在编辑哪个字段（null = 不在编辑）
+  // 编辑状态
   let editingField = $state<string | null>(null);
   let editingValue = $state("");
 
-  // 过滤后的清单
-  const list = $derived(
-    selectedCat === "All" ? mockRecords : mockRecords.filter(r => r.cat === selectedCat)
+  // 高敏显露（按住）：本地明文，用后即清
+  let revealed = $state<Record<string, string>>({});
+
+  // 新建表单
+  let newType = $state<EntityType>("platform_account");
+  let newName = $state("");
+  let newRegion = $state("");
+  let newGroup = $state<string>("");
+  let newSecret = $state("");
+  let newBillingAddress = $state("");
+
+  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const groups = $derived(vaultStore.groups);
+  const entities: EntitySummary[] = $derived(vaultStore.entities);
+  const archived: EntitySummary[] = $derived(vaultStore.archivedEntities);
+  const detail = $derived(vaultStore.selectedEntity);
+  const history = $derived(vaultStore.fieldHistory);
+
+  const list = $derived.by(() => {
+    if (selectedCat === "recycle") return archived;
+    let out = entities;
+    if (selectedCat !== "All") out = out.filter((e) => e.entity_type === selectedCat);
+    const g = selectedGroup;
+    if (g) out = out.filter((e) => e.group_ids?.includes(g));
+    return out;
+  });
+  const selectedRecord = $derived(
+    list.find((r) => r.id === selectedId) ?? list[0] ?? null,
   );
-  const selectedRecord = $derived(list.find(r => r.id === selectedId) ?? list[0]);
+
+  async function reload() {
+    if (!hasTauriRuntime()) return;
+    try {
+      if (selectedCat === "recycle") {
+        await listEntities({ only_archived: true });
+      } else {
+        await listEntities({ include_archived: false });
+      }
+      await listGroups().catch(() => {});
+    } catch { /* 错误已记入 vaultStore.error */ }
+  }
+
+  async function selectEntity(id: string) {
+    selectedId = id;
+    revealed = {};
+    editingField = null;
+    if (!hasTauriRuntime()) return;
+    try {
+      await getEntity(id);
+      await listFieldHistory({ entity_id: id }).catch(() => {});
+    } catch { /* 保持空态 */ }
+  }
+
+  onMount(() => {
+    void reload();
+  });
 
   // S6：从图谱双击 / 命令面板定位到指定档案
   $effect(() => {
     const fid = appState.focusVaultId;
     if (!fid) return;
-    const rec = mockRecords.find((r) => r.id === fid);
-    if (rec) {
-      selectedCat = "All";
-      selectedId = rec.id;
-      showToast(t("gr_open_vault"));
-    } else {
-      showToast(t("palette_no_asset"));
-    }
-    appState.focusVaultId = null;
+    selectedCat = "All";
+    selectedGroup = null;
+    void (async () => {
+      await reload();
+      const all = [...vaultStore.entities, ...vaultStore.archivedEntities];
+      if (all.some((r) => r.id === fid)) {
+        await selectEntity(fid);
+        showToast(t("gr_open_vault"));
+      } else {
+        showToast(t("palette_no_asset"));
+      }
+      appState.focusVaultId = null;
+    })();
   });
 
-  // ---- 防窥辅助 ----
-  function masked(v: string): string {
-    return appState.mask ? "••••••" : v;
-  }
-  function maskField(v: string): string {
-    // 高敏字段：常态掩码（密码/卡号/API Key）
-    return "••••••••••••";
-  }
+  $effect(() => {
+    if (!selectedId && list[0]) {
+      void selectEntity(list[0].id);
+    }
+  });
 
-  // ---- 原地编辑 ----
+  // ---- 原地编辑写回（upsertEntity 自动压 field_history） ----
   function startEdit(field: string, currentVal: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
     editingField = field;
     editingValue = currentVal;
   }
-  function commitEdit(record: VaultRecord, field: string) {
-    if (!editingField) return;
-    // 在 mock 中压栈历史（生产走 Rust IPC vault_upsert_node）
-    const old = String(record[field] ?? "");
-    if (editingValue !== old) {
-      record.history.unshift({ field, old_val: old, new_val: editingValue, ts: Math.floor(Date.now() / 1000) });
-      record[field] = editingValue;
-      showToast(`已保存 · ${field}`);
+  async function commitEdit() {
+    if (!editingField || !detail) return;
+    const field = editingField;
+    const ent = detail.entity;
+    try {
+      const attrs = { ...(ent.attributes as unknown as Record<string, unknown>) };
+      if (field === "display_name") {
+        await upsertEntity({ id: ent.id, display_name: editingValue, attributes: ent.attributes, change_source: "manual_edit" });
+      } else if (field === "region_code") {
+        await upsertEntity({ id: ent.id, display_name: ent.display_name, region_code: editingValue || undefined, attributes: ent.attributes, change_source: "manual_edit" });
+      } else {
+        attrs[field] = editingValue;
+        await upsertEntity({ id: ent.id, display_name: ent.display_name, attributes: attrs as unknown as typeof ent.attributes, change_source: "manual_edit" });
+      }
+      showToast(`${appState.lang === "zh" ? "已保存" : "Saved"} · ${field}`);
+      await selectEntity(ent.id);
+      await refreshOverview().catch(() => {});
+      await refreshGraphProjection().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "保存失败" : "Save failed");
     }
     editingField = null;
   }
   function cancelEdit() { editingField = null; }
 
-  // ---- 隐私复制 ----
-  function copyField(val: string, label: string) {
+  // ---- 高敏按住显露与隐私复制 ----
+  async function revealField(blobId: string | undefined, key: string, entityId: string, field: string) {
+    if (appState.mask || !blobId) return;
+    try {
+      const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
+      revealed = { ...revealed, [key]: r.plaintext };
+      try {
+        await recordUsageEvent({ action: "reveal", target_entity_id: entityId, target_field: field, context: "vault" });
+      } catch { /* ignore */ }
+    } catch { /* 保持遮码 */ }
+  }
+  function hideField(key: string) {
+    const next = { ...revealed };
+    delete next[key];
+    revealed = next;
+  }
+  async function copySecret(blobId: string | undefined, entityId: string, field: string, label: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
-    navigator.clipboard?.writeText(val).catch(() => {});
-    showToast(`${t("copied")}: ${label}`);
+    if (!blobId) {
+      showToast(appState.lang === "zh" ? "该字段暂无密文" : "No secret for this field");
+      return;
+    }
+    try {
+      const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
+      await navigator.clipboard?.writeText(r.plaintext).catch(() => {});
+      showToast(`${t("copied")}: ${label}`);
+      try {
+        await recordUsageEvent({ action: "private_copy", target_entity_id: entityId, target_field: field, context: "vault" });
+      } catch { /* ignore */ }
+    } catch {
+      showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
+    }
   }
 
-  // ---- 历史行恢复 ----
-  function restoreHistory(record: VaultRecord, h: FieldHistory) {
-    const current = String(record[h.field] ?? "");
-    record.history.unshift({ field: h.field, old_val: current, new_val: h.old_val, ts: Math.floor(Date.now() / 1000) });
-    record[h.field] = h.old_val;
-    showToast(`已恢复 · ${h.field}`);
+  // ---- 字段历史一键回滚 ----
+  async function doRollback(historyId: string) {
+    try {
+      await rollbackField({ history_id: historyId });
+      showToast(appState.lang === "zh" ? "已回滚" : "Rolled back");
+      if (selectedId) await selectEntity(selectedId);
+    } catch {
+      showToast(appState.lang === "zh" ? "回滚失败" : "Rollback failed");
+    }
   }
 
-  function formatTs(ts: number): string {
-    const d = new Date(ts * 1000);
+  // ---- 软删与 30 天回收站还原 ----
+  async function doDelete() {
+    if (!detail) return;
+    try {
+      await deleteEntity({ entity_id: detail.entity.id });
+      showToast(appState.lang === "zh" ? "已移入回收站（30 天）" : "Moved to recycle bin (30 days)");
+      selectedId = null;
+      await reload();
+      await refreshOverview().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "删除失败" : "Delete failed");
+    }
+  }
+  async function doRestore(id: string) {
+    try {
+      await restoreEntity({ entity_id: id });
+      showToast(appState.lang === "zh" ? "已还原" : "Restored");
+      await reload();
+      await selectEntity(id);
+    } catch {
+      showToast(appState.lang === "zh" ? "还原失败" : "Restore failed");
+    }
+  }
+
+  // ---- 新建实体（高敏经 sealSecret 入冷块再 upsertEntity） ----
+  async function doCreate() {
+    if (!newName.trim()) {
+      showToast(appState.lang === "zh" ? "请填写名称" : "Name required");
+      return;
+    }
+    try {
+      if (newType === "platform_account") {
+        let password_ref = undefined;
+        if (newSecret) {
+          password_ref = await sealSecret({ kind: "password", plaintext: newSecret, hint: "login password" });
+        }
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "platform_account", platform_name: newName.trim(), service_type: "social_custom", password_ref } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "card") {
+        if (!newBillingAddress) {
+          showToast(appState.lang === "zh" ? "请先选择或创建随卡账单地址" : "Select a billing address first");
+          return;
+        }
+        let pan_ref = undefined;
+        if (newSecret) {
+          pan_ref = await sealSecret({ kind: "pan", plaintext: newSecret, hint: "card pan" });
+        }
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: {
+            kind: "card", brand: "other", last4: newName.trim().slice(-4),
+            billing_address_id: newBillingAddress, pan_ref,
+          } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "address") {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "address", country_code: newRegion || "US", postal_code: "00000" } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "email") {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "email", address: newName.trim() } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "phone") {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "phone", country_code: newRegion || "+1", number_digits: newName.trim().replace(/\D/g, "") || "0000000" } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "proxy_node") {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "proxy_node", name: newName.trim(), protocol: "socks5" } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "browser_container") {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "browser_container", label: newName.trim() } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "cloud_account") {
+        let root_credential_ref = undefined;
+        if (newSecret) {
+          root_credential_ref = await sealSecret({ kind: "api_key", plaintext: newSecret, hint: "cloud root" });
+        }
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "cloud_account", console_url: `https://${newName.trim().toLowerCase().replace(/[^a-z0-9.-]/g, "") || "console.local"}`, root_credential_ref } as never,
+          change_source: "manual_edit",
+        });
+      } else if (newType === "ssh_key") {
+        let private_key_ref = undefined;
+        if (newSecret) {
+          private_key_ref = await sealSecret({ kind: "private_key", plaintext: newSecret, hint: "ssh key" });
+        }
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "ssh_key", algorithm: "ed25519", public_key: newName.trim(), fingerprint: `SHA256:${newName.trim().slice(0, 16)}`, private_key_ref } as never,
+          change_source: "manual_edit",
+        });
+      } else {
+        await upsertEntity({
+          display_name: newName.trim(),
+          region_code: newRegion || undefined,
+          group_ids: newGroup ? [newGroup] : undefined,
+          attributes: { kind: "identity", subject_type: "natural_person" } as never,
+          change_source: "manual_edit",
+        });
+      }
+      newName = ""; newSecret = ""; newBillingAddress = "";
+      showCreate = false;
+      showToast(appState.lang === "zh" ? "已新建" : "Created");
+      await reload();
+      await refreshOverview().catch(() => {});
+      await refreshGraphProjection().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "新建失败" : "Create failed");
+    }
+    newSecret = "";
+  }
+
+  function formatTs(ms: number): string {
+    const d = new Date(ms);
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  }
+  function codeFor(name: string): string {
+    const clean = name.replace(/[^A-Za-z]/g, "").toUpperCase();
+    return (clean.slice(0, 2) || "··").padEnd(2, "·");
   }
 </script>
 
@@ -147,21 +369,58 @@
       {#each categories as cat}
         <button class="seg-b" class:on={selectedCat === cat}
           role="tab" aria-selected={selectedCat === cat}
-          onclick={() => { selectedCat = cat; selectedId = list[0]?.id ?? selectedId; }}>
+          onclick={() => { selectedCat = cat; selectedGroup = null; selectedId = null; void reload(); }}>
           {cat}
           <span class="f-mono" style="color:var(--t-4);font-size:10px;">
-            {cat === "All" ? mockRecords.length : mockRecords.filter(r => r.cat === cat).length}
+            {cat === "All" ? entities.length : cat === "recycle" ? archived.length : entities.filter((e) => e.entity_type === cat).length}
           </span>
         </button>
       {/each}
     </div>
   </div>
   <div style="display:flex;gap:6px;">
-    <!-- 高密表/标准卡切换占位（S2 阶段固定高密表） -->
     <span class="tag">高密表</span>
-    <button class="btn btn-xs" title="批量操作（后续实现）">批量操作</button>
+    {#if !isPreview}
+      <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
+        {appState.lang === "zh" ? "新建实体" : "New entity"}
+      </button>
+    {/if}
+    {#if isPreview}
+      <span class="tag">{appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
+    {/if}
   </div>
 </div>
+
+{#if showCreate}
+  <div class="sub-bar" style="border-bottom:1px solid var(--l-1);">
+    <select class="btn btn-xs" bind:value={newType} aria-label="type">
+      {#each categories.filter((c) => c !== "All" && c !== "recycle") as c}
+        <option value={c}>{c}</option>
+      {/each}
+    </select>
+    <input class="btn btn-xs" style="min-width:160px;" placeholder={appState.lang === "zh" ? "名称" : "Name"} bind:value={newName} />
+    <input class="btn btn-xs" style="width:90px;" placeholder="region" bind:value={newRegion} />
+    <select class="btn btn-xs" bind:value={newGroup} aria-label="group">
+      <option value="">— group —</option>
+      {#each groups as g (g.id)}
+        <option value={g.id}>{g.name}</option>
+      {/each}
+    </select>
+    {#if newType === "platform_account" || newType === "card"}
+      <input class="btn btn-xs" style="min-width:140px;" type="password" placeholder={appState.lang === "zh" ? "高敏（冷块）" : "Secret"} bind:value={newSecret} />
+    {/if}
+    {#if newType === "card"}
+      <select class="btn btn-xs" bind:value={newBillingAddress} aria-label="billing address">
+        <option value="">— billing —</option>
+        {#each entities.filter((e) => e.entity_type === "address") as a (a.id)}
+          <option value={a.id}>{a.display_name}</option>
+        {/each}
+      </select>
+    {/if}
+    <button class="btn btn-xs" onclick={() => { void doCreate(); }}>{appState.lang === "zh" ? "保存" : "Save"}</button>
+    <button class="btn btn-xs" onclick={() => { showCreate = false; newSecret = ""; }}>✕</button>
+  </div>
+{/if}
 
 <!-- 三栏主体 -->
 <div class="vault-grid">
@@ -170,22 +429,22 @@
   <aside class="v-col v-col-left" aria-label={t("va_dirs")}>
     <div class="v-col-head">{t("va_dirs")}</div>
     <div class="v-body">
-      <!-- 父级目录 -->
-      {#each categories as cat}
-        {@const count = cat === "All" ? mockRecords.length : mockRecords.filter(r => r.cat === cat).length}
-        <button class="v-parent"
-          class:on={selectedCat === cat && !list.find(r => r.id === selectedId)}
-          onclick={() => { selectedCat = cat; selectedId = list[0]?.id ?? selectedId; }}>
-          <span>{cat}</span>
-          <span class="f-mono v-count">{count}</span>
+      <div class="v-parent" class:on={selectedCat !== "recycle"}><span>{appState.lang === "zh" ? "全部分组" : "All groups"}</span></div>
+      {#each groups as g (g.id)}
+        <button class="v-child"
+          class:on={selectedGroup === g.id}
+          onclick={() => { selectedGroup = selectedGroup === g.id ? null : g.id; }}
+          style={selectedGroup === g.id ? "color:var(--gold);" : ""}>
+          <span>{g.name}</span>
+          <span class="f-mono v-count">{entities.filter((e) => e.group_ids?.includes(g.id)).length}</span>
         </button>
-        <!-- 子目录：在选中分类下展示分组 -->
-        {#if selectedCat === cat && cat !== "All"}
-          {#each [...new Set(list.map(r => r.group))] as grp}
-            <div class="v-child">{grp}</div>
-          {/each}
-        {/if}
       {/each}
+      <button class="v-parent"
+        class:on={selectedCat === "recycle"}
+        onclick={() => { selectedCat = "recycle"; selectedId = null; void reload(); }}>
+        <span>{appState.lang === "zh" ? "回收站" : "Recycle bin"}</span>
+        <span class="f-mono v-count">{archived.length}</span>
+      </button>
     </div>
   </aside>
 
@@ -193,190 +452,138 @@
   <section class="v-col v-col-mid" aria-label={t("va_list")}>
     <div class="v-col-head">
       {t("va_list")}
-      <span class="f-mono" style="color:var(--t-4);font-size:11px;font-weight:400;">({list.length})</span>
+      <span class="f-mono v-count">{list.length}</span>
     </div>
-    <div class="v-body" role="list">
+    <div class="v-body">
       {#each list as r (r.id)}
-        <button class="v-item" class:on={r.id === selectedId}
-          onclick={() => { selectedId = r.id; showHistory = false; editingField = null; }}
-          aria-label={`${r.name} · ${r.region}`}>
-          <div class="v-item-name">
-            {masked(r.name)}
-            {#if r.status === "err" || r.status === "banned"}
-              <span class="dot-err" title={t("risk_banned")}></span>
-            {:else if r.status === "warn"}
-              <span class="dot-warn" title={t("risk_dormant")}></span>
-            {/if}
-          </div>
-          <div class="v-item-sub f-mono">{r.region} · {r.group}</div>
+        <button class="v-item" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
+          <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
+          <span>
+            <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
+            <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+          </span>
         </button>
       {/each}
+      {#if list.length === 0}
+        <div class="v-empty">{appState.lang === "zh" ? (isPreview ? "预览模式·无持久化数据" : "空库 · 暂无实体") : "Empty"}</div>
+      {/if}
     </div>
   </section>
 
-  <!-- 右栏：结果优先本体页 + 历史抽屉 -->
+  <!-- 右栏：本体页 -->
   <section class="v-col v-col-right" aria-label={t("va_detail")}>
-    {#if selectedRecord}
-      <!-- 右栏次级工具栏 -->
-      <div class="v-col-head" style="justify-content:space-between;">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="tag">{selectedRecord.group}</span>
-          <span class="tag tag-{selectedRecord.status === 'ok' ? 'ok' : selectedRecord.status === 'warn' ? 'w' : 'r'}">
-            {#if selectedRecord.status === "ok"}{t("risk_isolated")}
-            {:else if selectedRecord.status === "warn"}{t("risk_dormant")}
-            {:else if selectedRecord.status === "banned"}{t("risk_banned")}
-            {:else if selectedRecord.status === "err"}风险{/if}
+    {#if detail}
+      {@const ent = detail.entity}
+      {@const attrs = ent.attributes as unknown as Record<string, unknown>}
+      <div class="v-col-head">
+        {appState.mask ? "••••••" : ent.display_name}
+        <span class="f-mono v-count">{ent.entity_type}</span>
+      </div>
+      <div class="v-body v-detail-wrap">
+       <div class="v-detail-body">
+        <div class="v-main-title">{appState.mask ? "••••••" : ent.display_name}</div>
+        <div class="v-region-line">{ent.entity_type}{ent.region_code ? ` · ${ent.region_code}` : ""}</div>
+        <div class="field-table">
+        <div class="sh-row">
+          <span class="sh-k">ID</span><span class="sh-cell"><b class="f-mono">{ent.id}</b></span>
+        </div>
+        <div class="sh-row">
+          <span class="sh-k">{appState.lang === "zh" ? "名称" : "Name"}</span><span class="sh-cell">
+          {#if editingField === "display_name"}
+            <input class="btn btn-xs" bind:value={editingValue} />
+            <button class="btn btn-xs" onclick={() => { void commitEdit(); }}>✓</button>
+            <button class="btn btn-xs" onclick={cancelEdit}>✕</button>
+          {:else}
+            <b>{appState.mask ? "••••••" : ent.display_name}</b>
+            {#if !isPreview}
+              <button class="cp" onclick={() => startEdit("display_name", ent.display_name)}>✎</button>
+            {/if}
+          {/if}
           </span>
         </div>
-        <div style="display:flex;gap:5px;">
-          <!-- 历史抽屉开关 -->
-          {#if selectedRecord.history.length > 0}
-            <button class="btn btn-xs" class:btn-gold={showHistory}
-              onclick={() => { showHistory = !showHistory; }}>
-              {t("va_history")} ({selectedRecord.history.length})
-            </button>
+        <div class="sh-row">
+          <span class="sh-k">region</span><span class="sh-cell">
+          {#if editingField === "region_code"}
+            <input class="btn btn-xs" bind:value={editingValue} />
+            <button class="btn btn-xs" onclick={() => { void commitEdit(); }}>✓</button>
+            <button class="btn btn-xs" onclick={cancelEdit}>✕</button>
+          {:else}
+            <b class="f-mono">{ent.region_code ?? "—"}</b>
+            {#if !isPreview}
+              <button class="cp" onclick={() => startEdit("region_code", ent.region_code ?? "")}>✎</button>
+            {/if}
           {/if}
-          <!-- 局部关联透视（占位） -->
-          <button class="btn btn-xs" title="局部关联透视">联 N</button>
+          </span>
         </div>
-      </div>
-
-      <!-- 本体内容区 + 历史抽屉并排 -->
-      <div class="v-detail-wrap">
-
-        <!-- 主体字段区 -->
-        <div class="v-detail-body">
-
-          <!-- 主标题 -->
-          <div class="v-main-title">{masked(selectedRecord.name)}</div>
-          <div class="f-mono v-region-line">{selectedRecord.region} · {selectedRecord.cat}</div>
-
-          <!-- 字段表：每行 32px 锁死，0px 抖动 -->
-          <div class="field-table">
-
-            <!-- 邮箱（非高敏，直显） -->
-            <div class="sh-row">
-              <span class="sh-k">Email</span>
-              <div class="sh-cell">
-                {#if editingField === "email"}
-                  <input class="sh-input" bind:value={editingValue}
-                    onblur={() => commitEdit(selectedRecord, "email")}
-                    onkeydown={(e) => { if (e.key === "Enter") commitEdit(selectedRecord, "email"); if (e.key === "Escape") cancelEdit(); }}
-                    aria-label="编辑 Email" />
-                {:else}
-                  <span class="sh-val" onclick={() => startEdit("email", selectedRecord.email)}
-                    title="点击编辑" role="button" tabindex="0"
-                    onkeydown={(e) => { if (e.key === "Enter") startEdit("email", selectedRecord.email); }}>
-                    {masked(selectedRecord.email)}
-                  </span>
-                {/if}
-              </div>
-              <button class="cp" onclick={() => copyField(selectedRecord.email, "Email")}
-                aria-label={t("masked_copy")}>
+        {#if ent.entity_type === "platform_account" || ent.entity_type === "cloud_account" || ent.entity_type === "card"}
+          {@const ref = attrs["password_ref"] ?? attrs["root_credential_ref"] ?? attrs["pan_ref"] ?? attrs["cvv_ref"]}
+          {@const blob = (ref as { cold_blob_id?: string } | undefined)?.cold_blob_id}
+          {@const key = `${ent.id}:secret`}
+          <div class="sh-row">
+            <span class="sh-k">{appState.lang === "zh" ? "高敏" : "Secret"}</span>
+            <span class="sh-cell"><b class="f-mono">{revealed[key] ?? "••••••••••••"}</b>
+            {#if !isPreview}
+              <button class="cp" onmousedown={() => { void revealField(blob, key, ent.id, "secret"); }} onmouseup={() => hideField(key)} onmouseleave={() => hideField(key)}>
+                {appState.lang === "zh" ? "按住显露" : "Hold"}
+              </button>
+              <button class="cp" onclick={() => { void copySecret(blob, ent.id, "secret", t("va_copy")); }}>
                 {t("va_copy")}
               </button>
-            </div>
-
-            <!-- 密码（高敏，常态掩码） -->
-            <div class="sh-row">
-              <span class="sh-k">{t("copy_pwd")}</span>
-              <div class="sh-cell">
-                {#if editingField === "password"}
-                  <input class="sh-input" bind:value={editingValue}
-                    onblur={() => commitEdit(selectedRecord, "password")}
-                    onkeydown={(e) => { if (e.key === "Enter") commitEdit(selectedRecord, "password"); if (e.key === "Escape") cancelEdit(); }}
-                    aria-label="编辑密码" />
-                {:else}
-                  <span class="sh-val" onclick={() => startEdit("password", selectedRecord.password)}
-                    title="点击编辑" role="button" tabindex="0"
-                    onkeydown={(e) => { if (e.key === "Enter") startEdit("password", selectedRecord.password); }}>
-                    {maskField(selectedRecord.password)}
-                  </span>
+            {/if}
+            </span>
+          </div>
+        {/if}
+        <div class="sh-row">
+          <span class="sh-k">{t("va_history")} ({history.length})</span><span class="sh-cell">
+          <button class="cp" onclick={() => { showHistory = !showHistory; }}>
+            {showHistory ? t("collapse") : t("va_history")}
+          </button>
+          </span>
+        </div>
+        {#if !isPreview}
+          <div class="sh-row">
+            <span class="sh-k">{appState.lang === "zh" ? "操作" : "Ops"}</span>
+            <span class="sh-cell">
+            {#if selectedCat === "recycle"}
+              <button class="btn btn-xs" onclick={() => { void doRestore(ent.id); }}>{appState.lang === "zh" ? "还原（30 天内）" : "Restore"}</button>
+            {:else}
+              <button class="btn btn-xs" onclick={() => { void doDelete(); }}>{appState.lang === "zh" ? "软删 → 回收站" : "Delete"}</button>
+            {/if}
+            </span>
+          </div>
+        {/if}
+        </div>
+       </div>
+      </div>
+      {#if showHistory}
+        <aside class="history-drawer" aria-label="字段历史版本">
+          <div class="history-head">
+            <span>{t("va_history")}</span>
+            <button class="lnk btn-xs" onclick={() => { showHistory = false; }}>{t("collapse")}</button>
+          </div>
+          <div class="history-body">
+            {#each history as h (h.id)}
+              <div class="history-row">
+                <div class="h-meta">
+                  <span class="h-field">{h.field_path}</span>
+                  <span class="h-ts f-mono">{formatTs(h.changed_at)}</span>
+                </div>
+                <div class="h-val f-mono">{h.old_value_masked ?? ""} → {h.new_value_masked ?? ""}</div>
+                {#if !isPreview}
+                  <button class="cp" onclick={() => { void doRollback(h.id); }} aria-label="回滚">{appState.lang === "zh" ? "回滚" : "Rollback"}</button>
                 {/if}
               </div>
-              <div style="display:flex;gap:3px;">
-                <button class="cp" onclick={() => copyField(selectedRecord.password, t("copy_pwd"))}
-                  aria-label={t("masked_copy")}>{t("va_copy")}</button>
-              </div>
-            </div>
-
-            <!-- API Key（高敏，常态掩码，可选） -->
-            {#if selectedRecord.api_key}
-              <div class="sh-row">
-                <span class="sh-k">{t("copy_key")}</span>
-                <div class="sh-cell">
-                  {#if editingField === "api_key"}
-                    <input class="sh-input" bind:value={editingValue}
-                      onblur={() => commitEdit(selectedRecord, "api_key")}
-                      onkeydown={(e) => { if (e.key === "Enter") commitEdit(selectedRecord, "api_key"); if (e.key === "Escape") cancelEdit(); }}
-                      aria-label="编辑 API Key" />
-                  {:else}
-                    <span class="sh-val" onclick={() => startEdit("api_key", selectedRecord.api_key)}
-                      title="点击编辑" role="button" tabindex="0"
-                      onkeydown={(e) => { if (e.key === "Enter") startEdit("api_key", selectedRecord.api_key); }}>
-                      {maskField(selectedRecord.api_key)}
-                    </span>
-                  {/if}
-                </div>
-                <button class="cp" onclick={() => copyField(selectedRecord.api_key, t("copy_key"))}
-                  aria-label={t("masked_copy")}>{t("va_copy")}</button>
-              </div>
+            {/each}
+            {#if history.length === 0}
+              <div class="v-empty">—</div>
             {/if}
-
-            <!-- 卡号末四位（非高敏显示，仅末四） -->
-            <div class="sh-row">
-              <span class="sh-k">Card</span>
-              <div class="sh-cell">
-                <span class="sh-val f-mono" style="color:var(--t-3);">
-                  •••• •••• •••• {selectedRecord.card_last4}
-                </span>
-              </div>
-              <span class="tag">{t("masked_copy")}</span>
-            </div>
-
           </div>
-          <!-- end field-table -->
-
-        </div>
-        <!-- end v-detail-body -->
-
-        <!-- 历史抽屉（右侧滑出，0px 抖动） -->
-        {#if showHistory && selectedRecord.history.length > 0}
-          <aside class="history-drawer" aria-label="字段历史版本">
-            <div class="history-head">
-              <span>{t("va_history")}</span>
-              <button class="lnk btn-xs" onclick={() => { showHistory = false; }}>收起</button>
-            </div>
-            <div class="history-body">
-              {#each selectedRecord.history as h, i (i)}
-                <div class="history-row">
-                  <div class="h-meta f-mono">
-                    <span class="h-field">{h.field}</span>
-                    <span class="h-ts">{formatTs(h.ts)}</span>
-                  </div>
-                  <div class="h-val f-mono">{maskField(h.old_val)}</div>
-                  <div style="display:flex;gap:3px;margin-top:3px;">
-                    <button class="cp" onclick={() => copyField(h.old_val, `旧值 ${h.field}`)}
-                      aria-label="复制旧值">{t("va_copy")}</button>
-                    <button class="cp" onclick={() => restoreHistory(selectedRecord, h)}
-                      aria-label="恢复此版本">恢复</button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          </aside>
-        {/if}
-
-      </div>
-      <!-- end v-detail-wrap -->
-
+        </aside>
+      {/if}
     {:else}
-      <div class="v-empty">
-        <span class="f-mono" style="color:var(--t-4);font-size:11.5px;">暂无档案</span>
-      </div>
+      <div class="v-empty">{appState.lang === "zh" ? (isPreview ? "预览模式·无持久化数据" : "空库 · 暂无实体") : "Empty"}</div>
     {/if}
   </section>
-
 </div>
 
 <style>

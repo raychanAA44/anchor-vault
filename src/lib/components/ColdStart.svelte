@@ -5,7 +5,6 @@
      本文件是纯视觉/交互壳，主密码与恢复短语仅存在于组件内存，不写盘、不联网。
 -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
   import { t } from "../i18n";
 
@@ -50,78 +49,9 @@
     master.length >= 12 && master === confirm && noCommon && (entropy >= 2 || weakAck),
   );
 
-  // ── 03 恢复短语 ────────────────────────────────────────────
-  const phrase = [
-    "anchor", "cedar", "harbor", "copper", "willow", "signal",
-    "quartz", "meadow", "lantern", "cipher", "violet", "summit",
-    "silver", "orchard", "beacon", "marble", "hollow", "nectar",
-    "pillar", "canyon", "ember", "fusion", "garden", "tunnel",
-  ];
-  let wordsMasked = $state(true);
-  let verifying = $state(false);
-  let challengePositions = $state<number[]>([3, 11, 19]);
-  let bank = $state<string[]>([]);
-  let picks = $state<string[]>([]);
-  let wrongPick = $state(false);
-  let countdown = $state(10);
-  let countdownTimer: ReturnType<typeof setInterval> | null = null;
-  let wrongTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const recoveryReady = $derived(picks.length === 3 && countdown <= 0);
-
-  function shuffle<T>(arr: T[]): T[] {
-    const out = [...arr];
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [out[i], out[j]] = [out[j], out[i]];
-    }
-    return out;
-  }
-
-  function startVerify() {
-    const all = Array.from({ length: 24 }, (_, i) => i + 1);
-    challengePositions = shuffle(all).slice(0, 3).sort((a, b) => a - b);
-    const correct = challengePositions.map((p) => phrase[p - 1]);
-    const decoys = shuffle(phrase.filter((w) => !correct.includes(w))).slice(0, 9);
-    bank = shuffle([...correct, ...decoys]);
-    picks = [];
-    wrongPick = false;
-    wordsMasked = false;
-    verifying = true;
-    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-    countdown = 10;
-  }
-
-  function pickWord(word: string) {
-    if (picks.length >= 3) return;
-    const expected = phrase[challengePositions[picks.length] - 1];
-    if (word === expected) {
-      picks = [...picks, word];
-      wrongPick = false;
-      if (picks.length === 3) startCountdown();
-    } else {
-      wrongPick = true;
-      if (wrongTimer) clearTimeout(wrongTimer);
-      wrongTimer = setTimeout(() => { wrongPick = false; }, 1100);
-    }
-  }
-
-  function startCountdown() {
-    if (countdownTimer) clearInterval(countdownTimer);
-    countdown = 10;
-    countdownTimer = setInterval(() => {
-      countdown = Math.max(0, countdown - 1);
-      if (countdown <= 0 && countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-    }, 1000);
-  }
-
-  function resetVerify() {
-    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
-    picks = [];
-    countdown = 10;
-    wrongPick = false;
-    startVerify();
-  }
+  // ── 03 恢复短语（P1A-FE-WIRE：Phase 3 前无独立恢复路径，诚实说明 + 显式确认） ──
+  let recoveryAck = $state(false);
+  const recoveryReady = $derived(recoveryAck);
 
   // ── 04 信任证明 ────────────────────────────────────────────
   let trustAck = $state(false);
@@ -152,7 +82,6 @@
   }
 
   function finish() {
-    if (countdownTimer) clearInterval(countdownTimer);
     appState.coldStartOpen = false;
     appState.page = "overview";
     showToast(t("cold_done"));
@@ -178,11 +107,6 @@
     if (!appState.coldStartOpen) return;
     if (e.key === "Escape" && previewExit) closePreview();
   }
-
-  onDestroy(() => {
-    if (countdownTimer) clearInterval(countdownTimer);
-    if (wrongTimer) clearTimeout(wrongTimer);
-  });
 
   const steps = $derived([
     { n: 1, title: t("cold_step1"), desc: t("cold_step1_desc") },
@@ -340,69 +264,18 @@
         {:else if step === 3}
           <div class="cs-eyebrow f-mono">03 · {t("cold_step3")}</div>
           <h1>{t("cold_recovery_title")}</h1>
-          <p class="cs-lead">{t("cold_recovery_desc")}</p>
-
-          <div class="phrase-head">
-            <span class="f-mono">BIP-39 · 24 WORDS</span>
-            <button class="btn btn-xs" onclick={() => { wordsMasked = !wordsMasked; }}>
-              {wordsMasked ? t("cold_recovery_show") : t("cold_recovery_mask")}
-            </button>
-          </div>
-          <div class="phrase-grid">
-            {#each phrase as word, i (word)}
-              <span class="phrase-cell">
-                <i class="f-mono">{String(i + 1).padStart(2, "0")}</i>
-                <b class="f-mono">{wordsMasked ? "••••••" : word}</b>
-              </span>
-            {/each}
-          </div>
-
-          {#if !verifying}
-            <button class="btn btn-gold cs-verify-btn" onclick={startVerify}>{t("cold_recovery_verify")}</button>
-          {:else}
-            <div class="verify-box">
-              <div class="verify-head">
-                <span class="cs-field-label">
-                  {t("cold_recovery_pick", { a: challengePositions[0], b: challengePositions[1], c: challengePositions[2] })}
-                </span>
-                <span class="f-mono verify-count">{picks.length} / 3</span>
-              </div>
-              <div class="verify-picks">
-                {#each [0, 1, 2] as i (i)}
-                  <span class="pick-slot" class:filled={picks[i]}>
-                    <i class="f-mono">{challengePositions[i]}</i>
-                    {picks[i] ?? "—"}
-                  </span>
-                {/each}
-              </div>
-              {#if wrongPick}<div class="cs-error">{t("cold_recovery_wrong")}</div>{/if}
-              <div class="word-bank">
-                {#each bank as word (word)}
-                  <button class="word-chip f-mono" class:used={picks.includes(word)} onclick={() => pickWord(word)} disabled={picks.includes(word)}>
-                    {word}
-                  </button>
-                {/each}
-              </div>
-              <div class="verify-actions">
-                <button class="lnk btn-xs" onclick={resetVerify}>{t("cold_recovery_reset")}</button>
-                {#if picks.length === 3}
-                  <span class="tag tag-ok">{t("cold_recovery_ok")}</span>
-                {/if}
-              </div>
+          <p class="cs-lead">{appState.lang === "zh" ? "恢复短语将于 Phase 3 启用，当前无独立恢复路径。" : "Recovery phrase will be enabled in Phase 3; currently no standalone recovery path."}</p>
+          <div class="countdown-card ready">
+            <div class="countdown-head">
+              <span class="f-mono">PHASE 3</span>
+              <b>{appState.lang === "zh" ? "诚实说明" : "Honest notice"}</b>
             </div>
-          {/if}
-
-          {#if picks.length === 3}
-            <div class="countdown-card" class:ready={countdown <= 0}>
-              <div class="countdown-head">
-                <span class="f-mono">10s DELAY</span>
-                <b>{countdown > 0 ? t("cold_countdown", { s: countdown }) : t("cold_recovery_ok")}</b>
-              </div>
-              <p>{t("cold_countdown_note")}</p>
-              <div class="cd-track"><span style={`width:${(10 - countdown) * 10}%`}></span></div>
-              {#if countdown > 0}<span class="cd-wait f-mono">{t("cold_recovery_wait")}</span>{/if}
-            </div>
-          {/if}
+            <p>{appState.lang === "zh" ? "当前版本不生成、不展示任何助记词，不做伪验证。请勾选确认后继续。" : "This build generates no mnemonic and performs no mock verification. Check to continue."}</p>
+            <label class="st-lab-row" style="cursor:pointer;">
+              <input type="checkbox" checked={recoveryAck} onchange={(e) => { recoveryAck = (e.target as HTMLInputElement).checked; }} />
+              <span>{appState.lang === "zh" ? "我已知晓：当前无独立恢复路径" : "I understand: no standalone recovery path yet"}</span>
+            </label>
+          </div>
 
         {:else if step === 4}
           <div class="cs-eyebrow f-mono">04 · {t("cold_step4")}</div>
@@ -682,38 +555,13 @@
   .weak-ack input { margin-top: 2px; accent-color: var(--gold); }
   .cs-security-note { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 9px; color: var(--t-4); }
 
-  /* 03 */
-  .phrase-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; max-width: 640px; }
-  .phrase-head span { font-size: 9px; color: var(--gold); letter-spacing: 0.1em; }
-  .phrase-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1px; background: var(--l-1); border: 1px solid var(--l-1); margin-top: 6px; max-width: 640px; }
-  .phrase-cell { background: var(--bg-1); display: flex; align-items: center; gap: 6px; padding: 5px 7px; min-width: 0; }
-  .phrase-cell i { font-style: normal; font-size: 8px; color: var(--t-4); width: 13px; flex-shrink: 0; }
-  .phrase-cell b { font-size: 10px; font-weight: 400; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }
-  .cs-verify-btn { margin-top: 13px; }
-  .verify-box { margin-top: 13px; max-width: 640px; border: 1px solid var(--l-g); background: var(--bg-1); padding: 10px 11px; }
-  .verify-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-  .verify-count { font-size: 9px; color: var(--gold); }
-  .verify-picks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin: 7px 0; }
-  .pick-slot { display: flex; align-items: center; gap: 6px; border: 1px dashed var(--l-2); padding: 5px 7px; font-size: 10.5px; color: var(--t-4); }
-  .pick-slot.filled { border-style: solid; border-color: var(--ok); color: var(--t-1); background: rgba(74,166,120,0.06); }
-  .pick-slot i { font-style: normal; font-size: 8px; color: var(--t-4); }
-  .word-bank { display: flex; flex-wrap: wrap; gap: 4px; }
-  .word-chip {
-    border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-2);
-    font-size: 9.5px; padding: 2px 6px; border-radius: 2px; cursor: pointer;
-  }
-  .word-chip:hover { border-color: var(--l-g); color: var(--gold); }
-  .word-chip.used { opacity: 0.28; text-decoration: line-through; cursor: default; }
-  .verify-actions { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+  /* 03 · Phase 3 honest notice reuses .countdown-card below */
   .countdown-card { margin-top: 13px; max-width: 640px; border: 1px solid var(--warn); background: var(--bg-1); padding: 9px 11px; }
   .countdown-card.ready { border-color: var(--ok); }
   .countdown-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .countdown-head span { font-size: 8.5px; color: var(--warn); letter-spacing: 0.08em; }
   .countdown-head b { font-size: 11.5px; color: var(--t-1); font-weight: 600; }
   .countdown-card p { font-size: 10px; line-height: 1.5; color: var(--t-3); margin: 4px 0 6px; }
-  .cd-track { height: 2px; background: var(--l-1); }
-  .cd-track span { display: block; height: 100%; background: var(--gold); transition: width 0.35s linear; }
-  .cd-wait { display: block; font-size: 8.5px; color: var(--t-4); margin-top: 4px; }
 
   /* 04 */
   .trust-hero {

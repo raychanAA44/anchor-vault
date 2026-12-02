@@ -3,6 +3,10 @@
 //! 零网络：表格仅用 `calamine`（xlsx/xls/xlsb/ods）与 `csv` 两个本地解析库；
 //! 粘贴解析只用标准库字符扫描，不引入正则引擎。
 //! 本模块只生成 `MutationProposal`，绝不触碰 `GraphStore` 与 `VaultStorage`。
+//!
+//! V0.1 冻结夹具：生产启动路径不引用本模块，仅保留表格/粘贴确定性解析回归。
+
+#![allow(dead_code)] // 冻结测试夹具：保留表格/粘贴确定性解析回归，生产启动路径不引用。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

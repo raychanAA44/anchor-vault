@@ -1,9 +1,9 @@
 <!-- Anchor Vault v4.4 · 设置抽屉（S6）
-     规格书 CH-01 §1.2：设置是 T4 低频独立后台，日常零打扰；这里提供外观、
-     安全、界面状态预览与关于四段。不接后端加密逻辑。
+     P1A-FE-WIRE：02 安全状态接真实 vaultStore.securityStatus，预览态显式 warn，桌面态如实渲染。
 -->
 <script lang="ts">
   import { appState, setTheme, showToast, showNotice } from "../stores/appState.svelte";
+  import { hasTauriRuntime, refreshSecurityStatus, vaultStore } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
 
   function close() {
@@ -39,8 +39,6 @@
 
   function demoFieldError() {
     appState.demoFieldError = true;
-    appState.demoEmpty = false;
-    appState.page = "register";
     appState.settingsOpen = false;
     showToast(t("err_field_demo"));
   }
@@ -55,6 +53,51 @@
     appState.settingsOpen = false;
     showToast(t("lock_locked_toast"));
   }
+
+  // 抽屉打开即刷新真实安全状态；预览态由 store 短路为空并标记 preview。
+  $effect(() => {
+    if (appState.settingsOpen && hasTauriRuntime()) {
+      void refreshSecurityStatus().catch(() => {});
+    }
+  });
+
+  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const sec = $derived(vaultStore.securityStatus);
+
+  const cipherDot = $derived.by(() => {
+    if (isPreview) return "dot-warn";
+    if (!sec) return "dot-warn";
+    if (sec.cipher_integrity === true) return "dot-ok";
+    if (sec.cipher_integrity === false) return "dot-err";
+    return "dot-warn";
+  });
+  const cipherLabel = $derived.by(() => {
+    if (isPreview) return appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent";
+    if (!sec) return appState.lang === "zh" ? "未检查" : "Unchecked";
+    if (sec.cipher_integrity === true) return `SQLCipher · WAL${sec.sqlcipher_version ? ` · ${sec.sqlcipher_version}` : ""}`;
+    if (sec.cipher_integrity === false) return appState.lang === "zh" ? "完整性异常" : "Integrity error";
+    return appState.lang === "zh" ? "未检查" : "Unchecked";
+  });
+  const netDot = $derived.by(() => {
+    if (isPreview) return "dot-warn";
+    if (!sec) return "dot-warn";
+    return sec.outbound_connections === 0 ? "dot-ok" : "dot-err";
+  });
+  const netLabel = $derived.by(() => {
+    if (isPreview) return appState.lang === "zh" ? "预览模式·不出网" : "Preview · offline";
+    if (!sec) return appState.lang === "zh" ? "未检查" : "Unchecked";
+    return `${sec.outbound_connections} outgoing · ${sec.csp_connect_src || "connect-src 'none'"}`;
+  });
+  const envLabel = $derived.by(() => {
+    if (isPreview) return appState.lang === "zh" ? "预览模式" : "Preview";
+    if (!sec) return appState.lang === "zh" ? "未检查" : "Unchecked";
+    const parts: string[] = [sec.envelope_status];
+    if (sec.dev_mode) parts.push("dev");
+    parts.push(sec.locked
+      ? (appState.lang === "zh" ? "已锁定" : "locked")
+      : (appState.lang === "zh" ? "已解锁" : "unlocked"));
+    return parts.join(" · ");
+  });
 </script>
 
 {#if appState.settingsOpen}
@@ -95,19 +138,19 @@
       <section class="st-section">
         <div class="st-sec-title f-mono">02 · {t("settings_security")}</div>
         <div class="st-status-row">
-          <span class="dot-ok"></span>
+          <span class={cipherDot}></span>
           <span>{t("settings_db")}</span>
-          <b class="f-mono">SQLCipher · WAL</b>
+          <b class="f-mono">{cipherLabel}</b>
         </div>
         <div class="st-status-row">
-          <span class="dot-ok"></span>
+          <span class={netDot}></span>
           <span>{t("settings_airgap")}</span>
-          <b class="f-mono">0 outgoing</b>
+          <b class="f-mono">{netLabel}</b>
         </div>
         <div class="st-status-row">
-          <span class="dot-ok"></span>
+          <span class={isPreview || !sec || sec.locked || sec.dev_mode ? "dot-warn" : "dot-ok"}></span>
           <span>{t("settings_backup")}</span>
-          <b class="f-mono">{t("settings_backup_ok")}</b>
+          <b class="f-mono">{envLabel}</b>
         </div>
         <div class="st-actions">
           <button class="btn btn-xs" onclick={replayBoot}>{t("settings_replay_boot")}</button>
@@ -142,9 +185,9 @@
             <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
             <circle cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.3"/>
           </svg>
-          <span>Anchor Vault</span>
+          <span>Anchor Vault · v4.4</span>
         </div>
-        <p class="f-mono">{t("settings_version")}</p>
+        <p>{t("settings_about_body")}</p>
       </section>
     </div>
   </div>
@@ -152,41 +195,34 @@
 
 <style>
   .settings-drawer {
-    position: fixed; z-index: 100; right: 0; top: var(--h-topbar); bottom: var(--h-bottombar);
-    width: 378px; display: flex; flex-direction: column;
-    background: var(--bg-1); border-left: 1px solid var(--l-g);
-    box-shadow: -18px 0 48px rgba(0,0,0,0.35);
-    animation: st-in 0.18s ease both;
+    position: fixed; top: 44px; right: 0; bottom: 28px; width: 300px;
+    background: var(--bg-1); border-left: 1px solid var(--l-1);
+    display: flex; flex-direction: column; z-index: 60;
   }
-  @keyframes st-in { from { transform: translateX(14px); opacity: 0; } to { transform: none; opacity: 1; } }
-
   .st-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 14px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
+    height: 40px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; border-bottom: 1px solid var(--l-1); flex: none;
   }
-  .st-head strong { display: block; font-size: 14px; font-weight: 600; color: var(--t-1); letter-spacing: 0.05em; }
-  .st-sub { display: block; font-size: 9px; color: var(--t-4); margin-top: 2px; }
-
-  .st-body { flex: 1; overflow-y: auto; padding: 4px 14px 18px; }
-  .st-section { padding: 12px 0; border-bottom: 1px solid var(--l-1); }
-  .st-section:last-child { border-bottom: none; }
-  .st-sec-title { font-size: 8.5px; letter-spacing: 0.14em; color: var(--gold); margin-bottom: 7px; }
-
-  .st-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; }
-  .st-label { font-size: 11.5px; color: var(--t-2); }
-
+  .st-head strong { font-size: 13px; color: var(--t-1); }
+  .st-sub { font-size: 10.5px; color: var(--t-4); margin-left: 6px; }
+  .st-body { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .st-section { display: flex; flex-direction: column; gap: 6px; }
+  .st-sec-title { font-size: 11px; color: var(--t-4); letter-spacing: 0.04em; }
+  .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; }
+  .st-label { font-size: 12.5px; color: var(--t-2); }
+  .seg { display: flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
+  .seg-b {
+    border: none; background: transparent; color: var(--t-3);
+    font-size: 11.5px; padding: 4px 10px; cursor: pointer; min-height: 24px;
+  }
+  .seg-b.on, .seg-b.class\:on, .seg-b[class~="on"] { background: var(--act); color: var(--gold); }
+  .seg-b.on { background: var(--act); color: var(--gold); }
   .st-toggle {
-    border: 1px solid var(--l-2); background: transparent; color: var(--t-3);
-    font-family: var(--font-serif); font-size: 11px; padding: 2px 8px;
-    border-radius: 2px; cursor: pointer;
+    border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
+    font-size: 11.5px; padding: 3px 10px; border-radius: 3px; cursor: pointer; min-height: 24px;
   }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-
-  .st-status-row {
-    display: flex; align-items: center; gap: 7px;
-    min-height: 24px; border-bottom: 1px solid var(--l-1);
-    font-size: 10.5px; color: var(--t-3);
-  }
+  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); }
   .st-status-row b { margin-left: auto; font-size: 9px; font-weight: 400; color: var(--t-4); }
   .st-actions { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
 

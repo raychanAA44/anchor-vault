@@ -8,6 +8,19 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import {
+    hasTauriRuntime,
+    vaultStore,
+    listStagingProposals,
+    resolveStagingProposal,
+    listEntities,
+    listMailMessages,
+    listIpSnapshots,
+    listRegistrationDrafts,
+    revealSecret,
+    refreshOverview,
+    refreshGraphProjection,
+  } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -35,10 +48,6 @@
 
   interface ToolRow { k: string; v: string; tone?: "err" | "warn" | "ok" }
   interface ToolResult { title: string; latency: string; summary: string; rows: ToolRow[] }
-
-  interface Proposal { id: string; source: string; title: string; desc: string }
-  interface McpClient { name: string; pid: number; scopes: string[]; last: string }
-  interface AuditRow { time: string; actor: string; action: string; result: string; ok: boolean }
 
   const tabs: { key: Tab; label: () => string; shortcut: string }[] = [
     { key: "cmd", label: () => t("tab_cmd"), shortcut: "1" },
@@ -98,6 +107,7 @@
     const seq = runSeq;
     lastIntent = q.slice(0, 120);
     cmdInput = q;
+    void refreshLiveOtp();
     running = true;
     traceCollapsed = false;
     artifact = null;
@@ -141,51 +151,88 @@
     }, 1380);
   }
 
+  let liveOtpCache = $state<{ code: string; from: string } | null>(null);
+  async function refreshLiveOtp() {
+    liveOtpCache = null;
+    if (!hasTauriRuntime()) return;
+    try {
+      const page = await listMailMessages({});
+      const now = Date.now();
+      const items = [...(page.items ?? [])]
+        .filter((m) => m.verification_code_ref)
+        .sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
+      for (const m of items) {
+        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
+        const ref = m.verification_code_ref;
+        if (!ref) continue;
+        try {
+          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
+          const code = plain.plaintext.trim();
+          if (!code) continue;
+          const from = m.from && typeof m.from === "object"
+            ? String((m.from as { address?: unknown }).address ?? "")
+            : "";
+          liveOtpCache = { code, from };
+          return;
+        } catch { continue; }
+      }
+    } catch { liveOtpCache = null; }
+  }
   function buildArtifact(q: string): Artifact {
+    const n = vaultStore.entities.length;
+    const ov = vaultStore.overview;
+    const drafts = vaultStore.registrationDrafts.length;
+    const pulse = ov?.usage_pulse_60d ?? [];
+    const today = pulse.length > 0 ? pulse[pulse.length - 1] : 0;
     if (/risk|风险|传导|propagat/i.test(q)) {
+      const buckets = ov?.risk_buckets;
+      const banned = buckets?.banned ?? 0;
+      const conflicts = ov?.cross_group_conflicts ?? 0;
       return {
-        title: "RISK PROPAGATION · TRACE",
+        title: "RISK PROPAGATION · LIVE",
         rows: [
-          { k: "ROOT", v: "Oracle · Old-US (banned source)", tone: "err" },
-          { k: "CHAIN", v: "acc-oracle-old → c-revolut → id-ray → addr-oxnard → net-76", tone: "err" },
-          { k: "AFFECTED", v: "7 nodes · 2 isolation groups", tone: "err" },
-          { k: "ACTION", v: "rotate card *2210 · isolate 76.170.82.0/24", tone: "warn" },
+          { k: "ENTITIES", v: `${n} tracked`, tone: n > 0 ? "ok" : "warn" },
+          { k: "BANNED", v: `${banned}`, tone: banned > 0 ? "err" : "ok" },
+          { k: "CONFLICTS", v: `${conflicts} cross-group`, tone: conflicts > 0 ? "err" : "ok" },
+          { k: "SOURCE", v: hasTauriRuntime() ? "SQLCipher · live" : "preview · non-persistent", tone: "ok" },
         ],
         note: t("cmd_inject_note"),
       };
     }
     if (/\bip\b|出口|代理|proxy/i.test(q)) {
       return {
-        title: "EGRESS HEALTH · SNAPSHOT",
+        title: "EGRESS HEALTH · LIVE",
         rows: [
-          { k: "PROXY", v: "Delaware home 68.132.44.91 (AS7922)", tone: "ok" },
-          { k: "RISK", v: "4 / 100 · 0 blocklist hits", tone: "ok" },
-          { k: "ZIP", v: "19901 · matched billing address", tone: "ok" },
-          { k: "ACTION", v: "bind to Oracle Cloud draft · keep container A1", tone: "warn" },
+          { k: "POLICY", v: "connect-src 'none' · 0 outbound", tone: "ok" },
+          { k: "ENTITIES", v: `${n} tracked`, tone: "ok" },
+          { k: "MODE", v: hasTauriRuntime() ? "desktop · SQLCipher" : "preview · non-persistent", tone: "ok" },
         ],
         note: t("cmd_inject_note"),
       };
     }
     if (/otp|验证码|过期/i.test(q)) {
+      const otp = liveOtpCache;
       return {
-        title: "OTP QUEUE · SWEEP",
-        rows: [
-          { k: "ACTIVE", v: "1 · noreply@oracle.com · 749208", tone: "ok" },
-          { k: "EXPIRED", v: "3 · purged from volatile cache", tone: "warn" },
-          { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
-        ],
+        title: "OTP QUEUE · LIVE",
+        rows: otp
+          ? [
+              { k: "ACTIVE", v: `1 · ${otp.from || "?"} · ${appState.mask ? "••••••" : otp.code}`, tone: "ok" },
+              { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
+            ]
+          : [
+              { k: "ACTIVE", v: appState.lang === "zh" ? "0 条活跃验证码" : "0 active codes", tone: "warn" },
+              { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
+            ],
         note: t("cmd_inject_note"),
       };
     }
     return {
-      title: "REGISTRATION DRAFT · ORACLE CLOUD",
+      title: "VAULT SNAPSHOT · LIVE",
       rows: [
-        { k: "GROUP", v: "Overseas A", tone: "ok" },
-        { k: "EMAIL", v: "ops@anchor.studio", tone: "ok" },
-        { k: "CARD", v: "Brex Corporate *1185", tone: "ok" },
-        { k: "ADDRESS", v: "Dover DE 19901 · ZIP matched", tone: "ok" },
-        { k: "EGRESS", v: "Delaware home 68.132.44.91", tone: "ok" },
-        { k: "CONFLICT", v: "0 cross-group card or subnet reuse", tone: "ok" },
+        { k: "ENTITIES", v: `${n}`, tone: n > 0 ? "ok" : "warn" },
+        { k: "DRAFTS", v: `${drafts} registration drafts`, tone: "ok" },
+        { k: "TODAY", v: `${today}x usage events`, tone: "ok" },
+        { k: "MODE", v: hasTauriRuntime() ? "desktop · SQLCipher" : "preview · non-persistent", tone: "ok" },
       ],
       note: t("cmd_inject_note"),
     };
@@ -273,71 +320,71 @@
   }
 
   function buildToolResult(id: string): ToolResult {
+    const n = vaultStore.entities.length;
+    const ov = vaultStore.overview;
     if (id === "audit") {
+      const buckets = ov?.risk_buckets;
       return {
-        title: "/audit · SIX-DIMENSION AUDIT",
-        latency: "118ms",
-        summary: "2 HIGH · 2 WATCH · 2 COMPLIANT",
+        title: "/audit · LIVE AUDIT",
+        latency: hasTauriRuntime() ? "live" : "preview",
+        summary: `${n} ENTITIES · ${ov?.cross_group_conflicts ?? 0} CONFLICTS`,
         rows: [
-          { k: t("tools_dim_1"), v: "2 high · Dover DE / Oxnard CA", tone: "err" },
-          { k: t("tools_dim_2"), v: "3 implicit · recovery email, phone, SSH", tone: "warn" },
-          { k: t("tools_dim_3"), v: "2 conflicts · card *4829, /24 76.170.82.0", tone: "err" },
-          { k: t("tools_dim_4"), v: "4 dormant · >60 days zero use", tone: "warn" },
-          { k: t("tools_dim_5"), v: "2 rotate · >180 days", tone: "warn" },
-          { k: t("tools_dim_6"), v: "0 plaintext key · compliant", tone: "ok" },
+          { k: t("tools_dim_1"), v: `${buckets?.banned ?? 0} banned · ${buckets?.risk_hold ?? 0} hold`, tone: (buckets?.banned ?? 0) > 0 ? "err" : "ok" },
+          { k: t("tools_dim_3"), v: `${ov?.cross_group_conflicts ?? 0} cross-group conflicts`, tone: (ov?.cross_group_conflicts ?? 0) > 0 ? "err" : "ok" },
+          { k: t("tools_dim_6"), v: n === 0 ? (appState.lang === "zh" ? "空库 · 0 条" : "empty · 0") : "live · SQLCipher", tone: "ok" },
         ],
       };
     }
     if (id === "ip") {
       return {
-        title: "/ip · SANDBOX PROBE",
-        latency: "86ms",
-        summary: "AS7922 · RISK 4 · 0 BLOCKLIST HITS",
+        title: "/ip · POLICY CHECK",
+        latency: hasTauriRuntime() ? "live" : "preview",
+        summary: "connect-src 'none' · 0 OUTBOUND",
         rows: [
-          { k: "ASN", v: "AS7922 Comcast · ISP native", tone: "ok" },
-          { k: "LOCATION", v: "Dover, DE · ZIP 19901", tone: "ok" },
-          { k: "ZIP CALIBRATION", v: "matched billing address", tone: "ok" },
-          { k: "BLOCKLISTS", v: "0 / 84", tone: "ok" },
-          { k: "rDNS", v: "c-68-132-44-91.hsd1.de.comcast.net", tone: "ok" },
+          { k: "POLICY", v: "connect-src 'none'", tone: "ok" },
+          { k: "OUTBOUND", v: `${vaultStore.securityStatus?.outbound_connections ?? 0}`, tone: "ok" },
         ],
       };
     }
     if (id === "history") {
       return {
-        title: "/history · CROSS-TABLE TRACE",
-        latency: "64ms",
-        summary: "8 HITS · field_history + appeal_logs + mail_messages",
-        rows: [
-          { k: "entities", v: "Oracle · Old-US · status=banned · 2026-08-14" },
-          { k: "field_history", v: "password rotated 2× · latest 2026-09-02", tone: "warn" },
-          { k: "appeal_logs", v: "appeal #A-119 · rejected · 2026-08-19", tone: "err" },
-          { k: "mail_messages", v: "3 receipts · 1 OTP · 0 plaintext retained", tone: "ok" },
-        ],
+        title: "/history · FIELD HISTORY",
+        latency: hasTauriRuntime() ? "live" : "preview",
+        summary: `${vaultStore.fieldHistory.length} LOADED ENTRIES`,
+        rows: vaultStore.fieldHistory.slice(0, 4).map((h) => ({
+          k: h.field_path,
+          v: `${h.old_value_masked ?? ""} → ${h.new_value_masked ?? ""}`,
+          tone: "warn" as const,
+        })),
       };
     }
     if (id === "risk") {
+      const rep = vaultStore.lastRiskReport;
       return {
-        title: "/risk · PROPAGATION CHAIN",
-        latency: "132ms",
-        summary: "ROOT 1 · 7 AFFECTED · DEPTH 4",
-        rows: [
-          { k: "ROOT", v: "Oracle · Old-US · banned source", tone: "err" },
-          { k: "HOP 1", v: "Revolut *2210 · tainted billing", tone: "err" },
-          { k: "HOP 2", v: "Ray Chen · identity reuse", tone: "err" },
-          { k: "HOP 3", v: "Oxnard CA 93035 · address + egress", tone: "err" },
-          { k: "HOP 4", v: "76.170.82.0/24 · AWS + OpenAI", tone: "err" },
-        ],
+        title: "/risk · PROPAGATION",
+        latency: hasTauriRuntime() ? "live" : "preview",
+        summary: rep ? `${rep.tier} · weight ${rep.max_weight}` : (appState.lang === "zh" ? "未选择节点" : "no node selected"),
+        rows: rep?.sources?.slice(0, 4).map((s) => ({
+          k: s.source_entity_id,
+          v: `weight ${s.weight}`,
+          tone: "err" as const,
+        })) ?? [{ k: "ENTITIES", v: `${n}`, tone: "ok" as const }],
       };
     }
     return {
-      title: "/mail-scan · UNMANAGED ACCOUNTS",
-      latency: "204ms",
-      summary: "5 MAILBOXES · 2 UNMANAGED · 1 LIVE OTP",
+      title: "/mail-scan · LIVE",
+      latency: hasTauriRuntime() ? "live" : "preview",
+      summary: liveOtpCache
+        ? (appState.lang === "zh" ? "1 条活跃验证码" : "1 live OTP")
+        : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
       rows: [
-        { k: "ops@anchor.studio", v: "142 messages · 0 unmanaged", tone: "ok" },
-        { k: "rayyy@gmail.com", v: "2 unmanaged accounts · Oracle / Mercury", tone: "warn" },
-        { k: "jinnan@outlook.jp", v: "0 unmanaged · 41 messages", tone: "ok" },
-        { k: "ACTION", v: "2 drafts staged · awaiting approval", tone: "warn" },
+        {
+          k: "OTP",
+          v: liveOtpCache
+            ? (appState.mask ? "••••••" : liveOtpCache.code)
+            : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
+          tone: liveOtpCache ? "ok" : "warn",
+        },
       ],
     };
   }
@@ -346,37 +393,112 @@
   const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
   const pipePath = isWindows ? "\\\\.\\pipe\\anchor-vault" : "/tmp/anchor-vault.sock";
 
-  const clients: McpClient[] = [
-    { name: "Claude Code", pid: 8841, scopes: ["topology", "soul"], last: "12:04:18" },
-    { name: "Cursor", pid: 11208, scopes: ["topology", "write"], last: "12:05:02" },
-  ];
+  const proposals = $derived(vaultStore.stagingProposals);
+  let selectedEntityItems = $state<Record<string, string[]>>({});
+  let selectedEdgeItems = $state<Record<string, string[]>>({});
+  let stagingError = $state<string | null>(null);
 
-  let proposals = $state<Proposal[]>([
-    { id: "p-1", source: "Claude Code", title: "批量整理 34 条旧邮箱", desc: "将 34 条未纳管邮箱合并至 6 个既有底座，保留 field_history。" },
-    { id: "p-2", source: "Cursor", title: "合并 3 个重复地址指纹", desc: "Dover DE 19901 的 3 份重复地址归一，预计删除 2 条孤儿记录。" },
-  ]);
-
-  const auditLog: AuditRow[] = [
-    { time: "12:06:41", actor: "Claude Code", action: "read vault://topology", result: "allowed · redacted", ok: true },
-    { time: "12:06:12", actor: "Cursor", action: "request full PAN", result: "denied · hard block", ok: false },
-    { time: "12:05:58", actor: "Cursor", action: "propose merge diff", result: "staged · pending", ok: true },
-    { time: "12:04:18", actor: "Claude Code", action: "read vault://soul", result: "allowed · 0 secrets", ok: true },
-  ];
+  async function reloadStaging() {
+    stagingError = null;
+    if (!hasTauriRuntime()) {
+      return;
+    }
+    try {
+      await listStagingProposals({});
+    } catch (raw) {
+      stagingError = raw && typeof raw === "object" && "message" in raw
+        ? String((raw as { message?: unknown }).message ?? "")
+        : String(raw ?? "");
+    }
+  }
 
   $effect(() => {
-    appState.pendingCount = proposals.length;
+    if (appState.consoleTab === "mcp" && appState.consoleOpen) {
+      void reloadStaging();
+    }
+  });
+  onMount(() => {
+    void reloadStaging();
+    void listEntities({}).catch(() => {});
+    void listRegistrationDrafts({}).catch(() => {});
+    void refreshOverview().catch(() => {});
+    void listIpSnapshots({}).catch(() => {});
   });
 
-  function approveProposal(id: string) {
-    proposals = proposals.filter((p) => p.id !== id);
-    showToast(t("mcp_approved"));
+  function toggleItem(map: Record<string, string[]>, pid: string, itemId: string) {
+    const cur = map[pid] ?? [];
+    map[pid] = cur.includes(itemId) ? cur.filter((x) => x !== itemId) : [...cur, itemId];
   }
-  function rejectProposal(id: string) {
-    proposals = proposals.filter((p) => p.id !== id);
-    showToast(t("mcp_rejected"));
+
+  async function approveProposal(id: string) {
+    const p = proposals.find((x) => x.id === id);
+    try {
+      await resolveStagingProposal({
+        proposal_id: id,
+        action: "approve",
+        expected_target_revision: p?.expected_target_revision,
+      });
+      showToast(t("mcp_approved"));
+      await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
+    } catch (raw) {
+      const msg = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      if (msg === "conflict" || msg === "version_conflict") {
+        showToast(appState.lang === "zh" ? "版本过期冲突 · 请刷新后重试" : "Version conflict · refresh and retry");
+        await reloadStaging();
+      } else {
+        showToast(appState.lang === "zh" ? "放行失败" : "Approve failed");
+      }
+    }
   }
-  function approveAll() {
-    proposals = [];
+  async function approvePartial(id: string) {
+    const p = proposals.find((x) => x.id === id);
+    try {
+      const sel = {
+        entity_item_ids: selectedEntityItems[id] && selectedEntityItems[id].length > 0 ? selectedEntityItems[id] : undefined,
+        edge_item_ids: selectedEdgeItems[id] && selectedEdgeItems[id].length > 0 ? selectedEdgeItems[id] : undefined,
+      };
+      const res = await resolveStagingProposal({
+        proposal_id: id,
+        action: "approve",
+        selection: sel,
+        expected_target_revision: p?.expected_target_revision,
+      });
+      showToast(`${t("mcp_approved")} · ${appState.lang === "zh" ? "剩余" : "remaining"} ${res.remaining_items}`);
+      await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
+    } catch (raw) {
+      const msg = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      if (msg === "conflict" || msg === "version_conflict") {
+        showToast(appState.lang === "zh" ? "版本过期冲突 · 请刷新后重试" : "Version conflict · refresh and retry");
+        await reloadStaging();
+      } else {
+        showToast(appState.lang === "zh" ? "部分批准失败" : "Partial approve failed");
+      }
+    }
+  }
+  async function rejectProposal(id: string) {
+    const p = proposals.find((x) => x.id === id);
+    try {
+      await resolveStagingProposal({
+        proposal_id: id,
+        action: "reject",
+        expected_target_revision: p?.expected_target_revision,
+      });
+      showToast(t("mcp_rejected"));
+    } catch {
+      showToast(appState.lang === "zh" ? "拒绝失败" : "Reject failed");
+    }
+  }
+  async function approveAll() {
+    for (const p of proposals.filter((x) => x.status === "pending")) {
+      try {
+        await resolveStagingProposal({
+          proposal_id: p.id,
+          action: "approve",
+          expected_target_revision: p.expected_target_revision,
+        });
+      } catch { /* 逐条尽力，冲突条目保留 */ }
+    }
+    await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     showToast(t("mcp_approved"));
   }
 
@@ -702,34 +824,19 @@
           <div class="mcp-note">{t("mcp_pending_hint")}</div>
 
           <div class="mcp-sec-title f-mono">{t("mcp_clients")}</div>
-          {#each clients as c (c.pid)}
-            <div class="mcp-client">
-              <div class="mc-main">
-                <span class="mc-name">{c.name}</span>
-                <span class="f-mono mc-pid">PID {c.pid}</span>
-                <span class="tag tag-ok">{t("mcp_trusted")}</span>
-              </div>
-              <div class="mc-meta f-mono">
-                <span>{c.last}</span>
-                {#each c.scopes as s (s)}
-                  <span class="scope">{s === "topology" ? t("mcp_scope_topology") : s === "soul" ? t("mcp_scope_soul") : t("mcp_scope_write")}</span>
-                {/each}
-              </div>
-            </div>
-          {/each}
+          <div class="mcp-note">{appState.lang === "zh" ? "Phase 4 外部服务端未启用 · 仅本地待审队列在线" : "Phase 4 external server not enabled · local queue only"}</div>
 
           <div class="mcp-note">{t("mcp_handle_note")}</div>
 
           <div class="mcp-sec-title f-mono">{t("mcp_audit")}</div>
           <div class="mcp-audit f-mono">
-            {#each auditLog as a (a.time)}
-              <div class="ma-row">
-                <span class="ma-time">{a.time}</span>
-                <span class="ma-actor">{a.actor}</span>
-                <span class="ma-action">{a.action}</span>
-                <span class="ma-res" class:bad={!a.ok}>{a.result}</span>
-              </div>
-            {/each}
+            <div class="ma-row">
+              <span class="ma-actor">{appState.lang === "zh" ? "本地待审队列" : "local queue"}</span>
+              <span class="ma-res">{proposals.filter((x) => x.status === "pending").length} pending</span>
+            </div>
+            {#if stagingError}
+              <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
+            {/if}
           </div>
         </aside>
 
@@ -739,25 +846,58 @@
               <span class="mp-title">{t("mcp_proposals")}</span>
               <span class="mp-sub">{t("mcp_write_gate")}</span>
             </div>
-            {#if proposals.length > 0}
-              <button class="btn btn-xs btn-gold" onclick={approveAll}>{t("mcp_approve_all")}</button>
+            {#if proposals.filter((x) => x.status === "pending").length > 0}
+              <button class="btn btn-xs btn-gold" onclick={() => { void approveAll(); }}>{t("mcp_approve_all")}</button>
             {/if}
+            <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
           </div>
 
-          {#if proposals.length === 0}
+          {#if proposals.filter((x) => x.status === "pending").length === 0}
             <div class="mp-empty f-mono">{t("mcp_no_pending")} · {t("mcp_none_left")}</div>
           {:else}
-            {#each proposals as p (p.id)}
+            {#each proposals.filter((x) => x.status === "pending") as p (p.id)}
               <article class="proposal">
                 <div class="prop-head">
-                  <span class="prop-source f-mono">{p.source} · {p.id}</span>
-                  <span class="tag tag-w">{t("pending")}</span>
+                  <span class="prop-source f-mono">{p.source} · {p.actor} · {p.action} · {p.id}</span>
+                  <span class="tag tag-w">{p.status}</span>
                 </div>
-                <div class="prop-title">{p.title}</div>
-                <p class="prop-desc">{p.desc}</p>
+                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} items`}</div>
+                <p class="prop-desc">
+                  {#if p.target_entity_id}<span class="f-mono">{p.target_entity_id}</span>{/if}
+                  {#if p.diff_summary.warnings?.length}
+                    <span> · {p.diff_summary.warnings.join(" / ")}</span>
+                  {/if}
+                </p>
+                {#if (p.payload.entity_items ?? []).length > 0}
+                  <div class="prop-items">
+                    {#each p.payload.entity_items ?? [] as it (it.item_id)}
+                      <label class="prop-item">
+                        <input type="checkbox"
+                          checked={(selectedEntityItems[p.id] ?? []).includes(it.item_id)}
+                          onchange={() => toggleItem(selectedEntityItems, p.id, it.item_id)} />
+                        <span class="f-mono">{it.action}</span>
+                        <span>{it.display_name ?? it.target_entity_id ?? it.item_id}</span>
+                      </label>
+                    {/each}
+                  </div>
+                {/if}
+                {#if (p.payload.edge_items ?? []).length > 0}
+                  <div class="prop-items">
+                    {#each p.payload.edge_items ?? [] as it (it.item_id)}
+                      <label class="prop-item">
+                        <input type="checkbox"
+                          checked={(selectedEdgeItems[p.id] ?? []).includes(it.item_id)}
+                          onchange={() => toggleItem(selectedEdgeItems, p.id, it.item_id)} />
+                        <span class="f-mono">{it.action} · {it.relation}</span>
+                        <span class="f-mono">{it.from_entity_id} → {it.to_entity_id}</span>
+                      </label>
+                    {/each}
+                  </div>
+                {/if}
                 <div class="prop-actions">
-                  <button class="btn btn-xs btn-gold" onclick={() => approveProposal(p.id)}>{t("mcp_approve")}</button>
-                  <button class="btn btn-xs" onclick={() => rejectProposal(p.id)}>{t("mcp_reject")}</button>
+                  <button class="btn btn-xs btn-gold" onclick={() => { void approveProposal(p.id); }}>{t("mcp_approve")}</button>
+                  <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{appState.lang === "zh" ? "按勾选批准" : "Approve selected"}</button>
+                  <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
                 </div>
               </article>
             {/each}
@@ -1064,17 +1204,9 @@
   }
   .pipe-path { font-size: 10px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mcp-note { font-size: 9.5px; color: var(--t-4); line-height: 1.45; margin-top: 4px; }
-  .mcp-client { border-bottom: 1px solid var(--l-1); padding: 5px 0; }
-  .mc-main { display: flex; align-items: center; gap: 7px; }
-  .mc-name { font-size: 11px; color: var(--t-2); }
-  .mc-pid { font-size: 9px; color: var(--t-4); }
-  .mc-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 3px; font-size: 9px; color: var(--t-4); }
-  .scope { border: 1px solid var(--l-1); padding: 0 4px; border-radius: 1px; }
   .mcp-audit { display: flex; flex-direction: column; gap: 2px; }
   .ma-row { display: flex; gap: 6px; font-size: 9px; color: var(--t-4); line-height: 1.45; }
-  .ma-time { color: var(--t-4); flex-shrink: 0; }
   .ma-actor { color: var(--t-3); width: 74px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ma-action { color: var(--t-4); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ma-res { color: var(--ok); flex-shrink: 0; }
   .ma-res.bad { color: var(--err); }
 
@@ -1088,5 +1220,8 @@
   .prop-source { font-size: 9px; color: var(--t-4); letter-spacing: 0.03em; }
   .prop-title { font-size: 11.5px; color: var(--t-2); margin-top: 3px; }
   .prop-desc { font-size: 10px; color: var(--t-4); line-height: 1.45; margin: 2px 0 5px; }
-  .prop-actions { display: flex; gap: 6px; }
+  .prop-actions { display: flex; gap: 6px; margin-top: 5px; }
+  .prop-items { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
+  .prop-item { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--t-2); cursor: pointer; }
+  .prop-item input { accent-color: var(--gold); }
 </style>

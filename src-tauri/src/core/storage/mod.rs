@@ -10,17 +10,16 @@ pub mod cold;
 pub mod keys;
 pub mod sqlcipher;
 
-use crate::core::models::VaultDocument;
-
-#[allow(unused_imports)]
-pub use cold::ColdStore;
 pub use keys::VaultKeys;
 
-/// V0.1 过渡接口：仅保留给批 2 清理前的测试夹具使用，生产启动路径已改为 SQLCipher 单真源。
-#[allow(dead_code)]
+#[cfg(test)]
+use crate::core::models::VaultDocument;
+
+/// V0.1 测试夹具接口：仅 `cargo test` 编译，生产启动路径已改为 SQLCipher 单真源。
+#[cfg(test)]
 pub trait VaultStorage: Send + Sync {
-    fn load(&self) -> Result<VaultDocument, String>;
-    fn save(&self, doc: &VaultDocument) -> Result<(), String>;
+    fn load(&self) -> Result<crate::core::models::VaultDocument, String>;
+    fn save(&self, doc: &crate::core::models::VaultDocument) -> Result<(), String>;
 }
 
 /// 仅测试用明文适配器：验证 `GraphStore` 的存取行为，绝不进入生产启动路径。

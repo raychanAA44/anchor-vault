@@ -1,19 +1,19 @@
 //! Anchor Vault 核心域：数据契约、加密内核、存储分层与 CH-02 单真源。
 //!
-//! `graph` / `ingest` / `models` / `staging` 为 V0.1 过渡模块，批 1 已从生产
-//! 启动路径摘除，留待批 2 `P1A-BE-RISK` 清理；过渡期统一 `allow(dead_code)`
-//! 保证 `cargo check` 零告警。
+//! 生产路径以 `storage::sqlcipher` 为唯一数据库真源，风险/暂存入口分别位于
+//! `risk` 与 `staging`。`graph` / `ingest` / `models` 是 V0.1 冻结夹具，仅保留
+//! 确定性图谱与表格导入解析回归，生产启动路径不引用其任何类型。
 
 pub mod crypto;
 pub mod entities;
 pub mod fingerprint;
-#[allow(dead_code)]
+// V0.1 图谱/导入夹具仍保留确定性解析与回归测试；生产启动路径不引用其任何类型。
+// 由于 Cargo.toml 在本工单冻结，`calamine` / `csv` 必须保持生产依赖引用，
+// 因此三模块按普通模块编译，并在文件级冻结 `dead_code` 允许，避免零告警被夹具噪声击穿。
 pub mod graph;
-#[allow(dead_code)]
 pub mod ingest;
-#[allow(dead_code)]
 pub mod models;
-#[allow(dead_code)]
+pub mod risk;
 pub mod staging;
 pub mod storage;
 
