@@ -15,6 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::core::entities::{
     Actor, AppealLogType, AppealStatus, ChangeSource, Checklist, ColdBlobRef, DraftField,
     DraftStatus, Edge, EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType, FormMode,
+    MailChannelProtocol, MailChannelRecord, MailChannelSyncStatus, MailChannelTlsMode,
     MailEventClass, MailLinkStatus, PasswordPolicy, Receipt, RiskPropagation, RiskStatus,
     RiskTier, SecretKind, SecretRef, TempAsset, UsageAction, UsageContext, UsageKind,
 };
@@ -1528,4 +1529,633 @@ pub struct ActivityHeartbeatResponse {
     pub last_activity_ms: i64,
     pub idle_lock_minutes: u32,
     pub locked: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A · 批 1（邮箱中枢 / 隔离 Sidecar / 零追踪阅读 / 零明文 OTP）
+// ---------------------------------------------------------------------------
+
+pub const MAIL_BRIDGE_BIN_STEM: &str = "mail-bridge";
+
+/// 校验并返回当前目标三元组下的 Tauri externalBin sidecar 文件名，禁止相对 PATH 查找。
+pub fn mail_bridge_sidecar_filename(target_triple: &str) -> Result<String, IpcError> {
+    let trimmed = target_triple.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(IpcError::invalid_argument(
+            "sidecar target_triple 非法，拒绝构造可执行路径",
+        ));
+    }
+    let ext = if trimmed.contains("windows") { ".exe" } else { "" };
+    Ok(format!("{MAIL_BRIDGE_BIN_STEM}-{trimmed}{ext}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailChannelView {
+    pub channel: MailChannelRecord,
+    pub mailbox_address: String,
+    #[serde(default)]
+    pub mailbox_group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_name: Option<String>,
+    pub proxy_missing_warning: bool,
+    pub bound_account_count: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertMailChannelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub mailbox_entity_id: String,
+    #[zeroize(skip)]
+    pub protocol: MailChannelProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[zeroize(skip)]
+    pub tls_mode: MailChannelTlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_plaintext: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_days: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_channel_version: Option<u64>,
+}
+
+impl std::fmt::Debug for UpsertMailChannelRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertMailChannelRequest")
+            .field("id", &self.id)
+            .field("mailbox_entity_id", &self.mailbox_entity_id)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls_mode", &self.tls_mode)
+            .field("username", &self.username)
+            .field(
+                "secret_plaintext",
+                &self.secret_plaintext.as_ref().map(|_| "<redacted>"),
+            )
+            .field("credential_ref", &self.credential_ref)
+            .field("proxy_node_id", &self.proxy_node_id)
+            .field("folder", &self.folder)
+            .field("cache_days", &self.cache_days)
+            .field("expected_channel_version", &self.expected_channel_version)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMailChannelRequest {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_channel_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteMailChannelResponse {
+    pub deleted: bool,
+    pub channel_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncMailChannelRequest {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_messages: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncMailChannelResponse {
+    pub channel_id: String,
+    pub channel_version: u64,
+    pub fetched_count: u32,
+    pub inserted_count: u32,
+    pub uidvalidity_reset: bool,
+    pub sync_status: MailChannelSyncStatus,
+    pub last_sync_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ImportEmlRequest {
+    pub mailbox_entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_eml_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_eml_base64: Option<String>,
+}
+
+impl std::fmt::Debug for ImportEmlRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportEmlRequest")
+            .field("mailbox_entity_id", &self.mailbox_entity_id)
+            .field("channel_id", &self.channel_id)
+            .field("filename", &self.filename)
+            .field(
+                "raw_eml_text",
+                &self.raw_eml_text.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "raw_eml_base64",
+                &self.raw_eml_base64.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportEmlResponse {
+    pub message: MailMessage,
+    pub blocked_resource_count: u32,
+    pub has_otp: bool,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailSearchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_status: Option<MailLinkStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_class: Option<MailEventClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_within_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_marketing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_deleted: Option<bool>,
+    #[serde(default)]
+    pub page: PageRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailMessageListItem {
+    pub message: MailMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    pub blocked_resource_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    pub otp_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_masked_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetMailSanitizedBodyRequest {
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailBlockedResource {
+    pub kind: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailExtractedSignals {
+    pub otp_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_blob_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_masked_hint: Option<String>,
+    #[serde(default)]
+    pub confirm_links_redacted: Vec<String>,
+    #[serde(default)]
+    pub ticket_numbers: Vec<String>,
+    #[serde(default)]
+    pub error_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merchant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_domain: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailSanitizedBodyResponse {
+    pub message_id: String,
+    pub sanitized_html: String,
+    pub plain_preview: String,
+    pub blocked_resource_count: u32,
+    #[serde(default)]
+    pub blocked_items: Vec<MailBlockedResource>,
+    pub extracted_signals: MailExtractedSignals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkMailReadRequest {
+    pub message_id: String,
+    pub is_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoftDeleteMailRequest {
+    pub message_id: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoftDeleteMailResponse {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAppealFromMailRequest {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_no: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverUnmanagedMailRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_entity_id: Option<String>,
+    pub create_proposals: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnmanagedMailCandidate {
+    pub message_id: String,
+    pub mailbox_entity_id: String,
+    pub detected_domain: String,
+    pub suggested_platform_name: String,
+    pub event_class: MailEventClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merchant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
+    pub already_staged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoverUnmanagedMailResponse {
+    #[serde(default)]
+    pub candidates: Vec<UnmanagedMailCandidate>,
+    #[serde(default)]
+    pub created_proposals: Vec<StagingProposal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetActiveMailOtpRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_entity_id: Option<String>,
+}
+
+/// 零明文被动验证码横幅/事件 DTO（`vault://mail-otp` 与 `vault_get_active_mail_otp` 共用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailOtpBannerDto {
+    pub session_epoch: u64,
+    pub message_id: String,
+    pub mailbox_entity_id: String,
+    pub mailbox_address: String,
+    pub from_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    pub masked_code: String,
+    pub cold_blob_id: String,
+    pub received_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListMailboxAccountsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_entity_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxBoundAccountSummary {
+    pub entity_id: String,
+    pub display_name: String,
+    pub entity_type: EntityType,
+    pub status: RiskStatus,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    pub risk_weight_max: f64,
+    pub updated_at: i64,
+    pub relation_kind: String,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A · 批 2（本地工具 / Ollama 探活 / 习惯公式与抗撞库校验）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalToolKind {
+    Audit,
+    Ip,
+    History,
+    Risk,
+    MailScan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalToolSeverity {
+    Ok,
+    Warn,
+    Err,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalToolRequest {
+    pub tool: LocalToolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_proposals: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalToolFinding {
+    pub dimension: String,
+    pub title: String,
+    pub detail: String,
+    pub severity: LocalToolSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<EntityType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_page: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalToolResponse {
+    pub tool: LocalToolKind,
+    pub latency_ms: u64,
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<LocalToolFinding>,
+    #[serde(default)]
+    pub created_proposal_ids: Vec<String>,
+    #[serde(default)]
+    pub raw_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OllamaProbeStatus {
+    Online,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeOllamaResponse {
+    pub status: OllamaProbeStatus,
+    pub endpoint: String,
+    pub latency_ms: u64,
+    pub fallback_mode: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleDegradeTier {
+    LocalRules,
+    TemplateFallback,
+    HitlGuided,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleActionKind {
+    PrefillRegister,
+    DiagnoseError,
+    PreflightGuidance,
+    SecurityAudit,
+    IsolationAdvisory,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleRunRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_platform_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_slots: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleDiffItem {
+    pub slot_key: String,
+    pub label: String,
+    pub old_value: String,
+    pub new_value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_entity_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleRunResponse {
+    pub schema_version: String,
+    pub action: ConsoleActionKind,
+    pub degrade_tier: ConsoleDegradeTier,
+    pub ollama_status: OllamaProbeStatus,
+    pub redacted_count: u32,
+    pub airgap_payload_preview: String,
+    #[serde(default)]
+    pub trace_steps: Vec<String>,
+    pub summary: String,
+    #[serde(default)]
+    pub diffs: Vec<ConsoleDiffItem>,
+    pub can_inject: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordPatternSummary {
+    pub id: String,
+    pub name: String,
+    pub template_ref: SecretRef,
+    pub template_masked_hint: String,
+    pub is_default: bool,
+    pub min_length: u8,
+    pub min_char_classes: u8,
+    pub hmac_version: String,
+    pub backfill_completed: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertPasswordPatternRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub template_plaintext: String,
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_char_classes: Option<u8>,
+}
+
+impl std::fmt::Debug for UpsertPasswordPatternRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertPasswordPatternRequest")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("template_plaintext", &"<redacted>")
+            .field("is_default", &self.is_default)
+            .field("min_length", &self.min_length)
+            .field("min_char_classes", &self.min_char_classes)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratePatternPasswordRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<String>,
+    pub site_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_to_cold: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratePatternPasswordResponse {
+    pub generated_password: String,
+    pub length: u8,
+    pub char_classes: u8,
+    pub collision_rerolls: u32,
+    pub hmac_version: String,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_ref: Option<SecretRef>,
+}
+
+impl std::fmt::Debug for GeneratePatternPasswordResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratePatternPasswordResponse")
+            .field("generated_password", &"<redacted>")
+            .field("length", &self.length)
+            .field("char_classes", &self.char_classes)
+            .field("collision_rerolls", &self.collision_rerolls)
+            .field("hmac_version", &self.hmac_version)
+            .field("sealed_ref", &self.sealed_ref)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPasswordCollisionRequest {
+    pub candidate_password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_entity_id: Option<String>,
+}
+
+impl std::fmt::Debug for CheckPasswordCollisionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckPasswordCollisionRequest")
+            .field("candidate_password", &"<redacted>")
+            .field("exclude_entity_id", &self.exclude_entity_id)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPasswordCollisionResponse {
+    pub collides: bool,
+    #[serde(default)]
+    pub matched_entity_ids: Vec<String>,
+    pub hmac_version: String,
+    pub backfill_completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillPasswordHmacResponse {
+    pub scanned_blobs: u64,
+    pub inserted_fingerprints: u64,
+    pub backfill_completed: bool,
+    pub hmac_version: String,
 }

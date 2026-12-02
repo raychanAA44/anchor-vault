@@ -4,10 +4,10 @@
      图谱节点 <5 时静态居中，不启用星海物理。
 -->
 <script lang="ts">
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, showToast, type Page } from "../stores/appState.svelte";
   import { t } from "../i18n";
 
-  let { view }: { view: "overview" | "vault" | "register" | "graph" } = $props();
+  let { view }: { view: Page } = $props();
 
   function create() {
     appState.demoEmpty = false;
@@ -147,6 +147,19 @@
         <div class="es-sheet-row" class:short={i % 3 === 0}><span></span><span></span></div>
       {/each}
     </section>
+  </div>
+
+{:else if view === "mail"}
+  <div class="empty-root es-graph">
+    <div class="es-graph-copy">
+      <h2>{appState.lang === "zh" ? "邮箱中枢尚未接入通道" : "No mail channels connected"}</h2>
+      <p>{appState.lang === "zh" ? "可接入只读 IMAP（需绑定独立代理）、本地 Proton Bridge，或离线导入 .eml。" : "Connect read-only IMAP (proxy required), local Proton Bridge, or import offline .eml files."}</p>
+      <div class="es-actions center">
+        <button class="btn btn-gold" onclick={() => { appState.demoEmpty = false; appState.page = "mail"; }}>
+          {appState.lang === "zh" ? "进入邮箱中枢" : "Open Mail Hub"}
+        </button>
+      </div>
+    </div>
   </div>
 
 {:else}

@@ -30,6 +30,7 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | 5 | `field_history` | `field_history.schema.json` | 字段旧值压栈，支持复制与一键恢复 |
 | 6 | `appeal_logs` | `appeal_logs.schema.json` | 申诉时间轴 + 本地敏感审计事件 |
 | 7 | `registration_drafts` | `registration_drafts.schema.json` | 6 类勾选、三源状态、`[临时]` 资产、回执草稿 |
+| 8 | `mail_channels` | `mail_channels.schema.json` | Phase 2A 邮箱通道配置与游标唯一真源（`EmailAttributes.mail_channel` 仅只读投影） |
 
 ### 1.2 独立 AI 零信任暂存闸表与事件分类元数据表（由 `0002_staging.sql` 引入）
 
@@ -81,6 +82,8 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
   独立暂存闸表 `staging_proposals`（含 3 条索引与 JSON/审计/版本锚点硬约束）、`usage_events.kind` 语义列与 `usage_event_kinds` 元数据表（11 行种子）。
 - `schema_version = 3`：`src-tauri/src/core/storage/migrations/0003_monotonic_version_audit.sql` 增量引入
   `entities.version` / `edges.version` 严格单调版本列与 `staging_resolution_logs` 审批审计表；`0001` / `0002` 保持冻结只读。
+- `schema_version = 4`：`src-tauri/src/core/storage/migrations/0004_mail_channels_and_pattern.sql` 增量引入
+  `mail_channels` 通道唯一真源（回填并清理旧 `EmailAttributes.mail_channel` 内嵌副本）、`mail_messages` 通道/UID 去重/净化视图/软删扩展、脱敏 `mail_messages_fts` 及其同事务 INSERT/UPDATE/软删触发器、以及 `password_patterns` / `password_fingerprints`（`password-hmac/v1`）；`0001`–`0003` 保持冻结只读。
   `sqlcipher/migrations.rs` 先获取 `BEGIN IMMEDIATE` SQLite 写锁再读取 `_meta.schema_version`，所有待执行迁移的 DDL 与版本写入在单事务内原子提交，任一失败整体回滚。
 - 任何字段增删必须先改本目录，再改 Rust 镜像与 SQL 迁移；禁止跨端私自加字段。
 
@@ -188,3 +191,33 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 - `SealSecretRequest.plaintext` 与 `RevealSecretResponse.plaintext` 均参与 `Zeroize`，脱敏 `Debug` 永不打印明文；`kind` / `hint` 通过 `#[zeroize(skip)]` 保留非密语义。
 - 本批同时收口 12 项读查询与 9 项核心写命令：仅在 `VaultSessionState::Unlocked` 开库，`Locked` 态 `vault_security_status` 不读库、不创建 `vault.db`，统一返回 `locked: true` / `cipher_integrity: null` / `envelope_status: integrity_unchecked`。
 - 批 2 `P1A-BE-RISK` 入口（`vault_list_staging_proposals`、`vault_create_staging_proposal`、`vault_resolve_staging_proposal`、`vault_get_risk_propagation`、`vault_preflight_score`、`vault_get_graph_projection`）已在 `lib.rs` 注册并全部接入真实实现；`Locked` 态统一返回 `crypto_locked`，审批合库后同步重建 `AdjacencyIndex`。
+
+#### E. Phase 2A 邮箱中枢、隔离 Sidecar、本地工具与习惯公式命令（DTO 已于 `ipc.rs` 冻结）
+
+> `mail-bridge` 独立 workspace 二进制（`crates/mail-bridge`）仅通过 stdio JSON-Lines 与主 crate 通信，发布打包按 Tauri `externalBin` 三元组命名 `mail-bridge-<target-triple>[.exe]`（运行时仅校验受保护可执行目录绝对路径，禁相对 PATH）。
+
+| 命令名称 | 批次 | 契约状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vault_list_mail_channels` | P2A-1 | DTO 冻结 | `-` | `Vec<MailChannelView>` | `crypto_locked`, `storage` |
+| `vault_upsert_mail_channel` | P2A-1 | DTO 冻结（`ZeroizeOnDrop`） | `request: UpsertMailChannelRequest` | `MailChannelView` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `conflict`, `storage` |
+| `vault_delete_mail_channel` | P2A-1 | DTO 冻结 | `request: DeleteMailChannelRequest` | `DeleteMailChannelResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `storage` |
+| `vault_sync_mail_channel` | P2A-1 | DTO 冻结 | `request: SyncMailChannelRequest` | `SyncMailChannelResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `conflict`, `forbidden`, `storage` |
+| `vault_import_eml` | P2A-1 | DTO 冻结（`ZeroizeOnDrop`） | `request: ImportEmlRequest` | `ImportEmlResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `not_found`, `storage` |
+| `vault_search_mail_messages` | P2A-1 | DTO 冻结 | `query: MailSearchQuery` | `Page<MailMessageListItem>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_mail_sanitized_body` | P2A-1 | DTO 冻结 | `request: GetMailSanitizedBodyRequest` | `MailSanitizedBodyResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_mark_mail_read` | P2A-1 | DTO 冻结 | `request: MarkMailReadRequest` | `MailMessage` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_soft_delete_mail` | P2A-1 | DTO 冻结 | `request: SoftDeleteMailRequest` | `SoftDeleteMailResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_create_appeal_from_mail` | P2A-1 | DTO 冻结 | `request: CreateAppealFromMailRequest` | `AppealLog` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_discover_unmanaged_accounts` | P2A-1 | DTO 冻结 | `request: DiscoverUnmanagedMailRequest` | `DiscoverUnmanagedMailResponse` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_active_mail_otp` | P2A-1 | DTO 冻结（零明文） | `request: GetActiveMailOtpRequest` | `Option<MailOtpBannerDto>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_mailbox_accounts` | P2A-1 | DTO 冻结 | `request: ListMailboxAccountsRequest` | `Vec<MailboxBoundAccountSummary>` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_run_local_tool` | P2A-2 | DTO 冻结 | `request: LocalToolRequest` | `LocalToolResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_probe_ollama` | P2A-2 | DTO 冻结（仅 `127.0.0.1`） | `-` | `ProbeOllamaResponse` | `internal` |
+| `vault_run_console_command` | P2A-2 | DTO 冻结 | `request: ConsoleRunRequest` | `ConsoleRunResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
+| `vault_list_password_patterns` | P2A-2 | DTO 冻结 | `-` | `Vec<PasswordPatternSummary>` | `crypto_locked`, `storage` |
+| `vault_upsert_password_pattern` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: UpsertPasswordPatternRequest` | `PasswordPatternSummary` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
+| `vault_generate_pattern_password` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: GeneratePatternPasswordRequest` | `GeneratePatternPasswordResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `validation_failed`, `conflict`, `storage` |
+| `vault_check_password_collision` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: CheckPasswordCollisionRequest` | `CheckPasswordCollisionResponse` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_backfill_password_hmac` | P2A-2 | DTO 冻结 | `-` | `BackfillPasswordHmacResponse` | `crypto_locked`, `storage` |
+
+- `vault_reveal_secret` 在 Phase 2A 起对 `SecretKind::VerificationCode` 硬返回 `forbidden` / `validation_failed` 拒绝解封，验证码复制统一走 `vault_private_copy(cold_blob_id)` 并在 Rust 侧完成加盐 OTP JSON 解包与 TTL 校验。

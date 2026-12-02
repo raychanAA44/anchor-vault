@@ -807,7 +807,10 @@ mod tests {
         let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
         let status = security_status(&runtime).unwrap();
         assert!(!status.locked);
-        assert_eq!(status.schema_version, Some(3));
+        assert_eq!(
+            status.schema_version,
+            Some(crate::core::storage::sqlcipher::LATEST_SCHEMA_VERSION)
+        );
         assert!(status
             .sqlcipher_version
             .as_deref()

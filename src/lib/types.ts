@@ -48,7 +48,9 @@ export type SecretKind =
   "session_state" |
   "pan" |
   "cvv" |
-  "security_answer";
+  "security_answer" |
+  "verification_code" |
+  "password_pattern";
 
 export interface SecretRef {
   kind: SecretKind;
@@ -1632,4 +1634,391 @@ export interface ActivityHeartbeatResponse {
   last_activity_ms: number;
   idle_lock_minutes: number;
   locked: boolean;
+}
+
+// ---- Phase 2A · 批 1 邮箱中枢 / 通道 / 阅读器 / 零明文 OTP（1:1 对齐 src-tauri/src/ipc.rs） ----
+
+export type MailChannelProtocol =
+  "imap_readonly" |
+  "proton_bridge" |
+  "eml_import";
+
+export type MailChannelTlsMode =
+  "implicit_tls" |
+  "starttls" |
+  "none";
+
+export type MailChannelSyncStatus =
+  "idle" |
+  "syncing" |
+  "ok" |
+  "error" |
+  "disabled";
+
+export interface MailChannelRecord {
+  id: EntityId;
+  mailbox_entity_id: EntityId;
+  protocol: MailChannelProtocol;
+  host?: string;
+  port?: number;
+  tls_mode: MailChannelTlsMode;
+  username?: string;
+  credential_ref?: SecretRef;
+  proxy_node_id?: EntityId;
+  folder: string;
+  uidvalidity?: number;
+  last_uid: number;
+  sync_status: MailChannelSyncStatus;
+  last_sync_at?: TimestampMs;
+  last_error?: string;
+  cache_days: number;
+  channel_version: number;
+  created_at: TimestampMs;
+  updated_at: TimestampMs;
+}
+
+export type MailChannelsDocument = TableDocument<MailChannelRecord>;
+
+export interface MailChannelView {
+  channel: MailChannelRecord;
+  mailbox_address: string;
+  mailbox_group_ids: string[];
+  proxy_name?: string;
+  proxy_missing_warning: boolean;
+  bound_account_count: number;
+}
+
+export interface UpsertMailChannelRequest {
+  id?: string;
+  mailbox_entity_id: string;
+  protocol: MailChannelProtocol;
+  host?: string;
+  port?: number;
+  tls_mode: MailChannelTlsMode;
+  username?: string;
+  secret_plaintext?: string;
+  credential_ref?: SecretRef;
+  proxy_node_id?: string;
+  folder?: string;
+  cache_days?: number;
+  expected_channel_version?: number;
+}
+
+export interface DeleteMailChannelRequest {
+  channel_id: string;
+  expected_channel_version?: number;
+}
+
+export interface DeleteMailChannelResponse {
+  deleted: boolean;
+  channel_id: string;
+}
+
+export interface SyncMailChannelRequest {
+  channel_id: string;
+  max_messages?: number;
+}
+
+export interface SyncMailChannelResponse {
+  channel_id: string;
+  channel_version: number;
+  fetched_count: number;
+  inserted_count: number;
+  uidvalidity_reset: boolean;
+  sync_status: MailChannelSyncStatus;
+  last_sync_at: number;
+  last_error?: string;
+}
+
+export interface ImportEmlRequest {
+  mailbox_entity_id: string;
+  channel_id?: string;
+  filename?: string;
+  raw_eml_text?: string;
+  raw_eml_base64?: string;
+}
+
+export interface ImportEmlResponse {
+  message: MailMessage;
+  blocked_resource_count: number;
+  has_otp: boolean;
+  duplicate: boolean;
+}
+
+export interface MailSearchQuery {
+  mailbox_entity_id?: string;
+  channel_id?: string;
+  link_status?: MailLinkStatus;
+  event_class?: MailEventClass;
+  search_text?: string;
+  otp_within_hours?: number;
+  include_marketing?: boolean;
+  include_deleted?: boolean;
+  page?: PageRequest;
+}
+
+export interface MailMessageListItem {
+  message: MailMessage;
+  channel_id?: string;
+  blocked_resource_count: number;
+  deleted_at?: number;
+  otp_active: boolean;
+  otp_masked_hint?: string;
+}
+
+export interface GetMailSanitizedBodyRequest {
+  message_id: string;
+}
+
+export interface MailBlockedResource {
+  kind: string;
+  count: number;
+}
+
+export interface MailExtractedSignals {
+  otp_present: boolean;
+  otp_blob_id?: string;
+  otp_expires_at?: number;
+  otp_masked_hint?: string;
+  confirm_links_redacted: string[];
+  ticket_numbers: string[];
+  error_codes: string[];
+  merchant?: string;
+  amount_minor?: number;
+  currency?: string;
+  detected_domain?: string;
+}
+
+export interface MailSanitizedBodyResponse {
+  message_id: string;
+  sanitized_html: string;
+  plain_preview: string;
+  blocked_resource_count: number;
+  blocked_items: MailBlockedResource[];
+  extracted_signals: MailExtractedSignals;
+}
+
+export interface MarkMailReadRequest {
+  message_id: string;
+  is_read: boolean;
+}
+
+export interface SoftDeleteMailRequest {
+  message_id: string;
+  deleted: boolean;
+}
+
+export interface SoftDeleteMailResponse {
+  message_id: string;
+  deleted_at?: number;
+}
+
+export interface CreateAppealFromMailRequest {
+  message_id: string;
+  platform_entity_id?: string;
+  ticket_no?: string;
+  error_code?: string;
+  summary?: string;
+}
+
+export interface DiscoverUnmanagedMailRequest {
+  mailbox_entity_id?: string;
+  create_proposals: boolean;
+}
+
+export interface UnmanagedMailCandidate {
+  message_id: string;
+  mailbox_entity_id: string;
+  detected_domain: string;
+  suggested_platform_name: string;
+  event_class: MailEventClass;
+  merchant?: string;
+  amount_minor?: number;
+  currency?: string;
+  summary_text?: string;
+  already_staged: boolean;
+}
+
+export interface DiscoverUnmanagedMailResponse {
+  candidates: UnmanagedMailCandidate[];
+  created_proposals: StagingProposal[];
+}
+
+export interface GetActiveMailOtpRequest {
+  mailbox_entity_id?: string;
+}
+
+export interface MailOtpBannerDto {
+  session_epoch: number;
+  message_id: string;
+  mailbox_entity_id: string;
+  mailbox_address: string;
+  from_address: string;
+  from_name?: string;
+  masked_code: string;
+  cold_blob_id: string;
+  received_at: number;
+  expires_at: number;
+}
+
+export interface ListMailboxAccountsRequest {
+  mailbox_entity_id?: string;
+}
+
+export interface MailboxBoundAccountSummary {
+  entity_id: string;
+  display_name: string;
+  entity_type: EntityType;
+  status: RiskStatus;
+  group_ids: string[];
+  risk_weight_max: number;
+  updated_at: number;
+  relation_kind: string;
+}
+
+// ---- Phase 2A · 批 2 本地工具 / Ollama 探活 / 习惯公式与抗撞库校验 ----
+
+export type LocalToolKind =
+  "audit" |
+  "ip" |
+  "history" |
+  "risk" |
+  "mail_scan";
+
+export type LocalToolSeverity = "ok" | "warn" | "err";
+
+export interface LocalToolRequest {
+  tool: LocalToolKind;
+  argument?: string;
+  create_proposals?: boolean;
+}
+
+export interface LocalToolFinding {
+  dimension: string;
+  title: string;
+  detail: string;
+  severity: LocalToolSeverity;
+  entity_id?: string;
+  entity_type?: EntityType;
+  jump_page?: string;
+}
+
+export interface LocalToolResponse {
+  tool: LocalToolKind;
+  latency_ms: number;
+  summary: string;
+  findings: LocalToolFinding[];
+  created_proposal_ids: string[];
+  raw_lines: string[];
+}
+
+export type OllamaProbeStatus = "online" | "offline";
+
+export interface ProbeOllamaResponse {
+  status: OllamaProbeStatus;
+  endpoint: string;
+  latency_ms: number;
+  fallback_mode: string;
+  message: string;
+}
+
+export type ConsoleDegradeTier =
+  "local_rules" |
+  "template_fallback" |
+  "hitl_guided" |
+  "refused";
+
+export type ConsoleActionKind =
+  "prefill_register" |
+  "diagnose_error" |
+  "preflight_guidance" |
+  "security_audit" |
+  "isolation_advisory" |
+  "unknown";
+
+export interface ConsoleRunRequest {
+  prompt: string;
+  route_mode?: string;
+  target_platform_name?: string;
+  target_group_id?: string;
+  current_slots?: Record<string, string>;
+}
+
+export interface ConsoleDiffItem {
+  slot_key: string;
+  label: string;
+  old_value: string;
+  new_value: string;
+  new_entity_id?: string;
+}
+
+export interface ConsoleRunResponse {
+  schema_version: string;
+  action: ConsoleActionKind;
+  degrade_tier: ConsoleDegradeTier;
+  ollama_status: OllamaProbeStatus;
+  redacted_count: number;
+  airgap_payload_preview: string;
+  trace_steps: string[];
+  summary: string;
+  diffs: ConsoleDiffItem[];
+  can_inject: boolean;
+}
+
+export interface PasswordPatternSummary {
+  id: string;
+  name: string;
+  template_ref: SecretRef;
+  template_masked_hint: string;
+  is_default: boolean;
+  min_length: number;
+  min_char_classes: number;
+  hmac_version: string;
+  backfill_completed: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UpsertPasswordPatternRequest {
+  id?: string;
+  name: string;
+  template_plaintext: string;
+  is_default: boolean;
+  min_length?: number;
+  min_char_classes?: number;
+}
+
+export interface GeneratePatternPasswordRequest {
+  pattern_id?: string;
+  site_name: string;
+  target_entity_id?: string;
+  seal_to_cold?: boolean;
+}
+
+export interface GeneratePatternPasswordResponse {
+  generated_password: string;
+  length: number;
+  char_classes: number;
+  collision_rerolls: number;
+  hmac_version: string;
+  sealed_ref?: SecretRef;
+}
+
+export interface CheckPasswordCollisionRequest {
+  candidate_password: string;
+  exclude_entity_id?: string;
+}
+
+export interface CheckPasswordCollisionResponse {
+  collides: boolean;
+  matched_entity_ids: string[];
+  hmac_version: string;
+  backfill_completed: boolean;
+}
+
+export interface BackfillPasswordHmacResponse {
+  scanned_blobs: number;
+  inserted_fingerprints: number;
+  backfill_completed: boolean;
+  hmac_version: string;
 }

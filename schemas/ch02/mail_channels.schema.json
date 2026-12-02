@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/mail_channels.schema.json",
+  "title": "AnchorVault CH-02 Mail Channels",
+  "description": "邮箱中枢通道配置与游标唯一真源（Phase 2A）。凭证只以 SecretRef 冷块指针存在；EmailAttributes.mail_channel 仅作只读投影。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/MailChannelRecord" } }
+  },
+  "$defs": {
+    "MailChannelProtocol": {
+      "type": "string",
+      "enum": ["imap_readonly", "proton_bridge", "eml_import"]
+    },
+    "MailChannelTlsMode": {
+      "type": "string",
+      "enum": ["implicit_tls", "starttls", "none"]
+    },
+    "MailChannelSyncStatus": {
+      "type": "string",
+      "enum": ["idle", "syncing", "ok", "error", "disabled"]
+    },
+    "MailChannelRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "mailbox_entity_id",
+        "protocol",
+        "tls_mode",
+        "folder",
+        "last_uid",
+        "sync_status",
+        "cache_days",
+        "channel_version",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "mailbox_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "protocol": { "$ref": "#/$defs/MailChannelProtocol" },
+        "host": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "tls_mode": { "$ref": "#/$defs/MailChannelTlsMode" },
+        "username": { "type": "string", "maxLength": 320 },
+        "credential_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "proxy_node_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "folder": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uidvalidity": { "type": "integer", "minimum": 0 },
+        "last_uid": { "type": "integer", "minimum": 0 },
+        "sync_status": { "$ref": "#/$defs/MailChannelSyncStatus" },
+        "last_sync_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "last_error": { "type": "string", "maxLength": 1024 },
+        "cache_days": { "type": "integer", "enum": [0, 30, 90] },
+        "channel_version": { "type": "integer", "minimum": 1 },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

@@ -18,33 +18,49 @@ use crate::core::entities::{
     ColdBlobRef, ContainerKind, DocumentRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation,
     EmailAttributes, EmailLoginMethod, EntitiesDocument, Entity, EntityAttributes, EntityType,
     FingerprintAlgo, FormMode, Group, IdentityAttributes, IpSnapshot, IpSource, LineType,
-    MailChannel, MailEventClass, MailLinkStatus, MailMessage, MailProtocol, Money, NetworkType,
-    PasswordMode, PhoneAttributes, PlatformAccountAttributes, PlatformLoginMethod,
-    ProxyNodeAttributes, ProxyProtocol, ProxyStatus, Receipt, RegistrationDraft, RiskPropagation,
-    RiskStatus, RiskTier, SecretKind, SecretRef, SecurityQuestion, ServerEntry, ServiceType,
-    SshAlgorithm, SshKeyAttributes, SubjectType, Subscription, SubscriptionCycle, TableDocument,
-    TempAsset, UsageAction, UsageContext, UsageEvent, UsageKind,
+    MailChannel, MailChannelProtocol, MailChannelRecord, MailChannelSyncStatus,
+    MailChannelTlsMode, MailChannelsDocument, MailEventClass, MailLinkStatus, MailMessage,
+    MailProtocol, Money, NetworkType, PasswordMode, PhoneAttributes, PlatformAccountAttributes,
+    PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol, ProxyStatus, Receipt,
+    RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, SecretKind, SecretRef,
+    SecurityQuestion, ServerEntry, ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType,
+    Subscription, SubscriptionCycle, TableDocument, TempAsset, UsageAction, UsageContext,
+    UsageEvent, UsageKind,
 };
 use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
 use crate::ipc::{
-    ActivityHeartbeatResponse, AllowedMetadataFieldPath, Argon2Params, CheckPassphraseStrengthRequest,
-    CheckPassphraseStrengthResponse, ColdBlobPointerField, CommitRegistrationRequest,
-    DeleteEdgeResponse, DeleteEntityRequest, EnvelopeStatus, ForgeMasterKeyRequest,
-    ForgeMasterKeyResponse, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
-    GraphProjectionNode, GraphProjectionResponse, IpcError, IpcErrorCode, LockVaultResult,
-    MetadataPatchValue, PassphraseStrengthLevel, PassphraseStrengthReport, PreflightCandidateScore,
-    PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse, RebindEdgeRequest, RecoverySlot,
-    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier,
-    RotatePassphraseRequest, RotatePassphraseResponse, SecurityPrefs, StagingAction,
-    StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
-    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
-    StagingStatus, UnlockVaultRequest, UnlockVaultResult, UpsertEntityRequest, UsageEventQuery,
-    VaultEnvelopeProbeResponse, VaultSecurityStatus,
+    mail_bridge_sidecar_filename, ActivityHeartbeatResponse, AllowedMetadataFieldPath,
+    Argon2Params, BackfillPasswordHmacResponse, CheckPassphraseStrengthRequest,
+    CheckPassphraseStrengthResponse, CheckPasswordCollisionRequest,
+    CheckPasswordCollisionResponse, ColdBlobPointerField, CommitRegistrationRequest,
+    ConsoleActionKind, ConsoleDegradeTier, ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse,
+    CreateAppealFromMailRequest, DeleteEdgeResponse, DeleteEntityRequest,
+    DeleteMailChannelRequest, DeleteMailChannelResponse, DiscoverUnmanagedMailRequest,
+    DiscoverUnmanagedMailResponse, EnvelopeStatus, ForgeMasterKeyRequest, ForgeMasterKeyResponse,
+    GeneratePatternPasswordRequest, GeneratePatternPasswordResponse, GetActiveMailOtpRequest,
+    GetMailSanitizedBodyRequest, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
+    GraphProjectionNode, GraphProjectionResponse, ImportEmlRequest, ImportEmlResponse, IpcError,
+    IpcErrorCode, ListMailboxAccountsRequest, LocalToolFinding, LocalToolKind, LocalToolRequest,
+    LocalToolResponse, LocalToolSeverity, LockVaultResult, MailBlockedResource, MailChannelView,
+    MailExtractedSignals, MailMessageListItem, MailOtpBannerDto, MailSanitizedBodyResponse,
+    MailSearchQuery, MailboxBoundAccountSummary, MarkMailReadRequest, MetadataPatchValue,
+    OllamaProbeStatus, PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
+    PreflightCandidateScore, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
+    ProbeOllamaResponse, RebindEdgeRequest, RecoverySlot, ResolveStagingAction,
+    ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier, RotatePassphraseRequest,
+    RotatePassphraseResponse, SecurityPrefs, SoftDeleteMailRequest, SoftDeleteMailResponse,
+    StagingAction, StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem,
+    StagingFieldPatch, StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection,
+    StagingSource, StagingStatus, SyncMailChannelRequest, SyncMailChannelResponse,
+    UnlockVaultRequest, UnlockVaultResult, UnmanagedMailCandidate, UpsertEntityRequest,
+    UpsertMailChannelRequest, UpsertPasswordPatternRequest, UsageEventQuery,
+    VaultEnvelopeProbeResponse, VaultSecurityStatus, MAIL_BRIDGE_BIN_STEM,
 };
 
 const SCHEMA_FILES: &[&str] = &[
     "entities.schema.json",
     "mail_messages.schema.json",
+    "mail_channels.schema.json",
     "ip_snapshots.schema.json",
     "usage_events.schema.json",
     "field_history.schema.json",
@@ -1517,7 +1533,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 3);
+    assert_eq!(LATEST_SCHEMA_VERSION, 4);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -1536,7 +1552,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "3"
+            "4"
         );
         assert_eq!(
             db.query_i64(
@@ -1806,4 +1822,463 @@ fn p1b_lock_rotate_and_clipboard_dtos_roundtrip() {
         locked: false,
     };
     assert_roundtrip(&heartbeat);
+}
+
+#[test]
+fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
+    use zeroize::Zeroize;
+
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<UpsertMailChannelRequest>();
+    assert_zeroize_on_drop::<ImportEmlRequest>();
+    assert_zeroize_on_drop::<UpsertPasswordPatternRequest>();
+    assert_zeroize_on_drop::<GeneratePatternPasswordResponse>();
+    assert_zeroize_on_drop::<CheckPasswordCollisionRequest>();
+
+    // 1. SecretKind 新增枚举与 mail_channels.schema.json 校验。
+    for kind in [SecretKind::VerificationCode, SecretKind::PasswordPattern] {
+        let secret_ref = SecretRef {
+            kind,
+            cold_blob_id: "b".repeat(64),
+            hint: Some("redacted".to_string()),
+        };
+        let errs = validate_def(
+            "common.schema.json",
+            "SecretRef",
+            &serde_json::to_value(&secret_ref).unwrap(),
+        );
+        assert!(errs.is_empty(), "SecretRef 校验失败: {errs:?}");
+    }
+
+    let channel_doc = MailChannelsDocument::new(vec![MailChannelRecord {
+        id: "mch_001".to_string(),
+        mailbox_entity_id: "ent_email_001".to_string(),
+        protocol: MailChannelProtocol::ImapReadonly,
+        host: Some("imap.example.com".to_string()),
+        port: Some(993),
+        tls_mode: MailChannelTlsMode::ImplicitTls,
+        username: Some("ops@example.com".to_string()),
+        credential_ref: Some(SecretRef {
+            kind: SecretKind::OauthToken,
+            cold_blob_id: "c".repeat(64),
+            hint: Some("imap".to_string()),
+        }),
+        proxy_node_id: Some("ent_proxy_us".to_string()),
+        folder: "INBOX".to_string(),
+        uidvalidity: Some(42),
+        last_uid: 108,
+        sync_status: MailChannelSyncStatus::Ok,
+        last_sync_at: Some(1_760_000_000_000),
+        last_error: None,
+        cache_days: 30,
+        channel_version: 1,
+        created_at: 1_760_000_000_000,
+        updated_at: 1_760_000_000_000,
+    }]);
+    assert_valid(
+        "mail_channels.schema.json",
+        &serde_json::to_value(&channel_doc).unwrap(),
+    );
+
+    // 2. tauri.conf.json CSP 强化与 sidecar 目标三元组命名校验。
+    let tauri_conf: Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+    let csp = tauri_conf["app"]["security"]["csp"].as_str().unwrap();
+    for directive in [
+        "connect-src 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+    ] {
+        assert!(csp.contains(directive), "CSP 缺少 {directive}: {csp}");
+    }
+    assert_eq!(MAIL_BRIDGE_BIN_STEM, "mail-bridge");
+    assert_eq!(
+        mail_bridge_sidecar_filename("x86_64-pc-windows-msvc").unwrap(),
+        "mail-bridge-x86_64-pc-windows-msvc.exe"
+    );
+    assert_eq!(
+        mail_bridge_sidecar_filename("aarch64-apple-darwin").unwrap(),
+        "mail-bridge-aarch64-apple-darwin"
+    );
+    assert!(mail_bridge_sidecar_filename("../bad").is_err());
+
+    // 3. 批 1 + 批 2 全部 DTO 序列化往返、脱敏 Debug 与零明文 OTP 校验。
+    let mut upsert_ch = UpsertMailChannelRequest {
+        id: Some("mch_001".to_string()),
+        mailbox_entity_id: "ent_email_001".to_string(),
+        protocol: MailChannelProtocol::ImapReadonly,
+        host: Some("imap.example.com".to_string()),
+        port: Some(993),
+        tls_mode: MailChannelTlsMode::ImplicitTls,
+        username: Some("ops@example.com".to_string()),
+        secret_plaintext: Some("imap-secret-pass-42".to_string()),
+        credential_ref: None,
+        proxy_node_id: Some("ent_proxy_us".to_string()),
+        folder: Some("INBOX".to_string()),
+        cache_days: Some(30),
+        expected_channel_version: Some(1),
+    };
+    assert_roundtrip(&upsert_ch);
+    let ch_dbg = format!("{upsert_ch:?}");
+    assert!(!ch_dbg.contains("imap-secret-pass-42"));
+    assert!(ch_dbg.contains("<redacted>"));
+    upsert_ch.zeroize();
+    assert!(upsert_ch.secret_plaintext.is_none());
+
+    let channel_view = MailChannelView {
+        channel: channel_doc.items[0].clone(),
+        mailbox_address: "ops@example.com".to_string(),
+        mailbox_group_ids: vec!["grp_a".to_string()],
+        proxy_name: Some("US-Proxy".to_string()),
+        proxy_missing_warning: false,
+        bound_account_count: 2,
+    };
+    assert_roundtrip(&channel_view);
+    assert_roundtrip(&DeleteMailChannelRequest {
+        channel_id: "mch_001".to_string(),
+        expected_channel_version: Some(1),
+    });
+    assert_roundtrip(&DeleteMailChannelResponse {
+        deleted: true,
+        channel_id: "mch_001".to_string(),
+    });
+    assert_roundtrip(&SyncMailChannelRequest {
+        channel_id: "mch_001".to_string(),
+        max_messages: Some(50),
+    });
+    assert_roundtrip(&SyncMailChannelResponse {
+        channel_id: "mch_001".to_string(),
+        channel_version: 2,
+        fetched_count: 3,
+        inserted_count: 2,
+        uidvalidity_reset: false,
+        sync_status: MailChannelSyncStatus::Ok,
+        last_sync_at: 1_760_000_001_000,
+        last_error: None,
+    });
+
+    let eml_req = ImportEmlRequest {
+        mailbox_entity_id: "ent_email_001".to_string(),
+        channel_id: None,
+        filename: Some("sample.eml".to_string()),
+        raw_eml_text: Some("Subject: Hello\r\n\r\nRawSecretEML".to_string()),
+        raw_eml_base64: None,
+    };
+    assert_roundtrip(&eml_req);
+    assert!(!format!("{eml_req:?}").contains("RawSecretEML"));
+    let sample_msg = MailMessage {
+        id: "msg_001".to_string(),
+        mailbox_entity_id: "ent_email_001".to_string(),
+        remote_uid: "101".to_string(),
+        folder: Some("INBOX".to_string()),
+        from: None,
+        to_addresses: Vec::new(),
+        subject: "Verification Ready".to_string(),
+        received_at: 1_760_000_000_000,
+        event_class: MailEventClass::VerificationCode,
+        extracted_summary: None,
+        verification_code_ref: None,
+        verification_expires_at: None,
+        raw_eml_ref: None,
+        body_text_ref: None,
+        attachments: Vec::new(),
+        linked_platform_ids: Vec::new(),
+        link_status: MailLinkStatus::Unmatched,
+        risk_flags: Vec::new(),
+        is_read: false,
+        labels: Vec::new(),
+        created_at: 1_760_000_000_000,
+    };
+    assert_roundtrip(&ImportEmlResponse {
+        message: sample_msg.clone(),
+        blocked_resource_count: 1,
+        has_otp: false,
+        duplicate: false,
+    });
+    assert_roundtrip(&MailMessageListItem {
+        message: sample_msg,
+        channel_id: Some("mch_001".to_string()),
+        blocked_resource_count: 1,
+        deleted_at: None,
+        otp_active: false,
+        otp_masked_hint: None,
+    });
+    assert_roundtrip(&MailSearchQuery {
+        mailbox_entity_id: Some("ent_email_001".to_string()),
+        channel_id: None,
+        link_status: Some(MailLinkStatus::Pending),
+        event_class: Some(MailEventClass::VerificationCode),
+        search_text: Some("Oracle".to_string()),
+        otp_within_hours: Some(24),
+        include_marketing: Some(false),
+        include_deleted: Some(false),
+        page: Default::default(),
+    });
+    assert_roundtrip(&GetMailSanitizedBodyRequest {
+        message_id: "msg_001".to_string(),
+    });
+    assert_roundtrip(&MailSanitizedBodyResponse {
+        message_id: "msg_001".to_string(),
+        sanitized_html: "<p>Hello</p>".to_string(),
+        plain_preview: "Hello".to_string(),
+        blocked_resource_count: 2,
+        blocked_items: vec![MailBlockedResource {
+            kind: "remote_image".to_string(),
+            count: 2,
+        }],
+        extracted_signals: MailExtractedSignals {
+            otp_present: true,
+            otp_blob_id: Some("d".repeat(64)),
+            otp_expires_at: Some(1_760_000_900_000),
+            otp_masked_hint: Some("••••••".to_string()),
+            confirm_links_redacted: vec!["https://example.com/[redacted]".to_string()],
+            ticket_numbers: vec!["SR-3-123".to_string()],
+            error_codes: vec!["E403".to_string()],
+            merchant: Some("Oracle".to_string()),
+            amount_minor: Some(2000),
+            currency: Some("USD".to_string()),
+            detected_domain: Some("oracle.com".to_string()),
+        },
+    });
+    assert_roundtrip(&MarkMailReadRequest {
+        message_id: "msg_001".to_string(),
+        is_read: true,
+    });
+    assert_roundtrip(&SoftDeleteMailRequest {
+        message_id: "msg_001".to_string(),
+        deleted: true,
+    });
+    assert_roundtrip(&SoftDeleteMailResponse {
+        message_id: "msg_001".to_string(),
+        deleted_at: Some(1_760_000_100_000),
+    });
+    assert_roundtrip(&CreateAppealFromMailRequest {
+        message_id: "msg_001".to_string(),
+        platform_entity_id: Some("ent_plat_001".to_string()),
+        ticket_no: Some("SR-3-123".to_string()),
+        error_code: None,
+        summary: Some("From mail".to_string()),
+    });
+    assert_roundtrip(&DiscoverUnmanagedMailRequest {
+        mailbox_entity_id: None,
+        create_proposals: true,
+    });
+    assert_roundtrip(&DiscoverUnmanagedMailResponse {
+        candidates: vec![UnmanagedMailCandidate {
+            message_id: "msg_002".to_string(),
+            mailbox_entity_id: "ent_email_001".to_string(),
+            detected_domain: "vercel.com".to_string(),
+            suggested_platform_name: "Vercel".to_string(),
+            event_class: MailEventClass::BillingReceipt,
+            merchant: Some("Vercel".to_string()),
+            amount_minor: Some(2000),
+            currency: Some("USD".to_string()),
+            summary_text: Some("Team Pro".to_string()),
+            already_staged: false,
+        }],
+        created_proposals: Vec::new(),
+    });
+    assert_roundtrip(&GetActiveMailOtpRequest {
+        mailbox_entity_id: Some("ent_email_001".to_string()),
+    });
+    let otp_banner = MailOtpBannerDto {
+        session_epoch: 3,
+        message_id: "msg_001".to_string(),
+        mailbox_entity_id: "ent_email_001".to_string(),
+        mailbox_address: "ops@example.com".to_string(),
+        from_address: "noreply@oracle.com".to_string(),
+        from_name: Some("Oracle".to_string()),
+        masked_code: "••••••".to_string(),
+        cold_blob_id: "e".repeat(64),
+        received_at: 1_760_000_000_000,
+        expires_at: 1_760_000_900_000,
+    };
+    assert_roundtrip(&otp_banner);
+    assert!(serde_json::to_value(&otp_banner)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| k != "code" && k != "plaintext"));
+    assert_roundtrip(&ListMailboxAccountsRequest {
+        mailbox_entity_id: Some("ent_email_001".to_string()),
+    });
+    assert_roundtrip(&MailboxBoundAccountSummary {
+        entity_id: "ent_plat_001".to_string(),
+        display_name: "Oracle Cloud".to_string(),
+        entity_type: EntityType::PlatformAccount,
+        status: RiskStatus::Normal,
+        group_ids: vec!["grp_a".to_string()],
+        risk_weight_max: 0.0,
+        updated_at: 1_760_000_000_000,
+        relation_kind: "registered_with".to_string(),
+    });
+
+    // 批 2 DTO 往返与脱敏校验
+    assert_roundtrip(&LocalToolRequest {
+        tool: LocalToolKind::Audit,
+        argument: Some("oracle".to_string()),
+        create_proposals: Some(false),
+    });
+    assert_roundtrip(&LocalToolResponse {
+        tool: LocalToolKind::Audit,
+        latency_ms: 4,
+        summary: "6 dimensions ok".to_string(),
+        findings: vec![LocalToolFinding {
+            dimension: "dim_1_address".to_string(),
+            title: "Address check".to_string(),
+            detail: "ok".to_string(),
+            severity: LocalToolSeverity::Ok,
+            entity_id: None,
+            entity_type: None,
+            jump_page: Some("vault".to_string()),
+        }],
+        created_proposal_ids: Vec::new(),
+        raw_lines: vec!["01 DIM_1 ok".to_string()],
+    });
+    assert_roundtrip(&ProbeOllamaResponse {
+        status: OllamaProbeStatus::Offline,
+        endpoint: "127.0.0.1:11434".to_string(),
+        latency_ms: 500,
+        fallback_mode: "local_rule_engine".to_string(),
+        message: "local rule mode".to_string(),
+    });
+    assert_roundtrip(&ConsoleRunRequest {
+        prompt: "register oracle".to_string(),
+        route_mode: Some("local_rules".to_string()),
+        target_platform_name: Some("Oracle".to_string()),
+        target_group_id: Some("grp_a".to_string()),
+        current_slots: None,
+    });
+    assert_roundtrip(&ConsoleRunResponse {
+        schema_version: "v1".to_string(),
+        action: ConsoleActionKind::PrefillRegister,
+        degrade_tier: ConsoleDegradeTier::LocalRules,
+        ollama_status: OllamaProbeStatus::Offline,
+        redacted_count: 1,
+        airgap_payload_preview: "{}".to_string(),
+        trace_steps: vec!["01 INTENT".to_string()],
+        summary: "ready".to_string(),
+        diffs: vec![ConsoleDiffItem {
+            slot_key: "email".to_string(),
+            label: "01 Email".to_string(),
+            old_value: "old@example.com".to_string(),
+            new_value: "new@example.com".to_string(),
+            new_entity_id: Some("ent_email_001".to_string()),
+        }],
+        can_inject: true,
+    });
+
+    assert_roundtrip(&PasswordPatternSummary {
+        id: "pat_001".to_string(),
+        name: "Default".to_string(),
+        template_ref: SecretRef {
+            kind: SecretKind::PasswordPattern,
+            cold_blob_id: "f".repeat(64),
+            hint: Some("{prefix}***".to_string()),
+        },
+        template_masked_hint: "{prefix}***".to_string(),
+        is_default: true,
+        min_length: 12,
+        min_char_classes: 3,
+        hmac_version: "password-hmac/v1".to_string(),
+        backfill_completed: true,
+        created_at: 1_760_000_000_000,
+        updated_at: 1_760_000_000_000,
+    });
+    let pat_req = UpsertPasswordPatternRequest {
+        id: None,
+        name: "Default".to_string(),
+        template_plaintext: "SecretPrefix-{site_code:3}-{rand_digits:4}".to_string(),
+        is_default: true,
+        min_length: Some(12),
+        min_char_classes: Some(3),
+    };
+    assert_roundtrip(&pat_req);
+    assert!(!format!("{pat_req:?}").contains("SecretPrefix-"));
+
+    assert_roundtrip(&GeneratePatternPasswordRequest {
+        pattern_id: None,
+        site_name: "Oracle".to_string(),
+        target_entity_id: None,
+        seal_to_cold: Some(false),
+    });
+    let gen_resp = GeneratePatternPasswordResponse {
+        generated_password: "Generated#Site9912!".to_string(),
+        length: 20,
+        char_classes: 4,
+        collision_rerolls: 0,
+        hmac_version: "password-hmac/v1".to_string(),
+        sealed_ref: None,
+    };
+    assert_roundtrip(&gen_resp);
+    assert!(!format!("{gen_resp:?}").contains("Generated#Site9912!"));
+
+    let chk_req = CheckPasswordCollisionRequest {
+        candidate_password: "CandidateSecret#123".to_string(),
+        exclude_entity_id: None,
+    };
+    assert_roundtrip(&chk_req);
+    assert!(!format!("{chk_req:?}").contains("CandidateSecret#123"));
+    assert_roundtrip(&CheckPasswordCollisionResponse {
+        collides: false,
+        matched_entity_ids: Vec::new(),
+        hmac_version: "password-hmac/v1".to_string(),
+        backfill_completed: true,
+    });
+    assert_roundtrip(&BackfillPasswordHmacResponse {
+        scanned_blobs: 3,
+        inserted_fingerprints: 3,
+        backfill_completed: true,
+        hmac_version: "password-hmac/v1".to_string(),
+    });
+
+    // 4. 0004_mail_channels_and_pattern.sql DDL/FTS5/HMAC 表约束实测。
+    let dir = std::env::temp_dir().join(format!(
+        "anchor-vault-contract-v4-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.db");
+    let key = [12u8; crate::core::crypto::KEY_LEN];
+    {
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        assert_eq!(db.initialize().unwrap(), 4);
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+             VALUES ('ent_c4_email', 'email', 'c4@example.com', 'normal', '{\"kind\":\"email\",\"address\":\"c4@example.com\"}', 1760000000000, 1760000000000); \
+             INSERT INTO mail_channels (id, mailbox_entity_id, protocol, tls_mode, folder, last_uid, sync_status, cache_days, channel_version, created_at, updated_at) \
+             VALUES ('mch_c4', 'ent_c4_email', 'imap_readonly', 'implicit_tls', 'INBOX', 0, 'idle', 30, 1, 1760000000000, 1760000000000); \
+             INSERT INTO mail_messages (id, mailbox_entity_id, remote_uid, folder, channel_id, uidvalidity, uid, from_address, subject, received_at, event_class, extracted_summary_json, link_status, created_at) \
+             VALUES ('msg_c4', 'ent_c4_email', '101', 'INBOX', 'mch_c4', 9, 101, 'sec@cloud.test', 'Verification Ready', 1760000001000, 'verification_code', '{\"summary_text\":\"Code issued\"}', 'unmatched', 1760000001000);",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM mail_messages_fts WHERE mail_messages_fts MATCH 'Verification';"
+            )
+            .unwrap(),
+            1
+        );
+        for bad_sql in [
+            "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, tls_mode, folder, last_uid, sync_status, cache_days, channel_version, created_at, updated_at) \
+             VALUES ('mch_bad_proto', 'ent_c4_email', 'pop3', 'implicit_tls', 'INBOX', 0, 'idle', 30, 1, 1, 1);",
+            "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, tls_mode, folder, last_uid, sync_status, cache_days, channel_version, created_at, updated_at) \
+             VALUES ('mch_bad_cache', 'ent_c4_email', 'eml_import', 'none', 'INBOX', 0, 'idle', 7, 1, 1, 1);",
+            "INSERT INTO password_patterns (id, name, template_ref_json, hmac_version, created_at, updated_at) \
+             VALUES ('pat_bad_ver', 'Bad', '{\"kind\":\"password_pattern\",\"cold_blob_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}', 'legacy', 1, 1);",
+            "INSERT INTO password_fingerprints (id, entity_id, source_kind, cold_blob_id, hmac_hex, hmac_version, created_at) \
+             VALUES ('fp_bad_len', 'ent_c4_email', 'entity_current', 'short', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'password-hmac/v1', 1);",
+        ] {
+            assert!(
+                db.execute_batch(bad_sql).is_err(),
+                "v4 SQLite CHECK 约束应拒绝非法语句: {bad_sql}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

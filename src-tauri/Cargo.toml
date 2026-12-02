@@ -18,6 +18,10 @@ serde_json = "1"
 calamine = "0.26"
 csv = "1"
 
+# 纯 Rust 零网络邮件解析与白名单 HTML 清洗（Phase 2A：离线 .eml 导入与零追踪阅读器）
+mail-parser = { version = "1", features = ["full_encoding"] }
+ammonia = "4"
+
 # SQLCipher 关系库（ADR-001：项目所有者已批准对 01 文档的 rusqlite 例外放宽）。
 # 必须启用 bundled-sqlcipher-vendored-openssl，确保产物是加密 SQLCipher 而非明文 SQLite。
 rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }

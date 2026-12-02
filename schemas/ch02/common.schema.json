@@ -64,7 +64,9 @@
             "session_state",
             "pan",
             "cvv",
-            "security_answer"
+            "security_answer",
+            "verification_code",
+            "password_pattern"
           ]
         },
         "cold_blob_id": { "$ref": "#/$defs/BlobId" },

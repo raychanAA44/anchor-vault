@@ -7,7 +7,7 @@
 
 import type { VaultSecurityStatus } from "../types";
 
-export type Page = "overview" | "vault" | "register" | "graph";
+export type Page = "overview" | "vault" | "register" | "mail" | "graph";
 export type Theme = "dark" | "light";
 export type Lang = "zh" | "en";
 export type ConsoleTab = "cmd" | "tools" | "mcp";

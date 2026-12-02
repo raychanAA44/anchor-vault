@@ -8,12 +8,14 @@
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
 const MIGRATION_0003_MONOTONIC_VERSION_AUDIT: &str =
     include_str!("../migrations/0003_monotonic_version_audit.sql");
+const MIGRATION_0004_MAIL_CHANNELS_AND_PATTERN: &str =
+    include_str!("../migrations/0004_mail_channels_and_pattern.sql");
 
 struct Migration {
     version: i64,
@@ -32,6 +34,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         sql: MIGRATION_0003_MONOTONIC_VERSION_AUDIT,
+    },
+    Migration {
+        version: 4,
+        sql: MIGRATION_0004_MAIL_CHANNELS_AND_PATTERN,
     },
 ];
 
@@ -152,7 +158,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "3"
+                "4"
             );
             assert_eq!(
                 db.query_text("SELECT display_name FROM entities WHERE id = 'ent_v1_plat';")
@@ -251,11 +257,11 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 3);
+            assert_eq!(db.initialize().unwrap(), 4);
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "3"
+                "4"
             );
             assert_eq!(
                 db.query_i64("SELECT version FROM entities WHERE id = 'ent_v2_plat';")
@@ -378,6 +384,100 @@ mod tests {
             db.query_i64("SELECT COUNT(*) FROM entities;").unwrap(),
             2
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populated_v3_upgrades_to_v4_with_mail_channel_backfill_and_fts5_sync() {
+        let dir = temp_dir("v3_to_v4");
+        let path = dir.join("vault.db");
+        let key = [25u8; KEY_LEN];
+
+        {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            let v1_to_v3 = [
+                Migration {
+                    version: 1,
+                    sql: MIGRATION_0001_CH02,
+                },
+                Migration {
+                    version: 2,
+                    sql: MIGRATION_0002_STAGING,
+                },
+                Migration {
+                    version: 3,
+                    sql: MIGRATION_0003_MONOTONIC_VERSION_AUDIT,
+                },
+            ];
+            assert_eq!(apply_migrations(&mut db, &v1_to_v3).unwrap(), 3);
+            db.execute_batch(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                 VALUES ('ent_v3_proxy', 'proxy_node', 'US Proxy', 'normal', '{\"kind\":\"proxy_node\",\"name\":\"US Proxy\",\"protocol\":\"socks5\"}', 1760000000000, 1760000000000); \
+                 INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                 VALUES ('ent_v3_mail', 'email', 'v3@example.com', 'normal', '{\"kind\":\"email\",\"address\":\"v3@example.com\",\"mail_channel\":{\"protocol\":\"imap\",\"proxy_node_id\":\"ent_v3_proxy\",\"online_status\":\"online\",\"last_sync_at\":1760000000500}}', 1760000000000, 1760000000000); \
+                 INSERT INTO mail_messages (id, mailbox_entity_id, remote_uid, from_address, from_name, subject, received_at, event_class, extracted_summary_json, link_status, created_at) \
+                 VALUES ('msg_v3_01', 'ent_v3_mail', 'uid_01', 'alerts@acme.com', 'Acme Alerts', 'Security Notice', 1760000001000, 'security_alert', '{\"summary_text\":\"New login detected\"}', 'unmatched', 1760000001000);",
+            )
+            .unwrap();
+        }
+
+        {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            assert_eq!(db.initialize().unwrap(), 4);
+            assert_eq!(
+                db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                    .unwrap(),
+                "4"
+            );
+            assert_eq!(
+                db.query_text(
+                    "SELECT protocol FROM mail_channels WHERE mailbox_entity_id = 'ent_v3_mail';"
+                )
+                .unwrap(),
+                "imap_readonly"
+            );
+            assert_eq!(
+                db.query_text(
+                    "SELECT sync_status FROM mail_channels WHERE mailbox_entity_id = 'ent_v3_mail';"
+                )
+                .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                db.query_text(
+                    "SELECT proxy_node_id FROM mail_channels WHERE mailbox_entity_id = 'ent_v3_mail';"
+                )
+                .unwrap(),
+                "ent_v3_proxy"
+            );
+            assert_eq!(
+                db.query_i64(
+                    "SELECT json_extract(attributes_json, '$.mail_channel') IS NULL FROM entities WHERE id = 'ent_v3_mail';"
+                )
+                .unwrap(),
+                1
+            );
+            // 历史邮件已回填进 FTS5，且软删后同步撤出 FTS5。
+            assert_eq!(
+                db.query_i64(
+                    "SELECT COUNT(*) FROM mail_messages_fts WHERE mail_messages_fts MATCH 'Acme';"
+                )
+                .unwrap(),
+                1
+            );
+            db.execute_batch(
+                "UPDATE mail_messages SET deleted_at = 1760000002000 WHERE id = 'msg_v3_01';",
+            )
+            .unwrap();
+            assert_eq!(
+                db.query_i64(
+                    "SELECT COUNT(*) FROM mail_messages_fts WHERE mail_messages_fts MATCH 'Acme';"
+                )
+                .unwrap(),
+                0
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

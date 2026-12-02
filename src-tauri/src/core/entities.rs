@@ -75,6 +75,8 @@ pub enum SecretKind {
     Pan,
     Cvv,
     SecurityAnswer,
+    VerificationCode,
+    PasswordPattern,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -964,6 +966,68 @@ pub struct MailMessage {
 }
 
 // ---------------------------------------------------------------------------
+// 邮箱中枢独立通道真源（mail_channels.schema.json）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailChannelProtocol {
+    ImapReadonly,
+    ProtonBridge,
+    EmlImport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailChannelTlsMode {
+    ImplicitTls,
+    Starttls,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailChannelSyncStatus {
+    Idle,
+    Syncing,
+    Ok,
+    Error,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailChannelRecord {
+    pub id: EntityId,
+    pub mailbox_entity_id: EntityId,
+    pub protocol: MailChannelProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub tls_mode: MailChannelTlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_node_id: Option<EntityId>,
+    pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uidvalidity: Option<u64>,
+    pub last_uid: u64,
+    pub sync_status: MailChannelSyncStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub cache_days: u16,
+    pub channel_version: u64,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+}
+
+// ---------------------------------------------------------------------------
 // 表 3：ip_snapshots
 // ---------------------------------------------------------------------------
 
@@ -1457,8 +1521,18 @@ impl<T> TableDocument<T> {
 }
 
 pub type MailMessagesDocument = TableDocument<MailMessage>;
+pub type MailChannelsDocument = TableDocument<MailChannelRecord>;
 pub type IpSnapshotsDocument = TableDocument<IpSnapshot>;
 pub type UsageEventsDocument = TableDocument<UsageEvent>;
 pub type FieldHistoryDocument = TableDocument<FieldHistoryEntry>;
 pub type AppealLogsDocument = TableDocument<AppealLog>;
 pub type RegistrationDraftsDocument = TableDocument<RegistrationDraft>;
+
+/// P2A-CONTRACT 依赖锚点（批 1 `core::mail` 落地后替换）。
+#[doc(hidden)]
+pub fn _p2a_mail_deps_linked() -> (&'static str, &'static str) {
+    (
+        std::any::type_name::<mail_parser::Message<'_>>(),
+        std::any::type_name::<ammonia::Builder<'_>>(),
+    )
+}
