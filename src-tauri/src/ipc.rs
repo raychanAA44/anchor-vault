@@ -1,8 +1,8 @@
 //! CH-02 IPC 请求/响应 DTO。
 //!
 //! 命名与 `schemas/ch02/*.schema.json` 保持一致；命令层只依赖本文件，
-//! 前端不得直接读取 SQLite 或冷块文件。Phase 1 查询命令返回
-//! `IpcErrorCode::NotImplemented`，由基线轨后续切片接入真实查询。
+//! 前端不得直接读取 SQLite 或冷块文件。Phase 1A 查询与核心写入已接入
+//! SQLCipher 单真源；批 2 暂存闸/风险/图谱入口暂返 `IpcErrorCode::NotImplemented`。
 
 #![allow(dead_code)] // P1A/P1B 契约先行冻结：实现接入前允许未使用 DTO 零告警。
 
@@ -16,11 +16,11 @@ use crate::core::entities::{
     Actor, AppealLogType, AppealStatus, ChangeSource, Checklist, ColdBlobRef, DraftField,
     DraftStatus, Edge, EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType, FormMode,
     MailEventClass, MailLinkStatus, PasswordPolicy, Receipt, RiskPropagation, RiskStatus,
-    RiskTier, SecretRef, TempAsset, UsageAction, UsageContext, UsageKind,
+    RiskTier, SecretKind, SecretRef, TempAsset, UsageAction, UsageContext, UsageKind,
 };
 
 pub use crate::core::entities::{
-    AppealLog, FieldHistoryEntry, IpSnapshot, MailMessage, RegistrationDraft, UsageEvent,
+    AppealLog, FieldHistoryEntry, Group, IpSnapshot, MailMessage, RegistrationDraft, UsageEvent,
 };
 
 fn default_page_limit() -> u16 {
@@ -1310,4 +1310,104 @@ impl<T> Default for Page<T> {
     fn default() -> Self {
         Self::empty()
     }
+}
+
+// ---------------------------------------------------------------------------
+// P1A 闭环增量契约（只增不改既有 29 个命令与 DTO 形状）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUsageEventRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<UsageAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<UsageKind>,
+    pub target_entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub context: UsageContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SealSecretRequest {
+    #[zeroize(skip)]
+    pub kind: SecretKind,
+    pub plaintext: String,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl std::fmt::Debug for SealSecretRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealSecretRequest")
+            .field("kind", &self.kind)
+            .field("plaintext", &"<redacted>")
+            .field("hint", &self.hint)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevealSecretRequest {
+    pub cold_blob_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RevealSecretResponse {
+    pub cold_blob_id: String,
+    pub plaintext: String,
+}
+
+impl std::fmt::Debug for RevealSecretResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealSecretResponse")
+            .field("cold_blob_id", &self.cold_blob_id)
+            .field("plaintext", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertGroupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub cross_group_isolation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateStagingProposalRequest {
+    pub source: StagingSource,
+    pub actor: Actor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<String>,
+    pub action: StagingAction,
+    pub payload: StagingPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<StagingDiffSummary>,
 }

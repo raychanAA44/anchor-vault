@@ -109,20 +109,20 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | 命令名称 | 阶段 | 状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `vault_initialize_database` | P0 | 已实现 | `-` | `DatabaseInitResult` | `storage` |
-| `vault_security_status` | P0/P1B | 已实现（P1B 补齐锁态无开库） | `-` | `VaultSecurityStatus`（`cipher_integrity: Option<bool>`） | `storage` |
+| `vault_security_status` | P0/P1B | 已实现（锁态绝不开库） | `-` | `VaultSecurityStatus`（`cipher_integrity: Option<bool>`） | `storage` |
 | `vault_address_fingerprint` | P0 | 已实现 | `request: AddressFingerprintRequest` | `AddressFingerprintResponse` | `invalid_argument` |
-| `vault_list_entities` | P0/P1A | 签名冻结 | `query: EntityQuery` | `Page<EntitySummary>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_get_entity` | P0/P1A | 签名冻结 | `entity_id: String` | `EntityDetail` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `storage`） |
-| `vault_query_edges` | P0/P1A | 签名冻结 | `query: EdgeQuery` | `EdgeNeighborhood` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `invalid_argument`, `storage`） |
-| `vault_list_mail_messages` | P0/P1A | 签名冻结 | `query: MailMessageQuery` | `Page<MailMessage>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_list_ip_snapshots` | P0/P1A | 签名冻结 | `query: IpSnapshotQuery` | `Page<IpSnapshot>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_list_usage_events` | P0/P1A | 签名冻结 | `query: UsageEventQuery`（含 `kind`） | `Page<UsageEvent>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_list_field_history` | P0/P1A | 签名冻结 | `query: FieldHistoryQuery` | `Page<FieldHistoryEntry>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_list_appeal_logs` | P0/P1A | 签名冻结 | `query: AppealLogQuery` | `Page<AppealLog>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_list_registration_drafts` | P0/P1A | 签名冻结 | `query: RegistrationDraftQuery` | `Page<RegistrationDraft>` | `not_implemented`（P1A: `crypto_locked`, `invalid_argument`, `storage`） |
-| `vault_get_registration_draft` | P0/P1A | 签名冻结 | `draft_id: String` | `RegistrationDraft` | `not_implemented`（P1A: `crypto_locked`, `not_found`, `storage`） |
-| `vault_get_overview_snapshot` | P0/P1A | 签名冻结 | `-` | `OverviewSnapshot` | `not_implemented`（P1A: `crypto_locked`, `storage`） |
-| `vault_get_mail_hub_snapshot` | P0/P2A | 签名冻结 | `-` | `MailHubSnapshot` | `not_implemented`（P2A: `crypto_locked`, `storage`） |
+| `vault_list_entities` | P0/P1A | 已实现（P1A 批 1） | `query: EntityQuery` | `Page<EntitySummary>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_entity` | P0/P1A | 已实现（P1A 批 1） | `entity_id: String` | `EntityDetail` | `crypto_locked`, `not_found`, `storage` |
+| `vault_query_edges` | P0/P1A | 已实现（P1A 批 1） | `query: EdgeQuery` | `EdgeNeighborhood` | `crypto_locked`, `not_found`, `invalid_argument`, `storage` |
+| `vault_list_mail_messages` | P0/P1A | 已实现（P1A 批 1） | `query: MailMessageQuery` | `Page<MailMessage>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_ip_snapshots` | P0/P1A | 已实现（P1A 批 1） | `query: IpSnapshotQuery` | `Page<IpSnapshot>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_usage_events` | P0/P1A | 已实现（P1A 批 1） | `query: UsageEventQuery`（含 `kind`） | `Page<UsageEvent>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_field_history` | P0/P1A | 已实现（P1A 批 1） | `query: FieldHistoryQuery` | `Page<FieldHistoryEntry>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_appeal_logs` | P0/P1A | 已实现（P1A 批 1） | `query: AppealLogQuery` | `Page<AppealLog>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_list_registration_drafts` | P0/P1A | 已实现（P1A 批 1） | `query: RegistrationDraftQuery` | `Page<RegistrationDraft>` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_get_registration_draft` | P0/P1A | 已实现（P1A 批 1） | `draft_id: String` | `RegistrationDraft` | `crypto_locked`, `not_found`, `storage` |
+| `vault_get_overview_snapshot` | P0/P1A | 已实现（P1A 批 1） | `-` | `OverviewSnapshot` | `crypto_locked`, `storage` |
+| `vault_get_mail_hub_snapshot` | P0/P2A | 已实现（P1A 批 1） | `-` | `MailHubSnapshot` | `crypto_locked`, `storage` |
 
 #### B. P1A 写入 / 暂存 / 风险 / 图谱命令（DTO 已于 `ipc.rs` 冻结）
 
@@ -143,6 +143,9 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_preflight_score` | P1A | DTO 冻结 | `request: PreflightScoreRequest` | `PreflightScoreResponse` | `crypto_locked`, `invalid_argument`, `storage` |
 | `vault_get_graph_projection` | P1A | DTO 冻结 | `-` | `GraphProjectionResponse` | `crypto_locked`, `storage` |
 
+> 上表 9 项核心写入（实体 / 回收站 / 边 / 字段回滚 / 注册草稿与提交）已在 P1A 批 1 全部接入 SQLCipher 真实事务；
+> 暂存闸 3 项与风险/图谱 3 项保持 DTO 冻结，由批 2 `P1A-BE-RISK` 实现并暂返 `not_implemented`。
+
 #### C. P1B 信封 / 口令强度 / 锁屏命令（DTO 已于 `ipc.rs` 冻结）
 
 | 命令名称 | 阶段 | 契约状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
@@ -154,3 +157,19 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_lock` | P1B | DTO 冻结 | `-` | `LockVaultResult` | `storage`, `internal` |
 
 > 含口令或恢复短语的 DTO（`ForgeMasterKeyRequest`、`ForgeMasterKeyResponse`、`CheckPassphraseStrengthRequest`、`UnlockVaultRequest`）一律直接 `#[derive(Zeroize, ZeroizeOnDrop)]`，并配备脱敏 `Debug` 永不打印明文密料。
+
+#### D. P1A 批 1 后端闭环增量命令（只增不改既有 29 个命令形状）
+
+| 命令名称 | 阶段 | 契约状态 | Request 包装键 & DTO | Response DTO | 规范 ErrorCode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `vault_record_usage_event` | P1A | 已实现 | `request: RecordUsageEventRequest` | `UsageEvent`（含 `kind`） | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_seal_secret` | P1A | 已实现 | `request: SealSecretRequest`（`ZeroizeOnDrop`） | `SecretRef` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_reveal_secret` | P1A | 已实现 | `request: RevealSecretRequest` | `RevealSecretResponse`（`ZeroizeOnDrop`） | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_list_groups` | P1A | 已实现 | `-` | `Vec<Group>` | `crypto_locked`, `storage` |
+| `vault_upsert_group` | P1A | 已实现 | `request: UpsertGroupRequest` | `Group` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_create_staging_proposal` | P1A | DTO 冻结 / 批 2 实现 | `request: CreateStagingProposalRequest` | `StagingProposal` | 批 1 暂返 `not_implemented` |
+
+- `RecordUsageEventRequest`：`action` 与 `kind` 至少提供一个；缺省 `action` 走 `kind.compat_action()`，缺省 `kind` 走 `UsageKind::from_action(action)`，后端签发 `id` 写入 `usage_events.kind`。
+- `SealSecretRequest.plaintext` 与 `RevealSecretResponse.plaintext` 均参与 `Zeroize`，脱敏 `Debug` 永不打印明文；`kind` / `hint` 通过 `#[zeroize(skip)]` 保留非密语义。
+- 本批同时收口 12 项读查询与 9 项核心写命令：仅在 `VaultSessionState::Unlocked` 开库，`Locked` 态 `vault_security_status` 不读库、不创建 `vault.db`，统一返回 `locked: true` / `cipher_integrity: null` / `envelope_status: integrity_unchecked`。
+- 批 2 `P1A-BE-RISK` 预留入口（`vault_list_staging_proposals`、`vault_create_staging_proposal`、`vault_resolve_staging_proposal`、`vault_get_risk_propagation`、`vault_preflight_score`、`vault_get_graph_projection`）已在 `lib.rs` 注册并暂返 `not_implemented`，前端 Store 可先行对齐。

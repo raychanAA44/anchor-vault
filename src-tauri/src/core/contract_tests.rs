@@ -1618,3 +1618,89 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn release_binary_never_embeds_mock_seed_or_hot_store() {
+    const LIB_RS: &str = include_str!("../lib.rs");
+    assert!(!LIB_RS.contains("include_str!"));
+    assert!(!LIB_RS.contains("DEV_SEED"));
+    assert!(!LIB_RS.contains("mock_vault_v01"));
+    assert!(!LIB_RS.contains("EncryptedHotStore"));
+    assert!(!LIB_RS.contains("bootstrap_document"));
+}
+
+#[test]
+fn p1a_closure_dtos_roundtrip_and_redaction() {
+    use crate::core::entities::{Actor, SecretKind, UsageContext, UsageKind};
+    use crate::ipc::{
+        CreateStagingProposalRequest, RecordUsageEventRequest, RevealSecretResponse,
+        SealSecretRequest, StagingAction, StagingPayload, StagingSource, UpsertGroupRequest,
+    };
+    use zeroize::Zeroize;
+
+    let request: RecordUsageEventRequest = serde_json::from_value(serde_json::json!({
+        "kind": "otp_copy",
+        "target_entity_id": "ent_demo",
+        "context": "mail_hub"
+    }))
+    .unwrap();
+    assert_eq!(request.kind, Some(UsageKind::OtpCopy));
+    assert!(request.action.is_none());
+    assert_eq!(request.context, UsageContext::MailHub);
+    let wire = serde_json::to_value(&request).unwrap();
+    assert!(wire.get("action").is_none(), "缺省可选字段不得输出 null");
+    assert!(wire.get("occurred_at").is_none());
+    assert!(serde_json::from_value::<RecordUsageEventRequest>(serde_json::json!({
+        "kind": "otp_copy",
+        "target_entity_id": "ent_demo",
+        "context": "mail_hub",
+        "unknown_field": 1
+    }))
+    .is_err());
+
+    let mut seal = SealSecretRequest {
+        kind: SecretKind::Password,
+        plaintext: "super-secret-plaintext".to_string(),
+        hint: Some("work".to_string()),
+    };
+    let debug = format!("{seal:?}");
+    assert!(!debug.contains("super-secret-plaintext"));
+    assert!(debug.contains("<redacted>"));
+    seal.zeroize();
+    assert!(seal.plaintext.is_empty(), "Zeroize 必须清空明文");
+
+    let reveal = RevealSecretResponse {
+        cold_blob_id: "a".repeat(64),
+        plaintext: "revealed-plaintext".to_string(),
+    };
+    let debug = format!("{reveal:?}");
+    assert!(!debug.contains("revealed-plaintext"));
+    assert!(debug.contains("<redacted>"));
+
+    let group = UpsertGroupRequest {
+        id: Some("grp_demo".to_string()),
+        name: "Isolated".to_string(),
+        cross_group_isolation: true,
+        sort_order: Some(1),
+    };
+    let group_wire = serde_json::to_value(&group).unwrap();
+    assert_eq!(
+        serde_json::from_value::<UpsertGroupRequest>(group_wire).unwrap(),
+        group
+    );
+
+    let proposal = CreateStagingProposalRequest {
+        source: StagingSource::Parser,
+        actor: Actor::Agent,
+        target_entity_id: None,
+        expected_target_revision: None,
+        action: StagingAction::Create,
+        payload: StagingPayload::default(),
+        diff_summary: None,
+    };
+    let proposal_wire = serde_json::to_value(&proposal).unwrap();
+    assert_eq!(
+        serde_json::from_value::<CreateStagingProposalRequest>(proposal_wire).unwrap(),
+        proposal
+    );
+}

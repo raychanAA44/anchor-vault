@@ -1,9 +1,11 @@
 /**
  * Anchor Vault v4.4 · 全局共享状态（Svelte 5 Runes）
  *
- * 严禁在此文件写入任何加密逻辑或调用 localStorage。
+ * 严禁在此文件写入任何加密逻辑或调用浏览器本地明文存储。
  * 所有持久化走 Tauri IPC → Rust 层。
  */
+
+import type { VaultSecurityStatus } from "../types";
 
 export type Page = "overview" | "vault" | "register" | "graph";
 export type Theme = "dark" | "light";
@@ -17,6 +19,12 @@ export interface AppNotice {
   message: string;
   retry?: boolean;
   switchProxy?: boolean;
+}
+
+/** 浏览器预览哨兵：桌面 Tauri 宿主内永远 false，纯浏览器为 true。 */
+export function detectPreviewMode(): boolean {
+  if (typeof window === "undefined") return true;
+  return !("__TAURI_INTERNALS__" in window);
 }
 
 /** 应用全局状态 */
@@ -52,6 +60,10 @@ const appState = $state({
   // ---- Toast ----
   toastText: "",
   toastVisible: false,
+
+  // ---- P1A-FE-STORE：预览哨兵与安全态（批 2 接线只读消费） ----
+  isPreviewMode: detectPreviewMode(),
+  securityStatus: null as VaultSecurityStatus | null,
 });
 
 /** 便捷函数：切换主题并同步到 html[data-theme] */
@@ -78,4 +90,29 @@ function clearNotice() {
   appState.notice = null;
 }
 
-export { appState, setTheme, showToast, showNotice, clearNotice };
+/** 同步待审变更计数（由 vaultStore.staging 聚合回填） */
+function setPendingCount(n: number) {
+  appState.pendingCount = n;
+}
+
+/** 显式覆盖预览哨兵（仅测试/Storybook 使用，桌面端保持 false） */
+function setPreviewMode(v: boolean) {
+  appState.isPreviewMode = v;
+}
+
+/** 同步保险库安全态（含 locked 镜像） */
+function setSecurityStatus(s: VaultSecurityStatus | null) {
+  appState.securityStatus = s;
+  if (s) appState.locked = s.locked;
+}
+
+export {
+  appState,
+  setTheme,
+  showToast,
+  showNotice,
+  clearNotice,
+  setPendingCount,
+  setPreviewMode,
+  setSecurityStatus,
+};

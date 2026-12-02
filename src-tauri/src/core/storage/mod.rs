@@ -1,13 +1,12 @@
-//! 存储层：热图谱加密块、冷资产内容寻址分块、SQLCipher 关系库。
+//! 存储层：冷资产内容寻址分块与 SQLCipher 关系真相库（单真源）。
 //!
 //! 物理隔离：
-//! * 热数据：`MessagePack + Zstd + XChaCha20-Poly1305` 单文件加密块，启动时整体载入内存；
 //! * 冷数据：SHA-256 内容寻址，独立 `Zstd + XChaCha20-Poly1305` 分块懒加载；
 //! * 关系真相表：SQLCipher（WAL + FTS5），四种用途子密钥互不复用；
+//! * V0.1 加密热图谱（`hot.rs`）已退役，生产启动路径不再打开任何热存储文件；
 //! * 严禁明文 JSON / 明文 SQLite 落盘（`PlainSandboxStorage` 仅在 `cargo test` 的临时目录启用）。
 
 pub mod cold;
-pub mod hot;
 pub mod keys;
 pub mod sqlcipher;
 
@@ -15,10 +14,10 @@ use crate::core::models::VaultDocument;
 
 #[allow(unused_imports)]
 pub use cold::ColdStore;
-pub use hot::EncryptedHotStore;
 pub use keys::VaultKeys;
 
-/// 冻结存储接口：加载/保存整份热图谱文档。
+/// V0.1 过渡接口：仅保留给批 2 清理前的测试夹具使用，生产启动路径已改为 SQLCipher 单真源。
+#[allow(dead_code)]
 pub trait VaultStorage: Send + Sync {
     fn load(&self) -> Result<VaultDocument, String>;
     fn save(&self, doc: &VaultDocument) -> Result<(), String>;

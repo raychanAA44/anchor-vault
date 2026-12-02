@@ -7,6 +7,7 @@
 //! * 迁移与查询只通过本封装暴露，业务层不直接持有 `rusqlite::Connection`。
 
 mod migrations;
+pub mod repo;
 
 #[allow(unused_imports)]
 pub use migrations::{apply_all, LATEST_SCHEMA_VERSION};
@@ -82,6 +83,11 @@ impl SqlCipherDb {
             None => true,
             Some(text) => text.trim().is_empty(),
         })
+    }
+
+    /// 供同 crate 的仓储层在显式事务中执行参数化 SQL；业务命令层不得直接持有连接。
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {

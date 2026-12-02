@@ -93,6 +93,49 @@ impl ColdStore {
         })
     }
 
+    /// 只读冷块元信息（不解封明文）：`byte_len` 来自块头，`created_at` 取文件修改时间。
+    ///
+    /// 该辅助方法供 `field_history` 在记录高敏字段变更时补齐 `ColdBlobRef`，
+    /// 避免为写一条历史而解封敏感原文。
+    pub fn stat(&self, blob_id: &str) -> Result<ColdBlobRef, String> {
+        validate_blob_id(blob_id)?;
+        let path = self.path_for(blob_id);
+        let metadata =
+            fs::metadata(&path).map_err(|err| format!("读取冷块元信息 {} 失败: {err}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("冷块 {} 不是普通文件", path.display()));
+        }
+        let mut header = [0u8; HEADER_LEN];
+        {
+            use std::io::Read;
+            let mut file = fs::File::open(&path)
+                .map_err(|err| format!("打开冷块 {} 失败: {err}", path.display()))?;
+            file.read_exact(&mut header)
+                .map_err(|err| format!("读取冷块头部 {} 失败: {err}", path.display()))?;
+        }
+        if &header[..MAGIC.len()] != MAGIC {
+            return Err("冷块魔数不匹配".to_string());
+        }
+        if header[MAGIC.len()] != VERSION {
+            return Err("冷块版本不受支持".to_string());
+        }
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&header[MAGIC.len() + 1..HEADER_LEN]);
+        let byte_len = u64::from_le_bytes(len_bytes);
+        let created_at = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_else(now_millis);
+        Ok(ColdBlobRef {
+            blob_id: blob_id.to_string(),
+            byte_len,
+            mime: None,
+            created_at,
+        })
+    }
+
     pub fn get(&self, blob_id: &str) -> Result<Vec<u8>, String> {
         validate_blob_id(blob_id)?;
         let path = self.path_for(blob_id);

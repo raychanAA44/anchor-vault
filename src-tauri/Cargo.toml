@@ -27,7 +27,6 @@ argon2 = { version = "0.5", features = ["std"] }
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 hkdf = "0.12"
 sha2 = "0.10"
-rmp-serde = "1"
 zstd = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"

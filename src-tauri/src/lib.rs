@@ -1,40 +1,20 @@
-//! Anchor Vault Tauri 入口：加密热存储装载、内存热图谱构建、CH-02 IPC 注册。
+//! Anchor Vault Tauri 入口：SQLCipher 单真源运行时装载与 CH-02 IPC 注册。
 //!
-//! 启动策略：
+//! 启动策略（Phase 1A）：
 //! 1. 从应用数据目录装载/生成每安装随机主密钥，派生四域子密钥；
-//! 2. 打开 `MessagePack + Zstd + XChaCha20-Poly1305` 热存储；
-//! 3. 若存在旧版明文 `dev_sandbox.json`，加密迁移成功后删除明文；
-//! 4. 热图谱为空时注入开发态 Mock 视图（仅内存，不落明文）；
-//! 5. 注册 V0.1 的 11 个命令 + CH-02 的 15 个契约命令。
+//! 2. 打开 SQLCipher 并原子执行迁移，冷块存储独立初始化；
+//! 3. **零假种子**：空数据目录首次启动实体数严格为 0，不注入任何 Mock 数据；
+//! 4. 注册 CH-02 全部已实现命令与批 2 预留入口。
 
-mod commands;
 mod commands_ch02;
 mod core;
 mod ipc;
 mod runtime;
 
-use std::sync::Mutex;
-
 use tauri::Manager;
 
-use crate::commands::VaultState;
-use crate::core::graph::GraphStore;
-use crate::core::models::VaultDocument;
-use crate::core::staging::StagingInbox;
-use crate::core::storage::{EncryptedHotStore, VaultKeys, VaultStorage};
+use crate::core::storage::VaultKeys;
 use crate::runtime::VaultRuntime;
-
-/// 开发态初始视图（仅当热存储为空时使用，不写入磁盘明文）。
-const DEV_SEED: &str = include_str!("../../schemas/fixtures/mock_vault_v01.json");
-
-fn bootstrap_document(storage: &impl VaultStorage) -> Result<VaultDocument, String> {
-    let doc = storage.load()?;
-    if !doc.nodes.is_empty() {
-        return Ok(doc);
-    }
-    serde_json::from_str::<VaultDocument>(DEV_SEED)
-        .map_err(|err| format!("开发态 Mock 夹具解析失败: {err}"))
-}
 
 fn startup_error(message: impl Into<String>) -> Box<dyn std::error::Error> {
     Box::new(std::io::Error::other(message.into()))
@@ -48,45 +28,14 @@ pub fn run() {
 
             let keys = VaultKeys::load_or_create_dev(&data_dir)
                 .map_err(|err| startup_error(format!("金库密钥装载失败: {err}")))?;
-            let hot_key = *keys.subkeys().hot();
-            let storage = EncryptedHotStore::new(&data_dir, hot_key)
-                .map_err(|err| startup_error(format!("热存储初始化失败: {err}")))?;
 
-            let legacy_path = data_dir.join("dev_sandbox.json");
-            match storage.migrate_legacy_json(&legacy_path) {
-                Ok(true) => eprintln!(
-                    "[anchor-vault] 已将旧版明文沙盒加密迁移为热存储并删除明文: {}",
-                    legacy_path.display()
-                ),
-                Ok(false) => {}
-                Err(err) => {
-                    return Err(startup_error(format!("旧版明文沙盒迁移失败: {err}")));
-                }
-            }
+            let runtime = VaultRuntime::open_dev(&data_dir, keys)
+                .map_err(|err| startup_error(format!("SQLCipher 单真源初始化失败: {err}")))?;
 
-            let document = bootstrap_document(&storage)
-                .map_err(|err| startup_error(format!("热图谱装载失败: {err}")))?;
-
-            app.manage(VaultRuntime::new(data_dir, keys));
-            app.manage(VaultState {
-                store: Mutex::new(GraphStore::from_doc(document)),
-                inbox: Mutex::new(StagingInbox::new()),
-                storage: Box::new(storage),
-            });
+            app.manage(runtime);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::vault_get_matrix,
-            commands::vault_get_node_detail,
-            commands::vault_get_edge_detail,
-            commands::vault_upsert_node,
-            commands::vault_upsert_edge,
-            commands::vault_delete_entity,
-            commands::vault_search,
-            commands::ingest_preview_table,
-            commands::ingest_create_proposal,
-            commands::staging_list,
-            commands::staging_resolve,
             commands_ch02::vault_initialize_database,
             commands_ch02::vault_security_status,
             commands_ch02::vault_address_fingerprint,
@@ -102,6 +51,26 @@ pub fn run() {
             commands_ch02::vault_get_registration_draft,
             commands_ch02::vault_get_overview_snapshot,
             commands_ch02::vault_get_mail_hub_snapshot,
+            commands_ch02::vault_upsert_entity,
+            commands_ch02::vault_delete_entity,
+            commands_ch02::vault_restore_entity,
+            commands_ch02::vault_upsert_edge,
+            commands_ch02::vault_delete_edge,
+            commands_ch02::vault_rebind_edge,
+            commands_ch02::vault_rollback_field,
+            commands_ch02::vault_save_registration_draft,
+            commands_ch02::vault_commit_registration,
+            commands_ch02::vault_record_usage_event,
+            commands_ch02::vault_seal_secret,
+            commands_ch02::vault_reveal_secret,
+            commands_ch02::vault_list_groups,
+            commands_ch02::vault_upsert_group,
+            commands_ch02::vault_list_staging_proposals,
+            commands_ch02::vault_create_staging_proposal,
+            commands_ch02::vault_resolve_staging_proposal,
+            commands_ch02::vault_get_risk_propagation,
+            commands_ch02::vault_preflight_score,
+            commands_ch02::vault_get_graph_projection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

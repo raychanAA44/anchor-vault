@@ -1,0 +1,652 @@
+/**
+ * Anchor Vault P1A-FE-STORE · 统一前端 Store（Svelte 5 Runes）
+ *
+ * - 桌面端 100% 真实 Tauri IPC，绝不静默回退假数据。
+ * - 纯浏览器无 Tauri 宿主时显式走预览降级分支（诚实空态 / 预览拒写），
+ *   并同步标记 appState.isPreviewMode，供 UI 提示「预览模式·非持久化」。
+ * - 桌面端走受控 IPC 直达 Rust 侧，禁止任何公网直连与明文落盘，
+ *   高敏字段禁止打印到控制台。
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AddressFingerprintRequest,
+  AddressFingerprintResponse,
+  AppealLog,
+  AppealLogQuery,
+  CommitRegistrationRequest,
+  CommitRegistrationResponse,
+  CreateStagingProposalRequest,
+  DatabaseInitResult,
+  DeleteEdgeRequest,
+  DeleteEdgeResponse,
+  DeleteEntityRequest,
+  DeleteEntityResponse,
+  EdgeNeighborhood,
+  EdgeQuery,
+  EntityDetail,
+  EntityQuery,
+  EntitySummary,
+  FieldHistoryEntry,
+  FieldHistoryQuery,
+  GraphProjectionResponse,
+  Group,
+  IpSnapshot,
+  IpSnapshotQuery,
+  IpcError,
+  IpcErrorCode,
+  ListStagingQuery,
+  MailHubSnapshot,
+  MailMessage,
+  MailMessageQuery,
+  OverviewSnapshot,
+  Page,
+  PreflightScoreRequest,
+  PreflightScoreResponse,
+  RebindEdgeRequest,
+  RebindEdgeResponse,
+  RecordUsageEventRequest,
+  RegistrationDraft,
+  RegistrationDraftQuery,
+  ResolveStagingRequest,
+  ResolveStagingResponse,
+  RestoreEntityRequest,
+  RevealSecretRequest,
+  RevealSecretResponse,
+  RiskPropagationReport,
+  RollbackFieldRequest,
+  RollbackFieldResponse,
+  SaveRegistrationDraftRequest,
+  SealSecretRequest,
+  SecretRef,
+  StagingProposal,
+  UpsertEdgeRequest,
+  UpsertEntityRequest,
+  UpsertGroupRequest,
+  UsageEvent,
+  UsageEventQuery,
+  VaultSecurityStatus,
+  Entity,
+  Edge,
+} from "../types";
+import { appState, setPendingCount, setSecurityStatus } from "./appState.svelte";
+
+/** 运行时哨兵：桌面 Tauri 宿主内为 true，纯浏览器为 false。 */
+export function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function emptyPage<T>(): Page<T> {
+  return { items: [], total: 0 };
+}
+
+function toIpcError(err: unknown): IpcError {
+  if (err && typeof err === "object") {
+    const e = err as Partial<IpcError> & { code?: unknown; message?: unknown; detail?: unknown };
+    const valid: IpcErrorCode[] = [
+      "not_implemented",
+      "invalid_argument",
+      "not_found",
+      "conflict",
+      "crypto_locked",
+      "rate_limited",
+      "validation_failed",
+      "storage",
+      "forbidden",
+      "internal",
+    ];
+    if (typeof e.code === "string" && (valid as string[]).includes(e.code)) {
+      return {
+        code: e.code as IpcErrorCode,
+        message: typeof e.message === "string" ? e.message : "IPC 调用失败",
+        ...(typeof e.detail === "string" ? { detail: e.detail } : {}),
+      };
+    }
+    if (typeof e.message === "string") {
+      return { code: "internal", message: e.message };
+    }
+  }
+  if (typeof err === "string") return { code: "internal", message: err };
+  if (err instanceof Error) return { code: "internal", message: err.message };
+  return { code: "internal", message: "未知 IPC 错误" };
+}
+
+function previewRejected(): IpcError {
+  return {
+    code: "not_implemented",
+    message: "预览模式·非持久化：请在桌面端 Tauri 内运行以读写真实保险库",
+  };
+}
+
+function syncPreviewFlag(): void {
+  if (typeof window !== "undefined") {
+    appState.isPreviewMode = !hasTauriRuntime();
+  }
+}
+
+function syncPending(count: number): void {
+  setPendingCount(count);
+  appState.pendingCount = count;
+}
+
+class VaultStoreState {
+  loading = $state(false);
+  error = $state<IpcError | null>(null);
+  initialized = $state(false);
+  isPreviewMode = $state(!hasTauriRuntime());
+  securityStatus = $state<VaultSecurityStatus | null>(null);
+  overview = $state<OverviewSnapshot | null>(null);
+  entities = $state<EntitySummary[]>([]);
+  archivedEntities = $state<EntitySummary[]>([]);
+  groups = $state<Group[]>([]);
+  selectedEntity = $state<EntityDetail | null>(null);
+  fieldHistory = $state<FieldHistoryEntry[]>([]);
+  usageEvents = $state<UsageEvent[]>([]);
+  registrationDrafts = $state<RegistrationDraft[]>([]);
+  stagingProposals = $state<StagingProposal[]>([]);
+  graphProjection = $state<GraphProjectionResponse | null>(null);
+  preflight = $state<PreflightScoreResponse | null>(null);
+  lastRiskReport = $state<RiskPropagationReport | null>(null);
+
+  pendingStagingCount = $derived(
+    this.stagingProposals.filter((p) => p.status === "pending").length,
+  );
+}
+
+export const vaultStore = new VaultStoreState();
+
+/** 桌面端真实 IPC；预览模式由各调用方显式短路，本函数绝不回退 Mock。 */
+async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  syncPreviewFlag();
+  if (!hasTauriRuntime()) {
+    const err = previewRejected();
+    vaultStore.error = err;
+    throw err;
+  }
+  try {
+    const data = await invoke<T>(cmd, args);
+    vaultStore.error = null;
+    return data;
+  } catch (raw) {
+    const parsed = toIpcError(raw);
+    vaultStore.error = parsed;
+    throw parsed;
+  }
+}
+
+function withLoading<T>(task: () => Promise<T>): Promise<T> {
+  vaultStore.loading = true;
+  return task().finally(() => {
+    vaultStore.loading = false;
+  });
+}
+
+function notePreviewEmpty(): void {
+  syncPreviewFlag();
+  vaultStore.isPreviewMode = true;
+  appState.isPreviewMode = true;
+}
+
+/* ------------------------------- 查询 ------------------------------- */
+
+export async function initDatabase(): Promise<DatabaseInitResult | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const res = await invokeCommand<DatabaseInitResult>("vault_initialize_database");
+    vaultStore.initialized = true;
+    return res;
+  });
+}
+
+export async function refreshSecurityStatus(): Promise<VaultSecurityStatus | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.securityStatus = null;
+    setSecurityStatus(null);
+    return null;
+  }
+  return withLoading(async () => {
+    const s = await invokeCommand<VaultSecurityStatus>("vault_security_status");
+    vaultStore.securityStatus = s;
+    setSecurityStatus(s);
+    return s;
+  });
+}
+
+export async function computeAddressFingerprint(
+  request: AddressFingerprintRequest,
+): Promise<AddressFingerprintResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () =>
+    invokeCommand<AddressFingerprintResponse>("vault_address_fingerprint", { request }),
+  );
+}
+
+export async function listEntities(query: EntityQuery = {}): Promise<Page<EntitySummary>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    const empty = emptyPage<EntitySummary>();
+    if (query.only_archived) vaultStore.archivedEntities = [];
+    else if (!query.include_archived) vaultStore.entities = [];
+    return empty;
+  }
+  return withLoading(async () => {
+    const page = await invokeCommand<Page<EntitySummary>>("vault_list_entities", { query });
+    if (query.only_archived) vaultStore.archivedEntities = page.items ?? [];
+    else if (!query.include_archived) vaultStore.entities = page.items ?? [];
+    // include_archived=true 时不覆盖主列表，避免污染当前筛选视图
+    return page;
+  });
+}
+
+export async function getEntity(entity_id: string): Promise<EntityDetail | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.selectedEntity = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const detail = await invokeCommand<EntityDetail>("vault_get_entity", { entity_id });
+    vaultStore.selectedEntity = detail;
+    return detail;
+  });
+}
+
+export async function queryEdges(query: EdgeQuery): Promise<EdgeNeighborhood | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () =>
+    invokeCommand<EdgeNeighborhood>("vault_query_edges", { query }),
+  );
+}
+
+export async function listMailMessages(
+  query: MailMessageQuery = {},
+): Promise<Page<MailMessage>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return emptyPage<MailMessage>();
+  }
+  return withLoading(async () =>
+    invokeCommand<Page<MailMessage>>("vault_list_mail_messages", { query }),
+  );
+}
+
+export async function listIpSnapshots(
+  query: IpSnapshotQuery = {},
+): Promise<Page<IpSnapshot>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return emptyPage<IpSnapshot>();
+  }
+  return withLoading(async () =>
+    invokeCommand<Page<IpSnapshot>>("vault_list_ip_snapshots", { query }),
+  );
+}
+
+export async function listUsageEvents(
+  query: UsageEventQuery = {},
+): Promise<Page<UsageEvent>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.usageEvents = [];
+    return emptyPage<UsageEvent>();
+  }
+  return withLoading(async () => {
+    const page = await invokeCommand<Page<UsageEvent>>("vault_list_usage_events", { query });
+    vaultStore.usageEvents = page.items ?? [];
+    return page;
+  });
+}
+
+export async function recordUsageEvent(request: RecordUsageEventRequest): Promise<UsageEvent> {
+  return withLoading(async () => {
+    const saved = await invokeCommand<UsageEvent>("vault_record_usage_event", { request });
+    // 成功后刷新遥测快照与近期用量，保持总览一致。
+    try {
+      await refreshOverview();
+    } catch {
+      // 概览刷新失败不吞没主写入结果，错误已记入 vaultStore.error。
+    }
+    try {
+      await listUsageEvents({});
+    } catch {
+      // 同上。
+    }
+    return saved;
+  });
+}
+
+export async function listFieldHistory(
+  query: FieldHistoryQuery,
+): Promise<Page<FieldHistoryEntry>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.fieldHistory = [];
+    return emptyPage<FieldHistoryEntry>();
+  }
+  return withLoading(async () => {
+    const page = await invokeCommand<Page<FieldHistoryEntry>>("vault_list_field_history", {
+      query,
+    });
+    vaultStore.fieldHistory = page.items ?? [];
+    return page;
+  });
+}
+
+export async function listAppealLogs(query: AppealLogQuery = {}): Promise<Page<AppealLog>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return emptyPage<AppealLog>();
+  }
+  return withLoading(async () =>
+    invokeCommand<Page<AppealLog>>("vault_list_appeal_logs", { query }),
+  );
+}
+
+export async function listRegistrationDrafts(
+  query: RegistrationDraftQuery = {},
+): Promise<Page<RegistrationDraft>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.registrationDrafts = [];
+    return emptyPage<RegistrationDraft>();
+  }
+  return withLoading(async () => {
+    const page = await invokeCommand<Page<RegistrationDraft>>(
+      "vault_list_registration_drafts",
+      { query },
+    );
+    vaultStore.registrationDrafts = page.items ?? [];
+    return page;
+  });
+}
+
+export async function getRegistrationDraft(draft_id: string): Promise<RegistrationDraft | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () =>
+    invokeCommand<RegistrationDraft>("vault_get_registration_draft", { draft_id }),
+  );
+}
+
+export async function refreshOverview(): Promise<OverviewSnapshot | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.overview = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const snap = await invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot");
+    vaultStore.overview = snap;
+    return snap;
+  });
+}
+
+export async function getMailHubSnapshot(): Promise<MailHubSnapshot | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () =>
+    invokeCommand<MailHubSnapshot>("vault_get_mail_hub_snapshot"),
+  );
+}
+
+export async function listGroups(): Promise<Group[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.groups = [];
+    return [];
+  }
+  return withLoading(async () => {
+    const groups = await invokeCommand<Group[]>("vault_list_groups");
+    vaultStore.groups = groups ?? [];
+    return vaultStore.groups;
+  });
+}
+
+/* ------------------------------- 写入 ------------------------------- */
+
+export async function upsertGroup(request: UpsertGroupRequest): Promise<Group> {
+  return withLoading(async () => {
+    const saved = await invokeCommand<Group>("vault_upsert_group", { request });
+    await listGroups().catch(() => undefined);
+    return saved;
+  });
+}
+
+export async function upsertEntity(request: UpsertEntityRequest): Promise<Entity> {
+  return withLoading(async () => invokeCommand<Entity>("vault_upsert_entity", { request }));
+}
+
+export async function deleteEntity(request: DeleteEntityRequest): Promise<DeleteEntityResponse> {
+  return withLoading(async () =>
+    invokeCommand<DeleteEntityResponse>("vault_delete_entity", { request }),
+  );
+}
+
+export async function restoreEntity(request: RestoreEntityRequest): Promise<Entity> {
+  return withLoading(async () =>
+    invokeCommand<Entity>("vault_restore_entity", { request }),
+  );
+}
+
+export async function upsertEdge(request: UpsertEdgeRequest): Promise<Edge> {
+  return withLoading(async () => invokeCommand<Edge>("vault_upsert_edge", { request }));
+}
+
+export async function deleteEdge(request: DeleteEdgeRequest): Promise<DeleteEdgeResponse> {
+  return withLoading(async () =>
+    invokeCommand<DeleteEdgeResponse>("vault_delete_edge", { request }),
+  );
+}
+
+export async function rebindEdge(request: RebindEdgeRequest): Promise<RebindEdgeResponse> {
+  return withLoading(async () =>
+    invokeCommand<RebindEdgeResponse>("vault_rebind_edge", { request }),
+  );
+}
+
+export async function rollbackField(
+  request: RollbackFieldRequest,
+): Promise<RollbackFieldResponse> {
+  return withLoading(async () =>
+    invokeCommand<RollbackFieldResponse>("vault_rollback_field", { request }),
+  );
+}
+
+export async function saveRegistrationDraft(
+  request: SaveRegistrationDraftRequest,
+): Promise<RegistrationDraft> {
+  return withLoading(async () =>
+    invokeCommand<RegistrationDraft>("vault_save_registration_draft", { request }),
+  );
+}
+
+export async function commitRegistration(
+  request: CommitRegistrationRequest,
+): Promise<CommitRegistrationResponse> {
+  return withLoading(async () =>
+    invokeCommand<CommitRegistrationResponse>("vault_commit_registration", { request }),
+  );
+}
+
+export async function sealSecret(request: SealSecretRequest): Promise<SecretRef> {
+  return withLoading(async () => invokeCommand<SecretRef>("vault_seal_secret", { request }));
+}
+
+export async function revealSecret(
+  request: RevealSecretRequest,
+): Promise<RevealSecretResponse> {
+  return withLoading(async () =>
+    invokeCommand<RevealSecretResponse>("vault_reveal_secret", { request }),
+  );
+}
+
+/* --------------------------- 暂存 / 风险 / 图谱 --------------------------- */
+
+export async function listStagingProposals(
+  query: ListStagingQuery = {},
+): Promise<Page<StagingProposal>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.stagingProposals = [];
+    syncPending(0);
+    return emptyPage<StagingProposal>();
+  }
+  return withLoading(async () => {
+    const page = await invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
+      query,
+    });
+    vaultStore.stagingProposals = page.items ?? [];
+    syncPending(vaultStore.stagingProposals.filter((p) => p.status === "pending").length);
+    return page;
+  });
+}
+
+export async function createStagingProposal(
+  request: CreateStagingProposalRequest,
+): Promise<StagingProposal> {
+  return withLoading(async () => {
+    const created = await invokeCommand<StagingProposal>("vault_create_staging_proposal", {
+      request,
+    });
+    await listStagingProposals({}).catch(() => undefined);
+    return created;
+  });
+}
+
+export async function resolveStagingProposal(
+  request: ResolveStagingRequest,
+): Promise<ResolveStagingResponse> {
+  return withLoading(async () => {
+    const res = await invokeCommand<ResolveStagingResponse>(
+      "vault_resolve_staging_proposal",
+      { request },
+    );
+    await listStagingProposals({}).catch(() => undefined);
+    return res;
+  });
+}
+
+export async function getRiskPropagation(
+  entity_id: string,
+): Promise<RiskPropagationReport | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.lastRiskReport = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const report = await invokeCommand<RiskPropagationReport>("vault_get_risk_propagation", {
+      entity_id,
+    });
+    vaultStore.lastRiskReport = report;
+    return report;
+  });
+}
+
+export async function preflightScore(
+  request: PreflightScoreRequest,
+): Promise<PreflightScoreResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.preflight = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const res = await invokeCommand<PreflightScoreResponse>("vault_preflight_score", {
+      request,
+    });
+    vaultStore.preflight = res;
+    return res;
+  });
+}
+
+export async function refreshGraphProjection(): Promise<GraphProjectionResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.graphProjection = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const proj = await invokeCommand<GraphProjectionResponse>("vault_get_graph_projection");
+    vaultStore.graphProjection = proj;
+    return proj;
+  });
+}
+
+/* ------------------------------- 聚合 ------------------------------- */
+
+export async function bootstrap(): Promise<void> {
+  syncPreviewFlag();
+  vaultStore.isPreviewMode = !hasTauriRuntime();
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.securityStatus = null;
+    vaultStore.overview = null;
+    vaultStore.entities = [];
+    vaultStore.archivedEntities = [];
+    vaultStore.groups = [];
+    vaultStore.stagingProposals = [];
+    syncPending(0);
+    setSecurityStatus(null);
+    return;
+  }
+  vaultStore.loading = true;
+  try {
+    const [securityStatus, overview, entitiesPage, groups, stagingPage] = await Promise.all([
+      invokeCommand<VaultSecurityStatus>("vault_security_status"),
+      invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot"),
+      invokeCommand<Page<EntitySummary>>("vault_list_entities", { query: {} }),
+      invokeCommand<Group[]>("vault_list_groups"),
+      invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", { query: {} }),
+    ]);
+    vaultStore.securityStatus = securityStatus;
+    vaultStore.overview = overview;
+    vaultStore.entities = entitiesPage.items ?? [];
+    vaultStore.groups = groups ?? [];
+    vaultStore.stagingProposals = stagingPage.items ?? [];
+    vaultStore.initialized = true;
+    vaultStore.error = null;
+    setSecurityStatus(securityStatus);
+    syncPending(vaultStore.stagingProposals.filter((p) => p.status === "pending").length);
+  } catch (raw) {
+    vaultStore.error = toIpcError(raw);
+    throw vaultStore.error;
+  } finally {
+    vaultStore.loading = false;
+  }
+}
+
+/** 锁屏/切换保险库时清空内存缓存，阻断高敏字段残留。 */
+export function reset(): void {
+  vaultStore.securityStatus = null;
+  vaultStore.overview = null;
+  vaultStore.entities = [];
+  vaultStore.archivedEntities = [];
+  vaultStore.groups = [];
+  vaultStore.selectedEntity = null;
+  vaultStore.fieldHistory = [];
+  vaultStore.usageEvents = [];
+  vaultStore.registrationDrafts = [];
+  vaultStore.stagingProposals = [];
+  vaultStore.graphProjection = null;
+  vaultStore.preflight = null;
+  vaultStore.lastRiskReport = null;
+  vaultStore.error = null;
+  vaultStore.initialized = false;
+  vaultStore.loading = false;
+  syncPending(0);
+}

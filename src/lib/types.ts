@@ -1,219 +1,1587 @@
-// Anchor Vault V0.1 冻结契约类型（前端真源镜像）。
-// 双真源：schemas/graph.schema.json + Phase1 V0.1 §3 V01Commands。
-// UX-ALIGN-V01 加性契约：contracts/UX-ALIGN-V01.ipc.contract.json。
-// WO-001 阶段仅做类型对齐，不发起任何网络与持久化调用。
+// Anchor Vault CH-02 冻结契约类型（前端真源镜像，1:1 对齐 Rust 后端）。
+// 真源：src-tauri/src/core/entities.rs + src-tauri/src/ipc.rs + schemas/ch02/*.schema.json。
+// 本文件由 P1A-FE-STORE 工单生成/手写核对：禁止手写漂移，字段变更先改 schemas/ 与 Rust DTO。
+// Zero-Outbound：本文件仅为类型声明，绝不发起网络与持久化调用。
 
-export type NodeType =
-  | "email"
-  | "phone"
-  | "card"
-  | "identity"
-  | "proxy"
-  | "server"
-  | "ssh_key"
-  | "person"
-  | "platform";
+export const CONTRACT_VERSION = "ch02.1" as const;
+export type ContractVersion = typeof CONTRACT_VERSION;
 
-export type AccountStatus =
-  | "active"
-  | "cooldown"
-  | "appealing"
-  | "out"
-  | "migrated";
+export type EntityId = string;
+export type GroupId = string;
+export type BlobId = string;
+export type TimestampMs = number;
 
-export interface ColdBlobMeta {
-  kind: "session_json" | "ssh_key";
-  size_bytes: number;
-  sha256: string;
-  updated_at: number;
-}
+export type Actor =
+  "human" |
+  "agent" |
+  "import" |
+  "migration" |
+  "system";
 
-export interface VaultMeta {
-  version: "1.0";
-  vault_id: string;
-  updated_at: number;
-  cold_blobs_index: Record<string, ColdBlobMeta>;
-}
+export type SourceTag =
+  "manual" |
+  "rule" |
+  "assistant" |
+  "import" |
+  "migration" |
+  "system";
 
-export interface VaultNode {
-  id: string;
-  type: NodeType;
-  label: string;
-  alias_l0: string;
-  status: AccountStatus;
-  isolation_group?: string | null;
-  region_tag?: string | null;
-  attrs: Record<string, string>;
-  cold_ref?: string | null;
-}
+export type RiskStatus =
+  "normal" |
+  "expiring" |
+  "appealing" |
+  "banned" |
+  "risk_hold" |
+  "archived";
 
-export interface IncidentRecord {
-  id: string;
-  error_id?: string | null;
-  case_id?: string | null;
-  trigger_tags: string[];
-  opened_at: number;
-  followup_due?: number | null;
-  summary?: string | null;
-}
+export type RiskSourceStatus =
+  "banned" |
+  "risk_hold";
 
-export interface RuntimeSecretRef {
-  id: string;
-  kind: "api_key" | "mcp_token" | "oauth" | "webhook";
-  name: string;
-  scopes: string[];
-  secret_hint?: string | null;
-  local_paths?: string[];
-  expires_at?: string | null;
-}
+export type SecretKind =
+  "password" |
+  "totp_secret" |
+  "backup_codes" |
+  "api_key" |
+  "oauth_token" |
+  "private_key" |
+  "session_state" |
+  "pan" |
+  "cvv" |
+  "security_answer";
 
-export interface SessionBinding {
+export interface SecretRef {
+  kind: SecretKind;
   cold_blob_id: string;
-  env_lock: {
-    host_fingerprint: string;
-  };
+  hint?: string;
 }
 
-export interface VaultEdge {
-  id: string;
-  source_hub_id: string;
-  platform_id: string;
-  linked_asset_ids: string[];
-  status: AccountStatus;
-  account_meta: {
-    username?: string;
-    registered_at?: string;
-    common_ip?: string;
-    kyc_status?: string;
-    notes?: string;
-  };
-  incidents?: IncidentRecord[];
-  runtime_secrets?: RuntimeSecretRef[];
-  session_binding?: SessionBinding | null;
-}
-
-export interface VaultDocument {
-  meta: VaultMeta;
-  nodes: VaultNode[];
-  edges: VaultEdge[];
-}
-
-export interface MatrixProjection {
-  pivot_type: NodeType;
-  columns: VaultNode[];
-  rows: Array<{
-    hub: VaultNode;
-    cells: Record<string, VaultEdge | null>;
-    linked_users: VaultNode[];
-    linked_cards: VaultNode[];
-    is_out: boolean;
-  }>;
-}
-
-export interface MutationProposal {
-  id: string;
-  source: "excel_import" | "smart_paste" | "manual_batch";
-  summary: string;
+export interface ColdBlobRef {
+  blob_id: string;
+  byte_len: number;
+  mime?: string;
   created_at: number;
-  add_nodes: VaultNode[];
-  update_nodes: VaultNode[];
-  add_edges: VaultEdge[];
-  update_edges: VaultEdge[];
-  warnings: string[];
 }
 
-/**
- * UX-ALIGN-V01 加性契约 · 按项提交选择集。
- * - 省略 / null 等价全量提交（旧行为逐字节保持）。
- * - commit 携带非空 selection 走子集提交 + 依赖闭包 + 残余收缩。
- * - discard 携带非空 selection 直接报错 selection_not_supported_for_discard。
- */
-export interface ItemSelection {
-  node_ids: string[];
-  edge_ids: string[];
+export interface RiskPropagation {
+  source_entity_id: string;
+  source_status: RiskSourceStatus;
+  weight: number;
+  propagated_at: number;
+  reason?: string;
 }
 
-/**
- * UX-ALIGN-V01 加性契约 · 暂存决议结果。
- * applied_nodes = narrowed.add_nodes + narrowed.update_nodes（更新也计入）；
- * applied_edges 同理；remaining_items = 成功后残余四表总条目数（0 表示已出箱）。
- */
-export interface StagingResolveResult {
-  merged: boolean;
-  applied_nodes: number;
-  applied_edges: number;
+export type ServiceType =
+  "cloud_servers" |
+  "ai_compute" |
+  "finance_payments" |
+  "dev_ops" |
+  "subscriptions" |
+  "network_proxies" |
+  "social_custom";
+
+export type SubscriptionCycle =
+  "monthly" |
+  "quarterly" |
+  "yearly" |
+  "one_time" |
+  "unknown";
+
+export interface Subscription {
+  plan?: string;
+  amount_minor?: number;
+  currency?: string;
+  cycle?: SubscriptionCycle;
+  store_region_lock?: string;
+  renew_at?: number;
+  note?: string;
+}
+
+export type FingerprintAlgo =
+  "latin_v1" |
+  "cjk_zh_v1" |
+  "cjk_ja_v1" |
+  "fallback_sha256_v1";
+
+export type SubjectType =
+  "natural_person" |
+  "company";
+
+export type DocumentType =
+  "passport" |
+  "drivers_license" |
+  "residence_card" |
+  "brp" |
+  "ein" |
+  "national_id" |
+  "other";
+
+export interface DocumentRef {
+  document_type: DocumentType;
+  last4: string;
+  issuing_region?: string;
+  expires_on?: string;
+  scan_ref?: ColdBlobRef;
+}
+
+export interface AddressSnapshot {
+  address_id?: string;
+  country_code: string;
+  region_code?: string;
+  admin_area?: string;
+  city?: string;
+  line1?: string;
+  line2?: string;
+  postal_code: string;
+  fingerprint: string;
+  fingerprint_algo?: FingerprintAlgo;
+  captured_at: number;
+}
+
+export interface SecurityQuestion {
+  question: string;
+  answer_ref: SecretRef;
+}
+
+export type MailProtocol =
+  "imap" |
+  "pop3" |
+  "jmap" |
+  "microsoft_graph" |
+  "google_gmail" |
+  "none";
+
+export type MailOnlineStatus =
+  "unknown" |
+  "online" |
+  "offline" |
+  "auth_failed" |
+  "disabled";
+
+export interface MailChannel {
+  protocol: MailProtocol;
+  proxy_node_id?: string;
+  credential_ref?: SecretRef;
+  last_sync_at?: number;
+  online_status?: MailOnlineStatus;
+}
+
+export interface ServerEntry {
+  host: string;
+  ssh_user: string;
+  port?: number;
+  os?: string;
+  region_code?: string;
+  ssh_key_id?: string;
+}
+
+export interface IdentityAttributes {
+  chinese_name?: string;
+  first_name?: string;
+  last_name?: string;
+  subject_type: SubjectType;
+  date_of_birth?: string;
+  incorporation_date?: string;
+  nationality?: string;
+  primary_address_id?: string;
+  documents?: DocumentRef[];
+  notes?: string;
+}
+
+export interface AddressAttributes {
+  label?: string;
+  country_code: string;
+  region_code?: string;
+  admin_area?: string;
+  city?: string;
+  line1?: string;
+  line2?: string;
+  postal_code: string;
+  fingerprint?: string;
+  fingerprint_algo?: FingerprintAlgo;
+  is_default_billing?: boolean;
+  notes?: string;
+}
+
+export type CardBrand =
+  "visa" |
+  "mastercard" |
+  "amex" |
+  "unionpay" |
+  "jcb" |
+  "discover" |
+  "other";
+
+export type CardStatus =
+  "active" |
+  "expiring" |
+  "frozen" |
+  "cancelled" |
+  "archived";
+
+export interface CardAttributes {
+  label?: string;
+  holder_identity_id?: string;
+  brand: CardBrand;
+  last4: string;
+  pan_ref?: SecretRef;
+  expiry_month?: number;
+  expiry_year?: number;
+  cvv_ref?: SecretRef;
+  billing_address_id: string;
+  bin_country?: string;
+  currency?: string;
+  status?: CardStatus;
+  notes?: string;
+}
+
+export type LineType =
+  "physical_sim" |
+  "esim" |
+  "voip" |
+  "unknown";
+
+export interface Money {
+  amount_minor: number;
+  currency: string;
+}
+
+export interface PhoneAttributes {
+  country_code: string;
+  number_digits: string;
+  number_formatted?: string;
+  carrier?: string;
+  line_type?: LineType;
+  monthly_fee?: Money;
+  owner_identity_id?: string;
+  notes?: string;
+}
+
+export type EmailLoginMethod =
+  "password" |
+  "passkey" |
+  "yubikey" |
+  "oauth_google" |
+  "oauth_github" |
+  "oauth_apple" |
+  "unknown";
+
+export interface EmailAttributes {
+  address: string;
+  provider?: string;
+  login_method?: EmailLoginMethod;
+  recovery_email?: string;
+  recovery_phone?: string;
+  totp_secret_ref?: SecretRef;
+  backup_codes_ref?: SecretRef;
+  session_state_ref?: SecretRef;
+  owner_identity_id?: string;
+  mail_channel?: MailChannel;
+  notes?: string;
+}
+
+export type ProxyProtocol =
+  "socks5" |
+  "http" |
+  "wireguard" |
+  "other";
+
+export type ProxyStatus =
+  "active" |
+  "degraded" |
+  "offline" |
+  "retired";
+
+export interface ProxyNodeAttributes {
+  name: string;
+  host?: string;
+  port?: number;
+  protocol: ProxyProtocol;
+  username_ref?: SecretRef;
+  password_ref?: SecretRef;
+  full_uri_ref?: SecretRef;
+  asn?: number;
+  asn_org?: string;
+  region_code?: string;
+  target_postal_code?: string;
+  group_id?: string;
+  status?: ProxyStatus;
+  notes?: string;
+}
+
+export type ContainerKind =
+  "chrome_profile" |
+  "firefox_profile" |
+  "safari_container" |
+  "adspower" |
+  "other";
+
+export type ContainerStatus =
+  "active" |
+  "burned" |
+  "retired";
+
+export interface BrowserContainerAttributes {
+  label: string;
+  container_kind?: ContainerKind;
+  profile_hint?: string;
+  fingerprint_hash?: string;
+  group_id?: string;
+  status?: ContainerStatus;
+  notes?: string;
+}
+
+export type PlatformLoginMethod =
+  "password" |
+  "google" |
+  "github" |
+  "apple" |
+  "passkey" |
+  "sso" |
+  "unknown";
+
+export type PlatformAccountStatus =
+  "active" |
+  "expiring" |
+  "appealing" |
+  "banned" |
+  "risk_hold" |
+  "archived";
+
+export interface PlatformAccountAttributes {
+  platform_name: string;
+  service_type: ServiceType;
+  login_url?: string;
+  login_method?: PlatformLoginMethod;
+  primary_email_id?: string;
+  handle?: string;
+  password_ref?: SecretRef;
+  password_hint?: string;
+  totp_secret_ref?: SecretRef;
+  backup_codes_ref?: SecretRef;
+  security_questions?: SecurityQuestion[];
+  registration_identity_id?: string;
+  registration_address_snapshot?: AddressSnapshot;
+  registration_postal_code?: string;
+  registration_ip_snapshot_id?: string;
+  registered_at?: number;
+  container_id?: string;
+  status?: PlatformAccountStatus;
+  subscription?: Subscription;
+  notes?: string;
+}
+
+export type CloudApiExportFormat =
+  "json" |
+  "env" |
+  "mcp" |
+  "raw";
+
+export interface CloudAccountAttributes {
+  console_url: string;
+  account_id?: string;
+  tenancy_id?: string;
+  root_credential_ref?: SecretRef;
+  iam_credential_refs?: SecretRef[];
+  mfa_recovery_refs?: SecretRef[];
+  api_export_format?: CloudApiExportFormat;
+  api_export_ref?: ColdBlobRef;
+  servers?: ServerEntry[];
+  notes?: string;
+}
+
+export type SshAlgorithm =
+  "ed25519" |
+  "rsa4096" |
+  "rsa2048" |
+  "ecdsa_p256";
+
+export interface SshKeyAttributes {
+  algorithm: SshAlgorithm;
+  public_key: string;
+  fingerprint: string;
+  private_key_ref?: SecretRef;
+  comment?: string;
+  created_at?: number;
+}
+
+export type EntityType =
+  "identity" |
+  "address" |
+  "card" |
+  "phone" |
+  "email" |
+  "proxy_node" |
+  "browser_container" |
+  "platform_account" |
+  "cloud_account" |
+  "ssh_key";
+
+export type EntityAttributes =
+  (IdentityAttributes & { kind: "identity" }) |
+  (AddressAttributes & { kind: "address" }) |
+  (CardAttributes & { kind: "card" }) |
+  (PhoneAttributes & { kind: "phone" }) |
+  (EmailAttributes & { kind: "email" }) |
+  (ProxyNodeAttributes & { kind: "proxy_node" }) |
+  (BrowserContainerAttributes & { kind: "browser_container" }) |
+  (PlatformAccountAttributes & { kind: "platform_account" }) |
+  (CloudAccountAttributes & { kind: "cloud_account" }) |
+  (SshKeyAttributes & { kind: "ssh_key" });
+
+export interface Group {
+  id: string;
+  name: string;
+  cross_group_isolation: boolean;
+  sort_order?: number;
+  created_at: number;
+  updated_at?: number;
+}
+
+export interface Entity {
+  id: string;
+  entity_type: EntityType;
+  display_name: string;
+  region_code?: string;
+  group_ids?: string[];
+  status: RiskStatus;
+  risk_propagation?: RiskPropagation[];
+  tags?: string[];
+  attributes: EntityAttributes;
+  created_at: number;
+  updated_at: number;
+  archived_at?: number;
+}
+
+export type EdgeRelation =
+  "owns" |
+  "uses" |
+  "registered_with" |
+  "billed_to" |
+  "recovery_of" |
+  "bound_to" |
+  "same_address" |
+  "same_ip_cidr" |
+  "same_container" |
+  "ssh_fingerprint_match" |
+  "member_of_group" |
+  "subscription_of" |
+  "appeal_of" |
+  "derived_from" |
+  "custom";
+
+export interface EdgeMetadata {
+  registration_at?: number;
+  note?: string;
+  weight?: number;
+  source?: SourceTag;
+}
+
+export interface Edge {
+  id: string;
+  from_entity_id: string;
+  to_entity_id: string;
+  relation: EdgeRelation;
+  group_id?: string;
+  first_seen_at?: number;
+  last_seen_at?: number;
+  metadata?: EdgeMetadata;
+  risk_propagation?: RiskPropagation[];
+  created_at: number;
+}
+
+export interface EntitiesMeta {
+  vault_id?: string;
+  generated_at?: number;
+  address_fingerprint_algo?: FingerprintAlgo;
+}
+
+export interface EntitiesDocument {
+  schema_version?: string;
+  meta?: EntitiesMeta;
+  groups?: Group[];
+  entities?: Entity[];
+  edges?: Edge[];
+}
+
+export type MailEventClass =
+  "verification_code" |
+  "security_alert" |
+  "billing_receipt" |
+  "appeal_update" |
+  "account_notice" |
+  "marketing" |
+  "other";
+
+export type MailLinkStatus =
+  "linked" |
+  "pending" |
+  "ignored" |
+  "unmatched";
+
+export type MailRiskFlag =
+  "tracking_pixel" |
+  "remote_image" |
+  "suspicious_link" |
+  "spoofed_sender";
+
+export interface MailFrom {
+  address: string;
+  name?: string;
+}
+
+export interface ExtractedSummary {
+  summary_text?: string;
+  merchant?: string;
+  amount_minor?: number;
+  currency?: string;
+  event_at?: number;
+}
+
+export interface MailAttachment {
+  filename: string;
+  mime?: string;
+  byte_len: number;
+  cold_blob_id: string;
+}
+
+export interface MailMessage {
+  id: string;
+  mailbox_entity_id: string;
+  remote_uid: string;
+  folder?: string;
+  from?: MailFrom;
+  to_addresses?: string[];
+  subject: string;
+  received_at: number;
+  event_class: MailEventClass;
+  extracted_summary?: ExtractedSummary;
+  verification_code_ref?: SecretRef;
+  verification_expires_at?: number;
+  raw_eml_ref?: ColdBlobRef;
+  body_text_ref?: ColdBlobRef;
+  attachments?: MailAttachment[];
+  linked_platform_ids?: string[];
+  link_status: MailLinkStatus;
+  risk_flags?: MailRiskFlag[];
+  is_read?: boolean;
+  labels?: string[];
+  created_at: number;
+}
+
+export type NetworkType =
+  "residential_isp" |
+  "business_isp" |
+  "datacenter" |
+  "proxy" |
+  "mobile" |
+  "unknown";
+
+export type IpSource =
+  "registration" |
+  "appeal" |
+  "login" |
+  "health_check" |
+  "manual" |
+  "import";
+
+export interface IpSnapshot {
+  id: string;
+  exact_ip: string;
+  cidr: string;
+  asn?: number;
+  asn_org?: string;
+  network_type: NetworkType;
+  risk_score: number;
+  country_code: string;
+  region_code?: string;
+  city?: string;
+  postal_code?: string;
+  captured_at: number;
+  source: IpSource;
+  proxy_node_id?: string;
+  bound_platform_ids?: string[];
+  bound_registration_draft_ids?: string[];
+  created_at: number;
+}
+
+export type UsageAction =
+  "private_copy" |
+  "reveal" |
+  "ssh_sign" |
+  "totp_copy" |
+  "password_copy" |
+  "card_pan_copy" |
+  "cvv_copy" |
+  "address_copy" |
+  "phone_copy" |
+  "email_copy" |
+  "field_restore" |
+  "export";
+
+export type UsageKind =
+  "usage" |
+  "copy" |
+  "private_copy" |
+  "reveal" |
+  "ssh_sign" |
+  "totp_copy" |
+  "otp_copy" |
+  "field_restore" |
+  "export" |
+  "audit" |
+  "system";
+
+export type UsageContext =
+  "overview" |
+  "vault" |
+  "registration" |
+  "mail_hub" |
+  "graph" |
+  "console" |
+  "system";
+
+export interface UsageEvent {
+  id: string;
+  action: UsageAction;
+  kind?: UsageKind;
+  target_entity_id: string;
+  target_field?: string;
+  platform_id?: string;
+  group_id?: string;
+  context: UsageContext;
+  occurred_at: number;
+  session_id?: string;
+  detail?: string;
+}
+
+export type ChangeSource =
+  "manual_edit" |
+  "bulk_import" |
+  "graph_rebind" |
+  "migration" |
+  "ai_proposal" |
+  "field_restore";
+
+export interface FieldHistoryEntry {
+  id: string;
+  entity_id: string;
+  field_path: string;
+  old_value_masked?: string;
+  new_value_masked?: string;
+  old_value_ref?: ColdBlobRef;
+  new_value_ref?: ColdBlobRef;
+  change_source: ChangeSource;
+  actor: Actor;
+  changed_at: number;
+  batch_id?: string;
+  restored_from_id?: string;
+  note?: string;
+}
+
+export type AppealLogType =
+  "appeal" |
+  "local_audit";
+
+export type AppealStatus =
+  "open" |
+  "awaiting_reply" |
+  "resolved" |
+  "rejected" |
+  "closed";
+
+export type AuditChannel =
+  "email" |
+  "web_form" |
+  "chat" |
+  "phone" |
+  "internal" |
+  "mcp";
+
+export type AppealLang =
+  "en" |
+  "zh-CN";
+
+export type AppealTone =
+  "calm" |
+  "firm" |
+  "urgent";
+
+export interface AppealTimelineEntry {
+  at: number;
+  actor: Actor;
+  channel: AuditChannel;
+  summary: string;
+  attachment_ref?: ColdBlobRef;
+}
+
+export interface AppealTemplate {
+  lang?: AppealLang;
+  tone?: AppealTone;
+}
+
+export interface AppealLog {
+  id: string;
+  log_type: AppealLogType;
+  platform_entity_id?: string;
+  error_code?: string;
+  ticket_no?: string;
+  status: AppealStatus;
+  opened_at: number;
+  closed_at?: number;
+  timeline?: AppealTimelineEntry[];
+  template?: AppealTemplate;
+  sensitive_audit?: boolean;
+  related_usage_event_ids?: string[];
+  summary?: string;
+  notes?: string;
+  created_at: number;
+}
+
+export type DraftStatus =
+  "draft" |
+  "ready" |
+  "submitted" |
+  "promoted" |
+  "discarded";
+
+export type FormMode =
+  "basic" |
+  "full";
+
+export type AssetType =
+  "email" |
+  "phone" |
+  "ip_container" |
+  "identity" |
+  "card" |
+  "billing_address";
+
+export type RiskTier =
+  "low" |
+  "medium" |
+  "high";
+
+export type PasswordMode =
+  "pattern" |
+  "random" |
+  "manual";
+
+export interface ChecklistSlot {
+  checked: boolean;
+  asset_id?: string;
+  is_temporary?: boolean;
+  source?: SourceTag;
+}
+
+export interface Checklist {
+  email: ChecklistSlot;
+  phone: ChecklistSlot;
+  ip_container: ChecklistSlot;
+  identity: ChecklistSlot;
+  card: ChecklistSlot;
+  billing_address: ChecklistSlot;
+}
+
+export interface DraftField {
+  key: string;
+  value_masked?: string;
+  value_ref?: SecretRef;
+  source: SourceTag;
+  locked?: boolean;
+}
+
+export interface TempAsset {
+  temp_id: string;
+  asset_type: AssetType;
+  label: string;
+  payload_masked?: string;
+  payload_ref?: ColdBlobRef;
+  created_at: number;
+  promoted_entity_id?: string;
+}
+
+export interface Receipt {
+  confirmation_no?: string;
+  submitted_at?: number;
+  notes?: string;
+  screenshot_ref?: ColdBlobRef;
+}
+
+export interface PasswordPolicy {
+  mode?: PasswordMode;
+  pattern_note?: string;
+}
+
+export interface RegistrationDraft {
+  id: string;
+  title: string;
+  target_platform_name: string;
+  platform_entity_id?: string;
+  status: DraftStatus;
+  checklist: Checklist;
+  form_mode: FormMode;
+  fields?: DraftField[];
+  password_policy?: PasswordPolicy;
+  temp_assets?: TempAsset[];
+  receipt?: Receipt;
+  risk_tier?: RiskTier;
+  promoted_entity_id?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TableDocument<T> {
+  schema_version?: string;
+  items?: T[];
+}
+
+export interface PageRequest {
+  cursor?: string;
+  limit?: number;
+}
+
+export interface Page<T> {
+  items?: T[];
+  next_cursor?: string;
+  total?: number;
+}
+
+export interface EntityQuery {
+  entity_type?: EntityType;
+  group_id?: string;
+  region_code?: string;
+  status?: RiskStatus;
+  text?: string;
+  include_archived?: boolean;
+  only_archived?: boolean;
+  page?: PageRequest;
+}
+
+export interface EdgeQuery {
+  entity_id: string;
+  depth?: number;
+  relations?: EdgeRelation[];
+  page?: PageRequest;
+}
+
+export interface MailMessageQuery {
+  mailbox_entity_id?: string;
+  link_status?: MailLinkStatus;
+  event_class?: MailEventClass;
+  page?: PageRequest;
+}
+
+export interface IpSnapshotQuery {
+  platform_entity_id?: string;
+  cidr?: string;
+  page?: PageRequest;
+}
+
+export interface UsageEventQuery {
+  target_entity_id?: string;
+  action?: UsageAction;
+  kind?: UsageKind;
+  context?: UsageContext;
+  from?: number;
+  to?: number;
+  page?: PageRequest;
+}
+
+export interface FieldHistoryQuery {
+  entity_id?: string;
+  field_path?: string;
+  page?: PageRequest;
+}
+
+export interface AppealLogQuery {
+  platform_entity_id?: string;
+  status?: AppealStatus;
+  log_type?: AppealLogType;
+  page?: PageRequest;
+}
+
+export interface RegistrationDraftQuery {
+  status?: DraftStatus;
+  page?: PageRequest;
+}
+
+export interface EntitySummary {
+  id: string;
+  entity_type: EntityType;
+  display_name: string;
+  region_code?: string;
+  status: RiskStatus;
+  group_ids?: string[];
+  risk_weight_max: number;
+  updated_at: number;
+}
+
+export interface RiskSummary {
+  max_weight: number;
+  sources?: RiskPropagation[];
+}
+
+export interface EntityDetail {
+  entity: Entity;
+  edges?: Edge[];
+  risk: RiskSummary;
+}
+
+export interface EdgeNeighborhood {
+  center_id: string;
+  depth: number;
+  entities?: EntitySummary[];
+  edges?: Edge[];
+}
+
+export interface RiskBuckets {
+  normal?: number;
+  expiring?: number;
+  appealing?: number;
+  banned?: number;
+  risk_hold?: number;
+  archived?: number;
+}
+
+export interface OverviewSnapshot {
+  entity_counts?: Record<string, number>;
+  risk_buckets?: RiskBuckets;
+  usage_pulse_60d?: number[];
+  recent_usage?: UsageEvent[];
+  cross_group_conflicts?: number;
+}
+
+export interface MailHubSnapshot {
+  mailbox_count?: number;
+  unread_count?: number;
+  pending_link_count?: number;
+  last_sync_at?: number;
+}
+
+export interface VaultSecurityStatus {
+  contract_version: string;
+  schema_version?: number;
+  sqlcipher_version?: string;
+  sqlite_version: string;
+  cipher_integrity?: boolean;
+  hot_store: string;
+  cold_store: string;
+  locked: boolean;
+  dev_mode: boolean;
+  sqlcipher_wal: boolean;
+  envelope_version?: number;
+  argon2_params?: Argon2Params;
+  outbound_connections: number;
+  envelope_status: EnvelopeStatus;
+  csp_connect_src: string;
+  network_policy: string;
+}
+
+export interface DatabaseInitResult {
+  schema_version: number;
+  sqlcipher_version: string;
+}
+
+export interface AddressFingerprintRequest {
+  country_code: string;
+  address: string;
+}
+
+export interface AddressFingerprintResponse {
+  algo: string;
+  normalized: string;
+  fingerprint: string;
+}
+
+export interface UpsertEntityRequest {
+  id?: string;
+  display_name: string;
+  region_code?: string;
+  group_ids?: string[];
+  status?: RiskStatus;
+  tags?: string[];
+  attributes: EntityAttributes;
+  change_source?: ChangeSource;
+  note?: string;
+}
+
+export interface DeleteEntityRequest {
+  entity_id: string;
+  reason?: string;
+  hard_delete?: boolean;
+}
+
+export interface DeleteEntityResponse {
+  entity_id: string;
+  archived_at?: number;
+  purged: boolean;
+  affected_edge_count: number;
+}
+
+export interface RestoreEntityRequest {
+  entity_id: string;
+  restore_status?: RiskStatus;
+}
+
+export interface UpsertEdgeRequest {
+  id?: string;
+  from_entity_id: string;
+  to_entity_id: string;
+  relation: EdgeRelation;
+  group_id?: string;
+  metadata?: EdgeMetadata;
+}
+
+export interface DeleteEdgeRequest {
+  edge_id: string;
+  reason?: string;
+}
+
+export interface DeleteEdgeResponse {
+  edge_id: string;
+  deleted: boolean;
+}
+
+export interface RebindEdgeRequest {
+  edge_id: string;
+  new_from_entity_id?: string;
+  new_to_entity_id?: string;
+  new_relation?: EdgeRelation;
+  group_id?: string;
+  note?: string;
+}
+
+export interface RebindEdgeResponse {
+  edge: Edge;
+  history_entry: FieldHistoryEntry;
+}
+
+export interface RollbackFieldRequest {
+  history_id: string;
+  note?: string;
+}
+
+export interface RollbackFieldResponse {
+  entity: Entity;
+  history_entry: FieldHistoryEntry;
+}
+
+export interface SaveRegistrationDraftRequest {
+  id?: string;
+  title: string;
+  target_platform_name: string;
+  platform_entity_id?: string;
+  status?: DraftStatus;
+  checklist: Checklist;
+  form_mode: FormMode;
+  fields?: DraftField[];
+  password_policy?: PasswordPolicy;
+  temp_assets?: TempAsset[];
+  receipt?: Receipt;
+  risk_tier?: RiskTier;
+}
+
+export interface CommitRegistrationRequest {
+  draft_id: string;
+  promote_temp_asset_ids?: string[];
+  archive_remaining_temp_assets: boolean;
+  group_id?: string;
+  ip_snapshot?: IpSnapshot;
+  note?: string;
+}
+
+export interface CommitRegistrationResponse {
+  draft: RegistrationDraft;
+  platform_entity: Entity;
+  created_edges?: Edge[];
+  archived_temp_entity_ids?: string[];
+}
+
+export type StagingSource =
+  "parser" |
+  "imap" |
+  "mcp" |
+  "ide" |
+  "import";
+
+export type StagingAction =
+  "create" |
+  "update" |
+  "merge" |
+  "archive";
+
+export type StagingStatus =
+  "pending" |
+  "approved" |
+  "rejected";
+
+export type ColdBlobPointerField =
+  "pan_ref" |
+  "cvv_ref" |
+  "password_ref" |
+  "totp_secret_ref" |
+  "backup_codes_ref" |
+  "session_state_ref" |
+  "private_key_ref" |
+  "root_credential_ref" |
+  "iam_credential_ref" |
+  "mfa_recovery_ref" |
+  "api_export_ref" |
+  "mail_credential_ref" |
+  "proxy_username_ref" |
+  "proxy_password_ref" |
+  "proxy_full_uri_ref" |
+  "identity_scan_ref" |
+  "security_answer_ref" |
+  "verification_code_ref" |
+  "raw_eml_ref" |
+  "body_text_ref" |
+  "attachment_content_ref";
+
+export type AllowedMetadataFieldPath =
+  "display_name" |
+  "region_code" |
+  "status" |
+  "tags" |
+  "group_ids" |
+  "attributes.label" |
+  "attributes.notes" |
+  "attributes.chinese_name" |
+  "attributes.first_name" |
+  "attributes.last_name" |
+  "attributes.subject_type" |
+  "attributes.date_of_birth" |
+  "attributes.incorporation_date" |
+  "attributes.nationality" |
+  "attributes.primary_address_id" |
+  "attributes.country_code" |
+  "attributes.region_code" |
+  "attributes.admin_area" |
+  "attributes.city" |
+  "attributes.line1" |
+  "attributes.line2" |
+  "attributes.postal_code" |
+  "attributes.is_default_billing" |
+  "attributes.holder_identity_id" |
+  "attributes.brand" |
+  "attributes.last4" |
+  "attributes.expiry_month" |
+  "attributes.expiry_year" |
+  "attributes.billing_address_id" |
+  "attributes.bin_country" |
+  "attributes.currency" |
+  "attributes.status" |
+  "attributes.number_digits" |
+  "attributes.number_formatted" |
+  "attributes.carrier" |
+  "attributes.line_type" |
+  "attributes.owner_identity_id" |
+  "attributes.address" |
+  "attributes.provider" |
+  "attributes.login_method" |
+  "attributes.recovery_email" |
+  "attributes.recovery_phone" |
+  "attributes.mail_channel.protocol" |
+  "attributes.mail_channel.proxy_node_id" |
+  "attributes.mail_channel.online_status" |
+  "attributes.name" |
+  "attributes.host" |
+  "attributes.port" |
+  "attributes.protocol" |
+  "attributes.asn" |
+  "attributes.asn_org" |
+  "attributes.target_postal_code" |
+  "attributes.group_id" |
+  "attributes.container_kind" |
+  "attributes.profile_hint" |
+  "attributes.fingerprint_hash" |
+  "attributes.platform_name" |
+  "attributes.service_type" |
+  "attributes.login_url" |
+  "attributes.primary_email_id" |
+  "attributes.handle" |
+  "attributes.password_hint" |
+  "attributes.registration_identity_id" |
+  "attributes.registration_postal_code" |
+  "attributes.registration_ip_snapshot_id" |
+  "attributes.registered_at" |
+  "attributes.container_id" |
+  "attributes.console_url" |
+  "attributes.account_id" |
+  "attributes.tenancy_id" |
+  "attributes.api_export_format" |
+  "attributes.algorithm" |
+  "attributes.public_key" |
+  "attributes.fingerprint" |
+  "attributes.comment";
+
+export type StagingFieldPatchOp =
+  "set" |
+  "clear";
+
+export type MetadataPatchValue = boolean | number | string;
+
+export interface StagingFieldPatch {
+  field_path: AllowedMetadataFieldPath;
+  op: StagingFieldPatchOp;
+  value?: MetadataPatchValue;
+}
+
+export interface StagingColdBlobSlot {
+  pointer_field: ColdBlobPointerField;
+  secret_ref?: SecretRef;
+  cold_blob_ref?: ColdBlobRef;
+}
+
+export interface StagingEntityItem {
+  item_id: string;
+  action: StagingAction;
+  target_entity_id?: string;
+  expected_target_revision?: string;
+  entity_type: EntityType;
+  display_name?: string;
+  region_code?: string;
+  group_ids?: string[];
+  status?: RiskStatus;
+  tags?: string[];
+  attributes?: EntityAttributes;
+  field_patches?: StagingFieldPatch[];
+  cold_blob_refs?: StagingColdBlobSlot[];
+}
+
+export interface StagingEdgeItem {
+  item_id: string;
+  action: StagingAction;
+  target_edge_id?: string;
+  from_entity_id: string;
+  to_entity_id: string;
+  relation: EdgeRelation;
+  group_id?: string;
+  metadata?: EdgeMetadata;
+}
+
+export interface StagingPayload {
+  entity_items?: StagingEntityItem[];
+  edge_items?: StagingEdgeItem[];
+  note?: string;
+}
+
+export interface StagingDiffSummary {
+  total_items: number;
+  entity_creates?: number;
+  entity_updates?: number;
+  entity_merges?: number;
+  entity_archives?: number;
+  edge_changes?: number;
+  changed_fields?: string[];
+  cold_blob_pointer_count?: number;
+  summary_text?: string;
+  warnings?: string[];
+}
+
+export interface StagingProposal {
+  id: string;
+  source: StagingSource;
+  actor: Actor;
+  target_entity_id?: string;
+  expected_target_revision?: string;
+  action: StagingAction;
+  payload: StagingPayload;
+  diff_summary: StagingDiffSummary;
+  status: StagingStatus;
+  created_at: number;
+  resolved_at?: number;
+  resolved_by?: string;
+}
+
+export interface ListStagingQuery {
+  status?: StagingStatus;
+  source?: StagingSource;
+  target_entity_id?: string;
+  page?: PageRequest;
+}
+
+export interface StagingSelection {
+  entity_item_ids?: string[];
+  edge_item_ids?: string[];
+}
+
+export type ResolveStagingAction =
+  "approve" |
+  "reject";
+
+export interface ResolveStagingRequest {
+  proposal_id: string;
+  action: ResolveStagingAction;
+  selection?: StagingSelection;
+  expected_target_revision?: string;
+  resolved_by?: string;
+  note?: string;
+}
+
+export interface ResolveStagingResponse {
+  proposal: StagingProposal;
+  applied_entity_ids?: string[];
+  applied_edge_ids?: string[];
   remaining_items: number;
 }
 
-/**
- * ingest_create_proposal 参数（对齐 Rust CreateProposalArgs）。
- * - table 模式走 { file_path + mapping }；paste 模式走 { raw_text }，绝不要求先调 ingest_preview_table。
- * - 空单元格绑定走 merge_existing:true，禁前端自铸 edge.id（后端用 unique_edge_id 确定性铸造）。
- */
-export type CreateProposalArgs =
-  | { mode: "table"; file_path: string; mapping: Record<string, string> }
-  | { mode: "paste"; raw_text: string };
+export type RiskSeverityTier =
+  "ok" |
+  "warn" |
+  "err";
 
-/** draft_id 格式约定：ghost:<session>:<n>（session 1-24 位 [A-Za-z0-9_-]，n 1-6 位数字，总长 <= 40）。 */
-export type GhostDraftId = `ghost:${string}:${string}`;
-
-export interface V01Commands {
-  vault_get_matrix: (args: {
-    pivot_type: NodeType;
-    include_out: boolean;
-  }) => Promise<MatrixProjection>;
-  vault_get_node_detail: (args: { node_id: string }) => Promise<{
-    node: VaultNode;
-    edges: VaultEdge[];
-    connected_nodes: VaultNode[];
-  }>;
-  vault_get_edge_detail: (args: { edge_id: string }) => Promise<{
-    edge: VaultEdge;
-    source_hub: VaultNode;
-    platform: VaultNode;
-    linked_assets: VaultNode[];
-  }>;
-  vault_upsert_node: (args: { node: VaultNode }) => Promise<VaultNode>;
-  vault_upsert_edge: (args: {
-    edge: VaultEdge;
-    /** 省略/null/false=旧整条 upsert；true=按 (source_hub_id, platform_id) 先查后并，仅 linked_asset_ids 追加生效。 */
-    merge_existing?: boolean | null;
-  }) => Promise<VaultEdge>;
-  vault_delete_entity: (args: {
-    kind: "node" | "edge";
-    id: string;
-  }) => Promise<{ deleted_edge_count: number }>;
-  vault_search: (args: { query: string; limit?: number }) => Promise<
-    Array<{
-      kind: "node" | "edge";
-      id: string;
-      title: string;
-      subtitle: string;
-      status: AccountStatus;
-      copy_value: string;
-    }>
-  >;
-  ingest_preview_table: (args: { file_path: string }) => Promise<{
-    headers: string[];
-    sample_rows: string[][];
-    total_rows: number;
-    suggested_mapping: Record<
-      string,
-      "email" | "user" | "card" | "platform" | "ignore"
-    >;
-  }>;
-  ingest_create_proposal: (
-    args: CreateProposalArgs,
-    /** None/省略=服务端分配新 id；Some=覆写指定槽位并校验 ^ghost:… 格式与 sealed 台账。 */
-    draft_id?: string | null,
-  ) => Promise<MutationProposal>;
-  staging_list: () => Promise<MutationProposal[]>;
-  staging_resolve: (args: {
-    proposal_id: string;
-    action: "commit" | "discard";
-    /** 省略/null=全量；commit 非空走子集提交；discard 非空直接报错。 */
-    selection?: ItemSelection | null;
-  }) => Promise<StagingResolveResult>;
+export interface RiskPropagationReport {
+  target_entity_id: string;
+  max_weight: number;
+  tier: RiskSeverityTier;
+  cross_group_conflict: boolean;
+  implicit_link_count: number;
+  sources?: RiskPropagation[];
+  affected_entity_ids?: string[];
+  reasons?: string[];
 }
 
-// maskMode 为显示层防肩窥 + 剪贴板防泄密闸，非加密存储；开启时所有复制入口先拦截后写脱敏值。
+export interface PreflightScoreRequest {
+  target_platform_name: string;
+  group_id?: string;
+  candidate_entity_ids?: string[];
+  cidr?: string;
+  address_fingerprint?: string;
+}
+
+export interface PreflightCandidateScore {
+  entity_id: string;
+  entity_type: EntityType;
+  tier: RiskSeverityTier;
+  score: number;
+  linked_count: number;
+  cross_group_conflict: boolean;
+  reasons?: string[];
+}
+
+export interface PreflightScoreResponse {
+  overall_tier: RiskSeverityTier;
+  overall_score: number;
+  candidates?: PreflightCandidateScore[];
+  blocked_reasons?: string[];
+  warnings?: string[];
+}
+
+export type GraphNodeRiskState =
+  "ok" |
+  "taint" |
+  "shadow" |
+  "conflict";
+
+export interface GraphProjectionNode {
+  id: string;
+  label: string;
+  entity_type: EntityType;
+  status: RiskStatus;
+  risk_state: GraphNodeRiskState;
+  risk_weight: number;
+  group_ids?: string[];
+  region_code?: string;
+  degree: number;
+  sensitive: boolean;
+  detail: string;
+}
+
+export interface GraphProjectionEdge {
+  id: string;
+  source: string;
+  target: string;
+  relation: EdgeRelation;
+  risk_state: GraphNodeRiskState;
+  group_id?: string;
+  cross_group_conflict: boolean;
+  implicit_link: boolean;
+}
+
+export interface GraphProjectionGroup {
+  id: string;
+  name: string;
+  cross_group_isolation: boolean;
+  member_count: number;
+}
+
+export interface GraphProjectionResponse {
+  nodes?: GraphProjectionNode[];
+  edges?: GraphProjectionEdge[];
+  groups?: GraphProjectionGroup[];
+  tainted_node_count: number;
+  shadow_edge_count: number;
+  conflict_edge_count: number;
+}
+
+export type EnvelopeStatus =
+  "uninitialized" |
+  "dev_migration_needed" |
+  "locked" |
+  "unlocked" |
+  "integrity_unchecked";
+
+export interface Argon2Params {
+  memory_kib: number;
+  iterations: number;
+  parallelism: number;
+}
+
+export type PassphraseStrengthLevel =
+  "weak" |
+  "medium" |
+  "strong" |
+  "very_strong";
+
+export interface PassphraseStrengthReport {
+  level: PassphraseStrengthLevel;
+  score: number;
+  length: number;
+  char_classes: number;
+  meets_minimum: boolean;
+  warnings?: string[];
+}
+
+export interface RecoverySlot {
+  slot_id: string;
+  kind: string;
+  enabled: boolean;
+  wrapped_root_key_b64?: string;
+}
+
+export interface CheckPassphraseStrengthRequest {
+  passphrase: string;
+}
+
+export interface CheckPassphraseStrengthResponse {
+  report: PassphraseStrengthReport;
+  requires_weak_ack: boolean;
+  min_length_met: boolean;
+}
+
+export interface ForgeMasterKeyRequest {
+  passphrase: string;
+  confirm_weak_ack: boolean;
+  strength_check?: PassphraseStrengthReport;
+  migrate_dev_vault: boolean;
+  recovery_slot?: RecoverySlot;
+  argon2_params?: Argon2Params;
+}
+
+export interface ForgeMasterKeyResponse {
+  forged: boolean;
+  envelope_version: number;
+  envelope_status: EnvelopeStatus;
+  argon2_params: Argon2Params;
+  migrated_from_dev: boolean;
+  recovery_phrase_words?: string[];
+  recovery_slots?: RecoverySlot[];
+}
+
+export interface UnlockVaultRequest {
+  passphrase: string;
+}
+
+export interface VaultEnvelopeProbeResponse {
+  envelope_status: EnvelopeStatus;
+  locked: boolean;
+  dev_mode: boolean;
+  db_exists: boolean;
+  envelope_exists: boolean;
+  envelope_version?: number;
+  argon2_params?: Argon2Params;
+  recovery_slot_kinds?: string[];
+  failed_attempts: number;
+  retry_after_secs: number;
+  cipher_integrity_checked: boolean;
+  integrity_detail?: string;
+}
+
+export interface UnlockVaultResult {
+  unlocked: boolean;
+  envelope_status: EnvelopeStatus;
+  failed_attempts: number;
+  retry_after_secs: number;
+  message?: string;
+}
+
+export interface LockVaultResult {
+  locked: boolean;
+  envelope_status: EnvelopeStatus;
+  zeroized: boolean;
+}
+
+export type IpcErrorCode =
+  "not_implemented" |
+  "invalid_argument" |
+  "not_found" |
+  "conflict" |
+  "crypto_locked" |
+  "rate_limited" |
+  "validation_failed" |
+  "storage" |
+  "forbidden" |
+  "internal";
+
+export interface IpcError {
+  code: IpcErrorCode;
+  message: string;
+  detail?: string;
+}
+
+export type MailMessagesDocument = TableDocument<MailMessage>;
+export type IpSnapshotsDocument = TableDocument<IpSnapshot>;
+export type UsageEventsDocument = TableDocument<UsageEvent>;
+export type FieldHistoryDocument = TableDocument<FieldHistoryEntry>;
+export type AppealLogsDocument = TableDocument<AppealLog>;
+export type RegistrationDraftsDocument = TableDocument<RegistrationDraft>;
+
+// ---- P1A 批 1 增量补漏 DTO（与后端 P1A-BE-CORE 严格同步；Rust ipc.rs 落地后以其为准） ----
+export interface RecordUsageEventRequest {
+  action?: UsageAction;
+  kind?: UsageKind;
+  target_entity_id: string;
+  target_field?: string;
+  platform_id?: string;
+  group_id?: string;
+  context: UsageContext;
+  occurred_at?: TimestampMs;
+  session_id?: string;
+  detail?: string;
+}
+
+export interface SealSecretRequest {
+  kind: SecretKind;
+  plaintext: string;
+  hint?: string;
+}
+
+export interface RevealSecretRequest {
+  cold_blob_id: BlobId;
+  target_entity_id?: string;
+  target_field?: string;
+}
+
+export interface RevealSecretResponse {
+  cold_blob_id: BlobId;
+  plaintext: string;
+}
+
+export interface UpsertGroupRequest {
+  id?: string;
+  name: string;
+  cross_group_isolation: boolean;
+  sort_order?: number;
+}
+
+export interface CreateStagingProposalRequest {
+  source: StagingSource;
+  actor: Actor;
+  target_entity_id?: string;
+  expected_target_revision?: string;
+  action: StagingAction;
+  payload: StagingPayload;
+  diff_summary?: StagingDiffSummary;
+}
