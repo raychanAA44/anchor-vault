@@ -765,6 +765,8 @@ pub struct StagingEdgeItem {
     pub action: StagingAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_edge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_target_revision: Option<String>,
     pub from_entity_id: String,
     pub to_entity_id: String,
     pub relation: EdgeRelation,

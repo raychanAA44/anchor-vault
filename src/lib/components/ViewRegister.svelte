@@ -28,14 +28,38 @@
     refreshGraphProjection,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
-  import type { EntitySummary } from "../types";
+  import type {
+    Checklist,
+    ChecklistSlot,
+    DraftField,
+    EntitySummary,
+    PreflightCandidateScore,
+    RegistrationDraft,
+    RiskSeverityTier,
+    TempAsset,
+  } from "../types";
+
+  type SlotKind = "email" | "phone" | "proxy" | "id" | "card" | "addr";
+  interface TempDraft { temp_id: string; label: string; payload: string; created_at: number }
+  const SLOT_KINDS: SlotKind[] = ["email", "phone", "proxy", "id", "card", "addr"];
+  const SLOT_ASSET_TYPE: Record<SlotKind, TempAsset["asset_type"]> = {
+    email: "email",
+    phone: "phone",
+    proxy: "ip_container",
+    id: "identity",
+    card: "card",
+    addr: "billing_address",
+  };
+  function emptyTempDraft(): TempDraft {
+    return { temp_id: "", label: "", payload: "", created_at: 0 };
+  }
 
   // ---- 注册台 UI 状态 ----
   let platform = $state("Oracle Cloud");
   let regGroup = $state("");
   let source = $state<"manual"|"rule"|"ai">("manual");
   let authMode = $state<"password"|"google"|"github"|"passkey">("password");
-  let pwdMode = $state<"habit"|"phrase"|"random">("habit");
+  let pwdMode = $state<"manual"|"phrase"|"random">("random");
   let isFullPreset = $state(true);
 
   // 6 类勾选状态（永不隐藏任何块）
@@ -59,6 +83,23 @@
   // [临时] 勾选与归档语义
   let tempMarks = $state({ email: false, phone: false, proxy: false, id: false, card: false, addr: false });
   let archiveTemp = $state(true);
+
+  // [临时] 真实草稿 TempAsset：专属 temp_id，绝不冒用既有实体 slots[kind]
+  let tempSeq = 0;
+  let tempDrafts = $state<Record<SlotKind, TempDraft>>({
+    email: emptyTempDraft(),
+    phone: emptyTempDraft(),
+    proxy: emptyTempDraft(),
+    id: emptyTempDraft(),
+    card: emptyTempDraft(),
+    addr: emptyTempDraft(),
+  });
+
+  // 密码策略：manual 真实输入；phrase / random 均由 CSPRNG 生成
+  let manualPassword = $state("");
+  let phrasePassword = $state("");
+  let randomPassword = $state("");
+  let commitError = $state<string[] | null>(null);
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const entities: EntitySummary[] = $derived(vaultStore.entities);
@@ -118,7 +159,10 @@
   // 风险分 / 三梯队 / IP 快照：真实 IPC
   async function refreshRisk() {
     if (!hasTauriRuntime()) return;
-    const ids = [slots.email, slots.phone, slots.proxy, slots.id, slots.card, slots.addr].filter(Boolean);
+    const ids = SLOT_KINDS
+      .filter((kind) => checked[kind] && !tempMarks[kind])
+      .map((kind) => slots[kind])
+      .filter((id): id is string => Boolean(id));
     try {
       await preflightScore({
         target_platform_name: platform,
@@ -170,19 +214,98 @@
   $effect(() => {
     void slots.email; void slots.phone; void slots.proxy;
     void slots.id; void slots.card; void slots.addr;
+    void checked.email; void checked.phone; void checked.proxy;
+    void checked.id; void checked.card; void checked.addr;
+    void tempMarks.email; void tempMarks.phone; void tempMarks.proxy;
+    void tempMarks.id; void tempMarks.card; void tempMarks.addr;
     void platform; void regGroup;
     void refreshRisk();
   });
 
-  // ---- 密码生成（本地习惯公式，不写盘） ----
-  function genPassword(plat: string, mode: string): string {
-    const slug = plat.replace(/[^a-zA-Z0-9]/g, "").slice(0, 5);
-    const cap = slug.charAt(0).toUpperCase() + slug.slice(1).toLowerCase();
-    if (mode === "habit")  return `Anchor_${cap}#2026`;
-    if (mode === "phrase") return `Cedar-${cap}-84`;
-    return `k9$M2p!xQ7@${cap.slice(0, 2)}`;
+  // ---- 密码生成（CSPRNG，本地内存，不写盘、不外连） ----
+  const PWD_LOWER = "abcdefghijkmnopqrstuvwxyz";
+  const PWD_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const PWD_DIGITS = "23456789";
+  const PWD_SYMBOLS = "!@#$%^&*()-_=+[]{}:,.?";
+  const PWD_ALL = PWD_LOWER + PWD_UPPER + PWD_DIGITS + PWD_SYMBOLS;
+  const PHRASE_WORDS = [
+    "amber", "anchor", "basalt", "birch", "cedar", "cobalt", "coral", "delta",
+    "ember", "falcon", "garnet", "harbor", "ivory", "juniper", "kestrel", "linen",
+    "maple", "nimbus", "onyx", "pepper", "quartz", "raven", "saffron", "topaz",
+    "umber", "velvet", "willow", "zephyr",
+  ];
+
+  function randInt(max: number): number {
+    if (max <= 1) return 0;
+    const buf = new Uint32Array(1);
+    const limit = Math.floor(0x100000000 / max) * max;
+    let value = 0;
+    do {
+      crypto.getRandomValues(buf);
+      value = buf[0];
+    } while (value >= limit);
+    return value % max;
   }
-  const password = $derived(genPassword(platform, pwdMode));
+
+  function requireCsprng() {
+    if (typeof globalThis.crypto?.getRandomValues !== "function") {
+      throw new Error(appState.lang === "zh" ? "当前环境缺少 CSPRNG，拒绝生成弱密码" : "CSPRNG unavailable; refusing weak password");
+    }
+  }
+
+  function genRandomPassword(len = 20): string {
+    requireCsprng();
+    const size = Math.max(12, len);
+    const chars: string[] = [
+      PWD_LOWER.charAt(randInt(PWD_LOWER.length)),
+      PWD_UPPER.charAt(randInt(PWD_UPPER.length)),
+      PWD_DIGITS.charAt(randInt(PWD_DIGITS.length)),
+      PWD_SYMBOLS.charAt(randInt(PWD_SYMBOLS.length)),
+    ];
+    while (chars.length < size) chars.push(PWD_ALL.charAt(randInt(PWD_ALL.length)));
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const j = randInt(i + 1);
+      const tmp = chars[i];
+      chars[i] = chars[j];
+      chars[j] = tmp;
+    }
+    return chars.join("");
+  }
+
+  function genPhrasePassword(): string {
+    requireCsprng();
+    const count = 4 + randInt(2);
+    const parts: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      parts.push(PHRASE_WORDS[randInt(PHRASE_WORDS.length)] ?? "amber");
+    }
+    return `${parts.join("-")}-${1000 + randInt(9000)}`;
+  }
+
+  const password = $derived(
+    pwdMode === "manual" ? manualPassword : pwdMode === "phrase" ? phrasePassword : randomPassword,
+  );
+
+  function regenPassword() {
+    try {
+      if (pwdMode === "random") randomPassword = genRandomPassword(20);
+      else if (pwdMode === "phrase") phrasePassword = genPhrasePassword();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  $effect(() => {
+    if (authMode !== "password") return;
+    if (pwdMode === "random" && !randomPassword) regenPassword();
+    if (pwdMode === "phrase" && !phrasePassword) regenPassword();
+  });
+
+  function pwdModeLabel(): string {
+    if (pwdMode === "manual") return appState.lang === "zh" ? "手动输入" : "Manual";
+    if (pwdMode === "phrase") return t("pwd_phrase");
+    return t("pwd_rand");
+  }
 
   // ---- 防窥辅助 ----
   function masked(v: string): string { return appState.mask ? "••••••" : v; }
@@ -203,6 +326,35 @@
     if (risk > 10) return "lin-badge warn";
     return "lin-badge";
   }
+  function scoreTier(score: number): RiskSeverityTier {
+    if (score <= 10) return "ok";
+    if (score <= 20) return "warn";
+    return "err";
+  }
+  function tierTag(tier: RiskSeverityTier): string {
+    if (tier === "ok") return "tag-ok";
+    if (tier === "warn") return "tag-w";
+    return "tag-r";
+  }
+  function candidateOf(id: string): PreflightCandidateScore | undefined {
+    if (!id) return undefined;
+    return preflight?.candidates?.find((candidate) => candidate.entity_id === id);
+  }
+  function slotRisk(kind: SlotKind): { score: number; tier: RiskSeverityTier; linked: number; conflict: boolean; reasons: string[] } {
+    const id = slots[kind];
+    const candidate = candidateOf(id);
+    if (candidate) {
+      return {
+        score: candidate.score,
+        tier: candidate.tier,
+        linked: candidate.linked_count,
+        conflict: candidate.cross_group_conflict,
+        reasons: candidate.reasons ?? [],
+      };
+    }
+    const score = riskOf(id);
+    return { score, tier: scoreTier(score), linked: linkedOf(id), conflict: false, reasons: [] };
+  }
 
   // ---- 预设切换 ----
   function applyPreset(full: boolean) {
@@ -214,7 +366,7 @@
     }
   }
 
-  function slotList(kind: "email"|"phone"|"proxy"|"id"|"card"|"addr"): EntitySummary[] {
+  function slotList(kind: SlotKind): EntitySummary[] {
     if (kind === "email") return emails;
     if (kind === "phone") return phones;
     if (kind === "proxy") return proxies;
@@ -223,55 +375,176 @@
     return addresses;
   }
 
-  // ---- 保存草稿 ----
-  async function saveDraft(fields: Array<{ key: string; value_masked?: string; value_ref?: Awaited<ReturnType<typeof sealSecret>>; source: "manual" | "rule" | "assistant" }> = []) {
+  function slotSummary(kind: SlotKind): string {
+    if (!checked[kind]) return appState.lang === "zh" ? "未勾选" : "unchecked";
+    if (tempMarks[kind]) {
+      const draft = tempDrafts[kind];
+      return `[${appState.lang === "zh" ? "临时" : "temp"}] ${masked(draft.label || draft.temp_id || "—")}`;
+    }
+    return masked(labelOf(slots[kind]));
+  }
+
+  // ---- [临时] 真实草稿 TempAsset ----
+  function ensureTempDraft(kind: SlotKind): TempDraft {
+    const draft = tempDrafts[kind];
+    if (!draft.temp_id) {
+      draft.temp_id = `tmp_${kind}_${Date.now()}_${++tempSeq}`;
+      draft.created_at = Date.now();
+    }
+    return draft;
+  }
+
+  function toggleTemp(kind: SlotKind) {
+    tempMarks[kind] = !tempMarks[kind];
+    if (tempMarks[kind]) ensureTempDraft(kind);
+  }
+
+  function tempPayloadHint(kind: SlotKind): string {
+    const zh = appState.lang === "zh";
+    if (kind === "email") return zh ? "值（含 @，如 alias@mail.com）" : "Value (e.g. alias@mail.com)";
+    if (kind === "phone") return zh ? "号码（4–20 位数字）" : "Number (4–20 digits)";
+    if (kind === "proxy") return zh ? "容器标识" : "Container handle";
+    if (kind === "id") return zh ? "身份名" : "Identity name";
+    if (kind === "card") return zh ? "卡尾号（严格 4 位数字）" : "Card last 4 (4 digits)";
+    return zh ? "地址（国家 城市 街道 邮编）" : "Address (country city street postal)";
+  }
+
+  function buildTempAssets(): { assets: TempAsset[]; error: string | null } {
+    const assets: TempAsset[] = [];
+    for (const kind of SLOT_KINDS) {
+      if (!checked[kind] || !tempMarks[kind]) continue;
+      const draft = ensureTempDraft(kind);
+      const label = draft.label.trim();
+      const payload = draft.payload.trim();
+      if (!label || !payload) {
+        const zh = appState.lang === "zh";
+        return {
+          assets: [],
+          error: zh ? `[临时] ${kind} 需填写标签与值` : `[temp] ${kind} needs label and value`,
+        };
+      }
+      if (kind === "card" && !/^\d{4}$/.test(payload)) {
+        const zh = appState.lang === "zh";
+        return {
+          assets: [],
+          error: zh
+            ? `[临时] card 仅允许卡尾号（严格 4 位数字），已拦截完整卡号或非 4 位输入`
+            : `[temp] card only allows last 4 (exactly 4 digits), full card number blocked`,
+        };
+      }
+      assets.push({
+        temp_id: draft.temp_id,
+        asset_type: SLOT_ASSET_TYPE[kind],
+        label,
+        payload_masked: payload,
+        created_at: draft.created_at || Date.now(),
+      });
+    }
+    return { assets, error: null };
+  }
+
+  function currentSource(): "manual" | "rule" | "assistant" {
+    return source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant";
+  }
+
+  function buildChecklist(): Checklist {
+    const slot = (kind: SlotKind): ChecklistSlot => {
+      const isTemp = checked[kind] && tempMarks[kind];
+      return {
+        checked: checked[kind],
+        asset_id: checked[kind] && !isTemp && slots[kind] ? slots[kind] : undefined,
+        is_temporary: isTemp,
+        source: kind === "email" ? currentSource() : undefined,
+      };
+    };
+    return {
+      email: slot("email"),
+      phone: slot("phone"),
+      ip_container: slot("proxy"),
+      identity: slot("id"),
+      card: slot("card"),
+      billing_address: slot("addr"),
+    };
+  }
+
+  function errorReasons(raw: unknown): string[] {
+    if (raw && typeof raw === "object") {
+      const err = raw as { code?: unknown; message?: unknown; detail?: unknown };
+      const code = typeof err.code === "string" ? err.code : "";
+      const message = typeof err.message === "string" ? err.message : "";
+      const detail = typeof err.detail === "string" ? err.detail : "";
+      const lines: string[] = [];
+      if (message) lines.push(code ? `[${code}] ${message}` : message);
+      else if (code) lines.push(`[${code}]`);
+      if (detail.trim()) lines.push(detail);
+      if (lines.length) return lines;
+    }
+    if (raw instanceof Error) return [raw.message];
+    return [String(raw)];
+  }
+
+  async function sealPasswordField(): Promise<DraftField | null> {
+    if (authMode !== "password") return null;
+    const plaintext = password;
+    if (!plaintext) return null;
+    const pwRef = await sealSecret({ kind: "password", plaintext, hint: `${platform} login` });
+    return { key: "password", value_masked: "••••••", value_ref: pwRef, source: currentSource() };
+  }
+
+  async function persistDraft(): Promise<RegistrationDraft> {
+    const temp = buildTempAssets();
+    if (temp.error) throw new Error(temp.error);
+    const fields: DraftField[] = [];
+    const pwField = await sealPasswordField();
+    if (pwField) fields.push(pwField);
+    return saveRegistrationDraft({
+      title: platform,
+      target_platform_name: platform,
+      checklist: buildChecklist(),
+      form_mode: isFullPreset ? "full" : "basic",
+      fields,
+      temp_assets: temp.assets,
+    });
+  }
+
+  async function saveDraft(): Promise<RegistrationDraft | null> {
     if (!hasTauriRuntime()) {
       showToast(appState.lang === "zh" ? "预览模式·草稿不持久化" : "Preview · draft not persisted");
       return null;
     }
     try {
-      const draft = await saveRegistrationDraft({
-        title: platform,
-        target_platform_name: platform,
-        checklist: {
-          email: { checked: checked.email, asset_id: slots.email || undefined, is_temporary: tempMarks.email, source: source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant" },
-          phone: { checked: checked.phone, asset_id: slots.phone || undefined, is_temporary: tempMarks.phone },
-          ip_container: { checked: checked.proxy, asset_id: slots.proxy || undefined, is_temporary: tempMarks.proxy },
-          identity: { checked: checked.id, asset_id: slots.id || undefined, is_temporary: tempMarks.id },
-          card: { checked: checked.card, asset_id: slots.card || undefined, is_temporary: tempMarks.card },
-          billing_address: { checked: checked.addr, asset_id: slots.addr || undefined, is_temporary: tempMarks.addr },
-        },
-        form_mode: isFullPreset ? "full" : "basic",
-        fields,
-      });
+      const draft = await persistDraft();
       showToast(appState.lang === "zh" ? "草稿已保存" : "Draft saved");
       return draft;
-    } catch {
-      showToast(appState.lang === "zh" ? "草稿保存失败" : "Draft save failed");
+    } catch (raw) {
+      showToast(errorReasons(raw).join(" · "));
       return null;
     }
   }
 
-  // ---- 确认入库（账密模式经 sealSecret 封装密码再转正） ----
+  // ---- 确认入库（密码先经 sealSecret 封入冷块，仅掩码 + SecretRef 落草稿） ----
   async function commitReg() {
+    commitError = null;
     if (!hasTauriRuntime()) {
       showToast(appState.lang === "zh" ? "预览模式·不持久化" : "Preview · not persisted");
       showConfirm = false;
       return;
     }
     try {
-      const srcTag = source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant";
-      const fields: Array<{ key: string; value_masked?: string; value_ref?: Awaited<ReturnType<typeof sealSecret>>; source: "manual" | "rule" | "assistant" }> = [];
-      if (authMode === "password" && password) {
-        const pwRef = await sealSecret({ kind: "password", plaintext: password, hint: `${platform} login` });
-        fields.push({ key: "password", value_masked: "••••••", value_ref: pwRef, source: srcTag });
+      const draft = await persistDraft();
+      const savedIds = new Set((draft.temp_assets ?? []).map((asset) => asset.temp_id));
+      const tempIds = SLOT_KINDS
+        .filter((kind) => checked[kind] && tempMarks[kind])
+        .map((kind) => tempDrafts[kind].temp_id)
+        .filter((id): id is string => Boolean(id));
+      const missing = tempIds.filter((id) => !savedIds.has(id));
+      if (missing.length > 0) {
+        throw new Error(
+          appState.lang === "zh"
+            ? `临时资产未随草稿保存：${missing.join(", ")}`
+            : `Temp assets not persisted: ${missing.join(", ")}`,
+        );
       }
-      const draft = await saveDraft(fields);
-      if (!draft) { showConfirm = false; return; }
-      const tempIds = Object.entries(tempMarks)
-        .filter(([, v]) => v)
-        .map(([k]) => slots[k as keyof typeof slots])
-        .filter(Boolean);
       await commitRegistration({
         draft_id: draft.id,
         promote_temp_asset_ids: tempIds,
@@ -283,8 +556,9 @@
       await listEntities({}).catch(() => {});
       await refreshOverview().catch(() => {});
       await refreshGraphProjection().catch(() => {});
-    } catch {
-      showToast(appState.lang === "zh" ? "入库失败" : "Commit failed");
+    } catch (raw) {
+      commitError = errorReasons(raw);
+      showToast(`${appState.lang === "zh" ? "入库失败" : "Commit failed"} · ${commitError.join(" · ")}`);
     }
     showConfirm = false;
   }
@@ -312,43 +586,74 @@
         <button class="seg-b" class:on={isFullPreset} onclick={() => applyPreset(true)}>{appState.lang === "zh" ? "完整档案" : "Full"}</button>
         <button class="seg-b" class:on={!isFullPreset} onclick={() => applyPreset(false)}>{appState.lang === "zh" ? "基础注册" : "Basic"}</button>
         {#if tier}
-          <span class={riskTag(tierScore ?? 0)}>{tier} · {tierScore}</span>
+          <span class={tierTag(tier)}>{tier} · {tierScore}</span>
         {/if}
       </div>
+      {#if preflight?.blocked_reasons?.length}
+        <div class="cand-why err" title={preflight.blocked_reasons.join("；")}>
+          {preflight.blocked_reasons.join(" · ")}
+        </div>
+      {/if}
 
-      {#each (["email","phone","proxy","id","card","addr"] as Array<"email"|"phone"|"proxy"|"id"|"card"|"addr">) as kind}
+      {#each SLOT_KINDS as kind}
         {@const list = slotList(kind)}
         {@const cur = slots[kind]}
-        {@const rk = riskOf(cur)}
-        {@const lk = linkedOf(cur)}
+        {@const info = slotRisk(kind)}
         <div class="block" class:unchecked={!checked[kind]}>
           <div class="blk-head">
             <label class="blk-title">
               <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; }} />
               <b>{kind}</b>
             </label>
-            {#if preflight?.candidates?.some((c) => c.entity_id === cur)}
-              <span class={linkBadgeClass(lk, rk)}>联 {lk}</span>
-            {:else if cur}
-              <span class={linkBadgeClass(lk, rk)}>联 {lk}</span>
+            {#if !tempMarks[kind]}
+              {#if cur}
+                <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
+              {/if}
+              <span class={tierTag(info.tier)} title={info.reasons.join(" · ")}>{info.tier} · {info.score}</span>
+              {#if info.conflict}
+                <span class="tag-r" title={info.reasons.join(" · ")}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+              {/if}
             {/if}
-            <span class={riskTag(rk)}>{rk}</span>
             <span style="flex:1;"></span>
             <label class="temp-check" title="[临时]">
-              <input type="checkbox" checked={tempMarks[kind]} onchange={() => { tempMarks[kind] = !tempMarks[kind]; }} />
+              <input type="checkbox" checked={tempMarks[kind]} onchange={() => toggleTemp(kind)} />
               [{appState.lang === "zh" ? "临时" : "temp"}]
             </label>
-            <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
-              {masked(labelOf(cur))}
-            </button>
+            {#if tempMarks[kind]}
+              <span class="temp-id f-mono" title={tempDrafts[kind].temp_id}>{tempDrafts[kind].temp_id || "—"}</span>
+            {:else}
+              <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
+                {masked(labelOf(cur))}
+              </button>
+            {/if}
           </div>
-          {#if expandedSlot === kind}
+          {#if info.reasons.length > 0 && !tempMarks[kind]}
+            <div class="cand-why" title={info.reasons.join("；")}>{info.reasons.join(" · ")}</div>
+          {/if}
+          {#if tempMarks[kind]}
+            <div class="temp-editor">
+              <input class="temp-input" bind:value={tempDrafts[kind].label}
+                placeholder={appState.lang === "zh" ? "标签（必填）" : "Label (required)"} />
+              <input class="temp-input" bind:value={tempDrafts[kind].payload}
+                placeholder={tempPayloadHint(kind)} />
+            </div>
+            {#if !checked[kind]}
+              <div class="cand-why c-warn">{appState.lang === "zh" ? "勾选左侧方块后临时资产才随草稿提交" : "Check the slot to persist this temp asset"}</div>
+            {/if}
+          {:else if expandedSlot === kind}
             <div class="blk-pills">
               {#each list as item (item.id)}
-                <button class="cp pill-dashed"
+                {@const cand = candidateOf(item.id)}
+                <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
                   onclick={() => { slots[kind] = item.id; expandedSlot = null; }}>
                   <span>{masked(item.display_name)}</span>
-                  <span class="f-mono" style="color:var(--t-4);font-size:10px;">{item.entity_type} · {item.risk_weight_max}</span>
+                  <span class="f-mono" style="color:var(--t-4);font-size:10px;">
+                    {#if cand}
+                      {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
+                    {:else}
+                      {item.entity_type} · {item.risk_weight_max}
+                    {/if}
+                  </span>
                 </button>
               {/each}
               {#if list.length === 0}
@@ -420,23 +725,39 @@
         </select>
         {#if authMode === "password"}
           <select class="sh-select" bind:value={pwdMode}>
-            <option value="habit">{t("pwd_habit")}</option>
+            <option value="manual">{appState.lang === "zh" ? "手动输入" : "Manual"}</option>
             <option value="phrase">{t("pwd_phrase")}</option>
-            <option value="random">{t("pwd_random")}</option>
+            <option value="random">{t("pwd_rand")}</option>
           </select>
         {/if}
         </span>
-        {#if authMode === "password"}
+        {#if authMode === "password" && pwdMode !== "manual"}
           <span class="f-mono">{masked(password)}</span>
+          <button class="cp" onclick={regenPassword}>{appState.lang === "zh" ? "重新生成" : "Regenerate"}</button>
         {/if}
       </div>
+      {#if authMode === "password" && pwdMode === "manual"}
+        <div class="sh-group">
+          <span>password</span>
+          <span class="sh-acts">
+            <input class="pwd-input" type={appState.mask ? "password" : "text"} bind:value={manualPassword}
+              placeholder={appState.lang === "zh" ? "输入真实密码（不落明文）" : "Enter password (never stored plaintext)"} />
+          </span>
+        </div>
+      {/if}
 
       <div class="cs-body">
         <div class="cs-head"><span>checklist</span></div>
-        <div class="cs-row"><span class="cs-k">email</span><span>{masked(labelOf(slots.email))}</span></div>
-        <div class="cs-row"><span class="cs-k">card</span><span>{masked(labelOf(slots.card))}</span></div>
-        <div class="cs-row"><span class="cs-k">proxy</span><span>{masked(labelOf(slots.proxy))}</span></div>
-        <div class="cs-row"><span class="cs-k">{t(`pwd_${pwdMode}`)}</span><span class="f-mono">{masked(password)}</span></div>
+        {#each SLOT_KINDS as kind}
+          <div class="cs-row">
+            <span class="cs-k">{kind}</span>
+            <span class={checked[kind] ? "" : "c-warn"}>{slotSummary(kind)}</span>
+          </div>
+        {/each}
+        <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono">{authMode === "password" ? masked(password) : "—"}</span></div>
+        {#if preflight?.blocked_reasons?.length}
+          <div class="cs-row"><span class="cs-k">blocked</span><span class="c-err">{preflight.blocked_reasons.join(" · ")}</span></div>
+        {/if}
         <label class="cs-row" style="cursor:pointer;">
           <input type="checkbox" checked={archiveTemp} onchange={() => { archiveTemp = !archiveTemp; }} />
           <span class="cs-k">{appState.lang === "zh" ? "归档其余临时资产" : "Archive remaining temp assets"}</span>
@@ -472,6 +793,25 @@
           </div>
         </div>
       {/if}
+
+      {#if commitError}
+        <div class="confirm-summary" role="alertdialog" aria-label={appState.lang === "zh" ? "提交被拒绝原因" : "Commit rejection reasons"}>
+          <div class="cs-head"><span>{appState.lang === "zh" ? "提交被拒绝" : "Commit rejected"}</span></div>
+          <div class="cs-body">
+            {#each commitError as reason}
+              <div class="cs-row"><span class="cs-k">reason</span><span class="c-err">{reason}</span></div>
+            {/each}
+            {#if preflight?.blocked_reasons?.length}
+              {#each preflight.blocked_reasons as reason}
+                <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "拦截" : "gate"}</span><span class="c-err">{reason}</span></div>
+              {/each}
+            {/if}
+          </div>
+          <div class="cs-actions">
+            <button class="btn btn-xs" onclick={() => { commitError = null; }}>{appState.lang === "zh" ? "关闭" : "Close"}</button>
+          </div>
+        </div>
+      {/if}
     </section>
   </div>
 </div>
@@ -487,6 +827,13 @@
 }
 .plat-input:focus { border-color: var(--gold); }
 .plat-input.invalid { border-color: var(--err); }
+.pwd-input {
+  width: 220px; height: var(--h-cell);
+  padding: 0 8px; font-size: 11.5px; font-family: var(--font-mono);
+  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
+  color: var(--t-1); outline: none;
+}
+.pwd-input:focus { border-color: var(--gold); }
 
 .field-err-pop {
   position: absolute; left: 92px; top: 37px; z-index: 8;
@@ -539,6 +886,19 @@
 
 .blk-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding-left: 20px; }
 .pill-dashed { border-style: dashed; color: var(--t-4); }
+
+/* [临时] 真实草稿输入（行内控件 24px，行高 32px 不抖动） */
+.temp-editor { display: flex; gap: 6px; padding: 4px 0 2px 20px; }
+.temp-input {
+  flex: 1; min-width: 0; height: var(--h-cell);
+  padding: 0 8px; font-size: 11.5px; font-family: var(--font-mono);
+  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
+  color: var(--t-1); outline: none;
+}
+.temp-input:focus { border-color: var(--gold); }
+.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 10px; }
+.cand-why { padding: 3px 0 1px 20px; font-size: 10.5px; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cand-why.err { color: var(--err); }
 
 /* 联N徽标 */
 .lin-badge {

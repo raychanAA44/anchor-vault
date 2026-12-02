@@ -144,6 +144,10 @@ class VaultStoreState {
   usageEvents = $state<UsageEvent[]>([]);
   registrationDrafts = $state<RegistrationDraft[]>([]);
   stagingProposals = $state<StagingProposal[]>([]);
+  /** 后端真实待审总数（严禁用已加载的不完整前端数组长度覆盖）。 */
+  stagingTotal = $state(0);
+  /** 后端分页游标；为空表示无更多页。 */
+  stagingNextCursor = $state<string | null>(null);
   graphProjection = $state<GraphProjectionResponse | null>(null);
   preflight = $state<PreflightScoreResponse | null>(null);
   lastRiskReport = $state<RiskPropagationReport | null>(null);
@@ -502,16 +506,44 @@ export async function listStagingProposals(
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
     vaultStore.stagingProposals = [];
+    vaultStore.stagingTotal = 0;
+    vaultStore.stagingNextCursor = null;
     syncPending(0);
     return emptyPage<StagingProposal>();
   }
   return withLoading(async () => {
-    const page = await invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
-      query,
+    const status = query.status ?? "pending";
+    const page = query.page ?? { limit: 50 };
+    const res = await invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
+      query: { ...query, status, page },
     });
-    vaultStore.stagingProposals = page.items ?? [];
-    syncPending(vaultStore.stagingProposals.filter((p) => p.status === "pending").length);
-    return page;
+    const items = res.items ?? [];
+    if (query.page?.cursor) {
+      const seen = new Set(vaultStore.stagingProposals.map((p) => p.id));
+      vaultStore.stagingProposals = [
+        ...vaultStore.stagingProposals,
+        ...items.filter((p) => !seen.has(p.id)),
+      ];
+    } else {
+      vaultStore.stagingProposals = items;
+    }
+    const total = res.total ?? vaultStore.stagingProposals.length;
+    vaultStore.stagingTotal = total;
+    vaultStore.stagingNextCursor = res.next_cursor ?? null;
+    syncPending(total);
+    return res;
+  });
+}
+
+/** 追加下一页待审提案；无游标时直接返回空页（不发起 IPC）。 */
+export async function loadMoreStagingProposals(): Promise<Page<StagingProposal>> {
+  const cursor = vaultStore.stagingNextCursor;
+  if (!cursor) {
+    return { items: [], total: vaultStore.stagingTotal };
+  }
+  return listStagingProposals({
+    status: "pending",
+    page: { limit: 50, cursor },
   });
 }
 
@@ -600,6 +632,8 @@ export async function bootstrap(): Promise<void> {
     vaultStore.archivedEntities = [];
     vaultStore.groups = [];
     vaultStore.stagingProposals = [];
+    vaultStore.stagingTotal = 0;
+    vaultStore.stagingNextCursor = null;
     syncPending(0);
     setSecurityStatus(null);
     return;
@@ -611,17 +645,21 @@ export async function bootstrap(): Promise<void> {
       invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot"),
       invokeCommand<Page<EntitySummary>>("vault_list_entities", { query: {} }),
       invokeCommand<Group[]>("vault_list_groups"),
-      invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", { query: {} }),
+      invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
+        query: { status: "pending", page: { limit: 50 } },
+      }),
     ]);
     vaultStore.securityStatus = securityStatus;
     vaultStore.overview = overview;
     vaultStore.entities = entitiesPage.items ?? [];
     vaultStore.groups = groups ?? [];
     vaultStore.stagingProposals = stagingPage.items ?? [];
+    vaultStore.stagingTotal = stagingPage.total ?? vaultStore.stagingProposals.length;
+    vaultStore.stagingNextCursor = stagingPage.next_cursor ?? null;
     vaultStore.initialized = true;
     vaultStore.error = null;
     setSecurityStatus(securityStatus);
-    syncPending(vaultStore.stagingProposals.filter((p) => p.status === "pending").length);
+    syncPending(vaultStore.stagingTotal);
   } catch (raw) {
     vaultStore.error = toIpcError(raw);
     throw vaultStore.error;
@@ -642,6 +680,8 @@ export function reset(): void {
   vaultStore.usageEvents = [];
   vaultStore.registrationDrafts = [];
   vaultStore.stagingProposals = [];
+  vaultStore.stagingTotal = 0;
+  vaultStore.stagingNextCursor = null;
   vaultStore.graphProjection = null;
   vaultStore.preflight = null;
   vaultStore.lastRiskReport = null;

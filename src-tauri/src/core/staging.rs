@@ -4,10 +4,10 @@
 //! * 提案只承载非密元数据与 `SecretRef` / `ColdBlobRef` 白名单指针，绝不接受明文密料；
 //! * 创建、列表、审批全部走参数化 SQL；审批在单事务 `BEGIN IMMEDIATE` 内原子完成；
 //! * 部分批准时保留残余项并维持 `pending`，全部批准后才置 `approved`；
-//! * 目标实体并发修改由 `expected_target_revision`（`rev_{updated_at}`）乐观锁拦截；
+//! * 目标实体并发修改由 `expected_target_revision`（`rev_{version}`）与边 `edge_rev_{version}` 乐观锁拦截；
 //! * 更新既有实体时同事务写 `field_history`，高敏字段只落掩码与冷块指针。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::types::{Type, Value as SqlValue};
 use rusqlite::{
@@ -24,13 +24,14 @@ use crate::core::entities::{
 };
 use crate::core::fingerprint;
 use crate::core::storage::cold::ColdStore;
+use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
-    ColdBlobPointerField, CreateStagingProposalRequest, IpcError, ListStagingQuery,
-    MetadataPatchValue, Page, PageRequest, ResolveStagingAction, ResolveStagingRequest,
-    ResolveStagingResponse, StagingAction, StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem,
-    StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp, StagingPayload, StagingProposal,
-    StagingSelection, StagingStatus,
+    AllowedMetadataFieldPath, ColdBlobPointerField, CreateStagingProposalRequest, IpcError,
+    ListStagingQuery, MetadataPatchValue, Page, PageRequest, ResolveStagingAction,
+    ResolveStagingRequest, ResolveStagingResponse, StagingAction, StagingColdBlobSlot,
+    StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp,
+    StagingPayload, StagingProposal, StagingSelection, StagingStatus,
 };
 
 const PAGE_MAX: usize = 200;
@@ -111,8 +112,29 @@ fn page_offset(page: &PageRequest) -> Result<usize, IpcError> {
     }
 }
 
-fn revision_of(entity: &Entity) -> String {
-    format!("rev_{}", entity.updated_at)
+fn entity_revision(conn: &Connection, entity_id: &str) -> Result<String, IpcError> {
+    let version: i64 = conn
+        .query_row(
+            "SELECT version FROM entities WHERE id = ?1;",
+            params![entity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?
+        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {entity_id}")))?;
+    Ok(format!("rev_{version}"))
+}
+
+fn edge_revision(conn: &Connection, edge_id: &str) -> Result<Option<String>, IpcError> {
+    let version: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM edges WHERE id = ?1;",
+            params![edge_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(version.map(|value| format!("edge_rev_{value}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +434,15 @@ fn validate_payload(payload: &StagingPayload) -> Result<(), IpcError> {
                 item.item_id
             )));
         }
+        if let Some(revision) = &item.expected_target_revision {
+            let revision = revision.trim();
+            if revision.is_empty() || revision.chars().count() > 128 {
+                return Err(IpcError::invalid_argument(format!(
+                    "边项 {} 的 expected_target_revision 必须为 1..=128 个字符",
+                    item.item_id
+                )));
+            }
+        }
         if let Some(group_id) = &item.group_id {
             validate_id(group_id, "edge group_id")?;
         }
@@ -467,11 +498,73 @@ fn generate_diff_summary(payload: &StagingPayload) -> StagingDiffSummary {
     }
 }
 
+fn validate_payload_cold_refs(cold: &ColdStore, payload: &StagingPayload) -> Result<(), IpcError> {
+    for item in &payload.entity_items {
+        if let Some(attributes) = &item.attributes {
+            repo::validate_entity_attributes(cold, attributes).map_err(IpcError::from)?;
+        }
+        for slot in &item.cold_blob_refs {
+            if let Some(secret) = &slot.secret_ref {
+                repo::validate_secret_ref(cold, secret, "提案密料指针").map_err(IpcError::from)?;
+            }
+            if let Some(blob) = &slot.cold_blob_ref {
+                repo::validate_cold_blob_ref(cold, blob, "提案冷块指针").map_err(IpcError::from)?;
+            }
+        }
+        for patch in &item.field_patches {
+            if patch.field_path == AllowedMetadataFieldPath::AttributesLast4 {
+                match (&patch.op, &patch.value) {
+                    (StagingFieldPatchOp::Set, Some(MetadataPatchValue::Text(last4))) => {
+                        repo::validate_last4(last4).map_err(IpcError::from)?;
+                    }
+                    _ => {
+                        return Err(IpcError::validation_failed(
+                            "attributes.last4 补丁必须 set 4 位数字文本",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture_edge_revisions(
+    conn: &Connection,
+    payload: &mut StagingPayload,
+) -> Result<(), IpcError> {
+    for item in &mut payload.edge_items {
+        if item.action == StagingAction::Create {
+            continue;
+        }
+        let target = item
+            .target_edge_id
+            .clone()
+            .ok_or_else(|| IpcError::invalid_argument("非 create 边项必须提供 target_edge_id"))?;
+        let current = edge_revision(conn, &target)?
+            .ok_or_else(|| IpcError::not_found(format!("边不存在: {target}")))?;
+        match &item.expected_target_revision {
+            Some(expected) if expected.trim() != current => {
+                return Err(IpcError::conflict(
+                    "边版本与 expected_target_revision 不一致",
+                ))
+            }
+            Some(_) => {}
+            None => item.expected_target_revision = Some(current),
+        }
+    }
+    Ok(())
+}
+
 pub fn create_staging_proposal(
     db: &SqlCipherDb,
+    cold: &ColdStore,
     request: &CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
     validate_payload(&request.payload)?;
+    validate_payload_cold_refs(cold, &request.payload)?;
+    let mut payload = request.payload.clone();
+    capture_edge_revisions(db.conn(), &mut payload)?;
     let expected_target_revision = request
         .expected_target_revision
         .as_deref()
@@ -493,10 +586,11 @@ pub fn create_staging_proposal(
     }
     if let Some(target) = &request.target_entity_id {
         validate_id(target, "target_entity_id")?;
-        let entity = load_entity(db.conn(), target)?
-            .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+        if load_entity(db.conn(), target)?.is_none() {
+            return Err(IpcError::not_found(format!("目标实体不存在: {target}")));
+        }
         if let Some(expected) = &expected_target_revision {
-            if revision_of(&entity) != *expected {
+            if entity_revision(db.conn(), target)? != *expected {
                 return Err(IpcError::conflict(
                     "目标实体版本与 expected_target_revision 不一致",
                 ));
@@ -505,8 +599,7 @@ pub fn create_staging_proposal(
     }
     let diff_summary = match &request.diff_summary {
         Some(summary) => {
-            if summary.total_items as usize != request.payload.entity_items.len()
-                + request.payload.edge_items.len()
+            if summary.total_items as usize != payload.entity_items.len() + payload.edge_items.len()
             {
                 return Err(IpcError::invalid_argument(
                     "diff_summary.total_items 与实际条目数不一致",
@@ -514,12 +607,12 @@ pub fn create_staging_proposal(
             }
             summary.clone()
         }
-        None => generate_diff_summary(&request.payload),
+        None => generate_diff_summary(&payload),
     };
 
     let id = new_id("stage")?;
     let created_at = now_millis();
-    let payload_json = to_json(&request.payload)?;
+    let payload_json = to_json(&payload)?;
     let diff_json = to_json(&diff_summary)?;
     db.conn()
         .execute(
@@ -696,7 +789,7 @@ fn write_entity_row(conn: &Connection, entity: &Entity) -> Result<(), IpcError> 
              status = excluded.status, attributes_json = excluded.attributes_json, \
              risk_json = excluded.risk_json, tags_json = excluded.tags_json, \
              created_at = excluded.created_at, updated_at = excluded.updated_at, \
-             archived_at = excluded.archived_at;",
+             archived_at = excluded.archived_at, version = entities.version + 1;",
         params![
             entity.id,
             enum_key(&entity.entity_type)?,
@@ -870,6 +963,18 @@ fn apply_field_patch(
         Ok(Value::String(path)) => path,
         _ => return Err(IpcError::invalid_argument("字段补丁路径非法")),
     };
+    if path == "attributes.last4" {
+        match (&patch.op, &patch.value) {
+            (StagingFieldPatchOp::Set, Some(MetadataPatchValue::Text(last4))) => {
+                repo::validate_last4(last4).map_err(IpcError::from)?;
+            }
+            _ => {
+                return Err(IpcError::validation_failed(
+                    "attributes.last4 补丁必须 set 4 位数字文本",
+                ))
+            }
+        }
+    }
     if patch.op == StagingFieldPatchOp::Clear {
         clear_json_path(entity_value, &path);
         return Ok(());
@@ -1225,6 +1330,7 @@ fn normalize_tags(tags: &mut Vec<String>) {
 
 fn apply_entity_item(
     conn: &Connection,
+    cold: &ColdStore,
     proposal: &StagingProposal,
     item: &StagingEntityItem,
     now: i64,
@@ -1290,13 +1396,6 @@ fn apply_entity_item(
                     "既有实体类型 {:?} 与提案类型 {:?} 不一致",
                     existing.entity_type, item.entity_type
                 )));
-            }
-            if let Some(expected) = &item.expected_target_revision {
-                if revision_of(&existing) != expected.trim() {
-                    return Err(IpcError::conflict(
-                        "目标实体已被并发修改，提案版本锚点已过期",
-                    ));
-                }
             }
             old_entity = Some(existing.clone());
             if item.action == StagingAction::Archive {
@@ -1365,6 +1464,7 @@ fn apply_entity_item(
             "display_name 不得超过 256 个字符",
         ));
     }
+    repo::validate_entity_attributes(cold, &entity.attributes).map_err(IpcError::from)?;
 
     write_entity_row(conn, &entity)?;
     replace_entity_groups(conn, &entity.id, &entity.group_ids)?;
@@ -1413,7 +1513,7 @@ fn write_edge_row(conn: &Connection, edge: &Edge) -> Result<(), IpcError> {
              to_entity_id = excluded.to_entity_id, relation = excluded.relation, \
              group_id = excluded.group_id, first_seen_at = excluded.first_seen_at, \
              last_seen_at = excluded.last_seen_at, metadata_json = excluded.metadata_json, \
-             risk_json = excluded.risk_json;",
+             risk_json = excluded.risk_json, version = edges.version + 1;",
         params![
             edge.id,
             edge.from_entity_id,
@@ -1536,9 +1636,39 @@ fn dedupe_preserve_order(values: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn insert_resolution_log(
+    conn: &Connection,
+    proposal_id: &str,
+    action: &str,
+    applied_entity_ids: &[String],
+    applied_edge_ids: &[String],
+    resolved_by: &str,
+    resolved_at: i64,
+    note: Option<&str>,
+) -> Result<(), IpcError> {
+    let id = new_id("slog")?;
+    conn.execute(
+        "INSERT INTO staging_resolution_logs (id, proposal_id, action, applied_entity_ids_json, \
+         applied_edge_ids_json, resolved_by, resolved_at, note) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+        params![
+            id,
+            proposal_id,
+            action,
+            to_json(&applied_entity_ids)?,
+            to_json(&applied_edge_ids)?,
+            resolved_by,
+            resolved_at,
+            note,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
 pub fn resolve_staging_proposal(
     db: &SqlCipherDb,
-    _cold: &ColdStore,
+    cold: &ColdStore,
     request: &ResolveStagingRequest,
 ) -> Result<ResolveStagingResponse, IpcError> {
     validate_id(&request.proposal_id, "proposal_id")?;
@@ -1559,29 +1689,6 @@ pub fn resolve_staging_proposal(
         return Err(IpcError::conflict("暂存提案已处理，不能重复审批"));
     }
 
-    let expected_revision = match (
-        proposal.expected_target_revision.as_deref(),
-        request.expected_target_revision.as_deref(),
-    ) {
-        (Some(left), Some(right)) if left.trim() != right.trim() => {
-            return Err(IpcError::conflict(
-                "请求版本锚点与提案版本锚点不一致",
-            ))
-        }
-        (Some(revision), _) | (_, Some(revision)) => Some(revision.trim().to_string()),
-        (None, None) => None,
-    };
-
-    if let (Some(target), Some(revision)) = (&proposal.target_entity_id, &expected_revision) {
-        let entity = load_entity(&tx, target)?
-            .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
-        if revision_of(&entity) != *revision {
-            return Err(IpcError::conflict(
-                "目标实体已被并发修改，提案版本锚点已过期",
-            ));
-        }
-    }
-
     let resolved_by = request
         .resolved_by
         .as_deref()
@@ -1591,6 +1698,13 @@ pub fn resolve_staging_proposal(
         .to_string();
     if resolved_by.chars().count() > 128 {
         return Err(IpcError::invalid_argument("resolved_by 不得超过 128 个字符"));
+    }
+    if request
+        .note
+        .as_deref()
+        .is_some_and(|note| note.chars().count() > 512)
+    {
+        return Err(IpcError::invalid_argument("note 不得超过 512 个字符"));
     }
     let now = now_millis();
 
@@ -1604,6 +1718,16 @@ pub fn resolve_staging_proposal(
             params![now, resolved_by, proposal.id],
         )
         .map_err(|err| IpcError::storage(err.to_string()))?;
+        insert_resolution_log(
+            &tx,
+            &proposal.id,
+            "reject",
+            &[],
+            &[],
+            &resolved_by,
+            now,
+            request.note.as_deref(),
+        )?;
         proposal.status = StagingStatus::Rejected;
         proposal.resolved_at = Some(now);
         proposal.resolved_by = Some(resolved_by);
@@ -1617,28 +1741,85 @@ pub fn resolve_staging_proposal(
         });
     }
 
+    let expected_revision = match (
+        proposal.expected_target_revision.as_deref(),
+        request.expected_target_revision.as_deref(),
+    ) {
+        (Some(left), Some(right)) if left.trim() != right.trim() => {
+            return Err(IpcError::conflict(
+                "请求版本锚点与提案版本锚点不一致",
+            ))
+        }
+        (Some(revision), _) | (_, Some(revision)) => Some(revision.trim().to_string()),
+        (None, None) => None,
+    };
+
     let (selected_entities, selected_edges) =
         selected_ids(&proposal, request.selection.as_ref())?;
 
-    if proposal.target_entity_id.is_none() {
-        if let Some(revision) = &expected_revision {
-            for item in proposal
-                .payload
-                .entity_items
-                .iter()
-                .filter(|item| selected_entities.contains(&item.item_id))
-            {
-                if let Some(target) = &item.target_entity_id {
-                    let entity = load_entity(&tx, target)?
-                        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
-                    if revision_of(&entity) != *revision {
-                        return Err(IpcError::conflict(
-                            "目标实体已被并发修改，提案版本锚点已过期",
-                        ));
-                    }
-                }
-            }
+    let mut pre_entity_revisions: BTreeMap<String, String> = BTreeMap::new();
+    for item in proposal
+        .payload
+        .entity_items
+        .iter()
+        .filter(|item| selected_entities.contains(&item.item_id))
+    {
+        if item.action == StagingAction::Create {
+            continue;
         }
+        let target = item
+            .target_entity_id
+            .as_deref()
+            .or(proposal.target_entity_id.as_deref())
+            .ok_or_else(|| IpcError::invalid_argument("更新/归档项必须提供 target_entity_id"))?;
+        validate_id(target, "target_entity_id")?;
+        let current = entity_revision(&tx, target)?;
+        let expected = item.expected_target_revision.as_deref().or_else(|| {
+            if proposal.target_entity_id.as_deref() == Some(target) {
+                expected_revision.as_deref()
+            } else {
+                None
+            }
+        });
+        if let Some(expected) = expected {
+            if expected.trim() != current {
+                return Err(IpcError::conflict(
+                    "目标实体已被并发修改，提案版本锚点已过期",
+                ));
+            }
+        } else {
+            return Err(IpcError::conflict(
+                "实体项缺少版本锚点，拒绝静默覆盖并发修改",
+            ));
+        }
+        pre_entity_revisions.insert(target.to_string(), current);
+    }
+
+    let mut pre_edge_revisions: BTreeMap<String, String> = BTreeMap::new();
+    for item in proposal
+        .payload
+        .edge_items
+        .iter()
+        .filter(|item| selected_edges.contains(&item.item_id))
+    {
+        if item.action == StagingAction::Create {
+            continue;
+        }
+        let target = item
+            .target_edge_id
+            .as_deref()
+            .ok_or_else(|| IpcError::invalid_argument("更新边项必须提供 target_edge_id"))?;
+        let current = edge_revision(&tx, target)?
+            .ok_or_else(|| IpcError::not_found(format!("边不存在: {target}")))?;
+        let expected = item.expected_target_revision.as_deref().ok_or_else(|| {
+            IpcError::conflict("边项缺少版本锚点，拒绝静默覆盖并发修改")
+        })?;
+        if expected.trim() != current {
+            return Err(IpcError::conflict(
+                "边已被并发修改，提案版本锚点已过期",
+            ));
+        }
+        pre_edge_revisions.insert(target.to_string(), current);
     }
 
     let mut applied_entity_ids = Vec::new();
@@ -1650,6 +1831,7 @@ pub fn resolve_staging_proposal(
     {
         applied_entity_ids.push(apply_entity_item(
             &tx,
+            cold,
             &proposal,
             item,
             now,
@@ -1666,31 +1848,90 @@ pub fn resolve_staging_proposal(
         applied_edge_ids.push(apply_edge_item(&tx, item, now)?);
     }
 
-    let remaining = remaining_payload(&proposal.payload, &selected_entities, &selected_edges);
+    let mut remaining = remaining_payload(&proposal.payload, &selected_entities, &selected_edges);
     let remaining_items = remaining.entity_items.len() + remaining.edge_items.len();
-    let (payload_json, diff_json, status, resolved_at, resolved_by_value) = if remaining_items > 0 {
-        (
-            to_json(&remaining)?,
-            to_json(&generate_diff_summary(&remaining))?,
-            "pending",
-            None,
-            None,
-        )
-    } else {
-        (
-            to_json(&proposal.payload)?,
-            to_json(&proposal.diff_summary)?,
-            "approved",
-            Some(now),
-            Some(resolved_by.clone()),
-        )
-    };
+    let mut next_expected = proposal.expected_target_revision.clone();
+
+    if remaining_items > 0 {
+        let mut post_entity_revisions: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (target, pre) in &pre_entity_revisions {
+            if let Ok(post) = entity_revision(&tx, target) {
+                post_entity_revisions.insert(target.clone(), (pre.clone(), post));
+            }
+        }
+        let mut post_edge_revisions: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (target, pre) in &pre_edge_revisions {
+            if let Ok(Some(post)) = edge_revision(&tx, target) {
+                post_edge_revisions.insert(target.clone(), (pre.clone(), post));
+            }
+        }
+        for item in &mut remaining.entity_items {
+            if item.action == StagingAction::Create {
+                continue;
+            }
+            let target = item
+                .target_entity_id
+                .as_deref()
+                .or(proposal.target_entity_id.as_deref());
+            let Some(target) = target else {
+                continue;
+            };
+            if let Some((pre, post)) = post_entity_revisions.get(target) {
+                if item.expected_target_revision.as_deref() == Some(pre.as_str()) {
+                    item.expected_target_revision = Some(post.clone());
+                }
+            }
+        }
+        for item in &mut remaining.edge_items {
+            if item.action == StagingAction::Create {
+                continue;
+            }
+            let Some(target) = item.target_edge_id.as_deref() else {
+                continue;
+            };
+            if let Some((pre, post)) = post_edge_revisions.get(target) {
+                if item.expected_target_revision.as_deref() == Some(pre.as_str()) {
+                    item.expected_target_revision = Some(post.clone());
+                }
+            }
+        }
+        if let Some(target) = proposal.target_entity_id.as_deref() {
+            if let Some((pre, post)) = post_entity_revisions.get(target) {
+                if next_expected.as_deref() == Some(pre.as_str()) {
+                    next_expected = Some(post.clone());
+                }
+            }
+        }
+    }
+
+    let (payload_json, diff_json, status, stored_expected, resolved_at, resolved_by_value) =
+        if remaining_items > 0 {
+            (
+                to_json(&remaining)?,
+                to_json(&generate_diff_summary(&remaining))?,
+                "pending",
+                next_expected.clone(),
+                None,
+                None,
+            )
+        } else {
+            (
+                to_json(&proposal.payload)?,
+                to_json(&proposal.diff_summary)?,
+                "approved",
+                proposal.expected_target_revision.clone(),
+                Some(now),
+                Some(resolved_by.clone()),
+            )
+        };
     tx.execute(
-        "UPDATE staging_proposals SET payload_json = ?1, diff_summary_json = ?2, status = ?3, \
-         resolved_at = ?4, resolved_by = ?5 WHERE id = ?6;",
+        "UPDATE staging_proposals SET payload_json = ?1, diff_summary_json = ?2, \
+         expected_target_revision = ?3, status = ?4, resolved_at = ?5, resolved_by = ?6 \
+         WHERE id = ?7;",
         params![
             payload_json,
             diff_json,
+            stored_expected,
             status,
             resolved_at,
             resolved_by_value,
@@ -1698,10 +1939,21 @@ pub fn resolve_staging_proposal(
         ],
     )
     .map_err(|err| IpcError::storage(err.to_string()))?;
+    insert_resolution_log(
+        &tx,
+        &proposal.id,
+        "approve",
+        &applied_entity_ids,
+        &applied_edge_ids,
+        &resolved_by,
+        now,
+        request.note.as_deref(),
+    )?;
 
     if remaining_items > 0 {
         proposal.payload = remaining;
         proposal.diff_summary = generate_diff_summary(&proposal.payload);
+        proposal.expected_target_revision = next_expected;
     }
     // 全量批准时保留原 payload 作为审计快照：`StagingPayload` Schema 要求至少 1 项，
     // 且已应用的条目仍需可追溯，因此不写入空 payload。
@@ -1872,6 +2124,7 @@ mod tests {
         let harness = Harness::new("list");
         let proposal = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![email_item("item_1", "a@example.com")]),
         )
         .unwrap();
@@ -1895,7 +2148,7 @@ mod tests {
         .unwrap();
         assert_eq!(filtered.total, 0);
 
-        let invalid = create_staging_proposal(&harness.db, &create_request(Vec::new()))
+        let invalid = create_staging_proposal(&harness.db, &harness.cold, &create_request(Vec::new()))
             .unwrap_err();
         assert_eq!(invalid.code, crate::ipc::IpcErrorCode::InvalidArgument);
     }
@@ -1905,6 +2158,7 @@ mod tests {
         let harness = Harness::new("partial");
         let proposal = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![
                 email_item("item_1", "a@example.com"),
                 email_item("item_2", "b@example.com"),
@@ -1977,6 +2231,7 @@ mod tests {
         let harness = Harness::new("reject");
         let proposal = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![email_item("item_1", "a@example.com")]),
         )
         .unwrap();
@@ -2024,13 +2279,13 @@ mod tests {
             source: StagingSource::Mcp,
             actor: EntityActor::Agent,
             target_entity_id: Some("ent_platform".to_string()),
-            expected_target_revision: Some("rev_1000".to_string()),
+            expected_target_revision: Some("rev_1".to_string()),
             action: StagingAction::Update,
             payload: StagingPayload {
                 entity_items: vec![StagingEntityItem {
                     action: StagingAction::Update,
                     target_entity_id: Some("ent_platform".to_string()),
-                    expected_target_revision: Some("rev_1000".to_string()),
+                    expected_target_revision: Some("rev_1".to_string()),
                     attributes: None,
                     ..email_item("item_update", "a@example.com")
                 }],
@@ -2039,13 +2294,13 @@ mod tests {
             },
             diff_summary: None,
         };
-        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+        let proposal = create_staging_proposal(&harness.db, &harness.cold, &request).unwrap();
 
         harness
             .db
             .conn()
             .execute(
-                "UPDATE entities SET updated_at = 2000 WHERE id = 'ent_platform';",
+                "UPDATE entities SET version = 2 WHERE id = 'ent_platform';",
                 [],
             )
             .unwrap();
@@ -2057,7 +2312,7 @@ mod tests {
                 proposal_id: proposal.id,
                 action: ResolveStagingAction::Approve,
                 selection: None,
-                expected_target_revision: Some("rev_1000".to_string()),
+                expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
             },
@@ -2071,6 +2326,7 @@ mod tests {
         let mut harness = Harness::new("reopen");
         let proposal = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![email_item("item_1", "persist@example.com")]),
         )
         .unwrap();
@@ -2086,23 +2342,27 @@ mod tests {
         let harness = Harness::new("secret");
         harness.insert_platform("ent_platform", "Acme", 1_000);
 
+        let sealed = harness
+            .cold
+            .put(b"SuperSecret-Plaintext", Some("text/plain"))
+            .unwrap();
         let secret = SecretRef {
             kind: SecretKind::Password,
-            cold_blob_id: "a".repeat(64),
+            cold_blob_id: sealed.blob_id.clone(),
             hint: Some("hint-only".to_string()),
         };
         let request = CreateStagingProposalRequest {
             source: StagingSource::Mcp,
             actor: EntityActor::Agent,
             target_entity_id: Some("ent_platform".to_string()),
-            expected_target_revision: Some("rev_1000".to_string()),
+            expected_target_revision: Some("rev_1".to_string()),
             action: StagingAction::Update,
             payload: StagingPayload {
                 entity_items: vec![StagingEntityItem {
                     item_id: "item_secret".to_string(),
                     action: StagingAction::Update,
                     target_entity_id: Some("ent_platform".to_string()),
-                    expected_target_revision: Some("rev_1000".to_string()),
+                    expected_target_revision: Some("rev_1".to_string()),
                     entity_type: EntityType::PlatformAccount,
                     display_name: None,
                     region_code: None,
@@ -2126,7 +2386,7 @@ mod tests {
             },
             diff_summary: None,
         };
-        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+        let proposal = create_staging_proposal(&harness.db, &harness.cold, &request).unwrap();
         let response = resolve_staging_proposal(
             &harness.db,
             &harness.cold,
@@ -2134,7 +2394,7 @@ mod tests {
                 proposal_id: proposal.id,
                 action: ResolveStagingAction::Approve,
                 selection: None,
-                expected_target_revision: Some("rev_1000".to_string()),
+                expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
             },
@@ -2152,7 +2412,7 @@ mod tests {
             )
             .unwrap();
         assert!(attributes.contains("cold_blob_id"));
-        assert!(attributes.contains(&"a".repeat(64)));
+        assert!(attributes.contains(&sealed.blob_id));
         assert!(!attributes.contains("SuperSecret"));
         assert!(attributes.contains("rotated via proposal"));
 
@@ -2177,7 +2437,7 @@ mod tests {
             .1
             .as_deref()
             .unwrap_or_default()
-            .contains(&"a".repeat(64)));
+            .contains(&sealed.blob_id));
     }
 
     #[test]
@@ -2197,6 +2457,7 @@ mod tests {
                     item_id: "edge_item_1".to_string(),
                     action: StagingAction::Create,
                     target_edge_id: Some("edge_created".to_string()),
+                    expected_target_revision: None,
                     from_entity_id: "ent_a".to_string(),
                     to_entity_id: "ent_b".to_string(),
                     relation: EdgeRelation::Owns,
@@ -2207,7 +2468,7 @@ mod tests {
             },
             diff_summary: None,
         };
-        let proposal = create_staging_proposal(&harness.db, &request).unwrap();
+        let proposal = create_staging_proposal(&harness.db, &harness.cold, &request).unwrap();
         let response = resolve_staging_proposal(
             &harness.db,
             &harness.cold,
@@ -2236,6 +2497,7 @@ mod tests {
         let harness = Harness::new("duplicate");
         let err = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![
                 email_item("item_same", "a@example.com"),
                 email_item("item_same", "b@example.com"),
@@ -2278,6 +2540,7 @@ mod tests {
         };
         let proposal = create_staging_proposal(
             &harness.db,
+            &harness.cold,
             &create_request(vec![address_item]),
         )
         .unwrap();
@@ -2311,5 +2574,422 @@ mod tests {
             }
             other => panic!("unexpected attributes: {other:?}"),
         }
+    }
+
+    fn entity_patch_item(
+        item_id: &str,
+        target: &str,
+        expected: &str,
+        field_path: AllowedMetadataFieldPath,
+        text: &str,
+    ) -> StagingEntityItem {
+        StagingEntityItem {
+            item_id: item_id.to_string(),
+            action: StagingAction::Update,
+            target_entity_id: Some(target.to_string()),
+            expected_target_revision: Some(expected.to_string()),
+            entity_type: EntityType::PlatformAccount,
+            display_name: None,
+            region_code: None,
+            group_ids: Vec::new(),
+            status: None,
+            tags: Vec::new(),
+            attributes: None,
+            field_patches: vec![StagingFieldPatch {
+                field_path,
+                op: StagingFieldPatchOp::Set,
+                value: Some(MetadataPatchValue::Text(text.to_string())),
+            }],
+            cold_blob_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn partial_approval_advances_residual_anchor_and_persists_audit() {
+        let mut harness = Harness::new("partial_audit");
+        harness.insert_platform("ent_platform", "Acme", 1_000);
+        harness.insert_platform("ent_other", "Bravo", 1_000);
+        let request = CreateStagingProposalRequest {
+            source: StagingSource::Mcp,
+            actor: EntityActor::Agent,
+            target_entity_id: Some("ent_platform".to_string()),
+            expected_target_revision: Some("rev_1".to_string()),
+            action: StagingAction::Update,
+            payload: StagingPayload {
+                entity_items: vec![
+                    entity_patch_item(
+                        "item_patch_1",
+                        "ent_platform",
+                        "rev_1",
+                        AllowedMetadataFieldPath::AttributesNotes,
+                        "first patch",
+                    ),
+                    entity_patch_item(
+                        "item_patch_2",
+                        "ent_platform",
+                        "rev_1",
+                        AllowedMetadataFieldPath::AttributesLoginUrl,
+                        "https://two.example.com",
+                    ),
+                    entity_patch_item(
+                        "item_other",
+                        "ent_other",
+                        "rev_1",
+                        AllowedMetadataFieldPath::AttributesNotes,
+                        "independent target",
+                    ),
+                ],
+                edge_items: Vec::new(),
+                note: None,
+            },
+            diff_summary: None,
+        };
+        let proposal = create_staging_proposal(&harness.db, &harness.cold, &request).unwrap();
+
+        let first = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: Some(StagingSelection {
+                    entity_item_ids: vec!["item_patch_1".to_string()],
+                    edge_item_ids: Vec::new(),
+                }),
+                expected_target_revision: Some("rev_1".to_string()),
+                resolved_by: Some("human:tester".to_string()),
+                note: Some("first batch".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(first.remaining_items, 2);
+        assert_eq!(first.proposal.status, StagingStatus::Pending);
+        assert_eq!(
+            first.proposal.expected_target_revision.as_deref(),
+            Some("rev_2")
+        );
+        assert_eq!(
+            first.proposal.payload.entity_items[0]
+                .expected_target_revision
+                .as_deref(),
+            Some("rev_2"),
+            "部分批准必须将同目标残项锚点推进到 post_rev"
+        );
+        assert_eq!(
+            first.proposal.payload.entity_items[1]
+                .expected_target_revision
+                .as_deref(),
+            Some("rev_1"),
+            "不得误改无冲突的独立目标锚点"
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM entities WHERE id = 'ent_other';")
+                .unwrap(),
+            1,
+            "未应用目标不得被版本推进"
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64(
+                    "SELECT version FROM entities WHERE id = 'ent_platform';"
+                )
+                .unwrap(),
+            2
+        );
+        let log_count = harness
+            .db
+            .query_i64(&format!(
+                "SELECT COUNT(*) FROM staging_resolution_logs WHERE proposal_id = '{}';",
+                proposal.id
+            ))
+            .unwrap();
+        assert_eq!(log_count, 1);
+        let (entity_ids, resolved_by): (String, String) = harness
+            .db
+            .conn()
+            .query_row(
+                "SELECT applied_entity_ids_json, resolved_by FROM staging_resolution_logs \
+                 WHERE proposal_id = ?1 ORDER BY resolved_at DESC LIMIT 1;",
+                params![proposal.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(entity_ids.contains("ent_platform"));
+        assert_eq!(resolved_by, "human:tester");
+
+        harness.reopen();
+        let payload_json: String = harness
+            .db
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM staging_proposals WHERE id = ?1;",
+                params![proposal.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let persisted: StagingPayload = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(
+            persisted.entity_items[0].expected_target_revision.as_deref(),
+            Some("rev_2"),
+            "重开 SQLCipher 后残项锚点必须仍然有效"
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64(&format!(
+                    "SELECT COUNT(*) FROM staging_resolution_logs WHERE proposal_id = '{}';",
+                    proposal.id
+                ))
+                .unwrap(),
+            1
+        );
+
+        let second = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("human:tester".to_string()),
+                note: Some("second batch".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(second.remaining_items, 0);
+        assert_eq!(second.proposal.status, StagingStatus::Approved);
+        assert_eq!(
+            harness
+                .db
+                .query_i64(
+                    "SELECT version FROM entities WHERE id = 'ent_platform';"
+                )
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM entities WHERE id = 'ent_other';")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64(&format!(
+                    "SELECT COUNT(*) FROM staging_resolution_logs WHERE proposal_id = '{}';",
+                    proposal.id
+                ))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn stale_approval_conflicts_but_reject_still_succeeds() {
+        let harness = Harness::new("stale_reject");
+        harness.insert_platform("ent_platform", "Acme", 1_000);
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::Mcp,
+                actor: EntityActor::Agent,
+                target_entity_id: Some("ent_platform".to_string()),
+                expected_target_revision: Some("rev_1".to_string()),
+                action: StagingAction::Update,
+                payload: StagingPayload {
+                    entity_items: vec![entity_patch_item(
+                        "item_patch",
+                        "ent_platform",
+                        "rev_1",
+                        AllowedMetadataFieldPath::AttributesNotes,
+                        "stale write",
+                    )],
+                    edge_items: Vec::new(),
+                    note: None,
+                },
+                diff_summary: None,
+            },
+        )
+        .unwrap();
+
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE entities SET version = 2 WHERE id = 'ent_platform';",
+                [],
+            )
+            .unwrap();
+        let err = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_1".to_string()),
+                resolved_by: None,
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
+
+        let rejected = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Reject,
+                selection: None,
+                expected_target_revision: Some("rev_1".to_string()),
+                resolved_by: Some("human:tester".to_string()),
+                note: Some("stale proposal rejected".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.proposal.status, StagingStatus::Rejected);
+        assert_eq!(
+            harness
+                .db
+                .query_i64(&format!(
+                    "SELECT COUNT(*) FROM staging_resolution_logs \
+                     WHERE proposal_id = '{}' AND action = 'reject';",
+                    proposal.id
+                ))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM entities WHERE id = 'ent_platform';")
+                .unwrap(),
+            2,
+            "驳回不得改写目标实体版本"
+        );
+    }
+
+    #[test]
+    fn same_millisecond_writes_use_strict_monotonic_versions_and_block_stale_edge_approval() {
+        let harness = Harness::new("monotonic");
+        harness.insert_platform("ent_mono", "Acme", 1_000);
+        harness.insert_platform("ent_peer", "Bravo", 1_000);
+
+        repo::delete_entity(
+            &harness.db,
+            &crate::ipc::DeleteEntityRequest {
+                entity_id: "ent_mono".to_string(),
+                reason: None,
+                hard_delete: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM entities WHERE id = 'ent_mono';")
+                .unwrap(),
+            2
+        );
+        repo::restore_entity(
+            &harness.db,
+            &crate::ipc::RestoreEntityRequest {
+                entity_id: "ent_mono".to_string(),
+                restore_status: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM entities WHERE id = 'ent_mono';")
+                .unwrap(),
+            3
+        );
+
+        let edge_request = crate::ipc::UpsertEdgeRequest {
+            id: Some("edge_mono".to_string()),
+            from_entity_id: "ent_mono".to_string(),
+            to_entity_id: "ent_peer".to_string(),
+            relation: EdgeRelation::Owns,
+            group_id: None,
+            metadata: None,
+        };
+        repo::upsert_edge(&harness.db, &edge_request).unwrap();
+        repo::upsert_edge(&harness.db, &edge_request).unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM edges WHERE id = 'edge_mono';")
+                .unwrap(),
+            2
+        );
+
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::Mcp,
+                actor: EntityActor::Agent,
+                target_entity_id: None,
+                expected_target_revision: None,
+                action: StagingAction::Update,
+                payload: StagingPayload {
+                    entity_items: Vec::new(),
+                    edge_items: vec![StagingEdgeItem {
+                        item_id: "edge_update".to_string(),
+                        action: StagingAction::Update,
+                        target_edge_id: Some("edge_mono".to_string()),
+                        expected_target_revision: None,
+                        from_entity_id: "ent_mono".to_string(),
+                        to_entity_id: "ent_peer".to_string(),
+                        relation: EdgeRelation::Owns,
+                        group_id: None,
+                        metadata: None,
+                    }],
+                    note: None,
+                },
+                diff_summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proposal.payload.edge_items[0]
+                .expected_target_revision
+                .as_deref(),
+            Some("edge_rev_2"),
+            "入闸时必须捕获当前边真实版本锚点"
+        );
+
+        repo::upsert_edge(&harness.db, &edge_request).unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT version FROM edges WHERE id = 'edge_mono';")
+                .unwrap(),
+            3
+        );
+        let err = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: None,
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
     }
 }

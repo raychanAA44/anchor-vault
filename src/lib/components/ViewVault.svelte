@@ -9,7 +9,7 @@
        右栏 (1fr)     · 结果优先本体页 + 右侧弹出历史抽屉
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -29,7 +29,7 @@
     refreshGraphProjection,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
-  import type { EntityType, EntitySummary } from "../types";
+  import type { EntityType, EntitySummary, SecretRef, SshAlgorithm } from "../types";
 
   type Cat = "All" | EntityType | "recycle";
   const categories: Cat[] = ["All", "platform_account", "card", "identity", "email", "phone", "address", "proxy_node", "browser_container", "cloud_account", "ssh_key"];
@@ -47,14 +47,28 @@
 
   // 高敏显露（按住）：本地明文，用后即清
   let revealed = $state<Record<string, string>>({});
+  // 单调代际计数：任何在途 reveal 响应只有代际与记录都未变时才允许落盘
+  let revealSeq = 0;
 
-  // 新建表单
+  // 新建表单（全部为用户真实输入，禁止拼造占位）
   let newType = $state<EntityType>("platform_account");
   let newName = $state("");
   let newRegion = $state("");
   let newGroup = $state<string>("");
   let newSecret = $state("");
   let newBillingAddress = $state("");
+  let newLast4 = $state("");
+  let newCountry = $state("");
+  let newPostal = $state("");
+  let newStreet = $state("");
+  let newCity = $state("");
+  let newEmail = $state("");
+  let newPhoneArea = $state("");
+  let newPhoneDigits = $state("");
+  let newSshAlgo = $state<SshAlgorithm>("ed25519");
+  let newSshPub = $state("");
+  let newFingerprint = $state("");
+  let newConsoleUrl = $state("");
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const groups = $derived(vaultStore.groups);
@@ -87,9 +101,15 @@
     } catch { /* 错误已记入 vaultStore.error */ }
   }
 
+  /** 立即作废在途显露请求并清空已显现明文 */
+  function clearRevealed() {
+    revealSeq += 1;
+    revealed = {};
+  }
+
   async function selectEntity(id: string) {
     selectedId = id;
-    revealed = {};
+    clearRevealed();
     editingField = null;
     if (!hasTauriRuntime()) return;
     try {
@@ -101,6 +121,12 @@
   onMount(() => {
     void reload();
   });
+
+  // 隐私遮蔽一旦开启、组件卸载，立刻作废在途显露并清空明文
+  $effect(() => {
+    if (appState.mask) clearRevealed();
+  });
+  onDestroy(() => clearRevealed());
 
   // S6：从图谱双击 / 命令面板定位到指定档案
   $effect(() => {
@@ -137,15 +163,26 @@
     if (!editingField || !detail) return;
     const field = editingField;
     const ent = detail.entity;
+    // 以完整 entity 为底本合入局部改动：Rust 侧 group_ids/tags 缺省即清空，
+    // 因此每次 upsert 必须回传全量分组、标签、状态与区域，绝不因漏传丢数据。
+    const base = {
+      id: ent.id,
+      display_name: ent.display_name,
+      region_code: ent.region_code,
+      group_ids: ent.group_ids ?? [],
+      tags: ent.tags ?? [],
+      status: ent.status,
+      change_source: "manual_edit" as const,
+    };
     try {
       const attrs = { ...(ent.attributes as unknown as Record<string, unknown>) };
       if (field === "display_name") {
-        await upsertEntity({ id: ent.id, display_name: editingValue, attributes: ent.attributes, change_source: "manual_edit" });
+        await upsertEntity({ ...base, display_name: editingValue.trim() || ent.display_name, attributes: ent.attributes });
       } else if (field === "region_code") {
-        await upsertEntity({ id: ent.id, display_name: ent.display_name, region_code: editingValue || undefined, attributes: ent.attributes, change_source: "manual_edit" });
+        await upsertEntity({ ...base, region_code: editingValue.trim().toUpperCase() || undefined, attributes: ent.attributes });
       } else {
         attrs[field] = editingValue;
-        await upsertEntity({ id: ent.id, display_name: ent.display_name, attributes: attrs as unknown as typeof ent.attributes, change_source: "manual_edit" });
+        await upsertEntity({ ...base, attributes: attrs as unknown as typeof ent.attributes });
       }
       showToast(`${appState.lang === "zh" ? "已保存" : "Saved"} · ${field}`);
       await selectEntity(ent.id);
@@ -161,18 +198,21 @@
   // ---- 高敏按住显露与隐私复制 ----
   async function revealField(blobId: string | undefined, key: string, entityId: string, field: string) {
     if (appState.mask || !blobId) return;
+    const seq = ++revealSeq;
+    const reqEntityId = entityId;
     try {
       const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
+      // 松手 / 切记录 / 开遮蔽 / 卸载后返回的明文一律丢弃，不落 UI、不记显露日志
+      if (seq !== revealSeq || appState.mask || selectedId !== reqEntityId) return;
       revealed = { ...revealed, [key]: r.plaintext };
       try {
         await recordUsageEvent({ action: "reveal", target_entity_id: entityId, target_field: field, context: "vault" });
       } catch { /* ignore */ }
     } catch { /* 保持遮码 */ }
   }
-  function hideField(key: string) {
-    const next = { ...revealed };
-    delete next[key];
-    revealed = next;
+  /** 松手即整体作废（同时使在途响应失效） */
+  function hideField() {
+    clearRevealed();
   }
   async function copySecret(blobId: string | undefined, entityId: string, field: string, label: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
@@ -228,117 +268,150 @@
   }
 
   // ---- 新建实体（高敏经 sealSecret 入冷块再 upsertEntity） ----
+  function resetCreateForm() {
+    newName = ""; newSecret = ""; newBillingAddress = "";
+    newLast4 = ""; newCountry = ""; newPostal = ""; newStreet = ""; newCity = "";
+    newEmail = ""; newPhoneArea = ""; newPhoneDigits = "";
+    newSshAlgo = "ed25519"; newSshPub = ""; newFingerprint = ""; newConsoleUrl = "";
+  }
+  function rejectCreate(zh: string, en: string) {
+    showToast(appState.lang === "zh" ? zh : en);
+  }
+
   async function doCreate() {
-    if (!newName.trim()) {
-      showToast(appState.lang === "zh" ? "请填写名称" : "Name required");
+    const name = newName.trim();
+    if (!name) {
+      rejectCreate("请填写名称", "Name required");
       return;
     }
+    const base = {
+      display_name: name,
+      region_code: newRegion.trim().toUpperCase() || undefined,
+      group_ids: newGroup ? [newGroup] : undefined,
+      change_source: "manual_edit" as const,
+    };
     try {
       if (newType === "platform_account") {
-        let password_ref = undefined;
+        let password_ref: SecretRef | undefined;
         if (newSecret) {
           password_ref = await sealSecret({ kind: "password", plaintext: newSecret, hint: "login password" });
         }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "platform_account", platform_name: newName.trim(), service_type: "social_custom", password_ref } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "platform_account", platform_name: name, service_type: "social_custom", password_ref },
         });
       } else if (newType === "card") {
-        if (!newBillingAddress) {
-          showToast(appState.lang === "zh" ? "请先选择或创建随卡账单地址" : "Select a billing address first");
+        const last4 = newLast4.trim();
+        if (!/^\d{4}$/.test(last4)) {
+          rejectCreate("请填写卡号后 4 位数字", "Last 4 digits required");
           return;
         }
-        let pan_ref = undefined;
+        if (!newBillingAddress) {
+          rejectCreate("请先选择或创建随卡账单地址", "Select a billing address first");
+          return;
+        }
+        let pan_ref: SecretRef | undefined;
         if (newSecret) {
           pan_ref = await sealSecret({ kind: "pan", plaintext: newSecret, hint: "card pan" });
         }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: {
-            kind: "card", brand: "other", last4: newName.trim().slice(-4),
-            billing_address_id: newBillingAddress, pan_ref,
-          } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "card", brand: "other", last4, billing_address_id: newBillingAddress, pan_ref },
         });
       } else if (newType === "address") {
+        const country = newCountry.trim().toUpperCase();
+        const postal = newPostal.trim();
+        if (!/^[A-Z]{2}$/.test(country)) {
+          rejectCreate("请填写 2 位大写国家码（如 US）", "2-letter country code required (e.g. US)");
+          return;
+        }
+        if (!postal) {
+          rejectCreate("请填写真实邮编", "Real postal code required");
+          return;
+        }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "address", country_code: newRegion || "US", postal_code: "00000" } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: {
+            kind: "address", country_code: country, postal_code: postal,
+            line1: newStreet.trim() || undefined,
+            city: newCity.trim() || undefined,
+          },
         });
       } else if (newType === "email") {
+        const address = newEmail.trim();
+        if (!/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(address)) {
+          rejectCreate("请填写合法邮箱（含 @ 与域名）", "Valid email with @ and domain required");
+          return;
+        }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "email", address: newName.trim() } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "email", address },
         });
       } else if (newType === "phone") {
+        const area = newPhoneArea.trim();
+        const digits = newPhoneDigits.replace(/\D/g, "");
+        if (!/^\+\d{1,4}$/.test(area)) {
+          rejectCreate("请填写区号（如 +1）", "Area code required (e.g. +1)");
+          return;
+        }
+        if (!/^\d{4,20}$/.test(digits)) {
+          rejectCreate("请填写 4-20 位真实号码", "4-20 digit number required");
+          return;
+        }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "phone", country_code: newRegion || "+1", number_digits: newName.trim().replace(/\D/g, "") || "0000000" } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "phone", country_code: area, number_digits: digits },
         });
       } else if (newType === "proxy_node") {
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "proxy_node", name: newName.trim(), protocol: "socks5" } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "proxy_node", name, protocol: "socks5" },
         });
       } else if (newType === "browser_container") {
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "browser_container", label: newName.trim() } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "browser_container", label: name },
         });
       } else if (newType === "cloud_account") {
-        let root_credential_ref = undefined;
+        const consoleUrl = newConsoleUrl.trim();
+        if (!/^https?:\/\/[^\s/]+\.[^\s/]+/.test(consoleUrl)) {
+          rejectCreate("请填写真实控制台地址（https://…）", "Real console URL required (https://…)");
+          return;
+        }
+        let root_credential_ref: SecretRef | undefined;
         if (newSecret) {
           root_credential_ref = await sealSecret({ kind: "api_key", plaintext: newSecret, hint: "cloud root" });
         }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "cloud_account", console_url: `https://${newName.trim().toLowerCase().replace(/[^a-z0-9.-]/g, "") || "console.local"}`, root_credential_ref } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "cloud_account", console_url: consoleUrl, root_credential_ref },
         });
       } else if (newType === "ssh_key") {
-        let private_key_ref = undefined;
+        const pub = newSshPub.trim();
+        const fingerprint = newFingerprint.trim();
+        if (!/^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9-]+)\s+[A-Za-z0-9+/]{32,}/.test(pub)) {
+          rejectCreate("请粘贴真实 OpenSSH 公钥", "Paste the real OpenSSH public key");
+          return;
+        }
+        if (!/^SHA256:[A-Za-z0-9+/]{16,}=*$/.test(fingerprint)) {
+          rejectCreate("请填写真实指纹（SHA256:…）", "Real fingerprint required (SHA256:…)");
+          return;
+        }
+        let private_key_ref: SecretRef | undefined;
         if (newSecret) {
           private_key_ref = await sealSecret({ kind: "private_key", plaintext: newSecret, hint: "ssh key" });
         }
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "ssh_key", algorithm: "ed25519", public_key: newName.trim(), fingerprint: `SHA256:${newName.trim().slice(0, 16)}`, private_key_ref } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "ssh_key", algorithm: newSshAlgo, public_key: pub, fingerprint, private_key_ref },
         });
       } else {
         await upsertEntity({
-          display_name: newName.trim(),
-          region_code: newRegion || undefined,
-          group_ids: newGroup ? [newGroup] : undefined,
-          attributes: { kind: "identity", subject_type: "natural_person" } as never,
-          change_source: "manual_edit",
+          ...base,
+          attributes: { kind: "identity", subject_type: "natural_person" },
         });
       }
-      newName = ""; newSecret = ""; newBillingAddress = "";
+      resetCreateForm();
       showCreate = false;
       showToast(appState.lang === "zh" ? "已新建" : "Created");
       await reload();
@@ -392,24 +465,22 @@
 </div>
 
 {#if showCreate}
-  <div class="sub-bar" style="border-bottom:1px solid var(--l-1);">
+  <div class="sub-bar create-bar">
     <select class="btn btn-xs" bind:value={newType} aria-label="type">
       {#each categories.filter((c) => c !== "All" && c !== "recycle") as c}
         <option value={c}>{c}</option>
       {/each}
     </select>
-    <input class="btn btn-xs" style="min-width:160px;" placeholder={appState.lang === "zh" ? "名称" : "Name"} bind:value={newName} />
-    <input class="btn btn-xs" style="width:90px;" placeholder="region" bind:value={newRegion} />
+    <input class="btn btn-xs" style="min-width:150px;" placeholder={appState.lang === "zh" ? "名称" : "Name"} bind:value={newName} />
+    <input class="btn btn-xs" style="width:80px;" placeholder="region" bind:value={newRegion} />
     <select class="btn btn-xs" bind:value={newGroup} aria-label="group">
       <option value="">— group —</option>
       {#each groups as g (g.id)}
         <option value={g.id}>{g.name}</option>
       {/each}
     </select>
-    {#if newType === "platform_account" || newType === "card"}
-      <input class="btn btn-xs" style="min-width:140px;" type="password" placeholder={appState.lang === "zh" ? "高敏（冷块）" : "Secret"} bind:value={newSecret} />
-    {/if}
     {#if newType === "card"}
+      <input class="btn btn-xs" style="width:64px;" maxlength="4" inputmode="numeric" placeholder="last4" bind:value={newLast4} />
       <select class="btn btn-xs" bind:value={newBillingAddress} aria-label="billing address">
         <option value="">— billing —</option>
         {#each entities.filter((e) => e.entity_type === "address") as a (a.id)}
@@ -417,8 +488,45 @@
         {/each}
       </select>
     {/if}
+    {#if newType === "address"}
+      <input class="btn btn-xs" style="width:64px;" maxlength="2" placeholder="US" bind:value={newCountry} />
+      <input class="btn btn-xs" style="width:96px;" placeholder={appState.lang === "zh" ? "邮编" : "Postal"} bind:value={newPostal} />
+      <input class="btn btn-xs" style="min-width:130px;" placeholder={appState.lang === "zh" ? "街道" : "Street"} bind:value={newStreet} />
+      <input class="btn btn-xs" style="width:96px;" placeholder={appState.lang === "zh" ? "城市" : "City"} bind:value={newCity} />
+    {/if}
+    {#if newType === "email"}
+      <input class="btn btn-xs" style="min-width:190px;" type="email" placeholder="name@domain.tld" bind:value={newEmail} />
+    {/if}
+    {#if newType === "phone"}
+      <input class="btn btn-xs" style="width:70px;" placeholder="+1" bind:value={newPhoneArea} />
+      <input class="btn btn-xs" style="min-width:130px;" inputmode="numeric" placeholder={appState.lang === "zh" ? "号码" : "Number"} bind:value={newPhoneDigits} />
+    {/if}
+    {#if newType === "cloud_account"}
+      <input class="btn btn-xs" style="min-width:190px;" type="url" placeholder="https://console…" bind:value={newConsoleUrl} />
+    {/if}
+    {#if newType === "ssh_key"}
+      <select class="btn btn-xs" bind:value={newSshAlgo} aria-label="ssh algorithm">
+        <option value="ed25519">ed25519</option>
+        <option value="rsa4096">rsa4096</option>
+        <option value="rsa2048">rsa2048</option>
+        <option value="ecdsa_p256">ecdsa_p256</option>
+      </select>
+      <input class="btn btn-xs" style="min-width:220px;" placeholder="ssh-ed25519 AAAA…" bind:value={newSshPub} />
+      <input class="btn btn-xs" style="min-width:170px;" placeholder="SHA256:…" bind:value={newFingerprint} />
+    {/if}
+    {#if newType === "platform_account" || newType === "card" || newType === "cloud_account" || newType === "ssh_key"}
+      <input class="btn btn-xs" style="min-width:150px;" type="password"
+        placeholder={newType === "card"
+          ? (appState.lang === "zh" ? "卡号（可选·入冷块）" : "PAN (optional)")
+          : newType === "platform_account"
+            ? (appState.lang === "zh" ? "登录口令（冷块）" : "Password")
+            : newType === "cloud_account"
+              ? (appState.lang === "zh" ? "根凭据（冷块）" : "Root credential")
+              : (appState.lang === "zh" ? "私钥（冷块）" : "Private key")}
+        bind:value={newSecret} />
+    {/if}
     <button class="btn btn-xs" onclick={() => { void doCreate(); }}>{appState.lang === "zh" ? "保存" : "Save"}</button>
-    <button class="btn btn-xs" onclick={() => { showCreate = false; newSecret = ""; }}>✕</button>
+    <button class="btn btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }}>✕</button>
   </div>
 {/if}
 
@@ -523,7 +631,14 @@
             <span class="sh-k">{appState.lang === "zh" ? "高敏" : "Secret"}</span>
             <span class="sh-cell"><b class="f-mono">{revealed[key] ?? "••••••••••••"}</b>
             {#if !isPreview}
-              <button class="cp" onmousedown={() => { void revealField(blob, key, ent.id, "secret"); }} onmouseup={() => hideField(key)} onmouseleave={() => hideField(key)}>
+              <button class="cp"
+                onpointerdown={() => { void revealField(blob, key, ent.id, "secret"); }}
+                onpointerup={() => hideField()}
+                onpointerleave={() => hideField()}
+                onpointercancel={() => hideField()}
+                onmouseup={() => hideField()}
+                onmouseleave={() => hideField()}
+                onblur={() => hideField()}>
                 {appState.lang === "zh" ? "按住显露" : "Hold"}
               </button>
               <button class="cp" onclick={() => { void copySecret(blob, ent.id, "secret", t("va_copy")); }}>
@@ -589,6 +704,16 @@
 <style>
 /* ---- 次级工具栏内标题 ---- */
 .sub-title { font-size: 12px; font-weight: 600; color: var(--t-1); }
+
+/* ---- 新建行：40px 定高不变，字段多时横向滚动而非换行挤压 ---- */
+.create-bar {
+  justify-content: flex-start; gap: 8px;
+  overflow-x: auto; overflow-y: hidden;
+  border-bottom: 1px solid var(--l-1);
+  scrollbar-width: none;
+}
+.create-bar::-webkit-scrollbar { height: 0; }
+.create-bar > * { flex: 0 0 auto; }
 
 /* ---- 三栏网格布局 ---- */
 .vault-grid {

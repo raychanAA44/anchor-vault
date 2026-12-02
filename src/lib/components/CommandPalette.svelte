@@ -3,7 +3,10 @@
 -->
 <script lang="ts">
   import { tick } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast, showNotice } from "../stores/appState.svelte";
+  import { hasTauriRuntime } from "../stores/vaultStore.svelte";
+  import type { EntitySummary, Page } from "../types";
   import { t } from "../i18n";
   import { isMac, modCombo } from "../platform";
 
@@ -19,6 +22,13 @@
   let selected = $state(0);
   let inputEl = $state<HTMLInputElement | null>(null);
 
+  // 资产组数据源：真实 SQLCipher 实体（vault_list_entities），绝不使用示例资产。
+  let entityItems = $state<Item[]>([]);
+  let entityTotal = $state(0);
+  let searching = $state(false);
+  let searchError = $state<string | null>(null);
+  let searchSeq = 0;
+
   const navItems = $derived<Item[]>([
     { id: "nav-ov", group: "nav", label: t("nav_ov"), hint: modCombo("1"), action: () => { appState.page = "overview"; } },
     { id: "nav-va", group: "nav", label: t("nav_va"), hint: modCombo("2"), action: () => { appState.page = "vault"; } },
@@ -26,17 +36,55 @@
     { id: "nav-gr", group: "nav", label: t("nav_gr"), hint: modCombo("4"), action: () => { appState.page = "graph"; } },
   ]);
 
-  const assetItems: Item[] = [
-    { id: "as-1", group: "asset", label: "Oracle · Old-US", hint: "Cloud · US-CA · banned", action: () => { appState.focusVaultId = "a-4"; appState.page = "vault"; } },
-    { id: "as-2", group: "asset", label: "OpenAI · Main", hint: "AI · US-CA · conflict", action: () => { appState.focusVaultId = "a-3"; appState.page = "vault"; } },
-    { id: "as-3", group: "asset", label: "AWS · us-east-1", hint: "Cloud · US-CA", action: () => { appState.focusVaultId = "a-2"; appState.page = "vault"; } },
-    { id: "as-4", group: "asset", label: "Stripe · DE", hint: "Finance · US-DE", action: () => { appState.focusVaultId = "a-1"; appState.page = "vault"; } },
-    { id: "as-5", group: "asset", label: "GitHub · ray", hint: "Dev · 2FA", action: () => { appState.focusVaultId = "a-5"; appState.page = "vault"; } },
-    { id: "as-6", group: "asset", label: "Cloudflare · anchor.studio", hint: "DNS · 5 zones", action: () => { appState.focusVaultId = "a-6"; appState.page = "vault"; } },
-    { id: "as-7", group: "asset", label: "Brex Corporate *1185", hint: "Card · US-DE", action: () => { appState.focusVaultId = "a-1"; appState.page = "vault"; } },
-    { id: "as-9", group: "asset", label: "Mercury Visa *4829", hint: "Card · US-CA · conflict", action: () => { appState.page = "vault"; } },
-    { id: "as-8", group: "asset", label: "Dover DE 19901", hint: "Address · ZIP matched", action: () => { appState.focusVaultId = "a-2"; appState.page = "vault"; } },
-  ];
+  function toAssetItem(e: EntitySummary): Item {
+    const meta = [e.entity_type, e.region_code ?? "—", e.status].join(" · ");
+    return {
+      id: `as-${e.id}`,
+      group: "asset",
+      label: e.display_name,
+      hint: meta,
+      action: () => {
+        appState.focusVaultId = e.id;
+        appState.page = "vault";
+      },
+    };
+  }
+
+  /** 直查 vault_list_entities（不写入 vaultStore.entities 主列表，零副作用）。 */
+  async function searchEntities(text: string) {
+    const q = text.trim();
+    if (!hasTauriRuntime()) {
+      entityItems = [];
+      entityTotal = 0;
+      searching = false;
+      searchError = appState.lang === "zh" ? "预览模式 · 非持久化" : "preview mode · non-persistent";
+      return;
+    }
+    const seq = ++searchSeq;
+    searching = true;
+    searchError = null;
+    try {
+      const page = await invoke<Page<EntitySummary>>("vault_list_entities", {
+        query: {
+          ...(q.length > 0 ? { text: q } : {}),
+          page: { limit: 20 },
+        },
+      });
+      if (seq !== searchSeq) return;
+      entityItems = (page.items ?? []).map(toAssetItem);
+      entityTotal = page.total ?? entityItems.length;
+    } catch (raw) {
+      if (seq !== searchSeq) return;
+      entityItems = [];
+      entityTotal = 0;
+      const msg = raw && typeof raw === "object" && "message" in raw
+        ? String((raw as { message?: unknown }).message ?? "")
+        : String(raw ?? "");
+      searchError = msg || (appState.lang === "zh" ? "库未解锁或不可用" : "vault locked or unavailable");
+    } finally {
+      if (seq === searchSeq) searching = false;
+    }
+  }
 
   const actionItems = $derived<Item[]>([
     {
@@ -78,11 +126,11 @@
     },
   ]);
 
-  const results = $derived.by(() => {
+  const results = $derived.by<Item[]>(() => {
     const q = query.trim().toLowerCase();
-    const all = [...navItems, ...assetItems, ...actionItems];
-    if (!q) return all;
-    return all.filter((i) => `${i.label} ${i.hint}`.toLowerCase().includes(q));
+    const hit = (i: Item) => !q || `${i.label} ${i.hint}`.toLowerCase().includes(q);
+    // 资产组已由 SQLCipher 侧 text 检索，本地不再二次裁剪。
+    return [...navItems.filter(hit), ...entityItems, ...actionItems.filter(hit)];
   });
 
   const grouped = $derived.by(() => {
@@ -99,6 +147,10 @@
     appState.paletteOpen = false;
     query = "";
     selected = 0;
+    searchSeq += 1; // 作废在途检索响应，避免关闭后回填
+    entityItems = [];
+    entityTotal = 0;
+    searching = false;
   }
 
   function run(item: Item) {
@@ -136,6 +188,14 @@
     }
   });
 
+  // 打开面板与每次输入都向真实库检索（120ms 去抖）。
+  $effect(() => {
+    if (!appState.paletteOpen) return;
+    const q = query;
+    const timer = setTimeout(() => { void searchEntities(q); }, 120);
+    return () => clearTimeout(timer);
+  });
+
   function onQuery() {
     selected = 0;
   }
@@ -166,7 +226,17 @@
 
     <div class="cp-results" role="listbox" aria-label={t("palette_title")}>
       {#if results.length === 0}
-        <div class="cp-empty">{t("palette_empty")}</div>
+        <div class="cp-empty">
+          {#if searching}
+            {appState.lang === "zh" ? "检索中…" : "Searching…"}
+          {:else if searchError}
+            {appState.lang === "zh" ? "资产检索不可用" : "Asset search unavailable"}
+            <span class="cp-empty-meta f-mono">{searchError}</span>
+          {:else}
+            {t("palette_empty")}
+            <span class="cp-empty-meta f-mono">SQLCipher · {entityTotal}</span>
+          {/if}
+        </div>
       {:else}
         {#each grouped as group (group.key)}
           <div class="cp-group-title f-mono">{group.label}</div>
@@ -245,6 +315,7 @@
   .cp-item.on .cp-label { color: var(--t-1); }
   .cp-hint { font-size: 9px; color: var(--t-4); flex-shrink: 0; }
   .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-4); }
+  .cp-empty-meta { margin-left: 8px; font-size: 11px; color: var(--t-4); opacity: 0.75; letter-spacing: 0.04em; }
   .cp-foot {
     padding: 6px 14px; border-top: 1px solid var(--l-1); background: var(--bg-0);
     font-size: 9px; color: var(--t-4);

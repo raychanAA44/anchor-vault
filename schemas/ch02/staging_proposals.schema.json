@@ -265,6 +265,7 @@
         "item_id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "action": { "$ref": "#/$defs/StagingAction" },
         "target_edge_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "expected_target_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
         "from_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "to_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "relation": { "$ref": "entities.schema.json#/$defs/EdgeRelation" },

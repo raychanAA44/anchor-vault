@@ -5,7 +5,9 @@
      本文件是纯视觉/交互壳，主密码与恢复短语仅存在于组件内存，不写盘、不联网。
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
+  import { hasTauriRuntime, refreshSecurityStatus, vaultStore } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
 
   let step = $state(1);
@@ -55,6 +57,58 @@
 
   // ── 04 信任证明 ────────────────────────────────────────────
   let trustAck = $state(false);
+
+  // 挂载即取后端真实安全状态（预览态不伪造，保持空态与诚实说明）。
+  onMount(() => {
+    if (!hasTauriRuntime()) return;
+    void refreshSecurityStatus().catch(() => {});
+  });
+
+  // 进入第 4 步时再取一次，确保展示的是可达的最新后端状态。
+  $effect(() => {
+    if (step === 4 && hasTauriRuntime()) {
+      void refreshSecurityStatus().catch(() => {});
+    }
+  });
+
+  type SecRow = { label: string; value: string; tone: "ok" | "warn" | "err" };
+
+  /** 据实映射 vaultStore.securityStatus；无数据时不输出任何「已完成」断言。 */
+  const securityRows = $derived.by<SecRow[]>(() => {
+    const s = vaultStore.securityStatus;
+    const zh = appState.lang === "zh";
+    if (!s) {
+      return [{
+        label: zh ? "后端安全状态" : "Security status",
+        value: hasTauriRuntime()
+          ? (zh ? "未取得 · 解锁后重试" : "unavailable · unlock and retry")
+          : (zh ? "预览模式 · 非持久化" : "preview mode · non-persistent"),
+        tone: "warn",
+      }];
+    }
+    return [
+      {
+        label: "SQLCipher",
+        value: `${s.hot_store} · WAL ${s.sqlcipher_wal ? "on" : "off"} · ${s.cipher_integrity ? "integrity ok" : "integrity unchecked"}`,
+        tone: s.sqlcipher_wal ? "ok" : "warn",
+      },
+      {
+        label: zh ? "开发/锁定态" : "Dev / locked",
+        value: `dev_mode=${s.dev_mode} · locked=${s.locked}`,
+        tone: !s.dev_mode && !s.locked ? "ok" : "warn",
+      },
+      {
+        label: "OUTBOUND",
+        value: `${s.outbound_connections} · ${s.network_policy}`,
+        tone: s.outbound_connections === 0 ? "ok" : "err",
+      },
+      {
+        label: zh ? "主口令信封" : "Key envelope",
+        value: `${s.envelope_status} · ${zh ? "Phase 1B 启用" : "enabled in Phase 1B"}`,
+        tone: s.envelope_status === "unlocked" ? "ok" : "warn",
+      },
+    ];
+  });
 
   // ── 导航 ──────────────────────────────────────────────────
   function next() {
@@ -283,29 +337,21 @@
           <p class="cs-lead">{t("cold_trust_desc")}</p>
 
           <div class="trust-hero">
-            <div class="trust-zero f-mono">0</div>
+            <div class="trust-zero f-mono">{vaultStore.securityStatus ? String(vaultStore.securityStatus.outbound_connections) : "—"}</div>
             <div class="trust-zero-copy">
               <b>{t("cold_trust_conn")}</b>
-              <span class="f-mono">NETSTAT · ESTABLISHED = 0</span>
+              <span class="f-mono">OUTBOUND · CONNECTIONS = {vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}</span>
             </div>
           </div>
 
           <div class="trust-rows">
-            <div class="trust-row">
-              <span class="dot-ok"></span>
-              <span>{t("cold_trust_db")}</span>
-              <b class="f-mono">{t("cold_trust_ready")} · vault.db</b>
-            </div>
-            <div class="trust-row">
-              <span class="dot-ok"></span>
-              <span>{t("cold_trust_key")}</span>
-              <b class="f-mono">{t("cold_trust_forged")} · 64 MiB</b>
-            </div>
-            <div class="trust-row">
-              <span class="dot-ok"></span>
-              <span>Ollama / BYOK</span>
-              <b class="f-mono">disabled · user-initiated</b>
-            </div>
+            {#each securityRows as row (row.label)}
+              <div class="trust-row">
+                <span class={row.tone === "ok" ? "dot-ok" : row.tone === "err" ? "dot-err" : "dot-warn"}></span>
+                <span>{row.label}</span>
+                <b class="f-mono">{row.value}</b>
+              </div>
+            {/each}
           </div>
 
           <div class="airgap-sample">
@@ -316,7 +362,7 @@
                   <path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3Z" stroke="currentColor" stroke-width="1.7"/>
                 </svg>
               </span>
-              <span class="f-mono">LOCAL · 0 EGRESS</span>
+              <span class="f-mono">LOCAL · EGRESS = {vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}</span>
               <span>password / PAN / CVV / OTP hard-blocked</span>
             </div>
           </div>
@@ -574,7 +620,7 @@
   .trust-zero-copy span { font-size: 8.5px; color: var(--t-4); letter-spacing: 0.06em; }
   .trust-rows { margin-top: 10px; max-width: 620px; border-top: 1px solid var(--l-1); }
   .trust-row { display: flex; align-items: center; gap: 7px; min-height: 28px; border-bottom: 1px solid var(--l-1); font-size: 11px; color: var(--t-2); }
-  .trust-row b { margin-left: auto; font-size: 9.5px; font-weight: 400; color: var(--t-4); }
+  .trust-row b { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--t-4); max-width: 64%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .airgap-sample { margin-top: 14px; max-width: 620px; }
   .ag-sample-label { font-size: 8.5px; color: var(--t-4); letter-spacing: 0.08em; margin-bottom: 4px; }
   .ag-sample {

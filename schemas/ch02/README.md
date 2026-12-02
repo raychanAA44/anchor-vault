@@ -61,7 +61,10 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 5. **主键由后端签发**：前端不得自行生成 `EntityId`；所有自动/外部写入必须经 `staging_proposals` 人工确认。
 6. **风险传导只写权重**：`risk_propagation` 的源实体状态必须是 `banned` / `risk_hold`。
 7. **暂存提案并发锁与审计约束**：
-   - `staging_proposals` 携带 `expected_target_revision`（`update` / `merge` / `archive` 且指定 `target_entity_id` 时 SQL 与 Schema 强制非空），`ResolveStagingRequest` 传入 `selection` 与 `expected_target_revision`，防止审批期间目标实体被并发改写后静默覆盖；
+   - `staging_proposals` 携带 `expected_target_revision`（`update` / `merge` / `archive` 且指定 `target_entity_id` 时 SQL 与 Schema 强制非空），`StagingEdgeItem` 同样可携带 `expected_target_revision`；非 `create` 边项在入闸时若未提供锚点，后端自动捕获当前 `edge_rev_{version}`，审批时与数据库版本严格比对；
+   - 实体与边版本号取 `entities.version` / `edges.version`（`rev_{version}` / `edge_rev_{version}`），写路径 SQL 原子递增 `version = version + 1`，彻底禁止用同毫秒 `updated_at` 推导版本；
+   - `ResolveStagingRequest` 传入 `selection` 与 `expected_target_revision`，`BEGIN IMMEDIATE` 事务起点一次性校验全部所选对象版本，防止审批期间目标被并发改写后静默覆盖；`Reject` 允许驳回过期提案且不受版本校验阻断；
+   - 部分批准时仅推进“目标相同且原锚点等于本批 `pre_rev`”的残余项至 `post_rev`，不触碰未应用目标或锚点已失配的残项；每批审批（含驳回）同事务写入 `staging_resolution_logs`（`applied_entity_ids_json` / `applied_edge_ids_json` / `resolved_by` / `resolved_at` / `note`）；
    - SQL 级硬约束保证 `payload_json` / `diff_summary_json` 非空且为合法 JSON 对象（`json_valid` + `json_type = 'object'`），且 `pending` 态 `resolved_at`/`resolved_by` 必为空、`approved`/`rejected` 态必双非空；
    - 支持部分批准（`ResolveStagingResponse.remaining_items > 0` 时保留残余待审项并维持 `pending` 状态，待全部项审批完毕才置 `approved` 并清零 `remaining_items`）。
 
@@ -76,6 +79,8 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 - `schema_version = 1`：`src-tauri/src/core/storage/migrations/0001_ch02.sql`（7 张 CH-02 基础真相域表，已冻结不可改）。
 - `schema_version = 2`：`src-tauri/src/core/storage/migrations/0002_staging.sql` 增量引入
   独立暂存闸表 `staging_proposals`（含 3 条索引与 JSON/审计/版本锚点硬约束）、`usage_events.kind` 语义列与 `usage_event_kinds` 元数据表（11 行种子）。
+- `schema_version = 3`：`src-tauri/src/core/storage/migrations/0003_monotonic_version_audit.sql` 增量引入
+  `entities.version` / `edges.version` 严格单调版本列与 `staging_resolution_logs` 审批审计表；`0001` / `0002` 保持冻结只读。
   `sqlcipher/migrations.rs` 先获取 `BEGIN IMMEDIATE` SQLite 写锁再读取 `_meta.schema_version`，所有待执行迁移的 DDL 与版本写入在单事务内原子提交，任一失败整体回滚。
 - 任何字段增删必须先改本目录，再改 Rust 镜像与 SQL 迁移；禁止跨端私自加字段。
 
@@ -87,7 +92,7 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 2. 校验 Rust 样例序列化结果 100% 通过对应 Schema（含 `staging_proposals.schema.json`、`usage_events.schema.json` 与明文密料拒绝反例）；
 3. 校验 7 张 CH-02 基础真相域表 + `staging_proposals` / `usage_event_kinds` 关键列与 CHECK 约束在 SQL 迁移中存在；
 4. 校验 `entity_type` 与 `attributes.kind` 一致；
-5. 真实打开加密 SQLCipher 执行带数据 `v1 → v2` 升级、重开幂等跳过、双连接并发竞争初始化与失败事务原子回滚；
+5. 真实打开加密 SQLCipher 执行带数据 `v1 → 最新版本` 升级、重开幂等跳过、双连接并发竞争初始化与失败事务原子回滚；
 6. 校验 P1A + P1B 全量线协议 JSON 样例与脱敏 `Debug` / `ZeroizeOnDrop` / 统一错误码规则。
 
 前端仅消费 IPC DTO，不直接读取本目录之外的数据库文件。

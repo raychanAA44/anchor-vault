@@ -20,7 +20,13 @@
     revealSecret,
     refreshOverview,
     refreshGraphProjection,
+    loadMoreStagingProposals,
   } from "../stores/vaultStore.svelte";
+  import type {
+    ResolveStagingResponse,
+    StagingEdgeItem,
+    StagingEntityItem,
+  } from "../types";
   import { t } from "../i18n";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -31,7 +37,7 @@
     | "TOOL_EXEC"
     | "SYNTHESIS"
     | "ARTIFACT_READY"
-    | "COMMITTED"
+    | "ARTIFACT_PREVIEW"
     | "UNDO";
 
   interface TraceLine {
@@ -79,7 +85,7 @@
 
   const fsmStates: Fsm[] = [
     "IDLE", "INTENT_PARSE", "AIRGAP_GATE", "TOOL_EXEC",
-    "SYNTHESIS", "ARTIFACT_READY", "COMMITTED",
+    "SYNTHESIS", "ARTIFACT_READY", "ARTIFACT_PREVIEW",
   ];
 
   function clearTimers() {
@@ -240,18 +246,26 @@
 
   function injectArtifact() {
     if (!artifact) return;
+    // 仅预览：Phase 1 未接入任何写入通道，产物绝不标记为已入库。
     injected = true;
-    smState = "COMMITTED";
-    trace = [...trace, { no: "06", code: "COMMIT", label: t("tr_committed"), detail: "preview only · staging required", ms: "0.1s", state: "done" }];
+    smState = "ARTIFACT_PREVIEW";
+    trace = [...trace, {
+      no: "06",
+      code: "PREVIEW",
+      label: appState.lang === "zh" ? "仅预览 · 未入库" : "Preview only · not persisted",
+      detail: "preview only · staging approval required",
+      ms: "0.1s",
+      state: "done",
+    }];
     traceCollapsed = false;
-    showToast(t("cmd_injected"));
+    showToast(appState.lang === "zh" ? "已生成注入预览 · 需经暂存审批入库" : "Preview generated · staging approval required");
   }
 
   function undoInjection() {
     if (!injected) return;
     injected = false;
-    smState = "UNDO";
-    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "restored pre-injection snapshot", ms: "0.1s", state: "done" }];
+    smState = "ARTIFACT_READY";
+    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "preview withdrawn · nothing was written", ms: "0.1s", state: "done" }];
     showToast(t("cmd_undone"));
   }
 
@@ -397,6 +411,91 @@
   let selectedEntityItems = $state<Record<string, string[]>>({});
   let selectedEdgeItems = $state<Record<string, string[]>>({});
   let stagingError = $state<string | null>(null);
+  let stagingLoadingMore = $state(false);
+
+  /** 取真实 IpcError.message（禁止用笼统「失败」掩盖后端原因）。 */
+  function errText(raw: unknown): string {
+    if (raw && typeof raw === "object") {
+      const code = "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      const msg = "message" in raw ? String((raw as { message?: unknown }).message ?? "").trim() : "";
+      if (msg) return code ? `${msg} · ${code}` : msg;
+    }
+    if (typeof raw === "string" && raw.trim()) return raw.trim();
+    if (raw instanceof Error) return raw.message;
+    return appState.lang === "zh" ? "未知错误" : "Unknown error";
+  }
+
+  /** 勾选项仅保留仍存在于残余提案中的条目；已应用项一律剔除。 */
+  function resetSelectionToRemaining(id: string, res: ResolveStagingResponse) {
+    if (res.remaining_items <= 0) {
+      selectedEntityItems[id] = [];
+      selectedEdgeItems[id] = [];
+      return;
+    }
+    const keepEntity = new Set((res.proposal.payload.entity_items ?? []).map((x) => x.item_id));
+    const keepEdge = new Set((res.proposal.payload.edge_items ?? []).map((x) => x.item_id));
+    selectedEntityItems[id] = (selectedEntityItems[id] ?? []).filter((x) => keepEntity.has(x));
+    selectedEdgeItems[id] = (selectedEdgeItems[id] ?? []).filter((x) => keepEdge.has(x));
+  }
+
+  function clearSelection(id: string) {
+    selectedEntityItems[id] = [];
+    selectedEdgeItems[id] = [];
+  }
+
+  /** 子项真实差异：字段补丁 / 冷块指针 / 元数据变更摘要（小字 mono 逐条展示）。 */
+  function entityDiffLines(it: StagingEntityItem): string[] {
+    const out: string[] = [`type=${it.entity_type}`];
+    if (it.action !== "create") out.push(`target=${it.target_entity_id ?? "—"}`);
+    if (it.display_name) out.push(`display_name=${it.display_name}`);
+    if (it.region_code) out.push(`region_code=${it.region_code}`);
+    if (it.status) out.push(`status=${it.status}`);
+    if (it.group_ids && it.group_ids.length > 0) out.push(`groups=${it.group_ids.join(",")}`);
+    if (it.tags && it.tags.length > 0) out.push(`tags=${it.tags.join(",")}`);
+    if (it.attributes) {
+      const keys = Object.keys(it.attributes as unknown as Record<string, unknown>);
+      if (keys.length > 0) out.push(`attributes=${keys.join(",")}`);
+    }
+    for (const fp of it.field_patches ?? []) {
+      const val = fp.op === "set" && fp.value !== undefined ? `=${String(fp.value)}` : "";
+      out.push(`${fp.field_path} ${fp.op}${val}`);
+    }
+    for (const cb of it.cold_blob_refs ?? []) {
+      const ref = cb.cold_blob_ref
+        ? `blob:${cb.cold_blob_ref.blob_id} · ${cb.cold_blob_ref.byte_len}B`
+        : cb.secret_ref
+          ? `secret:${cb.secret_ref.cold_blob_id}`
+          : "—";
+      out.push(`${cb.pointer_field} → ${ref}`);
+    }
+    return out;
+  }
+
+  function edgeDiffLines(it: StagingEdgeItem): string[] {
+    const out: string[] = [
+      `from=${it.from_entity_id} → to=${it.to_entity_id}`,
+      `target_edge_id=${it.target_edge_id ?? "—"}`,
+    ];
+    if (it.group_id) out.push(`group=${it.group_id}`);
+    if (it.metadata) {
+      const keys = Object.keys(it.metadata as unknown as Record<string, unknown>);
+      if (keys.length > 0) out.push(`metadata=${keys.join(",")}`);
+    }
+    return out;
+  }
+
+  async function loadMoreProposals() {
+    if (stagingLoadingMore || !vaultStore.stagingNextCursor) return;
+    stagingLoadingMore = true;
+    stagingError = null;
+    try {
+      await loadMoreStagingProposals();
+    } catch (raw) {
+      stagingError = errText(raw);
+    } finally {
+      stagingLoadingMore = false;
+    }
+  }
 
   async function reloadStaging() {
     stagingError = null;
@@ -406,9 +505,7 @@
     try {
       await listStagingProposals({});
     } catch (raw) {
-      stagingError = raw && typeof raw === "object" && "message" in raw
-        ? String((raw as { message?: unknown }).message ?? "")
-        : String(raw ?? "");
+      stagingError = errText(raw);
     }
   }
 
@@ -438,24 +535,31 @@
         action: "approve",
         expected_target_revision: p?.expected_target_revision,
       });
+      clearSelection(id);
       showToast(t("mcp_approved"));
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
-      const msg = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
-      if (msg === "conflict" || msg === "version_conflict") {
-        showToast(appState.lang === "zh" ? "版本过期冲突 · 请刷新后重试" : "Version conflict · refresh and retry");
+      const code = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      if (code === "conflict" || code === "version_conflict") {
+        showToast(appState.lang === "zh" ? `版本过期冲突 · 请刷新后重试 · ${errText(raw)}` : `Version conflict · refresh and retry · ${errText(raw)}`);
         await reloadStaging();
       } else {
-        showToast(appState.lang === "zh" ? "放行失败" : "Approve failed");
+        showToast(appState.lang === "zh" ? `放行失败 · ${errText(raw)}` : `Approve failed · ${errText(raw)}`);
       }
     }
   }
   async function approvePartial(id: string) {
     const p = proposals.find((x) => x.id === id);
+    const entitySel = selectedEntityItems[id] ?? [];
+    const edgeSel = selectedEdgeItems[id] ?? [];
+    if (entitySel.length === 0 && edgeSel.length === 0) {
+      showToast(appState.lang === "zh" ? "请先勾选要批准的条目" : "Select at least one item to approve");
+      return;
+    }
     try {
       const sel = {
-        entity_item_ids: selectedEntityItems[id] && selectedEntityItems[id].length > 0 ? selectedEntityItems[id] : undefined,
-        edge_item_ids: selectedEdgeItems[id] && selectedEdgeItems[id].length > 0 ? selectedEdgeItems[id] : undefined,
+        entity_item_ids: entitySel.length > 0 ? [...entitySel] : undefined,
+        edge_item_ids: edgeSel.length > 0 ? [...edgeSel] : undefined,
       };
       const res = await resolveStagingProposal({
         proposal_id: id,
@@ -463,15 +567,21 @@
         selection: sel,
         expected_target_revision: p?.expected_target_revision,
       });
-      showToast(`${t("mcp_approved")} · ${appState.lang === "zh" ? "剩余" : "remaining"} ${res.remaining_items}`);
+      // 依据后端残余 payload 重置勾选：已应用条目绝不保留。
+      resetSelectionToRemaining(id, res);
+      showToast(
+        res.remaining_items > 0
+          ? `${t("mcp_approved")} · ${appState.lang === "zh" ? "剩余" : "remaining"} ${res.remaining_items}`
+          : t("mcp_approved"),
+      );
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
-      const msg = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
-      if (msg === "conflict" || msg === "version_conflict") {
-        showToast(appState.lang === "zh" ? "版本过期冲突 · 请刷新后重试" : "Version conflict · refresh and retry");
+      const code = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      if (code === "conflict" || code === "version_conflict") {
+        showToast(appState.lang === "zh" ? `版本过期冲突 · 请刷新后重试 · ${errText(raw)}` : `Version conflict · refresh and retry · ${errText(raw)}`);
         await reloadStaging();
       } else {
-        showToast(appState.lang === "zh" ? "部分批准失败" : "Partial approve failed");
+        showToast(appState.lang === "zh" ? `部分批准失败 · ${errText(raw)}` : `Partial approve failed · ${errText(raw)}`);
       }
     }
   }
@@ -483,23 +593,47 @@
         action: "reject",
         expected_target_revision: p?.expected_target_revision,
       });
+      clearSelection(id);
       showToast(t("mcp_rejected"));
-    } catch {
-      showToast(appState.lang === "zh" ? "拒绝失败" : "Reject failed");
+    } catch (raw) {
+      showToast(appState.lang === "zh" ? `拒绝失败 · ${errText(raw)}` : `Reject failed · ${errText(raw)}`);
     }
   }
   async function approveAll() {
-    for (const p of proposals.filter((x) => x.status === "pending")) {
+    const pending = proposals.filter((x) => x.status === "pending");
+    if (pending.length === 0) {
+      showToast(appState.lang === "zh" ? "当前无待审提案" : "No pending proposals");
+      return;
+    }
+    let ok = 0;
+    let failed = 0;
+    let firstError = "";
+    for (const p of pending) {
       try {
         await resolveStagingProposal({
           proposal_id: p.id,
           action: "approve",
           expected_target_revision: p.expected_target_revision,
         });
-      } catch { /* 逐条尽力，冲突条目保留 */ }
+        ok += 1;
+        clearSelection(p.id);
+      } catch (raw) {
+        failed += 1;
+        if (!firstError) firstError = errText(raw);
+      }
     }
     await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
-    showToast(t("mcp_approved"));
+    if (failed === 0) {
+      showToast(appState.lang === "zh" ? `已批准 ${ok} 条提案` : `Approved ${ok} proposal(s)`);
+    } else if (ok > 0) {
+      showToast(appState.lang === "zh"
+        ? `部分成功 · 成功 ${ok} / 失败 ${failed} · ${firstError}`
+        : `Partial · ${ok} ok / ${failed} failed · ${firstError}`);
+    } else {
+      showToast(appState.lang === "zh"
+        ? `全部失败 · ${failed} 条 · ${firstError}`
+        : `All failed · ${failed} · ${firstError}`);
+    }
   }
 
   // ---- 高度拖拽 ----
@@ -723,7 +857,7 @@
           {#if artifact}
             <div class="artifact-head">
               <span class="art-title f-mono">{artifact.title}</span>
-              <span class="tag" class:tag-ok={injected}>{injected ? "COMMITTED" : "READY"}</span>
+              <span class="tag" class:tag-ok={!injected} class:tag-w={injected}>{injected ? "PREVIEW" : "READY"}</span>
             </div>
             <div class="art-body">
               {#each artifact.rows as row (row.k)}
@@ -741,7 +875,11 @@
                 <button class="btn btn-xs btn-gold" onclick={injectArtifact}>{t("cmd_inject")}</button>
               {/if}
               <button class="btn btn-xs" onclick={copyArtifact}>{t("cmd_copy")}</button>
-              <span class="art-hint f-mono">{t("cmd_artifact_note")}</span>
+              {#if injected}
+                <span class="art-hint f-mono">{appState.lang === "zh" ? "仅预览 · 需经暂存审批入库" : "Preview only · requires staging approval"}</span>
+              {:else}
+                <span class="art-hint f-mono">{t("cmd_artifact_note")}</span>
+              {/if}
             </div>
           {:else}
             <div class="artifact-empty">
@@ -817,10 +955,11 @@
         <aside class="mcp-left">
           <div class="mcp-sec-title f-mono">{t("mcp_pipe")}</div>
           <div class="pipe-box">
-            <span class="dot-ok"></span>
+            <span class="dot-warn"></span>
             <span class="pipe-path f-mono">{pipePath}</span>
-            <span class="tag tag-ok">{t("mcp_listening")}</span>
+            <span class="tag tag-w">{appState.lang === "zh" ? "未启用 · Phase 4 接入" : "Disabled · Phase 4"}</span>
           </div>
+          <div class="mcp-note">{appState.lang === "zh" ? "外部 MCP Server 未接入：无监听套接字、无外部客户端。" : "External MCP server not wired: no listening socket, no external client."}</div>
           <div class="mcp-note">{t("mcp_pending_hint")}</div>
 
           <div class="mcp-sec-title f-mono">{t("mcp_clients")}</div>
@@ -832,7 +971,7 @@
           <div class="mcp-audit f-mono">
             <div class="ma-row">
               <span class="ma-actor">{appState.lang === "zh" ? "本地待审队列" : "local queue"}</span>
-              <span class="ma-res">{proposals.filter((x) => x.status === "pending").length} pending</span>
+              <span class="ma-res">{vaultStore.stagingTotal} pending · loaded {proposals.length}</span>
             </div>
             {#if stagingError}
               <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
@@ -845,6 +984,9 @@
             <div>
               <span class="mp-title">{t("mcp_proposals")}</span>
               <span class="mp-sub">{t("mcp_write_gate")}</span>
+              <span class="mp-sub f-mono">
+                loaded {proposals.length} / total {vaultStore.stagingTotal}
+              </span>
             </div>
             {#if proposals.filter((x) => x.status === "pending").length > 0}
               <button class="btn btn-xs btn-gold" onclick={() => { void approveAll(); }}>{t("mcp_approve_all")}</button>
@@ -871,26 +1013,36 @@
                 {#if (p.payload.entity_items ?? []).length > 0}
                   <div class="prop-items">
                     {#each p.payload.entity_items ?? [] as it (it.item_id)}
-                      <label class="prop-item">
-                        <input type="checkbox"
-                          checked={(selectedEntityItems[p.id] ?? []).includes(it.item_id)}
-                          onchange={() => toggleItem(selectedEntityItems, p.id, it.item_id)} />
-                        <span class="f-mono">{it.action}</span>
-                        <span>{it.display_name ?? it.target_entity_id ?? it.item_id}</span>
-                      </label>
+                      <div class="prop-item">
+                        <label class="prop-item-main">
+                          <input type="checkbox"
+                            checked={(selectedEntityItems[p.id] ?? []).includes(it.item_id)}
+                            onchange={() => toggleItem(selectedEntityItems, p.id, it.item_id)} />
+                          <span class="f-mono">{it.action}</span>
+                          <span>{it.display_name ?? it.target_entity_id ?? it.item_id}</span>
+                        </label>
+                        {#each entityDiffLines(it) as line}
+                          <span class="pd-line f-mono">{line}</span>
+                        {/each}
+                      </div>
                     {/each}
                   </div>
                 {/if}
                 {#if (p.payload.edge_items ?? []).length > 0}
                   <div class="prop-items">
                     {#each p.payload.edge_items ?? [] as it (it.item_id)}
-                      <label class="prop-item">
-                        <input type="checkbox"
-                          checked={(selectedEdgeItems[p.id] ?? []).includes(it.item_id)}
-                          onchange={() => toggleItem(selectedEdgeItems, p.id, it.item_id)} />
-                        <span class="f-mono">{it.action} · {it.relation}</span>
-                        <span class="f-mono">{it.from_entity_id} → {it.to_entity_id}</span>
-                      </label>
+                      <div class="prop-item">
+                        <label class="prop-item-main">
+                          <input type="checkbox"
+                            checked={(selectedEdgeItems[p.id] ?? []).includes(it.item_id)}
+                            onchange={() => toggleItem(selectedEdgeItems, p.id, it.item_id)} />
+                          <span class="f-mono">{it.action} · {it.relation}</span>
+                          <span class="f-mono">{it.target_edge_id ?? it.item_id}</span>
+                        </label>
+                        {#each edgeDiffLines(it) as line}
+                          <span class="pd-line f-mono">{line}</span>
+                        {/each}
+                      </div>
                     {/each}
                   </div>
                 {/if}
@@ -901,6 +1053,15 @@
                 </div>
               </article>
             {/each}
+            {#if vaultStore.stagingNextCursor}
+              <button class="btn btn-xs prop-more" onclick={() => { void loadMoreProposals(); }} disabled={stagingLoadingMore}>
+                {stagingLoadingMore
+                  ? (appState.lang === "zh" ? "加载中…" : "Loading…")
+                  : (appState.lang === "zh"
+                    ? `加载更多待审提案 · 剩余 ${Math.max(vaultStore.stagingTotal - proposals.length, 0)}`
+                    : `Load more · ${Math.max(vaultStore.stagingTotal - proposals.length, 0)} remaining`)}
+              </button>
+            {/if}
           {/if}
         </section>
       </div>
@@ -1221,7 +1382,13 @@
   .prop-title { font-size: 11.5px; color: var(--t-2); margin-top: 3px; }
   .prop-desc { font-size: 10px; color: var(--t-4); line-height: 1.45; margin: 2px 0 5px; }
   .prop-actions { display: flex; gap: 6px; margin-top: 5px; }
-  .prop-items { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
-  .prop-item { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--t-2); cursor: pointer; }
+  .prop-items { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+  .prop-item { display: flex; flex-direction: column; align-items: stretch; gap: 1px; font-size: 11px; color: var(--t-2); }
+  .prop-item-main { display: flex; align-items: center; gap: 6px; cursor: pointer; }
   .prop-item input { accent-color: var(--gold); }
+  .pd-line {
+    display: block; padding-left: 20px; font-size: 11px; line-height: 1.5; color: var(--t-4);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .prop-more { align-self: flex-start; margin: 8px 0 2px; }
 </style>

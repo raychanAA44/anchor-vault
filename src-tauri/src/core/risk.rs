@@ -386,7 +386,10 @@ fn load_memberships(conn: &Connection) -> Result<HashMap<String, Vec<String>>, I
 }
 
 fn load_world(db: &SqlCipherDb) -> Result<RiskWorld, IpcError> {
-    let conn = db.conn();
+    load_world_in_conn(db.conn())
+}
+
+fn load_world_in_conn(conn: &Connection) -> Result<RiskWorld, IpcError> {
     let memberships = load_memberships(conn)?;
 
     let mut entities = Vec::new();
@@ -1072,9 +1075,9 @@ pub fn compute_risk_propagation(
     } else {
         Vec::new()
     };
-    let tier = if target_is_risk_relevant {
+    let tier = if target_is_risk_relevant || cross_group_conflict {
         RiskSeverityTier::Err
-    } else if cross_group_conflict || !implicit_ids.is_empty() {
+    } else if !implicit_ids.is_empty() {
         RiskSeverityTier::Warn
     } else {
         RiskSeverityTier::Ok
@@ -1097,12 +1100,37 @@ pub fn preflight_score(
     index: &AdjacencyIndex,
     request: &PreflightScoreRequest,
 ) -> Result<PreflightScoreResponse, IpcError> {
+    let world = load_world(db)?;
+    preflight_score_with_world(&world, request, |entity_id| {
+        index.edge_ids(entity_id).len() as u32
+    })
+}
+
+/// 事务内共享预检入口：复用同一套 `risk.rs` 规则，避免事务内外 TOCTOU。
+pub fn preflight_score_in_conn(
+    conn: &Connection,
+    request: &PreflightScoreRequest,
+) -> Result<PreflightScoreResponse, IpcError> {
+    let world = load_world_in_conn(conn)?;
+    preflight_score_with_world(&world, request, |entity_id| {
+        world
+            .edges
+            .iter()
+            .filter(|edge| edge.from_entity_id == entity_id || edge.to_entity_id == entity_id)
+            .count() as u32
+    })
+}
+
+fn preflight_score_with_world(
+    world: &RiskWorld,
+    request: &PreflightScoreRequest,
+    degree_of: impl Fn(&str) -> u32,
+) -> Result<PreflightScoreResponse, IpcError> {
     let target_platform = request.target_platform_name.trim();
     if target_platform.is_empty() {
         return Err(IpcError::invalid_argument("target_platform_name 不得为空"));
     }
-    let world = load_world(db)?;
-    let propagation = propagate(&world);
+    let propagation = propagate(world);
     let request_keys = extra_request_keys(request);
 
     let mut seen = HashSet::new();
@@ -1123,12 +1151,13 @@ pub fn preflight_score(
     }
 
     let mut candidates = Vec::new();
+    let mut cross_blocked = Vec::new();
     for entity_id in &candidate_ids {
         let entity = world
             .by_id
             .get(entity_id)
             .ok_or_else(|| IpcError::invalid_argument(format!("候选实体不存在: {entity_id}")))?;
-        let duplicate = platform_duplicate(&world, entity_id, target_platform);
+        let duplicate = platform_duplicate(world, entity_id, target_platform);
         let tainted = source_status(&entity.status).is_some()
             || propagation.taints.contains_key(entity_id);
         let cross_conflict = match &request.group_id {
@@ -1150,8 +1179,8 @@ pub fn preflight_score(
         {
             implicit = true;
         }
-        let density = high_risk_density(&world, entity_id);
-        let degree = index.edge_ids(entity_id).len() as u32;
+        let density = high_risk_density(world, entity_id);
+        let degree = degree_of(entity_id);
 
         let flag = |value: bool| if value { 1 } else { 0 };
         let score = (100 * flag(duplicate)
@@ -1171,6 +1200,9 @@ pub fn preflight_score(
         }
         if cross_conflict {
             reasons.push("与目标分组存在隔离分组冲突".to_string());
+            cross_blocked.push(format!(
+                "候选实体 {entity_id} 与目标分组存在跨隔离组硬冲突"
+            ));
         }
         if implicit {
             reasons.push(format!("存在 {} 条跨组隐性关联", implicit_ids.len()));
@@ -1185,7 +1217,11 @@ pub fn preflight_score(
         candidates.push(PreflightCandidateScore {
             entity_id: entity_id.clone(),
             entity_type: entity.entity_type.clone(),
-            tier: score_tier(score),
+            tier: if cross_conflict {
+                RiskSeverityTier::Err
+            } else {
+                score_tier(score)
+            },
             score,
             linked_count: degree as u64,
             cross_group_conflict: cross_conflict,
@@ -1200,6 +1236,9 @@ pub fn preflight_score(
     });
 
     let mut blocked_reasons = BTreeSet::new();
+    for reason in cross_blocked {
+        blocked_reasons.insert(reason);
+    }
     let mut warnings = BTreeSet::new();
     if !request_keys.is_empty() {
         for other in &world.entities {
@@ -2045,7 +2084,7 @@ mod tests {
             .iter()
             .find(|item| item.entity_id == "ent_cross")
             .unwrap();
-        assert_eq!(cross.tier, RiskSeverityTier::Warn);
+        assert_eq!(cross.tier, RiskSeverityTier::Err);
         assert!(cross.cross_group_conflict);
         assert!(cross.score >= 65, "跨组 45 + 隐性 20 必须计入");
         assert!(cross.reasons.iter().any(|reason| reason.contains("隐性关联")));

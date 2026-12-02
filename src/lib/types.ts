@@ -1254,6 +1254,7 @@ export interface StagingEdgeItem {
   item_id: string;
   action: StagingAction;
   target_edge_id?: string;
+  expected_target_revision?: string;
   from_entity_id: string;
   to_entity_id: string;
   relation: EdgeRelation;

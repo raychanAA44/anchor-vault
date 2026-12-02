@@ -920,6 +920,7 @@ fn staging_proposals_match_schema() {
                 item_id: "item_edge_001".to_string(),
                 action: StagingAction::Create,
                 target_edge_id: None,
+                expected_target_revision: None,
                 from_entity_id: "ent_email_primary".to_string(),
                 to_entity_id: "ent_platform_acme".to_string(),
                 relation: EdgeRelation::RegisteredWith,
@@ -1488,11 +1489,15 @@ fn wire_protocol_samples_match_p1a_p1b_contract() {
 }
 
 #[test]
-fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
+fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
     const SQL_0002: &str = include_str!("storage/migrations/0002_staging.sql");
+    const SQL_0003: &str = include_str!("storage/migrations/0003_monotonic_version_audit.sql");
     assert!(SQL_0002.contains("CREATE TABLE staging_proposals"));
     assert!(SQL_0002.contains("CREATE TABLE usage_event_kinds"));
     assert!(SQL_0002.contains("ALTER TABLE usage_events ADD COLUMN kind"));
+    assert!(SQL_0003.contains("ALTER TABLE entities ADD COLUMN version"));
+    assert!(SQL_0003.contains("ALTER TABLE edges ADD COLUMN version"));
+    assert!(SQL_0003.contains("CREATE TABLE staging_resolution_logs"));
     for kind in [
         "usage",
         "copy",
@@ -1511,7 +1516,7 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 2);
+    assert_eq!(LATEST_SCHEMA_VERSION, 3);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -1530,7 +1535,7 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "2"
+            "3"
         );
         assert_eq!(
             db.query_i64(
@@ -1549,6 +1554,27 @@ fn staging_migration_v2_applies_on_encrypted_sqlcipher() {
         assert_eq!(
             db.query_i64("SELECT COUNT(*) FROM usage_event_kinds;").unwrap(),
             11
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'staging_resolution_logs';",
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM pragma_table_info('entities') WHERE name = 'version';",
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM pragma_table_info('edges') WHERE name = 'version';",
+            )
+            .unwrap(),
+            1
         );
 
         db.execute_batch(

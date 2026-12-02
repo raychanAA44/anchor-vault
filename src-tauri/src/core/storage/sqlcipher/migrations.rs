@@ -8,10 +8,12 @@
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
+const MIGRATION_0003_MONOTONIC_VERSION_AUDIT: &str =
+    include_str!("../migrations/0003_monotonic_version_audit.sql");
 
 struct Migration {
     version: i64,
@@ -26,6 +28,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: MIGRATION_0002_STAGING,
+    },
+    Migration {
+        version: 3,
+        sql: MIGRATION_0003_MONOTONIC_VERSION_AUDIT,
     },
 ];
 
@@ -132,21 +138,21 @@ mod tests {
     }
 
     #[test]
-    fn populated_v1_upgrades_to_v2_and_reopen_is_idempotent() {
-        let dir = temp_dir("v1_to_v2");
+    fn populated_v1_upgrades_to_latest_and_reopen_is_idempotent() {
+        let dir = temp_dir("v1_to_latest");
         let path = dir.join("vault.db");
         let key = [21u8; KEY_LEN];
 
         seed_populated_v1_db(&path, &key);
 
-        // 从 v1 升级至 v2 并校验旧数据与默认 kind。
+        // 从 v1 升级至最新版本并校验旧数据与默认 kind。
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
             assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "2"
+                "3"
             );
             assert_eq!(
                 db.query_text("SELECT display_name FROM entities WHERE id = 'ent_v1_plat';")
@@ -170,6 +176,23 @@ mod tests {
                 .unwrap(),
                 1
             );
+            assert_eq!(
+                db.query_i64(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'staging_resolution_logs';"
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_i64("SELECT version FROM entities WHERE id = 'ent_v1_plat';")
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_i64("SELECT version FROM edges WHERE id = 'edge_v1';")
+                    .unwrap(),
+                1
+            );
         }
 
         // 重开后幂等跳过全部迁移，数据与版本保持不变。
@@ -190,6 +213,75 @@ mod tests {
                     .query_text("SELECT kind FROM usage_events WHERE id = 'use_v1_legacy';")
                     .unwrap(),
                 "usage"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populated_v2_upgrades_to_v3_with_default_versions_and_audit_table() {
+        let dir = temp_dir("v2_to_v3");
+        let path = dir.join("vault.db");
+        let key = [24u8; KEY_LEN];
+
+        {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            let v1_v2 = [
+                Migration {
+                    version: 1,
+                    sql: MIGRATION_0001_CH02,
+                },
+                Migration {
+                    version: 2,
+                    sql: MIGRATION_0002_STAGING,
+                },
+            ];
+            assert_eq!(apply_migrations(&mut db, &v1_v2).unwrap(), 2);
+            db.execute_batch(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                 VALUES ('ent_v2_mail', 'email', 'v2@example.com', 'normal', '{\"kind\":\"email\",\"address\":\"v2@example.com\"}', 1760000000000, 1760000000000); \
+                 INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                 VALUES ('ent_v2_plat', 'platform_account', 'V2 Cloud', 'normal', '{\"kind\":\"platform_account\",\"platform_name\":\"V2 Cloud\",\"service_type\":\"cloud_servers\"}', 1760000000000, 1760000000000); \
+                 INSERT INTO edges (id, from_entity_id, to_entity_id, relation, created_at) \
+                 VALUES ('edge_v2', 'ent_v2_mail', 'ent_v2_plat', 'registered_with', 1760000000000);",
+            )
+            .unwrap();
+        }
+
+        {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            assert_eq!(db.initialize().unwrap(), 3);
+            assert_eq!(
+                db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                    .unwrap(),
+                "3"
+            );
+            assert_eq!(
+                db.query_i64("SELECT version FROM entities WHERE id = 'ent_v2_plat';")
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_i64("SELECT version FROM edges WHERE id = 'edge_v2';")
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_i64(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'staging_resolution_logs';"
+                )
+                .unwrap(),
+                1
+            );
+        }
+
+        {
+            let mut reopened = SqlCipherDb::open(&path, &key).unwrap();
+            assert_eq!(reopened.initialize().unwrap(), LATEST_SCHEMA_VERSION);
+            assert_eq!(
+                reopened.query_i64("SELECT COUNT(*) FROM entities;").unwrap(),
+                2
             );
         }
 

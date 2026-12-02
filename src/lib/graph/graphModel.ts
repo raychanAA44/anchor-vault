@@ -175,7 +175,7 @@ export function projectFromBackend(resp: GraphProjectionResponse): {
   return { nodes, edges, groups };
 }
 
-/** 四类透视滤镜：返回高亮子图与逐跳涟漪深度（纯函数，输入显式）。 */
+/** 四类透视滤镜：all/taint/shadow 语义不变；conflict 为「零扩散」硬隔离（仅冲突节点 + 冲突边及其直接端点）。 */
 export function computeActiveSet(
   nodes: GraphNode[],
   edges: GraphEdge[],
@@ -190,6 +190,27 @@ export function computeActiveSet(
     for (const n of nodes) activeNodes.add(n.id);
     for (const e of edges) activeEdges.add(e.id);
     return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "all" };
+  }
+
+  if (filter === "conflict") {
+    // 冲突透视：仅保留后端标记的冲突节点与冲突边，严禁沿普通边扩散。
+    const known = new Set(nodes.map((n) => n.id));
+    for (const n of nodes) {
+      if (n.risk !== "conflict") continue;
+      roots.push(n.id);
+      depth.set(n.id, 0);
+      activeNodes.add(n.id);
+    }
+    for (const e of edges) {
+      if (e.kind !== "conflict") continue;
+      activeEdges.add(e.id);
+      for (const endpointId of [e.source, e.target]) {
+        if (activeNodes.has(endpointId) || !known.has(endpointId)) continue;
+        activeNodes.add(endpointId);
+        depth.set(endpointId, 1);
+      }
+    }
+    return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "conflict" };
   }
 
   const adj = new Map<string, GraphEdge[]>();
@@ -224,8 +245,7 @@ export function computeActiveSet(
     }
   }
   if (filter === "taint") return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "taint" };
-  if (filter === "shadow") return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "shadow" };
-  return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "conflict" };
+  return { nodes: activeNodes, edges: activeEdges, depth, roots, desc: "shadow" };
 }
 
 /** 力导向：Velocity Verlet + 分组引力井（确定性，调用方传入分组）。 */

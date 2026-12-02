@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use crate::core::entities::{
-    AddressAttributes, AssetType, CardAttributes, CardBrand, ChangeSource, Checklist,
+    AddressAttributes, AssetType, CardAttributes, CardBrand, ChangeSource, Checklist, DraftField,
     DraftStatus, EdgeRelation, EmailAttributes, EntityAttributes, FormMode, IpSnapshot, IpSource,
-    NetworkType, PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, SecretKind,
-    ServiceType, TempAsset, UsageAction, UsageContext, UsageKind,
+    NetworkType, PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, SecretKind, SecretRef,
+    ServiceType, SourceTag, TempAsset, UsageAction, UsageContext, UsageKind,
 };
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{SqlCipherDb, repo};
@@ -160,6 +160,38 @@ fn create_card(h: &Harness, name: &str, address_id: &str) -> crate::core::entiti
     )
 }
 
+fn draft_request(
+    platform: &str,
+    checklist: Checklist,
+    fields: Vec<DraftField>,
+    temp_assets: Vec<TempAsset>,
+) -> SaveRegistrationDraftRequest {
+    SaveRegistrationDraftRequest {
+        id: None,
+        title: format!("Register {platform}"),
+        target_platform_name: platform.to_string(),
+        platform_entity_id: None,
+        status: Some(DraftStatus::Ready),
+        checklist,
+        form_mode: FormMode::Full,
+        fields,
+        password_policy: None,
+        temp_assets,
+        receipt: None,
+        risk_tier: None,
+    }
+}
+
+fn password_field(reference: SecretRef) -> DraftField {
+    DraftField {
+        key: "password".to_string(),
+        value_masked: Some("••••••".to_string()),
+        value_ref: Some(reference),
+        source: SourceTag::Manual,
+        locked: None,
+    }
+}
+
 #[test]
 fn seven_truth_tables_crud_and_filters_roundtrip() {
     let h = Harness::new("crud");
@@ -245,6 +277,7 @@ fn seven_truth_tables_crud_and_filters_roundtrip() {
 
     let draft = repo::save_registration_draft(
         &h.db,
+        &h.cold,
         &SaveRegistrationDraftRequest {
             id: None,
             title: "Demo registration".to_string(),
@@ -681,6 +714,7 @@ fn card_billing_ssot_and_registration_address_snapshot_is_immutable() {
 
     let mut checklist = Checklist::empty();
     checklist.billing_address.asset_id = Some(address.id.clone());
+    checklist.billing_address.checked = true;
     checklist.email.asset_id = None;
     let email_temp = TempAsset {
         temp_id: "tmp_email".to_string(),
@@ -702,6 +736,7 @@ fn card_billing_ssot_and_registration_address_snapshot_is_immutable() {
     };
     let draft = repo::save_registration_draft(
         &h.db,
+        &h.cold,
         &SaveRegistrationDraftRequest {
             id: None,
             title: "Register Example".to_string(),
@@ -721,6 +756,7 @@ fn card_billing_ssot_and_registration_address_snapshot_is_immutable() {
 
     let committed = repo::commit_registration(
         &h.db,
+        &h.cold,
         &CommitRegistrationRequest {
             draft_id: draft.id.clone(),
             promote_temp_asset_ids: vec!["tmp_email".to_string()],
@@ -1162,4 +1198,514 @@ fn edge_neighborhood_depth_relation_rebind_and_rollback_history() {
         ),
         other => panic!("回滚后实体类型异常: {other:?}"),
     }
+}
+
+#[test]
+fn registration_draft_gate_rejects_plaintext_sensitive_fields_and_unverified_refs() {
+    let h = Harness::new("draft_gate");
+    let sealed = repo::seal_secret(
+        &h.cold,
+        &SealSecretRequest {
+            kind: SecretKind::Password,
+            plaintext: "Anchor_Plain123".to_string(),
+            hint: Some("work".to_string()),
+        },
+    )
+    .unwrap();
+
+    let plaintext_masked = draft_request(
+        "Gate",
+        Checklist::empty(),
+        vec![DraftField {
+            key: "password".to_string(),
+            value_masked: Some("Anchor_Plain123".to_string()),
+            value_ref: Some(sealed.clone()),
+            source: SourceTag::Manual,
+            locked: None,
+        }],
+        Vec::new(),
+    );
+    let err = repo::save_registration_draft(&h.db, &h.cold, &plaintext_masked).unwrap_err();
+    assert!(matches!(err, repo::RepoError::ValidationFailed(_)));
+
+    let missing_ref = draft_request(
+        "Gate",
+        Checklist::empty(),
+        vec![DraftField {
+            key: "password".to_string(),
+            value_masked: None,
+            value_ref: None,
+            source: SourceTag::Manual,
+            locked: None,
+        }],
+        Vec::new(),
+    );
+    let err = repo::save_registration_draft(&h.db, &h.cold, &missing_ref).unwrap_err();
+    assert!(matches!(err, repo::RepoError::ValidationFailed(_)));
+
+    let unverified_ref = draft_request(
+        "Gate",
+        Checklist::empty(),
+        vec![password_field(SecretRef {
+            kind: SecretKind::Password,
+            cold_blob_id: "f".repeat(64),
+            hint: None,
+        })],
+        Vec::new(),
+    );
+    let err = repo::save_registration_draft(&h.db, &h.cold, &unverified_ref).unwrap_err();
+    assert!(matches!(err, repo::RepoError::NotFound(_)));
+
+    let full_pan_temp = TempAsset {
+        temp_id: "tmp_full_pan".to_string(),
+        asset_type: AssetType::Card,
+        label: "Visa".to_string(),
+        payload_masked: Some("4242424242424242".to_string()),
+        payload_ref: None,
+        created_at: now(),
+        promoted_entity_id: None,
+    };
+    let err = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Gate", Checklist::empty(), Vec::new(), vec![full_pan_temp]),
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::ValidationFailed(_)));
+
+    let valid_card_temp = TempAsset {
+        temp_id: "tmp_last4".to_string(),
+        asset_type: AssetType::Card,
+        label: "Visa".to_string(),
+        payload_masked: Some("Visa 4242".to_string()),
+        payload_ref: None,
+        created_at: now(),
+        promoted_entity_id: None,
+    };
+    // 完整卡号 last4 必须被共用校验拒绝。
+    let err = repo::upsert_entity(
+        &h.db,
+        &h.cold,
+        &UpsertEntityRequest {
+            id: None,
+            display_name: "Bad last4".to_string(),
+            region_code: None,
+            group_ids: Vec::new(),
+            status: None,
+            tags: Vec::new(),
+            attributes: EntityAttributes::Card(CardAttributes {
+                label: None,
+                holder_identity_id: None,
+                brand: CardBrand::Visa,
+                last4: "4242424242424242".to_string(),
+                pan_ref: None,
+                expiry_month: None,
+                expiry_year: None,
+                cvv_ref: None,
+                billing_address_id: "ent_missing".to_string(),
+                bin_country: None,
+                currency: None,
+                status: None,
+                notes: None,
+            }),
+            change_source: None,
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::ValidationFailed(_)));
+
+    repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request(
+            "Gate",
+            Checklist::empty(),
+            vec![password_field(sealed)],
+            vec![valid_card_temp],
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn commit_registration_promotes_password_ref_and_only_checked_slots_create_edges() {
+    let h = Harness::new("commit_password");
+    let email = create_entity(
+        &h,
+        "reg@example.com",
+        email_attrs("reg@example.com"),
+        Vec::new(),
+    );
+    let identity = create_entity(
+        &h,
+        "Registration Identity",
+        EntityAttributes::Identity(crate::core::entities::IdentityAttributes {
+            chinese_name: None,
+            first_name: Some("Test".to_string()),
+            last_name: Some("Person".to_string()),
+            subject_type: crate::core::entities::SubjectType::NaturalPerson,
+            date_of_birth: None,
+            incorporation_date: None,
+            nationality: None,
+            primary_address_id: None,
+            documents: Vec::new(),
+            notes: None,
+        }),
+        Vec::new(),
+    );
+    let container = create_entity(
+        &h,
+        "Registration Container",
+        EntityAttributes::BrowserContainer(crate::core::entities::BrowserContainerAttributes {
+            label: "registration-container".to_string(),
+            container_kind: None,
+            profile_hint: None,
+            fingerprint_hash: None,
+            group_id: None,
+            status: None,
+            notes: None,
+        }),
+        Vec::new(),
+    );
+    let billing = create_entity(
+        &h,
+        "Registration Billing",
+        address_attrs("1 Unchecked Way", "94107"),
+        Vec::new(),
+    );
+    let plaintext = "S3cr3t-Registration-Password";
+    let sealed = repo::seal_secret(
+        &h.cold,
+        &SealSecretRequest {
+            kind: SecretKind::Password,
+            plaintext: plaintext.to_string(),
+            hint: Some("registration".to_string()),
+        },
+    )
+    .unwrap();
+
+    let mut unchecked = Checklist::empty();
+    unchecked.email.asset_id = Some(email.id.clone());
+    unchecked.email.checked = false;
+    unchecked.identity.asset_id = Some(identity.id.clone());
+    unchecked.ip_container.asset_id = Some(container.id.clone());
+    unchecked.billing_address.asset_id = Some(billing.id.clone());
+    let draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request(
+            "Unchecked Platform",
+            unchecked,
+            vec![password_field(sealed.clone())],
+            Vec::new(),
+        ),
+    )
+    .unwrap();
+    let committed = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: draft.id,
+            promote_temp_asset_ids: Vec::new(),
+            archive_remaining_temp_assets: false,
+            group_id: None,
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        committed.created_edges.is_empty(),
+        "未勾选槽位即便填了 asset_id 也绝不生成关联边"
+    );
+
+    let stored = repo::get_entity(&h.db, &committed.platform_entity.id).unwrap();
+    let stored_ref = match &stored.entity.attributes {
+        EntityAttributes::PlatformAccount(attrs) => attrs
+            .password_ref
+            .clone()
+            .expect("提交注册必须写入有效 password_ref"),
+        other => panic!("平台实体类型异常: {other:?}"),
+    };
+    assert_eq!(stored_ref.cold_blob_id, sealed.cold_blob_id);
+    match &stored.entity.attributes {
+        EntityAttributes::PlatformAccount(attrs) => {
+            assert_eq!(attrs.password_hint.as_deref(), Some("registration"));
+            assert!(
+                attrs.primary_email_id.is_none(),
+                "未勾选邮箱槽位即便传入 asset_id 也不得写入 primary_email_id"
+            );
+            assert!(
+                attrs.registration_identity_id.is_none(),
+                "未勾选身份槽位即便传入 asset_id 也不得写入 registration_identity_id"
+            );
+            assert!(
+                attrs.container_id.is_none(),
+                "未勾选容器槽位即便传入 asset_id 也不得写入 container_id"
+            );
+            assert!(
+                attrs.registration_address_snapshot.is_none(),
+                "未勾选账单地址槽位即便传入 asset_id 也不得写入 registration_address_snapshot"
+            );
+        }
+        other => panic!("平台实体类型异常: {other:?}"),
+    }
+    let revealed = repo::reveal_secret(
+        &h.db,
+        &h.cold,
+        &RevealSecretRequest {
+            cold_blob_id: stored_ref.cold_blob_id,
+            target_entity_id: Some(committed.platform_entity.id.clone()),
+            target_field: Some("attributes.password_ref".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(revealed.plaintext, plaintext);
+
+    let mut checked = Checklist::empty();
+    checked.email.asset_id = Some(email.id.clone());
+    checked.email.checked = true;
+    let draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Checked Platform", checked, Vec::new(), Vec::new()),
+    )
+    .unwrap();
+    let committed = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: draft.id,
+            promote_temp_asset_ids: Vec::new(),
+            archive_remaining_temp_assets: false,
+            group_id: None,
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap();
+    assert!(committed
+        .created_edges
+        .iter()
+        .any(|edge| edge.to_entity_id == email.id));
+    match &committed.platform_entity.attributes {
+        EntityAttributes::PlatformAccount(attrs) => assert_eq!(
+            attrs.primary_email_id.as_deref(),
+            Some(email.id.as_str()),
+            "勾选邮箱槽位必须采纳其 asset_id 写入 primary_email_id"
+        ),
+        other => panic!("平台实体类型异常: {other:?}"),
+    }
+}
+
+#[test]
+fn commit_registration_rejects_temp_asset_impersonating_existing_entity() {
+    let h = Harness::new("commit_impersonate");
+    let email = create_entity(
+        &h,
+        "existing@example.com",
+        email_attrs("existing@example.com"),
+        Vec::new(),
+    );
+    let impersonating = TempAsset {
+        temp_id: email.id.clone(),
+        asset_type: AssetType::Email,
+        label: "existing@example.com".to_string(),
+        payload_masked: Some("existing@example.com".to_string()),
+        payload_ref: None,
+        created_at: now(),
+        promoted_entity_id: None,
+    };
+    let draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Impersonate", Checklist::empty(), Vec::new(), vec![impersonating]),
+    )
+    .unwrap();
+    let err = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: draft.id,
+            promote_temp_asset_ids: vec![email.id.clone()],
+            archive_remaining_temp_assets: false,
+            group_id: None,
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::Conflict(_)));
+    assert_eq!(
+        h.db.query_i64(
+            "SELECT COUNT(*) FROM entities WHERE entity_type = 'platform_account';"
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn commit_registration_hard_rejects_cross_group_duplicate_and_banned_risk() {
+    let h = Harness::new("commit_risk");
+    create_entity(
+        &h,
+        "Acme",
+        EntityAttributes::PlatformAccount(platform_attrs("Acme")),
+        Vec::new(),
+    );
+    let baseline_platforms = h
+        .db
+        .query_i64("SELECT COUNT(*) FROM entities WHERE entity_type = 'platform_account';")
+        .unwrap();
+
+    let duplicate_draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Acme", Checklist::empty(), Vec::new(), Vec::new()),
+    )
+    .unwrap();
+    let err = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: duplicate_draft.id,
+            promote_temp_asset_ids: Vec::new(),
+            archive_remaining_temp_assets: false,
+            group_id: None,
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::Conflict(_)));
+    assert_eq!(
+        h.db.query_i64("SELECT COUNT(*) FROM entities WHERE entity_type = 'platform_account';")
+            .unwrap(),
+        baseline_platforms
+    );
+
+    let isolation = repo::upsert_group(
+        &h.db,
+        &UpsertGroupRequest {
+            id: Some("grp_iso".to_string()),
+            name: "Isolation".to_string(),
+            cross_group_isolation: true,
+            sort_order: None,
+        },
+    )
+    .unwrap();
+    let target_group = repo::upsert_group(
+        &h.db,
+        &UpsertGroupRequest {
+            id: Some("grp_target".to_string()),
+            name: "Target".to_string(),
+            cross_group_isolation: false,
+            sort_order: None,
+        },
+    )
+    .unwrap();
+    let cross_email = create_entity(
+        &h,
+        "cross@example.com",
+        email_attrs("cross@example.com"),
+        vec![isolation.id],
+    );
+    let mut cross_checklist = Checklist::empty();
+    cross_checklist.email.asset_id = Some(cross_email.id);
+    cross_checklist.email.checked = true;
+    let cross_draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Bravo", cross_checklist, Vec::new(), Vec::new()),
+    )
+    .unwrap();
+    let err = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: cross_draft.id,
+            promote_temp_asset_ids: Vec::new(),
+            archive_remaining_temp_assets: false,
+            group_id: Some(target_group.id),
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::Conflict(_)));
+
+    let banned_source = repo::upsert_entity(
+        &h.db,
+        &h.cold,
+        &UpsertEntityRequest {
+            id: None,
+            display_name: "Banned Source".to_string(),
+            region_code: None,
+            group_ids: Vec::new(),
+            status: Some(RiskStatus::Banned),
+            tags: Vec::new(),
+            attributes: EntityAttributes::PlatformAccount(platform_attrs("Banned Source")),
+            change_source: None,
+            note: None,
+        },
+    )
+    .unwrap();
+    let tainted_email = create_entity(
+        &h,
+        "banned@example.com",
+        email_attrs("banned@example.com"),
+        Vec::new(),
+    );
+    repo::upsert_edge(
+        &h.db,
+        &UpsertEdgeRequest {
+            id: Some("edge_tainted".to_string()),
+            from_entity_id: tainted_email.id.clone(),
+            to_entity_id: banned_source.id,
+            relation: EdgeRelation::RegisteredWith,
+            group_id: None,
+            metadata: None,
+        },
+    )
+    .unwrap();
+    let mut banned_checklist = Checklist::empty();
+    banned_checklist.email.asset_id = Some(tainted_email.id);
+    banned_checklist.email.checked = true;
+    let banned_draft = repo::save_registration_draft(
+        &h.db,
+        &h.cold,
+        &draft_request("Charlie", banned_checklist, Vec::new(), Vec::new()),
+    )
+    .unwrap();
+    let err = repo::commit_registration(
+        &h.db,
+        &h.cold,
+        &CommitRegistrationRequest {
+            draft_id: banned_draft.id,
+            promote_temp_asset_ids: Vec::new(),
+            archive_remaining_temp_assets: false,
+            group_id: None,
+            ip_snapshot: None,
+            note: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, repo::RepoError::Conflict(_)));
+
+    assert_eq!(
+        h.db.query_i64("SELECT COUNT(*) FROM entities WHERE entity_type = 'platform_account';")
+            .unwrap(),
+        baseline_platforms + 1,
+        "仅保留测试夹具封禁源，注册提交不得新增平台实体"
+    );
+    assert_eq!(
+        h.db.query_i64(
+            "SELECT COUNT(*) FROM edges WHERE id = 'edge_tainted';"
+        )
+        .unwrap(),
+        1,
+        "仅测试夹具边保留，注册提交不得新增任何边"
+    );
 }

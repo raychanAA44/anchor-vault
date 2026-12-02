@@ -14,6 +14,7 @@ use rusqlite::types::Value as SqlValue;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::core::crypto;
 use crate::core::entities::{
@@ -25,17 +26,18 @@ use crate::core::entities::{
     UsageContext, UsageEvent, UsageKind,
 };
 use crate::core::fingerprint;
+use crate::core::risk;
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
     CommitRegistrationRequest, CommitRegistrationResponse, DeleteEdgeRequest, DeleteEdgeResponse,
     DeleteEntityRequest, DeleteEntityResponse, EdgeNeighborhood,
     EdgeQuery, EntityDetail, EntityQuery, EntitySummary, FieldHistoryQuery, IpcError, IpSnapshotQuery,
-    MailHubSnapshot, MailMessageQuery, OverviewSnapshot, Page, PageRequest, RebindEdgeRequest,
-    RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraftQuery, RestoreEntityRequest,
-    RevealSecretRequest, RevealSecretResponse, RiskBuckets, RiskSummary, RollbackFieldRequest,
-    RollbackFieldResponse, SaveRegistrationDraftRequest, SealSecretRequest, UpsertEdgeRequest,
-    UpsertEntityRequest, UpsertGroupRequest, UsageEventQuery,
+    MailHubSnapshot, MailMessageQuery, OverviewSnapshot, Page, PageRequest, PreflightScoreRequest,
+    RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraftQuery,
+    RestoreEntityRequest, RevealSecretRequest, RevealSecretResponse, RiskBuckets, RiskSummary,
+    RollbackFieldRequest, RollbackFieldResponse, SaveRegistrationDraftRequest, SealSecretRequest,
+    UpsertEdgeRequest, UpsertEntityRequest, UpsertGroupRequest, UsageEventQuery,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -1227,10 +1229,12 @@ pub fn reveal_secret(
             request.cold_blob_id
         )));
     }
-    let bytes = cold
-        .get(&request.cold_blob_id)
-        .map_err(RepoError::Storage)?;
-    let plaintext = String::from_utf8(bytes)
+    let bytes = Zeroizing::new(
+        cold.get(&request.cold_blob_id)
+            .map_err(RepoError::Storage)?,
+    );
+    let plaintext = std::str::from_utf8(bytes.as_slice())
+        .map(str::to_owned)
         .map_err(|_| RepoError::ValidationFailed("冷块明文不是合法 UTF-8 文本".to_string()))?;
     Ok(RevealSecretResponse {
         cold_blob_id: request.cold_blob_id.clone(),
@@ -1336,6 +1340,67 @@ fn cold_refs_for(cold: &ColdStore, value: &Value) -> (Option<ColdBlobRef>, Optio
     (old, new)
 }
 
+/// 卡尾号唯一校验入口：仅接受 4 位 ASCII 数字，拒绝完整卡号或伪占位。
+pub(crate) fn validate_last4(value: &str) -> RepoResult<()> {
+    if value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(RepoError::ValidationFailed(
+            "last4 必须为 4 位 ASCII 数字，禁止完整卡号或占位符".to_string(),
+        ))
+    }
+}
+
+/// 冷块指针唯一校验入口：必须真实存在且头部/内容寻址合法。
+pub(crate) fn validate_cold_blob_exists(
+    cold: &ColdStore,
+    blob_id: &str,
+    label: &str,
+) -> RepoResult<()> {
+    cold.stat(blob_id).map(|_| ()).map_err(|_| {
+        RepoError::NotFound(format!("{label} 指向的冷块不存在或校验失败: {blob_id}"))
+    })
+}
+
+/// 递归校验任意 JSON 值内所有 `SecretRef` / `ColdBlobRef` 的冷块存在性。
+pub(crate) fn validate_cold_refs_value(cold: &ColdStore, value: &Value) -> RepoResult<()> {
+    let mut ids = Vec::new();
+    collect_blob_ids(value, &mut ids);
+    for blob_id in ids {
+        validate_cold_blob_exists(cold, &blob_id, "实体属性密料指针")?;
+    }
+    Ok(())
+}
+
+/// 实体属性唯一校验入口：卡尾号 + 全部密料/冷块指针存在性。
+pub(crate) fn validate_entity_attributes(
+    cold: &ColdStore,
+    attributes: &EntityAttributes,
+) -> RepoResult<()> {
+    if let EntityAttributes::Card(card) = attributes {
+        validate_last4(&card.last4)?;
+    }
+    let value =
+        serde_json::to_value(attributes).map_err(|err| RepoError::Storage(err.to_string()))?;
+    validate_cold_refs_value(cold, &value)
+}
+
+pub(crate) fn validate_secret_ref(
+    cold: &ColdStore,
+    secret: &SecretRef,
+    label: &str,
+) -> RepoResult<()> {
+    validate_cold_blob_exists(cold, &secret.cold_blob_id, label)
+}
+
+pub(crate) fn validate_cold_blob_ref(
+    cold: &ColdStore,
+    blob: &ColdBlobRef,
+    label: &str,
+) -> RepoResult<()> {
+    validate_cold_blob_exists(cold, &blob.blob_id, label)
+}
+
 fn kind_for_field(field_path: &str) -> SecretKind {
     let key = field_path.to_ascii_lowercase();
     if key.contains("password") {
@@ -1395,7 +1460,8 @@ fn upsert_entity_row(conn: &Connection, entity: &Entity) -> RepoResult<()> {
              display_name = excluded.display_name, region_code = excluded.region_code, \
              status = excluded.status, attributes_json = excluded.attributes_json, \
              risk_json = excluded.risk_json, tags_json = excluded.tags_json, \
-             updated_at = excluded.updated_at, archived_at = excluded.archived_at;",
+             updated_at = excluded.updated_at, archived_at = excluded.archived_at, \
+             version = entities.version + 1;",
         params![
             entity.id,
             enum_key(&entity.entity_type)?,
@@ -1439,7 +1505,7 @@ fn insert_edge_row(conn: &Connection, edge: &Edge) -> RepoResult<()> {
              to_entity_id = excluded.to_entity_id, relation = excluded.relation, \
              group_id = excluded.group_id, first_seen_at = excluded.first_seen_at, \
              last_seen_at = excluded.last_seen_at, metadata_json = excluded.metadata_json, \
-             risk_json = excluded.risk_json;",
+             risk_json = excluded.risk_json, version = edges.version + 1;",
         params![
             edge.id,
             edge.from_entity_id,
@@ -1677,6 +1743,7 @@ pub fn upsert_entity(
     };
     let mut attributes = request.attributes.clone();
     fill_address_fingerprint(&mut attributes);
+    validate_entity_attributes(cold, &attributes)?;
     let entity_type = attributes.entity_type();
     let mut group_ids = request.group_ids.clone();
     let change_source = request.change_source.clone().unwrap_or(ChangeSource::ManualEdit);
@@ -1789,7 +1856,8 @@ pub fn delete_entity(db: &SqlCipherDb, request: &DeleteEntityRequest) -> RepoRes
 
     let now = now_millis();
     tx.execute(
-        "UPDATE entities SET status = 'archived', archived_at = ?2, updated_at = ?2 WHERE id = ?1;",
+        "UPDATE entities SET status = 'archived', archived_at = ?2, updated_at = ?2, \
+         version = version + 1 WHERE id = ?1;",
         params![request.entity_id, now],
     )
     .map_err(|err| DbError::Exec(err.to_string()))?;
@@ -1826,7 +1894,8 @@ pub fn restore_entity(db: &SqlCipherDb, request: &RestoreEntityRequest) -> RepoR
         ));
     }
     tx.execute(
-        "UPDATE entities SET status = ?2, archived_at = NULL, updated_at = ?3 WHERE id = ?1;",
+        "UPDATE entities SET status = ?2, archived_at = NULL, updated_at = ?3, \
+         version = version + 1 WHERE id = ?1;",
         params![request.entity_id, enum_key(&restore_status)?, now],
     )
     .map_err(|err| DbError::Exec(err.to_string()))?;
@@ -2093,6 +2162,93 @@ fn apply_rollback(entity: &mut Entity, entry: &FieldHistoryEntry) -> RepoResult<
 // 注册草稿与提交
 // ---------------------------------------------------------------------------
 
+const DRAFT_MASK_PLACEHOLDERS: &[&str] = &["••••••", "***", "[REDACTED]"];
+
+/// 草稿敏感键名闸口：密码/卡号/PIN/TOTP/恢复码等只允许冷块指针 + 固定遮码。
+fn is_sensitive_draft_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    if key.ends_with("_hint") {
+        return false;
+    }
+    const SENSITIVE_FRAGMENTS: &[&str] = &[
+        "password",
+        "passphrase",
+        "passwd",
+        "pin",
+        "cvv",
+        "pan",
+        "card_number",
+        "cardnumber",
+        "totp",
+        "secret",
+        "private_key",
+        "privatekey",
+        "otp",
+        "token",
+        "credential",
+        "backup_codes",
+        "backupcodes",
+        "answer",
+        "security_question",
+        "seed_phrase",
+        "mnemonic",
+    ];
+    SENSITIVE_FRAGMENTS
+        .iter()
+        .any(|fragment| key.contains(fragment))
+}
+
+fn validate_registration_draft_fields(
+    cold: &ColdStore,
+    draft: &RegistrationDraft,
+) -> RepoResult<()> {
+    for field in &draft.fields {
+        if let Some(reference) = &field.value_ref {
+            validate_secret_ref(cold, reference, "草稿字段密料指针")?;
+        }
+        if !is_sensitive_draft_key(&field.key) {
+            continue;
+        }
+        let reference = field.value_ref.as_ref().ok_or_else(|| {
+            RepoError::ValidationFailed(format!(
+                "敏感草稿字段 {} 必须携带经冷块校验的 value_ref",
+                field.key
+            ))
+        })?;
+        validate_secret_ref(cold, reference, "敏感草稿字段密料指针")?;
+        if let Some(masked) = &field.value_masked {
+            if !DRAFT_MASK_PLACEHOLDERS.contains(&masked.as_str()) {
+                return Err(RepoError::ValidationFailed(format!(
+                    "敏感草稿字段 {} 的 value_masked 仅允许固定遮码",
+                    field.key
+                )));
+            }
+        }
+    }
+    for asset in &draft.temp_assets {
+        if let Some(reference) = &asset.payload_ref {
+            validate_cold_blob_ref(cold, reference, "临时资产冷块指针")?;
+        }
+        if asset.asset_type == crate::core::entities::AssetType::Card {
+            if let Some(masked) = &asset.payload_masked {
+                let digits = masked.chars().filter(|ch| ch.is_ascii_digit()).count();
+                if digits > 4 {
+                    return Err(RepoError::ValidationFailed(format!(
+                        "临时银行卡资产 {} 禁止在 payload_masked 中承载完整卡号（最多 4 位尾号）",
+                        asset.temp_id
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(receipt) = &draft.receipt {
+        if let Some(reference) = &receipt.screenshot_ref {
+            validate_cold_blob_ref(cold, reference, "回执截图冷块指针")?;
+        }
+    }
+    Ok(())
+}
+
 fn draft_from_request(
     request: &SaveRegistrationDraftRequest,
     id: String,
@@ -2166,6 +2322,7 @@ fn upsert_draft_row(conn: &Connection, draft: &RegistrationDraft) -> RepoResult<
 
 pub fn save_registration_draft(
     db: &SqlCipherDb,
+    cold: &ColdStore,
     request: &SaveRegistrationDraftRequest,
 ) -> RepoResult<RegistrationDraft> {
     let now = now_millis();
@@ -2194,6 +2351,7 @@ pub fn save_registration_draft(
             "不得通过保存草稿直接置为 promoted".to_string(),
         ));
     }
+    validate_registration_draft_fields(cold, &draft)?;
     upsert_draft_row(&tx, &draft)?;
     commit(tx)?;
     get_registration_draft(db, &draft.id)
@@ -2334,11 +2492,14 @@ fn temp_asset_entity(
                 ))
             })?;
             let digits: String = payload.chars().filter(|ch| ch.is_ascii_digit()).collect();
-            let last4 = if digits.len() >= 4 {
-                digits[digits.len() - 4..].to_string()
-            } else {
-                "0000".to_string()
-            };
+            if digits.len() != 4 {
+                return Err(RepoError::ValidationFailed(format!(
+                    "临时银行卡资产 {} 的掩码必须且只能包含 4 位卡尾号，禁止完整卡号或占位兜底",
+                    asset.temp_id
+                )));
+            }
+            validate_last4(&digits)?;
+            let last4 = digits;
             EntityAttributes::Card(CardAttributes {
                 label: Some(label.to_string()),
                 holder_identity_id: None,
@@ -2463,8 +2624,124 @@ fn insert_ip_snapshot_row(conn: &Connection, snapshot: &IpSnapshot) -> RepoResul
     Ok(())
 }
 
+fn enforce_registration_risk(
+    conn: &Connection,
+    draft: &RegistrationDraft,
+    request: &CommitRegistrationRequest,
+    now: i64,
+) -> RepoResult<()> {
+    if draft.platform_entity_id.is_none() {
+        let duplicate: Option<String> = conn
+            .query_row(
+                "SELECT id FROM entities WHERE status <> 'archived' \
+                 AND entity_type = 'platform_account' \
+                 AND lower(trim(json_extract(attributes_json, '$.platform_name'))) = lower(trim(?1)) \
+                 LIMIT 1;",
+                params![draft.target_platform_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| DbError::Query(err.to_string()))?;
+        if let Some(existing_id) = duplicate {
+            return Err(RepoError::Conflict(format!(
+                "同平台重复：已存在平台账号 {existing_id}（{}）",
+                draft.target_platform_name
+            )));
+        }
+    }
+
+    let mut candidate_ids = Vec::new();
+    for slot in [
+        &draft.checklist.email,
+        &draft.checklist.phone,
+        &draft.checklist.ip_container,
+        &draft.checklist.identity,
+        &draft.checklist.card,
+        &draft.checklist.billing_address,
+    ] {
+        if !slot.checked {
+            continue;
+        }
+        let Some(asset_id) = &slot.asset_id else {
+            continue;
+        };
+        let entity = load_entity_by_id(conn, asset_id)?
+            .ok_or_else(|| RepoError::NotFound(format!("清单资产不存在: {asset_id}")))?;
+        if entity.status != RiskStatus::Archived {
+            candidate_ids.push(asset_id.clone());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    candidate_ids.retain(|id| seen.insert(id.clone()));
+
+    // 未勾选的账单地址槽位一律不参与风险指纹，避免残留 asset_id 误触发地址聚合风控。
+    let address_fingerprint = if draft.checklist.billing_address.checked {
+        draft
+            .checklist
+            .billing_address
+            .asset_id
+            .as_deref()
+            .and_then(|id| load_entity_by_id(conn, id).ok().flatten())
+            .and_then(|entity| address_snapshot_from_entity(&entity, now))
+            .map(|snapshot| snapshot.fingerprint)
+    } else {
+        None
+    };
+
+    let preflight = risk::preflight_score_in_conn(
+        conn,
+        &PreflightScoreRequest {
+            target_platform_name: draft.target_platform_name.clone(),
+            group_id: request.group_id.clone(),
+            candidate_entity_ids: candidate_ids,
+            cidr: request.ip_snapshot.as_ref().map(|snapshot| snapshot.cidr.clone()),
+            address_fingerprint,
+        },
+    )
+    .map_err(|err| RepoError::Storage(err.message))?;
+
+    if preflight.overall_tier == crate::ipc::RiskSeverityTier::Err {
+        let mut reasons = preflight.blocked_reasons;
+        for candidate in preflight.candidates {
+            if candidate.tier == crate::ipc::RiskSeverityTier::Err {
+                reasons.extend(candidate.reasons);
+            }
+        }
+        reasons.sort();
+        reasons.dedup();
+        let detail = if reasons.is_empty() {
+            "注册预检判定为硬阻断".to_string()
+        } else {
+            reasons.join("；")
+        };
+        return Err(RepoError::Conflict(format!("注册预检硬阻断: {detail}")));
+    }
+    Ok(())
+}
+
+fn draft_secret_ref(
+    draft: &RegistrationDraft,
+    key_fragment: &str,
+    kind: SecretKind,
+) -> Option<SecretRef> {
+    draft
+        .fields
+        .iter()
+        .find(|field| {
+            field
+                .value_ref
+                .as_ref()
+                .is_some_and(|reference| reference.kind == kind)
+                || (!field.key.to_ascii_lowercase().contains("hint")
+                    && field.key.to_ascii_lowercase().contains(key_fragment)
+                    && field.value_ref.is_some())
+        })
+        .and_then(|field| field.value_ref.clone())
+}
+
 pub fn commit_registration(
     db: &SqlCipherDb,
+    cold: &ColdStore,
     request: &CommitRegistrationRequest,
 ) -> RepoResult<CommitRegistrationResponse> {
     validate_entity_id(&request.draft_id)?;
@@ -2479,12 +2756,42 @@ pub fn commit_registration(
             "草稿已提升或已丢弃，禁止重复提交".to_string(),
         ));
     }
+    validate_registration_draft_fields(cold, &draft)?;
+    enforce_registration_risk(&tx, &draft, request, now)?;
 
     let promoted_ids: BTreeSet<String> = request.promote_temp_asset_ids.iter().cloned().collect();
     for temp_id in &promoted_ids {
-        if !draft.temp_assets.iter().any(|asset| &asset.temp_id == temp_id) {
-            return Err(RepoError::NotFound(format!("临时资产不存在: {temp_id}")));
+        let asset = draft
+            .temp_assets
+            .iter()
+            .find(|asset| &asset.temp_id == temp_id)
+            .ok_or_else(|| RepoError::NotFound(format!("临时资产不存在: {temp_id}")))?;
+        if asset.promoted_entity_id.is_some() {
+            return Err(RepoError::Conflict(format!(
+                "临时资产已提升，禁止重复提交: {temp_id}"
+            )));
         }
+        if load_entity_by_id(&tx, temp_id)?.is_some() {
+            return Err(RepoError::Conflict(format!(
+                "临时资产 ID 与既有实体 ID 冲突，拒绝冒充: {temp_id}"
+            )));
+        }
+    }
+
+    let password_ref = draft_secret_ref(&draft, "password", SecretKind::Password);
+    let totp_secret_ref = draft_secret_ref(&draft, "totp", SecretKind::TotpSecret);
+    let backup_codes_ref = draft_secret_ref(&draft, "backup", SecretKind::BackupCodes);
+    let password_hint = draft
+        .fields
+        .iter()
+        .find(|field| field.key.eq_ignore_ascii_case("password_hint"))
+        .and_then(|field| field.value_masked.clone())
+        .or_else(|| password_ref.as_ref().and_then(|reference| reference.hint.clone()));
+    for reference in [&password_ref, &totp_secret_ref, &backup_codes_ref]
+        .into_iter()
+        .flatten()
+    {
+        validate_secret_ref(cold, reference, "注册提交密料指针")?;
     }
 
     // 先提升账单地址与银行卡，保证随卡账单 SSOT 先于卡实体存在。
@@ -2513,9 +2820,26 @@ pub fn commit_registration(
             promoted_billing_address_id = Some(entity.id.clone());
         }
         validate_card_billing(&tx, &entity.attributes)?;
+        validate_entity_attributes(cold, &entity.attributes)?;
         upsert_entity_row(&tx, &entity)?;
         promoted_entities.push((asset.temp_id.clone(), entity, asset.asset_type));
     }
+
+    // 槽位写入口径：未勾选槽位绝不采纳其 asset_id（与关联边口径一致）；
+    // 勾选但未显式选资产时，回落到本次提交提升出的同类型临时资产。
+    let checklist_asset_id = |slot: &crate::core::entities::ChecklistSlot,
+                              asset_type: crate::core::entities::AssetType|
+     -> Option<String> {
+        if slot.checked {
+            if let Some(asset_id) = slot.asset_id.clone() {
+                return Some(asset_id);
+            }
+        }
+        promoted_entities
+            .iter()
+            .find(|(_, _, promoted_type)| *promoted_type == asset_type)
+            .map(|(_, entity, _)| entity.id.clone())
+    };
 
     let platform_entity = match &draft.platform_entity_id {
         Some(platform_id) => {
@@ -2529,12 +2853,10 @@ pub fn commit_registration(
             existing
         }
         None => {
-            let billing_id = draft
-                .checklist
-                .billing_address
-                .asset_id
-                .clone()
-                .or_else(|| promoted_billing_address_id.clone());
+            let billing_id = checklist_asset_id(
+                &draft.checklist.billing_address,
+                crate::core::entities::AssetType::BillingAddress,
+            );
             let snapshot_data = match billing_id.as_deref() {
                 Some(id) => load_entity_by_id(&tx, id)?
                     .as_ref()
@@ -2549,14 +2871,20 @@ pub fn commit_registration(
                 service_type: crate::core::entities::ServiceType::SocialCustom,
                 login_url: None,
                 login_method: None,
-                primary_email_id: draft.checklist.email.asset_id.clone(),
+                primary_email_id: checklist_asset_id(
+                    &draft.checklist.email,
+                    crate::core::entities::AssetType::Email,
+                ),
                 handle: None,
-                password_ref: None,
-                password_hint: None,
-                totp_secret_ref: None,
-                backup_codes_ref: None,
+                password_ref: password_ref.clone(),
+                password_hint: password_hint.clone(),
+                totp_secret_ref: totp_secret_ref.clone(),
+                backup_codes_ref: backup_codes_ref.clone(),
                 security_questions: Vec::new(),
-                registration_identity_id: draft.checklist.identity.asset_id.clone(),
+                registration_identity_id: checklist_asset_id(
+                    &draft.checklist.identity,
+                    crate::core::entities::AssetType::Identity,
+                ),
                 registration_address_snapshot: snapshot_data.map(|data| crate::core::entities::AddressSnapshot {
                     address_id: data.address_id,
                     country_code: data.country_code,
@@ -2573,7 +2901,10 @@ pub fn commit_registration(
                 registration_postal_code,
                 registration_ip_snapshot_id: request.ip_snapshot.as_ref().map(|ip| ip.id.clone()),
                 registered_at: Some(now),
-                container_id: draft.checklist.ip_container.asset_id.clone(),
+                container_id: checklist_asset_id(
+                    &draft.checklist.ip_container,
+                    crate::core::entities::AssetType::IpContainer,
+                ),
                 status: Some(crate::core::entities::PlatformAccountStatus::Active),
                 subscription: None,
                 notes: Some(format!("由注册草稿 {} 提交生成", draft.id)),
@@ -2622,6 +2953,9 @@ pub fn commit_registration(
         &draft.checklist.card,
         &draft.checklist.billing_address,
     ] {
+        if !slot.checked {
+            continue;
+        }
         if let Some(asset_id) = &slot.asset_id {
             if linked_targets.contains(asset_id) {
                 continue;
@@ -2677,6 +3011,7 @@ pub fn commit_registration(
             entity.archived_at = Some(now);
             entity.updated_at = now;
             validate_card_billing(&tx, &entity.attributes)?;
+            validate_entity_attributes(cold, &entity.attributes)?;
             upsert_entity_row(&tx, &entity)?;
             archived_temp_entity_ids.push(entity.id.clone());
             archived_assignments.push((asset.temp_id, entity.id));

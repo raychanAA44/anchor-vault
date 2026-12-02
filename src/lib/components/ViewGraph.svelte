@@ -6,7 +6,7 @@
      - 四类透视滤镜：全部脉络 / 风险传导 / 隐性关联 / 跨组冲突
      - 450ms 布局平滑变形 · 三阶语义变焦 · 四叉树命中
      - 悬停 200ms 定向光流 · 逐跳涟漪 · 指针中心缩放 · 惯性平移
-     - Alt+单击钉死 / Shift+拖拽换绑 / 双击直达资产库
+     - Alt+单击钉死 / Shift+拖拽换绑（须先在 Inspector 选定具体边与端点）/ 双击直达资产库
      - >1500 节点 WebGL 降级为渐进增强目标（本阶段不实现）
 -->
 <script lang="ts">
@@ -172,6 +172,32 @@
   let rewirePointer = { x: 0, y: 0 };
   let hoverNodeId: string | null = null;
   let focusStrength = 0;
+
+  // ---- 显式换绑（禁止盲取第一条边）----
+  // 用户必须在 Inspector 明确选中「具体边 + 改起点/改终点」，Shift+拖拽仅提交被选中的那一端。
+  let pendingRebindEdgeId = $state<string | null>(null);
+  let pendingRebindEnd = $state<"from" | "to" | null>(null);
+  const pendingRebindEdge = $derived(
+    pendingRebindEdgeId ? edges.find((e) => e.id === pendingRebindEdgeId) ?? null : null,
+  );
+  const pendingRebindEndNodeLabel = $derived.by(() => {
+    const edge = pendingRebindEdge;
+    if (!edge || !pendingRebindEnd) return "";
+    const id = pendingRebindEnd === "from" ? edge.source : edge.target;
+    const node = nodes.find((n) => n.id === id);
+    return node ? maskLabel(node) : id;
+  });
+
+  function setPendingRebind(edgeId: string, end: "from" | "to") {
+    const same = pendingRebindEdgeId === edgeId && pendingRebindEnd === end;
+    pendingRebindEdgeId = same ? null : edgeId;
+    pendingRebindEnd = same ? null : end;
+  }
+
+  function clearPendingRebind() {
+    pendingRebindEdgeId = null;
+    pendingRebindEnd = null;
+  }
 
   // ---- 布局变形 ----
   let morph: {
@@ -1000,6 +1026,22 @@
         return;
       }
       if (e.shiftKey) {
+        const pending = pendingRebindEdge;
+        if (!pending || !pendingRebindEnd) {
+          selectedId = hit.id;
+          inspectorOpen = true;
+          showToast(appState.lang === "zh"
+            ? "换绑需显式选定：请在 Inspector 关联边点击「改起点 / 改终点」"
+            : "Pick an edge and endpoint in the inspector first");
+          return;
+        }
+        const pendingEndNodeId = pendingRebindEnd === "from" ? pending.source : pending.target;
+        if (pendingEndNodeId !== hit.id) {
+          showToast(appState.lang === "zh"
+            ? "待换绑端点不属于该节点，请在 Inspector 重新选择"
+            : "Pending endpoint does not belong to this node");
+          return;
+        }
         rewireFrom = hit;
         rewireTo = null;
         rewirePointer = p;
@@ -1065,27 +1107,50 @@
       const to = rewireTo;
       rewireFrom = null;
       rewireTo = null;
-      if (to) {
-        const exists = edges.some(
-          (x) => (x.source === from.id && x.target === to) || (x.source === to && x.target === from.id),
-        );
-        if (exists) {
-          showToast(t("gr_rewire_exists"));
-        } else {
-          const anchor = edges.find((x) => x.source === from.id || x.target === from.id);
-          if (!anchor) {
-            showToast(appState.lang === "zh" ? "该节点暂无可换绑的边" : "No edge to rebind on this node");
-          } else {
-            try {
-              await rebindEdge({ edge_id: anchor.id, new_from_entity_id: from.id, new_to_entity_id: to });
-              await loadProjection();
-              appState.consoleDraft = `为 ${from.label} 与 ${to} 建立隐性关联复核`;
-              appState.consoleDraftSeq++;
-              showToast(t("gr_rewire_done"));
-            } catch {
-              showToast(appState.lang === "zh" ? "换绑落库失败" : "Rebind failed");
-            }
-          }
+      const pending = pendingRebindEdge;
+      const end = pendingRebindEnd;
+      if (!to || !pending || !end) {
+        if (to) {
+          showToast(appState.lang === "zh"
+            ? "未选具体边与端点，换绑已取消"
+            : "No edge/endpoint selected, rebind cancelled");
+        }
+        return;
+      }
+      const anchorId = end === "from" ? pending.target : pending.source;
+      const keeperId = end === "from" ? pending.source : pending.target;
+      if (keeperId !== from.id) {
+        showToast(appState.lang === "zh"
+          ? "拖拽起点与待换绑端点不匹配，已取消"
+          : "Drag origin does not match the pending endpoint");
+        return;
+      }
+      if (to === anchorId) {
+        showToast(t("gr_rewire_exists"));
+        return;
+      }
+      const exists = edges.some(
+        (x) => x.id !== pending.id &&
+          ((x.source === anchorId && x.target === to) || (x.source === to && x.target === anchorId)),
+      );
+      if (exists) {
+        showToast(t("gr_rewire_exists"));
+      } else {
+        try {
+          // 仅提交被选中的那一端，另一端保持原值（绝不盲改未选端点）
+          await rebindEdge(
+            end === "from"
+              ? { edge_id: pending.id, new_from_entity_id: to }
+              : { edge_id: pending.id, new_to_entity_id: to },
+          );
+          clearPendingRebind();
+          await loadProjection();
+          const targetLabel = nodes.find((n) => n.id === to)?.label ?? to;
+          appState.consoleDraft = `为 ${from.label} 与 ${targetLabel} 建立隐性关联复核`;
+          appState.consoleDraftSeq++;
+          showToast(t("gr_rewire_done"));
+        } catch {
+          showToast(appState.lang === "zh" ? "换绑落库失败" : "Rebind failed");
         }
       }
       return;
@@ -1183,7 +1248,7 @@
     else if (e.key === "-") { zoomBy(1 / 1.2); e.preventDefault(); }
     else if (e.key === "f" || e.key === "F") { fitView(); e.preventDefault(); }
     else if (e.key === " ") { paused = !paused; e.preventDefault(); }
-    else if (e.key === "Escape") { inspectorOpen = false; selectedId = null; }
+    else if (e.key === "Escape") { inspectorOpen = false; selectedId = null; clearPendingRebind(); }
   }
 
   // ---- 生命周期 ----
@@ -1379,12 +1444,45 @@
         {#each selectedEdges as e (e.id + ":" + e.relation)}
           {@const peerId = e.source === selectedNode.id ? e.target : e.source}
           {@const peer = nodes.find((n) => n.id === peerId)}
-          <button class="insp-row" onclick={() => { if (peer) { selectedId = peer.id; inspectorOpen = true; } }}>
-            <span class={`lg-shape ${e.kind === "ok" ? "ok" : e.kind}`}></span>
-            <span class="ir-name">{peer ? maskLabel(peer) : peerId}</span>
-            <span class="ir-rel f-mono">{e.relation}</span>
-          </button>
+          {@const pendingFrom = pendingRebindEdgeId === e.id && pendingRebindEnd === "from"}
+          {@const pendingTo = pendingRebindEdgeId === e.id && pendingRebindEnd === "to"}
+          <div class="insp-row" class:pending={pendingFrom || pendingTo}>
+            <button class="ir-pick" onclick={() => { if (peer) { selectedId = peer.id; inspectorOpen = true; } }}>
+              <span class={`lg-shape ${e.kind === "ok" ? "ok" : e.kind}`}></span>
+              <span class="ir-name">{peer ? maskLabel(peer) : peerId}</span>
+              <span class="ir-rel f-mono">{e.relation}</span>
+            </button>
+            <div class="ir-rebind">
+              <button
+                class="ir-btn"
+                class:on={pendingFrom}
+                aria-pressed={pendingFrom}
+                onclick={() => setPendingRebind(e.id, "from")}
+              >{appState.lang === "zh" ? "改起点" : "Source"}</button>
+              <button
+                class="ir-btn"
+                class:on={pendingTo}
+                aria-pressed={pendingTo}
+                onclick={() => setPendingRebind(e.id, "to")}
+              >{appState.lang === "zh" ? "改终点" : "Target"}</button>
+            </div>
+          </div>
         {/each}
+        {#if pendingRebindEdge}
+          <div class="insp-rebind-hint">
+            <span class="irh-main f-mono">
+              {appState.lang === "zh"
+                ? `待换绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${pendingRebindEdge.relation}`
+                : `Pending · ${pendingRebindEnd === "from" ? "source" : "target"} · ${pendingRebindEdge.relation}`}
+            </span>
+            <span class="irh-sub">
+              {appState.lang === "zh"
+                ? `Shift+从「${pendingRebindEndNodeLabel}」拖到新节点完成换绑`
+                : `Shift+drag from "${pendingRebindEndNodeLabel}" onto the new endpoint`}
+            </span>
+            <button class="ir-btn" onclick={clearPendingRebind}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
+          </div>
+        {/if}
 
         <div class="insp-advice">
           <div class="ia-title">{t("gr_advice_title")}</div>
@@ -1541,13 +1639,35 @@
   }
 
   .insp-row {
-    width: 100%; display: flex; align-items: center; gap: 7px;
-    padding: 6px 0; border: none; border-bottom: 1px solid var(--l-1);
-    background: transparent; cursor: pointer; text-align: left;
+    width: 100%; display: flex; align-items: center; gap: 6px;
+    padding: 4px 0; border-bottom: 1px solid var(--l-1);
+    background: transparent;
   }
   .insp-row:hover { background: var(--hov); }
+  .insp-row.pending { box-shadow: inset 2px 0 0 var(--gold); }
+  .ir-pick {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px;
+    padding: 2px 0; border: none; background: transparent; color: inherit;
+    cursor: pointer; text-align: left; font: inherit;
+  }
   .ir-name { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ir-rel { margin-left: auto; font-size: 9.5px; color: var(--t-4); white-space: nowrap; }
+  .ir-rebind { flex: 0 0 auto; display: flex; gap: 4px; }
+  .ir-btn {
+    padding: 1px 6px; font-size: 11px; line-height: 1.45; white-space: nowrap;
+    border: 1px solid var(--l-1); background: transparent; color: var(--t-4);
+    cursor: pointer; font-variant-numeric: tabular-nums;
+  }
+  .ir-btn:hover { color: var(--t-1); border-color: var(--gold); }
+  .ir-btn.on { color: var(--gold); border-color: var(--gold); background: var(--hov); }
+
+  .insp-rebind-hint {
+    margin-top: 8px; padding: 6px 8px; border-left: 2px solid var(--gold);
+    background: var(--bg-0); display: flex; flex-direction: column; gap: 3px;
+  }
+  .irh-main { font-size: 11px; color: var(--gold); letter-spacing: 0.04em; }
+  .irh-sub { font-size: 11px; color: var(--t-3); line-height: 1.45; }
+  .insp-rebind-hint .ir-btn { align-self: flex-start; margin-top: 2px; }
 
   .insp-advice { margin-top: 14px; padding: 9px; border: 1px solid var(--l-1); background: var(--bg-0); }
   .ia-title { font-size: 11.5px; font-weight: 600; color: var(--t-1); }

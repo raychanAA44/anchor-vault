@@ -351,7 +351,7 @@ pub fn vault_save_registration_draft(
     request: SaveRegistrationDraftRequest,
 ) -> Result<RegistrationDraft, IpcError> {
     state.with_session(|session| {
-        repo::save_registration_draft(&session.db, &request).map_err(Into::into)
+        repo::save_registration_draft(&session.db, &session.cold, &request).map_err(Into::into)
     })
 }
 
@@ -361,7 +361,7 @@ pub fn vault_commit_registration(
     request: CommitRegistrationRequest,
 ) -> Result<CommitRegistrationResponse, IpcError> {
     state.with_session(|session| {
-        let response = repo::commit_registration(&session.db, &request)?;
+        let response = repo::commit_registration(&session.db, &session.cold, &request)?;
         refresh_index(session)?;
         Ok(response)
     })
@@ -433,7 +433,7 @@ pub fn vault_create_staging_proposal(
     state: State<'_, VaultRuntime>,
     request: CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
-    state.with_session(|session| staging::create_staging_proposal(&session.db, &request))
+    state.with_session(|session| staging::create_staging_proposal(&session.db, &session.cold, &request))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -516,7 +516,7 @@ mod tests {
         let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
         let status = security_status(&runtime).unwrap();
         assert!(!status.locked);
-        assert_eq!(status.schema_version, Some(2));
+        assert_eq!(status.schema_version, Some(3));
         assert!(status
             .sqlcipher_version
             .as_deref()

@@ -30,6 +30,11 @@
     if (s.locked) return "dot-warn";
     return "dot-ok";
   });
+
+  /** 真实待审总数：优先后端分页 total，避免分页裁剪后计数偏小。 */
+  const pendingTotal = $derived(
+    vaultStore.stagingTotal > 0 ? vaultStore.stagingTotal : appState.pendingCount,
+  );
 </script>
 
 <footer id="foot">
@@ -59,13 +64,13 @@
   <!-- 右侧 -->
   <div class="f-right">
     <!-- 待审变更气泡：真实待审计数，点击切到 IdeConsole mcp 协议审批 tab -->
-    {#if appState.pendingCount > 0}
+    {#if pendingTotal > 0}
       <button
         class="f-btn pending-btn"
         onclick={() => { appState.consoleTab = "mcp"; appState.consoleOpen = true; }}
         title={t("pending")}
       >
-        {t("pending")} · {appState.pendingCount}
+        {t("pending")} · {pendingTotal}
       </button>
     {/if}
 
