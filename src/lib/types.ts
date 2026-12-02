@@ -1586,3 +1586,50 @@ export interface CreateStagingProposalRequest {
   payload: StagingPayload;
   diff_summary?: StagingDiffSummary;
 }
+
+// ---- P1B 信封锁屏 / 口令轮换 / 隐私剪贴板 / 安全偏好（1:1 对齐 src-tauri/src/ipc.rs） ----
+
+export interface RotatePassphraseRequest {
+  current_passphrase: string;
+  new_passphrase: string;
+  confirm_weak_ack: boolean;
+  strength_check?: PassphraseStrengthReport;
+}
+
+export interface RotatePassphraseResponse {
+  rotated: boolean;
+  envelope_version: number;
+  envelope_status: EnvelopeStatus;
+  failed_attempts: number;
+  retry_after_secs: number;
+}
+
+export interface SecurityPrefs {
+  idle_lock_minutes: number;
+  clipboard_ttl_secs: number;
+  lock_on_suspend: boolean;
+}
+
+export interface PrivateCopyRequest {
+  text?: string;
+  cold_blob_id?: string;
+  target_entity_id?: string;
+  target_field?: string;
+  action?: UsageAction;
+  kind?: UsageKind;
+  context?: UsageContext;
+  ttl_secs?: number;
+}
+
+export interface PrivateCopyResponse {
+  copied: boolean;
+  sha256: string;
+  ttl_secs: number;
+  usage_event_id?: string;
+}
+
+export interface ActivityHeartbeatResponse {
+  last_activity_ms: number;
+  idle_lock_minutes: number;
+  locked: boolean;
+}

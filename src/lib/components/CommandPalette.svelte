@@ -5,7 +5,7 @@
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast, showNotice } from "../stores/appState.svelte";
-  import { hasTauriRuntime } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, lockVault, reset as resetVaultStore } from "../stores/vaultStore.svelte";
   import type { EntitySummary, Page } from "../types";
   import { t } from "../i18n";
   import { isMac, modCombo } from "../platform";
@@ -122,7 +122,14 @@
     },
     {
       id: "ac-lock", group: "action", label: t("k_lock"), hint: modCombo("L"),
-      action: () => { appState.locked = true; showToast(t("lock_locked_toast")); },
+      action: () => {
+        if (hasTauriRuntime()) {
+          void lockVault().catch(() => {});
+        }
+        resetVaultStore();
+        appState.locked = true;
+        showToast(t("lock_locked_toast"));
+      },
     },
   ]);
 
@@ -185,6 +192,20 @@
   $effect(() => {
     if (appState.paletteOpen) {
       tick().then(() => inputEl?.focus());
+    }
+  });
+
+  // 锁屏即擦除面板暂存并关闭面板，阻断资产明文残留。
+  $effect(() => {
+    if (appState.locked) {
+      query = "";
+      entityItems = [];
+      entityTotal = 0;
+      searchError = null;
+      searching = false;
+      selected = 0;
+      searchSeq += 1;
+      appState.paletteOpen = false;
     }
   });
 
@@ -313,11 +334,11 @@
   .cp-kind.action { color: var(--warn); }
   .cp-label { font-size: 12px; color: var(--t-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cp-item.on .cp-label { color: var(--t-1); }
-  .cp-hint { font-size: 9px; color: var(--t-4); flex-shrink: 0; }
-  .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-4); }
-  .cp-empty-meta { margin-left: 8px; font-size: 11px; color: var(--t-4); opacity: 0.75; letter-spacing: 0.04em; }
+  .cp-hint { font-size: 11px; color: var(--t-3); flex-shrink: 0; line-height: 1.45; }
+  .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-3); }
+  .cp-empty-meta { margin-left: 8px; font-size: 11px; color: var(--t-3); letter-spacing: 0.04em; line-height: 1.45; }
   .cp-foot {
     padding: 6px 14px; border-top: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 9px; color: var(--t-4);
+    font-size: 11px; color: var(--t-3); line-height: 1.45;
   }
 </style>

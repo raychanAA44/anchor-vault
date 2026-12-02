@@ -7,11 +7,31 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
-  import { hasTauriRuntime, refreshSecurityStatus, vaultStore } from "../stores/vaultStore.svelte";
+  import {
+    bootstrap,
+    checkPassphraseStrength,
+    forgeMasterKey,
+    hasTauriRuntime,
+    probeEnvelope,
+    refreshSecurityStatus,
+    vaultStore,
+  } from "../stores/vaultStore.svelte";
+  import type { CheckPassphraseStrengthResponse } from "../types";
   import { t } from "../i18n";
 
   let step = $state(1);
-  let previewExit = true;
+  let forgedInSession = $state(false);
+
+  const isDevMigration = $derived(
+    hasTauriRuntime() && vaultStore.probeStatus?.envelope_status === "dev_migration_needed",
+  );
+  const isMandatorySetup = $derived(
+    hasTauriRuntime() &&
+      (vaultStore.probeStatus?.envelope_status === "uninitialized" ||
+        vaultStore.probeStatus?.envelope_status === "dev_migration_needed") &&
+      !forgedInSession,
+  );
+  const previewExit = $derived(!hasTauriRuntime() || vaultStore.initialized);
 
   // ── 01 主题与语言 ──────────────────────────────────────────
   let chosenTheme = $state<"dark" | "light">(appState.theme);
@@ -30,13 +50,41 @@
   let master = $state("");
   let confirm = $state("");
   let revealMaster = $state(false);
-  let weakAck = $state(false);
+  // Phase 1 暂无恢复短语：遗忘主口令将永久无法找回数据（强制勾选，forge 时 confirm_weak_ack 恒为 false）。
+  let lossAck = $state(false);
+  let forging = $state(false);
+  let forgeError = $state<string | null>(null);
+  let strengthReport = $state<CheckPassphraseStrengthResponse | null>(null);
+  let strengthSeq = 0;
+
+  // Tauri 内实时走后端强度评估（含序列护栏防乱序）；纯预览回退本地启发式。
+  $effect(() => {
+    const pwd = master;
+    if (!hasTauriRuntime() || pwd.length === 0) {
+      strengthReport = null;
+      return;
+    }
+    const seq = ++strengthSeq;
+    const timer = setTimeout(() => {
+      void checkPassphraseStrength(pwd).then((res) => {
+        if (seq === strengthSeq) strengthReport = res;
+      }).catch(() => {
+        if (seq === strengthSeq) strengthReport = null;
+      });
+    }, 220);
+    return () => clearTimeout(timer);
+  });
 
   const mixCount = $derived(
     [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((r) => r.test(master)).length,
   );
   const noCommon = $derived(master.length > 0 && !/^(.)\1+$/.test(master) && !/password|qwerty|123456|letmein|admin/i.test(master));
+  const backendLevel = $derived(strengthReport?.report.level ?? null);
   const entropy = $derived.by(() => {
+    if (backendLevel === "weak") return 1;
+    if (backendLevel === "medium") return 2;
+    if (backendLevel === "strong") return 3;
+    if (backendLevel === "very_strong") return 4;
     let score = 0;
     if (master.length >= 12) score++;
     if (master.length >= 16) score++;
@@ -47,8 +95,17 @@
   const entropyLabel = $derived(
     entropy <= 1 ? t("cold_entropy_weak") : entropy === 2 ? t("cold_entropy_medium") : entropy === 3 ? t("cold_entropy_strong") : t("cold_entropy_very"),
   );
+  const backendMeetsMinimum = $derived(
+    !hasTauriRuntime() ? true : (strengthReport?.report.meets_minimum ?? false),
+  );
+  const backendWarnings = $derived(strengthReport?.report.warnings ?? []);
   const masterValid = $derived(
-    master.length >= 12 && master === confirm && noCommon && (entropy >= 2 || weakAck),
+    master.length >= 12 &&
+      master === confirm &&
+      noCommon &&
+      backendMeetsMinimum &&
+      lossAck &&
+      !forging,
   );
 
   // ── 03 恢复短语（P1A-FE-WIRE：Phase 3 前无独立恢复路径，诚实说明 + 显式确认） ──
@@ -89,7 +146,7 @@
     return [
       {
         label: "SQLCipher",
-        value: `${s.hot_store} · WAL ${s.sqlcipher_wal ? "on" : "off"} · ${s.cipher_integrity ? "integrity ok" : "integrity unchecked"}`,
+        value: `${s.hot_store} · WAL ${s.sqlcipher_wal ? "on" : "off"} · ${s.cipher_integrity ? "integrity ok" : "integrity unchecked"} · schema v${s.schema_version ?? "—"}`,
         tone: s.sqlcipher_wal ? "ok" : "warn",
       },
       {
@@ -99,22 +156,60 @@
       },
       {
         label: "OUTBOUND",
-        value: `${s.outbound_connections} · ${s.network_policy}`,
+        value: `${s.outbound_connections} · ${s.csp_connect_src}`,
         tone: s.outbound_connections === 0 ? "ok" : "err",
       },
       {
         label: zh ? "主口令信封" : "Key envelope",
-        value: `${s.envelope_status} · ${zh ? "Phase 1B 启用" : "enabled in Phase 1B"}`,
+        value: `v${s.envelope_version ?? "—"} · ${s.envelope_status} · Argon2id ${s.argon2_params ? `${Math.round(s.argon2_params.memory_kib / 1024)}MiB · t=${s.argon2_params.iterations} · p=${s.argon2_params.parallelism}` : "—"}`,
         tone: s.envelope_status === "unlocked" ? "ok" : "warn",
       },
     ];
   });
 
   // ── 导航 ──────────────────────────────────────────────────
-  function next() {
-    if (step === 2 && !masterValid) return;
+  async function next() {
+    if (step === 2) {
+      if (!masterValid || forging) return;
+      // 信封已铸造（重放冷启动）时直接前进，不重复铸造。
+      if (!isMandatorySetup && hasTauriRuntime()) {
+        step += 1;
+        return;
+      }
+      if (!hasTauriRuntime()) {
+        step += 1;
+        return;
+      }
+      forging = true;
+      forgeError = null;
+      const passphrase = master;
+      try {
+        await forgeMasterKey({
+          passphrase,
+          confirm_weak_ack: false,
+          strength_check: strengthReport?.report,
+          migrate_dev_vault: isDevMigration,
+        });
+        master = "";
+        confirm = "";
+        strengthReport = null;
+        forgedInSession = true;
+        await probeEnvelope().catch(() => null);
+        await refreshSecurityStatus().catch(() => null);
+        step += 1;
+      } catch (raw) {
+        const err = raw as { message?: string };
+        forgeError = err.message ?? (appState.lang === "zh" ? "铸造失败" : "Forge failed");
+      } finally {
+        forging = false;
+      }
+      return;
+    }
     if (step === 3 && !recoveryReady) return;
-    if (step === 5) { finish(); return; }
+    if (step === 5) {
+      await finish();
+      return;
+    }
     step += 1;
   }
 
@@ -123,6 +218,7 @@
   }
 
   function skip() {
+    if (isMandatorySetup) return;
     if (step === 1) {
       pickTheme("dark");
       pickLang("zh");
@@ -131,11 +227,22 @@
       step = 5;
     } else if (step === 5) {
       appState.demoEmpty = true;
-      finish();
+      void finish();
     }
   }
 
-  function finish() {
+  async function finish() {
+    if (hasTauriRuntime()) {
+      try {
+        await bootstrap();
+      } catch {
+        /* 保持冷启动开启，由 Notice 呈现错误 */
+        return;
+      }
+      await probeEnvelope().catch(() => null);
+      await refreshSecurityStatus().catch(() => null);
+      appState.locked = false;
+    }
     appState.coldStartOpen = false;
     appState.page = "overview";
     showToast(t("cold_done"));
@@ -143,12 +250,12 @@
 
   function firstCard() {
     appState.demoEmpty = false;
-    finish();
+    void finish();
     appState.page = "vault";
   }
   function importVault() {
     appState.demoEmpty = false;
-    finish();
+    void finish();
     showToast(t("empty_ov_import"));
   }
 
@@ -191,6 +298,13 @@
         {/if}
       </div>
     </header>
+
+    {#if isDevMigration}
+      <div class="cs-migrate f-mono" role="status">
+        <span class="dot-warn"></span>
+        {appState.lang === "zh" ? "接管现有开发库 · vault.master 将迁移至 vault.envelope 并粉碎原文件" : "Migrate Dev Vault · vault.master will move into vault.envelope and the legacy file will be shredded"}
+      </div>
+    {/if}
 
     <div class="cs-body">
       <aside class="cs-rail" aria-label={t("cold_title")}>
@@ -302,11 +416,28 @@
             </div>
           </div>
 
-          {#if entropy < 2 && master.length >= 12}
-            <label class="weak-ack">
-              <input type="checkbox" bind:checked={weakAck} />
-              <span>{t("cold_weak_ack")}</span>
-            </label>
+          {#if !isMandatorySetup && hasTauriRuntime()}
+            <div class="cs-security-note f-mono">
+              <span class="dot-ok"></span>
+              {appState.lang === "zh" ? "信封已铸造，可直接继续，无需重复铸造。" : "Envelope already forged · you may continue without re-forging."}
+            </div>
+          {/if}
+
+          {#if backendWarnings.length > 0}
+            <div class="cs-warnings f-mono" role="status">
+              {#each backendWarnings as w (w)}
+                <span>{w}</span>
+              {/each}
+            </div>
+          {/if}
+
+          <label class="weak-ack">
+            <input type="checkbox" bind:checked={lossAck} />
+            <span style="font-size:11.5px;line-height:1.45;">{appState.lang === "zh" ? "Phase 1 暂未启用恢复短语，遗忘主口令将永久无法找回数据" : "Recovery phrase is not enabled in Phase 1; forgetting the master passphrase will permanently lock your data"}</span>
+          </label>
+
+          {#if forgeError}
+            <div class="cs-error" role="alert">{forgeError}</div>
           {/if}
 
           {#if !masterValid}
@@ -318,16 +449,16 @@
         {:else if step === 3}
           <div class="cs-eyebrow f-mono">03 · {t("cold_step3")}</div>
           <h1>{t("cold_recovery_title")}</h1>
-          <p class="cs-lead">{appState.lang === "zh" ? "恢复短语将于 Phase 3 启用，当前无独立恢复路径。" : "Recovery phrase will be enabled in Phase 3; currently no standalone recovery path."}</p>
+          <p class="cs-lead">{appState.lang === "zh" ? "BIP-39 恢复槽已预留于 vault.envelope，将在 Phase 3 开启；当前无独立恢复路径。" : "BIP-39 recovery slot is reserved in vault.envelope and will open in Phase 3; currently no standalone recovery path."}</p>
           <div class="countdown-card ready">
             <div class="countdown-head">
-              <span class="f-mono">PHASE 3</span>
-              <b>{appState.lang === "zh" ? "诚实说明" : "Honest notice"}</b>
+              <span class="f-mono">PHASE 3 · VAULT.ENVELOPE</span>
+              <b>{appState.lang === "zh" ? "恢复槽已预留" : "Recovery slot reserved"}</b>
             </div>
-            <p>{appState.lang === "zh" ? "当前版本不生成、不展示任何助记词，不做伪验证。请勾选确认后继续。" : "This build generates no mnemonic and performs no mock verification. Check to continue."}</p>
+            <p>{appState.lang === "zh" ? "当前版本 0 假词生成、不展示任何伪造助记词、不做伪验证；vault.envelope 已预留 recovery_slots 结构待 Phase 3 启用。请勾选确认后继续。" : "This build generates 0 fake words and performs no mock verification; recovery_slots are reserved in vault.envelope for Phase 3. Check to continue."}</p>
             <label class="st-lab-row" style="cursor:pointer;">
               <input type="checkbox" checked={recoveryAck} onchange={(e) => { recoveryAck = (e.target as HTMLInputElement).checked; }} />
-              <span>{appState.lang === "zh" ? "我已知晓：当前无独立恢复路径" : "I understand: no standalone recovery path yet"}</span>
+              <span>{appState.lang === "zh" ? "我已知晓：BIP-39 恢复槽将在 Phase 3 开启，当前无独立恢复路径" : "I understand: BIP-39 recovery opens in Phase 3; no standalone recovery path yet"}</span>
             </label>
           </div>
 
@@ -473,17 +604,17 @@
       </div>
       <div class="cs-foot-actions">
         {#if step > 1}
-          <button class="btn btn-xs" onclick={back}>{t("cold_back")}</button>
+          <button class="btn btn-xs" onclick={back} disabled={forging}>{t("cold_back")}</button>
         {/if}
-        {#if step === 1 || step === 4 || step === 5}
-          <button class="lnk btn-xs" onclick={skip}>{t("cold_skip")}</button>
+        {#if (step === 1 || step === 4 || step === 5) && !isMandatorySetup}
+          <button class="lnk btn-xs" onclick={skip} disabled={forging}>{t("cold_skip")}</button>
         {/if}
         <button
           class="btn btn-xs btn-gold cs-next"
-          onclick={next}
-          disabled={(step === 2 && !masterValid) || (step === 3 && !recoveryReady)}
+          onclick={() => void next()}
+          disabled={(step === 2 && !masterValid) || (step === 3 && !recoveryReady) || forging}
         >
-          {step === 5 ? t("cold_finish") : t("cold_next")}
+          {forging ? (appState.lang === "zh" ? "铸造中" : "Forging") : step === 5 ? t("cold_finish") : t("cold_next")}
         </button>
       </div>
     </footer>
@@ -508,6 +639,17 @@
   }
   .cs-head-right { display: flex; align-items: center; gap: 12px; }
   .cs-stepcount { font-size: 9.5px; color: var(--t-4); letter-spacing: 0.08em; }
+
+  .cs-migrate {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 22px; border-bottom: 1px solid var(--l-g);
+    background: var(--bg-1); color: var(--warn);
+    font-size: 11.5px; line-height: 1.45;
+  }
+  .cs-warnings {
+    display: flex; flex-direction: column; gap: 4px;
+    margin-top: 8px; font-size: 11.5px; line-height: 1.45; color: var(--warn);
+  }
 
   .cs-body { display: grid; grid-template-columns: 268px 1fr; min-height: 0; }
 

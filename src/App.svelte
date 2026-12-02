@@ -31,15 +31,85 @@
   import {
     bootstrap,
     hasTauriRuntime,
+    vaultStore,
     listMailMessages,
     revealSecret,
+    probeEnvelope,
+    lockVault,
+    touchActivity,
+    privateCopy,
+    reset as resetVaultStore,
   } from "./lib/stores/vaultStore.svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
   let isMac = false;
+  let lastHeartbeat = 0;
+
+  /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层。 */
+  function handleVaultLocked(): void {
+    appState.locked = true;
+    appState.settingsOpen = false;
+    appState.paletteOpen = false;
+    appState.keymapOpen = false;
+    appState.focusVaultId = null;
+    appState.consoleDraft = "";
+    clearNotice();
+    vaultReset();
+  }
+
+  function vaultReset(): void {
+    // 经 vaultStore.reset() 统一清空（含 probeStatus / clipboard / overview 全量）。
+    resetVaultStore();
+  }
+
+  /** 手动锁定：先同步落锁擦除，再调 Rust vault_lock 广播。 */
+  function triggerManualLock(): void {
+    handleVaultLocked();
+    showToast(t("lock_locked_toast"));
+    if (hasTauriRuntime()) {
+      void lockVault().catch(() => {});
+    }
+  }
+
+  let unlistenLocked: UnlistenFn | null = null;
+
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
-    // P1A-FE-WIRE：桌面端真实 bootstrap，失败经 Notice 呈现，绝不回退假数据。
-    if (hasTauriRuntime()) {
+    if (!hasTauriRuntime()) {
+      // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
+      appState.locked = false;
+      return;
+    }
+    void listen("vault://locked", () => {
+      handleVaultLocked();
+    }).then((fn) => {
+      unlistenLocked = fn;
+    }).catch(() => {});
+    // 冷启动路由：不开库探测信封状态，绝不先开 DB。
+    void probeEnvelope().then((probe) => {
+      if (!probe) {
+        handleVaultLocked();
+        showNotice({
+          tone: "error",
+          title: appState.lang === "zh" ? "信封探测失败" : "Envelope probe failed",
+          message: appState.lang === "zh" ? "无法探测保险库信封，已保持锁定。" : "Unable to probe vault envelope; staying locked.",
+          retry: true,
+        });
+        return;
+      }
+      const st = probe.envelope_status;
+      if (st === "uninitialized" || st === "dev_migration_needed") {
+        appState.locked = false;
+        appState.coldStartOpen = true;
+        return;
+      }
+      if (st === "locked" || st === "integrity_unchecked") {
+        handleVaultLocked();
+        return;
+      }
+      // unlocked
+      appState.locked = false;
+      appState.coldStartOpen = false;
       bootstrap().catch((raw) => {
         const msg = raw && typeof raw === "object" && "message" in raw
           ? String((raw as { message: unknown }).message)
@@ -51,8 +121,31 @@
           retry: true,
         });
       });
-    }
+    }).catch(() => {
+      handleVaultLocked();
+      showNotice({
+        tone: "error",
+        title: appState.lang === "zh" ? "保险库加载失败" : "Vault load failed",
+        message: appState.lang === "zh" ? "无法探测保险库信封，已保持锁定。" : "Unable to probe vault envelope; staying locked.",
+        retry: true,
+      });
+    });
+    return () => {
+      unlistenLocked?.();
+      unlistenLocked = null;
+    };
   });
+
+  // 节流用户活跃心跳：Tauri 内、未锁定、非冷启动时每 ~10s 上报一次。
+  function noteActivity(): void {
+    if (!hasTauriRuntime() || appState.locked || appState.coldStartOpen) return;
+    const now = Date.now();
+    if (now - lastHeartbeat < 10000) return;
+    lastHeartbeat = now;
+    void touchActivity().then((res) => {
+      if (res?.locked) handleVaultLocked();
+    }).catch(() => {});
+  }
 
   // 视图切换时滚动到顶部（无动画——避免 layout shift）
   $effect(() => {
@@ -80,7 +173,11 @@
 
   function closeTopmost(): boolean {
     if (appState.locked) return true;            // 锁定态不可用 Esc 绕过
-    if (appState.coldStartOpen) { appState.coldStartOpen = false; return true; }
+    if (appState.coldStartOpen) {
+      if (hasTauriRuntime() && !vaultStore.initialized) return true; // 强制冷启动完成前禁止 Esc 绕过
+      appState.coldStartOpen = false;
+      return true;
+    }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
     if (appState.keymapOpen) { appState.keymapOpen = false; return true; }
     if (appState.settingsOpen) { appState.settingsOpen = false; return true; }
@@ -88,8 +185,8 @@
     return false;
   }
 
-  /** 读取真实活跃验证码：最新未过期 verification_code_ref，经 revealSecret 解封。无命中返回 null。 */
-  async function readActiveOtp(): Promise<{ code: string; from: string } | null> {
+  /** 读取真实活跃验证码：最新未过期 verification_code_ref，仅校验非空后经 cold_blob_id 私拷。无命中返回 null。 */
+  async function readActiveOtp(): Promise<{ coldBlobId: string; mailboxEntityId: string; from: string } | null> {
     if (!hasTauriRuntime()) return null;
     try {
       const page = await listMailMessages({});
@@ -108,7 +205,7 @@
           const from = m.from && typeof m.from === "object"
             ? String((m.from as { address?: unknown }).address ?? "")
             : "";
-          return { code, from };
+          return { coldBlobId: ref.cold_blob_id, mailboxEntityId: m.mailbox_entity_id, from };
         } catch {
           continue;
         }
@@ -122,6 +219,9 @@
   function handleKeydown(e: KeyboardEvent) {
     const mod = e.metaKey || e.ctrlKey;
     const inField = editable(e.target);
+
+    // 用户活跃心跳（节流 ~10s；锁屏/冷启动态由 noteActivity 内部短路）。
+    noteActivity();
 
     // Esc 统一退栈
     if (e.key === "Escape") {
@@ -157,8 +257,7 @@
     // ⌘/Ctrl + L · 立即锁定（Windows 的 Ctrl+Alt+L 留给隐私遮蔽）
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
       e.preventDefault();
-      appState.locked = true;
-      showToast(t("lock_locked_toast"));
+      triggerManualLock();
       return;
     }
 
@@ -190,8 +289,17 @@
       if (appState.page === "register") {
         void readActiveOtp().then((otp) => {
           if (otp && !appState.mask) {
-            navigator.clipboard?.writeText(otp.code).catch(() => {});
-            showToast(t("copied"));
+            void privateCopy(
+              {
+                cold_blob_id: otp.coldBlobId,
+                target_entity_id: otp.mailboxEntityId,
+                target_field: "verification_code",
+                action: "totp_copy",
+                kind: "otp_copy",
+                context: "registration",
+              },
+              t("copied"),
+            );
           } else {
             showToast(appState.lang === "zh" ? "无可用验证码" : "No verification code available");
           }
@@ -209,7 +317,7 @@
   }
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown={handleKeydown} on:pointerdown={noteActivity} on:wheel={noteActivity} />
 
 <!-- 四段骨架: 44px / 1fr / auto / 28px -->
 <div
@@ -226,6 +334,7 @@
 
   <!-- 主舞台 1fr -->
   <main id="main-stage">
+    {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
     {#if appState.demoEmpty}
       <EmptyState view={appState.page} />
     {:else if appState.page === "overview"}
@@ -240,6 +349,7 @@
       <div class="stage-fallback f-mono">
         {appState.page}
       </div>
+    {/if}
     {/if}
   </main>
 

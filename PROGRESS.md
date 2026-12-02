@@ -27,7 +27,7 @@
 - [x] **[DONE] S0-CONTRACT**：已完成 `0002_staging.sql`（`staging_proposals` STRICT 强约束表 + `usage_events.kind`）与对应 JSON Schema、一次性冻结 P1A 写/查询/审单/风险/图谱 DTO 及 P1B 信封/锁屏 DTO（`src-tauri/src/ipc.rs`）与命令映射总表（`schemas/ch02/README.md`）、事务原子并发迁移、拆解 `graph.rs:1022` 10ms 墙钟 flaky 测试。PM 关口已放行 Phase 1A。
 
 ### 后续待放行阶段（严禁跨关口抢跑）
-- [x] **[SUBMITTED · AWAITING_P1A_GATE] Phase 1A（V0.1 真数据闭环 · 含 `P1A-FIX` 否决门 6 项清零，待 PM 签收放行 Phase 1B）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE` + `P1A-FIX`（`P1A-FIX-BE` ∥ `P1A-FIX-FE`：SQLCipher 7 张 CH-02 基础真相域表 + `staging_proposals` 含 `0003_monotonic_version_audit.sql` 单调版本锁与批次审计、`last4`/冷块共用校验与 `Zeroizing` 解封清零、注册硬拦截与 `password_ref` 提升、前端显露竞态/pending 游标队列/显式边换绑/假入口清零）。**已完成全量门禁，停机待 PM 签收放行 Phase 1B**。
-- [ ] **Phase 1B（真安全与 UX 深化 · 待 PM 放行）**：`P1B-SEC-LOCK` + `P1B-UX-DEPTH`（`vault.envelope` 原子信封 + 真锁屏 + `zeroize` + `ViewOverview` 去渐变 + 宣纸 WCAG AA 修复 + TOTP 微环 + 资产库星阵热图/历史回滚）。
+- [x] **[DONE] Phase 1A（V0.1 真数据闭环 · `94582cb` 已由 PM 签收放行 Phase 1B）**：`P1A-BE-CORE` + `P1A-FE-STORE` + `P1A-BE-RISK` + `P1A-FE-WIRE` + `P1A-FIX`（`P1A-FIX-BE` ∥ `P1A-FIX-FE`：SQLCipher 7 张 CH-02 基础真相域表 + `staging_proposals` 含 `0003_monotonic_version_audit.sql` 单调版本锁与批次审计、`last4`/冷块共用校验与 `Zeroizing` 解封清零、注册硬拦截与 `password_ref` 提升、前端显露竞态/pending 游标队列/显式边换绑/假入口清零）。
+- [x] **[SUBMITTED · AWAITING_V01_JUDGE_GATE] Phase 1B（真安全与 UX 深化 · 已提交并过双主题 CDP，待异构红队 `youzi/gpt-6.2-sol#max` V0.1 终验）**：Step 1（`c2d1001` `vault.envelope` 原子信封/Argon2id/HKDF/真锁屏/开发库接管/退避/`zeroize`/Win32 隐私剪贴板守卫 + `cb367a1` `ViewOverview` 去渐变/宣纸主题/TOTP 微环/资产库星阵热图/历史回滚）+ Step 2（前端无开库冷启动路由/真锁屏擦除/退避倒计时/口令轮换/安全偏好/`vaultStore.privateCopy` 全视图接线 + Release 零 dev 路径扫查 + `1600×1000`/`1280×800` 双主题无头 CDP WCAG AA 与零溢出实测通过）。待 `youzi/gpt-6.2-sol#max` 执行 Phase 1B / V0.1 终验否决门（严禁跨关口抢跑 Phase 2A）。
 - [ ] **Phase 2A–2B（邮箱中枢与本地智能）**：独立 `ViewMail.svelte`、独立审计 crate `mail-bridge`、注册台被动验证码条、真实本地 IDE 引擎与 SSH/OAuth 扩展。
 - [ ] **Phase 3–4（灾备同步与双向 MCP）**：24 词 BIP-39 复活、多端冲突 Diff、`<300KB` 离线 HTML、受限双向 MCP Server。

@@ -32,6 +32,7 @@
     refreshGraphProjection,
     rebindEdge,
     getRiskPropagation,
+    privateCopy,
   } from "../stores/vaultStore.svelte";
 
   type Palette = {
@@ -1204,13 +1205,12 @@
     zoomBy(Math.exp(-e.deltaY * 0.0013), p.x, p.y);
   }
 
-  function copyField(node: GraphNode, text: string) {
+  async function copyField(node: GraphNode, text: string) {
     if (appState.mask && node.sensitive) {
       showToast(t("mask_blocked"));
       return;
     }
-    navigator.clipboard?.writeText(text).catch(() => {});
-    showToast(t("copied"));
+    await privateCopy({ text, target_entity_id: node.id, target_field: "detail", action: "private_copy", context: "graph" }, t("copied"));
   }
 
   function copyFromHotspot(sx: number, sy: number): boolean {

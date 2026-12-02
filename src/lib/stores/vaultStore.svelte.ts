@@ -68,8 +68,21 @@ import type {
   VaultSecurityStatus,
   Entity,
   Edge,
+  ActivityHeartbeatResponse,
+  CheckPassphraseStrengthResponse,
+  ForgeMasterKeyRequest,
+  ForgeMasterKeyResponse,
+  LockVaultResult,
+  PrivateCopyRequest,
+  PrivateCopyResponse,
+  RotatePassphraseRequest,
+  RotatePassphraseResponse,
+  SecurityPrefs,
+  UnlockVaultRequest,
+  UnlockVaultResult,
+  VaultEnvelopeProbeResponse,
 } from "../types";
-import { appState, setPendingCount, setSecurityStatus } from "./appState.svelte";
+import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 
 /** 运行时哨兵：桌面 Tauri 宿主内为 true，纯浏览器为 false。 */
 export function hasTauriRuntime(): boolean {
@@ -129,12 +142,40 @@ function syncPending(count: number): void {
   appState.pendingCount = count;
 }
 
+/** 隐私剪贴板 TTL 倒计时句柄：新拷贝覆盖旧计时，锁屏/重置时清理。 */
+let clipboardTimer: ReturnType<typeof setInterval> | null = null;
+
+function clearClipboardTimer(): void {
+  if (clipboardTimer) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
+  }
+}
+
+function startClipboardCountdown(ttlSecs: number): void {
+  clearClipboardTimer();
+  vaultStore.clipboardRemainingSecs = ttlSecs;
+  if (ttlSecs <= 0) return;
+  clipboardTimer = setInterval(() => {
+    const left = vaultStore.clipboardRemainingSecs - 1;
+    vaultStore.clipboardRemainingSecs = left > 0 ? left : 0;
+    if (left <= 0) {
+      clearClipboardTimer();
+      vaultStore.clipboardLastSha256 = null;
+    }
+  }, 1000);
+}
+
 class VaultStoreState {
   loading = $state(false);
   error = $state<IpcError | null>(null);
   initialized = $state(false);
   isPreviewMode = $state(!hasTauriRuntime());
   securityStatus = $state<VaultSecurityStatus | null>(null);
+  probeStatus = $state<VaultEnvelopeProbeResponse | null>(null);
+  securityPrefs = $state<SecurityPrefs | null>(null);
+  clipboardRemainingSecs = $state(0);
+  clipboardLastSha256 = $state<string | null>(null);
   overview = $state<OverviewSnapshot | null>(null);
   entities = $state<EntitySummary[]>([]);
   archivedEntities = $state<EntitySummary[]>([]);
@@ -155,6 +196,100 @@ class VaultStoreState {
   pendingStagingCount = $derived(
     this.stagingProposals.filter((p) => p.status === "pending").length,
   );
+
+  /** 不开库信封探测；预览态返回 null 并标记预览空态。 */
+  async probeEnvelope(): Promise<VaultEnvelopeProbeResponse | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return null;
+    }
+    const probe = await invokeCommand<VaultEnvelopeProbeResponse>("vault_probe_envelope");
+    vaultStore.probeStatus = probe;
+    return probe;
+  }
+
+  async checkPassphraseStrength(passphrase: string): Promise<CheckPassphraseStrengthResponse | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return null;
+    }
+    return invokeCommand<CheckPassphraseStrengthResponse>("vault_check_passphrase_strength", {
+      request: { passphrase },
+    });
+  }
+
+  async forgeMasterKey(request: ForgeMasterKeyRequest): Promise<ForgeMasterKeyResponse> {
+    return invokeCommand<ForgeMasterKeyResponse>("vault_forge_master_key", { request });
+  }
+
+  async unlockVault(request: UnlockVaultRequest): Promise<UnlockVaultResult> {
+    return invokeCommand<UnlockVaultResult>("vault_unlock", { request });
+  }
+
+  async lockVault(): Promise<LockVaultResult | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return null;
+    }
+    return invokeCommand<LockVaultResult>("vault_lock");
+  }
+
+  async rotatePassphrase(request: RotatePassphraseRequest): Promise<RotatePassphraseResponse> {
+    return invokeCommand<RotatePassphraseResponse>("vault_rotate_passphrase", { request });
+  }
+
+  async getSecurityPrefs(): Promise<SecurityPrefs | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return null;
+    }
+    const prefs = await invokeCommand<SecurityPrefs>("vault_get_security_prefs");
+    vaultStore.securityPrefs = prefs;
+    return prefs;
+  }
+
+  async updateSecurityPrefs(request: SecurityPrefs): Promise<SecurityPrefs> {
+    const prefs = await invokeCommand<SecurityPrefs>("vault_update_security_prefs", { request });
+    vaultStore.securityPrefs = prefs;
+    return prefs;
+  }
+
+  async touchActivity(): Promise<ActivityHeartbeatResponse | null> {
+    if (!hasTauriRuntime()) return null;
+    try {
+      return await invoke<ActivityHeartbeatResponse>("vault_touch_activity");
+    } catch {
+      return null;
+    }
+  }
+
+  async privateCopy(request: PrivateCopyRequest, toastLabel?: string): Promise<PrivateCopyResponse | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      if (request.text) {
+        try {
+          await navigator.clipboard?.writeText(request.text);
+        } catch {
+          /* 预览态剪贴板不可用时静默 */
+        }
+        if (toastLabel) showToast(toastLabel);
+        return { copied: true, sha256: "", ttl_secs: 0 };
+      }
+      return null;
+    }
+    const res = await invokeCommand<PrivateCopyResponse>("vault_private_copy", { request });
+    vaultStore.clipboardLastSha256 = res.sha256;
+    startClipboardCountdown(res.ttl_secs);
+    if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
+    if (res.usage_event_id && vaultStore.initialized) {
+      void refreshOverview().catch(() => {});
+    }
+    return res;
+  }
+
+  reset(): void {
+    doResetStore();
+  }
 }
 
 export const vaultStore = new VaultStoreState();
@@ -669,8 +804,13 @@ export async function bootstrap(): Promise<void> {
 }
 
 /** 锁屏/切换保险库时清空内存缓存，阻断高敏字段残留。 */
-export function reset(): void {
+function doResetStore(): void {
+  clearClipboardTimer();
   vaultStore.securityStatus = null;
+  vaultStore.probeStatus = null;
+  vaultStore.securityPrefs = null;
+  vaultStore.clipboardRemainingSecs = 0;
+  vaultStore.clipboardLastSha256 = null;
   vaultStore.overview = null;
   vaultStore.entities = [];
   vaultStore.archivedEntities = [];
@@ -688,5 +828,64 @@ export function reset(): void {
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
+  appState.settingsOpen = false;
+  appState.paletteOpen = false;
+  appState.keymapOpen = false;
+  appState.focusVaultId = null;
+  appState.consoleDraft = "";
   syncPending(0);
+  setSecurityStatus(null);
+}
+
+export function reset(): void {
+  doResetStore();
+}
+
+/* --------------------------- P1B 信封 / 安全 / 剪贴板 --------------------------- */
+
+export async function probeEnvelope(): Promise<VaultEnvelopeProbeResponse | null> {
+  return vaultStore.probeEnvelope();
+}
+
+export async function checkPassphraseStrength(
+  passphrase: string,
+): Promise<CheckPassphraseStrengthResponse | null> {
+  return vaultStore.checkPassphraseStrength(passphrase);
+}
+
+export async function forgeMasterKey(request: ForgeMasterKeyRequest): Promise<ForgeMasterKeyResponse> {
+  return vaultStore.forgeMasterKey(request);
+}
+
+export async function unlockVault(request: UnlockVaultRequest): Promise<UnlockVaultResult> {
+  return vaultStore.unlockVault(request);
+}
+
+export async function lockVault(): Promise<LockVaultResult | null> {
+  return vaultStore.lockVault();
+}
+
+export async function rotatePassphrase(
+  request: RotatePassphraseRequest,
+): Promise<RotatePassphraseResponse> {
+  return vaultStore.rotatePassphrase(request);
+}
+
+export async function getSecurityPrefs(): Promise<SecurityPrefs | null> {
+  return vaultStore.getSecurityPrefs();
+}
+
+export async function updateSecurityPrefs(request: SecurityPrefs): Promise<SecurityPrefs> {
+  return vaultStore.updateSecurityPrefs(request);
+}
+
+export async function touchActivity(): Promise<ActivityHeartbeatResponse | null> {
+  return vaultStore.touchActivity();
+}
+
+export async function privateCopy(
+  request: PrivateCopyRequest,
+  toastLabel?: string,
+): Promise<PrivateCopyResponse | null> {
+  return vaultStore.privateCopy(request, toastLabel);
 }

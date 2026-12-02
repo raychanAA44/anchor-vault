@@ -1269,11 +1269,11 @@
   .fsm-rail { display: flex; flex-wrap: wrap; gap: 4px 10px; }
   .fsm-step {
     display: inline-flex; align-items: center; gap: 4px;
-    font-size: 8.5px; color: var(--t-4); letter-spacing: 0.02em;
+    font-size: 11px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.02em;
   }
-  .fsm-step i { font-style: normal; color: var(--t-4); opacity: 0.6; }
+  .fsm-step i { font-style: normal; color: var(--t-4); }
   .fsm-step.on { color: var(--gold); }
-  .fsm-step.on i { color: var(--gold); opacity: 1; }
+  .fsm-step.on i { color: var(--gold); }
   .fsm-step.passed { color: var(--t-3); }
   .ae-title { font-size: 11.5px; font-weight: 600; color: var(--t-2); margin-top: 2px; }
   .artifact-empty p { font-size: 10.5px; color: var(--t-4); line-height: 1.5; max-width: 460px; }

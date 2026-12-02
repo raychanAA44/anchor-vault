@@ -16,6 +16,7 @@
     refreshOverview,
     revealSecret,
     recordUsageEvent,
+    privateCopy,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
 
@@ -165,10 +166,8 @@
         const r = await revealSecret({ cold_blob_id: ref.cold_blob_id, target_entity_id: accountId, target_field: "totp" });
         return await deriveTotp(r.plaintext, Date.now());
       })();
-      await navigator.clipboard?.writeText(fresh).catch(() => {});
-      totpCode = fresh;
-      showToast(`${t("copied")}: ${label}`);
-      try { await recordUsageEvent({ action: "totp_copy", target_entity_id: accountId, target_field: "totp", context: "overview" }); } catch { /* ignore */ }
+      const res = await privateCopy({ text: fresh, target_entity_id: accountId, target_field: "totp", action: "totp_copy", kind: "totp_copy", context: "overview" }, `${t("copied")}: ${label}`);
+      if (res) totpCode = fresh;
     } catch { showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed"); }
   }
 
@@ -243,7 +242,7 @@
   });
   onDestroy(() => { if (copyTimer) clearTimeout(copyTimer); });
 
-  // ---- 隐私复制（高敏字段经 revealSecret 解封，用后即清） ----
+  // ---- 隐私复制（Tauri 内经 vault_private_copy，密文不进 WebView JS；预览态由 store 回退） ----
   async function copySecret(
     blobId: string | undefined,
     entityId: string,
@@ -257,13 +256,7 @@
       return;
     }
     try {
-      const plain = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
-      const text = plain.plaintext;
-      await navigator.clipboard?.writeText(text).catch(() => {});
-      showToast(`${t("copied")}: ${label}`);
-      try {
-        await recordUsageEvent({ action, target_entity_id: entityId, target_field: field, context: "overview" });
-      } catch { /* 遥测失败不打断复制 */ }
+      await privateCopy({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field, action, context: "overview" }, `${t("copied")}: ${label}`);
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
@@ -352,18 +345,14 @@
       if (!cardExp) await loadCardSecrets(activeCard.id);
       const v = cardExp ?? (revealing ? cardExp : null);
       if (!v) { showToast(appState.lang === "zh" ? "暂无有效期" : "No expiry"); return; }
-      await navigator.clipboard?.writeText(v).catch(() => {});
+      await privateCopy({ text: v, target_entity_id: activeCard.id, target_field: "exp", action: "private_copy", context: "overview" }, `${t("copied")}: ${label}`);
       markCopied("c_exp");
-      showToast(`${t("copied")}: ${label}`);
-      try { await recordUsageEvent({ action: "private_copy", target_entity_id: activeCard.id, target_field: "exp", context: "overview" }); } catch { /* ignore */ }
       return;
     }
     if (kind === "zip") {
       if (!cardZip) { showToast(appState.lang === "zh" ? "暂无邮编" : "No postal code"); return; }
-      await navigator.clipboard?.writeText(cardZip).catch(() => {});
+      await privateCopy({ text: cardZip, target_entity_id: activeCard.id, target_field: "postal", action: "address_copy", context: "overview" }, `${t("copied")}: ${label}`);
       markCopied("c_zip");
-      showToast(`${t("copied")}: ${label}`);
-      try { await recordUsageEvent({ action: "address_copy", target_entity_id: activeCard.id, target_field: "postal", context: "overview" }); } catch { /* ignore */ }
       return;
     }
     try {

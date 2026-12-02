@@ -27,6 +27,7 @@
     recordUsageEvent,
     refreshOverview,
     refreshGraphProjection,
+    privateCopy,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
   import type { EntityType, EntitySummary, SecretRef, SshAlgorithm } from "../types";
@@ -243,25 +244,18 @@
       return;
     }
     try {
-      const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field });
-      await navigator.clipboard?.writeText(r.plaintext).catch(() => {});
-      showToast(`${t("copied")}: ${label}`);
-      try {
-        await recordUsageEvent({ action: "private_copy", target_entity_id: entityId, target_field: field, context: "vault" });
-      } catch { /* ignore */ }
+      // 密文直达 Rust 私拷，绝不经 revealSecret 落 WebView 明文。
+      await privateCopy({ cold_blob_id: blobId, target_entity_id: entityId, target_field: field, action: "private_copy", context: "vault" }, `${t("copied")}: ${label}`);
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
   }
 
   // ---- 非密文字段明文复制（独立地址簿结构化字段，遮蔽开启时阻断） ----
-  function copyPlainText(text: string, label: string) {
+  async function copyPlainText(text: string, label: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
     if (!text) return;
-    try {
-      navigator.clipboard?.writeText(text).catch(() => {});
-      showToast(`${t("copied")} · ${label}`);
-    } catch { /* 剪贴板不可用时静默 */ }
+    await privateCopy({ text, target_entity_id: selectedId ?? undefined, target_field: label, action: "address_copy", context: "vault" }, `${t("copied")} · ${label}`);
   }
   function addrText(key: string): string {
     const v = (detail?.entity.attributes as unknown as Record<string, unknown> | undefined)?.[key];

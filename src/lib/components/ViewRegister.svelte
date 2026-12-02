@@ -26,6 +26,7 @@
     revealSecret,
     refreshOverview,
     refreshGraphProjection,
+    privateCopy,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
   import type {
@@ -133,14 +134,18 @@
     });
     return () => { cancelled = true; };
   });
-  function copyMicro(text: string, key: string) {
+  async function copyMicro(text: string, key: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
     if (!text) return;
-    try { navigator.clipboard?.writeText(text).catch(() => {}); } catch { /* 剪贴板不可用时静默 */ }
+    await privateCopy({ text, target_entity_id: slots.addr || undefined, target_field: key, action: "address_copy", context: "registration" }, `${t("copied")} · ${key}`);
     microCopied = key;
     if (microTimer) clearTimeout(microTimer);
     microTimer = setTimeout(() => { microCopied = null; }, 1200);
-    showToast(`${t("copied")} · ${key}`);
+  }
+
+  async function copyLiveOtp() {
+    if (appState.mask || !liveOtp) return;
+    await privateCopy({ text: liveOtp.code, target_field: "otp", action: "totp_copy", kind: "otp_copy", context: "registration" }, appState.lang === "zh" ? "OTP 已复制" : "OTP copied");
   }
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
@@ -905,7 +910,7 @@
           <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({liveOtp.from})</span>
           <span style="flex:1;"></span>
           <button class="cp"
-            onclick={() => { if (!appState.mask && liveOtp) { navigator.clipboard?.writeText(liveOtp.code).catch(() => {}); showToast("OTP 已复制"); } }}>
+            onclick={() => void copyLiveOtp()}>
             {t("va_copy")}
           </button>
         </div>
