@@ -928,7 +928,7 @@ button.mx-cell { cursor: pointer; background: transparent; border-top: none; bor
 button.mx-cell:hover { outline: 1px solid var(--gold); outline-offset: -1px; }
 button.mx-cell:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
 button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
-.mx-zero { color: var(--t-4); opacity: 0.55; }
+.mx-zero { color: var(--t-4); }
 
 .v-item-name {
   font-size: 13px; font-weight: 500; color: var(--t-1);

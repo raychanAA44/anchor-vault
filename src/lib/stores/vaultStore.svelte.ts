@@ -166,6 +166,13 @@ function startClipboardCountdown(ttlSecs: number): void {
   }, 1000);
 }
 
+/**
+ * 会话纪元：锁屏 / 重置（doResetStore）时自增。
+ * 所有异步 IPC 在首个 await 前捕获当前纪元，写回 $state 前校验；
+ * 不匹配即判定为跨会话陈旧响应，丢弃且不回写高敏数据、错误态或加载态。
+ */
+let sessionEpoch = 0;
+
 class VaultStoreState {
   loading = $state(false);
   error = $state<IpcError | null>(null);
@@ -197,13 +204,20 @@ class VaultStoreState {
     this.stagingProposals.filter((p) => p.status === "pending").length,
   );
 
+  /** 只读会话纪元：供调用方判定响应是否属于当前会话，不提供写入口。 */
+  get sessionEpoch(): number {
+    return sessionEpoch;
+  }
+
   /** 不开库信封探测；预览态返回 null 并标记预览空态。 */
   async probeEnvelope(): Promise<VaultEnvelopeProbeResponse | null> {
     if (!hasTauriRuntime()) {
       notePreviewEmpty();
       return null;
     }
+    const epoch = sessionEpoch;
     const probe = await invokeCommand<VaultEnvelopeProbeResponse>("vault_probe_envelope");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.probeStatus = probe;
     return probe;
   }
@@ -243,13 +257,18 @@ class VaultStoreState {
       notePreviewEmpty();
       return null;
     }
+    const epoch = sessionEpoch;
     const prefs = await invokeCommand<SecurityPrefs>("vault_get_security_prefs");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.securityPrefs = prefs;
     return prefs;
   }
 
   async updateSecurityPrefs(request: SecurityPrefs): Promise<SecurityPrefs> {
+    const epoch = sessionEpoch;
     const prefs = await invokeCommand<SecurityPrefs>("vault_update_security_prefs", { request });
+    // 返回值签名非空：跨会话陈旧响应不回写 $state，仅回显本次请求值，避免旧会话偏好回流。
+    if (epoch !== sessionEpoch) return request;
     vaultStore.securityPrefs = prefs;
     return prefs;
   }
@@ -277,7 +296,9 @@ class VaultStoreState {
       }
       return null;
     }
+    const epoch = sessionEpoch;
     const res = await invokeCommand<PrivateCopyResponse>("vault_private_copy", { request });
+    if (epoch !== sessionEpoch) return null;
     vaultStore.clipboardLastSha256 = res.sha256;
     startClipboardCountdown(res.ttl_secs);
     if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
@@ -297,6 +318,8 @@ export const vaultStore = new VaultStoreState();
 /** 桌面端真实 IPC；预览模式由各调用方显式短路，本函数绝不回退 Mock。 */
 async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   syncPreviewFlag();
+  // 捕获当前会话纪元：await 期间若锁屏/重置，陈旧错误绝不再写回 $state。
+  const epoch = sessionEpoch;
   if (!hasTauriRuntime()) {
     const err = previewRejected();
     vaultStore.error = err;
@@ -304,19 +327,21 @@ async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Pr
   }
   try {
     const data = await invoke<T>(cmd, args);
-    vaultStore.error = null;
+    if (epoch === sessionEpoch) vaultStore.error = null;
     return data;
   } catch (raw) {
     const parsed = toIpcError(raw);
-    vaultStore.error = parsed;
+    if (epoch === sessionEpoch) vaultStore.error = parsed;
     throw parsed;
   }
 }
 
 function withLoading<T>(task: () => Promise<T>): Promise<T> {
+  const epoch = sessionEpoch;
   vaultStore.loading = true;
   return task().finally(() => {
-    vaultStore.loading = false;
+    // 仅当纪元未变时清除加载态，避免陈旧 finally 覆盖锁屏/重置后的新会话状态。
+    if (epoch === sessionEpoch) vaultStore.loading = false;
   });
 }
 
@@ -334,7 +359,9 @@ export async function initDatabase(): Promise<DatabaseInitResult | null> {
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const res = await invokeCommand<DatabaseInitResult>("vault_initialize_database");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.initialized = true;
     return res;
   });
@@ -348,7 +375,9 @@ export async function refreshSecurityStatus(): Promise<VaultSecurityStatus | nul
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const s = await invokeCommand<VaultSecurityStatus>("vault_security_status");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.securityStatus = s;
     setSecurityStatus(s);
     return s;
@@ -376,7 +405,9 @@ export async function listEntities(query: EntityQuery = {}): Promise<Page<Entity
     return empty;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const page = await invokeCommand<Page<EntitySummary>>("vault_list_entities", { query });
+    if (epoch !== sessionEpoch) return emptyPage<EntitySummary>();
     if (query.only_archived) vaultStore.archivedEntities = page.items ?? [];
     else if (!query.include_archived) vaultStore.entities = page.items ?? [];
     // include_archived=true 时不覆盖主列表，避免污染当前筛选视图
@@ -391,7 +422,9 @@ export async function getEntity(entity_id: string): Promise<EntityDetail | null>
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const detail = await invokeCommand<EntityDetail>("vault_get_entity", { entity_id });
+    if (epoch !== sessionEpoch) return null;
     vaultStore.selectedEntity = detail;
     return detail;
   });
@@ -440,7 +473,9 @@ export async function listUsageEvents(
     return emptyPage<UsageEvent>();
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const page = await invokeCommand<Page<UsageEvent>>("vault_list_usage_events", { query });
+    if (epoch !== sessionEpoch) return emptyPage<UsageEvent>();
     vaultStore.usageEvents = page.items ?? [];
     return page;
   });
@@ -448,7 +483,9 @@ export async function listUsageEvents(
 
 export async function recordUsageEvent(request: RecordUsageEventRequest): Promise<UsageEvent> {
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const saved = await invokeCommand<UsageEvent>("vault_record_usage_event", { request });
+    if (epoch !== sessionEpoch) return saved;
     // 成功后刷新遥测快照与近期用量，保持总览一致。
     try {
       await refreshOverview();
@@ -473,9 +510,11 @@ export async function listFieldHistory(
     return emptyPage<FieldHistoryEntry>();
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const page = await invokeCommand<Page<FieldHistoryEntry>>("vault_list_field_history", {
       query,
     });
+    if (epoch !== sessionEpoch) return emptyPage<FieldHistoryEntry>();
     vaultStore.fieldHistory = page.items ?? [];
     return page;
   });
@@ -500,10 +539,12 @@ export async function listRegistrationDrafts(
     return emptyPage<RegistrationDraft>();
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const page = await invokeCommand<Page<RegistrationDraft>>(
       "vault_list_registration_drafts",
       { query },
     );
+    if (epoch !== sessionEpoch) return emptyPage<RegistrationDraft>();
     vaultStore.registrationDrafts = page.items ?? [];
     return page;
   });
@@ -526,7 +567,9 @@ export async function refreshOverview(): Promise<OverviewSnapshot | null> {
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const snap = await invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.overview = snap;
     return snap;
   });
@@ -549,7 +592,9 @@ export async function listGroups(): Promise<Group[]> {
     return [];
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const groups = await invokeCommand<Group[]>("vault_list_groups");
+    if (epoch !== sessionEpoch) return [];
     vaultStore.groups = groups ?? [];
     return vaultStore.groups;
   });
@@ -559,8 +604,11 @@ export async function listGroups(): Promise<Group[]> {
 
 export async function upsertGroup(request: UpsertGroupRequest): Promise<Group> {
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const saved = await invokeCommand<Group>("vault_upsert_group", { request });
-    await listGroups().catch(() => undefined);
+    if (epoch === sessionEpoch) {
+      await listGroups().catch(() => undefined);
+    }
     return saved;
   });
 }
@@ -647,11 +695,13 @@ export async function listStagingProposals(
     return emptyPage<StagingProposal>();
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const status = query.status ?? "pending";
     const page = query.page ?? { limit: 50 };
     const res = await invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
       query: { ...query, status, page },
     });
+    if (epoch !== sessionEpoch) return emptyPage<StagingProposal>();
     const items = res.items ?? [];
     if (query.page?.cursor) {
       const seen = new Set(vaultStore.stagingProposals.map((p) => p.id));
@@ -686,10 +736,13 @@ export async function createStagingProposal(
   request: CreateStagingProposalRequest,
 ): Promise<StagingProposal> {
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const created = await invokeCommand<StagingProposal>("vault_create_staging_proposal", {
       request,
     });
-    await listStagingProposals({}).catch(() => undefined);
+    if (epoch === sessionEpoch) {
+      await listStagingProposals({}).catch(() => undefined);
+    }
     return created;
   });
 }
@@ -698,11 +751,14 @@ export async function resolveStagingProposal(
   request: ResolveStagingRequest,
 ): Promise<ResolveStagingResponse> {
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const res = await invokeCommand<ResolveStagingResponse>(
       "vault_resolve_staging_proposal",
       { request },
     );
-    await listStagingProposals({}).catch(() => undefined);
+    if (epoch === sessionEpoch) {
+      await listStagingProposals({}).catch(() => undefined);
+    }
     return res;
   });
 }
@@ -716,9 +772,11 @@ export async function getRiskPropagation(
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const report = await invokeCommand<RiskPropagationReport>("vault_get_risk_propagation", {
       entity_id,
     });
+    if (epoch !== sessionEpoch) return null;
     vaultStore.lastRiskReport = report;
     return report;
   });
@@ -733,9 +791,11 @@ export async function preflightScore(
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const res = await invokeCommand<PreflightScoreResponse>("vault_preflight_score", {
       request,
     });
+    if (epoch !== sessionEpoch) return null;
     vaultStore.preflight = res;
     return res;
   });
@@ -748,7 +808,9 @@ export async function refreshGraphProjection(): Promise<GraphProjectionResponse 
     return null;
   }
   return withLoading(async () => {
+    const epoch = sessionEpoch;
     const proj = await invokeCommand<GraphProjectionResponse>("vault_get_graph_projection");
+    if (epoch !== sessionEpoch) return null;
     vaultStore.graphProjection = proj;
     return proj;
   });
@@ -773,6 +835,7 @@ export async function bootstrap(): Promise<void> {
     setSecurityStatus(null);
     return;
   }
+  const epoch = sessionEpoch;
   vaultStore.loading = true;
   try {
     const [securityStatus, overview, entitiesPage, groups, stagingPage] = await Promise.all([
@@ -784,6 +847,8 @@ export async function bootstrap(): Promise<void> {
         query: { status: "pending", page: { limit: 50 } },
       }),
     ]);
+    // 聚合结果仅在会话纪元未变时落库，锁屏/重置后一律丢弃陈旧快照。
+    if (epoch !== sessionEpoch) return;
     vaultStore.securityStatus = securityStatus;
     vaultStore.overview = overview;
     vaultStore.entities = entitiesPage.items ?? [];
@@ -796,15 +861,20 @@ export async function bootstrap(): Promise<void> {
     setSecurityStatus(securityStatus);
     syncPending(vaultStore.stagingTotal);
   } catch (raw) {
-    vaultStore.error = toIpcError(raw);
-    throw vaultStore.error;
+    // 锁屏/重置后到达的陈旧失败不写回错误态，也不向调用方抛出旧会话异常。
+    if (epoch !== sessionEpoch) return;
+    const parsed = toIpcError(raw);
+    vaultStore.error = parsed;
+    throw parsed;
   } finally {
-    vaultStore.loading = false;
+    if (epoch === sessionEpoch) vaultStore.loading = false;
   }
 }
 
 /** 锁屏/切换保险库时清空内存缓存，阻断高敏字段残留。 */
 function doResetStore(): void {
+  // 递增会话纪元：作废所有在途 IPC 响应，杜绝锁屏/重置后旧会话数据回填。
+  sessionEpoch += 1;
   clearClipboardTimer();
   vaultStore.securityStatus = null;
   vaultStore.probeStatus = null;

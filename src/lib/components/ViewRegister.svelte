@@ -9,7 +9,7 @@
        右翼：预填清单 + 密码策略切换 + OTP 被动展示条 + 3秒关联边核对摘要 + 确认入库
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -81,8 +81,11 @@
   // 被动 OTP 条：初始 null，无真实命中隐藏渲染
   let liveOtp = $state<{ code: string; from: string } | null>(null);
 
-  // 确认入库摘要弹出
+  // 确认入库摘要弹出 + 真实 3 秒倒计时（关闭 / 完成 / 卸载即清，重复开启不堆叠）
   let showConfirm = $state(false);
+  let confirmCountdown = $state(0);
+  let committing = $state(false);
+  let confirmTimer: ReturnType<typeof setInterval> | null = null;
 
   // [临时] 勾选与归档语义
   let tempMarks = $state({ email: false, phone: false, proxy: false, id: false, card: false, addr: false });
@@ -595,15 +598,47 @@
     }
   }
 
+  // ---- 3 秒确认倒计时：真实每秒递减，关闭 / 完成 / 卸载必须清零，防重复开启堆叠 ----
+  function clearConfirmTimer() {
+    if (confirmTimer !== null) {
+      clearInterval(confirmTimer);
+      confirmTimer = null;
+    }
+  }
+  function stopConfirmCountdown() {
+    clearConfirmTimer();
+    confirmCountdown = 0;
+  }
+  function openConfirm() {
+    if (showConfirm) return;
+    clearConfirmTimer();
+    showConfirm = true;
+    confirmCountdown = 3;
+    confirmTimer = setInterval(() => {
+      if (confirmCountdown <= 1) {
+        confirmCountdown = 0;
+        clearConfirmTimer();
+        return;
+      }
+      confirmCountdown -= 1;
+    }, 1000);
+  }
+  function closeConfirm() {
+    showConfirm = false;
+    stopConfirmCountdown();
+  }
+  onDestroy(stopConfirmCountdown);
+
   // ---- 确认入库（密码先经 sealSecret 封入冷块，仅掩码 + SecretRef 落草稿） ----
   async function commitReg() {
+    if (committing) return;
+    committing = true;
     commitError = null;
-    if (!hasTauriRuntime()) {
-      showToast(appState.lang === "zh" ? "预览模式·不持久化" : "Preview · not persisted");
-      showConfirm = false;
-      return;
-    }
     try {
+      if (!hasTauriRuntime()) {
+        showToast(appState.lang === "zh" ? "预览模式·不持久化" : "Preview · not persisted");
+        return;
+      }
       const draft = await persistDraft();
       const savedIds = new Set((draft.temp_assets ?? []).map((asset) => asset.temp_id));
       const tempIds = SLOT_KINDS
@@ -632,8 +667,10 @@
     } catch (raw) {
       commitError = errorReasons(raw);
       showToast(`${appState.lang === "zh" ? "入库失败" : "Commit failed"} · ${commitError.join(" · ")}`);
+    } finally {
+      committing = false;
+      closeConfirm();
     }
-    showConfirm = false;
   }
 
   const tier = $derived(preflight?.overall_tier ?? null);
@@ -917,12 +954,15 @@
       {/if}
 
       <div class="cs-actions">
-        <button class="btn btn-xs btn-gold" onclick={() => { showConfirm = true; }}>{t("commit_reg")}</button>
+        <button class="btn btn-xs btn-gold" onclick={openConfirm}>{t("commit_reg")}</button>
       </div>
 
       {#if showConfirm}
         <div class="confirm-summary" role="dialog" aria-label={t("cf_title")}>
-          <div class="cs-head"><span>{t("cf_title")}</span><span class="f-mono">3s</span></div>
+          <div class="cs-head">
+            <span>{t("cf_title")}</span>
+            <span class="cd f-mono" role="timer">{confirmCountdown > 0 ? `${confirmCountdown}s` : appState.lang === "zh" ? "就绪" : "ready"}</span>
+          </div>
           <div class="cs-row"><span class="cs-k">platform</span><b>{platform}</b></div>
           <div class="cs-row"><span class="cs-k">group</span><b>{regGroup || "—"}</b></div>
           <div class="cs-row"><span class="cs-k">tier</span><b>{tier ?? "—"}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
@@ -933,8 +973,20 @@
           <div class="cs-row"><span class="cs-k">{t("cf_billing")}</span><span>{checked.card && addrLockedToCard ? t("card_bill") : t("custom_addr")}</span></div>
           <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono">{authMode === "password" ? masked(password) : "—"}</span></div>
           <div class="cs-actions">
-            <button class="btn btn-xs btn-gold" onclick={() => { void commitReg(); }}>{t("commit_reg")}</button>
-            <button class="btn btn-xs" onclick={() => { showConfirm = false; }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
+            <button
+              class="btn btn-xs btn-gold"
+              disabled={confirmCountdown > 0 || committing}
+              onclick={() => { void commitReg(); }}
+            >
+              {#if confirmCountdown > 0}
+                {t("commit_reg")} · {confirmCountdown}s
+              {:else if committing}
+                {appState.lang === "zh" ? "入库中" : "Committing"}
+              {:else}
+                {t("commit_reg")}
+              {/if}
+            </button>
+            <button class="btn btn-xs" onclick={closeConfirm} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
           </div>
         </div>
       {/if}
@@ -1029,14 +1081,21 @@
 .micro-cp:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
 .micro-cp:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
 
-/* 资产块：永不隐藏 */
+/* 资产块：永不隐藏；未勾选以实色底板 + 结构发丝线降权，绝不以透明度压低对比度 */
 .block {
   position: relative; padding: 8px 0 9px 10px; margin-left: -10px;
   border-bottom: 1px solid var(--l-1);
-  transition: background 0.2s, box-shadow 0.2s, opacity 0.15s;
+  transition: background 0.2s, box-shadow 0.2s;
 }
-.block.unchecked         { opacity: 0.48; }
-.block.unchecked:hover   { opacity: 0.85; }
+.block.unchecked {
+  background: var(--bg-1);
+  box-shadow: inset 2px 0 0 var(--l-1);
+}
+.block.unchecked:hover {
+  background: var(--hov);
+  box-shadow: inset 2px 0 0 var(--gold);
+}
+.block.unchecked .blk-title { color: var(--t-4); }
 
 .blk-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1125,9 +1184,12 @@
   background: var(--bg-0); flex-shrink: 0; overflow: hidden;
 }
 .cs-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 6px 10px; font-size: 11px; font-weight: 600; color: var(--gold);
   border-bottom: 1px solid var(--l-1); background: var(--act);
+  line-height: 1.45;
 }
+.cd { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
 .cs-body { padding: 4px 0; }
 .cs-row {
   display: grid; grid-template-columns: 60px 1fr; gap: 8px; align-items: center;
@@ -1138,5 +1200,13 @@
 .cs-actions {
   display: flex; justify-content: flex-end; gap: 6px;
   padding: 6px 10px; border-top: 1px solid var(--l-1);
+}
+/* 倒计时宽度锁定：秒数递减时按钮不抽动相邻控件（0px 抖动） */
+.cs-actions .btn-gold { min-width: 108px; justify-content: center; }
+/* 禁用态：实色底 + 实色文字，不用 opacity / 半透明压低对比度 */
+.cs-actions .btn:disabled,
+.cs-actions .btn:disabled:hover {
+  background: var(--bg-2); border-color: var(--l-1); color: var(--t-3);
+  filter: none; cursor: not-allowed;
 }
 </style>

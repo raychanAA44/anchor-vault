@@ -20,9 +20,8 @@ use crate::runtime::VaultRuntime;
 
 /// 统一真锁入口：锁会话并向前端广播 `vault://locked`。
 fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
-    if runtime.is_locked() {
-        return;
-    }
+    // 无条件推进 session_epoch 并广播：即使当前已是 Locked，也必须在系统休眠 /
+    // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
     let result = runtime.lock();
     let _ = app.emit("vault://locked", result);
 }

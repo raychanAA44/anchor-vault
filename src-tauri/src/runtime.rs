@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
@@ -45,6 +45,8 @@ pub struct VaultRuntime {
     security_prefs: Mutex<SecurityPrefs>,
     active_envelope: Mutex<Option<VaultEnvelope>>,
     last_activity_ms: AtomicI64,
+    envelope_io_lock: Arc<Mutex<()>>,
+    session_epoch: AtomicU64,
 }
 
 pub enum VaultSessionState {
@@ -154,6 +156,8 @@ impl VaultRuntime {
             security_prefs: Mutex::new(security_prefs),
             active_envelope: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
+            envelope_io_lock: Arc::new(Mutex::new(())),
+            session_epoch: AtomicU64::new(0),
         }
     }
 
@@ -179,6 +183,8 @@ impl VaultRuntime {
             security_prefs: Mutex::new(load_security_prefs(&data_dir)),
             active_envelope: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
+            envelope_io_lock: Arc::new(Mutex::new(())),
+            session_epoch: AtomicU64::new(0),
         })
     }
 
@@ -194,6 +200,17 @@ impl VaultRuntime {
         self.dev_mode
     }
 
+    /// 信封 I/O 专用序列化锁：命令层在 `spawn_blocking` 内最外层持有，
+    /// 路径锁（`envelope::with_path_lock`）永远在其内层。
+    pub fn envelope_io_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.envelope_io_lock)
+    }
+
+    /// 跨 Rust 会话代次：任何一次 `lock()`（包括原本已锁定）都会推进。
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
     pub fn is_locked(&self) -> bool {
         self.state
             .lock()
@@ -201,13 +218,19 @@ impl VaultRuntime {
             .unwrap_or(true)
     }
 
-    /// 统一真锁：丢弃 SQLCipher / 冷块 / 邻接索引，并仅清理本应用写入的剪贴板。
+    /// 统一真锁：无条件推进会话代次，丢弃 SQLCipher / 冷块 / 邻接索引，
+    /// 并仅清理本应用写入的剪贴板。
     pub fn lock(&self) -> LockVaultResult {
-        if let Ok(mut guard) = self.state.lock() {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
             *guard = VaultSessionState::Locked;
-        }
-        if let Ok(mut envelope) = self.active_envelope.lock() {
-            *envelope = None;
+            if let Ok(mut envelope) = self.active_envelope.lock() {
+                *envelope = None;
+            }
         }
         let _ = clipboard::clear_if_owned();
         LockVaultResult {
@@ -232,37 +255,76 @@ impl VaultRuntime {
         }
     }
 
-    pub fn install_unlocked(&self, prepared: PreparedUnlock) -> Result<(), IpcError> {
+    pub fn install_unlocked(
+        &self,
+        expected_epoch: u64,
+        prepared: PreparedUnlock,
+    ) -> Result<(), IpcError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            drop(prepared);
+            return Err(IpcError::crypto_locked(
+                "解锁期间金库已锁定，已丢弃本次解锁会话",
+            ));
+        }
         *guard = VaultSessionState::Unlocked(prepared.session);
-        drop(guard);
+        // 在仍持有 state 锁时写入活动信封，确保并发 lock() 一定在其后清空。
         if let Ok(mut active) = self.active_envelope.lock() {
             *active = Some(prepared.envelope);
         }
+        drop(guard);
         let _ = self.touch_activity();
         Ok(())
     }
 
-    pub fn replace_envelope(&self, envelope: VaultEnvelope) -> Result<(), IpcError> {
+    pub fn replace_envelope(
+        &self,
+        expected_epoch: u64,
+        envelope: VaultEnvelope,
+    ) -> Result<(), IpcError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            drop(envelope);
+            return Err(IpcError::crypto_locked(
+                "口令轮换期间金库已锁定，已丢弃本次信封更新",
+            ));
+        }
         let mut active = self
             .active_envelope
             .lock()
             .map_err(|_| IpcError::storage("信封状态锁已中毒"))?;
         *active = Some(envelope);
+        drop(active);
+        drop(guard);
         Ok(())
     }
 
-    /// 当前活动信封；锁定时回退到磁盘 `vault.envelope`（只读 JSON，不开库）。
+    /// 当前活动信封；锁定时回退到磁盘 `vault.envelope`（优先主文件，损坏时
+    /// 从同代 `.bak` 恢复），只读 JSON，不开库。
     pub fn envelope_snapshot(&self) -> Result<Option<VaultEnvelope>, IpcError> {
+        let io_lock = self.envelope_io_lock();
+        let _guard = io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.envelope_snapshot_locked()
+    }
+
+    fn envelope_snapshot_locked(&self) -> Result<Option<VaultEnvelope>, IpcError> {
         if let Ok(active) = self.active_envelope.lock() {
             if let Some(envelope) = active.as_ref() {
                 return Ok(Some(envelope.clone()));
             }
         }
-        VaultEnvelope::load_optional(&self.envelope_path()).map_err(envelope_error)
+        let path = self.envelope_path();
+        envelope::with_path_lock(&path, || {
+            VaultEnvelope::load_optional_with_recovery_locked(&path).map_err(envelope_error)
+        })
     }
 
     fn envelope_path(&self) -> PathBuf {
@@ -339,10 +401,29 @@ impl VaultRuntime {
 
     /// 读取并校验 `vault.envelope`，执行持久化退避与 Argon2id 解锁。
     ///
-    /// 成功时不安装会话，仅返回 `PreparedUnlock`；调用方负责切换运行时状态。
+    /// 主信封缺失/损坏时从同代 `.bak` 恢复；恢复成功后必须先以用户口令完成
+    /// `open_root_key`（AEAD tag + AAD 通过），才把已验证信封写回修复主文件。
     pub fn prepare_unlock(data_dir: &Path, passphrase: &str) -> Result<PreparedUnlock, IpcError> {
         let envelope_path = data_dir.join(ENVELOPE_FILE);
-        let mut envelope = VaultEnvelope::load(&envelope_path).map_err(envelope_error)?;
+        envelope::with_path_lock(&envelope_path, || {
+            #[cfg(any(debug_assertions, test))]
+            Self::resume_dev_cleanup_for_unlock(data_dir, &envelope_path)?;
+            Self::prepare_unlock_locked(data_dir, passphrase, &envelope_path)
+        })
+    }
+
+    fn prepare_unlock_locked(
+        data_dir: &Path,
+        passphrase: &str,
+        envelope_path: &Path,
+    ) -> Result<PreparedUnlock, IpcError> {
+        let (mut envelope, recovered) = match VaultEnvelope::load(envelope_path) {
+            Ok(envelope) => (envelope, false),
+            Err(_) => (
+                VaultEnvelope::load_with_recovery_locked(envelope_path).map_err(envelope_error)?,
+                true,
+            ),
+        };
         let now_ms = envelope::now_millis();
 
         if let Some(retry_after_secs) = envelope.active_cooldown_secs(now_ms) {
@@ -358,7 +439,7 @@ impl VaultRuntime {
                 envelope.record_failure(now_ms);
                 let failed_attempts = envelope.failed_attempts;
                 envelope
-                    .save_atomic(&envelope_path)
+                    .save_atomic_locked(envelope_path)
                     .map_err(envelope_error)?;
                 let retry_after_secs = envelope.active_cooldown_secs(now_ms).unwrap_or(0);
                 return Err(if retry_after_secs > 0 {
@@ -372,15 +453,16 @@ impl VaultRuntime {
         let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
         let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
             .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-        let session = Self::open_session(data_dir, &keys)?;
 
-        if envelope.failed_attempts != 0 || envelope.cooldown_until_ms.is_some() {
+        // 只有 AEAD/AAD 验证通过后才允许把恢复出的信封写回主文件。
+        if recovered || envelope.failed_attempts != 0 || envelope.cooldown_until_ms.is_some() {
             envelope.clear_failures();
             envelope
-                .save_atomic(&envelope_path)
+                .save_atomic_locked(envelope_path)
                 .map_err(envelope_error)?;
         }
 
+        let session = Self::open_session(data_dir, &keys)?;
         Ok(PreparedUnlock { envelope, session })
     }
 
@@ -394,23 +476,57 @@ impl VaultRuntime {
         confirm_weak_ack: bool,
     ) -> Result<PreparedUnlock, IpcError> {
         Self::enforce_passphrase_strength(passphrase, confirm_weak_ack)?;
-        if data_dir.join(ENVELOPE_FILE).is_file() {
+        let envelope_path = data_dir.join(ENVELOPE_FILE);
+        envelope::with_path_lock(&envelope_path, || {
+            #[cfg(any(debug_assertions, test))]
+            {
+                if migrate_dev_vault {
+                    return Self::prepare_dev_migration_locked(
+                        data_dir,
+                        passphrase,
+                        params,
+                        recovery_slots,
+                    );
+                }
+            }
+            #[cfg(not(any(debug_assertions, test)))]
+            {
+                if migrate_dev_vault {
+                    return Err(IpcError::invalid_argument(
+                        "Release 构建禁止迁移开发态遗留密钥",
+                    ));
+                }
+            }
+            Self::prepare_forge_fresh_locked(
+                data_dir,
+                passphrase,
+                params,
+                recovery_slots,
+                &envelope_path,
+            )
+        })
+    }
+
+    fn prepare_forge_fresh_locked(
+        data_dir: &Path,
+        passphrase: &str,
+        params: Argon2Params,
+        recovery_slots: &[RecoverySlot],
+        envelope_path: &Path,
+    ) -> Result<PreparedUnlock, IpcError> {
+        if VaultEnvelope::exists(envelope_path) {
             return Err(IpcError::conflict(
                 "vault.envelope 已存在；请使用解锁或口令轮换，禁止覆盖",
             ));
         }
-
-        #[cfg(any(debug_assertions, test))]
-        if migrate_dev_vault {
-            return Self::prepare_dev_migration(data_dir, passphrase, params, recovery_slots);
-        }
-        #[cfg(not(any(debug_assertions, test)))]
-        if migrate_dev_vault {
-            return Err(IpcError::invalid_argument(
-                "Release 构建禁止迁移开发态遗留密钥",
+        if VaultEnvelope::load_optional_with_recovery_locked(envelope_path)
+            .map_err(envelope_error)?
+            .is_some()
+        {
+            return Err(IpcError::conflict(
+                "vault.envelope.bak 可恢复；请使用解锁恢复，禁止覆盖",
             ));
         }
-
         envelope::validate_production_params(&params).map_err(envelope_error)?;
         let root_key = crate::core::crypto::MasterKey::from_bytes(
             crypto::random_bytes::<KEY_LEN>()
@@ -421,20 +537,42 @@ impl VaultRuntime {
         let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
         let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
             .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-        let session = Self::open_session(data_dir, &keys)?;
-        envelope
-            .save_atomic(&data_dir.join(ENVELOPE_FILE))
-            .map_err(envelope_error)?;
+
+        let artifacts = DbArtifacts::capture(data_dir);
+        // 先原子落盘信封，再打开会话；任一步失败都必须回滚本轮半成品。
+        if let Err(err) = envelope.save_atomic_locked(envelope_path) {
+            rollback_forge_attempt(data_dir, &artifacts);
+            return Err(envelope_error(err));
+        }
+        let session = match Self::open_session(data_dir, &keys) {
+            Ok(session) => session,
+            Err(err) => {
+                rollback_forge_attempt(data_dir, &artifacts);
+                return Err(err);
+            }
+        };
         Ok(PreparedUnlock { envelope, session })
     }
 
     #[cfg(any(debug_assertions, test))]
-    fn prepare_dev_migration(
+    fn prepare_dev_migration_locked(
         data_dir: &Path,
         passphrase: &str,
         params: Argon2Params,
         recovery_slots: &[RecoverySlot],
     ) -> Result<PreparedUnlock, IpcError> {
+        let envelope_path = data_dir.join(ENVELOPE_FILE);
+        let has_envelope = VaultEnvelope::exists(&envelope_path)
+            || VaultEnvelope::exists(&envelope::envelope_backup_path(data_dir));
+        if has_envelope {
+            return Self::resume_dev_migration_locked(data_dir, passphrase, &envelope_path);
+        }
+        if envelope::dev_migration_pending(data_dir) {
+            // 上一次迁移在信封落盘前中断：保留 legacy 材料并清除孤儿标记后重试。
+            envelope::clear_dev_migration_marker(data_dir).map_err(envelope_error)?;
+        }
+
+        let artifacts = DbArtifacts::capture(data_dir);
         let envelope = envelope::forge_from_dev(
             data_dir,
             passphrase.as_bytes(),
@@ -448,13 +586,90 @@ impl VaultRuntime {
         let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
         let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
             .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-        // 先验证旧库/冷块在旧 RootKey 下真实可读，再落盘新信封。
-        let session = Self::open_session(data_dir, &keys)?;
+        // 先验证旧库/冷块在旧 RootKey 下真实可读，再落盘待清理标记与新信封。
+        let session = match Self::open_session(data_dir, &keys) {
+            Ok(session) => session,
+            Err(err) => {
+                rollback_db_artifacts(data_dir, &artifacts);
+                return Err(err);
+            }
+        };
+        if let Err(err) = envelope::write_dev_migration_marker(data_dir) {
+            drop(session);
+            rollback_db_artifacts(data_dir, &artifacts);
+            return Err(envelope_error(err));
+        }
+        if let Err(err) = envelope.save_atomic_locked(&envelope_path) {
+            drop(session);
+            let _ = envelope::clear_dev_migration_marker(data_dir);
+            rollback_forge_attempt(data_dir, &artifacts);
+            return Err(envelope_error(err));
+        }
+        if let Err(err) = envelope::destroy_legacy_dev_material(data_dir) {
+            // 严禁开放会话；保留标记与已落盘信封，等待下一次续办。
+            return Err(envelope_error(err));
+        }
+        if let Err(err) = envelope::clear_dev_migration_marker(data_dir) {
+            return Err(envelope_error(err));
+        }
+        Ok(PreparedUnlock { envelope, session })
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn resume_dev_migration_locked(
+        data_dir: &Path,
+        passphrase: &str,
+        envelope_path: &Path,
+    ) -> Result<PreparedUnlock, IpcError> {
+        let mut envelope =
+            VaultEnvelope::load_with_recovery_locked(envelope_path).map_err(envelope_error)?;
+        let now_ms = envelope::now_millis();
+        let root_key = match envelope.open_root_key(passphrase.as_bytes()) {
+            Ok(root_key) => root_key,
+            Err(_) => {
+                envelope.record_failure(now_ms);
+                let failed_attempts = envelope.failed_attempts;
+                envelope
+                    .save_atomic_locked(envelope_path)
+                    .map_err(envelope_error)?;
+                return Err(wrong_passphrase_error(failed_attempts));
+            }
+        };
+        envelope.clear_failures();
         envelope
-            .save_atomic(&data_dir.join(ENVELOPE_FILE))
+            .save_atomic_locked(envelope_path)
             .map_err(envelope_error)?;
         envelope::destroy_legacy_dev_material(data_dir).map_err(envelope_error)?;
+        envelope::clear_dev_migration_marker(data_dir).map_err(envelope_error)?;
+        let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
+        let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
+        let session = Self::open_session(data_dir, &keys)?;
         Ok(PreparedUnlock { envelope, session })
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn resume_dev_cleanup_for_unlock(
+        data_dir: &Path,
+        envelope_path: &Path,
+    ) -> Result<(), IpcError> {
+        let pending = envelope::dev_migration_pending(data_dir);
+        let legacy = envelope::legacy_dev_material_present(data_dir);
+        if !pending && !legacy {
+            return Ok(());
+        }
+        let has_envelope = VaultEnvelope::exists(envelope_path)
+            || VaultEnvelope::exists(&envelope::envelope_backup_path(data_dir));
+        if pending && !has_envelope {
+            // 信封尚未落盘：保留 legacy 材料，清掉孤儿标记后交给正常解锁报错。
+            envelope::clear_dev_migration_marker(data_dir).map_err(envelope_error)?;
+            return Ok(());
+        }
+        if has_envelope {
+            envelope::destroy_legacy_dev_material(data_dir).map_err(envelope_error)?;
+            envelope::clear_dev_migration_marker(data_dir).map_err(envelope_error)?;
+        }
+        Ok(())
     }
 
     /// 仅重包裹同一 RootKey + `hkdf_salt`；`vault.db` 与 `.blob` 完全不动。
@@ -466,7 +681,21 @@ impl VaultRuntime {
     ) -> Result<VaultEnvelope, IpcError> {
         Self::enforce_passphrase_strength(new_passphrase, confirm_weak_ack)?;
         let envelope_path = data_dir.join(ENVELOPE_FILE);
-        let mut envelope = VaultEnvelope::load(&envelope_path).map_err(envelope_error)?;
+        envelope::with_path_lock(&envelope_path, || {
+            Self::rotate_envelope_locked(current_passphrase, new_passphrase, &envelope_path)
+        })
+    }
+
+    fn rotate_envelope_locked(
+        current_passphrase: &str,
+        new_passphrase: &str,
+        envelope_path: &Path,
+    ) -> Result<VaultEnvelope, IpcError> {
+        let mut envelope = match VaultEnvelope::load(envelope_path) {
+            Ok(envelope) => envelope,
+            Err(_) => VaultEnvelope::load_with_recovery_locked(envelope_path)
+                .map_err(envelope_error)?,
+        };
         let now_ms = envelope::now_millis();
 
         if let Some(retry_after_secs) = envelope.active_cooldown_secs(now_ms) {
@@ -482,7 +711,7 @@ impl VaultRuntime {
                 envelope.record_failure(now_ms);
                 let failed_attempts = envelope.failed_attempts;
                 envelope
-                    .save_atomic(&envelope_path)
+                    .save_atomic_locked(envelope_path)
                     .map_err(envelope_error)?;
                 let retry_after_secs = envelope.active_cooldown_secs(now_ms).unwrap_or(0);
                 return Err(if retry_after_secs > 0 {
@@ -496,19 +725,37 @@ impl VaultRuntime {
         let next = envelope
             .rewrap(&root_key, new_passphrase.as_bytes())
             .map_err(envelope_error)?;
-        next.save_atomic(&envelope_path).map_err(envelope_error)?;
+        // 先提交新主信封，再以全文件零覆写销毁旧口令 .bak，最后写同代新副本。
+        next.save_primary_only_locked(envelope_path)
+            .map_err(envelope_error)?;
+        envelope::destroy_backup_locked(envelope_path).map_err(envelope_error)?;
+        next.save_backup_only_locked(envelope_path)
+            .map_err(envelope_error)?;
         Ok(next)
     }
 
     /// 只读探测：绝不打开 `vault.db`，也不运行 Argon2id。
     pub fn probe_envelope(&self) -> Result<VaultEnvelopeProbeResponse, IpcError> {
         let locked = self.is_locked();
-        let envelope_exists = VaultEnvelope::exists(&self.envelope_path());
+        let envelope_path = self.envelope_path();
+        let backup_path = envelope::envelope_backup_path(&self.data_dir);
+        let envelope_file_exists = VaultEnvelope::exists(&envelope_path);
+        let backup_file_exists = VaultEnvelope::exists(&backup_path);
         let db_exists = self.db_path().is_file();
         #[cfg(any(debug_assertions, test))]
-        let dev_material_exists = self.data_dir.join("vault.master").is_file();
+        let dev_material_exists = envelope::legacy_dev_material_present(&self.data_dir)
+            || envelope::dev_migration_pending(&self.data_dir);
         #[cfg(not(any(debug_assertions, test)))]
         let dev_material_exists = false;
+
+        let envelope = {
+            let io_lock = self.envelope_io_lock();
+            let _guard = io_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.envelope_snapshot_locked()?
+        };
+        let envelope_exists = envelope.is_some() || envelope_file_exists || backup_file_exists;
 
         let envelope_status = if !locked {
             EnvelopeStatus::Unlocked
@@ -520,7 +767,6 @@ impl VaultRuntime {
             EnvelopeStatus::Uninitialized
         };
 
-        let envelope = self.envelope_snapshot()?;
         let (envelope_version, argon2_params, recovery_slot_kinds, failed_attempts, retry_after_secs) =
             match envelope {
                 Some(envelope) => {
@@ -583,6 +829,41 @@ fn envelope_error(err: EnvelopeError) -> IpcError {
         ),
         other => IpcError::storage(other.to_string()),
     }
+}
+
+struct DbArtifacts {
+    db: bool,
+    wal: bool,
+    shm: bool,
+}
+
+impl DbArtifacts {
+    fn capture(data_dir: &Path) -> Self {
+        Self {
+            db: data_dir.join("vault.db").exists(),
+            wal: data_dir.join("vault.db-wal").exists(),
+            shm: data_dir.join("vault.db-shm").exists(),
+        }
+    }
+}
+
+fn rollback_db_artifacts(data_dir: &Path, artifacts: &DbArtifacts) {
+    for (name, existed) in [
+        ("vault.db", artifacts.db),
+        ("vault.db-wal", artifacts.wal),
+        ("vault.db-shm", artifacts.shm),
+    ] {
+        if !existed {
+            let _ = fs::remove_file(data_dir.join(name));
+        }
+    }
+}
+
+fn rollback_forge_attempt(data_dir: &Path, artifacts: &DbArtifacts) {
+    envelope::cleanup_temp_artifacts(data_dir);
+    let _ = fs::remove_file(data_dir.join(ENVELOPE_FILE));
+    let _ = fs::remove_file(envelope::envelope_backup_path(data_dir));
+    rollback_db_artifacts(data_dir, artifacts);
 }
 
 fn rate_limited_error(failed_attempts: u32, retry_after_secs: u64) -> IpcError {
@@ -789,7 +1070,8 @@ mod tests {
         expire_cooldown(&dir);
         let runtime = VaultRuntime::new_locked(&dir, true);
         let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
-        runtime.install_unlocked(prepared).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
         assert!(!runtime.is_locked());
         let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
         assert_eq!(envelope.failed_attempts, 0);
@@ -814,7 +1096,8 @@ mod tests {
 
         let runtime = VaultRuntime::new_locked(&dir, true);
         let prepared = VaultRuntime::prepare_unlock(&dir, old_passphrase).unwrap();
-        runtime.install_unlocked(prepared).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
 
         let (blob_id, blob_path) = runtime
             .with_session(|session| {
@@ -843,7 +1126,24 @@ mod tests {
             true,
         )
         .unwrap();
-        runtime.replace_envelope(rotated).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.replace_envelope(epoch, rotated).unwrap();
+
+        let rotated_main = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
+        assert!(
+            rotated_main.open_root_key(old_passphrase.as_bytes()).is_err(),
+            "旧口令绝不能解开当前 vault.envelope"
+        );
+        let rotated_backup =
+            VaultEnvelope::load(&dir.join(envelope::ENVELOPE_BACKUP_FILE)).unwrap();
+        assert!(
+            rotated_backup.open_root_key(old_passphrase.as_bytes()).is_err(),
+            "旧口令绝不能解开同代 vault.envelope.bak"
+        );
+        assert!(
+            rotated_backup.open_root_key(new_passphrase.as_bytes()).is_ok(),
+            "同代 .bak 必须由新口令成功解锁"
+        );
 
         assert_eq!(
             crypto::sha256_hex(&fs::read(&blob_path).unwrap()),
@@ -940,7 +1240,8 @@ mod tests {
         assert!(dir.join(ENVELOPE_FILE).is_file());
 
         let migrated = VaultRuntime::new_locked(&dir, true);
-        migrated.install_unlocked(prepared).unwrap();
+        let epoch = migrated.session_epoch();
+        migrated.install_unlocked(epoch, prepared).unwrap();
         let count = migrated
             .with_session(|session| {
                 Ok(session
@@ -1030,7 +1331,8 @@ mod tests {
         write_test_envelope(&dir, "idle passphrase 1!", [41u8; KEY_LEN]);
         let runtime = VaultRuntime::new_locked(&dir, true);
         let prepared = VaultRuntime::prepare_unlock(&dir, "idle passphrase 1!").unwrap();
-        runtime.install_unlocked(prepared).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
         runtime
             .update_security_prefs(SecurityPrefs {
                 idle_lock_minutes: 5,
@@ -1044,6 +1346,256 @@ mod tests {
         assert!(runtime.should_idle_lock(now + 5 * 60_000));
         runtime.lock();
         assert!(!runtime.should_idle_lock(now + 60 * 60_000));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_wrong_unlocks_serialize_backoff_without_temp_residue() {
+        let dir = temp_dir("concurrent-unlock");
+        write_test_envelope(&dir, "correct concurrent 1!", [81u8; KEY_LEN]);
+        let attempts = 4u32;
+        let mut handles = Vec::new();
+        for _ in 0..attempts {
+            let data_dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                VaultRuntime::prepare_unlock(&data_dir, "wrong concurrent 1!")
+                    .unwrap_err()
+                    .code
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), IpcErrorCode::CryptoLocked);
+        }
+
+        let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
+        assert_eq!(
+            envelope.failed_attempts, attempts,
+            "并发错误解锁的退避计数绝不能丢失"
+        );
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "并发解锁不得残留 .tmp");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_and_unlock_recover_corrupt_primary_from_same_generation_backup() {
+        let dir = temp_dir("recover-unlock");
+        let first_pass = "backup recovery pass 1!";
+        let second_pass = "backup recovery pass 2!";
+        let first = envelope::forge_with_test_params(
+            first_pass.as_bytes(),
+            test_params(),
+            &[],
+            &MasterKey::from_bytes([91u8; KEY_LEN]),
+        )
+        .unwrap();
+        first
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+        let second = envelope::forge_with_test_params(
+            second_pass.as_bytes(),
+            test_params(),
+            &[],
+            &MasterKey::from_bytes([92u8; KEY_LEN]),
+        )
+        .unwrap();
+        second
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+        assert!(dir.join(envelope::ENVELOPE_BACKUP_FILE).is_file());
+        fs::write(dir.join(ENVELOPE_FILE), b"{ corrupt").unwrap();
+
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let probe = runtime.probe_envelope().unwrap();
+        assert!(probe.locked);
+        assert_eq!(probe.envelope_status, EnvelopeStatus::Locked);
+        assert_eq!(probe.envelope_version, Some(1));
+        assert!(probe.argon2_params.is_some());
+        assert!(probe.envelope_exists);
+        assert!(!dir.join("vault.db").exists(), "探测绝不能创建 vault.db");
+
+        let snapshot = runtime.envelope_snapshot().unwrap().unwrap();
+        assert!(snapshot.open_root_key(first_pass.as_bytes()).is_ok());
+        assert!(snapshot.open_root_key(second_pass.as_bytes()).is_err());
+
+        let err = VaultRuntime::prepare_unlock(&dir, "wrong recovery pass 1!").unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+        assert!(
+            VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).is_ok(),
+            "错误口令也必须把恢复出的同代信封写回修复主文件"
+        );
+        let prepared = VaultRuntime::prepare_unlock(&dir, first_pass).unwrap();
+        let repaired = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
+        assert!(repaired.open_root_key(first_pass.as_bytes()).is_ok());
+        assert_eq!(repaired.failed_attempts, 0);
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        assert!(!runtime.is_locked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_forge_rolls_back_orphans_and_rejects_late_install_after_lock() {
+        let dir = temp_dir("forge-retry");
+        let passphrase = "Forge-Retry-9!";
+        fs::create_dir(dir.join("vault.db")).unwrap();
+        let err = VaultRuntime::prepare_forge(
+            &dir,
+            passphrase,
+            VaultRuntime::default_argon2_params(),
+            &[],
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Storage);
+        assert!(!dir.join(ENVELOPE_FILE).exists());
+        assert!(!dir.join(envelope::ENVELOPE_BACKUP_FILE).exists());
+        assert!(dir.join("vault.db").is_dir(), "不得删除原本已存在的库路径");
+        assert!(!dir.join("vault.db-wal").exists());
+        assert!(!dir.join("vault.db-shm").exists());
+
+        fs::remove_dir(dir.join("vault.db")).unwrap();
+        let prepared = VaultRuntime::prepare_forge(
+            &dir,
+            passphrase,
+            VaultRuntime::default_argon2_params(),
+            &[],
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(dir.join(ENVELOPE_FILE).is_file());
+        assert!(dir.join("vault.db").is_file());
+
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.lock();
+        assert_eq!(runtime.session_epoch(), epoch + 1);
+        let err = runtime.install_unlocked(epoch, prepared).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+        assert!(runtime.is_locked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_unlock_resumes_pending_cleanup_and_refuses_until_legacy_is_gone() {
+        let dir = temp_dir("pending-cleanup");
+        let passphrase = "Pending-Cleanup-9!";
+        write_test_envelope(&dir, passphrase, [101u8; KEY_LEN]);
+        fs::write(
+            dir.join(envelope::DEV_MIGRATION_PENDING_FILE),
+            b"pending\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.join("vault.master")).unwrap();
+
+        let err = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Storage);
+        assert!(dir.join(envelope::DEV_MIGRATION_PENDING_FILE).exists());
+        assert!(dir.join("vault.master").exists());
+
+        fs::remove_dir(dir.join("vault.master")).unwrap();
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        assert!(!dir.join("vault.master").exists());
+        assert!(!dir.join(envelope::DEV_MIGRATION_PENDING_FILE).exists());
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        assert!(!runtime.is_locked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migrate_cleanup_failure_blocks_session_and_resumes_after_unblock() {
+        let dir = temp_dir("migrate-resume");
+        let passphrase = "Migrate-Resume-9!";
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        runtime.lock();
+
+        let salt_path = dir.join("vault.kdf-salt");
+        let mut permissions = fs::metadata(&salt_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&salt_path, permissions).unwrap();
+
+        let err = VaultRuntime::prepare_forge(
+            &dir,
+            passphrase,
+            VaultRuntime::default_argon2_params(),
+            &[],
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Storage);
+        assert!(dir.join(ENVELOPE_FILE).is_file());
+        assert!(dir.join(envelope::DEV_MIGRATION_PENDING_FILE).exists());
+        assert!(salt_path.exists(), "清理失败时必须保留待续办材料");
+        assert!(!dir.join("vault.master").exists());
+
+        let err = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Storage);
+        assert!(dir.join(envelope::DEV_MIGRATION_PENDING_FILE).exists());
+
+        let mut permissions = fs::metadata(&salt_path).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&salt_path, permissions).unwrap();
+        let prepared = VaultRuntime::prepare_forge(
+            &dir,
+            passphrase,
+            VaultRuntime::default_argon2_params(),
+            &[],
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!dir.join("vault.master").exists());
+        assert!(!salt_path.exists());
+        assert!(!dir.join(envelope::DEV_MIGRATION_PENDING_FILE).exists());
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        assert!(!runtime.is_locked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_advances_epoch_even_when_already_locked_and_rejects_late_updates() {
+        let dir = temp_dir("epoch");
+        let passphrase = "Epoch-Guard-9!";
+        write_test_envelope(&dir, passphrase, [111u8; KEY_LEN]);
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+
+        runtime.lock();
+        assert_eq!(
+            runtime.session_epoch(),
+            epoch + 1,
+            "即使原本已 Locked，lock() 也必须推进代次"
+        );
+        let err = runtime.install_unlocked(epoch, prepared).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+        assert!(runtime.is_locked());
+
+        let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.lock();
+        assert_eq!(runtime.session_epoch(), epoch + 1);
+        let err = runtime.replace_envelope(epoch, envelope).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        assert!(!runtime.is_locked());
         let _ = fs::remove_dir_all(&dir);
     }
 }

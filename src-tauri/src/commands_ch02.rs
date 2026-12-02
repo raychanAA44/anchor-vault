@@ -138,8 +138,13 @@ pub async fn vault_forge_master_key(
     let data_dir = state.data_dir().to_path_buf();
     let passphrase = Zeroizing::new(request.passphrase.clone());
     let response_slots = slots.clone();
+    let epoch_before = state.session_epoch();
+    let envelope_io_lock = state.envelope_io_lock();
 
     let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = envelope_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         VaultRuntime::prepare_forge(
             &data_dir,
             passphrase.as_str(),
@@ -154,7 +159,7 @@ pub async fn vault_forge_master_key(
 
     let envelope_version = prepared.envelope().version;
     let argon2_params = prepared.envelope().argon2_params;
-    state.install_unlocked(prepared)?;
+    state.install_unlocked(epoch_before, prepared)?;
     Ok(ForgeMasterKeyResponse {
         forged: true,
         envelope_version,
@@ -173,12 +178,17 @@ pub async fn vault_unlock(
 ) -> Result<UnlockVaultResult, IpcError> {
     let data_dir = state.data_dir().to_path_buf();
     let passphrase = Zeroizing::new(request.passphrase.clone());
+    let epoch_before = state.session_epoch();
+    let envelope_io_lock = state.envelope_io_lock();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = envelope_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         VaultRuntime::prepare_unlock(&data_dir, passphrase.as_str())
     })
     .await
     .map_err(join_error)??;
-    state.install_unlocked(prepared)?;
+    state.install_unlocked(epoch_before, prepared)?;
     Ok(UnlockVaultResult {
         unlocked: true,
         envelope_status: EnvelopeStatus::Unlocked,
@@ -213,8 +223,13 @@ pub async fn vault_rotate_passphrase(
     let current_passphrase = Zeroizing::new(request.current_passphrase.clone());
     let new_passphrase = Zeroizing::new(request.new_passphrase.clone());
     let confirm_weak_ack = request.confirm_weak_ack;
+    let epoch_before = state.session_epoch();
+    let envelope_io_lock = state.envelope_io_lock();
 
     let envelope = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = envelope_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         VaultRuntime::rotate_envelope(
             &data_dir,
             current_passphrase.as_str(),
@@ -226,7 +241,7 @@ pub async fn vault_rotate_passphrase(
     .map_err(join_error)??;
 
     let envelope_version = envelope.version;
-    state.replace_envelope(envelope)?;
+    state.replace_envelope(epoch_before, envelope)?;
     let _ = state.touch_activity();
     Ok(RotatePassphraseResponse {
         rotated: true,
@@ -851,7 +866,8 @@ mod tests {
         write_test_envelope(&dir, "status passphrase 2!");
         let runtime = VaultRuntime::new_locked(&dir, true);
         let prepared = VaultRuntime::prepare_unlock(&dir, "status passphrase 2!").unwrap();
-        runtime.install_unlocked(prepared).unwrap();
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
         let status = security_status(&runtime).unwrap();
         assert!(!status.locked);
         assert_eq!(status.envelope_status, EnvelopeStatus::Unlocked);

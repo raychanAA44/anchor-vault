@@ -34,6 +34,10 @@
   let totpCode = $state<string | null>(null);
   let totpAccountId = $state<string | null>(null);
   let totpLeftCache = $state(30);
+  // P1B-FIX: 当前展示码所属的 30s 周期序号（跨周期即作废，绝不留过期码）
+  let totpStep = $state<number | null>(null);
+  let totpReqSeq = 0;             // 异步取码序号：切账号/跨周期后丢弃迟到结果
+  let totpRefreshPending = false; // 跨周期自动补拉重入护栏
   let copiedSlot = $state<string | null>(null);
   let ledgerIdx = $state(0);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -139,18 +143,30 @@
   }
 
   async function loadTotpFor(accountId: string) {
-    if (appState.mask || !hasTauriRuntime()) { totpCode = null; totpAccountId = null; return; }
+    const req = ++totpReqSeq;
+    if (appState.mask || appState.locked || !hasTauriRuntime()) { totpCode = null; totpStep = null; return; }
+    // 切账号即刻作废屏上旧码，避免旧账号码滞留
+    if (totpAccountId !== null && totpAccountId !== accountId) { totpCode = null; totpStep = null; totpAccountId = null; }
     try {
       const d = await getEntity(accountId);
       const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
       const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
       const blob = ref?.cold_blob_id;
-      if (!blob) { totpCode = null; totpAccountId = null; return; }
+      if (req !== totpReqSeq) return;
+      if (!blob) { totpCode = null; totpStep = null; totpAccountId = null; return; }
       const r = await revealSecret({ cold_blob_id: blob, target_entity_id: accountId, target_field: "totp" });
-      const code = await deriveTotp(r.plaintext, Date.now());
+      if (req !== totpReqSeq) return;
+      const at = Date.now();
+      const code = await deriveTotp(r.plaintext, at);
+      // 回填前再次核对：被更新请求取代或期间已遮蔽/锁屏则丢弃结果
+      if (req !== totpReqSeq || appState.mask || appState.locked) return;
       totpAccountId = accountId;
       totpCode = code;
-    } catch { totpCode = null; totpAccountId = null; }
+      totpStep = Math.floor(at / 1000 / 30);
+    } catch {
+      if (req !== totpReqSeq) return;
+      totpCode = null; totpStep = null; totpAccountId = null;
+    }
   }
 
   async function copyTotp(accountId: string, label: string) {
@@ -158,16 +174,18 @@
     try {
       if (totpAccountId !== accountId || !totpCode) await loadTotpFor(accountId);
       if (!totpCode || totpAccountId !== accountId) { showToast(appState.lang === "zh" ? "该账号无 TOTP" : "No TOTP for this account"); return; }
+      let freshAt = 0; // 与 fresh 同步的取码时刻（0 = 未重新派生，不改周期标记）
       const fresh = await (async () => {
         const d = await getEntity(accountId);
         const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
         const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
         if (!ref?.cold_blob_id) return totpCode;
         const r = await revealSecret({ cold_blob_id: ref.cold_blob_id, target_entity_id: accountId, target_field: "totp" });
-        return await deriveTotp(r.plaintext, Date.now());
+        freshAt = Date.now();
+        return await deriveTotp(r.plaintext, freshAt);
       })();
       const res = await privateCopy({ text: fresh, target_entity_id: accountId, target_field: "totp", action: "totp_copy", kind: "totp_copy", context: "overview" }, `${t("copied")}: ${label}`);
-      if (res) totpCode = fresh;
+      if (res) { totpCode = fresh; if (freshAt > 0) totpStep = Math.floor(freshAt / 1000 / 30); }
     } catch { showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed"); }
   }
 
@@ -226,6 +244,28 @@
     return () => { cancelled = true; };
   });
 
+  // P1B-FIX: TOTP 30s 跨周期即时作废 + 护栏内自动补拉（1s 计时器推进 nowMs；锁屏/遮蔽即作废）
+  $effect(() => {
+    const stepNow = Math.floor(nowMs / 1000 / 30);
+    const shownStep = totpStep;
+    const accountId = totpAccountId;
+    const code = totpCode;
+    if (appState.mask || appState.locked || !hasTauriRuntime()) {
+      // 遮蔽/锁屏/预览：立刻作废码与周期，保留选中账号供解除后补拉
+      if (code !== null) totpCode = null;
+      if (shownStep !== null) totpStep = null;
+      return;
+    }
+    if (accountId === null) return;
+    if (shownStep !== null && stepNow === shownStep) return; // 本周期内有效
+    // 已跨 30s 周期或码已作废：先清屏再补拉当前周期
+    if (code !== null) totpCode = null;
+    if (shownStep !== null) totpStep = null;
+    if (totpRefreshPending) return;
+    totpRefreshPending = true;
+    void loadTotpFor(accountId).finally(() => { totpRefreshPending = false; });
+  });
+
   const totpLeft = $derived(30 - (Math.floor(nowMs / 1000) % 30));
   const totpFrac = $derived(totpLeft / 30);
 
@@ -234,13 +274,23 @@
       void listEntities({}).catch(() => {});
       void refreshOverview().catch(() => {});
     }
-    const iv = setInterval(() => {
-      nowMs = Date.now();
-      totpLeftCache = 30 - (Math.floor(nowMs / 1000) % 30);
-    }, 1000);
-    return () => clearInterval(iv);
+    // 墙钟秒边界对齐的单链计时器：30s 跨界作废误差 < 1 个事件循环，卸载即清除
+    let tickTimer: ReturnType<typeof setTimeout> | null = null;
+    const arm = () => {
+      tickTimer = setTimeout(() => {
+        nowMs = Date.now();
+        totpLeftCache = 30 - (Math.floor(nowMs / 1000) % 30);
+        arm();
+      }, 1000 - (Date.now() % 1000));
+    };
+    arm();
+    return () => { if (tickTimer) clearTimeout(tickTimer); tickTimer = null; };
   });
-  onDestroy(() => { if (copyTimer) clearTimeout(copyTimer); });
+  onDestroy(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+    totpReqSeq += 1; // 作废在途取码，防止卸载后回填
+    totpCode = null; totpStep = null; totpAccountId = null;
+  });
 
   // ---- 隐私复制（Tauri 内经 vault_private_copy，密文不进 WebView JS；预览态由 store 回退） ----
   async function copySecret(
@@ -424,8 +474,9 @@
               </div>
               <!-- L5 频次 / 地区：11.5px mono tabular-nums -->
               <div class="l-sub f-mono">{a.entity_type} · {(a.group_ids ?? []).join(", ") || "—"} · {uses}x</div>
-              {#if totpAccountId === a.id && totpCode}
-                <div class="l-totp f-mono"><span aria-label="TOTP">{appState.mask ? "••••••" : totpCode}</span><span class="l-totp-left">{totpLeft}s</span></div>
+              <!-- P1B-FIX: 跨周期补拉期间保留固定行高，以中性占位替换过期码（0px 抖动，绝不留过期码） -->
+              {#if totpAccountId === a.id}
+                <div class="l-totp f-mono"><span aria-label="TOTP">{appState.mask ? "••••••" : (totpCode ?? "······")}</span><span class="l-totp-left">{totpLeft}s</span></div>
               {/if}
             </div>
 

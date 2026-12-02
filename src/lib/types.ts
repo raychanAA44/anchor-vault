@@ -1442,7 +1442,7 @@ export interface PassphraseStrengthReport {
   length: number;
   char_classes: number;
   meets_minimum: boolean;
-  warnings?: string[];
+  warnings: string[];
 }
 
 export interface RecoverySlot {

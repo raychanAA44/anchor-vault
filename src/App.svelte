@@ -62,12 +62,47 @@
     resetVaultStore();
   }
 
-  /** 手动锁定：先同步落锁擦除，再调 Rust vault_lock 广播。 */
-  function triggerManualLock(): void {
-    handleVaultLocked();
-    showToast(t("lock_locked_toast"));
-    if (hasTauriRuntime()) {
-      void lockVault().catch(() => {});
+  /** 锁定请求在途标记：防连按 ⌘L / Ctrl+L 重复派发 vault_lock。 */
+  let lockInFlight = false;
+
+  /** 手动锁定：Tauri 内必须以后端落锁确认为准；失败绝不吞异常，也绝不用假锁屏盖住错误。 */
+  async function triggerManualLock(): Promise<void> {
+    if (lockInFlight) return;
+    lockInFlight = true;
+    try {
+      if (!hasTauriRuntime()) {
+        // 纯浏览器预览：无后端可调，沿用前端落锁擦除 + 既有提示键。
+        handleVaultLocked();
+        showToast(t("lock_locked_toast"));
+        return;
+      }
+      let failure = "";
+      try {
+        const res = await lockVault();
+        if (res?.locked === true) {
+          handleVaultLocked();
+          showToast(t("lock_locked_toast"));
+          return;
+        }
+        failure = res
+          ? `${appState.lang === "zh" ? "后端未确认落锁" : "Backend did not confirm lock"} · envelope_status=${res.envelope_status}`
+          : (appState.lang === "zh" ? "后端未返回落锁结果" : "Backend returned no lock result");
+      } catch (raw) {
+        failure = raw && typeof raw === "object" && "message" in raw
+          ? String((raw as { message: unknown }).message)
+          : String(raw ?? "");
+      }
+      const reason = failure || (appState.lang === "zh" ? "锁定请求失败" : "Lock request failed");
+      // 失败态保持未锁定：NoticeBar z-index 120 < LockScreen z-index 240，假锁屏会盖住错误条。
+      showNotice({
+        tone: "error",
+        title: appState.lang === "zh" ? "锁定失败" : "Lock failed",
+        message: reason,
+        retry: true,
+      });
+      showToast(`${appState.lang === "zh" ? "锁定失败" : "Lock failed"} · ${reason}`);
+    } finally {
+      lockInFlight = false;
     }
   }
 
@@ -257,7 +292,7 @@
     // ⌘/Ctrl + L · 立即锁定（Windows 的 Ctrl+Alt+L 留给隐私遮蔽）
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
       e.preventDefault();
-      triggerManualLock();
+      void triggerManualLock();
       return;
     }
 
@@ -353,8 +388,10 @@
     {/if}
   </main>
 
-  <!-- 底部 IDE 控制台 auto（高度由 IdeConsole 自身管理） -->
+  <!-- 底部 IDE 控制台 auto（高度由 IdeConsole 自身管理；锁屏 / Tauri 硬冷启动态整块卸载 DOM） -->
+  {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
   <IdeConsole />
+  {/if}
 
   <!-- 底栏 28px -->
   <BottomBar />

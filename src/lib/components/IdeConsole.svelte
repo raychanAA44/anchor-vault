@@ -17,13 +17,17 @@
     listMailMessages,
     listIpSnapshots,
     listRegistrationDrafts,
+    listFieldHistory,
+    getRiskPropagation,
     revealSecret,
     refreshOverview,
     refreshGraphProjection,
+    refreshSecurityStatus,
     loadMoreStagingProposals,
   } from "../stores/vaultStore.svelte";
   import type {
     ResolveStagingResponse,
+    RiskPropagationReport,
     StagingEdgeItem,
     StagingEntityItem,
   } from "../types";
@@ -69,12 +73,16 @@
   let artifact = $state<Artifact | null>(null);
   let injected = $state(false);
   let running = $state(false);
+  let lastToolCalls = $state(0);
+  let lastQueries = $state<string[]>([]);
   let airgapMode = $state<"local" | "cloud">("local");
   let payloadOpen = $state(false);
   let lastIntent = $state("");
   let inputEl = $state<HTMLInputElement | null>(null);
   let timers: ReturnType<typeof setTimeout>[] = [];
   let runSeq = 0;
+  let toolSeq = 0;
+  let disposed = false;
 
   const quickCommands = $derived([
     { key: "q_risk", cmd: t("q_risk") },
@@ -102,67 +110,261 @@
     trace = [...trace.map((x) => ({ ...x, state: x.state === "active" ? "done" as const : x.state })), line];
   }
 
-  function execCmd(raw?: string) {
+  function fmtMs(ms: number): string {
+    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
+  }
+
+  type IntentKind = "risk" | "ip" | "otp" | "orphan" | "snapshot";
+
+  interface CmdFacts {
+    intent: IntentKind;
+    preview: boolean;
+    entities: number;
+    conflicts: number;
+    graphNodes: number;
+    graphEdges: number;
+    graphLoaded: boolean;
+    orphans: number;
+    tainted: number;
+    ips: number;
+    proxyIps: number;
+    staging: number;
+    drafts: number;
+    riskTier: string;
+    riskWeight: number;
+    implicit: number;
+    otp: number;
+    toolCalls: number;
+    toolMs: string;
+    queries: string[];
+    errors: string[];
+  }
+
+  function classifyIntent(q: string): IntentKind {
+    if (/risk|风险|传导|propagat/i.test(q)) return "risk";
+    if (/\bip\b|出口|代理|proxy/i.test(q)) return "ip";
+    if (/otp|验证码|过期/i.test(q)) return "otp";
+    if (/orphan|孤立/i.test(q)) return "orphan";
+    return "snapshot";
+  }
+
+  /** 真实本地后端查询：仅调 vaultStore 已有 IPC 方法，逐项实测耗时，禁止假时间线。 */
+  async function collectFacts(intent: IntentKind, isAlive: () => boolean): Promise<CmdFacts> {
+    const facts: CmdFacts = {
+      intent,
+      preview: !hasTauriRuntime(),
+      entities: vaultStore.entities.length,
+      conflicts: vaultStore.overview?.cross_group_conflicts ?? 0,
+      graphNodes: 0,
+      graphEdges: 0,
+      graphLoaded: false,
+      orphans: 0,
+      tainted: 0,
+      ips: 0,
+      proxyIps: 0,
+      staging: vaultStore.stagingTotal,
+      drafts: vaultStore.registrationDrafts.length,
+      riskTier: "none",
+      riskWeight: 0,
+      implicit: 0,
+      otp: liveOtpCache ? 1 : 0,
+      toolCalls: 0,
+      toolMs: "",
+      queries: [],
+      errors: [],
+    };
+    if (facts.preview) {
+      facts.toolMs = "preview · 0 IPC";
+      return facts;
+    }
+
+    const timings: string[] = [];
+    const calls = facts.queries;
+    async function timed<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+      const t0 = performance.now();
+      try {
+        return await fn();
+      } catch (raw) {
+        facts.errors.push(`${label}: ${errText(raw)}`);
+        return null;
+      } finally {
+        timings.push(`${label} ${fmtMs(performance.now() - t0)}`);
+        calls.push(label);
+        facts.toolCalls += 1;
+      }
+    }
+
+    const fetchEntities = async () => {
+      const page = await timed("listEntities", () => listEntities({}));
+      if (!isAlive()) return;
+      facts.entities = page?.total ?? page?.items?.length ?? vaultStore.entities.length;
+    };
+    const fetchOverview = async () => {
+      const ov = await timed("refreshOverview", () => refreshOverview());
+      if (!isAlive()) return;
+      facts.conflicts = ov?.cross_group_conflicts ?? 0;
+    };
+    const fetchGraph = async () => {
+      const proj = await timed("refreshGraphProjection", () => refreshGraphProjection());
+      if (!isAlive() || !proj) return;
+      const nodes = proj.nodes ?? [];
+      const edges = proj.edges ?? [];
+      const linked = new Set<string>();
+      for (const edge of edges) {
+        linked.add(edge.source);
+        linked.add(edge.target);
+      }
+      facts.graphLoaded = true;
+      facts.graphNodes = nodes.length;
+      facts.graphEdges = edges.length;
+      facts.orphans = nodes.filter((nd) => !linked.has(nd.id)).length;
+      facts.tainted = proj.tainted_node_count ?? 0;
+    };
+
+    if (intent === "risk") {
+      await Promise.all([fetchEntities(), fetchOverview()]);
+      if (!isAlive()) return facts;
+      const targetId = vaultStore.selectedEntity?.entity.id ?? vaultStore.entities[0]?.id;
+      if (targetId) {
+        const rep = await timed("getRiskPropagation", () => getRiskPropagation(targetId));
+        if (!isAlive()) return facts;
+        facts.riskTier = rep?.tier ?? "none";
+        facts.riskWeight = rep?.max_weight ?? 0;
+        facts.implicit = rep?.implicit_link_count ?? 0;
+        if (rep?.cross_group_conflict) facts.conflicts = Math.max(facts.conflicts, 1);
+      }
+    } else if (intent === "ip") {
+      const [ipPage] = await Promise.all([
+        timed("listIpSnapshots", () => listIpSnapshots({})),
+        fetchOverview(),
+      ]);
+      if (!isAlive()) return facts;
+      const items = ipPage?.items ?? [];
+      facts.ips = ipPage?.total ?? items.length;
+      facts.proxyIps = items.filter((x) => Boolean(x.proxy_node_id)).length;
+    } else if (intent === "otp") {
+      await timed("refreshLiveOtp", () => refreshLiveOtp(isAlive));
+      if (!isAlive()) return facts;
+      facts.otp = liveOtpCache ? 1 : 0;
+    } else if (intent === "orphan") {
+      await Promise.all([fetchEntities(), fetchGraph(), fetchOverview()]);
+      if (!isAlive()) return facts;
+    } else {
+      const [draftPage, stagingPage] = await Promise.all([
+        timed("listRegistrationDrafts", () => listRegistrationDrafts({})),
+        timed("listStagingProposals", () => listStagingProposals({})),
+        fetchEntities(),
+        fetchOverview(),
+        fetchGraph(),
+      ]);
+      if (!isAlive()) return facts;
+      facts.drafts = draftPage?.total ?? draftPage?.items?.length ?? 0;
+      facts.staging = stagingPage?.total ?? vaultStore.stagingTotal;
+    }
+    facts.toolMs = timings.join(" · ");
+    return facts;
+  }
+
+  async function execCmd(raw?: string) {
     const q = (raw ?? cmdInput).trim();
     if (!q) {
       inputEl?.focus();
       return;
     }
+    if (disposed) return;
     clearTimers();
     runSeq += 1;
     const seq = runSeq;
+    const alive = () => seq === runSeq && !disposed;
     lastIntent = q.slice(0, 120);
     cmdInput = q;
-    void refreshLiveOtp();
     running = true;
     traceCollapsed = false;
     artifact = null;
     injected = false;
-    smState = "INTENT_PARSE";
+    liveOtpCache = null;
+    lastToolCalls = 0;
+    lastQueries = [];
     trace = [];
 
-    const intent: TraceLine = {
+    const intentStart = performance.now();
+    const intentKind = classifyIntent(q);
+    smState = "INTENT_PARSE";
+    pushTrace({
       no: "01", code: "INTENT", label: t("tr_intent"),
-      detail: q.length > 56 ? `${q.slice(0, 56)}…` : q,
-      ms: "0.1s", state: "active",
-    };
-    pushTrace(intent);
+      detail: `${intentKind} · ${q.length > 56 ? `${q.slice(0, 56)}…` : q}`,
+      ms: fmtMs(performance.now() - intentStart), state: "active",
+    });
+    await tick();
+    if (!alive()) return;
 
-    schedule(() => {
-      if (seq !== runSeq) return;
-      smState = "AIRGAP_GATE";
-      pushTrace({ no: "02", code: "AIRGAP", label: t("tr_airgap"), detail: "password=BLOCKED · pan=BLOCKED · cvv=BLOCKED · otp=BLOCKED", ms: "0.2s", state: "active" });
-    }, 240);
+    const airgapStart = performance.now();
+    smState = "AIRGAP_GATE";
+    pushTrace({
+      no: "02", code: "AIRGAP", label: t("tr_airgap"),
+      detail: "password=BLOCKED · pan=BLOCKED · cvv=BLOCKED · otp=BLOCKED · 0 bytes outbound",
+      ms: fmtMs(performance.now() - airgapStart), state: "active",
+    });
+    await tick();
+    if (!alive()) return;
 
-    schedule(() => {
-      if (seq !== runSeq) return;
-      smState = "TOOL_EXEC";
-      pushTrace({ no: "03", code: "TOOLS", label: t("tr_tools"), detail: "4 workers · local · 0 egress", ms: "0.4s", state: "active" });
-    }, 560);
+    const toolStart = performance.now();
+    smState = "TOOL_EXEC";
+    const facts = await collectFacts(intentKind, alive);
+    if (!alive()) return;
+    const toolElapsed = performance.now() - toolStart;
+    lastToolCalls = facts.toolCalls;
+    lastQueries = facts.queries;
+    const orphanNote = facts.graphLoaded ? ` · ${facts.orphans} orphans` : "";
+    const otpNote = facts.otp > 0 ? ` · ${facts.otp} active OTP` : "";
+    pushTrace({
+      no: "03", code: "TOOLS",
+      label: appState.lang === "zh" ? "本地查询" : "Local queries",
+      detail: facts.preview
+        ? `${facts.toolCalls} IPC · preview · store counts only${orphanNote}${otpNote}`
+        : `${facts.toolCalls} queries · ${facts.entities} entities · ${facts.conflicts} conflicts${orphanNote}${otpNote} · ${facts.toolMs}`,
+      ms: fmtMs(toolElapsed), state: "active",
+    });
+    await tick();
+    if (!alive()) return;
 
-    schedule(() => {
-      if (seq !== runSeq) return;
-      smState = "SYNTHESIS";
-      pushTrace({ no: "04", code: "SYNTH", label: t("tr_synth"), detail: "6 slots × IP health × card linkage", ms: "0.3s", state: "active" });
-    }, 980);
+    const synthStart = performance.now();
+    smState = "SYNTHESIS";
+    const errorNote = facts.errors.length > 0
+      ? ` · ${facts.errors.length} errors: ${facts.errors[0]}`
+      : "";
+    const graphNote = facts.graphLoaded
+      ? `graph ${facts.graphNodes}/${facts.graphEdges}${orphanNote}`
+      : "graph not queried";
+    pushTrace({
+      no: "04", code: "SYNTH",
+      label: appState.lang === "zh" ? "结构化汇总" : "Structured synthesis",
+      detail: `${intentKind} · ${graphNote} · staging ${facts.staging} · drafts ${facts.drafts}${errorNote}`,
+      ms: fmtMs(performance.now() - synthStart), state: "active",
+    });
+    await tick();
+    if (!alive()) return;
 
-    schedule(() => {
-      if (seq !== runSeq) return;
-      smState = "ARTIFACT_READY";
-      pushTrace({ no: "05", code: "READY", label: t("tr_ready"), detail: t("tr_artifact"), ms: "0.1s", state: "active" });
-      trace = trace.map((x) => ({ ...x, state: "done" }));
-      artifact = buildArtifact(q);
-      running = false;
-      schedule(() => { if (seq === runSeq) traceCollapsed = true; }, 2600);
-    }, 1380);
+    const readyStart = performance.now();
+    smState = "ARTIFACT_READY";
+    trace = trace.map((x) => ({ ...x, state: "done" as const }));
+    artifact = buildArtifact(facts);
+    pushTrace({
+      no: "05", code: "READY", label: t("tr_ready"),
+      detail: t("tr_artifact"),
+      ms: fmtMs(performance.now() - readyStart), state: "done",
+    });
+    running = false;
+    schedule(() => { if (seq === runSeq) traceCollapsed = true; }, 2600);
   }
 
   let liveOtpCache = $state<{ code: string; from: string } | null>(null);
-  async function refreshLiveOtp() {
+  async function refreshLiveOtp(isAlive: () => boolean = () => true) {
     liveOtpCache = null;
     if (!hasTauriRuntime()) return;
     try {
       const page = await listMailMessages({});
+      if (!isAlive()) return;
       const now = Date.now();
       const items = [...(page.items ?? [])]
         .filter((m) => m.verification_code_ref)
@@ -173,6 +375,7 @@
         if (!ref) continue;
         try {
           const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
+          if (!isAlive()) return;
           const code = plain.plaintext.trim();
           if (!code) continue;
           const from = m.from && typeof m.from === "object"
@@ -182,70 +385,72 @@
           return;
         } catch { continue; }
       }
-    } catch { liveOtpCache = null; }
+    } catch { if (isAlive()) liveOtpCache = null; }
   }
-  function buildArtifact(q: string): Artifact {
-    const n = vaultStore.entities.length;
-    const ov = vaultStore.overview;
-    const drafts = vaultStore.registrationDrafts.length;
-    const pulse = ov?.usage_pulse_60d ?? [];
+  function buildArtifact(facts: CmdFacts): Artifact {
+    const pulse = vaultStore.overview?.usage_pulse_60d ?? [];
     const today = pulse.length > 0 ? pulse[pulse.length - 1] : 0;
-    if (/risk|风险|传导|propagat/i.test(q)) {
-      const buckets = ov?.risk_buckets;
-      const banned = buckets?.banned ?? 0;
-      const conflicts = ov?.cross_group_conflicts ?? 0;
-      return {
-        title: "RISK PROPAGATION · LIVE",
-        rows: [
-          { k: "ENTITIES", v: `${n} tracked`, tone: n > 0 ? "ok" : "warn" },
-          { k: "BANNED", v: `${banned}`, tone: banned > 0 ? "err" : "ok" },
-          { k: "CONFLICTS", v: `${conflicts} cross-group`, tone: conflicts > 0 ? "err" : "ok" },
-          { k: "SOURCE", v: hasTauriRuntime() ? "SQLCipher · live" : "preview · non-persistent", tone: "ok" },
-        ],
-        note: t("cmd_inject_note"),
-      };
+    const mode = facts.preview ? "preview · non-persistent" : "SQLCipher · live";
+    const tag = facts.preview ? "PREVIEW" : "LIVE";
+    const rows: ArtifactRow[] = [];
+    let title = `VAULT SNAPSHOT · ${tag}`;
+    if (facts.intent === "risk") {
+      title = `RISK PROPAGATION · ${tag}`;
+      rows.push(
+        { k: "ENTITIES", v: `${facts.entities} tracked`, tone: facts.entities > 0 ? "ok" : "warn" },
+        { k: "CONFLICTS", v: `${facts.conflicts} cross-group`, tone: facts.conflicts > 0 ? "err" : "ok" },
+        { k: "TIER", v: `${facts.riskTier} · weight ${facts.riskWeight}`, tone: facts.riskWeight > 0 ? "warn" : "ok" },
+        { k: "IMPLICIT", v: `${facts.implicit} implicit links`, tone: facts.implicit > 0 ? "warn" : "ok" },
+      );
+    } else if (facts.intent === "ip") {
+      title = `EGRESS HEALTH · ${tag}`;
+      rows.push(
+        { k: "POLICY", v: "connect-src 'none' · 0 outbound", tone: "ok" },
+        { k: "IPSNAPSHOTS", v: `${facts.ips} tracked · ${facts.proxyIps} proxy-bound in loaded page`, tone: "ok" },
+        { k: "CONNECTIONS", v: `${vaultStore.securityStatus?.outbound_connections ?? 0} observed`, tone: "ok" },
+        { k: "ENTITIES", v: `${facts.entities} tracked`, tone: facts.entities > 0 ? "ok" : "warn" },
+      );
+    } else if (facts.intent === "otp") {
+      title = `OTP QUEUE · ${tag}`;
+      rows.push(
+        { k: "ACTIVE", v: facts.otp > 0 ? `1 · ${liveOtpCache?.from || "?"}` : "0 active codes", tone: facts.otp > 0 ? "ok" : "warn" },
+        { k: "CODE", v: liveOtpCache ? (appState.mask ? "••••••" : liveOtpCache.code) : "—", tone: facts.otp > 0 ? "ok" : "warn" },
+        { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
+      );
+    } else if (facts.intent === "orphan") {
+      title = `ORPHAN AUDIT · ${tag}`;
+      rows.push(
+        { k: "NODES", v: facts.graphLoaded ? `${facts.graphNodes} projection nodes` : "not queried · preview", tone: facts.graphNodes > 0 ? "ok" : "warn" },
+        { k: "EDGES", v: facts.graphLoaded ? `${facts.graphEdges} projection edges` : "not queried · preview", tone: "ok" },
+        { k: "ORPHANS", v: facts.graphLoaded ? `${facts.orphans} isolated nodes` : "not queried · preview", tone: facts.orphans > 0 ? "warn" : "ok" },
+        { k: "TAINTED", v: facts.graphLoaded ? `${facts.tainted} tainted nodes` : "not queried · preview", tone: facts.tainted > 0 ? "err" : "ok" },
+      );
+    } else {
+      rows.push(
+        { k: "ENTITIES", v: `${facts.entities}`, tone: facts.entities > 0 ? "ok" : "warn" },
+        { k: "DRAFTS", v: `${facts.drafts} registration drafts`, tone: "ok" },
+        { k: "STAGING", v: `${facts.staging} pending proposals`, tone: facts.staging > 0 ? "warn" : "ok" },
+        { k: "TODAY", v: `${today}x usage events`, tone: "ok" },
+        { k: "ORPHANS", v: facts.graphLoaded ? `${facts.orphans} isolated nodes` : "not queried", tone: "ok" },
+      );
     }
-    if (/\bip\b|出口|代理|proxy/i.test(q)) {
-      return {
-        title: "EGRESS HEALTH · LIVE",
-        rows: [
-          { k: "POLICY", v: "connect-src 'none' · 0 outbound", tone: "ok" },
-          { k: "ENTITIES", v: `${n} tracked`, tone: "ok" },
-          { k: "MODE", v: hasTauriRuntime() ? "desktop · SQLCipher" : "preview · non-persistent", tone: "ok" },
-        ],
-        note: t("cmd_inject_note"),
-      };
-    }
-    if (/otp|验证码|过期/i.test(q)) {
-      const otp = liveOtpCache;
-      return {
-        title: "OTP QUEUE · LIVE",
-        rows: otp
-          ? [
-              { k: "ACTIVE", v: `1 · ${otp.from || "?"} · ${appState.mask ? "••••••" : otp.code}`, tone: "ok" },
-              { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
-            ]
-          : [
-              { k: "ACTIVE", v: appState.lang === "zh" ? "0 条活跃验证码" : "0 active codes", tone: "warn" },
-              { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
-            ],
-        note: t("cmd_inject_note"),
-      };
+    rows.push({ k: "MODE", v: mode, tone: "ok" });
+    rows.push({ k: "TIMING", v: facts.toolMs || "0 IPC", tone: "ok" });
+    if (facts.errors.length > 0) {
+      rows.push({ k: "ERRORS", v: `${facts.errors.length} · ${facts.errors[0]}`, tone: "err" });
     }
     return {
-      title: "VAULT SNAPSHOT · LIVE",
-      rows: [
-        { k: "ENTITIES", v: `${n}`, tone: n > 0 ? "ok" : "warn" },
-        { k: "DRAFTS", v: `${drafts} registration drafts`, tone: "ok" },
-        { k: "TODAY", v: `${today}x usage events`, tone: "ok" },
-        { k: "MODE", v: hasTauriRuntime() ? "desktop · SQLCipher" : "preview · non-persistent", tone: "ok" },
-      ],
-      note: t("cmd_inject_note"),
+      title,
+      rows,
+      note: facts.preview
+        ? (appState.lang === "zh" ? "Preview Mode · 仅浏览器内存计数，无 SQLCipher 持久化" : "Preview Mode · in-memory counts only, no SQLCipher persistence")
+        : t("cmd_inject_note"),
     };
   }
 
   function injectArtifact() {
     if (!artifact) return;
+    const t0 = performance.now();
     // 仅预览：Phase 1 未接入任何写入通道，产物绝不标记为已入库。
     injected = true;
     smState = "ARTIFACT_PREVIEW";
@@ -254,7 +459,7 @@
       code: "PREVIEW",
       label: appState.lang === "zh" ? "仅预览 · 未入库" : "Preview only · not persisted",
       detail: "preview only · staging approval required",
-      ms: "0.1s",
+      ms: fmtMs(performance.now() - t0),
       state: "done",
     }];
     traceCollapsed = false;
@@ -263,15 +468,21 @@
 
   function undoInjection() {
     if (!injected) return;
+    const t0 = performance.now();
     injected = false;
     smState = "ARTIFACT_READY";
-    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "preview withdrawn · nothing was written", ms: "0.1s", state: "done" }];
+    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "preview withdrawn · nothing was written", ms: fmtMs(performance.now() - t0), state: "done" }];
     showToast(t("cmd_undone"));
   }
 
   function clearConsole() {
     clearTimers();
     runSeq += 1;
+    toolSeq += 1;
+    toolRunning = false;
+    liveOtpCache = null;
+    lastToolCalls = 0;
+    lastQueries = [];
     cmdInput = "";
     trace = [];
     artifact = null;
@@ -280,6 +491,31 @@
     smState = "IDLE";
     traceCollapsed = false;
     inputEl?.focus();
+  }
+
+  /** 锁屏 / 卸载共用：作废全部在途序列并清空控制台运行时状态。 */
+  function cancelAll() {
+    runSeq += 1;
+    toolSeq += 1;
+    clearTimers();
+    cmdInput = "";
+    lastIntent = "";
+    trace = [];
+    artifact = null;
+    injected = false;
+    running = false;
+    traceCollapsed = false;
+    smState = "IDLE";
+    liveOtpCache = null;
+    toolResults = {};
+    toolRunning = false;
+    selectedEntityItems = {};
+    selectedEdgeItems = {};
+    stagingError = null;
+    stagingLoadingMore = false;
+    payloadOpen = false;
+    lastToolCalls = 0;
+    lastQueries = [];
   }
 
   function copyArtifact() {
@@ -293,7 +529,7 @@
     mode: airgapMode === "local" ? "ollama-local" : "byok-cloud",
     outbound_bytes: airgapMode === "local" ? 0 : 184,
     intent: lastIntent.slice(0, 80),
-    tool_calls: ["scan_addr_fp", "check_risk_prop", "check_ip_health"],
+    tool_calls: lastQueries,
     redactions: {
       password: "[BLOCKED]",
       full_pan: "[BLOCKED]",
@@ -305,7 +541,7 @@
   }, null, 2));
 
   const traceSummary = $derived(
-    `${t("cmd_summary_a")} ${trace.length} ${t("cmd_summary_b")} 3 ${t("cmd_summary_c")}`,
+    `${t("cmd_summary_a")} ${trace.length} ${t("cmd_summary_b")} ${lastToolCalls} ${t("cmd_summary_c")}`,
   );
 
   // ---- 本地工具 ----
@@ -320,74 +556,119 @@
   let activeTool = $state("audit");
   let toolRunning = $state(false);
   let toolResults = $state<Record<string, ToolResult>>({});
-  let toolTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function runTool(id: string) {
+  async function runTool(id: string) {
     if (toolRunning) return;
     activeTool = id;
     toolRunning = true;
-    if (toolTimer) clearTimeout(toolTimer);
-    toolTimer = setTimeout(() => {
-      toolResults = { ...toolResults, [id]: buildToolResult(id) };
-      toolRunning = false;
-    }, 420);
+    toolSeq += 1;
+    const seq = toolSeq;
+    const alive = () => seq === toolSeq && !disposed;
+    const t0 = performance.now();
+    let failure: string | null = null;
+    let report: RiskPropagationReport | null = null;
+    try {
+      report = await loadToolData(id, alive);
+    } catch (raw) {
+      failure = errText(raw);
+    }
+    if (!alive()) return;
+    toolResults = { ...toolResults, [id]: buildToolResult(id, fmtMs(performance.now() - t0), failure, report) };
+    toolRunning = false;
   }
 
-  function buildToolResult(id: string): ToolResult {
+  /** 本地工具真实取数：仅命中 vaultStore 既有 IPC，禁止硬编码延迟或假结果。 */
+  async function loadToolData(id: string, isAlive: () => boolean): Promise<RiskPropagationReport | null> {
+    if (!hasTauriRuntime()) return null;
+    if (id === "audit") {
+      await Promise.all([listEntities({}), refreshOverview()]);
+    } else if (id === "ip") {
+      await Promise.all([listIpSnapshots({}), refreshSecurityStatus()]);
+    } else if (id === "history") {
+      await listFieldHistory({});
+    } else if (id === "risk") {
+      await listEntities({});
+      if (!isAlive()) return null;
+      const targetId = vaultStore.selectedEntity?.entity.id ?? vaultStore.entities[0]?.id;
+      return targetId ? await getRiskPropagation(targetId) : null;
+    } else {
+      await refreshLiveOtp(isAlive);
+    }
+    return null;
+  }
+
+  function buildToolResult(
+    id: string,
+    latency: string,
+    failure: string | null,
+    report: RiskPropagationReport | null,
+  ): ToolResult {
     const n = vaultStore.entities.length;
     const ov = vaultStore.overview;
+    const live = hasTauriRuntime();
+    const mode: ToolRow = { k: "MODE", v: live ? "SQLCipher · live" : "preview · non-persistent", tone: "ok" };
+    if (failure) {
+      return { title: `${id} · ERROR`, latency, summary: failure, rows: [mode] };
+    }
     if (id === "audit") {
       const buckets = ov?.risk_buckets;
       return {
-        title: "/audit · LIVE AUDIT",
-        latency: hasTauriRuntime() ? "live" : "preview",
+        title: live ? "/audit · LIVE AUDIT" : "/audit · PREVIEW AUDIT",
+        latency,
         summary: `${n} ENTITIES · ${ov?.cross_group_conflicts ?? 0} CONFLICTS`,
         rows: [
           { k: t("tools_dim_1"), v: `${buckets?.banned ?? 0} banned · ${buckets?.risk_hold ?? 0} hold`, tone: (buckets?.banned ?? 0) > 0 ? "err" : "ok" },
           { k: t("tools_dim_3"), v: `${ov?.cross_group_conflicts ?? 0} cross-group conflicts`, tone: (ov?.cross_group_conflicts ?? 0) > 0 ? "err" : "ok" },
           { k: t("tools_dim_6"), v: n === 0 ? (appState.lang === "zh" ? "空库 · 0 条" : "empty · 0") : "live · SQLCipher", tone: "ok" },
+          mode,
         ],
       };
     }
     if (id === "ip") {
       return {
         title: "/ip · POLICY CHECK",
-        latency: hasTauriRuntime() ? "live" : "preview",
+        latency,
         summary: "connect-src 'none' · 0 OUTBOUND",
         rows: [
           { k: "POLICY", v: "connect-src 'none'", tone: "ok" },
           { k: "OUTBOUND", v: `${vaultStore.securityStatus?.outbound_connections ?? 0}`, tone: "ok" },
+          mode,
         ],
       };
     }
     if (id === "history") {
       return {
         title: "/history · FIELD HISTORY",
-        latency: hasTauriRuntime() ? "live" : "preview",
+        latency,
         summary: `${vaultStore.fieldHistory.length} LOADED ENTRIES`,
-        rows: vaultStore.fieldHistory.slice(0, 4).map((h) => ({
-          k: h.field_path,
-          v: `${h.old_value_masked ?? ""} → ${h.new_value_masked ?? ""}`,
-          tone: "warn" as const,
-        })),
+        rows: [
+          ...vaultStore.fieldHistory.slice(0, 4).map((h) => ({
+            k: h.field_path,
+            v: `${h.old_value_masked ?? ""} → ${h.new_value_masked ?? ""}`,
+            tone: "warn" as const,
+          })),
+          mode,
+        ],
       };
     }
     if (id === "risk") {
-      const rep = vaultStore.lastRiskReport;
+      const rep = report;
       return {
         title: "/risk · PROPAGATION",
-        latency: hasTauriRuntime() ? "live" : "preview",
+        latency,
         summary: rep ? `${rep.tier} · weight ${rep.max_weight}` : (appState.lang === "zh" ? "未选择节点" : "no node selected"),
-        rows: rep?.sources?.slice(0, 4).map((s) => ({
-          k: s.source_entity_id,
-          v: `weight ${s.weight}`,
-          tone: "err" as const,
-        })) ?? [{ k: "ENTITIES", v: `${n}`, tone: "ok" as const }],
+        rows: [
+          ...(rep?.sources?.slice(0, 4).map((s) => ({
+            k: s.source_entity_id,
+            v: `weight ${s.weight}`,
+            tone: "err" as const,
+          })) ?? [{ k: "ENTITIES", v: `${n}`, tone: "ok" as const }]),
+          mode,
+        ],
       };
     }
     return {
-      title: "/mail-scan · LIVE",
-      latency: hasTauriRuntime() ? "live" : "preview",
+      title: live ? "/mail-scan · LIVE" : "/mail-scan · PREVIEW",
+      latency,
       summary: liveOtpCache
         ? (appState.lang === "zh" ? "1 条活跃验证码" : "1 live OTP")
         : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
@@ -399,6 +680,8 @@
             : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
           tone: liveOtpCache ? "ok" : "warn",
         },
+        { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
+        mode,
       ],
     };
   }
@@ -485,7 +768,7 @@
   }
 
   async function loadMoreProposals() {
-    if (stagingLoadingMore || !vaultStore.stagingNextCursor) return;
+    if (appState.locked || disposed || stagingLoadingMore || !vaultStore.stagingNextCursor) return;
     stagingLoadingMore = true;
     stagingError = null;
     try {
@@ -498,6 +781,7 @@
   }
 
   async function reloadStaging() {
+    if (appState.locked || disposed) return;
     stagingError = null;
     if (!hasTauriRuntime()) {
       return;
@@ -681,7 +965,7 @@
         appState.consoleTab = "cmd";
         cmdInput = draft;
         appState.consoleDraft = "";
-        tick().then(() => execCmd(draft));
+        tick().then(() => { void execCmd(draft); });
       }
     }
   });
@@ -693,6 +977,11 @@
       lastUndoSeq = seq;
       if (injected) undoInjection();
     }
+  });
+
+  // 锁屏防御：锁定瞬间作废在途序列并清空控制台全部运行时状态。
+  $effect(() => {
+    if (appState.locked) cancelAll();
   });
 
   function switchTab(tab: Tab) {
@@ -710,8 +999,8 @@
   });
 
   onDestroy(() => {
-    clearTimers();
-    if (toolTimer) clearTimeout(toolTimer);
+    disposed = true;
+    cancelAll();
   });
 
   const consoleStyle = $derived(appState.consoleOpen ? `height: ${appState.consoleH}px;` : "");
@@ -1163,7 +1452,10 @@
     font-family: var(--font-serif); font-size: 10.5px; padding: 2px 8px;
     border-radius: 2px; cursor: pointer; white-space: nowrap;
   }
-  .prompt-run:disabled { opacity: 0.35; cursor: default; }
+  .prompt-run:disabled {
+    background: var(--bg-2); border-color: var(--l-1); color: var(--t-4);
+    cursor: default;
+  }
   .sm-pill {
     font-size: 8.5px; color: var(--t-4); border: 1px solid var(--l-1);
     padding: 1px 5px; border-radius: 2px; letter-spacing: 0.04em;

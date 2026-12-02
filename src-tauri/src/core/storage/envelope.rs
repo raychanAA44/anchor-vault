@@ -8,12 +8,17 @@
 //! * AEAD AAD 覆盖 `version / argon2_params / kdf_salt / hkdf_salt / nonce /
 //!   recovery_slots`，但**排除**可变的 `failed_attempts` 与 `cooldown_until_ms`，
 //!   因此失败计数落盘不会破坏下一次正确口令的解密；
-//! * 原子写入顺序：`vault.envelope.tmp` -> `sync_all` -> 备份旧文件到
-//!   `vault.envelope.bak` -> `fs::rename` 覆盖正式文件。
+//! * 原子写入顺序：唯一临时文件 -> `sync_all` -> 备份旧文件到
+//!   `vault.envelope.bak` -> `fs::rename` 覆盖正式文件；
+//! * 进程内按信封路径串行化，临时文件名包含 PID 与原子序号，主信封损坏时
+//!   仅在 `.bak` 同代可完整解析的前提下恢复，绝不以坏主文件覆盖好备份。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use argon2::Params;
 use serde::{Deserialize, Serialize};
@@ -26,6 +31,7 @@ use crate::ipc::{Argon2Params, RecoverySlot};
 
 pub const ENVELOPE_FILE: &str = "vault.envelope";
 pub const ENVELOPE_BACKUP_FILE: &str = "vault.envelope.bak";
+#[allow(dead_code)] // 仅作为测试断言用的历史固定名；生产使用唯一临时文件。
 pub const ENVELOPE_TMP_FILE: &str = "vault.envelope.tmp";
 pub const ENVELOPE_VERSION: u32 = 1;
 
@@ -41,6 +47,13 @@ pub const BACKOFF_STEP_6_SECS: u64 = 15;
 pub const BACKOFF_STEP_7_SECS: u64 = 60;
 
 const AAD_DOMAIN: &[u8] = b"anchor-vault/vault-envelope/aad/v1";
+const ENVELOPE_TMP_SUFFIX: &str = "tmp";
+
+static ENVELOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENVELOPE_PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+#[cfg(any(debug_assertions, test))]
+pub const DEV_MIGRATION_PENDING_FILE: &str = "dev_migration.pending";
 
 #[derive(Debug, thiserror::Error)]
 #[allow(dead_code)] // `Conflict` 仅在 debug/test 开发迁移路径构造。
@@ -120,8 +133,47 @@ impl VaultEnvelope {
         Ok(envelope)
     }
 
+    #[allow(dead_code)] // 公开只读接缝，保留给调用方与测试。
     pub fn load_optional(path: &Path) -> Result<Option<Self>, EnvelopeError> {
         match Self::load(path) {
+            Ok(envelope) => Ok(Some(envelope)),
+            Err(EnvelopeError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 主信封缺失/损坏时从同代 `.bak` 恢复；`.bak` 必须通过结构与 AAD 形状校验。
+    #[allow(dead_code)] // 公开接缝；运行时在路径锁内使用 `_locked` 变体。
+    pub fn load_with_recovery(path: &Path) -> Result<Self, EnvelopeError> {
+        with_path_lock(path, || Self::load_with_recovery_locked(path))
+    }
+
+    pub(crate) fn load_with_recovery_locked(path: &Path) -> Result<Self, EnvelopeError> {
+        match Self::load(path) {
+            Ok(envelope) => Ok(envelope),
+            Err(primary_err) => {
+                let backup_path = backup_path(path);
+                match Self::load(&backup_path).and_then(|envelope| {
+                    envelope.aad()?;
+                    Ok(envelope)
+                }) {
+                    Ok(envelope) => Ok(envelope),
+                    Err(EnvelopeError::NotFound) => Err(primary_err),
+                    Err(backup_err) => Err(backup_err),
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)] // 公开接缝；运行时在路径锁内使用 `_locked` 变体。
+    pub fn load_optional_with_recovery(path: &Path) -> Result<Option<Self>, EnvelopeError> {
+        with_path_lock(path, || Self::load_optional_with_recovery_locked(path))
+    }
+
+    pub(crate) fn load_optional_with_recovery_locked(
+        path: &Path,
+    ) -> Result<Option<Self>, EnvelopeError> {
+        match Self::load_with_recovery_locked(path) {
             Ok(envelope) => Ok(Some(envelope)),
             Err(EnvelopeError::NotFound) => Ok(None),
             Err(err) => Err(err),
@@ -132,57 +184,47 @@ impl VaultEnvelope {
         path.is_file()
     }
 
-    /// 原子保存：临时文件刷盘 -> 备份旧文件 -> 原子改名覆盖。
+    /// 原子保存：唯一临时文件刷盘 -> 备份旧文件 -> 原子改名覆盖。
+    ///
+    /// 备份前提：当前主信封必须能通过 `Self::load` 的解析与形状校验。主信封
+    /// 已损坏时绝不把坏文件覆盖到仍可能完好的 `.bak` 上。
+    #[allow(dead_code)] // 公开接缝；运行时在既有路径锁内调用 `save_atomic_locked`。
     pub fn save_atomic(&self, path: &Path) -> Result<(), EnvelopeError> {
-        self.validate_shape()?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| EnvelopeError::Io(format!("非法信封路径: {}", path.display())))?;
-        fs::create_dir_all(parent)
-            .map_err(|err| EnvelopeError::io(&format!("创建目录 {}", parent.display()), err))?;
+        with_path_lock(path, || self.save_atomic_locked(path))
+    }
 
-        let tmp = parent.join(ENVELOPE_TMP_FILE);
-        let backup = parent.join(ENVELOPE_BACKUP_FILE);
+    pub(crate) fn save_atomic_locked(&self, path: &Path) -> Result<(), EnvelopeError> {
+        self.validate_shape()?;
+        let bytes = self.serialize_bytes()?;
+        if path.is_file() {
+            if Self::load(path).is_ok() {
+                let previous = fs::read(path)
+                    .map_err(|err| EnvelopeError::io("读取待备份 vault.envelope", err))?;
+                write_atomic_bytes(&backup_path(path), &previous)?;
+            }
+        }
+        write_atomic_bytes(path, &bytes)
+    }
+
+    /// 仅提交主信封，不触碰 `.bak`（口令轮换专用：旧 `.bak` 必须先零覆写销毁）。
+    pub(crate) fn save_primary_only_locked(&self, path: &Path) -> Result<(), EnvelopeError> {
+        self.validate_shape()?;
+        let bytes = self.serialize_bytes()?;
+        write_atomic_bytes(path, &bytes)
+    }
+
+    /// 仅写入同代 `.bak` 副本。
+    pub(crate) fn save_backup_only_locked(&self, path: &Path) -> Result<(), EnvelopeError> {
+        self.validate_shape()?;
+        let bytes = self.serialize_bytes()?;
+        write_atomic_bytes(&backup_path(path), &bytes)
+    }
+
+    fn serialize_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
         let mut bytes = serde_json::to_vec_pretty(self)
             .map_err(|err| EnvelopeError::corrupt(format!("序列化 vault.envelope 失败: {err}")))?;
         bytes.push(b'\n');
-
-        let write_result = (|| {
-            let mut file = open_private_write(&tmp)?;
-            file.write_all(&bytes)
-                .map_err(|err| EnvelopeError::io("写入临时信封", err))?;
-            file.sync_all()
-                .map_err(|err| EnvelopeError::io("刷盘临时信封", err))?;
-            Ok::<(), EnvelopeError>(())
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-
-        // 旧文件存在时先落一份 .bak，并对备份本身刷盘。
-        if path.is_file() {
-            fs::copy(path, &backup)
-                .map_err(|err| EnvelopeError::io("备份 vault.envelope", err))?;
-            let backup_file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&backup)
-                .map_err(|err| EnvelopeError::io("打开信封备份", err))?;
-            backup_file
-                .sync_all()
-                .map_err(|err| EnvelopeError::io("刷盘信封备份", err))?;
-            #[cfg(unix)]
-            set_mode_600(&backup);
-        }
-
-        fs::rename(&tmp, path).map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            EnvelopeError::io("原子替换 vault.envelope", err)
-        })?;
-        #[cfg(unix)]
-        set_mode_600(path);
-        Ok(())
+        Ok(bytes)
     }
 
     fn validate_shape(&self) -> Result<(), EnvelopeError> {
@@ -507,22 +549,59 @@ pub fn forge_from_dev(
 pub fn destroy_legacy_dev_material(data_dir: &Path) -> Result<(), EnvelopeError> {
     use crate::core::storage::keys::{DEV_MASTER_FILE, KDF_SALT_FILE};
 
-    for (name, len) in [(DEV_MASTER_FILE, KEY_LEN), (KDF_SALT_FILE, SALT_LEN)] {
-        let path = data_dir.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .map_err(|err| EnvelopeError::io(&format!("打开 {}", path.display()), err))?;
-        file.write_all(&vec![0u8; len])
-            .map_err(|err| EnvelopeError::io(&format!("零覆盖 {}", path.display()), err))?;
-        file.sync_all()
-            .map_err(|err| EnvelopeError::io(&format!("刷盘 {}", path.display()), err))?;
-        drop(file);
+    for (name, minimum_len) in [(DEV_MASTER_FILE, KEY_LEN), (KDF_SALT_FILE, SALT_LEN)] {
+        zero_overwrite_remove(&data_dir.join(name), minimum_len)?;
+    }
+    let master_path = data_dir.join(DEV_MASTER_FILE);
+    let salt_path = data_dir.join(KDF_SALT_FILE);
+    if master_path.exists() || salt_path.exists() {
+        return Err(EnvelopeError::Io(
+            "开发态遗留密钥未彻底零覆盖删除".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(debug_assertions, test))]
+pub fn dev_migration_pending(data_dir: &Path) -> bool {
+    data_dir.join(DEV_MIGRATION_PENDING_FILE).exists()
+}
+
+#[cfg(any(debug_assertions, test))]
+pub fn legacy_dev_material_present(data_dir: &Path) -> bool {
+    use crate::core::storage::keys::{DEV_MASTER_FILE, KDF_SALT_FILE};
+    data_dir.join(DEV_MASTER_FILE).exists() || data_dir.join(KDF_SALT_FILE).exists()
+}
+
+#[cfg(any(debug_assertions, test))]
+pub fn write_dev_migration_marker(data_dir: &Path) -> Result<(), EnvelopeError> {
+    fs::create_dir_all(data_dir)
+        .map_err(|err| EnvelopeError::io(&format!("创建目录 {}", data_dir.display()), err))?;
+    let path = data_dir.join(DEV_MIGRATION_PENDING_FILE);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .map_err(|err| EnvelopeError::io(&format!("创建 {}", path.display()), err))?;
+    file.write_all(b"pending\n")
+        .map_err(|err| EnvelopeError::io(&format!("写入 {}", path.display()), err))?;
+    file.sync_all()
+        .map_err(|err| EnvelopeError::io(&format!("刷盘 {}", path.display()), err))
+}
+
+#[cfg(any(debug_assertions, test))]
+pub fn clear_dev_migration_marker(data_dir: &Path) -> Result<(), EnvelopeError> {
+    let path = data_dir.join(DEV_MIGRATION_PENDING_FILE);
+    if path.exists() {
         fs::remove_file(&path)
             .map_err(|err| EnvelopeError::io(&format!("删除 {}", path.display()), err))?;
+    }
+    if path.exists() {
+        return Err(EnvelopeError::Io(format!(
+            "{} 删除后仍然存在",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -686,7 +765,7 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, EnvelopeError> {
 
 fn open_private_write(path: &Path) -> Result<fs::File, EnvelopeError> {
     let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -701,6 +780,141 @@ fn open_private_write(path: &Path) -> Result<fs::File, EnvelopeError> {
 fn set_mode_600(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+/// 进程内按信封路径的互斥锁。锁序约定：`VaultRuntime::envelope_io_lock` 在外，
+/// 本路径锁在内；持有本锁期间绝不获取运行时 `state` 锁。
+pub fn with_path_lock<T>(path: &Path, operation: impl FnOnce() -> T) -> T {
+    let lock = path_lock(path);
+    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let result = operation();
+    drop(guard);
+    result
+}
+
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    let registry = ENVELOPE_PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = absolute_path(path);
+    let mut map = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|current| current.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ENVELOPE_FILE.to_string());
+    let sequence = ENVELOPE_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    parent.join(format!(
+        "{name}.{}.{sequence}.{ENVELOPE_TMP_SUFFIX}",
+        std::process::id()
+    ))
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), EnvelopeError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| EnvelopeError::Io(format!("非法信封路径: {}", path.display())))?;
+    fs::create_dir_all(parent)
+        .map_err(|err| EnvelopeError::io(&format!("创建目录 {}", parent.display()), err))?;
+    let tmp = unique_temp_path(path);
+    let write_result = (|| {
+        let mut file = open_private_write(&tmp)?;
+        file.write_all(bytes)
+            .map_err(|err| EnvelopeError::io("写入临时信封", err))?;
+        file.sync_all()
+            .map_err(|err| EnvelopeError::io("刷盘临时信封", err))?;
+        Ok::<(), EnvelopeError>(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        EnvelopeError::io("原子替换信封文件", err)
+    })?;
+    #[cfg(unix)]
+    set_mode_600(path);
+    Ok(())
+}
+
+pub fn backup_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(ENVELOPE_BACKUP_FILE)
+}
+
+pub fn envelope_backup_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ENVELOPE_BACKUP_FILE)
+}
+
+/// 全文件长度零覆写 -> 刷盘 -> 删除；`minimum_len` 保证短文件也覆盖期望长度。
+fn zero_overwrite_remove(path: &Path, minimum_len: usize) -> Result<(), EnvelopeError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|err| EnvelopeError::io(&format!("读取 {}", path.display()), err))?;
+    if !metadata.is_file() {
+        return Err(EnvelopeError::Io(format!(
+            "{} 不是普通文件，拒绝清理",
+            path.display()
+        )));
+    }
+    let len = (metadata.len() as usize).max(minimum_len);
+    if len > 0 {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|err| EnvelopeError::io(&format!("打开 {}", path.display()), err))?;
+        file.write_all(&vec![0u8; len])
+            .map_err(|err| EnvelopeError::io(&format!("零覆盖 {}", path.display()), err))?;
+        file.sync_all()
+            .map_err(|err| EnvelopeError::io(&format!("刷盘 {}", path.display()), err))?;
+        drop(file);
+    }
+    fs::remove_file(path)
+        .map_err(|err| EnvelopeError::io(&format!("删除 {}", path.display()), err))?;
+    if path.exists() {
+        return Err(EnvelopeError::Io(format!(
+            "{} 零覆盖删除后仍然存在",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 口令轮换成功后销毁旧口令 `.bak`（全文件零覆写 + 刷盘 + 删除）。
+pub(crate) fn destroy_backup_locked(primary_path: &Path) -> Result<(), EnvelopeError> {
+    zero_overwrite_remove(&backup_path(primary_path), 0)
+}
+
+pub(crate) fn cleanup_temp_artifacts(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(ENVELOPE_FILE) && name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 pub fn envelope_path(data_dir: &Path) -> PathBuf {
@@ -930,6 +1144,133 @@ mod tests {
         destroy_legacy_dev_material(&dir).unwrap();
         assert!(!dir.join(DEV_MASTER_FILE).exists());
         assert!(!dir.join(KDF_SALT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_from_backup_when_primary_is_corrupt_or_missing() {
+        let dir = temp_dir("recovery");
+        let path = dir.join(ENVELOPE_FILE);
+        let first_pass = b"first recovery pass 1!";
+        let second_pass = b"second recovery pass 2!";
+        let first = build(
+            first_pass,
+            test_params(),
+            &MasterKey::from_bytes([51u8; KEY_LEN]),
+        );
+        first.save_atomic(&path).unwrap();
+        let second = build(
+            second_pass,
+            test_params(),
+            &MasterKey::from_bytes([52u8; KEY_LEN]),
+        );
+        second.save_atomic(&path).unwrap();
+        assert!(dir.join(ENVELOPE_BACKUP_FILE).is_file());
+
+        fs::write(&path, b"{ corrupt envelope").unwrap();
+        let recovered = VaultEnvelope::load_with_recovery(&path).unwrap();
+        assert_eq!(
+            recovered.open_root_key(first_pass).unwrap().as_bytes(),
+            first.open_root_key(first_pass).unwrap().as_bytes()
+        );
+        assert!(recovered.open_root_key(second_pass).is_err());
+
+        fs::remove_file(&path).unwrap();
+        let optional = VaultEnvelope::load_optional_with_recovery(&path)
+            .unwrap()
+            .expect("主信封缺失时必须从同代 .bak 恢复");
+        assert!(optional.open_root_key(first_pass).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_backup_shape_or_aad_is_rejected() {
+        let dir = temp_dir("tampered-backup");
+        let path = dir.join(ENVELOPE_FILE);
+        let backup = dir.join(ENVELOPE_BACKUP_FILE);
+        let passphrase = b"tampered backup pass 1!";
+        let root = MasterKey::from_bytes([61u8; KEY_LEN]);
+        let envelope = build(passphrase, test_params(), &root);
+        envelope.save_atomic(&path).unwrap();
+
+        let mut aad_tampered = envelope.clone();
+        aad_tampered.nonce_b64 = base64_encode(&[0u8; NONCE_LEN]);
+        fs::write(&backup, serde_json::to_vec(&aad_tampered).unwrap()).unwrap();
+        fs::write(&path, b"broken primary").unwrap();
+        let loaded = VaultEnvelope::load_with_recovery(&path).unwrap();
+        assert!(matches!(
+            loaded.open_root_key(passphrase),
+            Err(EnvelopeError::Crypto(CryptoError::DecryptFailed))
+        ));
+
+        let mut shape_tampered = envelope.clone();
+        shape_tampered.version = 99;
+        fs::write(&backup, serde_json::to_vec(&shape_tampered).unwrap()).unwrap();
+        assert!(VaultEnvelope::load_with_recovery(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_primary_never_overwrites_good_backup() {
+        let dir = temp_dir("backup-safety");
+        let path = dir.join(ENVELOPE_FILE);
+        let backup = dir.join(ENVELOPE_BACKUP_FILE);
+        let first = build(
+            b"good backup pass 1!",
+            test_params(),
+            &MasterKey::from_bytes([71u8; KEY_LEN]),
+        );
+        first.save_atomic(&path).unwrap();
+        let second = build(
+            b"good primary pass 2!",
+            test_params(),
+            &MasterKey::from_bytes([72u8; KEY_LEN]),
+        );
+        second.save_atomic(&path).unwrap();
+        let good_backup = fs::read(&backup).unwrap();
+
+        fs::write(&path, b"not a valid envelope").unwrap();
+        let third = build(
+            b"replacement pass 3!",
+            test_params(),
+            &MasterKey::from_bytes([73u8; KEY_LEN]),
+        );
+        third.save_atomic(&path).unwrap();
+        assert_eq!(
+            fs::read(&backup).unwrap(),
+            good_backup,
+            "主信封损坏时绝不能把坏文件覆盖到好 .bak"
+        );
+        assert!(VaultEnvelope::load(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_atomic_saves_leave_no_temp_files_and_last_write_wins() {
+        let dir = temp_dir("concurrent-save");
+        let path = dir.join(ENVELOPE_FILE);
+        let envelopes = (0..8u8)
+            .map(|index| {
+                build(
+                    b"concurrent save pass 1!",
+                    test_params(),
+                    &MasterKey::from_bytes([index; KEY_LEN]),
+                )
+            })
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for envelope in &envelopes {
+                let path = path.clone();
+                scope.spawn(move || envelope.save_atomic(&path).unwrap());
+            }
+        });
+        assert!(VaultEnvelope::load(&path).is_ok());
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0, "并发原子写入不得残留任何 .tmp");
         let _ = fs::remove_dir_all(&dir);
     }
 }
