@@ -60,10 +60,13 @@
   let source = $state<"manual"|"rule"|"ai">("manual");
   let authMode = $state<"password"|"google"|"github"|"passkey">("password");
   let pwdMode = $state<"manual"|"phrase"|"random">("random");
-  let isFullPreset = $state(true);
 
   // 6 类勾选状态（永不隐藏任何块）
   let checked = $state({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
+
+  // ---- [基础注册 | 完整档案] 双态预设：由 6 槽勾选双向派生，勾选变化即时反映，0px 抖动 ----
+  const isFullPreset = $derived(SLOT_KINDS.every((k) => checked[k]));
+  const isBasicPreset = $derived(checked.email && checked.phone && checked.proxy && !checked.id && !checked.card && !checked.addr);
 
   // 6 类当前选中槽位（真实 entity id，无则 ""）
   let slots = $state({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
@@ -100,6 +103,45 @@
   let phrasePassword = $state("");
   let randomPassword = $state("");
   let commitError = $state<string[] | null>(null);
+
+  // 原子分段速拷：选中身份 / 账单地址经 getEntity 水合后渲染 [名][姓] / [街道][城市][州][邮编]
+  let identityDetail = $state<{ first_name?: string; last_name?: string } | null>(null);
+  let addressDetail = $state<{ line1?: string; city?: string; admin_area?: string; postal_code?: string } | null>(null);
+  let microCopied = $state<string | null>(null);
+  let microTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const id = slots.id;
+    if (!id || tempMarks.id) { identityDetail = null; return; }
+    let cancelled = false;
+    void getEntity(id).then((d) => {
+      if (cancelled) return;
+      const a = d?.entity.attributes;
+      if (a && a.kind === "identity") identityDetail = { first_name: a.first_name, last_name: a.last_name };
+      else identityDetail = null;
+    });
+    return () => { cancelled = true; };
+  });
+  $effect(() => {
+    const id = slots.addr;
+    if (!id || tempMarks.addr) { addressDetail = null; return; }
+    let cancelled = false;
+    void getEntity(id).then((d) => {
+      if (cancelled) return;
+      const a = d?.entity.attributes;
+      if (a && a.kind === "address") addressDetail = { line1: a.line1, city: a.city, admin_area: a.admin_area, postal_code: a.postal_code };
+      else addressDetail = null;
+    });
+    return () => { cancelled = true; };
+  });
+  function copyMicro(text: string, key: string) {
+    if (appState.mask) { showToast(t("mask_blocked")); return; }
+    if (!text) return;
+    try { navigator.clipboard?.writeText(text).catch(() => {}); } catch { /* 剪贴板不可用时静默 */ }
+    microCopied = key;
+    if (microTimer) clearTimeout(microTimer);
+    microTimer = setTimeout(() => { microCopied = null; }, 1200);
+    showToast(`${t("copied")} · ${key}`);
+  }
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const entities: EntitySummary[] = $derived(vaultStore.entities);
@@ -356,13 +398,38 @@
     return { score, tier: scoreTier(score), linked: linkedOf(id), conflict: false, reasons: [] };
   }
 
-  // ---- 预设切换 ----
+  // ---- 预设切换（写 checked；读侧由 isFullPreset / isBasicPreset 派生回显） ----
   function applyPreset(full: boolean) {
-    isFullPreset = full;
     if (full) {
       checked = { email: true, phone: true, proxy: true, id: true, card: true, addr: true };
     } else {
       checked = { email: true, phone: true, proxy: true, id: false, card: false, addr: false };
+    }
+    source = "manual";
+  }
+
+  // ---- [手动 | 规则 | 助手] 三源切换：切到规则自动跑 preflight 并按槽位选最低风险候选 ----
+  async function applySource(next: "manual" | "rule" | "ai") {
+    source = next;
+    if (next === "manual") return;
+    await refreshRisk();
+    if (next === "rule") {
+      const cands = vaultStore.preflight?.candidates ?? [];
+      for (const kind of SLOT_KINDS) {
+        if (!checked[kind] || tempMarks[kind]) continue;
+        const pool = slotList(kind);
+        if (pool.length === 0) continue;
+        let best: { id: string; score: number } | null = null;
+        for (const item of pool) {
+          const c = cands.find((x) => x.entity_id === item.id);
+          const s = c ? c.score : riskOf(item.id);
+          if (!best || s < best.score) best = { id: item.id, score: s };
+        }
+        if (best && slots[kind] !== best.id) slots[kind] = best.id;
+      }
+      showToast(appState.lang === "zh" ? "已按规则选出各槽最低风险候选" : "Lowest-risk candidates picked per slot");
+    } else {
+      showToast(appState.lang === "zh" ? "助手建议见预检评分，槽位未自动改动" : "Assistant advice in preflight; slots untouched");
     }
   }
 
@@ -396,6 +463,7 @@
 
   function toggleTemp(kind: SlotKind) {
     tempMarks[kind] = !tempMarks[kind];
+    source = "manual";
     if (tempMarks[kind]) ensureTempDraft(kind);
   }
 
@@ -582,9 +650,9 @@
   <div class="reg-split">
     <!-- 左翼：6 槽位 -->
     <section class="compose-pane">
-      <div class="sync-bar">
-        <button class="seg-b" class:on={isFullPreset} onclick={() => applyPreset(true)}>{appState.lang === "zh" ? "完整档案" : "Full"}</button>
-        <button class="seg-b" class:on={!isFullPreset} onclick={() => applyPreset(false)}>{appState.lang === "zh" ? "基础注册" : "Basic"}</button>
+      <div class="sync-bar" role="group" aria-label={`${t("reg_basic")} / ${t("reg_full")}`}>
+        <button class="seg-b" class:on={isBasicPreset} onclick={() => applyPreset(false)} aria-pressed={isBasicPreset}>{t("reg_basic")}</button>
+        <button class="seg-b" class:on={isFullPreset} onclick={() => applyPreset(true)} aria-pressed={isFullPreset}>{t("reg_full")}</button>
         {#if tier}
           <span class={tierTag(tier)}>{tier} · {tierScore}</span>
         {/if}
@@ -602,7 +670,7 @@
         <div class="block" class:unchecked={!checked[kind]}>
           <div class="blk-head">
             <label class="blk-title">
-              <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; }} />
+              <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; source = "manual"; }} />
               <b>{kind}</b>
             </label>
             {#if !tempMarks[kind]}
@@ -645,9 +713,9 @@
               {#each list as item (item.id)}
                 {@const cand = candidateOf(item.id)}
                 <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
-                  onclick={() => { slots[kind] = item.id; expandedSlot = null; }}>
+                  onclick={() => { slots[kind] = item.id; expandedSlot = null; source = "manual"; }}>
                   <span>{masked(item.display_name)}</span>
-                  <span class="f-mono" style="color:var(--t-4);font-size:10px;">
+                  <span class="f-mono" style="color:var(--t-4);font-size:11.5px;line-height:1.45;">
                     {#if cand}
                       {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
                     {:else}
@@ -668,7 +736,7 @@
       <div class="ip-meter" aria-label="IP 健康体检结果">
         <div class="blk-head">
           <b>{appState.lang === "zh" ? "IP 快照体检" : "IP snapshots"}</b>
-          <span class="f-mono" style="font-size:10px;color:var(--t-4);">{ipSnaps.length}</span>
+          <span class="f-mono" style="font-size:11.5px;line-height:1.45;color:var(--t-4);">{ipSnaps.length}</span>
         </div>
         {#each ipSnaps.slice(0, 3) as snap (snap.id)}
           <div class="ip-row">
@@ -684,7 +752,7 @@
       {#if checked.card && addrLockedToCard}
         <div class="addr-locked">{appState.lang === "zh" ? "账单地址随卡账单锁定" : "Billing locked to card"}</div>
       {/if}
-      <button class="lnk btn-xs" onclick={() => { addrLockedToCard = !addrLockedToCard; }}>
+      <button class="lnk btn-xs" onclick={() => { addrLockedToCard = !addrLockedToCard; source = "manual"; }}>
         {addrLockedToCard ? t("custom_addr") : t("card_bill")}
       </button>
     </section>
@@ -705,13 +773,13 @@
           {/each}
         </select>
         </span>
-        <span>source</span>
+        <span>{t("reg_source")}</span>
         <span class="sh-acts">
-        <select class="sh-select" bind:value={source}>
-          <option value="manual">{appState.lang === "zh" ? "手动" : "Manual"}</option>
-          <option value="rule">{appState.lang === "zh" ? "规则" : "Rule"}</option>
-          <option value="ai">{appState.lang === "zh" ? "助手" : "Assistant"}</option>
-        </select>
+        <div class="seg seg-sm" role="tablist" aria-label={t("reg_source")}>
+          <button class="seg-b" class:on={source === "manual"} role="tab" aria-selected={source === "manual"} onclick={() => { void applySource("manual"); }}>{t("src_manual")}</button>
+          <button class="seg-b" class:on={source === "rule"} role="tab" aria-selected={source === "rule"} onclick={() => { void applySource("rule"); }}>{t("src_rule")}</button>
+          <button class="seg-b" class:on={source === "ai"} role="tab" aria-selected={source === "ai"} onclick={() => { void applySource("ai"); }}>{t("src_ai")}</button>
+        </div>
         </span>
       </div>
       <div class="sh-group">
@@ -743,6 +811,71 @@
             <input class="pwd-input" type={appState.mask ? "password" : "text"} bind:value={manualPassword}
               placeholder={appState.lang === "zh" ? "输入真实密码（不落明文）" : "Enter password (never stored plaintext)"} />
           </span>
+        </div>
+      {/if}
+
+      {#if identityDetail && (identityDetail.first_name || identityDetail.last_name) && !tempMarks.id}
+        <div class="micro-row" role="group" aria-label={labelOf(slots.id)}>
+          <span class="micro-k f-mono">{appState.mask ? "••••••" : labelOf(slots.id)}</span>
+          {#if identityDetail.first_name}
+            <button class="micro-cp" onclick={() => copyMicro(identityDetail?.first_name ?? "", "first")} aria-label={`${t("atom_first")} · ${t("va_copy")}`}>
+              {#if microCopied === "first"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_first")}</span>
+              {/if}
+            </button>
+          {/if}
+          {#if identityDetail.last_name}
+            <button class="micro-cp" onclick={() => copyMicro(identityDetail?.last_name ?? "", "last")} aria-label={`${t("atom_last")} · ${t("va_copy")}`}>
+              {#if microCopied === "last"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_last")}</span>
+              {/if}
+            </button>
+          {/if}
+        </div>
+      {/if}
+      {#if addressDetail && (addressDetail.line1 || addressDetail.city || addressDetail.admin_area || addressDetail.postal_code) && !tempMarks.addr}
+        <div class="micro-row" role="group" aria-label={labelOf(slots.addr)}>
+          <span class="micro-k f-mono">{appState.mask ? "••••••" : labelOf(slots.addr)}</span>
+          {#if addressDetail.line1}
+            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.line1 ?? "", "street")} aria-label={`${t("atom_street")} · ${t("va_copy")}`}>
+              {#if microCopied === "street"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_street")}</span>
+              {/if}
+            </button>
+          {/if}
+          {#if addressDetail.city}
+            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.city ?? "", "city")} aria-label={`${t("atom_city")} · ${t("va_copy")}`}>
+              {#if microCopied === "city"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_city")}</span>
+              {/if}
+            </button>
+          {/if}
+          {#if addressDetail.admin_area}
+            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.admin_area ?? "", "state")} aria-label={`${t("atom_state")} · ${t("va_copy")}`}>
+              {#if microCopied === "state"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_state")}</span>
+              {/if}
+            </button>
+          {/if}
+          {#if addressDetail.postal_code}
+            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.postal_code ?? "", "zip")} aria-label={`${t("atom_zip")} · ${t("va_copy")}`}>
+              {#if microCopied === "zip"}
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              {:else}
+                <span>{t("atom_zip")}</span>
+              {/if}
+            </button>
+          {/if}
         </div>
       {/if}
 
@@ -783,13 +916,20 @@
       </div>
 
       {#if showConfirm}
-        <div class="confirm-summary" role="dialog" aria-label="关联边核对摘要">
+        <div class="confirm-summary" role="dialog" aria-label={t("cf_title")}>
+          <div class="cs-head"><span>{t("cf_title")}</span><span class="f-mono">3s</span></div>
           <div class="cs-row"><span class="cs-k">platform</span><b>{platform}</b></div>
           <div class="cs-row"><span class="cs-k">group</span><b>{regGroup || "—"}</b></div>
           <div class="cs-row"><span class="cs-k">tier</span><b>{tier ?? "—"}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
+          {#each SLOT_KINDS.filter((k) => checked[k]) as kind (kind)}
+            <div class="cs-row"><span class="cs-k">edge</span><span><b>{platform}</b> ↔ {slotSummary(kind)}</span></div>
+          {/each}
+          <div class="cs-row"><span class="cs-k">{t("cf_temp")}</span><span>{archiveTemp ? t("cf_archive") : t("cf_promote")}</span></div>
+          <div class="cs-row"><span class="cs-k">{t("cf_billing")}</span><span>{checked.card && addrLockedToCard ? t("card_bill") : t("custom_addr")}</span></div>
+          <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono">{authMode === "password" ? masked(password) : "—"}</span></div>
           <div class="cs-actions">
             <button class="btn btn-xs btn-gold" onclick={() => { void commitReg(); }}>{t("commit_reg")}</button>
-            <button class="btn btn-xs" onclick={() => { showConfirm = false; }}>✕</button>
+            <button class="btn btn-xs" onclick={() => { showConfirm = false; }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
           </div>
         </div>
       {/if}
@@ -863,6 +1003,27 @@
   background: var(--bg-1); font-size: 11.5px; color: var(--t-3);
 }
 
+/* 紧凑分段（源切换）：行高 24px，零抖动 */
+.seg-sm { padding: 1px; flex-shrink: 0; }
+.seg-sm .seg-b { padding: 1px 8px; font-size: 11.5px; line-height: 1.45; }
+
+/* 原子分段速拷行：32px 行内 24px 按钮，1px 暗金聚焦环 */
+.micro-row {
+  display: flex; align-items: center; gap: 6px;
+  height: var(--h-row); border-bottom: 1px solid var(--l-1);
+  font-size: 11.5px; overflow: hidden;
+}
+.micro-k { font-size: 11.5px; line-height: 1.45; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; flex-shrink: 0; }
+.micro-cp {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 24px; min-width: 52px; padding: 0 8px; flex-shrink: 0;
+  border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
+  color: var(--t-3); font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  cursor: pointer; white-space: nowrap;
+}
+.micro-cp:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
+.micro-cp:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
+
 /* 资产块：永不隐藏 */
 .block {
   position: relative; padding: 8px 0 9px 10px; margin-left: -10px;
@@ -896,8 +1057,8 @@
   color: var(--t-1); outline: none;
 }
 .temp-input:focus { border-color: var(--gold); }
-.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 10px; }
-.cand-why { padding: 3px 0 1px 20px; font-size: 10.5px; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.cand-why { padding: 3px 0 1px 20px; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cand-why.err { color: var(--err); }
 
 /* 联N徽标 */
@@ -905,7 +1066,7 @@
   display: inline-flex; align-items: center; gap: 3px;
   height: 20px; padding: 0 6px; border-radius: 2px;
   border: 1px solid var(--l-1); background: transparent;
-  font-family: var(--font-mono); font-size: 10.5px; color: var(--t-4);
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4);
   cursor: pointer;
 }
 .lin-badge:hover { border-color: var(--gold); color: var(--gold); }
@@ -936,7 +1097,7 @@
 .sheet-list { flex: 1; overflow-y: auto; }
 
 .sh-group {
-  font-size: 10px; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em;
+  font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em;
   padding: 7px 2px 3px; border-bottom: 1px solid var(--l-1);
   display: flex; justify-content: space-between; align-items: center;
 }
@@ -968,7 +1129,7 @@
   padding: 4px 10px; border-bottom: 1px solid var(--l-1);
   font-size: 11.5px; color: var(--t-2);
 }
-.cs-k { font-size: 10.5px; color: var(--t-4); }
+.cs-k { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
 .cs-actions {
   display: flex; justify-content: flex-end; gap: 6px;
   padding: 6px 10px; border-top: 1px solid var(--l-1);

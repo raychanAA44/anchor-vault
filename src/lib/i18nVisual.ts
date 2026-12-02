@@ -30,7 +30,7 @@ export const VISUAL_ZH: Record<string, string> = {
   gr_degree: "关联度",
   gr_risk: "风险态",
   gr_copy_field: "隐私复制",
-  gr_open_asset: "在资产库打开",
+  gr_open_asset: "直达资产库档案",
   gr_linked_edges: "关联边",
   gr_advice_title: "隔离整改建议",
   gr_advice_desc: "将当前节点送入底部指令台，生成跨组卡源、/24 子网与隐性恢复链的整改草案。",

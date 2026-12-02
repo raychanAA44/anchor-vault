@@ -40,6 +40,8 @@
   let selectedId = $state<string | null>(null);
   let showHistory = $state(false);
   let showCreate = $state(false);
+  let viewMode = $state<"cards" | "table">("cards");
+  let showMatrix = $state(false);
 
   // 编辑状态
   let editingField = $state<string | null>(null);
@@ -76,6 +78,26 @@
   const archived: EntitySummary[] = $derived(vaultStore.archivedEntities);
   const detail = $derived(vaultStore.selectedEntity);
   const history = $derived(vaultStore.fieldHistory);
+  // P1B-UX-DEPTH: Service/Type x Region 星阵热图（仅 All 下聚合，不触碰主库）
+  const matrixTypes = $derived(Array.from(new Set(entities.map((e) => e.entity_type))));
+  const matrixRegions = $derived(Array.from(new Set(entities.map((e) => e.region_code || "—"))).sort());
+  function matrixCount(ty: string, rg: string): number {
+    return entities.filter((e) => e.entity_type === ty && (e.region_code || "—") === rg).length;
+  }
+  const matrixMax = $derived(Math.max(1, ...matrixTypes.flatMap((ty) => matrixRegions.map((rg) => matrixCount(ty, rg)))));
+  function matrixJump(ty: string, rg: string) {
+    const hit = entities.find((e) => e.entity_type === ty && (e.region_code || "—") === rg);
+    if (!hit) return;
+    selectedCat = ty as typeof selectedCat;
+    selectedGroup = null;
+    showMatrix = false;
+    void selectEntity(hit.id);
+  }
+
+  function recycleAge(e: { updated_at: number }): { age: number; left: number } {
+    const age = Math.max(0, Math.floor((Date.now() - (e.updated_at || Date.now())) / 86400000));
+    return { age, left: Math.max(0, 30 - age) };
+  }
 
   const list = $derived.by(() => {
     if (selectedCat === "recycle") return archived;
@@ -86,7 +108,7 @@
     return out;
   });
   const selectedRecord = $derived(
-    list.find((r) => r.id === selectedId) ?? list[0] ?? null,
+    list.find((r) => r.id === selectedId) ?? archived.find((r) => r.id === selectedId) ?? list[0] ?? null,
   );
 
   async function reload() {
@@ -230,6 +252,22 @@
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
+  }
+
+  // ---- 非密文字段明文复制（独立地址簿结构化字段，遮蔽开启时阻断） ----
+  function copyPlainText(text: string, label: string) {
+    if (appState.mask) { showToast(t("mask_blocked")); return; }
+    if (!text) return;
+    try {
+      navigator.clipboard?.writeText(text).catch(() => {});
+      showToast(`${t("copied")} · ${label}`);
+    } catch { /* 剪贴板不可用时静默 */ }
+  }
+  function addrText(key: string): string {
+    const v = (detail?.entity.attributes as unknown as Record<string, unknown> | undefined)?.[key];
+    if (v === undefined || v === null) return "";
+    if (typeof v === "boolean") return v ? "true" : "false";
+    return String(v);
   }
 
   // ---- 字段历史一键回滚 ----
@@ -444,15 +482,21 @@
           role="tab" aria-selected={selectedCat === cat}
           onclick={() => { selectedCat = cat; selectedGroup = null; selectedId = null; void reload(); }}>
           {cat}
-          <span class="f-mono" style="color:var(--t-4);font-size:10px;">
+          <span class="f-mono" style="color:var(--t-4);font-size:11.5px;line-height:1.45;">
             {cat === "All" ? entities.length : cat === "recycle" ? archived.length : entities.filter((e) => e.entity_type === cat).length}
           </span>
         </button>
       {/each}
     </div>
   </div>
-  <div style="display:flex;gap:6px;">
-    <span class="tag">高密表</span>
+  <div style="display:flex;gap:6px;align-items:center;">
+    <div class="seg" role="tablist" aria-label="清单密度">
+      <button class="seg-b" class:on={viewMode === "cards"} role="tab" aria-selected={viewMode === "cards"} onclick={() => { viewMode = "cards"; }}>{t("va_std_card")}</button>
+      <button class="seg-b" class:on={viewMode === "table"} role="tab" aria-selected={viewMode === "table"} onclick={() => { viewMode = "table"; }}>{t("dense_table")}</button>
+    </div>
+    {#if selectedCat === "All"}
+      <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 x 地区星阵热图" : "Service x Region matrix"}>{appState.lang === "zh" ? "总览热图" : "Matrix"}</button>
+    {/if}
     {#if !isPreview}
       <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
         {appState.lang === "zh" ? "新建实体" : "New entity"}
@@ -526,7 +570,7 @@
         bind:value={newSecret} />
     {/if}
     <button class="btn btn-xs" onclick={() => { void doCreate(); }}>{appState.lang === "zh" ? "保存" : "Save"}</button>
-    <button class="btn btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }}>✕</button>
+    <button class="btn btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
   </div>
 {/if}
 
@@ -556,22 +600,81 @@
     </div>
   </aside>
 
-  <!-- 中栏：高密清单 -->
+  <!-- 中栏：标准卡 / 32px 高密表 -->
   <section class="v-col v-col-mid" aria-label={t("va_list")}>
     <div class="v-col-head">
-      {t("va_list")}
+      {selectedCat === "recycle" ? t("trash_title") : selectedCat === "address" ? t("addr_book") : t("va_list")}
       <span class="f-mono v-count">{list.length}</span>
+      {#if selectedCat === "recycle"}
+        <span class="f-mono v-count">· 30d</span>
+      {/if}
     </div>
     <div class="v-body">
-      {#each list as r (r.id)}
-        <button class="v-item" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
-          <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
-          <span>
-            <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
-            <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
-          </span>
-        </button>
-      {/each}
+      {#if selectedCat === "All" && showMatrix}
+        <div class="mx-wrap" role="grid" aria-label={t("mx_title")} style="--mx-n: {matrixRegions.length}">
+          <div class="mx-row mx-head" role="row">
+            <span class="mx-corner f-mono">{t("mx_service")} × {t("mx_region")}</span>
+            {#each matrixRegions as rg (rg)}
+              <span class="mx-h f-mono" role="columnheader">{rg}</span>
+            {/each}
+          </div>
+          {#each matrixTypes as ty (ty)}
+            <div class="mx-row" role="row">
+              <span class="mx-t f-mono" role="rowheader">{ty}</span>
+              {#each matrixRegions as rg (rg)}
+                {@const n = matrixCount(ty, rg)}
+                {#if n > 0}
+                  <button class="mx-cell hit" role="gridcell" style={`background: rgba(202,168,98,${(0.10 + 0.45 * (n / matrixMax)).toFixed(2)})`} onclick={() => matrixJump(ty, rg)} aria-label={`${ty} · ${rg} · ${n}`} title={`${ty} · ${rg} · ${n}`}>
+                    <span class="f-mono">{n}</span>
+                  </button>
+                {:else}
+                  <span class="mx-cell" role="gridcell" aria-label={`${ty} · ${rg} · 0`}><span class="f-mono mx-zero">·</span></span>
+                {/if}
+              {/each}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if viewMode === "cards"}
+        {#each list as r (r.id)}
+          {@const rg = recycleAge(r)}
+          {#if selectedCat === "recycle" && !isPreview}
+            <div class="v-item-wrap">
+              <button class="v-item v-item-flex" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
+                <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
+                <span>
+                  <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
+                  <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}{` · ${appState.lang === "zh" ? `删${rg.age}天·剩${rg.left}天` : `d${rg.age}·${rg.left} left`}`}</span>
+                </span>
+              </button>
+              <button class="btn btn-xs v-restore-btn" onclick={() => { void (async () => { await restoreEntity({ entity_id: r.id }); showToast(t("restored")); await reload(); })(); }} aria-label={`${t("restore")} ${r.display_name}`}>{t("restore")}</button>
+            </div>
+          {:else}
+            <button class="v-item" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
+              <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
+              <span>
+                <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
+                <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+              </span>
+            </button>
+          {/if}
+        {/each}
+      {:else}
+        <div class="v-table" role="table" aria-label={t("dense_table")}>
+          {#each list as r (r.id)}
+            {@const rg = recycleAge(r)}
+            <div class="v-trow-wrap" role="row">
+              <button class="v-trow" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
+                <span class="f-mono v-tname">{appState.mask ? "••••••" : r.display_name}</span>
+                <span class="f-mono v-tsub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}{selectedCat === "recycle" ? ` · ${rg.age}d/${rg.left}` : ""}</span>
+              </button>
+              {#if selectedCat === "recycle" && !isPreview}
+                <button class="btn btn-xs v-restore-btn" onclick={() => { void restoreEntity({ entity_id: r.id }); }} aria-label={`${t("restore")} ${r.display_name}`}>{t("restore")}</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
       {#if list.length === 0}
         <div class="v-empty">{appState.lang === "zh" ? (isPreview ? "预览模式·无持久化数据" : "空库 · 暂无实体") : "Empty"}</div>
       {/if}
@@ -599,12 +702,12 @@
           <span class="sh-k">{appState.lang === "zh" ? "名称" : "Name"}</span><span class="sh-cell">
           {#if editingField === "display_name"}
             <input class="btn btn-xs" bind:value={editingValue} />
-            <button class="btn btn-xs" onclick={() => { void commitEdit(); }}>✓</button>
-            <button class="btn btn-xs" onclick={cancelEdit}>✕</button>
+            <button class="btn btn-xs" onclick={() => { void commitEdit(); }} aria-label={appState.lang === "zh" ? "保存" : "Save"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button class="btn btn-xs" onclick={cancelEdit} aria-label={appState.lang === "zh" ? "取消" : "Cancel"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
           {:else}
             <b>{appState.mask ? "••••••" : ent.display_name}</b>
             {#if !isPreview}
-              <button class="cp" onclick={() => startEdit("display_name", ent.display_name)}>✎</button>
+              <button class="cp" onclick={() => startEdit("display_name", ent.display_name)} aria-label={appState.lang === "zh" ? "编辑名称" : "Edit name"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 19 L6.2 13.8 L15.7 4.3 L19.7 8.3 L10.2 17.8 Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M13.8 6.2 L17.8 10.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
             {/if}
           {/if}
           </span>
@@ -613,16 +716,35 @@
           <span class="sh-k">region</span><span class="sh-cell">
           {#if editingField === "region_code"}
             <input class="btn btn-xs" bind:value={editingValue} />
-            <button class="btn btn-xs" onclick={() => { void commitEdit(); }}>✓</button>
-            <button class="btn btn-xs" onclick={cancelEdit}>✕</button>
+            <button class="btn btn-xs" onclick={() => { void commitEdit(); }} aria-label={appState.lang === "zh" ? "保存" : "Save"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button class="btn btn-xs" onclick={cancelEdit} aria-label={appState.lang === "zh" ? "取消" : "Cancel"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
           {:else}
             <b class="f-mono">{ent.region_code ?? "—"}</b>
             {#if !isPreview}
-              <button class="cp" onclick={() => startEdit("region_code", ent.region_code ?? "")}>✎</button>
+              <button class="cp" onclick={() => startEdit("region_code", ent.region_code ?? "")} aria-label={appState.lang === "zh" ? "编辑地区" : "Edit region"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 19 L6.2 13.8 L15.7 4.3 L19.7 8.3 L10.2 17.8 Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M13.8 6.2 L17.8 10.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
             {/if}
           {/if}
           </span>
         </div>
+        {#if ent.entity_type === "address"}
+          {@const addrRows = ([
+            ["country_code", addrText("country_code")],
+            ["admin_area", addrText("admin_area")],
+            ["city", addrText("city")],
+            ["line1", addrText("line1")],
+            ["line2", addrText("line2")],
+            ["postal_code", addrText("postal_code")],
+            ["is_default_billing", addrText("is_default_billing")],
+            ["address_fingerprint", addrText("address_fingerprint") || addrText("fingerprint")],
+          ] as Array<[string, string]>).filter((row) => row[1] !== "")}
+          {#each addrRows as [ak, av] (ak)}
+            <div class="sh-row">
+              <span class="sh-k f-mono">{ak}</span>
+              <span class="sh-cell"><b class="f-mono">{(appState.mask && ak !== "is_default_billing" && ak !== "address_fingerprint") ? "••••••" : av}</b></span>
+              <button class="cp" onclick={() => copyPlainText(av, ak)} aria-label={`${t("va_copy")} ${ak}`}>{t("va_copy")}</button>
+            </div>
+          {/each}
+        {/if}
         {#if ent.entity_type === "platform_account" || ent.entity_type === "cloud_account" || ent.entity_type === "card"}
           {@const ref = attrs["password_ref"] ?? attrs["root_credential_ref"] ?? attrs["pan_ref"] ?? attrs["cvv_ref"]}
           {@const blob = (ref as { cold_blob_id?: string } | undefined)?.cold_blob_id}
@@ -753,14 +875,18 @@
 }
 .v-parent:hover { background: var(--hov); }
 .v-parent.on    { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
-.v-count { font-size: 10.5px; color: var(--t-4); }
+.v-count { font-size: 11.5px; line-height: 1.45; color: var(--t-4); font-variant-numeric: tabular-nums; }
 
 .v-child {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; text-align: left;
   padding: 4px 14px 4px 30px;
-  font-size: 12px; color: var(--t-4); cursor: pointer;
-  transition: color 0.13s;
+  font-size: 12px; font-family: var(--font-serif); color: var(--t-4); cursor: pointer;
+  border: none; border-radius: 2px; background: transparent;
+  transition: color 0.13s, background 0.13s;
 }
-.v-child:hover { color: var(--t-2); }
+.v-child:hover { color: var(--t-2); background: var(--hov); }
+.v-child.on { color: var(--gold); background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
 
 /* ---- 中栏：高密清单 ---- */
 .v-col-mid { background: var(--bg-0); }
@@ -779,11 +905,42 @@
   border-left-color: var(--gold);
 }
 
+/* ---- 中栏：卡片模式行内还原（左列对齐 + 右计数不挤压） ---- */
+.v-item-wrap { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--l-1); padding: 2px 8px 2px 0; }
+.v-item-flex { flex: 1; min-width: 0; width: auto; display: flex; align-items: center; gap: 10px; padding: 6px 0 6px 14px; border: none; border-bottom: none; border-radius: 2px; background: transparent; text-align: left; cursor: pointer; font-family: var(--font-serif); }
+.v-item-flex:hover { background: var(--hov); }
+.v-item-flex.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+.v-restore-btn { flex-shrink: 0; }
+
+/* ---- 中栏：高密表（v-table 32px 行，左名右注不挤压） ---- */
+.v-table { display: flex; flex-direction: column; }
+.v-trow-wrap { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--l-1); padding-right: 8px; }
+.v-trow { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: var(--h-row); padding: 0 4px 0 14px; background: transparent; border: none; border-radius: 2px; cursor: pointer; text-align: left; }
+.v-trow:hover { background: var(--hov); }
+.v-trow.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+.v-tname { flex: 1; min-width: 0; font-size: 12px; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-tsub { flex-shrink: 0; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+
+/* ---- 星阵热图（业务 × 地区）：发丝线分区，点击聚合直达明细 ---- */
+.mx-wrap { border-bottom: 1px solid var(--l-1); background: var(--bg-0); overflow-x: auto; overflow-y: auto; flex-shrink: 0; max-height: 232px; }
+.mx-row { display: grid; grid-template-columns: 96px repeat(var(--mx-n, 3), minmax(40px, 1fr)); border-bottom: 1px solid var(--l-1); min-width: 100%; }
+.mx-row:last-child { border-bottom: none; }
+.mx-head { background: var(--bg-1); position: sticky; top: 0; z-index: 1; }
+.mx-corner, .mx-h, .mx-t { display: flex; align-items: center; padding: 0 8px; min-height: 28px; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mx-h { justify-content: center; padding: 0 4px; border-left: 1px solid var(--l-1); }
+.mx-t { color: var(--t-2); }
+.mx-cell { display: flex; align-items: center; justify-content: center; min-height: 28px; border-left: 1px solid var(--l-1); font-size: 11.5px; line-height: 1.45; color: var(--t-2); }
+button.mx-cell { cursor: pointer; background: transparent; border-top: none; border-right: none; border-bottom: none; border-radius: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+button.mx-cell:hover { outline: 1px solid var(--gold); outline-offset: -1px; }
+button.mx-cell:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
+button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
+.mx-zero { color: var(--t-4); opacity: 0.55; }
+
 .v-item-name {
   font-size: 13px; font-weight: 500; color: var(--t-1);
   display: flex; align-items: center; gap: 6px;
 }
-.v-item-sub { font-size: 10.5px; color: var(--t-4); margin-top: 2px; }
+.v-item-sub { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); margin-top: 2px; }
 
 /* ---- 右栏：本体页 ---- */
 .v-col-right { background: var(--bg-1); }
@@ -847,9 +1004,9 @@
   display: flex; justify-content: space-between; align-items: center;
   margin-bottom: 4px;
 }
-.h-field { font-size: 10.5px; color: var(--gold); font-weight: 500; }
-.h-ts    { font-size: 10px; color: var(--t-4); }
-.h-val   { font-size: 11px; color: var(--t-3); word-break: break-all; }
+.h-field { font-size: 11.5px; line-height: 1.45; color: var(--gold); font-weight: 500; }
+.h-ts    { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
+.h-val   { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3); word-break: break-all; }
 
 /* ---- 空态 ---- */
 .v-empty {

@@ -992,6 +992,8 @@
     advanceCamera(now);
     advanceMorph(now);
     stepPhysics();
+    // 命中索引仅在活跃物理 tick 重建（指针移动路径零重建，60fps 上限）
+    if (layout === "force" && !paused && !morph && (alpha > 0.13 || dragNode)) hitIndex.rebuild(nodes);
     draw(now);
     rafId = requestAnimationFrame(loop);
   }
@@ -1004,7 +1006,6 @@
   }
 
   function nodeAt(sx: number, sy: number): GraphNode | null {
-    hitIndex.rebuild(nodes);
     const w = toWorld(sx, sy);
     const id = hitIndex.hit(w.x, w.y, 13 / cam.scale + 3);
     return id ? nodes.find((n) => n.id === id) ?? null : null;
@@ -1161,6 +1162,7 @@
       dragNode = null;
       node.vx = (node.x - dragPrev.x) * 0.4;
       node.vy = (node.y - dragPrev.y) * 0.4;
+      hitIndex.rebuild(nodes);
       if (!pointer.moved) {
         selectedId = node.id;
         inspectorOpen = true;
@@ -1502,10 +1504,16 @@
 </ul>
 
 <style>
-  .g-bar-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .g-bar-left { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+  .g-bar-left .seg { flex-shrink: 0; }
+
+  /* 次级栏 40px 定高内零溢出零换行：1280×800 与 1600×1000 均单行收纳 */
+  .sub-bar { overflow: hidden; gap: 8px; padding: 0 12px; }
+  .sub-bar .cp { flex-shrink: 0; white-space: nowrap; }
+  .sub-bar .f-mono { flex-shrink: 0; }
 
   .seg-count {
-    font-size: 9.5px; color: var(--t-4);
+    font-size: 11.5px; line-height: 1.45; color: var(--t-4);
     padding-left: 4px; margin-left: 2px; border-left: 1px solid var(--l-1);
     font-variant-numeric: tabular-nums;
   }
@@ -1554,7 +1562,7 @@
     padding: 8px 10px; background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
     display: flex; flex-direction: column; gap: 4px; pointer-events: none;
   }
-  .lg-title { font-size: 9.5px; letter-spacing: 0.16em; color: var(--t-4); margin-bottom: 2px; }
+  .lg-title { font-size: 11.5px; line-height: 1.45; letter-spacing: 0.16em; color: var(--t-4); margin-bottom: 2px; }
   .lg-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--t-3); }
 
   .lg-shape { width: 8px; height: 8px; display: inline-block; flex-shrink: 0; border: 1px solid var(--ok); }
@@ -1569,7 +1577,7 @@
     position: absolute; right: 14px; bottom: 14px;
     display: flex; align-items: center; gap: 12px;
     padding: 5px 9px; background: var(--bg-1); border: 1px solid var(--l-1);
-    font-size: 10px; color: var(--t-4); pointer-events: none;
+    font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); pointer-events: none;
   }
   .g-telemetry b { color: var(--t-2); font-weight: 400; }
   .g-telemetry .live::before {
@@ -1579,7 +1587,7 @@
 
   .g-hint {
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
-    font-size: 10px; color: var(--t-4); pointer-events: none; white-space: nowrap;
+    font-size: 11.5px; line-height: 1.45; color: var(--t-4); pointer-events: none; white-space: nowrap;
   }
 
   /* ---- 悬停卡 ---- */
@@ -1592,7 +1600,7 @@
   }
   @keyframes tt-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
   .tt-name { font-size: 12px; font-weight: 600; color: var(--t-1); }
-  .tt-meta { font-size: 9.5px; color: var(--gold); margin-top: 2px; letter-spacing: 0.03em; }
+  .tt-meta { font-size: 11.5px; line-height: 1.45; color: var(--gold); margin-top: 2px; letter-spacing: 0.03em; }
   .tt-detail { font-size: 11px; color: var(--t-3); margin-top: 3px; line-height: 1.4; }
 
   /* ---- Inspector ---- */
@@ -1612,7 +1620,7 @@
   }
   .insp-title-wrap { min-width: 0; display: flex; flex-direction: column; }
   .insp-title { font-size: 12px; font-weight: 600; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .insp-sub { font-size: 9.5px; color: var(--t-4); letter-spacing: 0.04em; }
+  .insp-sub { font-size: 11.5px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.04em; }
 
   .insp-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; }
 
@@ -1623,18 +1631,18 @@
   }
   .insp-risk.bad { border-left: 2px solid var(--err); }
   .insp-risk strong { font-size: 11.5px; }
-  .insp-risk-note { margin-left: auto; font-size: 9.5px; color: var(--t-4); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .insp-risk-note { margin-left: auto; font-size: 11.5px; line-height: 1.45; color: var(--t-4); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .insp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--l-1); margin-top: 10px; }
   .ig-cell { background: var(--bg-1); padding: 7px 8px; display: flex; flex-direction: column; gap: 2px; }
-  .ig-cell span { font-size: 9.5px; color: var(--t-4); }
+  .ig-cell span { font-size: 11.5px; line-height: 1.45; color: var(--t-4); }
   .ig-cell b { font-size: 11.5px; font-weight: 500; color: var(--t-2); }
 
   .insp-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
 
   .insp-section {
     margin-top: 13px; padding-bottom: 4px;
-    font-size: 9.5px; letter-spacing: 0.13em; color: var(--gold);
+    font-size: 11.5px; line-height: 1.45; letter-spacing: 0.13em; color: var(--gold);
     border-bottom: 1px solid var(--l-1);
   }
 
@@ -1651,7 +1659,7 @@
     cursor: pointer; text-align: left; font: inherit;
   }
   .ir-name { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ir-rel { margin-left: auto; font-size: 9.5px; color: var(--t-4); white-space: nowrap; }
+  .ir-rel { margin-left: auto; font-size: 11.5px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
   .ir-rebind { flex: 0 0 auto; display: flex; gap: 4px; }
   .ir-btn {
     padding: 1px 6px; font-size: 11px; line-height: 1.45; white-space: nowrap;
@@ -1671,7 +1679,7 @@
 
   .insp-advice { margin-top: 14px; padding: 9px; border: 1px solid var(--l-1); background: var(--bg-0); }
   .ia-title { font-size: 11.5px; font-weight: 600; color: var(--t-1); }
-  .insp-advice p { font-size: 10.5px; line-height: 1.5; color: var(--t-3); margin: 4px 0 7px; }
+  .insp-advice p { font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--t-3); margin: 4px 0 7px; }
 
   .sr-only {
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;

@@ -6,7 +6,7 @@
      P1A-FE-WIRE：全量接真实 vaultStore，0 假数据；空库诚实空态。
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -27,6 +27,15 @@
   let revealedCvv = $state<string | null>(null);
   let cardExp = $state<string | null>(null);
   let cardZip = $state<string | null>(null);
+  // P1B-UX-DEPTH: holder map (cardId -> holder_identity_id), TOTP ring, wallet copy feedback, ledger cursor
+  let cardHolder = $state<Record<string, string | undefined>>({});
+  let nowMs = $state(Date.now());
+  let totpCode = $state<string | null>(null);
+  let totpAccountId = $state<string | null>(null);
+  let totpLeftCache = $state(30);
+  let copiedSlot = $state<string | null>(null);
+  let ledgerIdx = $state(0);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const entities = $derived(vaultStore.entities);
@@ -38,12 +47,18 @@
   const cards = $derived.by(() => {
     const list = entities.filter((e) => e.entity_type === "card");
     if (activeOwner === "all") return list;
-    const ownerIds = entities
-      .filter((e) => e.entity_type === "identity" && e.id === activeOwner)
-      .map((e) => e.id);
-    void ownerIds;
-    // 持卡主体：卡详情 holder_identity_id 需 getEntity；列表先按全部展示，详情就绪后过滤
-    return list;
+    // 真实持卡主体二级过滤：cardHolder 由 getEntity(holder_identity_id) 水合，未就绪卡片暂不展示
+    const known = list.filter((c) => cardHolder[c.id] !== undefined);
+    const hasKnown = known.length > 0;
+    const base = hasKnown ? known : list;
+    const out = base.filter((c) => (cardHolder[c.id] ?? "") === activeOwner);
+    // 若水合后无命中但存在未知卡，保留未知卡避免闪空；全已知且无命中则诚实空
+    if (out.length === 0 && !hasKnown) return list.filter(() => false);
+    if (out.length === 0 && hasKnown) {
+      const unknown = list.filter((c) => cardHolder[c.id] === undefined);
+      if (unknown.length > 0) return unknown;
+    }
+    return out;
   });
   const identities = $derived(entities.filter((e) => e.entity_type === "identity"));
 
@@ -79,7 +94,7 @@
   const conflicts = $derived(overview?.cross_group_conflicts ?? 0);
 
   function matFor(id: string): string {
-    const mats = ["mat-carbon", "mat-obsidian", "mat-forest"];
+    const mats = ["mat-obsidian", "mat-carbon", "mat-forest", "mat-burgundy", "mat-navy", "mat-bronze", "mat-slate", "mat-parchment"];
     let h = 0;
     for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 997;
     return mats[h % mats.length];
@@ -89,12 +104,144 @@
     return (clean.slice(0, 2) || "··").padEnd(2, "·");
   }
 
+  function markCopied(slot: string) {
+    copiedSlot = slot;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { copiedSlot = null; }, 1400);
+  }
+
+  function b32Decode(s: string): Uint8Array {
+    const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const clean = s.trim().replace(/=+$/, "").toUpperCase().replace(/[^A-Z2-7]/g, "");
+    let bits = 0; let val = 0; const out: number[] = [];
+    for (const ch of clean) {
+      val = (val << 5) | alpha.indexOf(ch);
+      bits += 5;
+      if (bits >= 8) { out.push((val >>> (bits - 8)) & 0xff); bits -= 8; }
+    }
+    return new Uint8Array(out);
+  }
+
+  async function deriveTotp(base32Secret: string, atMs: number): Promise<string> {
+    const keyBytes = b32Decode(base32Secret);
+    if (keyBytes.length === 0) throw new Error("empty secret");
+    const counter = Math.floor(atMs / 1000 / 30);
+    const msg = new Uint8Array(8);
+    let c = counter;
+    for (let i = 7; i >= 0; i -= 1) { msg[i] = c & 0xff; c = Math.floor(c / 256); }
+    const subtle = (window.crypto as unknown as { subtle: SubtleCrypto }).subtle;
+    const key = await subtle.importKey("raw", keyBytes as unknown as BufferSource, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+    const sig = new Uint8Array(await subtle.sign("HMAC", key, msg as unknown as BufferSource));
+    const off = sig[sig.length - 1] & 0x0f;
+    const bin = ((sig[off] & 0x7f) << 24) | (sig[off + 1] << 16) | (sig[off + 2] << 8) | sig[off + 3];
+    return String(bin % 1000000).padStart(6, "0");
+  }
+
+  async function loadTotpFor(accountId: string) {
+    if (appState.mask || !hasTauriRuntime()) { totpCode = null; totpAccountId = null; return; }
+    try {
+      const d = await getEntity(accountId);
+      const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+      const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
+      const blob = ref?.cold_blob_id;
+      if (!blob) { totpCode = null; totpAccountId = null; return; }
+      const r = await revealSecret({ cold_blob_id: blob, target_entity_id: accountId, target_field: "totp" });
+      const code = await deriveTotp(r.plaintext, Date.now());
+      totpAccountId = accountId;
+      totpCode = code;
+    } catch { totpCode = null; totpAccountId = null; }
+  }
+
+  async function copyTotp(accountId: string, label: string) {
+    if (appState.mask) { showToast(t("mask_blocked")); return; }
+    try {
+      if (totpAccountId !== accountId || !totpCode) await loadTotpFor(accountId);
+      if (!totpCode || totpAccountId !== accountId) { showToast(appState.lang === "zh" ? "该账号无 TOTP" : "No TOTP for this account"); return; }
+      const fresh = await (async () => {
+        const d = await getEntity(accountId);
+        const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+        const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
+        if (!ref?.cold_blob_id) return totpCode;
+        const r = await revealSecret({ cold_blob_id: ref.cold_blob_id, target_entity_id: accountId, target_field: "totp" });
+        return await deriveTotp(r.plaintext, Date.now());
+      })();
+      await navigator.clipboard?.writeText(fresh).catch(() => {});
+      totpCode = fresh;
+      showToast(`${t("copied")}: ${label}`);
+      try { await recordUsageEvent({ action: "totp_copy", target_entity_id: accountId, target_field: "totp", context: "overview" }); } catch { /* ignore */ }
+    } catch { showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed"); }
+  }
+
+  function onLedgerKey(e: KeyboardEvent, idx: number, accountId: string) {
+    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = e.key === "ArrowDown" ? Math.min(accounts.length - 1, idx + 1) : Math.max(0, idx - 1);
+      ledgerIdx = next;
+      const el = document.querySelectorAll(".ledger .l-row")[next] as HTMLElement | undefined;
+      el?.focus();
+    } else if (e.key === "1") {
+      e.preventDefault();
+      void copyAccountPassword(accountId, `${accountId} ${t("copy_pwd")}`);
+    } else if (e.key === "2") {
+      e.preventDefault();
+      void copyTotp(accountId, "TOTP");
+    } else if (e.key === "3") {
+      e.preventDefault();
+      void loadTotpFor(accountId);
+    }
+  }
+
+  function onWalletKey(e: KeyboardEvent) {
+    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "1") { e.preventDefault(); void copyCardField("pan", t("c_num")); }
+    else if (e.key === "2") { e.preventDefault(); void copyCardField("exp", t("c_exp")); }
+    else if (e.key === "3") { e.preventDefault(); void copyCardField("cvv", t("c_cvv")); }
+    else if (e.key === "4") { e.preventDefault(); void copyCardField("zip", t("c_zip")); }
+  }
+
+  // 持卡主体水合：仅在 Tauri 下按需 getEntity，entities 清空即重置
+  $effect(() => {
+    const list = entities.filter((e) => e.entity_type === "card");
+    if (list.length === 0) {
+      if (Object.keys(cardHolder).length > 0) cardHolder = {};
+      return;
+    }
+    if (!hasTauriRuntime() || appState.mask) return;
+    let cancelled = false;
+    void (async () => {
+      for (const c of list) {
+        if (cancelled) return;
+        if (cardHolder[c.id] !== undefined) continue;
+        try {
+          const d = await getEntity(c.id);
+          if (cancelled) return;
+          const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+          const hid = typeof attrs?.["holder_identity_id"] === "string" ? String(attrs["holder_identity_id"]) : "";
+          cardHolder = { ...cardHolder, [c.id]: hid || undefined };
+        } catch { /* 保持未知，不过滤 */ }
+      }
+    })();
+    return () => { cancelled = true; };
+  });
+
+  const totpLeft = $derived(30 - (Math.floor(nowMs / 1000) % 30));
+  const totpFrac = $derived(totpLeft / 30);
+
   onMount(() => {
     if (hasTauriRuntime()) {
       void listEntities({}).catch(() => {});
       void refreshOverview().catch(() => {});
     }
+    const iv = setInterval(() => {
+      nowMs = Date.now();
+      totpLeftCache = 30 - (Math.floor(nowMs / 1000) % 30);
+    }, 1000);
+    return () => clearInterval(iv);
   });
+  onDestroy(() => { if (copyTimer) clearTimeout(copyTimer); });
 
   // ---- 隐私复制（高敏字段经 revealSecret 解封，用后即清） ----
   async function copySecret(
@@ -206,13 +353,17 @@
       const v = cardExp ?? (revealing ? cardExp : null);
       if (!v) { showToast(appState.lang === "zh" ? "暂无有效期" : "No expiry"); return; }
       await navigator.clipboard?.writeText(v).catch(() => {});
+      markCopied("c_exp");
       showToast(`${t("copied")}: ${label}`);
+      try { await recordUsageEvent({ action: "private_copy", target_entity_id: activeCard.id, target_field: "exp", context: "overview" }); } catch { /* ignore */ }
       return;
     }
     if (kind === "zip") {
       if (!cardZip) { showToast(appState.lang === "zh" ? "暂无邮编" : "No postal code"); return; }
       await navigator.clipboard?.writeText(cardZip).catch(() => {});
+      markCopied("c_zip");
       showToast(`${t("copied")}: ${label}`);
+      try { await recordUsageEvent({ action: "address_copy", target_entity_id: activeCard.id, target_field: "postal", context: "overview" }); } catch { /* ignore */ }
       return;
     }
     try {
@@ -221,6 +372,7 @@
       if (!attrs || attrs.kind !== "card") return;
       const ref = kind === "pan" ? attrs.pan_ref : attrs.cvv_ref;
       await copySecret(ref?.cold_blob_id, activeCard.id, kind, kind === "pan" ? "card_pan_copy" : "cvv_copy", label);
+      markCopied(kind === "pan" ? "c_num" : "c_cvv");
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
@@ -251,32 +403,51 @@
           <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
         {/if}
       </div>
-      <div class="ledger" role="list">
-        {#each accounts as a (a.id)}
+      <div class="ledger" role="listbox" aria-label={t("qa_title")}>
+        {#each accounts as a, idx (a.id)}
           {@const uses = useCounts.get(a.id) ?? 0}
           <div
             class="l-row"
             class:hit={activeCard !== null && a.id === activeCard.id}
-            role="listitem"
+            class:cursor={ledgerIdx === idx}
+            role="option"
+            aria-selected={ledgerIdx === idx}
+            tabindex="0"
+            onkeydown={(e) => onLedgerKey(e, idx, a.id)}
+            onfocus={() => { ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
+            onclick={() => { ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
           >
             <!-- 字母印章 -->
             <span class="monogram" aria-hidden="true">{codeFor(a.display_name)}</span>
 
-            <!-- 名称 + 状态 -->
+            <!-- L3 主名 + 语义形状（非颜色冗余） -->
             <div class="l-info">
               <div class="l-name">
                 <span>{appState.mask ? "••••••" : a.display_name}</span>
                 {#if a.region_code}<span class="l-region f-mono">{a.region_code}</span>{/if}
                 {#if a.status === "banned"}
-                  <span class="dot-err" title={t("risk_banned")}></span>
+                  <span class="stat-ico" title={t("risk_banned")} aria-label={t("risk_banned")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 4 L21 20 H3 Z" fill="var(--err)" stroke="var(--err)" stroke-width="1.25" stroke-linejoin="round" /><line x1="12" y1="10" x2="12" y2="14" stroke="var(--bg-0)" stroke-width="1.6" stroke-linecap="round" /><circle cx="12" cy="17" r="1" fill="var(--bg-0)" /></svg></span>
                 {:else if a.status === "expiring" || a.status === "appealing" || a.status === "risk_hold"}
-                  <span class="dot-warn" title={t("risk_dormant")}></span>
+                  <span class="stat-ico" title={t("risk_dormant")} aria-label={t("risk_dormant")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" transform="rotate(45 12 12)" fill="none" stroke="var(--warn)" stroke-width="1.25" stroke-dasharray="3 2" /></svg></span>
+                {:else}
+                  <span class="stat-ico" title={t("risk_ok")} aria-label={t("risk_ok")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
                 {/if}
               </div>
-              <div class="l-sub">{a.entity_type} · {(a.group_ids ?? []).join(", ")}</div>
+              <!-- L5 频次 / 地区：11.5px mono tabular-nums -->
+              <div class="l-sub f-mono">{a.entity_type} · {(a.group_ids ?? []).join(", ") || "—"} · {uses}x</div>
+              {#if totpAccountId === a.id && totpCode}
+                <div class="l-totp f-mono"><span aria-label="TOTP">{appState.mask ? "••••••" : totpCode}</span><span class="l-totp-left">{totpLeft}s</span></div>
+              {/if}
             </div>
 
-            <!-- 使用次数 -->
+            <!-- RFC6238 离线 TOTP 倒计时微环（30s 同步，无假静态码） -->
+            <span class="totp-ring" title="TOTP 30s" aria-label={`TOTP ${totpLeft}s`}>
+              <svg width="24" height="24" viewBox="0 0 22 22" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" fill="none" stroke="var(--l-1)" stroke-width="1.5" />
+                <circle cx="11" cy="11" r="8" fill="none" stroke="var(--gold)" stroke-width="1.5" stroke-dasharray={`${(totpFrac * 50.26).toFixed(1)} 50.26`} transform="rotate(-90 11 11)" stroke-linecap="round" />
+                <text x="11" y="14.2" text-anchor="middle" font-size="8" fill="var(--t-2)" font-family="var(--font-mono)">{totpLeft}</text>
+              </svg>
+            </span>
             <span class="l-uses f-mono">{uses}x</span>
 
             <!-- 速拷按钮 -->
@@ -286,6 +457,12 @@
                 onclick={() => copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`)}
                 aria-label={`${t("masked_copy")} · ${a.display_name} 密码`}
               >{t("copy_pwd")}</button>
+              <button
+                class="cp"
+                onclick={() => void copyTotp(a.id, "TOTP")}
+                aria-label={`TOTP ${t("masked_copy")} · ${a.display_name}`}
+                title="RFC6238 离线 TOTP · 一键隐私复制"
+              >TOTP</button>
             </div>
           </div>
         {/each}
@@ -352,6 +529,16 @@
                   <span class="card-bank">{appState.mask ? "••••••" : c.display_name}</span>
                   <span class="f-mono card-last4">*{c.display_name.slice(-4)}</span>
                 </div>
+                <!-- 45° 切角 EMV 芯片（线性 1.25px，无渐变） -->
+                <svg class="emv" width="34" height="26" viewBox="0 0 34 26" fill="none" aria-hidden="true">
+                  <polygon points="6,1 28,1 33,6 33,20 28,25 6,25 1,20 1,6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+                  <line x1="1" y1="9" x2="33" y2="9" stroke="currentColor" stroke-width="1" />
+                  <line x1="1" y1="17" x2="33" y2="17" stroke="currentColor" stroke-width="1" />
+                  <line x1="12" y1="1" x2="12" y2="9" stroke="currentColor" stroke-width="1" />
+                  <line x1="12" y1="17" x2="12" y2="25" stroke="currentColor" stroke-width="1" />
+                  <line x1="22" y1="1" x2="22" y2="9" stroke="currentColor" stroke-width="1" />
+                  <line x1="22" y1="17" x2="22" y2="25" stroke="currentColor" stroke-width="1" />
+                </svg>
                 {#if isFront}
                   <!-- 卡号（高敏字段：常态遮码，按住显露） -->
                   <div class="f-mono card-num">
@@ -372,7 +559,11 @@
             <svg width="100%" height="42" viewBox="0 0 240 42" preserveAspectRatio="none" style="display:block;">
               <path
                 d="M0 8 Q0 2 6 2 L84 2 C98 2 102 18 120 18 C138 18 142 2 156 2 L234 2 Q240 2 240 8 L240 36 Q240 42 234 42 L6 42 Q0 42 0 36 Z"
-                fill="var(--pocket-bg)" stroke="var(--pocket-edge)"
+                fill="var(--pocket-bg)" stroke="var(--pocket-edge)" stroke-width="1"
+              />
+              <path
+                d="M8 9 Q8 5 12 5 L86 5 C97 5 103 15 120 15 C137 15 143 5 154 5 L228 5 Q232 5 232 9 L232 34 Q232 38 228 38 L12 38 Q8 38 8 34 Z"
+                fill="none" stroke="var(--pocket-stitch)" stroke-width="1" stroke-dasharray="4 3"
               />
             </svg>
           </div>
@@ -383,15 +574,22 @@
           <div class="card-ins-title">
             {activeCard ? `${appState.mask ? "••••••" : activeCard.display_name}` : "—"}
           </div>
-          <div class="copy-grid">
+          <div class="copy-grid" role="group" aria-label="4-slot sequential copy: 1 PAN 2 EXP 3 CVV 4 ZIP">
             {#each copyFields as field (field.key)}
               <button
                 class="cm-btn"
+                class:copied={copiedSlot === field.key}
                 onclick={() => copyCardField(field.kind, t(field.key))}
+                onkeydown={onWalletKey}
                 aria-label={`${t("masked_copy")} ${t(field.key)}`}
               >
-                <div class="cm-label">{t(field.key)}</div>
-                <div class="f-mono cm-val">{field.display}</div>
+                <div class="cm-label">{t(field.key)} · {field.key === "c_num" ? "1" : field.key === "c_exp" ? "2" : field.key === "c_cvv" ? "3" : "4"}</div>
+                <div class="f-mono cm-val">
+                  {#if copiedSlot === field.key}
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="vertical-align:-1px;"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                  {/if}
+                  {field.display}
+                </div>
               </button>
             {/each}
           </div>
@@ -480,13 +678,13 @@
   min-height: 0; border-right: 1px solid var(--l-1);
 }
 .sub-title { font-weight: 600; color: var(--t-1); font-size: 12px; }
-.sub-hint  { font-size: 11px; color: var(--t-4); }
+.sub-hint  { font-size: 11.5px; line-height: 1.45; color: var(--t-4); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
 .ledger { flex: 1; overflow-y: auto; }
 
 .l-row {
   display: grid;
-  grid-template-columns: 26px 1fr auto auto;
+  grid-template-columns: 26px minmax(0,1fr) auto auto auto;
   align-items: center; gap: 10px;
   padding: 9px 14px;
   border-bottom: 1px solid var(--l-1);
@@ -498,14 +696,19 @@
 .monogram {
   width: 24px; height: 24px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-family: var(--font-mono); font-size: 10px; color: var(--t-3);
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3);
   border: 1px solid var(--l-1); border-radius: 2px; flex-shrink: 0;
 }
 .l-info  { min-width: 0; }
-.l-name  { display: flex; align-items: center; gap: 6px; color: var(--t-1); font-weight: 500; }
-.l-region { font-size: 10px; color: var(--t-4); }
-.l-sub   { font-size: 11px; color: var(--t-4); }
-.l-uses  { font-size: 11px; color: var(--t-4); white-space: nowrap; }
+.l-name  { display: flex; align-items: center; gap: 6px; color: var(--t-1); font-size: 13px; font-weight: 500; }
+.l-region { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
+.l-sub   { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
+.l-uses  { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); white-space: nowrap; }
+.l-totp { font-size: 11.5px; line-height: 1.45; color: var(--t-1); letter-spacing: 0.08em; }
+.l-totp-left { color: var(--gold); margin-left: 6px; }
+.totp-ring { display: inline-flex; flex-shrink: 0; }
+.l-row.cursor { background: var(--hov); }
+.l-row:focus-visible, .cm-btn:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
 .l-actions { display: flex; gap: 4px; }
 
 /* ---- 右翼：拟态卡包 ---- */
@@ -540,27 +743,24 @@
 .phys-card:focus-visible { outline: 1.5px solid var(--gold); outline-offset: 2px; }
 .tucked:hover { transform: translateY(-7px); }
 
-/* 三种材质 */
-.mat-obsidian {
-  background: linear-gradient(135deg, #1E1C18 0%, #11100E 65%, #1A1712 100%);
-  border: 1px solid rgba(202,168,98,0.42); color: #F2EDE2;
-}
-.mat-carbon {
-  background: linear-gradient(135deg, #222226 0%, #121215 65%, #1D1D22 100%);
-  border: 1px solid rgba(180,180,195,0.28); color: #ECECEF;
-}
-.mat-forest {
-  background: linear-gradient(135deg, #172B24 0%, #0E1B16 68%, #1D352C 100%);
-  border: 1px solid rgba(110,185,150,0.32); color: #E6F2EC;
-}
+/* 八种实色哑光工艺材质（零渐变 · 顶部 1px 高光棱线 · 层叠阴影由 .phys-card 统一承载） */
+.mat-obsidian { background: #1C1915; border: 1px solid rgba(202,168,98,0.42); color: #F2EDE2; }
+.mat-carbon { background: #232327; border: 1px solid rgba(180,180,195,0.30); color: #ECECEF; }
+.mat-forest { background: #1B2E27; border: 1px solid rgba(110,185,150,0.34); color: #E6F2EC; }
+.mat-burgundy { background: #2E1D20; border: 1px solid rgba(224,107,107,0.38); color: #F3E6E4; }
+.mat-navy { background: #1C2431; border: 1px solid rgba(150,170,200,0.36); color: #E6ECF3; }
+.mat-bronze { background: #2B2117; border: 1px solid rgba(202,168,98,0.50); color: #F0E6D2; }
+.mat-slate { background: #27292E; border: 1px solid rgba(180,180,195,0.32); color: #E9E9EC; }
+.mat-parchment { background: #E7DFCF; border: 1px solid rgba(60,50,35,0.45); color: #1C1A16; }
 
 .card-head  { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
 .card-bank  { font-size: 12px; font-weight: 600; }
-.card-last4 { font-size: 10.5px; opacity: 0.8; }
+.card-last4 { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.85; }
+.emv { color: inherit; opacity: 0.9; margin: 2px 0; }
 .card-num   { font-size: 12.5px; letter-spacing: 0.1em; }
 .card-footer {
   display: flex; justify-content: space-between;
-  font-size: 10px; opacity: 0.85;
+  font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.9;
 }
 
 /* 卡袋前唇 */
@@ -584,14 +784,15 @@
   text-align: left; cursor: pointer; transition: all 0.13s;
 }
 .cm-btn:hover { border-color: var(--l-g); background: var(--act); }
-.cm-label { font-size: 10px; color: var(--t-4); margin-bottom: 2px; }
+.cm-label { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); margin-bottom: 2px; }
+.cm-btn.copied { border-color: var(--ok); }
 .cm-val   { font-size: 11.5px; color: var(--t-1); }
 
 /* ---- 三联遥测带 ---- */
 .telemetry {
-  display: grid; grid-template-columns: 1.35fr 0.95fr 1fr;
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) minmax(0, 1fr);
   background: var(--bg-0);
-  min-height: 0;
+  min-height: 0; overflow: hidden;
 }
 .t-cell {
   padding: 9px 18px 8px;
@@ -600,5 +801,5 @@
 }
 .t-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; margin-bottom: 4px; flex-shrink: 0; }
 .t-title { color: var(--t-1); }
-.t-val   { font-size: 11px; }
+.t-val   { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>
