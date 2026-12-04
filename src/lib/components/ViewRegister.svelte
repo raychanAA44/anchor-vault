@@ -28,9 +28,14 @@
     getActiveMailOtp,
     setActiveMailOtp,
     privateCopy,
+    listPasswordPatterns,
+    generatePatternPassword,
+    checkPasswordCollision,
+    registerSnapshot,
+    clearConsoleInjection,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
-  import type { MailOtpBannerDto } from "../types";
+  import type { CheckPasswordCollisionResponse, ConsoleDiffItem, MailOtpBannerDto } from "../types";
   import type {
     Checklist,
     ChecklistSlot,
@@ -43,6 +48,17 @@
   } from "../types";
 
   type SlotKind = "email" | "phone" | "proxy" | "id" | "card" | "addr";
+  type AuthMode = "password" | "google" | "github" | "passkey";
+  type PwdMode = "manual" | "pattern" | "phrase" | "random";
+  interface RegisterSnapshot {
+    platform: string;
+    groupId: string;
+    slots: Record<SlotKind, string>;
+    checked: Record<SlotKind, boolean>;
+    authMode: AuthMode;
+    pwdMode: PwdMode;
+  }
+  interface DiffPulse { old_value: string; new_value: string }
   interface TempDraft { temp_id: string; label: string; payload: string; created_at: number }
   const SLOT_KINDS: SlotKind[] = ["email", "phone", "proxy", "id", "card", "addr"];
   const SLOT_ASSET_TYPE: Record<SlotKind, TempAsset["asset_type"]> = {
@@ -61,8 +77,8 @@
   let platform = $state("Oracle Cloud");
   let regGroup = $state("");
   let source = $state<"manual"|"rule"|"ai">("manual");
-  let authMode = $state<"password"|"google"|"github"|"passkey">("password");
-  let pwdMode = $state<"manual"|"phrase"|"random">("random");
+  let authMode = $state<AuthMode>("password");
+  let pwdMode = $state<PwdMode>("pattern");
 
   // 6 类勾选状态（永不隐藏任何块）
   let checked = $state({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
@@ -108,10 +124,34 @@
     addr: emptyTempDraft(),
   });
 
-  // 密码策略：manual 真实输入；phrase / random 均由 CSPRNG 生成
+  // 密码策略：manual 真实输入；phrase / random 由 CSPRNG 生成；pattern 走真实公式 IPC
   let manualPassword = $state("");
   let phrasePassword = $state("");
   let randomPassword = $state("");
+  let patternPassword = $state("");
+  let patternLength = $state(0);
+  let patternClasses = $state(0);
+  let patternRerolls = $state(0);
+  let patternError = $state<string | null>(null);
+  let patternLoading = $state(false);
+  let patternsError = $state<string | null>(null);
+  let patternsLoaded = $state(false);
+  let patternsLoading = $state(false);
+  let selectedPatternId = $state<string | undefined>(undefined);
+  let patternSeq = 0;
+  const patterns = $derived(vaultStore.passwordPatterns);
+
+  // 抗撞库：任一新口令先撤销旧确认；碰撞未处理时禁止密封 / 入库
+  let collision = $state<CheckPasswordCollisionResponse | null>(null);
+  let collisionAcked = $state(false);
+  let collisionError = $state<string | null>(null);
+  let collisionSeq = 0;
+
+  // 指令台注入：1500ms diff 脉冲 + 可逆快照
+  let pulseKeys = $state<Record<string, DiffPulse>>({});
+  let pulseTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastInjectionSeq = -1;
+  let lastRestoreSnapshot: RegisterSnapshot | null = null;
   let commitError = $state<string[] | null>(null);
 
   // 原子分段速拷：选中身份 / 账单地址经 getEntity 水合后渲染 [名][姓] / [街道][城市][州][邮编]
@@ -184,7 +224,10 @@
   const addresses = $derived(byType("address"));
 
   function labelOf(id: string): string {
-    return entities.find((e) => e.id === id)?.display_name ?? "—";
+    const found = entities.find((e) => e.id === id)?.display_name;
+    if (found) return found;
+    if (!id) return "—";
+    return id.startsWith("ent_") ? "—" : id;
   }
   function linkedOf(id: string): number {
     if (!id) return 0;
@@ -255,6 +298,7 @@
   }
 
   onMount(() => {
+    void loadPatterns();
     if (!hasTauriRuntime()) return;
     void listGroups().catch(() => {});
     void listEntities({}).catch(() => {});
@@ -291,6 +335,129 @@
   onDestroy(() => {
     if (otpTimer) clearInterval(otpTimer);
     if (slotRiskTimer) clearTimeout(slotRiskTimer);
+    if (pulseTimer) clearTimeout(pulseTimer);
+    // 卸载即失效所有在途生成 / 校验，并擦除组件内存中的口令明文。
+    patternSeq += 1;
+    collisionSeq += 1;
+    patternPassword = "";
+    manualPassword = "";
+    phrasePassword = "";
+    randomPassword = "";
+    collision = null;
+    clearConsoleInjection();
+  });
+
+  // ---- 注册台实时镜像（非敏感：平台 / 分组 / 槽位 / 勾选 / 认证策略） ----
+  $effect(() => {
+    registerSnapshot({
+      platform,
+      groupId: regGroup,
+      slots: { ...slots },
+      checked: { ...checked },
+      authMode,
+      pwdMode,
+    });
+  });
+
+  // ---- 指令台注入：按 slot_key 应用 diff，1500ms 脉冲，撤销时逐字还原 ----
+  function captureSnapshot(): RegisterSnapshot {
+    return {
+      platform,
+      groupId: regGroup,
+      slots: { ...slots },
+      checked: { ...checked },
+      authMode,
+      pwdMode,
+    };
+  }
+
+  function mergeSnapshot(
+    partial: {
+      platform: string;
+      groupId: string;
+      slots: Record<string, string>;
+      checked: Record<string, boolean>;
+      authMode: string;
+      pwdMode: string;
+    } | null,
+    base: RegisterSnapshot,
+  ): RegisterSnapshot {
+    const mergedSlots: Record<SlotKind, string> = { ...base.slots };
+    const mergedChecked: Record<SlotKind, boolean> = { ...base.checked };
+    for (const kind of SLOT_KINDS) {
+      const slotValue = partial?.slots?.[kind];
+      if (typeof slotValue === "string") mergedSlots[kind] = slotValue;
+      const checkedValue = partial?.checked?.[kind];
+      if (typeof checkedValue === "boolean") mergedChecked[kind] = checkedValue;
+    }
+    return {
+      platform: partial?.platform || base.platform,
+      groupId: partial?.groupId ?? base.groupId,
+      slots: mergedSlots,
+      checked: mergedChecked,
+      authMode: (partial?.authMode as AuthMode) || base.authMode,
+      pwdMode: (partial?.pwdMode as PwdMode) || base.pwdMode,
+    };
+  }
+
+  function restoreSnapshot(snapshot: RegisterSnapshot) {
+    platform = snapshot.platform;
+    regGroup = snapshot.groupId;
+    slots = { ...snapshot.slots };
+    checked = { ...snapshot.checked };
+    authMode = snapshot.authMode;
+    pwdMode = snapshot.pwdMode;
+  }
+
+  function applyDiffs(diffs: ConsoleDiffItem[]) {
+    for (const diff of diffs) {
+      if (diff.slot_key === "platform") {
+        platform = diff.new_value;
+      } else if (diff.slot_key === "group" || diff.slot_key === "group_id") {
+        regGroup = diff.new_value;
+      } else if (SLOT_KINDS.includes(diff.slot_key as SlotKind)) {
+        slots[diff.slot_key as SlotKind] = diff.new_entity_id || diff.new_value;
+      }
+    }
+  }
+
+  function startDiffPulse(diffs: ConsoleDiffItem[]) {
+    const next: Record<string, DiffPulse> = {};
+    for (const diff of diffs) {
+      next[diff.slot_key] = { old_value: diff.old_value, new_value: diff.new_value };
+    }
+    pulseKeys = next;
+    if (pulseTimer) clearTimeout(pulseTimer);
+    pulseTimer = setTimeout(() => {
+      pulseKeys = {};
+      pulseTimer = null;
+    }, 1500);
+  }
+
+  function clearDiffPulse() {
+    if (pulseTimer) clearTimeout(pulseTimer);
+    pulseTimer = null;
+    pulseKeys = {};
+  }
+
+  $effect(() => {
+    const injection = vaultStore.consoleInjection;
+    if (injection.seq === lastInjectionSeq) return;
+    lastInjectionSeq = injection.seq;
+    if (injection.active) {
+      const live = captureSnapshot();
+      lastRestoreSnapshot = mergeSnapshot(injection.prevSnapshot, live);
+      applyDiffs(injection.diffs);
+      startDiffPulse(injection.diffs);
+      return;
+    }
+    if (lastRestoreSnapshot || injection.prevSnapshot) {
+      restoreSnapshot(mergeSnapshot(injection.prevSnapshot, lastRestoreSnapshot ?? captureSnapshot()));
+      lastRestoreSnapshot = null;
+      clearDiffPulse();
+      clearConsoleInjection();
+      lastInjectionSeq = 0;
+    }
   });
 
   // 槽位切换消抖 120ms：避免快速切换反复重建 RiskWorld / 刷 IPC
@@ -381,17 +548,125 @@
     return `${parts.join("-")}-${1000 + randInt(9000)}`;
   }
 
+  function charClassCount(value: string): number {
+    let count = 0;
+    if (/[a-z]/.test(value)) count += 1;
+    if (/[A-Z]/.test(value)) count += 1;
+    if (/\d/.test(value)) count += 1;
+    if (/[^A-Za-z0-9]/.test(value)) count += 1;
+    return count;
+  }
+
   const password = $derived(
-    pwdMode === "manual" ? manualPassword : pwdMode === "phrase" ? phrasePassword : randomPassword,
+    pwdMode === "manual"
+      ? manualPassword
+      : pwdMode === "pattern"
+        ? patternPassword
+        : pwdMode === "phrase"
+          ? phrasePassword
+          : randomPassword,
   );
+  const pwdLength = $derived(pwdMode === "pattern" && patternLength > 0 ? patternLength : password.length);
+  const pwdClasses = $derived(pwdMode === "pattern" && patternClasses > 0 ? patternClasses : charClassCount(password));
+  const collisionBlocked = $derived(authMode === "password" && collision?.collides === true && !collisionAcked);
+  const patternBlocked = $derived(authMode === "password" && pwdMode === "pattern" && !patternPassword);
+
+  function resetCollisionState() {
+    collisionSeq += 1;
+    collision = null;
+    collisionAcked = false;
+    collisionError = null;
+  }
+
+  async function checkCollisionNow(candidate: string) {
+    if (!candidate || authMode !== "password") return;
+    const seq = collisionSeq + 1;
+    collisionSeq = seq;
+    collisionError = null;
+    try {
+      const result = await checkPasswordCollision({ candidate_password: candidate });
+      if (seq !== collisionSeq || authMode !== "password") return;
+      collision = result;
+      collisionAcked = false;
+    } catch (raw) {
+      if (seq !== collisionSeq || authMode !== "password") return;
+      collisionError = errorReasons(raw).join(" · ");
+    }
+  }
+
+  async function loadPatterns() {
+    if (patternsLoading || patternsLoaded) return;
+    patternsLoading = true;
+    try {
+      await listPasswordPatterns();
+      patternsLoaded = true;
+    } catch (raw) {
+      patternsError = errorReasons(raw).join(" · ");
+      patternsLoaded = true;
+    } finally {
+      patternsLoading = false;
+    }
+  }
+
+  async function generatePattern(site = platform, patternId = selectedPatternId) {
+    if (authMode !== "password" || pwdMode !== "pattern") return;
+    const seq = patternSeq + 1;
+    patternSeq = seq;
+    patternLoading = true;
+    patternError = null;
+    patternPassword = "";
+    patternLength = 0;
+    patternClasses = 0;
+    patternRerolls = 0;
+    resetCollisionState();
+    try {
+      const result = await generatePatternPassword({
+        pattern_id: patternId || undefined,
+        site_name: site,
+        seal_to_cold: false,
+      });
+      if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
+      if (!result.generated_password) {
+        patternError = appState.lang === "zh"
+          ? "公式未返回可用口令，请检查模板或重新生成"
+          : "Pattern returned no usable password; check the template and regenerate";
+        return;
+      }
+      const generated = result.generated_password;
+      patternPassword = generated;
+      patternLength = result.length;
+      patternClasses = result.char_classes;
+      patternRerolls = result.collision_rerolls;
+      void checkCollisionNow(generated);
+    } catch (raw) {
+      if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
+      patternError = errorReasons(raw).join(" · ");
+    } finally {
+      if (seq === patternSeq) patternLoading = false;
+    }
+  }
 
   function regenPassword() {
+    if (pwdMode === "pattern") {
+      void generatePattern();
+      return;
+    }
     try {
-      if (pwdMode === "random") randomPassword = genRandomPassword(20);
-      else if (pwdMode === "phrase") phrasePassword = genPhrasePassword();
+      resetCollisionState();
+      if (pwdMode === "random") {
+        randomPassword = genRandomPassword(20);
+        void checkCollisionNow(randomPassword);
+      } else if (pwdMode === "phrase") {
+        phrasePassword = genPhrasePassword();
+        void checkCollisionNow(phrasePassword);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  function openPatternSettings() {
+    appState.settingsOpen = true;
   }
 
   $effect(() => {
@@ -400,10 +675,65 @@
     if (pwdMode === "phrase" && !phrasePassword) regenPassword();
   });
 
+  // 习惯公式加载：挂载 / 进入 pattern 时补齐；Store 已有列表则不重复 IPC。
+  $effect(() => {
+    if (authMode === "password" && pwdMode === "pattern") void loadPatterns();
+  });
+
+  // Store 列表变化时自动选默认公式；仅当当前选择失效时写回，防环。
+  $effect(() => {
+    const list = patterns;
+    if (list.length === 0) {
+      if (selectedPatternId !== undefined) selectedPatternId = undefined;
+      return;
+    }
+    if (!selectedPatternId || !list.some((pattern) => pattern.id === selectedPatternId)) {
+      selectedPatternId = (list.find((pattern) => pattern.is_default) ?? list[0]).id;
+    }
+  });
+
+  // 初次进入 / 平台变更 / 公式切换：真实生成（seal_to_cold=false，绝不提前落冷块）。
+  $effect(() => {
+    void patterns;
+    if (authMode !== "password" || pwdMode !== "pattern" || !patternsLoaded) return;
+    const site = platform;
+    const patternId = selectedPatternId;
+    // 站点 / 公式切换后立即失效旧口令与在途结果，避免 220ms 消抖窗口内误用上一站点密码。
+    patternSeq += 1;
+    patternLoading = false;
+    patternPassword = "";
+    patternError = null;
+    patternRerolls = 0;
+    const timer = setTimeout(() => {
+      void generatePattern(site, patternId);
+    }, 220);
+    return () => clearTimeout(timer);
+  });
+
+  // 手动输入：300ms 消抖后碰撞校验；任一字符变化立即撤销旧确认。
+  $effect(() => {
+    if (authMode !== "password" || pwdMode !== "manual") return;
+    const candidate = manualPassword;
+    resetCollisionState();
+    if (!candidate) return;
+    const timer = setTimeout(() => {
+      void checkCollisionNow(candidate);
+    }, 300);
+    return () => clearTimeout(timer);
+  });
+
+  // 切换策略 / 认证方式：旧口令的碰撞结论立即作废。
+  $effect(() => {
+    void authMode;
+    void pwdMode;
+    resetCollisionState();
+  });
+
   function pwdModeLabel(): string {
-    if (pwdMode === "manual") return appState.lang === "zh" ? "手动输入" : "Manual";
+    if (pwdMode === "pattern") return t("pwd_habit");
     if (pwdMode === "phrase") return t("pwd_phrase");
-    return t("pwd_rand");
+    if (pwdMode === "random") return t("pwd_rand");
+    return appState.lang === "zh" ? "手动输入" : "Manual";
   }
 
   // ---- 隐私遮蔽辅助 ----
@@ -610,8 +940,24 @@
 
   async function sealPasswordField(): Promise<DraftField | null> {
     if (authMode !== "password") return null;
+    if (collision?.collides && !collisionAcked) {
+      throw new Error(
+        appState.lang === "zh"
+          ? "密码碰撞未处理：请重新生成或显式确认风险后再密封"
+          : "Unresolved password collision: regenerate or explicitly acknowledge before sealing",
+      );
+    }
     const plaintext = password;
-    if (!plaintext) return null;
+    if (!plaintext) {
+      if (pwdMode === "pattern") {
+        throw new Error(
+          appState.lang === "zh"
+            ? "习惯公式尚未生成可用口令，请修正公式或改用其他策略"
+            : "Pattern has not produced a usable password; fix the pattern or switch strategy",
+        );
+      }
+      return null;
+    }
     const pwRef = await sealSecret({ kind: "password", plaintext, hint: `${platform} login` });
     return { key: "password", value_masked: "••••••", value_ref: pwRef, source: currentSource() };
   }
@@ -659,7 +1005,7 @@
     confirmCountdown = 0;
   }
   function openConfirm() {
-    if (showConfirm) return;
+    if (showConfirm || collisionBlocked || patternBlocked) return;
     clearConfirmTimer();
     showConfirm = true;
     confirmCountdown = 3;
@@ -758,12 +1104,18 @@
         {@const list = slotList(kind)}
         {@const cur = slots[kind]}
         {@const info = slotRisk(kind)}
-        <div class="block" class:unchecked={!checked[kind]}>
+        {@const diff = pulseKeys[kind]}
+        <div class="block" class:unchecked={!checked[kind]} class:diff-pulse={Boolean(diff)}>
           <div class="blk-head">
             <label class="blk-title">
               <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; source = "manual"; }} />
               <b>{kind}</b>
             </label>
+            {#if diff}
+              <span class="diff-badge f-mono" title={`${diff.old_value} -> ${diff.new_value}`}>
+                {diff.old_value} -&gt; {diff.new_value}
+              </span>
+            {/if}
             {#if !tempMarks[kind]}
               {#if cur}
                 <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
@@ -850,13 +1202,25 @@
 
     <!-- 右翼：预填清单 + 确认 -->
     <section class="sheet-pane">
-      <div class="sh-group">
+      <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.platform)}>
         <span>platform</span>
-        <span class="sh-acts"><input class="plat-input" bind:value={platform} /></span>
+        <span class="sh-acts">
+          {#if pulseKeys.platform}
+            <span class="diff-badge f-mono" title={`${pulseKeys.platform.old_value} -> ${pulseKeys.platform.new_value}`}>
+              {pulseKeys.platform.old_value} -&gt; {pulseKeys.platform.new_value}
+            </span>
+          {/if}
+          <input class="plat-input" bind:value={platform} />
+        </span>
       </div>
-      <div class="sh-group">
+      <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.group)}>
         <span>group</span>
         <span class="sh-acts">
+        {#if pulseKeys.group}
+          <span class="diff-badge f-mono" title={`${pulseKeys.group.old_value} -> ${pulseKeys.group.new_value}`}>
+            {pulseKeys.group.old_value} -&gt; {pulseKeys.group.new_value}
+          </span>
+        {/if}
         <select class="sh-select" bind:value={regGroup}>
           <option value="">—</option>
           {#each groups as g (g.id)}
@@ -884,23 +1248,124 @@
         </select>
         {#if authMode === "password"}
           <select class="sh-select" bind:value={pwdMode}>
-            <option value="manual">{appState.lang === "zh" ? "手动输入" : "Manual"}</option>
+            <option value="pattern">{t("pwd_habit")}</option>
             <option value="phrase">{t("pwd_phrase")}</option>
             <option value="random">{t("pwd_rand")}</option>
+            <option value="manual">{appState.lang === "zh" ? "手动输入" : "Manual"}</option>
           </select>
+          {#if pwdMode === "pattern"}
+            <select
+              class="sh-select pwd-pattern-select"
+              value={selectedPatternId ?? ""}
+              onchange={(event) => {
+                const value = (event.currentTarget as HTMLSelectElement).value;
+                selectedPatternId = value || undefined;
+                source = "manual";
+              }}
+              disabled={patternsLoading || patterns.length === 0}
+              aria-label={t("pwd_habit")}
+            >
+              {#if patterns.length === 0}
+                <option value="">
+                  {patternsLoading
+                    ? appState.lang === "zh" ? "加载中" : "Loading"
+                    : appState.lang === "zh" ? "未配置公式" : "No pattern"}
+                </option>
+              {:else}
+                {#each patterns as pattern (pattern.id)}
+                  <option value={pattern.id}>{pattern.name}</option>
+                {/each}
+              {/if}
+            </select>
+          {/if}
         {/if}
         </span>
         {#if authMode === "password" && pwdMode !== "manual"}
-          <span class="f-mono">{masked(password)}</span>
-          <button class="cp" onclick={regenPassword}>{appState.lang === "zh" ? "重新生成" : "Regenerate"}</button>
+          <span class="f-mono">{password ? masked(password) : "—"}</span>
+          <button class="cp" onclick={regenPassword} disabled={pwdMode === "pattern" && patternLoading}>
+            {patternLoading
+              ? appState.lang === "zh" ? "生成中" : "Generating"
+              : appState.lang === "zh" ? "重新生成" : "Regenerate"}
+          </button>
         {/if}
       </div>
+      {#if authMode === "password" && pwdMode === "pattern"}
+        <div class="pwd-status" role="status" aria-live="polite">
+          {#if patternLoading}
+            <span class="f-mono">{appState.lang === "zh" ? "习惯公式生成中" : "Generating pattern"}</span>
+          {:else if patternError}
+            <span class="c-err pwd-status-msg" title={patternError}>{patternError}</span>
+            <span class="pwd-status-fix">
+              {appState.lang === "zh"
+                ? "请修正公式模板或最小长度 / 字符类要求。"
+                : "Fix the pattern template or its minimum length / class requirements."}
+            </span>
+            <button class="btn btn-xs" onclick={openPatternSettings}>
+              {appState.lang === "zh" ? "打开设置配置公式" : "Open settings"}
+            </button>
+          {:else if !patternPassword}
+            <span class="c-warn pwd-status-msg">
+              {appState.lang === "zh" ? "正在等待公式口令…" : "Waiting for the pattern password…"}
+            </span>
+          {:else}
+            <span class="pwd-badge f-mono">
+              {appState.lang === "zh"
+                ? `${pwdLength} 字符 · ${pwdClasses} 类`
+                : `${pwdLength} chars · ${pwdClasses} classes`}
+            </span>
+            {#if patternRerolls > 0}
+              <span class="pwd-badge f-mono" title={appState.lang === "zh" ? "生成时自动重掷次数" : "Automatic rerolls"}>
+                {appState.lang === "zh" ? `重掷 ${patternRerolls}` : `Rerolls ${patternRerolls}`}
+              </span>
+            {/if}
+            {#if patterns.length === 0}
+              <span class="c-warn pwd-status-msg">
+                {appState.lang === "zh" ? "尚无已存公式，后端将使用默认模板。" : "No saved pattern; the backend default will be used."}
+              </span>
+            {/if}
+            {#if patternsError && patterns.length === 0}
+              <span class="c-err pwd-status-msg" title={patternsError}>{patternsError}</span>
+            {/if}
+          {/if}
+        </div>
+      {/if}
       {#if authMode === "password" && pwdMode === "manual"}
         <div class="sh-group">
           <span>password</span>
           <span class="sh-acts">
             <input class="pwd-input" type={appState.mask ? "password" : "text"} bind:value={manualPassword}
               placeholder={appState.lang === "zh" ? "输入真实密码（不落明文）" : "Enter password (never stored plaintext)"} />
+          </span>
+        </div>
+      {/if}
+
+      {#if authMode === "password" && collision?.collides}
+        <div class="pwd-alert" role="alert">
+          <span class="c-err pwd-status-msg">
+            {appState.lang === "zh"
+              ? `密码碰撞：命中 ${collision.matched_entity_ids?.length ?? 0} 条既有指纹。`
+              : `Password collision: ${collision.matched_entity_ids?.length ?? 0} existing fingerprint(s).`}
+          </span>
+          <span style="flex:1;"></span>
+          {#if pwdMode !== "manual"}
+            <button class="btn btn-xs" onclick={regenPassword}>
+              {appState.lang === "zh" ? "重新生成" : "Regenerate"}
+            </button>
+          {:else}
+            <span class="c-warn pwd-status-msg">{appState.lang === "zh" ? "请修改手动密码" : "Change the manual password"}</span>
+          {/if}
+          {#if !collisionAcked}
+            <button class="btn btn-xs" onclick={() => { collisionAcked = true; }}>
+              {appState.lang === "zh" ? "已知悉，仍要使用" : "Acknowledge and use"}
+            </button>
+          {:else}
+            <span class="c-warn f-mono">{appState.lang === "zh" ? "已确认碰撞风险" : "Collision acknowledged"}</span>
+          {/if}
+        </div>
+      {:else if authMode === "password" && collisionError}
+        <div class="pwd-alert" role="alert">
+          <span class="c-err pwd-status-msg">
+            {appState.lang === "zh" ? "碰撞检查失败：" : "Collision check failed: "}{collisionError}
           </span>
         </div>
       {/if}
@@ -1004,7 +1469,23 @@
       {/if}
 
       <div class="cs-actions">
-        <button class="btn btn-xs btn-gold" onclick={openConfirm}>{t("commit_reg")}</button>
+        {#if collisionBlocked || patternBlocked}
+          <span class="c-err pwd-status-msg" style="flex:1;">
+            {collisionBlocked
+              ? appState.lang === "zh" ? "密码碰撞未处理，已阻止入库" : "Resolve the password collision before commit"
+              : appState.lang === "zh" ? "习惯公式口令未就绪，已阻止入库" : "Pattern password not ready; commit blocked"}
+          </span>
+        {/if}
+        <button
+          class="btn btn-xs btn-gold"
+          onclick={openConfirm}
+          disabled={collisionBlocked || patternBlocked}
+          title={collisionBlocked
+            ? appState.lang === "zh" ? "请重新生成或显式确认碰撞风险" : "Regenerate or acknowledge the collision"
+            : patternBlocked
+              ? appState.lang === "zh" ? "请等待公式生成或先修正公式" : "Wait for pattern generation or fix the pattern"
+              : undefined}
+        >{t("commit_reg")}</button>
       </div>
 
       {#if showConfirm}
@@ -1025,7 +1506,7 @@
           <div class="cs-actions">
             <button
               class="btn btn-xs btn-gold"
-              disabled={confirmCountdown > 0 || committing}
+              disabled={confirmCountdown > 0 || committing || collisionBlocked || patternBlocked}
               onclick={() => { void commitReg(); }}
             >
               {#if confirmCountdown > 0}
@@ -1201,7 +1682,7 @@
 
 /* ---- 右翼：预填注册单 ---- */
 .sheet-pane {
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
   padding: 10px 20px; background: var(--bg-1);
 }
 .sheet-head {
@@ -1258,5 +1739,36 @@
 .cs-actions .btn:disabled:hover {
   background: var(--bg-2); border-color: var(--l-1); color: var(--t-3);
   filter: none; cursor: not-allowed;
+}
+
+/* ---- 习惯公式 / 碰撞 / 指令注入 diff（0px 抖动：仅 inset 阴影与背景） ---- */
+.sh-acts .pwd-pattern-select { width: 118px; }
+.pwd-status {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 2px; border-bottom: 1px solid var(--l-1);
+  font-size: 11.5px; line-height: 1.45;
+}
+.pwd-status-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pwd-status-fix { color: var(--t-4); font-size: 11.5px; line-height: 1.45; }
+.pwd-badge {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
+  border: 1px solid var(--l-1); border-radius: 2px;
+  color: var(--t-4); font-size: 11.5px; line-height: 1.45;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.pwd-alert {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 4px 8px; border-left: 2px solid var(--err); background: var(--bg-1);
+  font-size: 11.5px; line-height: 1.45;
+}
+.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
+.block.diff-pulse, .sh-group.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
+.diff-badge {
+  display: inline-flex; align-items: center;
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11px; line-height: 1.45; color: var(--gold);
+  border: 1px solid var(--l-g); border-radius: 2px;
+  padding: 1px 5px; white-space: nowrap;
+  max-width: 150px; overflow: hidden; text-overflow: ellipsis;
 }
 </style>

@@ -211,13 +211,15 @@ Rust 镜像类型位于 `src-tauri/src/core/entities.rs`，IPC DTO 位于 `src-t
 | `vault_discover_unmanaged_accounts` | P2A-1 | DTO 冻结 | `request: DiscoverUnmanagedMailRequest` | `DiscoverUnmanagedMailResponse` | `crypto_locked`, `invalid_argument`, `storage` |
 | `vault_get_active_mail_otp` | P2A-1 | DTO 冻结（零明文） | `request: GetActiveMailOtpRequest` | `Option<MailOtpBannerDto>` | `crypto_locked`, `invalid_argument`, `storage` |
 | `vault_list_mailbox_accounts` | P2A-1 | DTO 冻结 | `request: ListMailboxAccountsRequest` | `Vec<MailboxBoundAccountSummary>` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
-| `vault_run_local_tool` | P2A-2 | DTO 冻结 | `request: LocalToolRequest` | `LocalToolResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
-| `vault_probe_ollama` | P2A-2 | DTO 冻结（仅 `127.0.0.1`） | `-` | `ProbeOllamaResponse` | `internal` |
-| `vault_run_console_command` | P2A-2 | DTO 冻结 | `request: ConsoleRunRequest` | `ConsoleRunResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
-| `vault_list_password_patterns` | P2A-2 | DTO 冻结 | `-` | `Vec<PasswordPatternSummary>` | `crypto_locked`, `storage` |
-| `vault_upsert_password_pattern` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: UpsertPasswordPatternRequest` | `PasswordPatternSummary` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
-| `vault_generate_pattern_password` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: GeneratePatternPasswordRequest` | `GeneratePatternPasswordResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `validation_failed`, `conflict`, `storage` |
-| `vault_check_password_collision` | P2A-2 | DTO 冻结（`ZeroizeOnDrop`） | `request: CheckPasswordCollisionRequest` | `CheckPasswordCollisionResponse` | `crypto_locked`, `invalid_argument`, `storage` |
-| `vault_backfill_password_hmac` | P2A-2 | DTO 冻结 | `-` | `BackfillPasswordHmacResponse` | `crypto_locked`, `storage` |
+| `vault_run_local_tool` | P2A-2 | 已实现（P2A-2） | `request: LocalToolRequest` | `LocalToolResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `storage` |
+| `vault_probe_ollama` | P2A-2 | 已实现（P2A-2）（仅 `127.0.0.1`） | `-` | `ProbeOllamaResponse` | `internal` |
+| `vault_run_console_command` | P2A-2 | 已实现（P2A-2） | `request: ConsoleRunRequest` | `ConsoleRunResponse` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
+| `vault_list_password_patterns` | P2A-2 | 已实现（P2A-2） | `-` | `Vec<PasswordPatternSummary>` | `crypto_locked`, `storage` |
+| `vault_upsert_password_pattern` | P2A-2 | 已实现（P2A-2）（`ZeroizeOnDrop`） | `request: UpsertPasswordPatternRequest` | `PasswordPatternSummary` | `crypto_locked`, `invalid_argument`, `validation_failed`, `storage` |
+| `vault_generate_pattern_password` | P2A-2 | 已实现（P2A-2）（`ZeroizeOnDrop`） | `request: GeneratePatternPasswordRequest` | `GeneratePatternPasswordResponse` | `crypto_locked`, `invalid_argument`, `not_found`, `validation_failed`, `conflict`, `storage` |
+| `vault_check_password_collision` | P2A-2 | 已实现（P2A-2）（`ZeroizeOnDrop`） | `request: CheckPasswordCollisionRequest` | `CheckPasswordCollisionResponse` | `crypto_locked`, `invalid_argument`, `storage` |
+| `vault_backfill_password_hmac` | P2A-2 | 已实现（P2A-2） | `-` | `BackfillPasswordHmacResponse` | `crypto_locked`, `storage` |
 
+- P2A-2 已接入 `HKDF_DOMAIN_PWD_HMAC = "anchor-vault/password-hmac/v1"` 第五域子密钥与 RFC 2104 HMAC-SHA256；密码模板仅以 `SecretKind::PasswordPattern` 冷块引用落库，关系表保存 `template_ref_json`（含脱敏 hint）。
+- 解锁/创建会话时幂等回填 `password_fingerprints`（`hmac_version = "password-hmac/v1"`，`_meta.password_hmac_backfill_v1 = 1`，`password_patterns.backfill_completed = 1`）；实体保存与注册提交在写事务内再次复核跨实体密码碰撞。
 - `vault_reveal_secret` 在 Phase 2A 起对 `SecretKind::VerificationCode` 硬返回 `forbidden` / `validation_failed` 拒绝解封，验证码复制统一走 `vault_private_copy(cold_blob_id)` 并在 Rust 侧完成加盐 OTP JSON 解包与 TTL 校验。

@@ -106,6 +106,20 @@ import type {
   UnlockVaultRequest,
   UnlockVaultResult,
   VaultEnvelopeProbeResponse,
+  /* ---- Phase 2A · 批 2：本地工具 / Ollama 探活 / 习惯公式 / 指令台 ---- */
+  BackfillPasswordHmacResponse,
+  CheckPasswordCollisionRequest,
+  CheckPasswordCollisionResponse,
+  ConsoleDiffItem,
+  ConsoleRunRequest,
+  ConsoleRunResponse,
+  GeneratePatternPasswordRequest,
+  GeneratePatternPasswordResponse,
+  LocalToolRequest,
+  LocalToolResponse,
+  PasswordPatternSummary,
+  ProbeOllamaResponse,
+  UpsertPasswordPatternRequest,
 } from "../types";
 import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 
@@ -246,6 +260,32 @@ class VaultStoreState {
   activeMailOtp = $state<MailOtpBannerDto | null>(null);
   mailboxAccounts = $state<MailboxBoundAccountSummary[]>([]);
   unmanagedMailCandidates = $state<UnmanagedMailCandidate[]>([]);
+  /* ---- Phase 2A 批 2 · 本地工具 / 指令台 / 习惯公式 ---- */
+  ollamaProbe = $state<ProbeOllamaResponse | null>(null);
+  passwordPatterns = $state<PasswordPatternSummary[]>([]);
+  mailPolicy = $state<{ requireProxyIsolation: boolean; defaultCacheDays: 0 | 30 | 90 }>({
+    requireProxyIsolation: true,
+    defaultCacheDays: 30,
+  });
+  registerFormState = $state<{ platform: string; groupId: string; slots: Record<string, string> }>({
+    platform: "Oracle Cloud",
+    groupId: "",
+    slots: {},
+  });
+  consoleInjection = $state<{
+    active: boolean;
+    seq: number;
+    pulseUntil: number;
+    diffs: ConsoleDiffItem[];
+    prevSnapshot: {
+      platform: string;
+      groupId: string;
+      slots: Record<string, string>;
+      checked: Record<string, boolean>;
+      authMode: string;
+      pwdMode: string;
+    } | null;
+  }>({ active: false, seq: 0, pulseUntil: 0, diffs: [], prevSnapshot: null });
 
   pendingStagingCount = $derived(
     this.stagingProposals.filter((p) => p.status === "pending").length,
@@ -357,6 +397,277 @@ class VaultStoreState {
 
   reset(): void {
     doResetStore();
+  }
+
+  /* ---- Phase 2A 批 2 · 本地工具 / 指令台 / 习惯公式与抗撞库 ---- */
+
+  /** 本地工具（0 LLM 确定性体检）：预览态诚实拒跑，绝不静默创建待审提案。 */
+  async runLocalTool(request: LocalToolRequest): Promise<LocalToolResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return {
+        tool: request.tool,
+        latency_ms: 0,
+        summary: `预览模式·非持久化：本地工具 ${request.tool} 未执行，未创建任何待审变更`,
+        findings: [],
+        created_proposal_ids: [],
+        raw_lines: ["Preview Mode · local tool not executed", "未连接 SQLCipher 真相库，未生成待审提案"],
+      };
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<LocalToolResponse>("vault_run_local_tool", { request });
+      if (epoch !== sessionEpoch) {
+        return {
+          tool: request.tool,
+          latency_ms: 0,
+          summary: "会话已重置，本地工具结果已丢弃",
+          findings: [],
+          created_proposal_ids: [],
+          raw_lines: [],
+        };
+      }
+      return res;
+    });
+  }
+
+  /** Ollama 本地探活：预览态显式离线并保持本地规则降级。 */
+  async probeOllama(): Promise<ProbeOllamaResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const preview: ProbeOllamaResponse = {
+        status: "offline",
+        endpoint: "127.0.0.1:11434",
+        latency_ms: 0,
+        fallback_mode: "local_rules",
+        message: "Preview Mode · 未连接本地 Ollama，指令台保持本地规则降级",
+      };
+      vaultStore.ollamaProbe = preview;
+      return preview;
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const probe = await invokeCommand<ProbeOllamaResponse>("vault_probe_ollama");
+      if (epoch !== sessionEpoch) {
+        return {
+          status: "offline",
+          endpoint: "127.0.0.1:11434",
+          latency_ms: 0,
+          fallback_mode: "local_rules",
+          message: "会话已重置，探活结果已丢弃",
+        };
+      }
+      vaultStore.ollamaProbe = probe;
+      return probe;
+    });
+  }
+
+  /** 指令台单轮执行：预览态返回非持久化示例 diff，绝不写注册台或真相库。 */
+  async runConsoleCommand(request: ConsoleRunRequest): Promise<ConsoleRunResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      if (looksLikePrefillPrompt(request.prompt)) {
+        return {
+          schema_version: "1",
+          action: "prefill_register",
+          degrade_tier: "template_fallback",
+          ollama_status: "offline",
+          redacted_count: 0,
+          airgap_payload_preview: "(preview)",
+          trace_steps: [
+            "Preview Mode · 本地规则识别注册预填意图，未调用 Ollama",
+            "Preview Mode · 生成非持久化示例 diff，未写入注册台",
+            "Preview Mode · 注入需人工确认，不落盘、不创建待审变更",
+          ],
+          summary: "预览模式·非持久化：注册预填意图已识别，以下 diff 仅供演示，未写入任何数据",
+          diffs: [
+            { slot_key: "email", label: "Email", old_value: "", new_value: "preview@example.com" },
+          ],
+          can_inject: true,
+        };
+      }
+      return {
+        schema_version: "1",
+        action: "unknown",
+        degrade_tier: "local_rules",
+        ollama_status: "offline",
+        redacted_count: 0,
+        airgap_payload_preview: "(preview)",
+        trace_steps: ["Preview Mode · 未匹配注册预填意图，指令台未执行"],
+        summary: "预览模式·非持久化：未匹配注册预填意图，未产生可注入 diff",
+        diffs: [],
+        can_inject: false,
+      };
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<ConsoleRunResponse>("vault_run_console_command", { request });
+      if (epoch !== sessionEpoch) {
+        return {
+          schema_version: "1",
+          action: "unknown",
+          degrade_tier: "local_rules",
+          ollama_status: "offline",
+          redacted_count: 0,
+          airgap_payload_preview: "(preview)",
+          trace_steps: [],
+          summary: "会话已重置，指令台结果已丢弃",
+          diffs: [],
+          can_inject: false,
+        };
+      }
+      return res;
+    });
+  }
+
+  /** 习惯公式列表：预览态诚实空列表，不伪造公式。 */
+  async listPasswordPatterns(): Promise<PasswordPatternSummary[]> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      vaultStore.passwordPatterns = [];
+      return [];
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const list = await invokeCommand<PasswordPatternSummary[]>("vault_list_password_patterns");
+      if (epoch !== sessionEpoch) return [];
+      vaultStore.passwordPatterns = list;
+      return list;
+    });
+  }
+
+  /** 新建/更新习惯公式：预览态仅内存回显（template_plaintext 绝不回显、绝不落盘）。 */
+  async upsertPasswordPattern(
+    request: UpsertPasswordPatternRequest,
+  ): Promise<PasswordPatternSummary> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const now = Date.now();
+      const preview: PasswordPatternSummary = {
+        id: request.id ?? "preview-pattern-1",
+        name: request.name,
+        template_ref: { kind: "password_pattern", cold_blob_id: "preview-blob" },
+        template_masked_hint: "***",
+        is_default: request.is_default,
+        min_length: request.min_length ?? 12,
+        min_char_classes: request.min_char_classes ?? 3,
+        hmac_version: "password-hmac/v1",
+        backfill_completed: false,
+        created_at: now,
+        updated_at: now,
+      };
+      const rest = vaultStore.passwordPatterns.filter((p) => p.id !== preview.id);
+      vaultStore.passwordPatterns = [...rest, preview];
+      return preview;
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const saved = await invokeCommand<PasswordPatternSummary>("vault_upsert_password_pattern", {
+        request,
+      });
+      // 会话已重置：不回写前端状态，也不再续发列表刷新 IPC。
+      if (epoch !== sessionEpoch) return saved;
+      try {
+        const list = await invokeCommand<PasswordPatternSummary[]>("vault_list_password_patterns");
+        if (epoch === sessionEpoch) vaultStore.passwordPatterns = list;
+      } catch {
+        /* 保存已成功，列表刷新失败时保留旧列表，等待下次显式刷新 */
+      }
+      return saved;
+    });
+  }
+
+  /** 按习惯公式生成口令：预览态确定性演示值，绝不封装冷块（无 sealed_ref）。 */
+  async generatePatternPassword(
+    request: GeneratePatternPasswordRequest,
+  ): Promise<GeneratePatternPasswordResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const site = request.site_name.trim() || "site";
+      const generated = `Prev-${site}-K7#mQ2`;
+      return {
+        generated_password: generated,
+        length: generated.length,
+        char_classes: 3,
+        collision_rerolls: 0,
+        hmac_version: "password-hmac/v1",
+      };
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<GeneratePatternPasswordResponse>(
+        "vault_generate_pattern_password",
+        { request },
+      );
+      if (epoch !== sessionEpoch) {
+        // 会话已重置：绝不回传明文口令。
+        return {
+          generated_password: "",
+          length: 0,
+          char_classes: 0,
+          collision_rerolls: 0,
+          hmac_version: "password-hmac/v1",
+        };
+      }
+      return res;
+    });
+  }
+
+  /** 抗撞库校验：预览态无法比对指纹，诚实返回「未命中 + 未回填」。 */
+  async checkPasswordCollision(
+    request: CheckPasswordCollisionRequest,
+  ): Promise<CheckPasswordCollisionResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return {
+        collides: false,
+        matched_entity_ids: [],
+        hmac_version: "password-hmac/v1",
+        backfill_completed: false,
+      };
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<CheckPasswordCollisionResponse>(
+        "vault_check_password_collision",
+        { request },
+      );
+      if (epoch !== sessionEpoch) {
+        return {
+          collides: false,
+          matched_entity_ids: [],
+          hmac_version: "password-hmac/v1",
+          backfill_completed: false,
+        };
+      }
+      return res;
+    });
+  }
+
+  /** 历史口令 HMAC 指纹回填：预览态零扫描零插入。 */
+  async backfillPasswordHmac(): Promise<BackfillPasswordHmacResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return {
+        scanned_blobs: 0,
+        inserted_fingerprints: 0,
+        backfill_completed: false,
+        hmac_version: "password-hmac/v1",
+      };
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<BackfillPasswordHmacResponse>("vault_backfill_password_hmac");
+      if (epoch !== sessionEpoch) {
+        return {
+          scanned_blobs: 0,
+          inserted_fingerprints: 0,
+          backfill_completed: false,
+          hmac_version: "password-hmac/v1",
+        };
+      }
+      return res;
+    });
   }
 }
 
@@ -1159,6 +1470,17 @@ function doResetStore(): void {
   vaultStore.activeMailOtp = null;
   vaultStore.mailboxAccounts = [];
   vaultStore.unmanagedMailCandidates = [];
+  vaultStore.ollamaProbe = null;
+  vaultStore.passwordPatterns = [];
+  vaultStore.mailPolicy = { requireProxyIsolation: true, defaultCacheDays: 30 };
+  vaultStore.registerFormState = { platform: "Oracle Cloud", groupId: "", slots: {} };
+  vaultStore.consoleInjection = {
+    active: false,
+    seq: 0,
+    pulseUntil: 0,
+    diffs: [],
+    prevSnapshot: null,
+  };
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
@@ -1222,4 +1544,136 @@ export async function privateCopy(
   toastLabel?: string,
 ): Promise<PrivateCopyResponse | null> {
   return vaultStore.privateCopy(request, toastLabel);
+}
+
+/* ------------------ Phase 2A 批 2 · 本地工具 / 指令台 / 密码公式 ------------------ */
+
+export async function runLocalTool(request: LocalToolRequest): Promise<LocalToolResponse> {
+  return vaultStore.runLocalTool(request);
+}
+
+export async function probeOllama(): Promise<ProbeOllamaResponse> {
+  return vaultStore.probeOllama();
+}
+
+export async function runConsoleCommand(request: ConsoleRunRequest): Promise<ConsoleRunResponse> {
+  return vaultStore.runConsoleCommand(request);
+}
+
+export async function listPasswordPatterns(): Promise<PasswordPatternSummary[]> {
+  return vaultStore.listPasswordPatterns();
+}
+
+export async function upsertPasswordPattern(
+  request: UpsertPasswordPatternRequest,
+): Promise<PasswordPatternSummary> {
+  return vaultStore.upsertPasswordPattern(request);
+}
+
+export async function generatePatternPassword(
+  request: GeneratePatternPasswordRequest,
+): Promise<GeneratePatternPasswordResponse> {
+  return vaultStore.generatePatternPassword(request);
+}
+
+export async function checkPasswordCollision(
+  request: CheckPasswordCollisionRequest,
+): Promise<CheckPasswordCollisionResponse> {
+  return vaultStore.checkPasswordCollision(request);
+}
+
+export async function backfillPasswordHmac(): Promise<BackfillPasswordHmacResponse> {
+  return vaultStore.backfillPasswordHmac();
+}
+
+/* ------------------ Phase 2A 批 2 · 注册台快照 / 指令台注入 / 邮箱策略 ------------------ */
+
+/**
+ * 注册台快照：仅镜像非敏感表单状态（平台 / 分组 / 槽位），
+ * 口令及任何密钥字段一律在前端 Store 之外，绝不进入镜像。
+ */
+export function registerSnapshot(snap: {
+  platform: string;
+  groupId: string;
+  slots: Record<string, string>;
+  checked: Record<string, boolean>;
+  authMode: string;
+  pwdMode: string;
+}): void {
+  const slots: Record<string, string> = {};
+  for (const [key, value] of Object.entries(snap.slots)) {
+    if (/^(password|passwd|passphrase|pwd)$/i.test(key)) continue;
+    slots[key] = value;
+  }
+  vaultStore.registerFormState = {
+    platform: snap.platform,
+    groupId: snap.groupId,
+    slots,
+  };
+}
+
+/** 应用指令台 diff 注入：递增序号并保留可撤销的注册台前快照。 */
+export function applyConsoleInjection(
+  diffs: ConsoleDiffItem[],
+  prevSnapshot: {
+    platform: string;
+    groupId: string;
+    slots: Record<string, string>;
+    checked: Record<string, boolean>;
+    authMode: string;
+    pwdMode: string;
+  },
+): void {
+  vaultStore.consoleInjection = {
+    active: true,
+    seq: vaultStore.consoleInjection.seq + 1,
+    pulseUntil: Date.now() + 1500,
+    diffs: [...diffs],
+    prevSnapshot: {
+      platform: prevSnapshot.platform,
+      groupId: prevSnapshot.groupId,
+      slots: { ...prevSnapshot.slots },
+      checked: { ...prevSnapshot.checked },
+      authMode: prevSnapshot.authMode,
+      pwdMode: prevSnapshot.pwdMode,
+    },
+  };
+}
+
+/** 撤销注入：保留 prevSnapshot 供注册台还原后由 clearConsoleInjection 彻底复位。 */
+export function undoConsoleInjection(): void {
+  const current = vaultStore.consoleInjection;
+  vaultStore.consoleInjection = {
+    active: false,
+    seq: current.seq + 1,
+    pulseUntil: 0,
+    diffs: [],
+    prevSnapshot: current.prevSnapshot,
+  };
+}
+
+/** 彻底复位注入态（组件卸载 / 锁屏重置使用）。 */
+export function clearConsoleInjection(): void {
+  vaultStore.consoleInjection = {
+    active: false,
+    seq: 0,
+    pulseUntil: 0,
+    diffs: [],
+    prevSnapshot: null,
+  };
+}
+
+/** 合并邮箱中枢策略补丁（不涉及任何网络直连）。 */
+export function setMailPolicy(
+  patch: Partial<{ requireProxyIsolation: boolean; defaultCacheDays: 0 | 30 | 90 }>,
+): void {
+  vaultStore.mailPolicy = { ...vaultStore.mailPolicy, ...patch };
+}
+
+/** 预览态本地意图判定：仅用于指令台演示 diff，不产生任何持久化副作用。 */
+function looksLikePrefillPrompt(prompt: string): boolean {
+  const text = prompt.trim().toLowerCase();
+  if (!text) return false;
+  if (/(注册|注入|平台|新建)/.test(text)) return true;
+  return /\b(prefill|register|platform|oracle|cloud|aws|azure|gcp)\b/i.test(text);
 }

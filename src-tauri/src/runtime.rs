@@ -20,7 +20,8 @@ use serde_json::json;
 
 use crate::core::clipboard;
 use crate::core::crypto::{
-    self, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM, KEY_LEN,
+    self, PwdHmacKey, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB,
+    DEFAULT_ARGON2_PARALLELISM, KEY_LEN,
 };
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope::{self, EnvelopeError, VaultEnvelope, ENVELOPE_FILE};
@@ -59,6 +60,7 @@ pub struct VaultSession {
     pub db: SqlCipherDb,
     pub cold: ColdStore,
     pub index: AdjacencyIndex,
+    pub pwd_hmac: crate::core::crypto::PwdHmacKey,
 }
 
 /// 一次成功解锁/创建所需的全部内存对象；由 `spawn_blocking` 离线构造后
@@ -176,16 +178,21 @@ impl VaultRuntime {
         let cold = ColdStore::new(&data_dir, *keys.subkeys().cold())
             .map_err(|err| DbError::Open(format!("冷块存储初始化失败: {err}")))?;
         let index = AdjacencyIndex::build(&db)?;
+        let pwd_hmac = PwdHmacKey::from_bytes(*keys.subkeys().pwd_hmac());
+        let session = VaultSession {
+            db,
+            cold,
+            index,
+            pwd_hmac,
+        };
+        repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
+            .map_err(|err| DbError::Exec(format!("密码指纹回填失败: {err}")))?;
 
         Ok(Self {
             data_dir: data_dir.clone(),
             db_path,
             dev_mode,
-            state: Mutex::new(VaultSessionState::Unlocked(VaultSession {
-                db,
-                cold,
-                index,
-            })),
+            state: Mutex::new(VaultSessionState::Unlocked(session)),
             security_prefs: Mutex::new(load_security_prefs(&data_dir)),
             active_envelope: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
@@ -899,7 +906,16 @@ impl VaultRuntime {
             .map_err(|err| IpcError::storage(format!("冷块存储初始化失败: {err}")))?;
         let index = AdjacencyIndex::build(&db)
             .map_err(|err| IpcError::storage(format!("邻接索引构建失败: {err}")))?;
-        Ok(VaultSession { db, cold, index })
+        let pwd_hmac = PwdHmacKey::from_bytes(*keys.subkeys().pwd_hmac());
+        let session = VaultSession {
+            db,
+            cold,
+            index,
+            pwd_hmac,
+        };
+        repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
+            .map_err(|err| IpcError::storage(format!("密码指纹回填失败: {err}")))?;
+        Ok(session)
     }
 }
 
@@ -1096,6 +1112,123 @@ mod tests {
         assert!(runtime.is_locked());
         let err = runtime.with_session(|_| Ok(())).unwrap_err();
         assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_time_backfill_populates_password_hmac_fingerprints() {
+        use crate::core::entities::{
+            EntityAttributes, PlatformAccountAttributes, PlatformAccountStatus, SecretKind,
+            SecretRef, ServiceType,
+        };
+        use crate::core::storage::sqlcipher::repo;
+        use crate::ipc::UpsertEntityRequest;
+        use rusqlite::params;
+
+        let dir = temp_dir("pwd-backfill");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = runtime
+            .with_session(|session| {
+                let blob = session
+                    .cold
+                    .put(b"UnlockTimeSecret#2026", Some("text/plain"))
+                    .unwrap();
+                let secret_ref = SecretRef {
+                    kind: SecretKind::Password,
+                    cold_blob_id: blob.blob_id,
+                    hint: None,
+                };
+                let entity = repo::upsert_entity(
+                    &session.db,
+                    &session.cold,
+                    &UpsertEntityRequest {
+                        id: None,
+                        display_name: "Backfill Platform".to_string(),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: None,
+                        tags: Vec::new(),
+                        attributes: EntityAttributes::PlatformAccount(
+                            PlatformAccountAttributes {
+                                platform_name: "Backfill".to_string(),
+                                service_type: ServiceType::SocialCustom,
+                                login_url: None,
+                                login_method: None,
+                                primary_email_id: None,
+                                handle: None,
+                                password_ref: Some(secret_ref),
+                                password_hint: None,
+                                totp_secret_ref: None,
+                                backup_codes_ref: None,
+                                security_questions: Vec::new(),
+                                registration_identity_id: None,
+                                registration_address_snapshot: None,
+                                registration_postal_code: None,
+                                registration_ip_snapshot_id: None,
+                                registered_at: None,
+                                container_id: None,
+                                status: Some(PlatformAccountStatus::Active),
+                                subscription: None,
+                                notes: None,
+                            },
+                        ),
+                        change_source: None,
+                        note: None,
+                    },
+                )
+                .unwrap();
+                // 模拟旧库：清空指纹与完成标记，下次解锁必须幂等回填。
+                session
+                    .db
+                    .conn()
+                    .execute("DELETE FROM password_fingerprints;", [])
+                    .unwrap();
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "DELETE FROM _meta WHERE key = ?1;",
+                        params![crate::password_pattern::BACKFILL_META_KEY],
+                    )
+                    .unwrap();
+                Ok(entity.id)
+            })
+            .unwrap();
+        drop(runtime);
+
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let (fingerprints, version) = runtime
+            .with_session(|session| {
+                let count = session
+                    .db
+                    .query_i64("SELECT COUNT(*) FROM password_fingerprints;")
+                    .unwrap();
+                let version = session
+                    .db
+                    .query_text(
+                        "SELECT hmac_version FROM password_fingerprints LIMIT 1;",
+                    )
+                    .unwrap();
+                Ok((count, version))
+            })
+            .unwrap();
+        assert!(fingerprints >= 1);
+        assert_eq!(version, crate::password_pattern::HMAC_VERSION);
+        let completed = runtime
+            .with_session(|session| {
+                Ok(session
+                    .db
+                    .query_optional_text(
+                        "SELECT value FROM _meta WHERE key = 'password_hmac_backfill_v1';",
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_eq!(completed.as_deref(), Some("1"));
+        assert!(entity_id.starts_with("ent_"));
+        runtime.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

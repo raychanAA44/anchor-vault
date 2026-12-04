@@ -334,3 +334,12 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
 
 /* ---- Three surface tiers (--bg-0 canvas / --bg-1 inset / --bg-2 artifact cards / --bg-3 floating) + two hairline weights (--l-1 row hairline / --l-2 structural control border >=3:1) ---- */
 /* Dark: --l-1 0.10 hairline, --l-2 0.38 (>=3.1:1), --l-g 0.60 (>=3.7:1) | Light: --l-1 0.11, --l-2 0.50 (>=3.1:1), --l-g 0.78 (>=3.1:1) - dual-theme WCAG AA calibrated */
+
+/* ---- P2A-FE-IDE · Diff 高亮与徽标（0px 抖动：仅 inset box-shadow + 背景，无 border-width 改动） ---- */
+.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
+.diff-badge {
+  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  font-size: 11px; line-height: 1.45; color: var(--gold);
+  border: 1px solid var(--l-g); border-radius: 2px;
+  padding: 1px 5px; white-space: nowrap;
+}

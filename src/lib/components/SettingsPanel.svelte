@@ -4,18 +4,25 @@
 <script lang="ts">
   import { appState, setTheme, showToast, showNotice } from "../stores/appState.svelte";
   import {
+    backfillPasswordHmac,
     checkPassphraseStrength,
     getSecurityPrefs,
     hasTauriRuntime,
+    listMailChannels,
+    listPasswordPatterns,
     lockVault as lockVaultIpc,
     refreshSecurityStatus,
     reset as resetVaultStore,
     rotatePassphrase,
+    setMailPolicy,
     updateSecurityPrefs,
+    upsertMailChannel,
+    upsertPasswordPattern,
     vaultStore,
   } from "../stores/vaultStore.svelte";
-  import type { CheckPassphraseStrengthResponse, SecurityPrefs } from "../types";
+  import type { CheckPassphraseStrengthResponse, PasswordPatternSummary, SecurityPrefs, UpsertMailChannelRequest } from "../types";
   import { t } from "../i18n";
+  import { untrack } from "svelte";
 
   function close() {
     clearRotationInputs();
@@ -71,12 +78,25 @@
     showToast(t("lock_locked_toast"));
   }
 
-  // 抽屉打开即刷新真实安全状态 + 安全偏好；预览态由 store 短路为空并标记 preview。
+  // 抽屉打开即刷新真实安全状态 + 安全偏好 + 通道列表；预览态由 store 短路为空并标记 preview。
+  // P0 guard：plain boolean 边沿触发 + untrack，避免同步读写 patternsLoading 造成无限微任务循环。
+  let wasSettingsOpen = false;
   $effect(() => {
-    if (appState.settingsOpen && hasTauriRuntime()) {
-      void refreshSecurityStatus().catch(() => {});
-      void getSecurityPrefs().catch(() => {});
+    const open = appState.settingsOpen;
+    if (!open) {
+      wasSettingsOpen = false;
+      return;
     }
+    if (wasSettingsOpen) return;
+    wasSettingsOpen = true;
+    untrack(() => {
+      if (hasTauriRuntime()) {
+        void refreshSecurityStatus().catch(() => {});
+        void getSecurityPrefs().catch(() => {});
+        void listMailChannels().catch(() => {});
+      }
+      void loadPatterns();
+    });
   });
 
   // 锁屏或关闭抽屉时立即擦除轮换输入框，防止口令残留。
@@ -193,6 +213,219 @@
       rotationError = err.message ?? (appState.lang === "zh" ? "轮换失败" : "Rotation failed");
     } finally {
       rotating = false;
+    }
+  }
+
+  // ── 05 · 邮箱中枢与通道隔离（读 vaultStore.mailPolicy 真源，经 setMailPolicy 合并） ──
+  const mailPolicy = $derived(vaultStore.mailPolicy);
+  let syncingCache = $state(false);
+  let lastCacheSync = $state<string | null>(null);
+  const mailChannelViews = $derived(vaultStore.mailChannels);
+
+  function toggleProxyIsolation() {
+    setMailPolicy({ requireProxyIsolation: !mailPolicy.requireProxyIsolation });
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+    }
+  }
+
+  function setCacheDays(days: 0 | 30 | 90) {
+    setMailPolicy({ defaultCacheDays: days });
+    lastCacheSync = null;
+  }
+
+  function isLoopbackHost(host: string | undefined): boolean {
+    const h = (host ?? "").trim().toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  }
+
+  async function syncCacheToChannels() {
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·通道同步不可用" : "Preview · channel sync unavailable");
+      return;
+    }
+    if (syncingCache) return;
+    syncingCache = true;
+    try {
+      const views = await listMailChannels();
+      let updated = 0;
+      let skipped = 0;
+      for (const view of views) {
+        const ch = view.channel;
+        // 缺代理告警的通道跳过，避免写入不合法编辑；隔离开启时非本地直连同样跳过。
+        if (view.proxy_missing_warning) { skipped += 1; continue; }
+        if (mailPolicy.requireProxyIsolation && ch.protocol === "imap_readonly" && !ch.proxy_node_id && !isLoopbackHost(ch.host)) { skipped += 1; continue; }
+        try {
+          // 保留既有凭据：不传 secret_plaintext / credential_ref，后端沿用已封存凭据。
+          const req: UpsertMailChannelRequest = {
+            id: ch.id,
+            mailbox_entity_id: ch.mailbox_entity_id,
+            protocol: ch.protocol,
+            tls_mode: ch.tls_mode,
+            host: ch.host,
+            port: ch.port,
+            username: ch.username,
+            proxy_node_id: ch.proxy_node_id,
+            folder: ch.folder,
+            cache_days: mailPolicy.defaultCacheDays,
+            expected_channel_version: ch.channel_version,
+          };
+          const saved = await upsertMailChannel(req);
+          if (saved) updated += 1; else skipped += 1;
+        } catch { skipped += 1; }
+      }
+      lastCacheSync = appState.lang === "zh"
+        ? "已同步 " + updated + " 个通道 · 跳过 " + skipped + " 个（缺代理）"
+        : "Synced " + updated + " · skipped " + skipped + " (missing proxy)";
+      showToast(lastCacheSync);
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "同步失败" : "Sync failed"));
+    } finally {
+      syncingCache = false;
+    }
+  }
+
+  // ── 06 · 密码习惯公式模板（经 vault_list/upsert_password_pattern + 回填指纹） ──
+  const patterns = $derived<PasswordPatternSummary[]>(vaultStore.passwordPatterns);
+  let patternsLoading = $state(false);
+  let patternsError = $state<string | null>(null);
+  let patternName = $state("");
+  let patternTemplate = $state("");
+  let minLengthText = $state("12");
+  let minClassesText = $state("3");
+  let patternIsDefault = $state(false);
+  let submittingPattern = $state(false);
+  let backfilling = $state(false);
+
+  async function loadPatterns() {
+    if (patternsLoading) return;
+    patternsLoading = true;
+    patternsError = null;
+    try {
+      await listPasswordPatterns();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      patternsError = err.message ?? (appState.lang === "zh" ? "加载失败" : "Load failed");
+    } finally {
+      patternsLoading = false;
+    }
+  }
+
+  const PATTERN_TOKENS: string[] = ["{prefix}", "{site_code:4}", "{sep}", "{rand_digits:4}", "{sym:2}", "{salt_hash:4}"];
+  const ALLOWED_PATTERN_TOKENS = new Set(["prefix", "site_code", "sep", "rand_digits", "sym", "salt_hash"]);
+
+  const hmacLabel = $derived(patterns[0]?.hmac_version ?? "password-hmac/v1");
+  const backfillDone = $derived(patterns.length > 0 && patterns.every((p) => p.backfill_completed));
+
+  function appendToken(tok: string) {
+    patternTemplate += tok;
+  }
+
+  function estimateTemplateLength(tpl: string): number {
+    const re = /\{([^{}]*)\}/g;
+    let len = 0;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    re.lastIndex = 0;
+    while ((m = re.exec(tpl)) !== null) {
+      len += m.index - last;
+      const inner = m[1] ?? "";
+      const parts = inner.split(":");
+      if (parts.length > 1) {
+        const n = Number(parts[1] ?? "");
+        len += Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      } else {
+        len += (parts[0] ?? "") === "sep" ? 1 : 4;
+      }
+      last = m.index + m[0].length;
+    }
+    return len + (tpl.length - last);
+  }
+
+  const patternIssues = $derived.by((): string[] => {
+    const zh = appState.lang === "zh";
+    const issues: string[] = [];
+    const tpl = patternTemplate;
+    if (tpl.length === 0) return [zh ? "公式模板不可为空" : "Template must not be empty"];
+    const opens = (tpl.match(/\{/g) ?? []).length;
+    const closes = (tpl.match(/\}/g) ?? []).length;
+    if (opens !== closes) issues.push(zh ? "花括号未闭合：每个 { 需配对 }" : "Unbalanced braces: every { needs }");
+    const re = /\{([^{}]*)\}/g;
+    re.lastIndex = 0;
+    const seen: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(tpl)) !== null) seen.push(m[1] ?? "");
+    for (const inner of seen) {
+      const mm = /^([a-z_]+)(?::(\d+))?$/.exec(inner);
+      const tokName = mm?.[1] ?? "";
+      if (!mm || !ALLOWED_PATTERN_TOKENS.has(tokName)) {
+        issues.push(zh
+          ? "非法占位 {" + inner + "}：仅支持 prefix / site_code / sep / rand_digits / sym / salt_hash"
+          : "Invalid token {" + inner + "}: allowed prefix / site_code / sep / rand_digits / sym / salt_hash");
+        break;
+      }
+    }
+    const hasRand = seen.some((s) => s === "rand_digits" || s.startsWith("rand_digits:"));
+    const hasSalt = seen.some((s) => s === "salt_hash" || s.startsWith("salt_hash:"));
+    if (!hasRand && !hasSalt) {
+      issues.push(zh
+        ? "静态模板风险：缺少随机源，请追加 {rand_digits:4} 或 {salt_hash:4}"
+        : "Static-only template: append {rand_digits:4} or {salt_hash:4}");
+    }
+    if (estimateTemplateLength(tpl) < 12) {
+      issues.push(zh
+        ? "展开长度不足 12 位：加长字面量或调大 :N 参数"
+        : "Expanded length under 12: extend literals or raise :N");
+    }
+    const minLen = Number(minLengthText);
+    if (!Number.isFinite(minLen) || minLen < 12) issues.push(zh ? "最小长度须 >= 12" : "min_length must be >= 12");
+    const minCls = Number(minClassesText);
+    if (!Number.isFinite(minCls) || minCls < 3) issues.push(zh ? "字符类别数须 >= 3" : "min_char_classes must be >= 3");
+    return issues;
+  });
+
+  const patternValid = $derived(patternName.trim().length > 0 && patternIssues.length === 0);
+
+  async function submitPattern() {
+    if (!patternValid || submittingPattern) return;
+    submittingPattern = true;
+    try {
+      const saved = await upsertPasswordPattern({
+        name: patternName.trim(),
+        template_plaintext: patternTemplate,
+        is_default: patternIsDefault,
+        min_length: Number(minLengthText),
+        min_char_classes: Number(minClassesText),
+      });
+      if (saved) {
+        // 模板与 16B salt 已入 ColdStore：立即擦除明文输入并刷新列表。
+        patternName = "";
+        patternTemplate = "";
+        patternIsDefault = false;
+        showToast(appState.lang === "zh" ? "模板已封存" : "Pattern sealed");
+      }
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "保存失败" : "Save failed"));
+    } finally {
+      submittingPattern = false;
+    }
+  }
+
+  async function backfillHmac() {
+    if (backfilling) return;
+    backfilling = true;
+    try {
+      const res = await backfillPasswordHmac();
+      showToast(appState.lang === "zh"
+        ? "已扫描 " + res.scanned_blobs + " 个冷块 · 新增指纹 " + res.inserted_fingerprints + " 条"
+        : "Scanned " + res.scanned_blobs + " blobs · inserted " + res.inserted_fingerprints);
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "回填失败" : "Backfill failed"));
+    } finally {
+      backfilling = false;
     }
   }
 
@@ -392,6 +625,101 @@
           <span>Anchor Vault · v4.4</span>
         </div>
         <p>{t("settings_about_body")}</p>
+      </section>
+      <section class="st-section">
+        <div class="st-sec-title f-mono">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
+          <button class="st-toggle" class:on={mailPolicy.requireProxyIsolation} onclick={toggleProxyIsolation} aria-pressed={mailPolicy.requireProxyIsolation}>
+            {mailPolicy.requireProxyIsolation ? "ON" : "OFF"}
+          </button>
+        </div>
+        <div class="st-hint f-mono">{appState.lang === "zh" ? "2A imap_readonly 经代理出站；127.0.0.1 Proton Bridge 本地回环例外" : "2A imap_readonly via proxy; 127.0.0.1 Proton Bridge loopback exempt"}</div>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "默认缓存窗口" : "Default cache window"}</span>
+          <div class="seg" role="group" aria-label={appState.lang === "zh" ? "默认缓存窗口" : "Default cache window"}>
+            <button class="seg-b" class:on={mailPolicy.defaultCacheDays === 30} onclick={() => setCacheDays(30)}>{appState.lang === "zh" ? "30 天" : "30d"}</button>
+            <button class="seg-b" class:on={mailPolicy.defaultCacheDays === 90} onclick={() => setCacheDays(90)}>{appState.lang === "zh" ? "90 天" : "90d"}</button>
+            <button class="seg-b" class:on={mailPolicy.defaultCacheDays === 0} onclick={() => setCacheDays(0)}>{appState.lang === "zh" ? "仅元数据" : "Meta"}</button>
+          </div>
+        </div>
+        <div class="st-actions">
+          <button class="btn btn-xs" onclick={() => void syncCacheToChannels()} disabled={syncingCache}>{syncingCache ? (appState.lang === "zh" ? "同步中" : "Syncing") : (appState.lang === "zh" ? "同步到已有通道" : "Sync to channels")}</button>
+        </div>
+        {#if mailChannelViews.length > 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "已有 " + mailChannelViews.length + " 个通道" : mailChannelViews.length + " channels"}</div>
+        {/if}
+        {#if lastCacheSync}
+          <div class="st-hint f-mono diff-pulse">{lastCacheSync}</div>
+        {/if}
+        <div class="st-status-row">
+          <span class="dot-ok"></span>
+          <span>{appState.lang === "zh" ? "2A 远程追踪图与外链资源" : "2A remote tracking & externals"}</span>
+          <b class="f-mono">{appState.lang === "zh" ? "100% 硬阻断 (connect-src 'none' · sandbox=\"\")" : "100% hard-blocked (connect-src 'none' · sandbox=\"\")"}</b>
+        </div>
+      </section>
+
+      <section class="st-section">
+        <div class="st-sec-title f-mono">06 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
+        <div class="st-status-row">
+          <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
+          <span class="f-mono">{hmacLabel}</span>
+          <b><span class="diff-badge">{backfillDone ? (appState.lang === "zh" ? "已回填" : "backfilled") : (appState.lang === "zh" ? "待回填" : "pending")}</span></b>
+        </div>
+        {#if patternsLoading}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
+        {:else if patternsError}
+          <div class="st-err f-mono" role="alert">{patternsError}</div>
+        {:else if patterns.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无已存模板" : "No saved patterns"}</div>
+        {:else}
+          {#each patterns as p (p.id)}
+            <div class="st-row">
+              <span class="st-label f-mono">{p.template_masked_hint}</span>
+              {#if p.is_default}
+                <span class="diff-badge">DEFAULT</span>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "名称 (name)" : "Name"}</span>
+          <input class="st-input f-mono" type="text" bind:value={patternName} maxlength={64} />
+        </label>
+        <div class="seg" role="group" aria-label="tokens">
+          {#each PATTERN_TOKENS as tok (tok)}
+            <button class="seg-b" onclick={() => appendToken(tok)} title={tok}>{tok}</button>
+          {/each}
+        </div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "公式模板 (template_plaintext)" : "Formula template"}</span>
+          <input class="st-input f-mono" type="text" bind:value={patternTemplate} autocomplete="off" spellcheck={false} />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "最小长度 (min_length >= 12)" : "Min length (>= 12)"}</span>
+          <input class="st-input f-mono" type="number" min={12} bind:value={minLengthText} />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "字符类别数 (min_char_classes >= 3)" : "Char classes (>= 3)"}</span>
+          <input class="st-input f-mono" type="number" min={3} bind:value={minClassesText} />
+        </label>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "设为默认" : "Set as default"}</span>
+          <button class="st-toggle" class:on={patternIsDefault} onclick={() => { patternIsDefault = !patternIsDefault; }} aria-pressed={patternIsDefault}>
+            {patternIsDefault ? "ON" : "OFF"}
+          </button>
+        </div>
+        {#if patternIssues.length > 0}
+          <div class="st-err f-mono" role="alert">
+            {#each patternIssues as issue (issue)}
+              <div>{issue}</div>
+            {/each}
+          </div>
+        {/if}
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void submitPattern()} disabled={!patternValid || submittingPattern}>{submittingPattern ? (appState.lang === "zh" ? "保存中" : "Saving") : (appState.lang === "zh" ? "保存模板" : "Save pattern")}</button>
+          <button class="btn btn-xs" onclick={() => void backfillHmac()} disabled={backfilling}>{backfilling ? (appState.lang === "zh" ? "回填中" : "Backfilling") : (appState.lang === "zh" ? "回填存量指纹" : "Backfill fingerprints")}</button>
+        </div>
       </section>
     </div>
   </div>

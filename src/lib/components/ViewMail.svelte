@@ -56,7 +56,7 @@
   let drawerBusy = $state(false);
   let scanBusy = $state(false);
   let syncBusyId = $state<string | null>(null);
-  let searchSeq = $state(0);
+  let searchSeq = 0;
   let nowMs = $state(Date.now());
   let emlInput = $state<HTMLInputElement | null>(null);
   let unlistenOtp: UnlistenFn | null = null;

@@ -14,6 +14,15 @@ mod runtime;
 #[path = "core/mail/mod.rs"]
 pub(crate) mod mail;
 
+#[path = "core/local_engine/mod.rs"]
+pub(crate) mod local_engine;
+
+#[path = "core/ollama.rs"]
+pub(crate) mod ollama;
+
+#[path = "core/password_pattern.rs"]
+pub(crate) mod password_pattern;
+
 use std::time::Duration;
 
 use tauri::{Emitter, Manager};
@@ -311,6 +320,14 @@ pub fn run() {
             commands_ch02::vault_discover_unmanaged_accounts,
             commands_ch02::vault_get_active_mail_otp,
             commands_ch02::vault_list_mailbox_accounts,
+            commands_ch02::vault_run_local_tool,
+            commands_ch02::vault_probe_ollama,
+            commands_ch02::vault_run_console_command,
+            commands_ch02::vault_list_password_patterns,
+            commands_ch02::vault_upsert_password_pattern,
+            commands_ch02::vault_generate_pattern_password,
+            commands_ch02::vault_check_password_collision,
+            commands_ch02::vault_backfill_password_hmac,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

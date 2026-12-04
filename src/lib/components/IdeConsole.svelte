@@ -3,31 +3,40 @@
      - 可拖拽高度 120px ~ 60vh，默认 196px，双击复位
      - 三标签严格分层：指令台（动态推理）/ 本地工具（0 LLM）/ 外部协议（MCP 审批）
      - 指令台显式 7 态 FSM + 发丝步骤流 + 成品视口 + 24px 透明脱敏气闸
-     - LLM 推理本阶段不实现；此文件提供完整交互外壳与确定性本地工具结果
+     - 指令台走 vault_run_console_command（真实 diff 注入 / ⌘Z 撤销）；本地工具 0 LLM
+     - OTP 全链路零明文：仅消费 getActiveMailOtp 的 masked_code / sender / TTL
 -->
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, showToast, type Page } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
     vaultStore,
     listStagingProposals,
     resolveStagingProposal,
     listEntities,
-    listMailMessages,
     listIpSnapshots,
     listRegistrationDrafts,
-    listFieldHistory,
-    getRiskPropagation,
-    revealSecret,
     refreshOverview,
     refreshGraphProjection,
-    refreshSecurityStatus,
     loadMoreStagingProposals,
+    getActiveMailOtp,
+    runLocalTool,
+    probeOllama,
+    runConsoleCommand,
+    applyConsoleInjection,
+    undoConsoleInjection,
   } from "../stores/vaultStore.svelte";
   import type {
+    ConsoleDegradeTier,
+    ConsoleDiffItem,
+    ConsoleRunResponse,
+    LocalToolFinding,
+    LocalToolKind,
+    LocalToolRequest,
+    LocalToolResponse,
+    MailOtpBannerDto,
     ResolveStagingResponse,
-    RiskPropagationReport,
     StagingEdgeItem,
     StagingEntityItem,
   } from "../types";
@@ -53,11 +62,21 @@
     state: "done" | "active" | "pending";
   }
 
-  interface ArtifactRow { k: string; v: string; tone?: "err" | "warn" | "ok" }
-  interface Artifact { title: string; rows: ArtifactRow[]; note: string }
-
-  interface ToolRow { k: string; v: string; tone?: "err" | "warn" | "ok" }
-  interface ToolResult { title: string; latency: string; summary: string; rows: ToolRow[] }
+  interface Artifact {
+    action: string;
+    summary: string;
+    degradeTier: ConsoleDegradeTier;
+    diffs: ConsoleDiffItem[];
+    canInject: boolean;
+    redactedCount: number;
+  }
+  interface ToolResult {
+    title: string;
+    latency: string;
+    summary: string;
+    findings: LocalToolFinding[];
+    rawLines: string[];
+  }
 
   const tabs: { key: Tab; label: () => string; shortcut: string }[] = [
     { key: "cmd", label: () => t("tab_cmd"), shortcut: "1" },
@@ -71,13 +90,15 @@
   let trace = $state<TraceLine[]>([]);
   let traceCollapsed = $state(false);
   let artifact = $state<Artifact | null>(null);
-  let injected = $state(false);
   let running = $state(false);
   let lastToolCalls = $state(0);
-  let lastQueries = $state<string[]>([]);
   let airgapMode = $state<"local" | "cloud">("local");
   let payloadOpen = $state(false);
-  let lastIntent = $state("");
+  let airgapPreview = $state("");
+  let redactedCount = $state(0);
+  let degradeTier = $state<ConsoleDegradeTier>("local_rules");
+  let cmdOtp = $state<MailOtpBannerDto | null>(null);
+  let probeInFlight = false;
   let inputEl = $state<HTMLInputElement | null>(null);
   let timers: ReturnType<typeof setTimeout>[] = [];
   let runSeq = 0;
@@ -114,157 +135,6 @@
     return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
   }
 
-  type IntentKind = "risk" | "ip" | "otp" | "orphan" | "snapshot";
-
-  interface CmdFacts {
-    intent: IntentKind;
-    preview: boolean;
-    entities: number;
-    conflicts: number;
-    graphNodes: number;
-    graphEdges: number;
-    graphLoaded: boolean;
-    orphans: number;
-    tainted: number;
-    ips: number;
-    proxyIps: number;
-    staging: number;
-    drafts: number;
-    riskTier: string;
-    riskWeight: number;
-    implicit: number;
-    otp: number;
-    toolCalls: number;
-    toolMs: string;
-    queries: string[];
-    errors: string[];
-  }
-
-  function classifyIntent(q: string): IntentKind {
-    if (/risk|风险|传导|propagat/i.test(q)) return "risk";
-    if (/\bip\b|出口|代理|proxy/i.test(q)) return "ip";
-    if (/otp|验证码|过期/i.test(q)) return "otp";
-    if (/orphan|孤立/i.test(q)) return "orphan";
-    return "snapshot";
-  }
-
-  /** 真实本地后端查询：仅调 vaultStore 已有 IPC 方法，逐项实测耗时，禁止假时间线。 */
-  async function collectFacts(intent: IntentKind, isAlive: () => boolean): Promise<CmdFacts> {
-    const facts: CmdFacts = {
-      intent,
-      preview: !hasTauriRuntime(),
-      entities: vaultStore.entities.length,
-      conflicts: vaultStore.overview?.cross_group_conflicts ?? 0,
-      graphNodes: 0,
-      graphEdges: 0,
-      graphLoaded: false,
-      orphans: 0,
-      tainted: 0,
-      ips: 0,
-      proxyIps: 0,
-      staging: vaultStore.stagingTotal,
-      drafts: vaultStore.registrationDrafts.length,
-      riskTier: "none",
-      riskWeight: 0,
-      implicit: 0,
-      otp: liveOtpCache ? 1 : 0,
-      toolCalls: 0,
-      toolMs: "",
-      queries: [],
-      errors: [],
-    };
-    if (facts.preview) {
-      facts.toolMs = "preview · 0 IPC";
-      return facts;
-    }
-
-    const timings: string[] = [];
-    const calls = facts.queries;
-    async function timed<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
-      const t0 = performance.now();
-      try {
-        return await fn();
-      } catch (raw) {
-        facts.errors.push(`${label}: ${errText(raw)}`);
-        return null;
-      } finally {
-        timings.push(`${label} ${fmtMs(performance.now() - t0)}`);
-        calls.push(label);
-        facts.toolCalls += 1;
-      }
-    }
-
-    const fetchEntities = async () => {
-      const page = await timed("listEntities", () => listEntities({}));
-      if (!isAlive()) return;
-      facts.entities = page?.total ?? page?.items?.length ?? vaultStore.entities.length;
-    };
-    const fetchOverview = async () => {
-      const ov = await timed("refreshOverview", () => refreshOverview());
-      if (!isAlive()) return;
-      facts.conflicts = ov?.cross_group_conflicts ?? 0;
-    };
-    const fetchGraph = async () => {
-      const proj = await timed("refreshGraphProjection", () => refreshGraphProjection());
-      if (!isAlive() || !proj) return;
-      const nodes = proj.nodes ?? [];
-      const edges = proj.edges ?? [];
-      const linked = new Set<string>();
-      for (const edge of edges) {
-        linked.add(edge.source);
-        linked.add(edge.target);
-      }
-      facts.graphLoaded = true;
-      facts.graphNodes = nodes.length;
-      facts.graphEdges = edges.length;
-      facts.orphans = nodes.filter((nd) => !linked.has(nd.id)).length;
-      facts.tainted = proj.tainted_node_count ?? 0;
-    };
-
-    if (intent === "risk") {
-      await Promise.all([fetchEntities(), fetchOverview()]);
-      if (!isAlive()) return facts;
-      const targetId = vaultStore.selectedEntity?.entity.id ?? vaultStore.entities[0]?.id;
-      if (targetId) {
-        const rep = await timed("getRiskPropagation", () => getRiskPropagation(targetId));
-        if (!isAlive()) return facts;
-        facts.riskTier = rep?.tier ?? "none";
-        facts.riskWeight = rep?.max_weight ?? 0;
-        facts.implicit = rep?.implicit_link_count ?? 0;
-        if (rep?.cross_group_conflict) facts.conflicts = Math.max(facts.conflicts, 1);
-      }
-    } else if (intent === "ip") {
-      const [ipPage] = await Promise.all([
-        timed("listIpSnapshots", () => listIpSnapshots({})),
-        fetchOverview(),
-      ]);
-      if (!isAlive()) return facts;
-      const items = ipPage?.items ?? [];
-      facts.ips = ipPage?.total ?? items.length;
-      facts.proxyIps = items.filter((x) => Boolean(x.proxy_node_id)).length;
-    } else if (intent === "otp") {
-      await timed("refreshLiveOtp", () => refreshLiveOtp(isAlive));
-      if (!isAlive()) return facts;
-      facts.otp = liveOtpCache ? 1 : 0;
-    } else if (intent === "orphan") {
-      await Promise.all([fetchEntities(), fetchGraph(), fetchOverview()]);
-      if (!isAlive()) return facts;
-    } else {
-      const [draftPage, stagingPage] = await Promise.all([
-        timed("listRegistrationDrafts", () => listRegistrationDrafts({})),
-        timed("listStagingProposals", () => listStagingProposals({})),
-        fetchEntities(),
-        fetchOverview(),
-        fetchGraph(),
-      ]);
-      if (!isAlive()) return facts;
-      facts.drafts = draftPage?.total ?? draftPage?.items?.length ?? 0;
-      facts.staging = stagingPage?.total ?? vaultStore.stagingTotal;
-    }
-    facts.toolMs = timings.join(" · ");
-    return facts;
-  }
-
   async function execCmd(raw?: string) {
     const q = (raw ?? cmdInput).trim();
     if (!q) {
@@ -276,23 +146,22 @@
     runSeq += 1;
     const seq = runSeq;
     const alive = () => seq === runSeq && !disposed;
-    lastIntent = q.slice(0, 120);
     cmdInput = q;
     running = true;
     traceCollapsed = false;
     artifact = null;
-    injected = false;
-    liveOtpCache = null;
     lastToolCalls = 0;
-    lastQueries = [];
+    airgapPreview = "";
+    redactedCount = 0;
+    degradeTier = "local_rules";
+    cmdOtp = null;
     trace = [];
 
     const intentStart = performance.now();
-    const intentKind = classifyIntent(q);
     smState = "INTENT_PARSE";
     pushTrace({
       no: "01", code: "INTENT", label: t("tr_intent"),
-      detail: `${intentKind} · ${q.length > 56 ? `${q.slice(0, 56)}…` : q}`,
+      detail: q.length > 56 ? `${q.slice(0, 56)}…` : q,
       ms: fmtMs(performance.now() - intentStart), state: "active",
     });
     await tick();
@@ -308,21 +177,53 @@
     await tick();
     if (!alive()) return;
 
+    // 真实指令台：route_mode / 目标平台 / 分组 / 当前槽位均来自注册台镜像 registerFormState。
     const toolStart = performance.now();
     smState = "TOOL_EXEC";
-    const facts = await collectFacts(intentKind, alive);
+    let res: ConsoleRunResponse | null = null;
+    let failure = "";
+    try {
+      res = await runConsoleCommand({
+        prompt: q,
+        route_mode: airgapMode,
+        target_platform_name: vaultStore.registerFormState.platform,
+        target_group_id: vaultStore.registerFormState.groupId || undefined,
+        current_slots: vaultStore.registerFormState.slots,
+      });
+    } catch (raw) {
+      failure = errText(raw);
+    }
     if (!alive()) return;
     const toolElapsed = performance.now() - toolStart;
-    lastToolCalls = facts.toolCalls;
-    lastQueries = facts.queries;
-    const orphanNote = facts.graphLoaded ? ` · ${facts.orphans} orphans` : "";
-    const otpNote = facts.otp > 0 ? ` · ${facts.otp} active OTP` : "";
+    if (!res) {
+      pushTrace({
+        no: "03", code: "ERROR",
+        label: appState.lang === "zh" ? "指令台执行失败" : "Console run failed",
+        detail: failure, ms: fmtMs(toolElapsed), state: "done",
+      });
+      running = false;
+      smState = "IDLE";
+      showToast(failure || (appState.lang === "zh" ? "指令台无响应" : "No console response"));
+      return;
+    }
+    degradeTier = res.degrade_tier;
+    airgapPreview = res.airgap_payload_preview;
+    redactedCount = res.redacted_count;
+    // OTP 指令：只拉取服务端掩码横幅（masked_code / sender / TTL），绝不触达明文。
+    if (/otp|验证码/i.test(q)) {
+      try {
+        cmdOtp = await getActiveMailOtp();
+      } catch {
+        cmdOtp = null;
+      }
+      if (!alive()) return;
+    }
+    const diffs = res.diffs ?? [];
+    const diffNote = diffs.length > 0 ? ` · ${diffs.length} diffs` : "";
     pushTrace({
       no: "03", code: "TOOLS",
-      label: appState.lang === "zh" ? "本地查询" : "Local queries",
-      detail: facts.preview
-        ? `${facts.toolCalls} IPC · preview · store counts only${orphanNote}${otpNote}`
-        : `${facts.toolCalls} queries · ${facts.entities} entities · ${facts.conflicts} conflicts${orphanNote}${otpNote} · ${facts.toolMs}`,
+      label: appState.lang === "zh" ? "指令台执行" : "Console run",
+      detail: `${res.action} · ${res.degrade_tier} · redacted ${res.redacted_count}${diffNote}`,
       ms: fmtMs(toolElapsed), state: "active",
     });
     await tick();
@@ -330,16 +231,21 @@
 
     const synthStart = performance.now();
     smState = "SYNTHESIS";
-    const errorNote = facts.errors.length > 0
-      ? ` · ${facts.errors.length} errors: ${facts.errors[0]}`
-      : "";
-    const graphNote = facts.graphLoaded
-      ? `graph ${facts.graphNodes}/${facts.graphEdges}${orphanNote}`
-      : "graph not queried";
+    const steps = res.trace_steps ?? [];
+    steps.forEach((step, i) => {
+      pushTrace({
+        no: String(4 + i).padStart(2, "0"),
+        code: "STEP",
+        label: step,
+        detail: "",
+        ms: "",
+        state: i === steps.length - 1 ? "active" : "done",
+      });
+    });
     pushTrace({
-      no: "04", code: "SYNTH",
+      no: String(4 + steps.length).padStart(2, "0"), code: "SYNTH",
       label: appState.lang === "zh" ? "结构化汇总" : "Structured synthesis",
-      detail: `${intentKind} · ${graphNote} · staging ${facts.staging} · drafts ${facts.drafts}${errorNote}`,
+      detail: res.summary,
       ms: fmtMs(performance.now() - synthStart), state: "active",
     });
     await tick();
@@ -348,9 +254,16 @@
     const readyStart = performance.now();
     smState = "ARTIFACT_READY";
     trace = trace.map((x) => ({ ...x, state: "done" as const }));
-    artifact = buildArtifact(facts);
+    artifact = {
+      action: res.action,
+      summary: res.summary,
+      degradeTier: res.degrade_tier,
+      diffs,
+      canInject: res.can_inject,
+      redactedCount: res.redacted_count,
+    };
     pushTrace({
-      no: "05", code: "READY", label: t("tr_ready"),
+      no: String(5 + steps.length).padStart(2, "0"), code: "READY", label: t("tr_ready"),
       detail: t("tr_artifact"),
       ms: fmtMs(performance.now() - readyStart), state: "done",
     });
@@ -358,120 +271,53 @@
     schedule(() => { if (seq === runSeq) traceCollapsed = true; }, 2600);
   }
 
-  let liveOtpCache = $state<{ code: string; from: string } | null>(null);
-  async function refreshLiveOtp(isAlive: () => boolean = () => true) {
-    liveOtpCache = null;
-    if (!hasTauriRuntime()) return;
-    try {
-      const page = await listMailMessages({});
-      if (!isAlive()) return;
-      const now = Date.now();
-      const items = [...(page.items ?? [])]
-        .filter((m) => m.verification_code_ref)
-        .sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
-      for (const m of items) {
-        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
-        const ref = m.verification_code_ref;
-        if (!ref) continue;
-        try {
-          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
-          if (!isAlive()) return;
-          const code = plain.plaintext.trim();
-          if (!code) continue;
-          const from = m.from && typeof m.from === "object"
-            ? String((m.from as { address?: unknown }).address ?? "")
-            : "";
-          liveOtpCache = { code, from };
-          return;
-        } catch { continue; }
-      }
-    } catch { if (isAlive()) liveOtpCache = null; }
+  /** TTL 仅展示掩码验证码剩余有效期，绝不回显明文验证码。 */
+  function fmtTtl(expiresAt: number): string {
+    const left = expiresAt - Date.now();
+    if (!Number.isFinite(left) || left <= 0) return appState.lang === "zh" ? "已过期" : "expired";
+    const total = Math.floor(left / 1000);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
   }
-  function buildArtifact(facts: CmdFacts): Artifact {
-    const pulse = vaultStore.overview?.usage_pulse_60d ?? [];
-    const today = pulse.length > 0 ? pulse[pulse.length - 1] : 0;
-    const mode = facts.preview ? "preview · non-persistent" : "SQLCipher · live";
-    const tag = facts.preview ? "PREVIEW" : "LIVE";
-    const rows: ArtifactRow[] = [];
-    let title = `VAULT SNAPSHOT · ${tag}`;
-    if (facts.intent === "risk") {
-      title = `RISK PROPAGATION · ${tag}`;
-      rows.push(
-        { k: "ENTITIES", v: `${facts.entities} tracked`, tone: facts.entities > 0 ? "ok" : "warn" },
-        { k: "CONFLICTS", v: `${facts.conflicts} cross-group`, tone: facts.conflicts > 0 ? "err" : "ok" },
-        { k: "TIER", v: `${facts.riskTier} · weight ${facts.riskWeight}`, tone: facts.riskWeight > 0 ? "warn" : "ok" },
-        { k: "IMPLICIT", v: `${facts.implicit} implicit links`, tone: facts.implicit > 0 ? "warn" : "ok" },
-      );
-    } else if (facts.intent === "ip") {
-      title = `EGRESS HEALTH · ${tag}`;
-      rows.push(
-        { k: "POLICY", v: "connect-src 'none' · 0 outbound", tone: "ok" },
-        { k: "IPSNAPSHOTS", v: `${facts.ips} tracked · ${facts.proxyIps} proxy-bound in loaded page`, tone: "ok" },
-        { k: "CONNECTIONS", v: `${vaultStore.securityStatus?.outbound_connections ?? 0} observed`, tone: "ok" },
-        { k: "ENTITIES", v: `${facts.entities} tracked`, tone: facts.entities > 0 ? "ok" : "warn" },
-      );
-    } else if (facts.intent === "otp") {
-      title = `OTP QUEUE · ${tag}`;
-      rows.push(
-        { k: "ACTIVE", v: facts.otp > 0 ? `1 · ${liveOtpCache?.from || "?"}` : "0 active codes", tone: facts.otp > 0 ? "ok" : "warn" },
-        { k: "CODE", v: liveOtpCache ? (appState.mask ? "••••••" : liveOtpCache.code) : "—", tone: facts.otp > 0 ? "ok" : "warn" },
-        { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
-      );
-    } else if (facts.intent === "orphan") {
-      title = `ORPHAN AUDIT · ${tag}`;
-      rows.push(
-        { k: "NODES", v: facts.graphLoaded ? `${facts.graphNodes} projection nodes` : "not queried · preview", tone: facts.graphNodes > 0 ? "ok" : "warn" },
-        { k: "EDGES", v: facts.graphLoaded ? `${facts.graphEdges} projection edges` : "not queried · preview", tone: "ok" },
-        { k: "ORPHANS", v: facts.graphLoaded ? `${facts.orphans} isolated nodes` : "not queried · preview", tone: facts.orphans > 0 ? "warn" : "ok" },
-        { k: "TAINTED", v: facts.graphLoaded ? `${facts.tainted} tainted nodes` : "not queried · preview", tone: facts.tainted > 0 ? "err" : "ok" },
-      );
-    } else {
-      rows.push(
-        { k: "ENTITIES", v: `${facts.entities}`, tone: facts.entities > 0 ? "ok" : "warn" },
-        { k: "DRAFTS", v: `${facts.drafts} registration drafts`, tone: "ok" },
-        { k: "STAGING", v: `${facts.staging} pending proposals`, tone: facts.staging > 0 ? "warn" : "ok" },
-        { k: "TODAY", v: `${today}x usage events`, tone: "ok" },
-        { k: "ORPHANS", v: facts.graphLoaded ? `${facts.orphans} isolated nodes` : "not queried", tone: "ok" },
-      );
-    }
-    rows.push({ k: "MODE", v: mode, tone: "ok" });
-    rows.push({ k: "TIMING", v: facts.toolMs || "0 IPC", tone: "ok" });
-    if (facts.errors.length > 0) {
-      rows.push({ k: "ERRORS", v: `${facts.errors.length} · ${facts.errors[0]}`, tone: "err" });
-    }
-    return {
-      title,
-      rows,
-      note: facts.preview
-        ? (appState.lang === "zh" ? "Preview Mode · 仅浏览器内存计数，无 SQLCipher 持久化" : "Preview Mode · in-memory counts only, no SQLCipher persistence")
-        : t("cmd_inject_note"),
-    };
+
+  function otpSender(otp: MailOtpBannerDto): string {
+    return otp.from_name ? `${otp.from_name} <${otp.from_address}>` : otp.from_address;
   }
 
   function injectArtifact() {
-    if (!artifact) return;
+    if (!artifact || !artifact.canInject || artifact.diffs.length === 0) return;
     const t0 = performance.now();
-    // 仅预览：Phase 1 未接入任何写入通道，产物绝不标记为已入库。
-    injected = true;
+    if (appState.page !== "register") appState.page = "register";
+    // 契约：checked/authMode/pwdMode 传空 = 由注册台在注入瞬间以自身 live 值捕获真实还原点；
+    // platform/groupId/slots 来自 registerFormState 镜像（口令类槽位已由 store 过滤）。
+    applyConsoleInjection(artifact.diffs, {
+      platform: vaultStore.registerFormState.platform,
+      groupId: vaultStore.registerFormState.groupId,
+      slots: { ...vaultStore.registerFormState.slots },
+      checked: {},
+      authMode: "",
+      pwdMode: "",
+    });
     smState = "ARTIFACT_PREVIEW";
     trace = [...trace, {
       no: "06",
-      code: "PREVIEW",
-      label: appState.lang === "zh" ? "仅预览 · 未入库" : "Preview only · not persisted",
-      detail: "preview only · staging approval required",
+      code: "INJECT",
+      label: appState.lang === "zh" ? "注入注册台预览 · 可撤销" : "Injected to register preview · undoable",
+      detail: appState.lang === "zh" ? "落库仍须经待审变更" : "persistence still requires staging review",
       ms: fmtMs(performance.now() - t0),
       state: "done",
     }];
     traceCollapsed = false;
-    showToast(appState.lang === "zh" ? "已生成注入预览 · 需经暂存审批入库" : "Preview generated · staging approval required");
+    showToast(t("cmd_injected"));
   }
 
   function undoInjection() {
-    if (!injected) return;
+    if (!vaultStore.consoleInjection.active) return;
     const t0 = performance.now();
-    injected = false;
+    undoConsoleInjection();
     smState = "ARTIFACT_READY";
-    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "preview withdrawn · nothing was written", ms: fmtMs(performance.now() - t0), state: "done" }];
+    trace = [...trace, { no: "07", code: "UNDO", label: t("tr_undo"), detail: "injection withdrawn · register snapshot restored", ms: fmtMs(performance.now() - t0), state: "done" }];
     showToast(t("cmd_undone"));
   }
 
@@ -480,13 +326,15 @@
     runSeq += 1;
     toolSeq += 1;
     toolRunning = false;
-    liveOtpCache = null;
     lastToolCalls = 0;
-    lastQueries = [];
+    airgapPreview = "";
+    redactedCount = 0;
+    degradeTier = "local_rules";
+    cmdOtp = null;
+    payloadOpen = false;
     cmdInput = "";
     trace = [];
     artifact = null;
-    injected = false;
     running = false;
     smState = "IDLE";
     traceCollapsed = false;
@@ -499,14 +347,11 @@
     toolSeq += 1;
     clearTimers();
     cmdInput = "";
-    lastIntent = "";
     trace = [];
     artifact = null;
-    injected = false;
     running = false;
     traceCollapsed = false;
     smState = "IDLE";
-    liveOtpCache = null;
     toolResults = {};
     toolRunning = false;
     selectedEntityItems = {};
@@ -515,30 +360,22 @@
     stagingLoadingMore = false;
     payloadOpen = false;
     lastToolCalls = 0;
-    lastQueries = [];
+    airgapPreview = "";
+    redactedCount = 0;
+    degradeTier = "local_rules";
+    cmdOtp = null;
   }
 
   function copyArtifact() {
     if (!artifact) return;
-    const text = [artifact.title, ...artifact.rows.map((r) => `${r.k}: ${r.v}`)].join("\n");
+    const text = [
+      `${artifact.action.toUpperCase()} · ${artifact.degradeTier}`,
+      artifact.summary,
+      ...artifact.diffs.map((d) => `${d.slot_key}: ${d.old_value || "(empty)"} -> ${d.new_value}`),
+    ].join("\n");
     navigator.clipboard?.writeText(text).catch(() => {});
     showToast(t("copied"));
   }
-
-  const payload = $derived(JSON.stringify({
-    mode: airgapMode === "local" ? "ollama-local" : "byok-cloud",
-    outbound_bytes: airgapMode === "local" ? 0 : 184,
-    intent: lastIntent.slice(0, 80),
-    tool_calls: lastQueries,
-    redactions: {
-      password: "[BLOCKED]",
-      full_pan: "[BLOCKED]",
-      cvv: "[BLOCKED]",
-      expiry: "[BLOCKED]",
-      totp_seed: "[BLOCKED]",
-      mail_otp: "[BLOCKED]",
-    },
-  }, null, 2));
 
   const traceSummary = $derived(
     `${t("cmd_summary_a")} ${trace.length} ${t("cmd_summary_b")} ${lastToolCalls} ${t("cmd_summary_c")}`,
@@ -554,8 +391,19 @@
   ]);
 
   let activeTool = $state("audit");
+  let toolArg = $state("");
   let toolRunning = $state(false);
   let toolResults = $state<Record<string, ToolResult>>({});
+
+  const TOOL_KIND: Record<string, LocalToolKind> = {
+    audit: "audit",
+    ip: "ip",
+    history: "history",
+    risk: "risk",
+    mail: "mail_scan",
+  };
+  const PAGE_SET = new Set<Page>(["overview", "vault", "register", "mail", "graph"]);
+
   async function runTool(id: string) {
     if (toolRunning) return;
     activeTool = id;
@@ -564,126 +412,103 @@
     const seq = toolSeq;
     const alive = () => seq === toolSeq && !disposed;
     const t0 = performance.now();
+    const kind = TOOL_KIND[id] ?? "audit";
+    const argument = toolArg.trim();
     let failure: string | null = null;
-    let report: RiskPropagationReport | null = null;
+    let res: LocalToolResponse | null = null;
+    let otp: MailOtpBannerDto | null = null;
     try {
-      report = await loadToolData(id, alive);
+      // 真实本地工具（0 LLM）：全部经 vaultStore -> 冻结命令 vault_run_local_tool。
+      const request: LocalToolRequest = {
+        tool: kind,
+        ...(argument && (kind === "risk" || kind === "history") ? { argument } : {}),
+        create_proposals: kind === "mail_scan" ? true : undefined,
+      };
+      // /mail-scan 顺带取 OTP 掩码横幅：仅 masked_code / sender / TTL，明文永不出现在前端。
+      res = await runLocalTool(request);
+      if (kind === "mail_scan") {
+        try {
+          otp = await getActiveMailOtp();
+        } catch {
+          otp = null;
+        }
+        if ((res.created_proposal_ids ?? []).length > 0) {
+          try {
+            await listStagingProposals({});
+          } catch {
+            // 待审计数刷新失败不丢弃已完成的工具结果。
+          }
+        }
+      }
     } catch (raw) {
       failure = errText(raw);
     }
     if (!alive()) return;
-    toolResults = { ...toolResults, [id]: buildToolResult(id, fmtMs(performance.now() - t0), failure, report) };
+    const latency = res ? fmtMs(res.latency_ms) : fmtMs(performance.now() - t0);
+    toolResults = { ...toolResults, [id]: buildToolResult(kind, latency, failure, res, otp) };
     toolRunning = false;
   }
 
-  /** 本地工具真实取数：仅命中 vaultStore 既有 IPC，禁止硬编码延迟或假结果。 */
-  async function loadToolData(id: string, isAlive: () => boolean): Promise<RiskPropagationReport | null> {
-    if (!hasTauriRuntime()) return null;
-    if (id === "audit") {
-      await Promise.all([listEntities({}), refreshOverview()]);
-    } else if (id === "ip") {
-      await Promise.all([listIpSnapshots({}), refreshSecurityStatus()]);
-    } else if (id === "history") {
-      await listFieldHistory({});
-    } else if (id === "risk") {
-      await listEntities({});
-      if (!isAlive()) return null;
-      const targetId = vaultStore.selectedEntity?.entity.id ?? vaultStore.entities[0]?.id;
-      return targetId ? await getRiskPropagation(targetId) : null;
-    } else {
-      await refreshLiveOtp(isAlive);
-    }
-    return null;
-  }
-
   function buildToolResult(
-    id: string,
+    kind: LocalToolKind,
     latency: string,
     failure: string | null,
-    report: RiskPropagationReport | null,
+    res: LocalToolResponse | null,
+    otp: MailOtpBannerDto | null,
   ): ToolResult {
-    const n = vaultStore.entities.length;
-    const ov = vaultStore.overview;
-    const live = hasTauriRuntime();
-    const mode: ToolRow = { k: "MODE", v: live ? "SQLCipher · live" : "preview · non-persistent", tone: "ok" };
+    const cmd = tools.find((x) => TOOL_KIND[x.id] === kind)?.cmd ?? `/${kind}`;
+    const title = `${cmd} · ${hasTauriRuntime() ? "LOCAL ENGINE" : "PREVIEW"}`;
     if (failure) {
-      return { title: `${id} · ERROR`, latency, summary: failure, rows: [mode] };
+      return { title, latency, summary: failure, findings: [], rawLines: [failure] };
     }
-    if (id === "audit") {
-      const buckets = ov?.risk_buckets;
-      return {
-        title: live ? "/audit · LIVE AUDIT" : "/audit · PREVIEW AUDIT",
-        latency,
-        summary: `${n} ENTITIES · ${ov?.cross_group_conflicts ?? 0} CONFLICTS`,
-        rows: [
-          { k: t("tools_dim_1"), v: `${buckets?.banned ?? 0} banned · ${buckets?.risk_hold ?? 0} hold`, tone: (buckets?.banned ?? 0) > 0 ? "err" : "ok" },
-          { k: t("tools_dim_3"), v: `${ov?.cross_group_conflicts ?? 0} cross-group conflicts`, tone: (ov?.cross_group_conflicts ?? 0) > 0 ? "err" : "ok" },
-          { k: t("tools_dim_6"), v: n === 0 ? (appState.lang === "zh" ? "空库 · 0 条" : "empty · 0") : "live · SQLCipher", tone: "ok" },
-          mode,
-        ],
-      };
+    if (!res) {
+      return { title, latency, summary: appState.lang === "zh" ? "无结果" : "No result", findings: [], rawLines: [] };
     }
-    if (id === "ip") {
-      return {
-        title: "/ip · POLICY CHECK",
-        latency,
-        summary: "connect-src 'none' · 0 OUTBOUND",
-        rows: [
-          { k: "POLICY", v: "connect-src 'none'", tone: "ok" },
-          { k: "OUTBOUND", v: `${vaultStore.securityStatus?.outbound_connections ?? 0}`, tone: "ok" },
-          mode,
-        ],
-      };
+    const findings = [...(res.findings ?? [])];
+    if (kind === "mail_scan" && otp) {
+      findings.unshift({
+        dimension: "OTP",
+        title: otp.masked_code,
+        detail: `${otpSender(otp)} · ${fmtTtl(otp.expires_at)}`,
+        severity: "ok",
+        jump_page: "mail",
+      });
     }
-    if (id === "history") {
-      return {
-        title: "/history · FIELD HISTORY",
-        latency,
-        summary: `${vaultStore.fieldHistory.length} LOADED ENTRIES`,
-        rows: [
-          ...vaultStore.fieldHistory.slice(0, 4).map((h) => ({
-            k: h.field_path,
-            v: `${h.old_value_masked ?? ""} → ${h.new_value_masked ?? ""}`,
-            tone: "warn" as const,
-          })),
-          mode,
-        ],
-      };
+    const rawLines = [...(res.raw_lines ?? [])];
+    if (kind === "mail_scan" && otp) {
+      rawLines.unshift(`otp.masked_code=${otp.masked_code} from=${otpSender(otp)} expires_in=${fmtTtl(otp.expires_at)}`);
     }
-    if (id === "risk") {
-      const rep = report;
-      return {
-        title: "/risk · PROPAGATION",
-        latency,
-        summary: rep ? `${rep.tier} · weight ${rep.max_weight}` : (appState.lang === "zh" ? "未选择节点" : "no node selected"),
-        rows: [
-          ...(rep?.sources?.slice(0, 4).map((s) => ({
-            k: s.source_entity_id,
-            v: `weight ${s.weight}`,
-            tone: "err" as const,
-          })) ?? [{ k: "ENTITIES", v: `${n}`, tone: "ok" as const }]),
-          mode,
-        ],
-      };
+    return { title, latency, summary: res.summary, findings, rawLines };
+  }
+
+  /** 定位：实体优先跳资产库，jump_page 覆盖目标视图；非法值回落 vault。 */
+  function jumpToFinding(finding: LocalToolFinding) {
+    appState.focusVaultId = finding.entity_id ?? null;
+    const target = finding.jump_page as Page | undefined;
+    appState.page = target && PAGE_SET.has(target) ? target : "vault";
+  }
+
+  function degradeLabel(tier: ConsoleDegradeTier): string {
+    return tier === "local_rules"
+      ? "LOCAL_RULES"
+      : tier === "template_fallback"
+        ? "TEMPLATE_FALLBACK"
+        : tier === "hitl_guided"
+          ? "HITL_GUIDED"
+          : "REFUSED";
+  }
+
+  /** 500ms Ollama 探活单次化：已有结果或探活中不重复请求；超时由 Rust 受控执行。 */
+  async function ensureOllamaProbe() {
+    if (probeInFlight || vaultStore.ollamaProbe) return;
+    probeInFlight = true;
+    try {
+      await probeOllama();
+    } catch {
+      // 探活失败由 store 状态诚实呈现，不伪造在线。
+    } finally {
+      probeInFlight = false;
     }
-    return {
-      title: live ? "/mail-scan · LIVE" : "/mail-scan · PREVIEW",
-      latency,
-      summary: liveOtpCache
-        ? (appState.lang === "zh" ? "1 条活跃验证码" : "1 live OTP")
-        : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
-      rows: [
-        {
-          k: "OTP",
-          v: liveOtpCache
-            ? (appState.mask ? "••••••" : liveOtpCache.code)
-            : (appState.lang === "zh" ? "0 条活跃验证码" : "0 live OTP"),
-          tone: liveOtpCache ? "ok" : "warn",
-        },
-        { k: "RETENTION", v: "0 plaintext OTP written to disk", tone: "ok" },
-        mode,
-      ],
-    };
   }
 
   // ---- MCP ----
@@ -749,14 +574,14 @@
         : cb.secret_ref
           ? `secret:${cb.secret_ref.cold_blob_id}`
           : "—";
-      out.push(`${cb.pointer_field} → ${ref}`);
+      out.push(`${cb.pointer_field} -> ${ref}`);
     }
     return out;
   }
 
   function edgeDiffLines(it: StagingEdgeItem): string[] {
     const out: string[] = [
-      `from=${it.from_entity_id} → to=${it.to_entity_id}`,
+      `from=${it.from_entity_id} -> to=${it.to_entity_id}`,
       `target_edge_id=${it.target_edge_id ?? "—"}`,
     ];
     if (it.group_id) out.push(`group=${it.group_id}`);
@@ -975,8 +800,13 @@
     const seq = appState.consoleUndoSeq;
     if (seq > lastUndoSeq) {
       lastUndoSeq = seq;
-      if (injected) undoInjection();
+      if (vaultStore.consoleInjection.active) undoInjection();
     }
+  });
+
+  // 指令台打开即单次 Ollama 探活（已有结果 / 探活中不重复请求）。
+  $effect(() => {
+    if (appState.consoleOpen && appState.consoleTab === "cmd") void ensureOllamaProbe();
   });
 
   // 锁屏防御：锁定瞬间作废在途序列并清空控制台全部运行时状态。
@@ -1043,6 +873,19 @@
       {/each}
     </div>
     <div class="ide-bar-right">
+      {#if vaultStore.ollamaProbe}
+        {@const probe = vaultStore.ollamaProbe}
+        <span class="probe-badge f-mono" class:off={probe.status === "offline"}>
+          {#if probe.status === "online"}
+            {appState.lang === "zh" ? "OLLAMA 在线" : "OLLAMA ONLINE"}
+          {:else}
+            LOCAL_RULES
+          {/if}
+          · {probe.endpoint}
+          {#if probe.status === "offline"}{appState.lang === "zh" ? " 离线" : " OFFLINE"}{/if}
+          ({Math.round(probe.latency_ms)}ms)
+        </span>
+      {/if}
       <span class="ide-status f-mono">{smState}</span>
       <button
         class="lnk btn-xs"
@@ -1120,7 +963,7 @@
             </div>
             <div class="ag-right">
               <button class="ag-btn" class:on={payloadOpen} onclick={() => { payloadOpen = !payloadOpen; }}>
-                {t("cmd_inspect")}
+                {airgapMode === "local" ? (appState.lang === "zh" ? "检视外文报文" : "Inspect local payload") : t("cmd_inspect")}
               </button>
               <div class="ag-toggle" role="group" aria-label="airgap mode">
                 <button class:on={airgapMode === "local"} onclick={() => { airgapMode = "local"; }}>LOCAL</button>
@@ -1132,10 +975,10 @@
           {#if payloadOpen}
             <div class="payload-panel" role="region" aria-label={t("cmd_payload_title")}>
               <div class="pp-head">
-                <strong class="f-mono">{t("cmd_payload_title")}</strong>
+                <strong class="f-mono">{t("cmd_payload_title")} · {redactedCount} redacted</strong>
                 <button class="lnk btn-xs" onclick={() => { payloadOpen = false; }}>{t("err_dismiss")}</button>
               </div>
-              <pre class="pp-code f-mono">{payload}</pre>
+              <pre class="pp-code f-mono">{airgapPreview || "—"}</pre>
               <div class="pp-note">{t("cmd_payload_note")}</div>
             </div>
           {/if}
@@ -1145,29 +988,49 @@
         <div class="cmd-right">
           {#if artifact}
             <div class="artifact-head">
-              <span class="art-title f-mono">{artifact.title}</span>
-              <span class="tag" class:tag-ok={!injected} class:tag-w={injected}>{injected ? "PREVIEW" : "READY"}</span>
+              <span class="art-title f-mono">{artifact.action.toUpperCase()} · {vaultStore.consoleInjection.active ? "PREVIEW" : "READY"}</span>
+              <span class="tier-badge f-mono"
+                class:warn={artifact.degradeTier === "template_fallback" || artifact.degradeTier === "hitl_guided"}
+                class:err={artifact.degradeTier === "refused"}>{degradeLabel(artifact.degradeTier)}</span>
             </div>
             <div class="art-body">
-              {#each artifact.rows as row (row.k)}
-                <div class="art-row">
-                  <span class="art-k f-mono">{row.k}</span>
-                  <span class="art-v" class:err={row.tone === "err"} class:warn={row.tone === "warn"} class:ok={row.tone === "ok"}>{row.v}</span>
+              {#if cmdOtp}
+                <div class="otp-banner f-mono">
+                  <span class="otp-tag">OTP</span>
+                  <span class="otp-code">{cmdOtp.masked_code}</span>
+                  <span>{otpSender(cmdOtp)}</span>
+                  <span>TTL {fmtTtl(cmdOtp.expires_at)}</span>
                 </div>
-              {/each}
+              {/if}
+              <div class="art-summary">{artifact.summary}</div>
+              {#if artifact.diffs.length > 0}
+                <div class="diff-list">
+                  {#each artifact.diffs as d, i (d.slot_key + i)}
+                    <div class="diff-row" class:diff-pulse={vaultStore.consoleInjection.active}>
+                      <span class="diff-slot f-mono">{d.slot_key}</span>
+                      <span class="diff-label">{d.label}</span>
+                      <span class="diff-old f-mono">{t("cmd_diff_old")} {d.old_value || "—"}</span>
+                      <span class="diff-arrow f-mono">-></span>
+                      <span class="diff-new f-mono">{t("cmd_diff_new")} {d.new_value}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             </div>
-            <div class="art-note">{artifact.note}</div>
+            <div class="art-note">
+              {artifact.redactedCount} redacted · {appState.lang === "zh" ? "0 明文出境" : "0 plaintext outbound"}
+            </div>
             <div class="art-actions">
-              {#if injected}
-                <button class="btn btn-xs" onclick={undoInjection}>{t("cmd_undo")}</button>
-              {:else}
+              {#if vaultStore.consoleInjection.active}
+                <button class="btn btn-xs" onclick={undoInjection}>{t("cmd_undo")} · ⌘Z</button>
+              {:else if artifact.canInject && artifact.diffs.length > 0}
                 <button class="btn btn-xs btn-gold" onclick={injectArtifact}>{t("cmd_inject")}</button>
               {/if}
               <button class="btn btn-xs" onclick={copyArtifact}>{t("cmd_copy")}</button>
-              {#if injected}
-                <span class="art-hint f-mono">{appState.lang === "zh" ? "仅预览 · 需经暂存审批入库" : "Preview only · requires staging approval"}</span>
+              {#if vaultStore.consoleInjection.active}
+                <span class="art-hint f-mono">{t("cmd_inject_note")}</span>
               {:else}
-                <span class="art-hint f-mono">{t("cmd_artifact_note")}</span>
+                <span class="art-hint f-mono">{appState.lang === "zh" ? "注入仅改写注册台预览 · 落库须经待审变更" : "Injection rewrites the register preview only · staging review required"}</span>
               {/if}
             </div>
           {:else}
@@ -1193,6 +1056,15 @@
           <div class="tp-head">
             <span class="engine-badge f-mono">{t("tools_engine")}</span>
             <span class="tp-desc">{t("tools_desc")}</span>
+          </div>
+          <div class="tool-arg-row">
+            <input
+              class="tool-arg f-mono"
+              bind:value={toolArg}
+              placeholder={appState.lang === "zh" ? "参数 · /risk <实体> · /history <关键词>" : "Argument · /risk <entity> · /history <keyword>"}
+              aria-label={appState.lang === "zh" ? "本地工具参数" : "Local tool argument"}
+              onkeydown={(e) => { if (e.key === "Enter") void runTool(activeTool); }}
+            />
           </div>
           {#each tools as tool (tool.id)}
             <button class="tool-row" class:on={activeTool === tool.id} onclick={() => runTool(tool.id)} title={tool.desc}>
@@ -1221,14 +1093,22 @@
               </div>
               <span class="tag">{t("tools_latency")} {res.latency}</span>
             </div>
-            <div class="tool-rows">
-              {#each res.rows as row (row.k)}
-                <div class="tool-rrow">
-                  <span class="tr-k f-mono">{row.k}</span>
-                  <span class="tr-v" class:err={row.tone === "err"} class:warn={row.tone === "warn"} class:ok={row.tone === "ok"}>{row.v}</span>
+            <div class="finding-list">
+              {#each res.findings as f, i (f.dimension + f.title + i)}
+                <div class="finding" class:ok={f.severity === "ok"} class:warn={f.severity === "warn"} class:err={f.severity === "err"}>
+                  <i class="f-dot"></i>
+                  <span class="f-dim f-mono">{f.dimension}</span>
+                  <span class="f-title">{f.title}</span>
+                  <span class="f-detail">{f.detail}</span>
+                  {#if f.entity_id || f.jump_page}
+                    <button class="f-jump f-mono" onclick={() => jumpToFinding(f)}>{appState.lang === "zh" ? "定位" : "Locate"}</button>
+                  {/if}
                 </div>
               {/each}
             </div>
+            {#if res.rawLines.length > 0}
+              <pre class="raw-block f-mono">{res.rawLines.join("\n")}</pre>
+            {/if}
             <div class="tool-foot f-mono">
               {t("tools_last_run")} · {new Date().toLocaleTimeString(appState.lang === "zh" ? "zh-CN" : "en-US", { hour12: false })}
               <span class="dot-ok"></span> {t("tools_engine")}
@@ -1377,6 +1257,11 @@
   .ide-tabs { display: flex; align-items: center; gap: 16px; }
   .ide-bar-right { display: flex; align-items: center; gap: 10px; }
   .ide-status { font-size: 9.5px; color: var(--t-4); letter-spacing: 0.08em; }
+  .probe-badge {
+    font-size: 9px; line-height: 14px; color: var(--ok); letter-spacing: 0.03em;
+    border: 1px solid var(--l-1); padding: 0 4px; white-space: nowrap;
+  }
+  .probe-badge.off { color: var(--warn); }
 
   .ide-tab {
     position: relative; border: none; background: transparent;
@@ -1541,15 +1426,32 @@
   }
   .art-title { font-size: 10px; color: var(--gold); letter-spacing: 0.04em; }
   .art-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0; }
-  .art-row {
-    display: flex; align-items: baseline; gap: 10px; padding: 4px 0;
+  .art-summary { font-size: 11px; color: var(--t-2); line-height: 1.45; padding: 3px 0 5px; }
+  .otp-banner {
+    display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    padding: 3px 6px; margin: 2px 0 4px;
+    border: 1px solid var(--l-1); border-left: 2px solid var(--ok);
+    background: var(--bg-in); font-size: 10px; color: var(--t-3);
+  }
+  .otp-tag { color: var(--ok); font-size: 8.5px; letter-spacing: 0.08em; }
+  .otp-code { color: var(--ok); font-weight: 600; letter-spacing: 0.06em; }
+  .diff-list { display: flex; flex-direction: column; }
+  .diff-row {
+    display: flex; align-items: baseline; gap: 8px; padding: 3px 0;
     border-bottom: 1px solid var(--l-1); font-size: 11px;
   }
-  .art-k { width: 78px; flex-shrink: 0; color: var(--t-4); font-size: 9px; letter-spacing: 0.04em; }
-  .art-v { color: var(--t-2); line-height: 1.4; }
-  .art-v.err { color: var(--err); }
-  .art-v.warn { color: var(--warn); }
-  .art-v.ok { color: var(--t-2); }
+  .diff-slot { width: 84px; flex-shrink: 0; font-size: 9px; color: var(--gold); letter-spacing: 0.04em; }
+  .diff-label { color: var(--t-3); min-width: 56px; }
+  .diff-old { color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+  .diff-arrow { color: var(--gold); }
+  .diff-new { color: var(--ok); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tier-badge {
+    font-family: var(--font-mono); font-size: 8.5px; letter-spacing: 0.06em;
+    color: var(--gold); border: 1px solid var(--l-g); padding: 0 4px; line-height: 14px;
+    white-space: nowrap;
+  }
+  .tier-badge.warn { color: var(--warn); border-color: var(--warn); }
+  .tier-badge.err { color: var(--err); border-color: var(--err); }
   .art-note { font-size: 9px; color: var(--t-4); padding: 5px 0; border-top: 1px solid var(--l-1); }
   .art-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding-bottom: 4px; }
   .art-hint { font-size: 8.5px; color: var(--t-4); margin-left: auto; text-align: right; line-height: 1.3; }
@@ -1584,19 +1486,19 @@
   .ide-console.tight .tr-sub { display: none; }
   .ide-console.tight .tr-row { min-height: 15px; }
   .ide-console.tight .artifact-head { height: 27px; }
-  .ide-console.tight .art-row { padding: 2px 0; }
+  .ide-console.tight .diff-row { padding: 1px 0; }
   .ide-console.tight .art-note,
   .ide-console.tight .art-hint { display: none; }
   .ide-console.tight .art-actions { padding-bottom: 3px; }
   .ide-console.tight .tp-desc { display: none; }
   .ide-console.tight .tp-head { padding-bottom: 5px; margin-bottom: 3px; }
+  .ide-console.tight .tool-arg-row { padding: 2px 2px 4px; margin-bottom: 3px; }
   .ide-console.tight .tool-row { padding: 3px 6px; }
   .ide-console.tight .tool-meta small { display: none; }
   .ide-console.tight .tool-result { padding: 4px 12px; }
   .ide-console.tight .tool-res-head { padding-bottom: 4px; }
-  .ide-console.tight .tool-rrow { padding: 1px 0; }
-  .ide-console.tight .tr-v { font-size: 10.5px; line-height: 1.35; }
-  .ide-console.tight .tr-k { font-size: 9px; }
+  .ide-console.tight .finding { padding: 2px 0 2px 6px; }
+  .ide-console.tight .raw-block { max-height: 52px; }
   .ide-console.tight .tool-foot { display: none; }
 
   /* ---- 本地工具 ---- */
@@ -1611,6 +1513,15 @@
   .tp-head { display: flex; flex-direction: column; gap: 2px; padding: 2px 2px 7px; border-bottom: 1px solid var(--l-1); margin-bottom: 6px; }
   .engine-badge { font-size: 9px; color: var(--gold); letter-spacing: 0.08em; }
   .tp-desc { font-size: 9.5px; color: var(--t-4); line-height: 1.4; }
+  .tool-arg-row { padding: 4px 2px 6px; border-bottom: 1px solid var(--l-1); margin-bottom: 4px; flex-shrink: 0; }
+  .tool-arg {
+    width: 100%; height: 24px; box-sizing: border-box;
+    font-family: var(--font-mono); font-size: 10.5px;
+    background: var(--bg-0); color: var(--t-1);
+    border: 1px solid var(--l-1); border-radius: 2px; padding: 0 6px; outline: none;
+  }
+  .tool-arg::placeholder { color: var(--t-4); }
+  .tool-arg:focus { border-color: var(--l-g); box-shadow: inset 2px 0 0 var(--gold); }
 
   .tool-row {
     width: 100%; display: flex; align-items: flex-start; gap: 8px;
@@ -1633,13 +1544,35 @@
   .tool-res-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
   .tr-title { display: block; font-size: 10px; color: var(--gold); letter-spacing: 0.04em; }
   .tr-summary { display: block; font-size: 11px; color: var(--t-2); margin-top: 2px; }
-  .tool-rows { display: flex; flex-direction: column; }
-  .tool-rrow { display: flex; align-items: baseline; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--l-1); }
-  .tr-k { width: 170px; flex-shrink: 0; font-size: 9.5px; color: var(--t-4); }
-  .tr-v { font-size: 11px; color: var(--t-2); line-height: 1.4; }
-  .tr-v.err { color: var(--err); }
-  .tr-v.warn { color: var(--warn); }
-  .tr-v.ok { color: var(--t-2); }
+  .finding-list { display: flex; flex-direction: column; padding: 4px 0; border-bottom: 1px solid var(--l-1); }
+  .finding {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 3px 0 3px 6px; border-left: 2px solid var(--t-4);
+  }
+  .finding.ok { border-left-color: var(--ok); }
+  .finding.warn { border-left-color: var(--warn); }
+  .finding.err { border-left-color: var(--err); }
+  .f-dot { width: 5px; height: 5px; flex-shrink: 0; border-radius: 50%; background: var(--t-4); }
+  .finding.ok .f-dot { background: var(--ok); }
+  .finding.warn .f-dot { background: var(--warn); }
+  .finding.err .f-dot { background: var(--err); }
+  .f-dim { width: 108px; flex-shrink: 0; font-size: 9px; color: var(--t-4); letter-spacing: 0.03em; }
+  .f-title { font-size: 11px; font-weight: 500; color: var(--t-2); }
+  .finding.ok .f-title { color: var(--ok); }
+  .finding.warn .f-title { color: var(--warn); }
+  .finding.err .f-title { color: var(--err); }
+  .f-detail { flex: 1; min-width: 0; font-size: 10px; color: var(--t-3); line-height: 1.4; }
+  .f-jump {
+    flex-shrink: 0; border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
+    font-size: 9px; line-height: 16px; padding: 0 5px; cursor: pointer; border-radius: 2px;
+  }
+  .f-jump:hover { box-shadow: inset 2px 0 0 var(--gold); }
+  .raw-block {
+    margin: 4px 0 0; padding: 5px 7px; max-height: 110px; overflow-y: auto;
+    font-size: 9.5px; line-height: 1.45; color: var(--t-3);
+    background: var(--bg-in); border: 1px solid var(--l-1);
+    white-space: pre-wrap; word-break: break-word;
+  }
   .tool-foot { display: flex; align-items: center; gap: 6px; margin-top: auto; padding-top: 7px; font-size: 9px; color: var(--t-4); }
 
   /* ---- MCP ---- */

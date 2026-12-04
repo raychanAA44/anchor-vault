@@ -28,6 +28,7 @@ const HKDF_DOMAIN_DB: &[u8] = b"anchor-vault/sqlcipher/v1";
 const HKDF_DOMAIN_HOT: &[u8] = b"anchor-vault/hot-graph/v1";
 const HKDF_DOMAIN_COLD: &[u8] = b"anchor-vault/cold-blob/v1";
 const HKDF_DOMAIN_MAIL: &[u8] = b"anchor-vault/mail-credential/v1";
+pub const HKDF_DOMAIN_PWD_HMAC: &[u8] = b"anchor-vault/password-hmac/v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -75,13 +76,14 @@ impl std::fmt::Debug for MasterKey {
     }
 }
 
-/// 四域隔离子密钥。数据库与热块/冷块/邮件凭证互不复用。
+/// 五域隔离子密钥。数据库与热块/冷块/邮件凭证/密码 HMAC 互不复用。
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SubKeys {
     db: [u8; KEY_LEN],
     hot: [u8; KEY_LEN],
     cold: [u8; KEY_LEN],
     mail: [u8; KEY_LEN],
+    pwd_hmac: [u8; KEY_LEN],
 }
 
 impl std::fmt::Debug for SubKeys {
@@ -102,6 +104,29 @@ impl SubKeys {
     }
     pub fn mail(&self) -> &[u8; KEY_LEN] {
         &self.mail
+    }
+    pub fn pwd_hmac(&self) -> &[u8; KEY_LEN] {
+        &self.pwd_hmac
+    }
+}
+
+/// 密码抗撞库指纹专用 HMAC 子密钥；`Debug` 与序列化一律不暴露原始字节。
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PwdHmacKey([u8; KEY_LEN]);
+
+impl PwdHmacKey {
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PwdHmacKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PwdHmacKey(<redacted>)")
     }
 }
 
@@ -150,6 +175,7 @@ pub fn derive_subkeys(master: &MasterKey, salt: &[u8]) -> Result<SubKeys, Crypto
         hot: [0u8; KEY_LEN],
         cold: [0u8; KEY_LEN],
         mail: [0u8; KEY_LEN],
+        pwd_hmac: [0u8; KEY_LEN],
     };
 
     let result: Result<(), CryptoError> = (|| {
@@ -160,6 +186,8 @@ pub fn derive_subkeys(master: &MasterKey, salt: &[u8]) -> Result<SubKeys, Crypto
         hkdf.expand(HKDF_DOMAIN_COLD, &mut keys.cold)
             .map_err(|_| CryptoError::KdfFailed)?;
         hkdf.expand(HKDF_DOMAIN_MAIL, &mut keys.mail)
+            .map_err(|_| CryptoError::KdfFailed)?;
+        hkdf.expand(HKDF_DOMAIN_PWD_HMAC, &mut keys.pwd_hmac)
             .map_err(|_| CryptoError::KdfFailed)?;
         Ok(())
     })();
@@ -268,6 +296,41 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// RFC 2104 HMAC-SHA256 的通用切片实现；内部只依赖 `sha2`，不引入额外 crate。
+fn hmac_sha256_slices(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_LEN: usize = 64;
+    let mut normalized = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        normalized[..32].copy_from_slice(&sha256(key));
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Sha256::new();
+    let mut outer = Sha256::new();
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for index in 0..BLOCK_LEN {
+        ipad[index] ^= normalized[index];
+        opad[index] ^= normalized[index];
+    }
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+/// 对密码原文计算 RFC 2104 HMAC-SHA256；密钥固定为 32 字节 `password-hmac/v1` 子密钥。
+pub fn hmac_sha256(key: &[u8; KEY_LEN], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_slices(key, data)
+}
+
+pub fn hmac_sha256_hex(key: &[u8; KEY_LEN], data: &[u8]) -> String {
+    hex_encode(&hmac_sha256(key, data))
 }
 
 /// 口令强度等级（与 IPC `PassphraseStrengthLevel` 一一映射）。
@@ -411,6 +474,48 @@ mod tests {
         assert_ne!(keys.hot(), keys.cold());
         assert_ne!(keys.cold(), keys.mail());
         assert_ne!(keys.db(), keys.mail());
+        assert_ne!(keys.pwd_hmac(), keys.db());
+        assert_ne!(keys.pwd_hmac(), keys.hot());
+        assert_ne!(keys.pwd_hmac(), keys.cold());
+        assert_ne!(keys.pwd_hmac(), keys.mail());
+
+        // HKDF 域必须显式隔离：同一主密钥从不同域导出的字节不得复用。
+        let mut manual = [0u8; KEY_LEN];
+        Hkdf::<Sha256>::new(Some(b"vault-salt"), master.as_bytes())
+            .expand(HKDF_DOMAIN_PWD_HMAC, &mut manual)
+            .unwrap();
+        assert_eq!(keys.pwd_hmac(), &manual);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_case_2_and_is_key_sensitive() {
+        // RFC 4231 Test Case 2。
+        assert_eq!(
+            hex_encode(&hmac_sha256_slices(
+                b"Jefe",
+                b"what do ya want for nothing?"
+            )),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let key = [42u8; KEY_LEN];
+        let first = hmac_sha256(&key, b"correct horse battery staple");
+        let second = hmac_sha256(&key, b"correct horse battery staple");
+        assert_eq!(first, second, "HMAC 必须确定性可复现");
+
+        let other_key = [43u8; KEY_LEN];
+        assert_ne!(first, hmac_sha256(&other_key, b"correct horse battery staple"));
+        assert_ne!(first, hmac_sha256(&key, b"correct horse battery stapl3"));
+        assert_eq!(hmac_sha256_hex(&key, b"abc").len(), 64);
+    }
+
+    #[test]
+    fn pwd_hmac_key_debug_is_redacted() {
+        let key = PwdHmacKey::from_bytes([7u8; KEY_LEN]);
+        assert_eq!(key.as_bytes(), &[7u8; KEY_LEN]);
+        let rendered = format!("{key:?}");
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains('7'));
     }
 
     #[test]

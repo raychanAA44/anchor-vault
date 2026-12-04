@@ -19,31 +19,36 @@ use crate::core::storage::sqlcipher::repo;
 use crate::core::{clipboard, crypto};
 use crate::ipc::{
     ActivityHeartbeatResponse, AddressFingerprintRequest, AddressFingerprintResponse, AppealLog,
-    AppealLogQuery, CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
-    CommitRegistrationRequest, CommitRegistrationResponse, CreateAppealFromMailRequest,
+    AppealLogQuery, BackfillPasswordHmacResponse, CheckPassphraseStrengthRequest,
+    CheckPassphraseStrengthResponse, CheckPasswordCollisionRequest, CheckPasswordCollisionResponse,
+    CommitRegistrationRequest, CommitRegistrationResponse, ConsoleRunRequest, ConsoleRunResponse,
+    CreateAppealFromMailRequest,
     CreateStagingProposalRequest, DatabaseInitResult, DeleteEdgeRequest, DeleteEdgeResponse,
     DeleteEntityRequest, DeleteEntityResponse, DeleteMailChannelRequest, DeleteMailChannelResponse,
     DiscoverUnmanagedMailRequest, DiscoverUnmanagedMailResponse, EdgeNeighborhood, EdgeQuery,
     EntityDetail, EntityQuery, EntitySummary, EnvelopeStatus, FieldHistoryEntry, FieldHistoryQuery,
-    ForgeMasterKeyRequest, ForgeMasterKeyResponse, GetActiveMailOtpRequest,
-    GetMailSanitizedBodyRequest, GraphProjectionResponse, Group, ImportEmlRequest,
-    ImportEmlResponse, IpSnapshot, IpSnapshotQuery, IpcError, IpcErrorCode,
-    ListMailboxAccountsRequest, ListStagingQuery, LockVaultResult, MailChannelView,
-    MailHubSnapshot, MailMessage, MailMessageQuery, MailOtpBannerDto, MailSanitizedBodyResponse,
-    MailSearchQuery, MarkMailReadRequest, OverviewSnapshot, Page, PassphraseStrengthLevel,
-    PassphraseStrengthReport, PreflightScoreRequest, PreflightScoreResponse, PrivateCopyRequest,
-    PrivateCopyResponse, RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest,
+    ForgeMasterKeyRequest, ForgeMasterKeyResponse, GeneratePatternPasswordRequest,
+    GeneratePatternPasswordResponse, GetActiveMailOtpRequest, GetMailSanitizedBodyRequest,
+    GraphProjectionResponse, Group, ImportEmlRequest, ImportEmlResponse, IpSnapshot,
+    IpSnapshotQuery, IpcError, IpcErrorCode, ListMailboxAccountsRequest, ListStagingQuery,
+    LocalToolRequest, LocalToolResponse, LockVaultResult, MailChannelView, MailHubSnapshot,
+    MailMessage, MailMessageQuery, MailOtpBannerDto, MailSanitizedBodyResponse, MailSearchQuery,
+    MarkMailReadRequest, OverviewSnapshot, Page, PassphraseStrengthLevel, PassphraseStrengthReport,
+    PasswordPatternSummary, PreflightScoreRequest, PreflightScoreResponse, PrivateCopyRequest,
+    PrivateCopyResponse, ProbeOllamaResponse, RebindEdgeRequest, RebindEdgeResponse,
+    RecordUsageEventRequest,
     RegistrationDraft, RegistrationDraftQuery, ResolveStagingRequest, ResolveStagingResponse,
     RestoreEntityRequest, RevealSecretRequest, RevealSecretResponse, RiskPropagationReport,
     RollbackFieldRequest, RollbackFieldResponse, RotatePassphraseRequest, RotatePassphraseResponse,
     SaveRegistrationDraftRequest, SealSecretRequest, SecurityPrefs, SoftDeleteMailRequest,
     SoftDeleteMailResponse, StagingProposal, SyncMailChannelRequest, SyncMailChannelResponse,
     UnlockVaultRequest, UnlockVaultResult, UpsertEdgeRequest, UpsertEntityRequest,
-    UpsertGroupRequest, UpsertMailChannelRequest, UsageEvent, UsageEventQuery,
-    VaultEnvelopeProbeResponse, VaultSecurityStatus,
+    UpsertGroupRequest, UpsertMailChannelRequest, UpsertPasswordPatternRequest, UsageEvent,
+    UsageEventQuery, VaultEnvelopeProbeResponse, VaultSecurityStatus,
 };
 use crate::mail::{bridge, ingest};
 use crate::runtime::{VaultRuntime, VaultSession};
+use crate::{local_engine, ollama, password_pattern};
 
 fn refresh_index(session: &mut VaultSession) -> Result<(), IpcError> {
     session
@@ -580,7 +585,12 @@ pub fn vault_upsert_entity(
     request: UpsertEntityRequest,
 ) -> Result<crate::core::entities::Entity, IpcError> {
     state.with_session(|session| {
-        let entity = repo::upsert_entity(&session.db, &session.cold, &request)?;
+        let entity = repo::upsert_entity_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            &request,
+            &session.pwd_hmac,
+        )?;
         refresh_index(session)?;
         Ok(entity)
     })
@@ -674,7 +684,12 @@ pub fn vault_commit_registration(
     request: CommitRegistrationRequest,
 ) -> Result<CommitRegistrationResponse, IpcError> {
     state.with_session(|session| {
-        let response = repo::commit_registration(&session.db, &session.cold, &request)?;
+        let response = repo::commit_registration_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            &request,
+            &session.pwd_hmac,
+        )?;
         refresh_index(session)?;
         Ok(response)
     })
@@ -1124,6 +1139,95 @@ pub fn vault_list_mailbox_accounts(
 ) -> Result<Vec<crate::ipc::MailboxBoundAccountSummary>, IpcError> {
     state.with_session(|session| {
         repo::list_mailbox_accounts(&session.db, request.mailbox_entity_id.as_deref())
+            .map_err(Into::into)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A · 批 2：本地确定性引擎 / Ollama 探活 / 习惯公式与抗撞库
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_run_local_tool(
+    state: State<'_, VaultRuntime>,
+    request: LocalToolRequest,
+) -> Result<LocalToolResponse, IpcError> {
+    state.with_session(|session| local_engine::run_local_tool(session, &request))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_probe_ollama() -> Result<ProbeOllamaResponse, IpcError> {
+    tauri::async_runtime::spawn_blocking(ollama::probe_ollama)
+        .await
+        .map_err(join_error)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_run_console_command(
+    state: State<'_, VaultRuntime>,
+    request: ConsoleRunRequest,
+) -> Result<ConsoleRunResponse, IpcError> {
+    state.with_session(|session| local_engine::run_console_command(session, &request))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_password_patterns(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<PasswordPatternSummary>, IpcError> {
+    state.with_session(|session| {
+        password_pattern::list_password_patterns(&session.db).map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_password_pattern(
+    state: State<'_, VaultRuntime>,
+    request: UpsertPasswordPatternRequest,
+) -> Result<PasswordPatternSummary, IpcError> {
+    state.with_session(|session| {
+        password_pattern::upsert_password_pattern(&session.db, &session.cold, &request)
+            .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_generate_pattern_password(
+    state: State<'_, VaultRuntime>,
+    request: GeneratePatternPasswordRequest,
+) -> Result<GeneratePatternPasswordResponse, IpcError> {
+    state.with_session(|session| {
+        password_pattern::generate_pattern_password(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+            &request,
+        )
+        .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_check_password_collision(
+    state: State<'_, VaultRuntime>,
+    request: CheckPasswordCollisionRequest,
+) -> Result<CheckPasswordCollisionResponse, IpcError> {
+    state.with_session(|session| {
+        password_pattern::check_password_collision(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+            &request,
+        )
+        .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_backfill_password_hmac(
+    state: State<'_, VaultRuntime>,
+) -> Result<BackfillPasswordHmacResponse, IpcError> {
+    state.with_session(|session| {
+        password_pattern::backfill_password_hmac(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(Into::into)
     })
 }

@@ -16,7 +16,8 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::core::crypto;
+use crate::core::crypto::{self, hmac_sha256_hex, PwdHmacKey};
+use crate::password_pattern::{BACKFILL_META_KEY, HMAC_VERSION};
 use crate::core::entities::{
     Actor, AppealLog, AppealLogType, AppealStatus, CardAttributes, CardBrand, ChangeSource,
     ColdBlobRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes, Entity,
@@ -32,7 +33,8 @@ use crate::core::risk;
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
-    CommitRegistrationRequest, CommitRegistrationResponse, DeleteEdgeRequest, DeleteEdgeResponse,
+    BackfillPasswordHmacResponse, CommitRegistrationRequest, CommitRegistrationResponse,
+    DeleteEdgeRequest, DeleteEdgeResponse,
     DeleteEntityRequest, DeleteEntityResponse, DeleteMailChannelRequest, DeleteMailChannelResponse,
     EdgeNeighborhood, EdgeQuery, EntityDetail, EntityQuery, EntitySummary, FieldHistoryQuery,
     IpSnapshotQuery, IpcError, MailChannelView, MailHubSnapshot, MailMessageListItem,
@@ -1419,6 +1421,364 @@ pub fn cold_blob_is_mail_otp(db: &SqlCipherDb, cold_blob_id: &str) -> RepoResult
 }
 
 // ---------------------------------------------------------------------------
+// password-hmac/v1 指纹与防撞库
+// ---------------------------------------------------------------------------
+
+/// 事务提交流程需要复核的「当前密码」指针：平台账号密码 / 云账号根凭据。
+fn entity_current_password_refs(entity: &Entity) -> Vec<&SecretRef> {
+    match &entity.attributes {
+        EntityAttributes::PlatformAccount(platform) => platform
+            .password_ref
+            .iter()
+            .filter(|reference| reference.kind == SecretKind::Password)
+            .collect(),
+        EntityAttributes::CloudAccount(cloud) => cloud
+            .root_credential_ref
+            .iter()
+            .filter(|reference| reference.kind == SecretKind::Password)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 解锁回填需要覆盖的全部密码指针（含云账号 IAM 凭据数组）。
+fn entity_all_password_refs(entity: &Entity) -> Vec<&SecretRef> {
+    let mut refs = entity_current_password_refs(entity);
+    if let EntityAttributes::CloudAccount(cloud) = &entity.attributes {
+        refs.extend(
+            cloud
+                .iam_credential_refs
+                .iter()
+                .filter(|reference| reference.kind == SecretKind::Password),
+        );
+    }
+    refs
+}
+
+fn password_hmac_of_ref(
+    cold: &ColdStore,
+    reference: &SecretRef,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<String> {
+    let bytes = Zeroizing::new(
+        cold.get(&reference.cold_blob_id)
+            .map_err(|err| RepoError::Storage(format!("密码冷块读取失败: {err}")))?,
+    );
+    Ok(hmac_sha256_hex(pwd_key.as_bytes(), bytes.as_slice()))
+}
+
+fn insert_password_fingerprint_ignore(
+    conn: &Connection,
+    entity_id: &str,
+    source_kind: &str,
+    cold_blob_id: &str,
+    hmac_hex: &str,
+) -> RepoResult<bool> {
+    let id = new_id("pfp")?;
+    let changed = conn
+        .execute(
+            "INSERT OR IGNORE INTO password_fingerprints \
+             (id, entity_id, source_kind, cold_blob_id, hmac_hex, hmac_version, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![
+                id,
+                entity_id,
+                source_kind,
+                cold_blob_id,
+                hmac_hex,
+                HMAC_VERSION,
+                now_millis(),
+            ],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    Ok(changed > 0)
+}
+
+fn upsert_password_fingerprint(
+    conn: &Connection,
+    entity_id: &str,
+    source_kind: &str,
+    cold_blob_id: &str,
+    hmac_hex: &str,
+) -> RepoResult<()> {
+    let id = new_id("pfp")?;
+    conn.execute(
+        "INSERT INTO password_fingerprints \
+         (id, entity_id, source_kind, cold_blob_id, hmac_hex, hmac_version, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(entity_id, source_kind, cold_blob_id, hmac_version) \
+         DO UPDATE SET hmac_hex = excluded.hmac_hex, created_at = excluded.created_at;",
+        params![
+            id,
+            entity_id,
+            source_kind,
+            cold_blob_id,
+            hmac_hex,
+            HMAC_VERSION,
+            now_millis(),
+        ],
+    )
+    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    Ok(())
+}
+
+/// 事务内复核：若其他实体已持有相同 `password-hmac/v1` 指纹则整体回滚。
+fn check_and_record_password_fingerprint(
+    conn: &Connection,
+    cold: &ColdStore,
+    entity: &Entity,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<()> {
+    for reference in entity_current_password_refs(entity) {
+        let hmac_hex = password_hmac_of_ref(cold, reference, pwd_key)?;
+        let conflict: Option<String> = conn
+            .query_row(
+                "SELECT entity_id FROM password_fingerprints \
+                 WHERE hmac_version = ?1 AND hmac_hex = ?2 AND entity_id <> ?3 LIMIT 1;",
+                params![HMAC_VERSION, hmac_hex, entity.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        if let Some(other_id) = conflict {
+            return Err(RepoError::Conflict(format!(
+                "密码指纹碰撞：实体 {} 与既有实体 {} 使用相同密码，已拒绝写入",
+                entity.id, other_id
+            )));
+        }
+        upsert_password_fingerprint(
+            conn,
+            &entity.id,
+            "entity_current",
+            &reference.cold_blob_id,
+            &hmac_hex,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn password_hmac_collision(
+    db: &SqlCipherDb,
+    hmac_hex: &str,
+    exclude_entity_id: Option<&str>,
+) -> RepoResult<Vec<String>> {
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT DISTINCT entity_id FROM password_fingerprints \
+             WHERE hmac_version = ?1 AND hmac_hex = ?2 \
+               AND (?3 IS NULL OR entity_id <> ?3) ORDER BY entity_id;",
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows = stmt
+        .query_map(params![HMAC_VERSION, hmac_hex, exclude_entity_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))
+}
+
+fn password_blob_from_ref_json(field_path: &str, raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let blob_id = value
+        .get("cold_blob_id")
+        .or_else(|| value.get("blob_id"))?
+        .as_str()?
+        .to_string();
+    if let Some(kind) = value.get("kind").and_then(Value::as_str) {
+        let parsed: SecretKind = serde_json::from_value(Value::String(kind.to_string())).ok()?;
+        if parsed == SecretKind::Password {
+            return Some(blob_id);
+        }
+        return None;
+    }
+    if field_path.to_ascii_lowercase().contains("password") {
+        Some(blob_id)
+    } else {
+        None
+    }
+}
+
+/// 解锁时幂等回填历史密码指纹；跳过缺失/孤立冷块，绝不解密输出明文。
+pub fn backfill_password_hmac(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<BackfillPasswordHmacResponse> {
+    let tx = begin(db)?;
+    let mut candidates: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, attributes_json FROM entities;")
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        for row in rows {
+            let (entity_id, attributes_json) =
+                row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+            let attributes: EntityAttributes = serde_json::from_str(&attributes_json)
+                .map_err(|err| RepoError::ValidationFailed(format!("实体属性 JSON 非法: {err}")))?;
+            let entity = Entity {
+                id: entity_id.clone(),
+                entity_type: attributes.entity_type(),
+                display_name: String::new(),
+                region_code: None,
+                group_ids: Vec::new(),
+                status: RiskStatus::Normal,
+                risk_propagation: Vec::new(),
+                tags: Vec::new(),
+                attributes,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            };
+            for reference in entity_all_password_refs(&entity) {
+                candidates.insert((
+                    entity_id.clone(),
+                    "entity_current".to_string(),
+                    reference.cold_blob_id.clone(),
+                ));
+            }
+        }
+    }
+
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT entity_id, field_path, old_value_ref_json, new_value_ref_json \
+                 FROM field_history;",
+            )
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        for row in rows {
+            let (entity_id, field_path, old_ref, new_ref) =
+                row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+            for raw in [old_ref.as_deref(), new_ref.as_deref()] {
+                if let Some(blob_id) = password_blob_from_ref_json(&field_path, raw) {
+                    candidates.insert((
+                        entity_id.clone(),
+                        "field_history".to_string(),
+                        blob_id,
+                    ));
+                }
+            }
+        }
+    }
+
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT platform_entity_id, fields_json FROM registration_drafts \
+                 WHERE platform_entity_id IS NOT NULL;",
+            )
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                ))
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        for row in rows {
+            let (entity_id, fields_json) =
+                row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+            let fields: Vec<crate::core::entities::DraftField> =
+                serde_json::from_str(&fields_json).map_err(|err| {
+                    RepoError::ValidationFailed(format!("注册草稿字段 JSON 非法: {err}"))
+                })?;
+            for reference in fields
+                .iter()
+                .filter_map(|field| field.value_ref.as_ref())
+                .filter(|reference| reference.kind == SecretKind::Password)
+            {
+                candidates.insert((
+                    entity_id.clone(),
+                    "registration_draft".to_string(),
+                    reference.cold_blob_id.clone(),
+                ));
+            }
+        }
+    }
+
+    let mut scanned_blobs = 0u64;
+    let mut inserted_fingerprints = 0u64;
+    for (entity_id, source_kind, cold_blob_id) in candidates {
+        let Ok(bytes) = cold.get(&cold_blob_id) else {
+            // 孤立冷块：历史已损坏或文件丢失，跳过但不阻断解锁。
+            continue;
+        };
+        let bytes = Zeroizing::new(bytes);
+        scanned_blobs += 1;
+        let hmac_hex = hmac_sha256_hex(pwd_key.as_bytes(), bytes.as_slice());
+        if insert_password_fingerprint_ignore(
+            &tx,
+            &entity_id,
+            &source_kind,
+            &cold_blob_id,
+            &hmac_hex,
+        )? {
+            inserted_fingerprints += 1;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO _meta (key, value) VALUES (?1, '1') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![BACKFILL_META_KEY],
+    )
+    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    tx.execute(
+        "UPDATE password_patterns SET backfill_completed = 1 WHERE backfill_completed = 0;",
+        [],
+    )
+    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    commit(tx)?;
+
+    Ok(BackfillPasswordHmacResponse {
+        scanned_blobs,
+        inserted_fingerprints,
+        backfill_completed: true,
+        hmac_version: HMAC_VERSION.to_string(),
+    })
+}
+
+pub fn backfill_if_needed(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<()> {
+    let completed: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![BACKFILL_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    if completed.as_deref() == Some("1") {
+        return Ok(());
+    }
+    backfill_password_hmac(db, cold, pwd_key).map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
 // 写事务基础设施
 // ---------------------------------------------------------------------------
 
@@ -1899,10 +2259,30 @@ fn history_for_entity_update(
 // 实体写命令
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)] // 保留既有测试与兼容调用签名；命令层统一走 `_with_pwd_hmac`。
 pub fn upsert_entity(
     db: &SqlCipherDb,
     cold: &ColdStore,
     request: &UpsertEntityRequest,
+) -> RepoResult<Entity> {
+    upsert_entity_inner(db, cold, request, None)
+}
+
+/// 带 `password-hmac/v1` 事务内防撞库复核的实体写入入口。
+pub fn upsert_entity_with_pwd_hmac(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &UpsertEntityRequest,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<Entity> {
+    upsert_entity_inner(db, cold, request, Some(pwd_key))
+}
+
+fn upsert_entity_inner(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &UpsertEntityRequest,
+    pwd_key: Option<&PwdHmacKey>,
 ) -> RepoResult<Entity> {
     let display_name = request.display_name.trim();
     if display_name.is_empty() {
@@ -2013,6 +2393,9 @@ pub fn upsert_entity(
         {
             insert_history_row(&tx, &entry)?;
         }
+    }
+    if let Some(key) = pwd_key {
+        check_and_record_password_fingerprint(&tx, cold, &entity, key)?;
     }
     commit(tx)?;
 
@@ -2973,10 +3356,30 @@ fn draft_secret_ref(
         .and_then(|field| field.value_ref.clone())
 }
 
+#[allow(dead_code)] // 保留既有测试与兼容调用签名；命令层统一走 `_with_pwd_hmac`。
 pub fn commit_registration(
     db: &SqlCipherDb,
     cold: &ColdStore,
     request: &CommitRegistrationRequest,
+) -> RepoResult<CommitRegistrationResponse> {
+    commit_registration_inner(db, cold, request, None)
+}
+
+/// 带 `password-hmac/v1` 事务内防撞库复核的注册提交入口。
+pub fn commit_registration_with_pwd_hmac(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &CommitRegistrationRequest,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<CommitRegistrationResponse> {
+    commit_registration_inner(db, cold, request, Some(pwd_key))
+}
+
+fn commit_registration_inner(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &CommitRegistrationRequest,
+    pwd_key: Option<&PwdHmacKey>,
 ) -> RepoResult<CommitRegistrationResponse> {
     validate_entity_id(&request.draft_id)?;
     let now = now_millis();
@@ -3287,6 +3690,10 @@ pub fn commit_registration(
             snapshot.bound_registration_draft_ids.push(draft.id.clone());
         }
         insert_ip_snapshot_row(&tx, &snapshot)?;
+    }
+
+    if let Some(key) = pwd_key {
+        check_and_record_password_fingerprint(&tx, cold, &platform_entity, key)?;
     }
 
     draft.status = DraftStatus::Promoted;
