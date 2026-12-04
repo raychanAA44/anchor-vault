@@ -13,8 +13,8 @@ use crate::core::storage::sqlcipher::repo::{self, RepoError};
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
     DiscoverUnmanagedMailRequest, GetMailSanitizedBodyRequest, IpcErrorCode, MailSearchQuery,
-    MarkMailReadRequest, RevealSecretRequest, SoftDeleteMailRequest, UpsertEntityRequest,
-    UpsertMailChannelRequest,
+    MarkMailReadRequest, RevealSecretRequest, SealSecretRequest, SoftDeleteMailRequest,
+    UpsertEntityRequest, UpsertMailChannelRequest,
 };
 use crate::mail::{bridge::ActiveBridge, ingest, parser};
 use crate::runtime::VaultRuntime;
@@ -381,6 +381,480 @@ fn lock_kills_and_waits_for_active_bridges_and_rejects_stale_epoch() {
     assert_eq!(runtime.active_bridge_count(), 0, "锁屏必须等到侧车计数归零");
     assert!(runtime.ensure_session_epoch(epoch_before).is_err());
     assert!(runtime.with_session::<()>(|_| Ok(())).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn otp_copy_is_rejected_after_channel_deletion() {
+    let h = Harness::new("otp-channel-delete");
+    let mailbox = h.create_email("owner@example.net");
+    let channel = repo::upsert_mail_channel(
+        &h.db,
+        &h.cold,
+        &UpsertMailChannelRequest {
+            id: None,
+            mailbox_entity_id: mailbox.id.clone(),
+            protocol: MailChannelProtocol::EmlImport,
+            host: None,
+            port: None,
+            tls_mode: MailChannelTlsMode::None,
+            username: None,
+            secret_plaintext: None,
+            credential_ref: None,
+            proxy_node_id: None,
+            folder: None,
+            cache_days: Some(30),
+            expected_channel_version: None,
+        },
+    )
+    .unwrap()
+    .channel;
+    let now = parser::now_millis();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 717171",
+        "Your verification code is 717171",
+    );
+    ingest::sync_ingest(
+        &h.db,
+        &h.cold,
+        &channel.id,
+        channel.channel_version,
+        &mailbox.id,
+        "owner@example.net",
+        "INBOX",
+        1,
+        false,
+        &[(7, raw)],
+        now,
+    )
+    .unwrap();
+    let stored_ref: String = h
+        .db
+        .conn()
+        .query_row(
+            "SELECT verification_code_ref_json FROM mail_messages WHERE channel_id = ?1;",
+            params![channel.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&stored_ref).unwrap();
+    let blob_id = value.get("cold_blob_id").unwrap().as_str().unwrap().to_string();
+
+    h.db.conn()
+        .execute("DELETE FROM mail_channels WHERE id = ?1;", params![channel.id])
+        .unwrap();
+    let err = match ingest::authorize_otp_copy(&h.db, &h.cold, &blob_id, now + 1) {
+        Err(err) => err,
+        Ok(_) => panic!("通道删除后 OTP 私拷必须被拒绝"),
+    };
+    let ipc: crate::ipc::IpcError = err;
+    assert_eq!(ipc.code, IpcErrorCode::Forbidden);
+}
+
+#[test]
+fn multi_otp_full_redaction_and_legacy_repair_rebuild_fts() {
+    let h = Harness::new("multi-otp-repair");
+    let mailbox = h.create_email("owner@example.net");
+    let now = parser::now_millis();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 111111",
+        "Your verification code is 111111. Backup code is 222222. Do not share.",
+    );
+    let message = ingest::ingest_eml(&h.db, &h.cold, &mailbox.id, None, &raw, now)
+        .unwrap()
+        .message;
+    let summary = message
+        .extracted_summary
+        .as_ref()
+        .unwrap()
+        .summary_text
+        .as_deref()
+        .unwrap();
+    assert!(!message.subject.contains("111111"));
+    assert!(!summary.contains("222222"));
+
+    // 模拟旧版本只擦首个码的存量脏数据。
+    h.db.conn()
+        .execute(
+            "UPDATE mail_messages SET subject = ?1, extracted_summary_json = ?2 WHERE id = ?3;",
+            params![
+                "Your verification code 111111 backup code 222222",
+                "{\"summary_text\":\"Your verification code is 111111. Backup code is 222222.\"}",
+                message.id
+            ],
+        )
+        .unwrap();
+    let repaired = ingest::repair_legacy_mail_redaction(&h.db, &h.cold).unwrap();
+    assert!(repaired >= 1);
+
+    let stored = repo::get_mail_message_stored(&h.db, &message.id).unwrap();
+    assert!(!stored.message.subject.contains("111111"));
+    assert!(!stored.message.subject.contains("222222"));
+    let summary = stored
+        .message
+        .extracted_summary
+        .as_ref()
+        .unwrap()
+        .summary_text
+        .as_deref()
+        .unwrap();
+    assert!(!summary.contains("111111"));
+    assert!(!summary.contains("222222"));
+    let html_ref = stored.sanitized_html_ref.unwrap();
+    let html = String::from_utf8(h.cold.get(&html_ref.blob_id).unwrap()).unwrap();
+    assert!(!html.contains("111111"));
+    assert!(!html.contains("222222"));
+    assert!(html.contains("Do not share"));
+
+    assert_eq!(
+        scalar(
+            &h.db,
+            "SELECT COUNT(*) FROM mail_messages_fts WHERE mail_messages_fts MATCH '111111';",
+            []
+        ),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &h.db,
+            "SELECT COUNT(*) FROM mail_messages_fts WHERE mail_messages_fts MATCH 'verification';",
+            []
+        ),
+        1
+    );
+}
+
+#[test]
+fn generic_cold_entries_reject_raw_body_expired_otp_and_allow_non_mail_secrets() {
+    let h = Harness::new("generic-cold-guard");
+    let mailbox = h.create_email("owner@example.net");
+    let now = parser::now_millis();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 313131",
+        "Your verification code is 313131",
+    );
+    let message = ingest::ingest_eml(&h.db, &h.cold, &mailbox.id, None, &raw, now)
+        .unwrap()
+        .message;
+
+    let mut blob_ids = vec![
+        message.raw_eml_ref.as_ref().unwrap().blob_id.clone(),
+        message.body_text_ref.as_ref().unwrap().blob_id.clone(),
+    ];
+    let stored_guard = repo::get_mail_message_stored(&h.db, &message.id).unwrap();
+    if let Some(sanitized) = stored_guard.sanitized_html_ref {
+        blob_ids.push(sanitized.blob_id);
+    }
+    blob_ids.push(
+        message
+            .verification_code_ref
+            .as_ref()
+            .unwrap()
+            .cold_blob_id
+            .clone(),
+    );
+    for blob_id in blob_ids {
+        assert!(
+            repo::authorize_generic_mail_blob(&h.db, &blob_id, Some(&mailbox.id), now).is_err()
+        );
+        let err = repo::reveal_secret(
+            &h.db,
+            &h.cold,
+            &RevealSecretRequest {
+                cold_blob_id: blob_id,
+                target_entity_id: Some(mailbox.id.clone()),
+                target_field: None,
+            },
+        )
+        .unwrap_err();
+        let ipc: crate::ipc::IpcError = err.into();
+        assert_eq!(ipc.code, IpcErrorCode::Forbidden);
+    }
+
+    h.db.conn()
+        .execute(
+            "UPDATE mail_messages SET verification_expires_at = ?1 WHERE id = ?2;",
+            params![now - 1, message.id],
+        )
+        .unwrap();
+    assert!(repo::authorize_generic_mail_blob(
+        &h.db,
+        &message.verification_code_ref.unwrap().cold_blob_id,
+        Some(&mailbox.id),
+        now
+    )
+    .is_err());
+
+    let ordinary = h.cold.put(b"ordinary secret", None).unwrap();
+    assert!(repo::authorize_generic_mail_blob(&h.db, &ordinary.blob_id, None, now).is_ok());
+
+    // 通用封存入口也不得再创建 VerificationCode 冷块。
+    let seal_error = repo::seal_secret(
+        &h.cold,
+        &SealSecretRequest {
+            kind: crate::core::entities::SecretKind::VerificationCode,
+            plaintext: "123456".to_string(),
+            hint: None,
+        },
+    )
+    .unwrap_err();
+    let ipc: crate::ipc::IpcError = seal_error.into();
+    assert_eq!(ipc.code, IpcErrorCode::Forbidden);
+}
+
+#[test]
+fn cache_days_zero_keeps_metadata_and_short_lived_otp_without_raw_or_body() {
+    let h = Harness::new("metadata-only");
+    let mailbox = h.create_email("owner@example.net");
+    let channel = repo::upsert_mail_channel(
+        &h.db,
+        &h.cold,
+        &UpsertMailChannelRequest {
+            id: None,
+            mailbox_entity_id: mailbox.id.clone(),
+            protocol: MailChannelProtocol::EmlImport,
+            host: None,
+            port: None,
+            tls_mode: MailChannelTlsMode::None,
+            username: None,
+            secret_plaintext: None,
+            credential_ref: None,
+            proxy_node_id: None,
+            folder: None,
+            cache_days: Some(0),
+            expected_channel_version: None,
+        },
+    )
+    .unwrap()
+    .channel;
+    let now = parser::now_millis();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 424242",
+        "Your verification code is 424242. Only metadata should remain.",
+    );
+    let message = ingest::ingest_eml(
+        &h.db,
+        &h.cold,
+        &mailbox.id,
+        Some(&channel.id),
+        &raw,
+        now,
+    )
+    .unwrap()
+    .message;
+    assert!(message.verification_code_ref.is_some());
+    assert!(message.verification_expires_at.is_some());
+    assert!(message.raw_eml_ref.is_none(), "cache_days=0 不得落原始 EML");
+    assert!(
+        message.body_text_ref.is_none(),
+        "cache_days=0 不得落正文冷块"
+    );
+    let stored = repo::get_mail_message_stored(&h.db, &message.id).unwrap();
+    assert!(stored.sanitized_html_ref.is_some(), "必须保留脱敏阅读副本");
+    let html = String::from_utf8(
+        h.cold
+            .get(&stored.sanitized_html_ref.unwrap().blob_id)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!html.contains("424242"));
+    assert!(html.contains("Only metadata should remain"));
+}
+
+#[test]
+fn purge_expired_otp_keeps_redacted_reading_copy() {
+    let h = Harness::new("purge-copy");
+    let mailbox = h.create_email("owner@example.net");
+    let now = parser::now_millis();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 515151",
+        "Your verification code is 515151. Keep the reading copy.",
+    );
+    let message = ingest::ingest_eml(&h.db, &h.cold, &mailbox.id, None, &raw, now)
+        .unwrap()
+        .message;
+    // 模拟旧版本留下的未脱敏阅读副本，回收时必须先擦码再保留。
+    let legacy_ref = h
+        .cold
+        .put(
+            b"<p>Your verification code is 515151. Keep the reading copy.</p>",
+            Some("text/html; charset=utf-8"),
+        )
+        .unwrap();
+    h.db.conn()
+        .execute(
+            "UPDATE mail_messages SET sanitized_html_ref_json = ?1 WHERE id = ?2;",
+            params![serde_json::to_string(&legacy_ref).unwrap(), message.id],
+        )
+        .unwrap();
+    let purged = repo::purge_expired_otp(
+        &h.db,
+        &h.cold,
+        Some(&mailbox.id),
+        now + ingest::OTP_TTL_MS + 10_000,
+    )
+    .unwrap();
+    assert_eq!(purged, 1);
+
+    let stored = repo::get_mail_message_stored(&h.db, &message.id).unwrap();
+    assert!(stored.message.verification_code_ref.is_none());
+    assert!(stored.message.raw_eml_ref.is_none());
+    assert!(stored.message.body_text_ref.is_none());
+    assert!(
+        stored.sanitized_html_ref.is_some(),
+        "过期 OTP 回收后仍必须可安全浏览"
+    );
+    let html =
+        String::from_utf8(h.cold.get(&stored.sanitized_html_ref.unwrap().blob_id).unwrap()).unwrap();
+    assert!(!html.contains("515151"));
+    assert!(html.contains("Keep the reading copy"));
+}
+
+#[test]
+fn sync_failure_writeback_rejects_stale_channel_version() {
+    let h = Harness::new("sync-failure-version");
+    let mailbox = h.create_email("owner@example.net");
+    let channel = repo::upsert_mail_channel(
+        &h.db,
+        &h.cold,
+        &UpsertMailChannelRequest {
+            id: None,
+            mailbox_entity_id: mailbox.id.clone(),
+            protocol: MailChannelProtocol::EmlImport,
+            host: None,
+            port: None,
+            tls_mode: MailChannelTlsMode::None,
+            username: None,
+            secret_plaintext: None,
+            credential_ref: None,
+            proxy_node_id: None,
+            folder: None,
+            cache_days: Some(30),
+            expected_channel_version: None,
+        },
+    )
+    .unwrap()
+    .channel;
+    let now = parser::now_millis();
+    assert!(ingest::mark_channel_error(
+        &h.db,
+        &channel.id,
+        channel.channel_version,
+        "first failure",
+        now
+    )
+    .is_ok());
+    let stale = ingest::mark_channel_error(
+        &h.db,
+        &channel.id,
+        channel.channel_version,
+        "late failure",
+        now + 1,
+    )
+    .unwrap_err();
+    let ipc: crate::ipc::IpcError = stale;
+    assert_eq!(ipc.code, IpcErrorCode::Conflict);
+}
+
+#[test]
+fn otp_copy_receipt_is_salted_and_not_plaintext_sha256() {
+    let plaintext = "123456";
+    let receipt = crate::commands_ch02::otp_copy_receipt("b".repeat(64).as_str(), "mail_1", 7)
+        .unwrap();
+    let unsalted = crate::core::crypto::sha256_hex(plaintext.as_bytes());
+    assert_ne!(receipt, unsalted);
+    assert_eq!(receipt.len(), 64);
+    assert!(receipt.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let second = crate::commands_ch02::otp_copy_receipt("b".repeat(64).as_str(), "mail_1", 7)
+        .unwrap();
+    assert_ne!(receipt, second, "每次回执必须带独立随机盐");
+}
+
+#[test]
+fn runtime_maintenance_tick_reaps_expired_otp_cold_blocks() {
+    let dir = std::env::temp_dir().join(format!(
+        "anchor-vault-runtime-otp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = crate::core::storage::keys::VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+    let now = parser::now_millis();
+    let mailbox_id = runtime
+        .with_session(|session| {
+            let mailbox = repo::upsert_entity(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "owner@example.net".to_string(),
+                    region_code: Some("US-CA".to_string()),
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::Email(EmailAttributes {
+                        address: "owner@example.net".to_string(),
+                        provider: None,
+                        login_method: None,
+                        recovery_email: None,
+                        recovery_phone: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        session_state_ref: None,
+                        owner_identity_id: None,
+                        mail_channel: None,
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+            )?;
+            Ok(mailbox.id)
+        })
+        .unwrap();
+    let raw = raw_eml(
+        "security@platform.example",
+        "Security",
+        "Your verification code 616161",
+        "Your verification code is 616161",
+    );
+    let message_id = runtime
+        .with_session(|session| {
+            let outcome = ingest::ingest_eml(
+                &session.db,
+                &session.cold,
+                &mailbox_id,
+                None,
+                &raw,
+                now,
+            )?;
+            Ok(outcome.message.id)
+        })
+        .unwrap();
+
+    runtime.maintenance_tick(now + ingest::OTP_TTL_MS + 10_000);
+    runtime.with_session(|session| {
+        let stored = repo::get_mail_message_stored(&session.db, &message_id)?;
+        assert!(stored.message.verification_code_ref.is_none());
+        assert!(stored.message.raw_eml_ref.is_none());
+        assert!(stored.sanitized_html_ref.is_some());
+        Ok(())
+    })
+    .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

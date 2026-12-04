@@ -430,10 +430,7 @@ fn is_loopback_host(host: Option<&str>) -> bool {
         .trim()
         .trim_matches(|ch| ch == '[' || ch == ']')
         .to_ascii_lowercase();
-    normalized == "localhost"
-        || normalized == "::1"
-        || normalized == "127.0.0.1"
-        || normalized.starts_with("127.")
+    normalized == "localhost" || normalized == "127.0.0.1" || normalized.starts_with("127.")
 }
 
 fn normalize_cidr(exact_ip: &str, cidr: &str) -> String {

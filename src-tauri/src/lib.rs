@@ -44,7 +44,10 @@ fn spawn_idle_watcher(app: tauri::AppHandle) {
         let Some(runtime) = app.try_state::<VaultRuntime>() else {
             continue;
         };
-        if runtime.should_idle_lock(envelope::now_millis()) {
+        let now = envelope::now_millis();
+        // 后台心跳：即使无人查询邮件，也周期性回收过期 OTP 冷块。
+        runtime.maintenance_tick(now);
+        if runtime.should_idle_lock(now) {
             lock_and_emit(&app, runtime.inner());
         }
     });

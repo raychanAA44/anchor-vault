@@ -1083,6 +1083,71 @@ mod tests {
     }
 
     #[test]
+    fn backfill_with_missing_active_blob_stays_incomplete_and_retries() {
+        let h = Harness::new("backfill-retry");
+        upsert_password_pattern(
+            &h.db,
+            &h.cold,
+            &UpsertPasswordPatternRequest {
+                id: None,
+                name: "Default".to_string(),
+                template_plaintext: "{site_code:4}{sep}{rand_digits:6}{sym:2}{salt_hash:4}"
+                    .to_string(),
+                is_default: true,
+                min_length: Some(12),
+                min_char_classes: Some(3),
+            },
+        )
+        .unwrap();
+        let reference = seal_password(&h, "RetrySecret#2026");
+        let blob_id = reference.cold_blob_id.clone();
+        repo::upsert_entity(
+            &h.db,
+            &h.cold,
+            &platform_request("Retry", Some(reference)),
+        )
+        .unwrap();
+
+        // 模拟活动口令冷块损坏/丢失：本次回填必须失败且不得写完成标记。
+        assert!(h.cold.delete_blob(&blob_id).unwrap());
+        let failed = backfill_password_hmac(&h.db, &h.cold, &h.key).unwrap();
+        assert!(!failed.backfill_completed);
+        assert_eq!(
+            h.db.query_i64(&format!(
+                "SELECT COUNT(*) FROM _meta WHERE key = '{BACKFILL_META_KEY}';"
+            ))
+            .unwrap(),
+            0
+        );
+        repo::backfill_if_needed(&h.db, &h.cold, &h.key).unwrap();
+        assert_eq!(
+            h.db.query_i64("SELECT COUNT(*) FROM password_patterns WHERE backfill_completed = 0;")
+                .unwrap(),
+            1,
+            "失败后必须保持可重试状态"
+        );
+
+        // 冷块恢复（内容寻址会重建同一 blob_id）后，下一次回填应成功收口。
+        h.cold
+            .put(b"RetrySecret#2026", Some("application/octet-stream"))
+            .unwrap();
+        let repaired = backfill_password_hmac(&h.db, &h.cold, &h.key).unwrap();
+        assert!(repaired.backfill_completed);
+        assert_eq!(
+            h.db.query_i64(&format!(
+                "SELECT COUNT(*) FROM _meta WHERE key = '{BACKFILL_META_KEY}';"
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            h.db.query_i64("SELECT COUNT(*) FROM password_patterns WHERE backfill_completed = 0;")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn transaction_time_recheck_rejects_collision_on_upsert() {
         let h = Harness::new("tx-upsert");
         let reference = seal_password(&h, "CollisionSecret#2026");

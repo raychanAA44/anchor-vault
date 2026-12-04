@@ -21,9 +21,12 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
-/// Proton Bridge 允许的本地回环地址：仅这两个字面量可绕过代理。
+/// Proton Bridge 允许的本地回环地址：仅 IPv4 字面量 `127.0.0.1` 可绕过代理。
+///
+/// 明确拒绝 `::1`、`localhost` 与任何其它写法，避免 IPv6/别名解析把
+/// “仅本地 Proton Bridge”例外扩大为不可审计的任意直连。
 pub fn is_proton_loopback(host: &str) -> bool {
-    host == "127.0.0.1" || host == "::1"
+    host == "127.0.0.1"
 }
 
 /// 生成 RFC 1928 `CONNECT` 请求（域名寻址）。
@@ -242,6 +245,34 @@ mod tests {
         assert_eq!(&request[21..23], &993u16.to_be_bytes());
         // 不得出现 IPv4 ATYP 或任何本地解析后的地址字节。
         assert_ne!(request[3], 0x01);
+    }
+
+    #[test]
+    fn only_ipv4_proton_loopback_is_whitelisted() {
+        assert!(is_proton_loopback("127.0.0.1"));
+        assert!(!is_proton_loopback("::1"));
+        assert!(!is_proton_loopback("localhost"));
+        assert!(!is_proton_loopback("127.0.0.2"));
+        assert!(!is_proton_loopback(" 127.0.0.1 "));
+
+        let frame = SyncChannelFrame {
+            channel_id: "mch".to_string(),
+            host: "::1".to_string(),
+            port: 1143,
+            tls_mode: crate::protocol::BridgeTlsMode::None,
+            username: "u".to_string(),
+            password: "p".to_string(),
+            proxy: None,
+            folder: "INBOX".to_string(),
+            uidvalidity: None,
+            last_uid: 0,
+            max_messages: 10,
+            is_proton_bridge: true,
+        };
+        assert!(matches!(
+            open_plain_stream(&frame),
+            Err(BridgeError::ProxyRequired(_))
+        ));
     }
 
     #[test]

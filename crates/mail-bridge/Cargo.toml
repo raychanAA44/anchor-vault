@@ -20,8 +20,11 @@ thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
+# 仅 Windows 使用：直接经 windows-sys SSPI 驱动 Schannel 手动校链（0 新增外部包）。
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

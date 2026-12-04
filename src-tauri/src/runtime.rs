@@ -46,6 +46,7 @@ pub struct VaultRuntime {
     security_prefs: Mutex<SecurityPrefs>,
     active_envelope: Mutex<Option<VaultEnvelope>>,
     last_activity_ms: AtomicI64,
+    last_otp_purge_ms: AtomicI64,
     envelope_io_lock: Arc<Mutex<()>>,
     session_epoch: AtomicU64,
     active_bridges: Mutex<Vec<Arc<ActiveBridge>>>,
@@ -159,6 +160,7 @@ impl VaultRuntime {
             security_prefs: Mutex::new(security_prefs),
             active_envelope: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
+            last_otp_purge_ms: AtomicI64::new(0),
             envelope_io_lock: Arc::new(Mutex::new(())),
             session_epoch: AtomicU64::new(0),
             active_bridges: Mutex::new(Vec::new()),
@@ -187,6 +189,8 @@ impl VaultRuntime {
         };
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| DbError::Exec(format!("密码指纹回填失败: {err}")))?;
+        crate::mail::ingest::repair_legacy_mail_redaction(&session.db, &session.cold)
+            .map_err(|err| DbError::Exec(format!("存量邮件脱敏修复失败: {}", err.message)))?;
 
         Ok(Self {
             data_dir: data_dir.clone(),
@@ -196,6 +200,7 @@ impl VaultRuntime {
             security_prefs: Mutex::new(load_security_prefs(&data_dir)),
             active_envelope: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
+            last_otp_purge_ms: AtomicI64::new(0),
             envelope_io_lock: Arc::new(Mutex::new(())),
             session_epoch: AtomicU64::new(0),
             active_bridges: Mutex::new(Vec::new()),
@@ -238,6 +243,9 @@ impl VaultRuntime {
     /// 关键顺序：活动侧车句柄在状态锁内取出，`TerminateProcess` / `wait()` 必须在
     /// 状态锁外执行，避免侧车退出回调或命令线程再次进入 `with_session` 造成死锁。
     pub fn lock(&self) -> LockVaultResult {
+        // 锁前最后一次 heartbeat 回收：即使查询路径从未触发，也不把过期 OTP
+        // 明文冷块带进下一次解锁周期。失败不阻断锁屏（fail-safe）。
+        let _ = self.purge_expired_mail_otp(envelope::now_millis());
         let mut to_reap: Vec<Arc<ActiveBridge>> = Vec::new();
         {
             let mut guard = self
@@ -454,6 +462,27 @@ impl VaultRuntime {
         }
         let idle_ms = i64::from(self.security_prefs().idle_lock_minutes) * 60_000;
         now_ms.saturating_sub(self.last_activity_ms()) >= idle_ms
+    }
+
+    /// 定时/锁前过期 OTP 冷块回收（不依赖查询触发）。
+    pub fn purge_expired_mail_otp(&self, now_ms: i64) -> Result<u32, IpcError> {
+        self.with_session(|session| {
+            repo::purge_expired_otp(&session.db, &session.cold, None, now_ms)
+                .map_err(IpcError::from)
+        })
+    }
+
+    /// 后台空闲心跳：每 30 秒最多执行一次过期 OTP 回收，避免每秒扫库。
+    pub fn maintenance_tick(&self, now_ms: i64) {
+        if self.is_locked() {
+            return;
+        }
+        let last = self.last_otp_purge_ms.load(Ordering::SeqCst);
+        if now_ms.saturating_sub(last) < 30_000 {
+            return;
+        }
+        self.last_otp_purge_ms.store(now_ms, Ordering::SeqCst);
+        let _ = self.purge_expired_mail_otp(now_ms);
     }
 
     // -----------------------------------------------------------------------
@@ -915,6 +944,7 @@ impl VaultRuntime {
         };
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| IpcError::storage(format!("密码指纹回填失败: {err}")))?;
+        crate::mail::ingest::repair_legacy_mail_redaction(&session.db, &session.cold)?;
         Ok(session)
     }
 }

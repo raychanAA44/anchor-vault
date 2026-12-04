@@ -260,6 +260,22 @@ pub async fn vault_rotate_passphrase(
     })
 }
 
+/// OTP 私拷回执：随机盐 + 会话代次 + 冷块/邮件标识的不可逆摘要。
+/// 绝不把 6 位验证码的无盐 SHA-256 回传给前端。
+pub(crate) fn otp_copy_receipt(
+    cold_blob_id: &str,
+    message_id: &str,
+    session_epoch: u64,
+) -> Result<String, IpcError> {
+    let salt = crypto::random_bytes::<16>()
+        .map_err(|err| IpcError::storage(format!("生成 OTP 回执盐失败: {err}")))?;
+    let material = format!(
+        "anchor-vault:otp-copy-receipt:v1:{}:{cold_blob_id}:{message_id}:{session_epoch}",
+        crypto::hex_encode(&salt)
+    );
+    Ok(crypto::sha256_hex(material.as_bytes()))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_private_copy(
     state: State<'_, VaultRuntime>,
@@ -281,6 +297,12 @@ pub fn vault_private_copy(
     let action = request.action.unwrap_or(UsageAction::PrivateCopy);
     let kind = request.kind.unwrap_or(UsageKind::PrivateCopy);
     let context = request.context.unwrap_or(UsageContext::Vault);
+    if kind == UsageKind::OtpCopy && cold_blob_id.is_none() {
+        return Err(IpcError::new(
+            IpcErrorCode::Forbidden,
+            "OTP 私拷仅允许已验证的 OTP 冷块，禁止直接传入明文",
+        ));
+    }
 
     let (sha256, usage_event_id) = state.with_session(|session| {
         state.ensure_session_epoch(expected_epoch)?;
@@ -290,6 +312,14 @@ pub fn vault_private_copy(
             let now = crate::mail::parser::now_millis();
             if let Some(otp) = ingest::authorize_otp_copy(&session.db, &session.cold, blob_id, now)?
             {
+                if let Some(target) = target_entity_id.as_deref() {
+                    if target != otp.mailbox_entity_id {
+                        return Err(IpcError::new(
+                            IpcErrorCode::Forbidden,
+                            "OTP 冷块归属邮箱与请求实体不一致，禁止私拷",
+                        ));
+                    }
+                }
                 let record = RecordUsageEventRequest {
                     action: Some(UsageAction::PrivateCopy),
                     kind: Some(UsageKind::OtpCopy),
@@ -300,16 +330,35 @@ pub fn vault_private_copy(
                     context: UsageContext::MailHub,
                     occurred_at: None,
                     session_id: None,
-                    detail: Some(format!("otp_copy msg={} ttl={ttl_secs}s", otp.message_id)),
+                    detail: Some(format!(
+                        "otp_copy msg={} ttl={ttl_secs}s chver={}",
+                        otp.message_id,
+                        otp.channel_version.unwrap_or(0)
+                    )),
                 };
                 let event =
                     repo::record_usage_event(&session.db, &record).map_err(IpcError::from)?;
                 // 提交点 2：剪贴板写入前再次复核会话代次。
                 state.ensure_session_epoch(expected_epoch)?;
-                let sha256 = clipboard::copy_private(otp.plaintext.as_str(), ttl_secs)
+                // 内部定时器仍以明文哈希做清空比对；返回给前端的回执必须与
+                // 6 位验证码的无盐 SHA-256 无关，避免 JS 侧离线爆破。
+                let _internal_sha256 = clipboard::copy_private(otp.plaintext.as_str(), ttl_secs)
                     .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
-                return Ok((sha256, Some(event.id)));
+                let receipt = otp_copy_receipt(blob_id, &otp.message_id, expected_epoch)?;
+                return Ok((receipt, Some(event.id)));
             }
+            if kind == UsageKind::OtpCopy {
+                return Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "冷块不是经校验的未过期 OTP，禁止以 OTP 私拷语义复制",
+                ));
+            }
+            repo::authorize_generic_mail_blob(
+                &session.db,
+                blob_id,
+                target_entity_id.as_deref(),
+                now,
+            )?;
         }
 
         let plaintext: Zeroizing<String> = match cold_blob_id.as_deref() {
@@ -920,14 +969,11 @@ fn sync_mail_channel_blocking(
         sync_channel_frame(&state, &request.channel_id, max_messages)?;
     let folder = frame.folder.clone();
 
-    let (handle, mut io) = bridge::spawn_supervised()?;
+    // 注册闭包在 Windows 挂起态下先登记；spawn_supervised 仅在登记成功后
+    // 才 ResumeThread，任何失败都在内部 TerminateProcess。
+    let (handle, mut io) =
+        bridge::spawn_supervised(|handle| state.register_bridge(epoch, handle))?;
     let cleanup = handle.clone();
-    if let Err(rejected) = state.register_bridge(epoch, handle) {
-        rejected.terminate_and_wait();
-        return Err(IpcError::crypto_locked(
-            "侧车注册时会话已锁定，已立即终止 mail-bridge",
-        ));
-    }
 
     let run = (|| -> Result<SyncMailChannelResponse, IpcError> {
         io.handshake()?;
@@ -940,8 +986,8 @@ fn sync_mail_channel_blocking(
             .into_iter()
             .map(|message| (message.uid, message.raw_eml))
             .collect();
-        let mut pending_otp = None;
         let outcome = state.with_session(|session| {
+            // 同一把会话锁内复核代次 + 通道版本，旧代次不得写入或推送 OTP 事件。
             state.ensure_session_epoch(epoch)?;
             let outcome = ingest::sync_ingest(
                 &session.db,
@@ -956,16 +1002,19 @@ fn sync_mail_channel_blocking(
                 &pairs,
                 now,
             )?;
-            pending_otp = outcome.pending_otp.clone();
+            if let Some(pending) = outcome.pending_otp.as_ref() {
+                let current = repo::get_mail_channel(&session.db, &request.channel_id)?;
+                if current.channel.channel_version != outcome.channel_version {
+                    return Err(IpcError::conflict(
+                        "OTP 事件发送前通道版本已变化，已拒绝旧代次推送",
+                    ));
+                }
+                state.ensure_session_epoch(epoch)?;
+                app.emit("vault://mail-otp", pending.banner(epoch))
+                    .map_err(join_error)?;
+            }
             Ok(outcome)
         })?;
-
-        // 提交点 3：事件发送前再次复核会话代次。
-        if let Some(pending) = pending_otp {
-            state.ensure_session_epoch(epoch)?;
-            app.emit("vault://mail-otp", pending.banner(epoch))
-                .map_err(join_error)?;
-        }
         Ok(SyncMailChannelResponse {
             channel_id: request.channel_id.clone(),
             channel_version: outcome.channel_version,
@@ -981,6 +1030,7 @@ fn sync_mail_channel_blocking(
     if let Err(err) = &run {
         cleanup.terminate_and_wait();
         let _ = state.with_session(|session| {
+            state.ensure_session_epoch(epoch)?;
             ingest::mark_channel_error(
                 &session.db,
                 &request.channel_id,
@@ -1024,7 +1074,6 @@ pub fn vault_import_eml(
             ))
         }
     };
-    let mut pending_otp = None;
     let outcome = state.with_session(|session| {
         state.ensure_session_epoch(epoch)?;
         let outcome = ingest::ingest_eml(
@@ -1035,14 +1084,19 @@ pub fn vault_import_eml(
             &raw,
             now,
         )?;
-        pending_otp = outcome.pending_otp.clone();
+        if let Some(pending) = outcome.pending_otp.as_ref() {
+            if let Some(channel_id) = request.channel_id.as_deref() {
+                let current = repo::get_mail_channel(&session.db, channel_id)?;
+                if current.channel.channel_version < 1 {
+                    return Err(IpcError::conflict("邮件通道版本失效，已拒绝推送 OTP 事件"));
+                }
+            }
+            state.ensure_session_epoch(epoch)?;
+            app.emit("vault://mail-otp", pending.banner(epoch))
+                .map_err(join_error)?;
+        }
         Ok(outcome)
     })?;
-    if let Some(pending) = pending_otp {
-        state.ensure_session_epoch(epoch)?;
-        app.emit("vault://mail-otp", pending.banner(epoch))
-            .map_err(join_error)?;
-    }
     Ok(ImportEmlResponse {
         has_otp: outcome.has_otp,
         duplicate: outcome.duplicate,
