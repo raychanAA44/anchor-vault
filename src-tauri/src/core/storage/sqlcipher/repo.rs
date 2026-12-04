@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::types::Type;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -19,11 +19,13 @@ use zeroize::Zeroizing;
 use crate::core::crypto;
 use crate::core::entities::{
     Actor, AppealLog, AppealLogType, AppealStatus, CardAttributes, CardBrand, ChangeSource,
-    ColdBlobRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType,
-    FieldHistoryEntry, FormMode, Group, IdentityAttributes, IpSnapshot, IpSource, MailAttachment,
-    MailEventClass, MailFrom, MailLinkStatus, MailMessage, NetworkType, RegistrationDraft,
-    RiskPropagation, RiskStatus, RiskTier, SecretKind, SecretRef, SubjectType, TempAsset, UsageAction,
-    UsageContext, UsageEvent, UsageKind,
+    ColdBlobRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes, Entity,
+    EntityAttributes, EntityType, FieldHistoryEntry, FormMode, Group, IdentityAttributes,
+    IpSnapshot, IpSource, MailAttachment, MailChannel, MailChannelProtocol, MailChannelRecord,
+    MailChannelSyncStatus, MailChannelTlsMode, MailEventClass, MailFrom, MailLinkStatus,
+    MailMessage, MailOnlineStatus, MailProtocol, NetworkType, RegistrationDraft, RiskPropagation,
+    RiskStatus, RiskTier, SecretKind, SecretRef, SubjectType, TempAsset, UsageAction, UsageContext,
+    UsageEvent, UsageKind,
 };
 use crate::core::fingerprint;
 use crate::core::risk;
@@ -31,13 +33,16 @@ use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
     CommitRegistrationRequest, CommitRegistrationResponse, DeleteEdgeRequest, DeleteEdgeResponse,
-    DeleteEntityRequest, DeleteEntityResponse, EdgeNeighborhood,
-    EdgeQuery, EntityDetail, EntityQuery, EntitySummary, FieldHistoryQuery, IpcError, IpSnapshotQuery,
-    MailHubSnapshot, MailMessageQuery, OverviewSnapshot, Page, PageRequest, PreflightScoreRequest,
-    RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraftQuery,
-    RestoreEntityRequest, RevealSecretRequest, RevealSecretResponse, RiskBuckets, RiskSummary,
-    RollbackFieldRequest, RollbackFieldResponse, SaveRegistrationDraftRequest, SealSecretRequest,
-    UpsertEdgeRequest, UpsertEntityRequest, UpsertGroupRequest, UsageEventQuery,
+    DeleteEntityRequest, DeleteEntityResponse, DeleteMailChannelRequest, DeleteMailChannelResponse,
+    EdgeNeighborhood, EdgeQuery, EntityDetail, EntityQuery, EntitySummary, FieldHistoryQuery,
+    IpSnapshotQuery, IpcError, MailChannelView, MailHubSnapshot, MailMessageListItem,
+    MailMessageQuery, MailSearchQuery, MarkMailReadRequest, OverviewSnapshot, Page, PageRequest,
+    PreflightScoreRequest, RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest,
+    RegistrationDraftQuery, RestoreEntityRequest, RevealSecretRequest, RevealSecretResponse,
+    RiskBuckets, RiskSummary, RollbackFieldRequest, RollbackFieldResponse,
+    SaveRegistrationDraftRequest, SealSecretRequest, SoftDeleteMailRequest, SoftDeleteMailResponse,
+    UpsertEdgeRequest, UpsertEntityRequest, UpsertGroupRequest, UpsertMailChannelRequest,
+    UsageEventQuery,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +58,8 @@ pub enum RepoError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
     Storage(String),
 }
 
@@ -64,6 +71,9 @@ impl From<RepoError> for IpcError {
             RepoError::ValidationFailed(message) => IpcError::validation_failed(message),
             RepoError::NotFound(message) => IpcError::not_found(message),
             RepoError::Conflict(message) => IpcError::conflict(message),
+            RepoError::Forbidden(message) => {
+                IpcError::new(crate::ipc::IpcErrorCode::Forbidden, message)
+            }
             RepoError::Storage(message) => IpcError::storage(message),
         }
     }
@@ -107,9 +117,9 @@ fn validate_prefixed_id(value: &str, label: &str, max_len: usize) -> RepoResult<
         )));
     }
     let first_ok = bytes[0].is_ascii_alphanumeric();
-    let rest_ok = bytes[1..].iter().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-')
-    });
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b':' | b'-'));
     if !first_ok || !rest_ok {
         return Err(RepoError::InvalidArgument(format!(
             "{label} 必须匹配 ^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
@@ -187,7 +197,9 @@ fn fetch_page<T>(
     let limit = page_limit(page);
     let offset = page_offset(page)?;
     let total: i64 = conn
-        .query_row(count_sql, params_from_iter(filters.iter()), |row| row.get(0))
+        .query_row(count_sql, params_from_iter(filters.iter()), |row| {
+            row.get(0)
+        })
         .map_err(|err| DbError::Query(err.to_string()))?;
     let mut list_params = filters.to_vec();
     list_params.push(SqlValue::Integer((limit + 1) as i64));
@@ -278,8 +290,67 @@ fn ensure_group_row(conn: &Connection, group_id: &str, now: i64) -> RepoResult<(
 // 行映射
 // ---------------------------------------------------------------------------
 
-const ENTITY_COLUMNS: &str = "id, entity_type, display_name, region_code, status, risk_json, tags_json, \
+const ENTITY_COLUMNS: &str =
+    "id, entity_type, display_name, region_code, status, risk_json, tags_json, \
      attributes_json, created_at, updated_at, archived_at";
+
+/// 将 `mail_channels` 单一真源只读投影到 `EmailAttributes.mail_channel`。
+/// 绝不回写 `entities.attributes_json`，也不修改 `entities.updated_at`。
+fn project_mail_channel(
+    conn: &Connection,
+    entity_id: &str,
+    attributes: &mut EntityAttributes,
+) -> rusqlite::Result<()> {
+    let EntityAttributes::Email(email) = attributes else {
+        return Ok(());
+    };
+    let row = conn
+        .query_row(
+            "SELECT protocol, tls_mode, credential_ref_json, proxy_node_id, last_sync_at, sync_status \
+             FROM mail_channels WHERE mailbox_entity_id = ?1;",
+            params![entity_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((protocol, _tls_mode, credential_json, proxy_node_id, last_sync_at, sync_status)) =
+        row
+    else {
+        return Ok(());
+    };
+    let protocol: MailChannelProtocol = serde_json::from_value(Value::String(protocol))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))?;
+    let sync_status: MailChannelSyncStatus = serde_json::from_value(Value::String(sync_status))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))?;
+    let credential_ref: Option<SecretRef> = parse_json_text(credential_json)?;
+    let online_status = match sync_status {
+        MailChannelSyncStatus::Ok => MailOnlineStatus::Online,
+        MailChannelSyncStatus::Error => MailOnlineStatus::Offline,
+        MailChannelSyncStatus::Disabled => MailOnlineStatus::Disabled,
+        MailChannelSyncStatus::Idle | MailChannelSyncStatus::Syncing => MailOnlineStatus::Unknown,
+    };
+    email.mail_channel = Some(MailChannel {
+        protocol: match protocol {
+            MailChannelProtocol::EmlImport => MailProtocol::None,
+            MailChannelProtocol::ImapReadonly | MailChannelProtocol::ProtonBridge => {
+                MailProtocol::Imap
+            }
+        },
+        proxy_node_id,
+        credential_ref,
+        last_sync_at,
+        online_status: Some(online_status),
+    });
+    Ok(())
+}
 
 fn map_entity(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Entity> {
     let id: String = row.get(0)?;
@@ -291,6 +362,8 @@ fn map_entity(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Entity> {
     let tags_json: String = row.get(6)?;
     let attributes_json: String = row.get(7)?;
     let archived_at: Option<i64> = row.get(10)?;
+    let mut attributes: EntityAttributes = parse_json_required(attributes_json)?;
+    project_mail_channel(conn, &id, &mut attributes)?;
     Ok(Entity {
         id: id.clone(),
         entity_type,
@@ -300,7 +373,7 @@ fn map_entity(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Entity> {
         status,
         risk_propagation: parse_json_required(risk_json)?,
         tags: parse_json_required(tags_json)?,
-        attributes: parse_json_required(attributes_json)?,
+        attributes,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
         archived_at,
@@ -335,8 +408,12 @@ fn map_edge(row: &Row<'_>) -> rusqlite::Result<Edge> {
         group_id: row.get(4)?,
         first_seen_at: row.get(5)?,
         last_seen_at: row.get(6)?,
-        metadata: parse_json_text::<EdgeMetadata>(Some(metadata_json))?
-            .filter(|meta| meta.registration_at.is_some() || meta.note.is_some() || meta.weight.is_some() || meta.source.is_some()),
+        metadata: parse_json_text::<EdgeMetadata>(Some(metadata_json))?.filter(|meta| {
+            meta.registration_at.is_some()
+                || meta.note.is_some()
+                || meta.weight.is_some()
+                || meta.source.is_some()
+        }),
         risk_propagation: parse_json_required(risk_json)?,
         created_at: row.get(9)?,
     })
@@ -375,8 +452,12 @@ fn map_entity_summary(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Enti
 }
 
 fn map_mail(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
-    let from_address: Option<String> = row.get(4)?;
-    let from_name: Option<String> = row.get(5)?;
+    map_mail_at(row, 0)
+}
+
+fn map_mail_at(row: &Row<'_>, base: usize) -> rusqlite::Result<MailMessage> {
+    let from_address: Option<String> = row.get(base + 4)?;
+    let from_name: Option<String> = row.get(base + 5)?;
     let from = match from_address {
         None => None,
         Some(address) => Some(MailFrom {
@@ -384,32 +465,36 @@ fn map_mail(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
             name: from_name,
         }),
     };
-    let event_class: MailEventClass = serde_json::from_value(Value::String(row.get(8)?))
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(err)))?;
-    let link_status: MailLinkStatus = serde_json::from_value(Value::String(row.get(16)?))
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(16, Type::Text, Box::new(err)))?;
+    let event_class: MailEventClass = serde_json::from_value(Value::String(row.get(base + 8)?))
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(base + 8, Type::Text, Box::new(err))
+        })?;
+    let link_status: MailLinkStatus = serde_json::from_value(Value::String(row.get(base + 16)?))
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(base + 16, Type::Text, Box::new(err))
+        })?;
     Ok(MailMessage {
-        id: row.get(0)?,
-        mailbox_entity_id: row.get(1)?,
-        remote_uid: row.get(2)?,
-        folder: row.get(3)?,
+        id: row.get(base)?,
+        mailbox_entity_id: row.get(base + 1)?,
+        remote_uid: row.get(base + 2)?,
+        folder: row.get(base + 3)?,
         from,
-        to_addresses: parse_json_required(row.get::<_, String>(6)?)?,
-        subject: row.get(7)?,
-        received_at: row.get(9)?,
+        to_addresses: parse_json_required(row.get::<_, String>(base + 6)?)?,
+        subject: row.get(base + 7)?,
+        received_at: row.get(base + 9)?,
         event_class,
-        extracted_summary: parse_json_text(row.get(10)?)?,
-        verification_code_ref: parse_json_text(row.get(11)?)?,
-        verification_expires_at: row.get(12)?,
-        raw_eml_ref: parse_json_text(row.get(13)?)?,
-        body_text_ref: parse_json_text(row.get(14)?)?,
-        attachments: parse_json_required::<Vec<MailAttachment>>(row.get(15)?)?,
-        linked_platform_ids: parse_json_required(row.get(17)?)?,
+        extracted_summary: parse_json_text(row.get(base + 10)?)?,
+        verification_code_ref: parse_json_text(row.get(base + 11)?)?,
+        verification_expires_at: row.get(base + 12)?,
+        raw_eml_ref: parse_json_text(row.get(base + 13)?)?,
+        body_text_ref: parse_json_text(row.get(base + 14)?)?,
+        attachments: parse_json_required::<Vec<MailAttachment>>(row.get(base + 15)?)?,
+        linked_platform_ids: parse_json_required(row.get(base + 17)?)?,
         link_status,
-        risk_flags: parse_json_required(row.get(18)?)?,
-        is_read: row.get::<_, i64>(19)? != 0,
-        labels: parse_json_required(row.get(20)?)?,
-        created_at: row.get(21)?,
+        risk_flags: parse_json_required(row.get(base + 18)?)?,
+        is_read: row.get::<_, i64>(base + 19)? != 0,
+        labels: parse_json_required(row.get(base + 20)?)?,
+        created_at: row.get(base + 21)?,
     })
 }
 
@@ -542,7 +627,9 @@ fn map_group(row: &Row<'_>) -> rusqlite::Result<Group> {
         id: row.get(0)?,
         name: row.get(1)?,
         cross_group_isolation: row.get::<_, i64>(2)? != 0,
-        sort_order: row.get::<_, Option<i64>>(3)?.map(|value| value.max(0) as u64),
+        sort_order: row
+            .get::<_, Option<i64>>(3)?
+            .map(|value| value.max(0) as u64),
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
     })
@@ -646,7 +733,10 @@ pub fn list_entities(db: &SqlCipherDb, query: &EntityQuery) -> RepoResult<Page<E
 }
 
 fn escape_like(input: &str) -> String {
-    input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 pub fn get_entity(db: &SqlCipherDb, entity_id: &str) -> RepoResult<EntityDetail> {
@@ -744,11 +834,19 @@ pub fn query_edges(db: &SqlCipherDb, query: &EdgeQuery) -> RepoResult<EdgeNeighb
             edges.push(edge);
         }
     }
-    edges.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+    edges.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let limit = page_limit(&query.page);
     let offset = page_offset(&query.page)?;
-    let edges = edges.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+    let edges = edges
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
 
     let mut entities = Vec::with_capacity(visited_nodes.len());
     for node in &visited_nodes {
@@ -802,10 +900,20 @@ pub fn list_mail_messages(
          linked_platform_ids_json, risk_flags_json, is_read, labels_json, created_at \
          FROM mail_messages WHERE {where_sql} ORDER BY received_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_mail)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_mail,
+    )
 }
 
-pub fn list_ip_snapshots(db: &SqlCipherDb, query: &IpSnapshotQuery) -> RepoResult<Page<IpSnapshot>> {
+pub fn list_ip_snapshots(
+    db: &SqlCipherDb,
+    query: &IpSnapshotQuery,
+) -> RepoResult<Page<IpSnapshot>> {
     let mut where_parts = vec!["1 = 1".to_string()];
     let mut filters = Vec::new();
     if let Some(platform_id) = &query.platform_entity_id {
@@ -832,7 +940,14 @@ pub fn list_ip_snapshots(db: &SqlCipherDb, query: &IpSnapshotQuery) -> RepoResul
          bound_registration_draft_ids_json, created_at \
          FROM ip_snapshots WHERE {where_sql} ORDER BY captured_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_ip)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_ip,
+    )
 }
 
 pub fn list_usage_events(
@@ -873,7 +988,14 @@ pub fn list_usage_events(
          occurred_at, session_id, detail \
          FROM usage_events WHERE {where_sql} ORDER BY occurred_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_usage)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_usage,
+    )
 }
 
 pub fn list_field_history(
@@ -889,7 +1011,9 @@ pub fn list_field_history(
     }
     if let Some(field_path) = &query.field_path {
         if field_path.trim().is_empty() {
-            return Err(RepoError::InvalidArgument("field_path 不得为空白".to_string()));
+            return Err(RepoError::InvalidArgument(
+                "field_path 不得为空白".to_string(),
+            ));
         }
         where_parts.push("field_path = ?".to_string());
         filters.push(SqlValue::Text(field_path.clone()));
@@ -901,7 +1025,14 @@ pub fn list_field_history(
          new_value_ref_json, change_source, actor, changed_at, batch_id, restored_from_id, note \
          FROM field_history WHERE {where_sql} ORDER BY changed_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_history)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_history,
+    )
 }
 
 pub fn list_appeal_logs(
@@ -930,7 +1061,14 @@ pub fn list_appeal_logs(
          timeline_json, template_json, sensitive_audit, related_usage_event_ids_json, summary, notes, created_at \
          FROM appeal_logs WHERE {where_sql} ORDER BY opened_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_appeal)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_appeal,
+    )
 }
 
 pub fn list_registration_drafts(
@@ -951,7 +1089,14 @@ pub fn list_registration_drafts(
          created_at, updated_at \
          FROM registration_drafts WHERE {where_sql} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
-    fetch_page(&db.conn(), &count_sql, &list_sql, &filters, &query.page, map_draft)
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        map_draft,
+    )
 }
 
 pub fn get_registration_draft(db: &SqlCipherDb, draft_id: &str) -> RepoResult<RegistrationDraft> {
@@ -1201,7 +1346,10 @@ pub fn seal_secret(cold: &ColdStore, request: &SealSecretRequest) -> RepoResult<
         return Err(RepoError::InvalidArgument("明文不得为空".to_string()));
     }
     let blob = cold
-        .put(request.plaintext.as_bytes(), Some("application/octet-stream"))
+        .put(
+            request.plaintext.as_bytes(),
+            Some("application/octet-stream"),
+        )
         .map_err(RepoError::Storage)?;
     Ok(SecretRef {
         kind: request.kind.clone(),
@@ -1229,10 +1377,24 @@ pub fn reveal_secret(
             request.cold_blob_id
         )));
     }
+    if cold_blob_is_mail_otp(db, &request.cold_blob_id)? {
+        return Err(RepoError::Forbidden(
+            "验证码冷块禁止通过 vault_reveal_secret 明文读取，请使用 OTP 复制通道".to_string(),
+        ));
+    }
     let bytes = Zeroizing::new(
         cold.get(&request.cold_blob_id)
             .map_err(RepoError::Storage)?,
     );
+    if cold
+        .open_salted_otp_value(&request.cold_blob_id)
+        .map_err(RepoError::Storage)?
+        .is_some()
+    {
+        return Err(RepoError::Forbidden(
+            "检测到加盐验证码结构：禁止明文 reveal".to_string(),
+        ));
+    }
     let plaintext = std::str::from_utf8(bytes.as_slice())
         .map(str::to_owned)
         .map_err(|_| RepoError::ValidationFailed("冷块明文不是合法 UTF-8 文本".to_string()))?;
@@ -1240,6 +1402,20 @@ pub fn reveal_secret(
         cold_blob_id: request.cold_blob_id.clone(),
         plaintext,
     })
+}
+
+/// 判断冷块是否被 `mail_messages.verification_code_ref_json` 引用。
+pub fn cold_blob_is_mail_otp(db: &SqlCipherDb, cold_blob_id: &str) -> RepoResult<bool> {
+    let exists: i64 = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail_messages \
+             WHERE json_extract(verification_code_ref_json, '$.cold_blob_id') = ?1);",
+            params![cold_blob_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    Ok(exists != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,8 +1478,10 @@ fn is_sensitive_attribute(key: &str) -> bool {
 fn value_has_secret_pointer(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, child)| {
-            matches!(key.as_str(), "cold_blob_id" | "blob_id" | "answer_ref" | "scan_ref")
-                || value_has_secret_pointer(child)
+            matches!(
+                key.as_str(),
+                "cold_blob_id" | "blob_id" | "answer_ref" | "scan_ref"
+            ) || value_has_secret_pointer(child)
         }),
         Value::Array(items) => items.iter().any(value_has_secret_pointer),
         _ => false,
@@ -1357,9 +1535,9 @@ pub(crate) fn validate_cold_blob_exists(
     blob_id: &str,
     label: &str,
 ) -> RepoResult<()> {
-    cold.stat(blob_id).map(|_| ()).map_err(|_| {
-        RepoError::NotFound(format!("{label} 指向的冷块不存在或校验失败: {blob_id}"))
-    })
+    cold.stat(blob_id)
+        .map(|_| ())
+        .map_err(|_| RepoError::NotFound(format!("{label} 指向的冷块不存在或校验失败: {blob_id}")))
 }
 
 /// 递归校验任意 JSON 值内所有 `SecretRef` / `ColdBlobRef` 的冷块存在性。
@@ -1480,7 +1658,11 @@ fn upsert_entity_row(conn: &Connection, entity: &Entity) -> RepoResult<()> {
     Ok(())
 }
 
-fn replace_entity_groups(conn: &Connection, entity_id: &str, group_ids: &[String]) -> RepoResult<()> {
+fn replace_entity_groups(
+    conn: &Connection,
+    entity_id: &str,
+    group_ids: &[String],
+) -> RepoResult<()> {
     conn.execute(
         "DELETE FROM entity_groups WHERE entity_id = ?1;",
         params![entity_id],
@@ -1514,7 +1696,11 @@ fn insert_edge_row(conn: &Connection, edge: &Edge) -> RepoResult<()> {
             edge.group_id,
             edge.first_seen_at,
             edge.last_seen_at,
-            edge.metadata.as_ref().map(to_json).transpose()?.unwrap_or_else(|| "{}".to_string()),
+            edge.metadata
+                .as_ref()
+                .map(to_json)
+                .transpose()?
+                .unwrap_or_else(|| "{}".to_string()),
             to_json(&edge.risk_propagation)?,
             edge.created_at,
         ],
@@ -1657,10 +1843,10 @@ fn history_for_entity_update(
         );
     }
 
-    let old_attrs = serde_json::to_value(&old.attributes)
-        .map_err(|err| RepoError::Storage(err.to_string()))?;
-    let new_attrs = serde_json::to_value(&new.attributes)
-        .map_err(|err| RepoError::Storage(err.to_string()))?;
+    let old_attrs =
+        serde_json::to_value(&old.attributes).map_err(|err| RepoError::Storage(err.to_string()))?;
+    let new_attrs =
+        serde_json::to_value(&new.attributes).map_err(|err| RepoError::Storage(err.to_string()))?;
     let empty = serde_json::Map::new();
     let old_map = old_attrs.as_object().unwrap_or(&empty);
     let new_map = new_attrs.as_object().unwrap_or(&empty);
@@ -1720,7 +1906,9 @@ pub fn upsert_entity(
 ) -> RepoResult<Entity> {
     let display_name = request.display_name.trim();
     if display_name.is_empty() {
-        return Err(RepoError::InvalidArgument("display_name 不得为空".to_string()));
+        return Err(RepoError::InvalidArgument(
+            "display_name 不得为空".to_string(),
+        ));
     }
     if display_name.chars().count() > 256 {
         return Err(RepoError::InvalidArgument(
@@ -1732,7 +1920,9 @@ pub fn upsert_entity(
     }
     let mut tags = request.tags.clone();
     let mut seen_tags = BTreeSet::new();
-    tags.retain(|tag| !tag.is_empty() && tag.chars().count() <= 64 && seen_tags.insert(tag.clone()));
+    tags.retain(|tag| {
+        !tag.is_empty() && tag.chars().count() <= 64 && seen_tags.insert(tag.clone())
+    });
     let now = now_millis();
     let id = match &request.id {
         Some(id) => {
@@ -1742,11 +1932,25 @@ pub fn upsert_entity(
         None => new_id("ent")?,
     };
     let mut attributes = request.attributes.clone();
+    if matches!(
+        &attributes,
+        EntityAttributes::Email(EmailAttributes {
+            mail_channel: Some(_),
+            ..
+        })
+    ) {
+        return Err(RepoError::ValidationFailed(
+            "邮箱通道配置禁止通过实体改写，请使用邮箱通道接口".to_string(),
+        ));
+    }
     fill_address_fingerprint(&mut attributes);
     validate_entity_attributes(cold, &attributes)?;
     let entity_type = attributes.entity_type();
     let mut group_ids = request.group_ids.clone();
-    let change_source = request.change_source.clone().unwrap_or(ChangeSource::ManualEdit);
+    let change_source = request
+        .change_source
+        .clone()
+        .unwrap_or(ChangeSource::ManualEdit);
     let note = request.note.clone();
 
     let tx = begin(db)?;
@@ -1754,6 +1958,13 @@ pub fn upsert_entity(
     validate_card_billing(&tx, &attributes)?;
 
     let old = load_entity_by_id(&tx, &id)?;
+    let old = old.map(|mut entity| {
+        // `mail_channels` 是只读投影，不得进入实体历史的差异比较。
+        if let EntityAttributes::Email(email) = &mut entity.attributes {
+            email.mail_channel = None;
+        }
+        entity
+    });
     if let Some(old_entity) = &old {
         if old_entity.entity_type != entity_type {
             return Err(RepoError::Conflict(
@@ -1768,7 +1979,9 @@ pub fn upsert_entity(
     });
     let created_at = old.as_ref().map(|entity| entity.created_at).unwrap_or(now);
     let archived_at = if status == RiskStatus::Archived {
-        old.as_ref().and_then(|entity| entity.archived_at).or(Some(now))
+        old.as_ref()
+            .and_then(|entity| entity.archived_at)
+            .or(Some(now))
     } else {
         None
     };
@@ -1776,7 +1989,10 @@ pub fn upsert_entity(
         id: id.clone(),
         entity_type,
         display_name: display_name.to_string(),
-        region_code: request.region_code.clone().map(|value| value.to_uppercase()),
+        region_code: request
+            .region_code
+            .clone()
+            .map(|value| value.to_uppercase()),
         group_ids: group_ids.clone(),
         status,
         risk_propagation: old
@@ -1793,14 +2009,8 @@ pub fn upsert_entity(
     upsert_entity_row(&tx, &entity)?;
     replace_entity_groups(&tx, &id, &group_ids)?;
     if let Some(old_entity) = &old {
-        for entry in history_for_entity_update(
-            old_entity,
-            &entity,
-            cold,
-            change_source,
-            note,
-            now,
-        )? {
+        for entry in history_for_entity_update(old_entity, &entity, cold, change_source, note, now)?
+        {
             insert_history_row(&tx, &entry)?;
         }
     }
@@ -1810,7 +2020,10 @@ pub fn upsert_entity(
         .ok_or_else(|| RepoError::Storage("实体写入后回读失败".to_string()))
 }
 
-pub fn delete_entity(db: &SqlCipherDb, request: &DeleteEntityRequest) -> RepoResult<DeleteEntityResponse> {
+pub fn delete_entity(
+    db: &SqlCipherDb,
+    request: &DeleteEntityRequest,
+) -> RepoResult<DeleteEntityResponse> {
     validate_entity_id(&request.entity_id)?;
     let tx = begin(db)?;
     let entity = load_entity_by_id(&tx, &request.entity_id)?
@@ -1877,7 +2090,9 @@ pub fn restore_entity(db: &SqlCipherDb, request: &RestoreEntityRequest) -> RepoR
     let entity = load_entity_by_id(&tx, &request.entity_id)?
         .ok_or_else(|| RepoError::NotFound(format!("实体不存在: {}", request.entity_id)))?;
     if entity.status != RiskStatus::Archived {
-        return Err(RepoError::Conflict("仅回收站中的归档实体可还原".to_string()));
+        return Err(RepoError::Conflict(
+            "仅回收站中的归档实体可还原".to_string(),
+        ));
     }
     let archived_at = entity
         .archived_at
@@ -1951,14 +2166,20 @@ pub fn upsert_edge(db: &SqlCipherDb, request: &UpsertEdgeRequest) -> RepoResult<
     Ok(edge)
 }
 
-pub fn delete_edge(db: &SqlCipherDb, request: &DeleteEdgeRequest) -> RepoResult<DeleteEdgeResponse> {
+pub fn delete_edge(
+    db: &SqlCipherDb,
+    request: &DeleteEdgeRequest,
+) -> RepoResult<DeleteEdgeResponse> {
     validate_entity_id(&request.edge_id)?;
     let tx = begin(db)?;
     let changed = tx
         .execute("DELETE FROM edges WHERE id = ?1;", params![request.edge_id])
         .map_err(|err| DbError::Exec(err.to_string()))?;
     if changed == 0 {
-        return Err(RepoError::NotFound(format!("边不存在: {}", request.edge_id)));
+        return Err(RepoError::NotFound(format!(
+            "边不存在: {}",
+            request.edge_id
+        )));
     }
     commit(tx)?;
     Ok(DeleteEdgeResponse {
@@ -1967,7 +2188,10 @@ pub fn delete_edge(db: &SqlCipherDb, request: &DeleteEdgeRequest) -> RepoResult<
     })
 }
 
-pub fn rebind_edge(db: &SqlCipherDb, request: &RebindEdgeRequest) -> RepoResult<RebindEdgeResponse> {
+pub fn rebind_edge(
+    db: &SqlCipherDb,
+    request: &RebindEdgeRequest,
+) -> RepoResult<RebindEdgeResponse> {
     validate_entity_id(&request.edge_id)?;
     let now = now_millis();
     let tx = begin(db)?;
@@ -2040,7 +2264,10 @@ pub fn rebind_edge(db: &SqlCipherDb, request: &RebindEdgeRequest) -> RepoResult<
 // 字段回滚
 // ---------------------------------------------------------------------------
 
-pub fn rollback_field(db: &SqlCipherDb, request: &RollbackFieldRequest) -> RepoResult<RollbackFieldResponse> {
+pub fn rollback_field(
+    db: &SqlCipherDb,
+    request: &RollbackFieldRequest,
+) -> RepoResult<RollbackFieldResponse> {
     validate_entity_id(&request.history_id)?;
     let now = now_millis();
     let tx = begin(db)?;
@@ -2131,7 +2358,10 @@ fn apply_rollback(entity: &mut Entity, entry: &FieldHistoryEntry) -> RepoResult<
                 let secret_ref = SecretRef {
                     kind: kind_for_field(field_path),
                     cold_blob_id: old_ref.blob_id.clone(),
-                    hint: entry.old_value_masked.clone().filter(|v| v != SENSITIVE_MASK),
+                    hint: entry
+                        .old_value_masked
+                        .clone()
+                        .filter(|v| v != SENSITIVE_MASK),
                 };
                 let value = serde_json::to_value(&secret_ref)
                     .map_err(|err| RepoError::Storage(err.to_string()))?;
@@ -2141,7 +2371,8 @@ fn apply_rollback(entity: &mut Entity, entry: &FieldHistoryEntry) -> RepoResult<
                     map.insert(key.to_string(), value);
                 }
             } else if let Some(masked) = &entry.old_value_masked {
-                let value = serde_json::from_str::<Value>(masked).unwrap_or(Value::String(masked.clone()));
+                let value =
+                    serde_json::from_str::<Value>(masked).unwrap_or(Value::String(masked.clone()));
                 map.insert(key.to_string(), value);
             } else {
                 map.remove(key);
@@ -2694,7 +2925,10 @@ fn enforce_registration_risk(
             target_platform_name: draft.target_platform_name.clone(),
             group_id: request.group_id.clone(),
             candidate_entity_ids: candidate_ids,
-            cidr: request.ip_snapshot.as_ref().map(|snapshot| snapshot.cidr.clone()),
+            cidr: request
+                .ip_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.cidr.clone()),
             address_fingerprint,
         },
     )
@@ -2786,7 +3020,11 @@ pub fn commit_registration(
         .iter()
         .find(|field| field.key.eq_ignore_ascii_case("password_hint"))
         .and_then(|field| field.value_masked.clone())
-        .or_else(|| password_ref.as_ref().and_then(|reference| reference.hint.clone()));
+        .or_else(|| {
+            password_ref
+                .as_ref()
+                .and_then(|reference| reference.hint.clone())
+        });
     for reference in [&password_ref, &totp_secret_ref, &backup_codes_ref]
         .into_iter()
         .flatten()
@@ -2863,9 +3101,8 @@ pub fn commit_registration(
                     .and_then(|entity| address_snapshot_from_entity(entity, now)),
                 None => None,
             };
-            let registration_postal_code = snapshot_data
-                .as_ref()
-                .map(|data| data.postal_code.clone());
+            let registration_postal_code =
+                snapshot_data.as_ref().map(|data| data.postal_code.clone());
             let platform_attributes = crate::core::entities::PlatformAccountAttributes {
                 platform_name: draft.target_platform_name.clone(),
                 service_type: crate::core::entities::ServiceType::SocialCustom,
@@ -2885,18 +3122,20 @@ pub fn commit_registration(
                     &draft.checklist.identity,
                     crate::core::entities::AssetType::Identity,
                 ),
-                registration_address_snapshot: snapshot_data.map(|data| crate::core::entities::AddressSnapshot {
-                    address_id: data.address_id,
-                    country_code: data.country_code,
-                    region_code: data.region_code,
-                    admin_area: data.admin_area,
-                    city: data.city,
-                    line1: data.line1,
-                    line2: data.line2,
-                    postal_code: data.postal_code,
-                    fingerprint: data.fingerprint,
-                    fingerprint_algo: data.fingerprint_algo,
-                    captured_at: data.captured_at,
+                registration_address_snapshot: snapshot_data.map(|data| {
+                    crate::core::entities::AddressSnapshot {
+                        address_id: data.address_id,
+                        country_code: data.country_code,
+                        region_code: data.region_code,
+                        admin_area: data.admin_area,
+                        city: data.city,
+                        line1: data.line1,
+                        line2: data.line2,
+                        postal_code: data.postal_code,
+                        fingerprint: data.fingerprint,
+                        fingerprint_algo: data.fingerprint_algo,
+                        captured_at: data.captured_at,
+                    }
                 }),
                 registration_postal_code,
                 registration_ip_snapshot_id: request.ip_snapshot.as_ref().map(|ip| ip.id.clone()),
@@ -3045,9 +3284,7 @@ pub fn commit_registration(
             snapshot.bound_platform_ids.push(platform_entity.id.clone());
         }
         if !snapshot.bound_registration_draft_ids.contains(&draft.id) {
-            snapshot
-                .bound_registration_draft_ids
-                .push(draft.id.clone());
+            snapshot.bound_registration_draft_ids.push(draft.id.clone());
         }
         insert_ip_snapshot_row(&tx, &snapshot)?;
     }
@@ -3066,7 +3303,10 @@ pub fn commit_registration(
     })
 }
 
-fn get_registration_draft_in_conn(conn: &Connection, draft_id: &str) -> RepoResult<RegistrationDraft> {
+fn get_registration_draft_in_conn(
+    conn: &Connection,
+    draft_id: &str,
+) -> RepoResult<RegistrationDraft> {
     conn.query_row(
         "SELECT id, title, target_platform_name, platform_entity_id, status, checklist_json, form_mode, \
          fields_json, password_policy_json, temp_assets_json, receipt_json, promoted_entity_id, risk_tier, \
@@ -3145,6 +3385,1029 @@ pub fn record_usage_event(
     .map_err(|err| DbError::Exec(err.to_string()))?;
     commit(tx)?;
     Ok(event)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A：邮箱通道单一真源 + 邮件检索 / OTP / 发现
+// ---------------------------------------------------------------------------
+
+const MAIL_CHANNEL_COLUMNS: &str = "id, mailbox_entity_id, protocol, host, port, tls_mode, \
+     username, credential_ref_json, proxy_node_id, folder, uidvalidity, last_uid, sync_status, \
+     last_sync_at, last_error, cache_days, channel_version, created_at, updated_at";
+
+const MAIL_MESSAGE_COLUMNS: &str = "id, mailbox_entity_id, remote_uid, folder, from_address, \
+     from_name, to_addresses_json, subject, event_class, received_at, extracted_summary_json, \
+     verification_code_ref_json, verification_expires_at, raw_eml_ref_json, body_text_ref_json, \
+     attachments_json, link_status, linked_platform_ids_json, risk_flags_json, is_read, \
+     labels_json, created_at";
+
+fn map_mail_channel(row: &Row<'_>) -> rusqlite::Result<MailChannelRecord> {
+    let protocol: MailChannelProtocol = serde_json::from_value(Value::String(row.get(2)?))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(err)))?;
+    let tls_mode: MailChannelTlsMode = serde_json::from_value(Value::String(row.get(5)?))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(err)))?;
+    let sync_status: MailChannelSyncStatus = serde_json::from_value(Value::String(row.get(12)?))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(12, Type::Text, Box::new(err)))?;
+    Ok(MailChannelRecord {
+        id: row.get(0)?,
+        mailbox_entity_id: row.get(1)?,
+        protocol,
+        host: row.get(3)?,
+        port: row.get(4)?,
+        tls_mode,
+        username: row.get(6)?,
+        credential_ref: parse_json_text(row.get(7)?)?,
+        proxy_node_id: row.get(8)?,
+        folder: row.get(9)?,
+        uidvalidity: row
+            .get::<_, Option<i64>>(10)?
+            .map(|value| value.max(0) as u64),
+        last_uid: row.get::<_, i64>(11)?.max(0) as u64,
+        sync_status,
+        last_sync_at: row.get(13)?,
+        last_error: row.get(14)?,
+        cache_days: row.get::<_, i64>(15)?.clamp(0, u16::MAX as i64) as u16,
+        channel_version: row.get::<_, i64>(16)?.max(1) as u64,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+fn email_attributes_for(conn: &Connection, entity_id: &str) -> RepoResult<EmailAttributes> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT attributes_json FROM entities WHERE id = ?1 AND entity_type = 'email';",
+            params![entity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let raw = raw.ok_or_else(|| RepoError::NotFound(format!("邮箱实体不存在: {entity_id}")))?;
+    let attributes: EntityAttributes = serde_json::from_str(&raw)
+        .map_err(|err| RepoError::Storage(format!("邮箱实体属性损坏: {err}")))?;
+    match attributes {
+        EntityAttributes::Email(email) => Ok(email),
+        _ => Err(RepoError::NotFound(format!("邮箱实体不存在: {entity_id}"))),
+    }
+}
+
+fn proxy_node_name(conn: &Connection, proxy_id: &str) -> RepoResult<Option<String>> {
+    conn.query_row(
+        "SELECT display_name FROM entities WHERE id = ?1 AND entity_type = 'proxy_node';",
+        params![proxy_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))
+}
+
+fn bound_account_count(conn: &Connection, mailbox_entity_id: &str) -> RepoResult<u64> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT x.id) FROM edges e \
+             JOIN entities x ON x.id = CASE WHEN e.from_entity_id = ?1 THEN e.to_entity_id ELSE e.from_entity_id END \
+             WHERE (e.from_entity_id = ?1 OR e.to_entity_id = ?1) \
+               AND x.entity_type IN ('platform_account', 'cloud_account');",
+            params![mailbox_entity_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    Ok(count.max(0) as u64)
+}
+
+fn build_mail_channel_view(
+    conn: &Connection,
+    record: MailChannelRecord,
+) -> RepoResult<MailChannelView> {
+    let mailbox = email_attributes_for(conn, &record.mailbox_entity_id)?;
+    let proxy_name = match record.proxy_node_id.as_deref() {
+        Some(proxy_id) => proxy_node_name(conn, proxy_id)?,
+        None => None,
+    };
+    let proxy_missing_warning = matches!(record.protocol, MailChannelProtocol::ImapReadonly)
+        && (record.proxy_node_id.is_none() || proxy_name.is_none());
+    Ok(MailChannelView {
+        mailbox_group_ids: group_ids_for(conn, &record.mailbox_entity_id)
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?,
+        mailbox_address: mailbox.address,
+        proxy_name,
+        proxy_missing_warning,
+        bound_account_count: bound_account_count(conn, &record.mailbox_entity_id)?,
+        channel: record,
+    })
+}
+
+fn load_mail_channel_by_id(
+    conn: &Connection,
+    channel_id: &str,
+) -> RepoResult<Option<MailChannelRecord>> {
+    conn.query_row(
+        &format!("SELECT {MAIL_CHANNEL_COLUMNS} FROM mail_channels WHERE id = ?1;"),
+        params![channel_id],
+        map_mail_channel,
+    )
+    .optional()
+    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))
+}
+
+pub fn list_mail_channels(db: &SqlCipherDb) -> RepoResult<Vec<MailChannelView>> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {MAIL_CHANNEL_COLUMNS} FROM mail_channels ORDER BY updated_at DESC, id ASC;"
+        ))
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let records = stmt
+        .query_map([], map_mail_channel)
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let mut views = Vec::new();
+    for record in records {
+        views.push(build_mail_channel_view(
+            conn,
+            record.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?,
+        )?);
+    }
+    Ok(views)
+}
+
+pub fn get_mail_channel(db: &SqlCipherDb, channel_id: &str) -> RepoResult<MailChannelView> {
+    validate_prefixed_id(channel_id, "channel_id", 128)?;
+    let conn = db.conn();
+    let record = load_mail_channel_by_id(conn, channel_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("邮箱通道不存在: {channel_id}")))?;
+    build_mail_channel_view(conn, record)
+}
+
+pub fn upsert_mail_channel(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &UpsertMailChannelRequest,
+) -> RepoResult<MailChannelView> {
+    if request.mailbox_entity_id.trim().is_empty() {
+        return Err(RepoError::InvalidArgument(
+            "mailbox_entity_id 不得为空".to_string(),
+        ));
+    }
+    let mailbox = email_attributes_for(db.conn(), &request.mailbox_entity_id)?;
+    let existing = match &request.id {
+        Some(id) => {
+            validate_prefixed_id(id, "mail_channels.id", 128)?;
+            load_mail_channel_by_id(db.conn(), id)?
+        }
+        None => None,
+    };
+    if let (Some(expected), Some(existing)) = (request.expected_channel_version, &existing) {
+        if expected != existing.channel_version {
+            return Err(RepoError::Conflict(format!(
+                "邮箱通道版本已变化（期望 {}，实际 {}），请刷新后重试",
+                expected, existing.channel_version
+            )));
+        }
+    }
+
+    let protocol = request.protocol;
+    let mut host = request
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let mut port = request.port.unwrap_or(match protocol {
+        MailChannelProtocol::ImapReadonly => 993,
+        MailChannelProtocol::ProtonBridge => 1143,
+        MailChannelProtocol::EmlImport => 0,
+    });
+    let mut tls_mode = request.tls_mode;
+    let mut proxy_node_id = request.proxy_node_id.clone();
+    let mut username = request
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    match protocol {
+        MailChannelProtocol::ImapReadonly => {
+            if host.is_none() {
+                return Err(RepoError::ValidationFailed(
+                    "imap_readonly 通道必须配置 host".to_string(),
+                ));
+            }
+            if port == 0 {
+                port = 993;
+            }
+            if matches!(tls_mode, MailChannelTlsMode::None) {
+                return Err(RepoError::ValidationFailed(
+                    "imap_readonly 禁止 tls_mode=none".to_string(),
+                ));
+            }
+            let proxy_id = proxy_node_id.as_deref().ok_or_else(|| {
+                RepoError::ValidationFailed(
+                    "imap_readonly 必须绑定代理节点 proxy_node_id".to_string(),
+                )
+            })?;
+            if proxy_node_name(db.conn(), proxy_id)?.is_none() {
+                return Err(RepoError::ValidationFailed(format!(
+                    "代理节点不存在: {proxy_id}"
+                )));
+            }
+            if username.is_none() {
+                return Err(RepoError::ValidationFailed(
+                    "imap_readonly 必须配置 username".to_string(),
+                ));
+            }
+        }
+        MailChannelProtocol::ProtonBridge => {
+            let raw_host = host.clone().unwrap_or_default();
+            let normalized = if raw_host.eq_ignore_ascii_case("localhost") {
+                "127.0.0.1".to_string()
+            } else {
+                raw_host
+            };
+            if normalized != "127.0.0.1" && normalized != "::1" {
+                return Err(RepoError::ValidationFailed(
+                    "proton_bridge 仅允许连接 127.0.0.1 / ::1 / localhost".to_string(),
+                ));
+            }
+            host = Some(normalized);
+            if port == 0 {
+                port = 1143;
+            }
+            if username.is_none() {
+                return Err(RepoError::ValidationFailed(
+                    "proton_bridge 必须配置 username".to_string(),
+                ));
+            }
+            if let Some(proxy_id) = proxy_node_id.as_deref() {
+                if proxy_node_name(db.conn(), proxy_id)?.is_none() {
+                    return Err(RepoError::ValidationFailed(format!(
+                        "代理节点不存在: {proxy_id}"
+                    )));
+                }
+            }
+        }
+        MailChannelProtocol::EmlImport => {
+            host = None;
+            port = 0;
+            tls_mode = MailChannelTlsMode::None;
+            proxy_node_id = None;
+            username = None;
+        }
+    }
+    if port == 0 && protocol != MailChannelProtocol::EmlImport {
+        return Err(RepoError::InvalidArgument("端口不得为 0".to_string()));
+    }
+    let folder = request
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("INBOX")
+        .to_string();
+    if folder.chars().count() > 256 {
+        return Err(RepoError::InvalidArgument("folder 过长".to_string()));
+    }
+    let cache_days = request.cache_days.unwrap_or(30);
+    if !matches!(cache_days, 0 | 30 | 90) {
+        return Err(RepoError::InvalidArgument(
+            "cache_days 仅允许 0 / 30 / 90".to_string(),
+        ));
+    }
+
+    let mut credential_ref = match &request.credential_ref {
+        Some(reference) => {
+            if cold.stat(&reference.cold_blob_id).is_err() {
+                return Err(RepoError::NotFound(format!(
+                    "凭据冷块不存在: {}",
+                    reference.cold_blob_id
+                )));
+            }
+            Some(reference.clone())
+        }
+        None => existing
+            .as_ref()
+            .and_then(|record| record.credential_ref.clone()),
+    };
+    if let Some(secret) = request.secret_plaintext.as_deref() {
+        if secret.trim().is_empty() {
+            return Err(RepoError::ValidationFailed(
+                "secret_plaintext 不得为空白".to_string(),
+            ));
+        }
+        let blob = cold
+            .put(secret.as_bytes(), Some("application/octet-stream"))
+            .map_err(RepoError::Storage)?;
+        credential_ref = Some(SecretRef {
+            kind: SecretKind::Password,
+            cold_blob_id: blob.blob_id,
+            hint: Some("邮箱凭据".to_string()),
+        });
+    }
+    if protocol != MailChannelProtocol::EmlImport && credential_ref.is_none() {
+        return Err(RepoError::ValidationFailed(
+            "在线邮箱通道必须提供 secret_plaintext 或 credential_ref".to_string(),
+        ));
+    }
+
+    let now = now_millis();
+    let id = request
+        .id
+        .clone()
+        .unwrap_or_else(|| new_id("mch").unwrap_or_default());
+    if id.is_empty() {
+        return Err(RepoError::Storage("生成通道 ID 失败".to_string()));
+    }
+    let port_value = if protocol == MailChannelProtocol::EmlImport {
+        None
+    } else {
+        Some(port)
+    };
+    let credential_json = match &credential_ref {
+        Some(reference) => Some(
+            serde_json::to_string(reference).map_err(|err| RepoError::Storage(err.to_string()))?,
+        ),
+        None => None,
+    };
+    let created_at = existing
+        .as_ref()
+        .map(|record| record.created_at)
+        .unwrap_or(now);
+    let channel_version = existing
+        .as_ref()
+        .map(|record| record.channel_version.saturating_add(1))
+        .unwrap_or(1);
+    let (uidvalidity, last_uid, sync_status, last_sync_at, last_error): (
+        Option<u64>,
+        u64,
+        MailChannelSyncStatus,
+        Option<i64>,
+        Option<String>,
+    ) = match &existing {
+        Some(record) => (
+            record.uidvalidity,
+            record.last_uid,
+            record.sync_status,
+            record.last_sync_at,
+            None,
+        ),
+        None => (None, 0, MailChannelSyncStatus::Idle, None, None),
+    };
+
+    let tx = begin(db)?;
+    match &existing {
+        Some(_) => {
+            tx.execute(
+                "UPDATE mail_channels SET protocol = ?1, host = ?2, port = ?3, tls_mode = ?4, \
+                 username = ?5, credential_ref_json = ?6, proxy_node_id = ?7, folder = ?8, \
+                 cache_days = ?9, channel_version = ?10, sync_status = ?11, last_error = NULL, \
+                 updated_at = ?12 WHERE id = ?13;",
+                params![
+                    enum_key(&protocol)?,
+                    host,
+                    port_value,
+                    enum_key(&tls_mode)?,
+                    username,
+                    credential_json,
+                    proxy_node_id,
+                    folder,
+                    cache_days,
+                    channel_version as i64,
+                    enum_key(&sync_status)?,
+                    now,
+                    id,
+                ],
+            )
+            .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, host, port, tls_mode, \
+                 username, credential_ref_json, proxy_node_id, folder, uidvalidity, last_uid, \
+                 sync_status, last_sync_at, last_error, cache_days, channel_version, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19);",
+                params![
+                    id,
+                    request.mailbox_entity_id,
+                    enum_key(&protocol)?,
+                    host,
+                    port_value,
+                    enum_key(&tls_mode)?,
+                    username,
+                    credential_json,
+                    proxy_node_id,
+                    folder,
+                    uidvalidity.map(|value| value as i64),
+                    last_uid as i64,
+                    enum_key(&sync_status)?,
+                    last_sync_at,
+                    last_error,
+                    cache_days,
+                    channel_version as i64,
+                    created_at,
+                    now,
+                ],
+            )
+            .map_err(|err| {
+                let message = err.to_string();
+                if message.contains("UNIQUE") {
+                    RepoError::Conflict("该邮箱已绑定其他通道".to_string())
+                } else {
+                    RepoError::Db(DbError::Exec(message))
+                }
+            })?;
+        }
+    }
+    commit(tx)?;
+    let record = load_mail_channel_by_id(db.conn(), &id)?
+        .ok_or_else(|| RepoError::Storage("通道写入后回读失败".to_string()))?;
+    let _ = mailbox; // 邮箱地址已在视图构建阶段重新读取，保持单一真源。
+    build_mail_channel_view(db.conn(), record)
+}
+
+pub fn delete_mail_channel(
+    db: &SqlCipherDb,
+    request: &DeleteMailChannelRequest,
+) -> RepoResult<DeleteMailChannelResponse> {
+    validate_prefixed_id(&request.channel_id, "channel_id", 128)?;
+    let record = load_mail_channel_by_id(db.conn(), &request.channel_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("邮箱通道不存在: {}", request.channel_id)))?;
+    if let Some(expected) = request.expected_channel_version {
+        if expected != record.channel_version {
+            return Err(RepoError::Conflict(
+                "邮箱通道版本已变化，请刷新后重试".to_string(),
+            ));
+        }
+    }
+    let changes = db
+        .conn()
+        .execute(
+            "DELETE FROM mail_channels WHERE id = ?1;",
+            params![request.channel_id],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    Ok(DeleteMailChannelResponse {
+        deleted: changes > 0,
+        channel_id: request.channel_id.clone(),
+    })
+}
+
+fn mail_message_columns_with_prefix(prefix: &str) -> String {
+    MAIL_MESSAGE_COLUMNS
+        .split(',')
+        .map(|column| format!("{prefix}{}", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn load_mail_message_row(
+    conn: &Connection,
+    message_id: &str,
+) -> RepoResult<
+    Option<(
+        MailMessage,
+        Option<String>,
+        u32,
+        Option<i64>,
+        Option<ColdBlobRef>,
+    )>,
+> {
+    conn.query_row(
+        &format!(
+            "SELECT {}, channel_id, blocked_resource_count, deleted_at, sanitized_html_ref_json \
+             FROM mail_messages WHERE id = ?1;",
+            mail_message_columns_with_prefix("")
+        ),
+        params![message_id],
+        |row| {
+            let message = map_mail_at(row, 0)?;
+            Ok((
+                message,
+                row.get(22)?,
+                row.get::<_, i64>(23)?.max(0) as u32,
+                row.get(24)?,
+                parse_json_text(row.get(25)?)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))
+}
+
+pub fn get_mail_message(db: &SqlCipherDb, message_id: &str) -> RepoResult<MailMessage> {
+    validate_prefixed_id(message_id, "message_id", 128)?;
+    load_mail_message_row(db.conn(), message_id)?
+        .map(|(message, _, _, _, _)| message)
+        .ok_or_else(|| RepoError::NotFound(format!("邮件不存在: {message_id}")))
+}
+
+pub struct StoredMailMessage {
+    pub message: MailMessage,
+    pub blocked_resource_count: u32,
+    pub deleted_at: Option<i64>,
+    pub sanitized_html_ref: Option<ColdBlobRef>,
+}
+
+pub fn get_mail_message_stored(
+    db: &SqlCipherDb,
+    message_id: &str,
+) -> RepoResult<StoredMailMessage> {
+    validate_prefixed_id(message_id, "message_id", 128)?;
+    let (message, _channel_id, blocked_resource_count, deleted_at, sanitized_html_ref) =
+        load_mail_message_row(db.conn(), message_id)?
+            .ok_or_else(|| RepoError::NotFound(format!("邮件不存在: {message_id}")))?;
+    Ok(StoredMailMessage {
+        message,
+        blocked_resource_count,
+        deleted_at,
+        sanitized_html_ref,
+    })
+}
+
+pub fn mark_mail_read(db: &SqlCipherDb, request: &MarkMailReadRequest) -> RepoResult<MailMessage> {
+    validate_prefixed_id(&request.message_id, "message_id", 128)?;
+    let changes = db
+        .conn()
+        .execute(
+            "UPDATE mail_messages SET is_read = ?1 WHERE id = ?2 AND deleted_at IS NULL;",
+            params![if request.is_read { 1 } else { 0 }, request.message_id],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    if changes == 0 {
+        return Err(RepoError::NotFound(format!(
+            "邮件不存在或已删除: {}",
+            request.message_id
+        )));
+    }
+    get_mail_message(db, &request.message_id)
+}
+
+pub fn soft_delete_mail(
+    db: &SqlCipherDb,
+    request: &SoftDeleteMailRequest,
+) -> RepoResult<SoftDeleteMailResponse> {
+    validate_prefixed_id(&request.message_id, "message_id", 128)?;
+    let deleted_at = if request.deleted {
+        Some(now_millis())
+    } else {
+        None
+    };
+    let changes = db
+        .conn()
+        .execute(
+            "UPDATE mail_messages SET deleted_at = ?1 WHERE id = ?2;",
+            params![deleted_at, request.message_id],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    if changes == 0 {
+        return Err(RepoError::NotFound(format!(
+            "邮件不存在: {}",
+            request.message_id
+        )));
+    }
+    Ok(SoftDeleteMailResponse {
+        message_id: request.message_id.clone(),
+        deleted_at,
+    })
+}
+
+fn map_mail_list_item(row: &Row<'_>, now: i64) -> rusqlite::Result<MailMessageListItem> {
+    let message = map_mail_at(row, 0)?;
+    let otp_active = message.verification_code_ref.is_some()
+        && message
+            .verification_expires_at
+            .map(|expires| expires > now)
+            .unwrap_or(false);
+    Ok(MailMessageListItem {
+        channel_id: row.get(22)?,
+        blocked_resource_count: row.get::<_, i64>(23)?.max(0) as u32,
+        deleted_at: row.get(24)?,
+        otp_active,
+        otp_masked_hint: otp_active.then(|| SENSITIVE_MASK.to_string()),
+        message,
+    })
+}
+
+pub fn search_mail_messages(
+    db: &SqlCipherDb,
+    query: &MailSearchQuery,
+    now: i64,
+) -> RepoResult<Page<MailMessageListItem>> {
+    let mut where_parts: Vec<String> = Vec::new();
+    let mut filters: Vec<SqlValue> = Vec::new();
+    if query.include_deleted != Some(true) {
+        where_parts.push("m.deleted_at IS NULL".to_string());
+    }
+    if let Some(mailbox) = &query.mailbox_entity_id {
+        validate_entity_id(mailbox)?;
+        where_parts.push("m.mailbox_entity_id = ?".to_string());
+        filters.push(SqlValue::Text(mailbox.clone()));
+    }
+    if let Some(channel_id) = &query.channel_id {
+        validate_prefixed_id(channel_id, "channel_id", 128)?;
+        where_parts.push("m.channel_id = ?".to_string());
+        filters.push(SqlValue::Text(channel_id.clone()));
+    }
+    if let Some(link_status) = &query.link_status {
+        where_parts.push("m.link_status = ?".to_string());
+        filters.push(SqlValue::Text(enum_key(link_status)?));
+    }
+    if let Some(event_class) = &query.event_class {
+        where_parts.push("m.event_class = ?".to_string());
+        filters.push(SqlValue::Text(enum_key(event_class)?));
+    } else if query.include_marketing != Some(true) {
+        where_parts.push("m.event_class <> 'marketing'".to_string());
+    }
+    if let Some(search_text) = query.search_text.as_deref() {
+        let trimmed = search_text.trim();
+        if !trimmed.is_empty() {
+            let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            where_parts.push(
+                "m.rowid IN (SELECT rowid FROM mail_messages_fts WHERE mail_messages_fts MATCH ?)"
+                    .to_string(),
+            );
+            filters.push(SqlValue::Text(escaped));
+        }
+    }
+    if let Some(hours) = query.otp_within_hours {
+        let threshold = now.saturating_sub((hours as i64).saturating_mul(3_600_000));
+        where_parts.push(
+            "m.verification_code_ref_json IS NOT NULL AND m.verification_expires_at > ? \
+             AND m.received_at >= ?"
+                .to_string(),
+        );
+        filters.push(SqlValue::Integer(now));
+        filters.push(SqlValue::Integer(threshold));
+    }
+    if where_parts.is_empty() {
+        where_parts.push("1 = 1".to_string());
+    }
+    let where_sql = where_parts.join(" AND ");
+    let count_sql = format!("SELECT COUNT(*) FROM mail_messages m WHERE {where_sql};");
+    let list_sql = format!(
+        "SELECT {}, m.channel_id, m.blocked_resource_count, m.deleted_at \
+         FROM mail_messages m WHERE {where_sql} ORDER BY m.received_at DESC, m.id ASC LIMIT ? OFFSET ?;",
+        mail_message_columns_with_prefix("m.")
+    );
+    fetch_page(
+        &db.conn(),
+        &count_sql,
+        &list_sql,
+        &filters,
+        &query.page,
+        |row| map_mail_list_item(row, now),
+    )
+}
+
+pub struct ActiveMailOtpRow {
+    pub message_id: String,
+    pub mailbox_entity_id: String,
+    pub mailbox_address: String,
+    pub from_address: Option<String>,
+    pub from_name: Option<String>,
+    pub cold_blob_id: String,
+    pub received_at: i64,
+    pub expires_at: i64,
+}
+
+pub fn get_active_mail_otp(
+    db: &SqlCipherDb,
+    mailbox_entity_id: Option<&str>,
+    now: i64,
+) -> RepoResult<Option<ActiveMailOtpRow>> {
+    let conn = db.conn();
+    let mut sql = String::from(
+        "SELECT m.id, m.mailbox_entity_id, e.attributes_json, m.from_address, m.from_name, \
+         json_extract(m.verification_code_ref_json, '$.cold_blob_id'), m.received_at, \
+         m.verification_expires_at \
+         FROM mail_messages m JOIN entities e ON e.id = m.mailbox_entity_id \
+         WHERE m.deleted_at IS NULL AND m.verification_code_ref_json IS NOT NULL \
+           AND m.verification_expires_at IS NOT NULL AND m.verification_expires_at > ?1",
+    );
+    if mailbox_entity_id.is_some() {
+        sql.push_str(" AND m.mailbox_entity_id = ?2");
+    }
+    sql.push_str(" ORDER BY m.received_at DESC, m.id DESC LIMIT 1;");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let mapper = |row: &Row<'_>| -> rusqlite::Result<ActiveMailOtpRow> {
+        let attributes_json: String = row.get(2)?;
+        let attributes: EntityAttributes =
+            serde_json::from_str(&attributes_json).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(err))
+            })?;
+        let address = match attributes {
+            EntityAttributes::Email(email) => email.address,
+            _ => String::new(),
+        };
+        let cold_blob_id: Option<String> = row.get(5)?;
+        Ok(ActiveMailOtpRow {
+            message_id: row.get(0)?,
+            mailbox_entity_id: row.get(1)?,
+            mailbox_address: address,
+            from_address: row.get(3)?,
+            from_name: row.get(4)?,
+            cold_blob_id: cold_blob_id.unwrap_or_default(),
+            received_at: row.get(6)?,
+            expires_at: row.get(7)?,
+        })
+    };
+    let row = if let Some(mailbox) = mailbox_entity_id {
+        validate_entity_id(mailbox)?;
+        stmt.query_row(params![now, mailbox], mapper).optional()
+    } else {
+        stmt.query_row(params![now], mapper).optional()
+    }
+    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    Ok(row.filter(|row| !row.cold_blob_id.is_empty()))
+}
+
+fn blob_id_of(raw: Option<String>) -> Option<String> {
+    let value: Value = serde_json::from_str(raw.as_deref()?).ok()?;
+    value
+        .get("blob_id")
+        .or_else(|| value.get("cold_blob_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// 擦除已过期 OTP 的明文冷块（OTP / 原始 EML / 正文），保留 `sanitized_html_ref` 阅读副本。
+pub fn purge_expired_otp(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    mailbox_entity_id: Option<&str>,
+    now: i64,
+) -> RepoResult<u32> {
+    let conn = db.conn();
+    let mut sql = String::from(
+        "SELECT id, verification_code_ref_json, raw_eml_ref_json, body_text_ref_json \
+         FROM mail_messages WHERE verification_code_ref_json IS NOT NULL \
+           AND verification_expires_at IS NOT NULL AND verification_expires_at <= ?1",
+    );
+    if mailbox_entity_id.is_some() {
+        sql.push_str(" AND mailbox_entity_id = ?2");
+    }
+    sql.push(';');
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+        if let Some(mailbox) = mailbox_entity_id {
+            validate_entity_id(mailbox)?;
+            stmt.query_map(params![now, mailbox], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        } else {
+            stmt.query_map(params![now], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        }
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let mut purged = 0u32;
+    for (message_id, otp_ref, raw_ref, body_ref) in rows {
+        for raw in [otp_ref, raw_ref, body_ref].into_iter().flatten() {
+            if let Some(blob_id) = blob_id_of(Some(raw)) {
+                cold.delete_blob(&blob_id).map_err(RepoError::Storage)?;
+            }
+        }
+        conn.execute(
+            "UPDATE mail_messages SET verification_code_ref_json = NULL, \
+             verification_expires_at = NULL, raw_eml_ref_json = NULL, body_text_ref_json = NULL \
+             WHERE id = ?1;",
+            params![message_id],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+        purged = purged.saturating_add(1);
+    }
+    Ok(purged)
+}
+
+fn map_account_summary(
+    conn: &Connection,
+    row: &Row<'_>,
+    relation_kind: &str,
+) -> rusqlite::Result<crate::ipc::MailboxBoundAccountSummary> {
+    let id: String = row.get(0)?;
+    let entity_type: EntityType = serde_json::from_value(Value::String(row.get(2)?))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(err)))?;
+    let status: RiskStatus = serde_json::from_value(Value::String(row.get(3)?))
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(err)))?;
+    let risk_json: String = row.get(4)?;
+    let propagation: Vec<RiskPropagation> = parse_json_required(risk_json)?;
+    Ok(crate::ipc::MailboxBoundAccountSummary {
+        group_ids: group_ids_for(conn, &id)?,
+        entity_id: id,
+        display_name: row.get(1)?,
+        entity_type,
+        status,
+        risk_weight_max: max_risk(&propagation),
+        updated_at: row.get(5)?,
+        relation_kind: relation_kind.to_string(),
+    })
+}
+
+fn collect_bound_accounts(
+    conn: &Connection,
+    mailbox_entity_id: &str,
+) -> RepoResult<Vec<crate::ipc::MailboxBoundAccountSummary>> {
+    let mut summaries = BTreeMap::new();
+    let mailbox = email_attributes_for(conn, mailbox_entity_id)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT x.id, x.display_name, x.entity_type, x.status, x.risk_json, x.updated_at, e.relation \
+             FROM edges e JOIN entities x ON x.id = CASE WHEN e.from_entity_id = ?1 THEN e.to_entity_id ELSE e.from_entity_id END \
+             WHERE (e.from_entity_id = ?1 OR e.to_entity_id = ?1) \
+               AND x.entity_type IN ('platform_account', 'cloud_account') \
+             ORDER BY x.updated_at DESC;",
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows = stmt
+        .query_map(params![mailbox_entity_id], |row| {
+            let relation: String = row.get(6)?;
+            map_account_summary(conn, row, &format!("edge:{relation}"))
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    for row in rows {
+        let summary = row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        summaries
+            .entry(summary.entity_id.clone())
+            .or_insert(summary);
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, display_name, entity_type, status, risk_json, updated_at FROM entities \
+             WHERE entity_type IN ('platform_account', 'cloud_account') \
+               AND json_extract(attributes_json, '$.primary_email_id') = ?1;",
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows = stmt
+        .query_map(params![mailbox_entity_id], |row| {
+            map_account_summary(conn, row, "primary_email")
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    for row in rows {
+        let summary = row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        summaries
+            .entry(summary.entity_id.clone())
+            .or_insert(summary);
+    }
+
+    if !mailbox.address.trim().is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id FROM entities a WHERE a.entity_type = 'email' \
+                 AND a.id <> ?1 AND json_extract(a.attributes_json, '$.recovery_email') = ?2;",
+            )
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let recovery_ids: Vec<String> = stmt
+            .query_map(params![mailbox_entity_id, mailbox.address], |row| {
+                row.get(0)
+            })
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        for recovery_id in recovery_ids {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, display_name, entity_type, status, risk_json, updated_at FROM entities \
+                     WHERE entity_type IN ('platform_account', 'cloud_account') \
+                       AND json_extract(attributes_json, '$.primary_email_id') = ?1;",
+                )
+                .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+            let rows = stmt
+                .query_map(params![recovery_id], |row| {
+                    map_account_summary(conn, row, "recovery_email")
+                })
+                .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+            for row in rows {
+                let summary = row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+                summaries
+                    .entry(summary.entity_id.clone())
+                    .or_insert(summary);
+            }
+        }
+    }
+    Ok(summaries.into_values().collect())
+}
+
+pub fn list_mailbox_accounts(
+    db: &SqlCipherDb,
+    mailbox_entity_id: Option<&str>,
+) -> RepoResult<Vec<crate::ipc::MailboxBoundAccountSummary>> {
+    let conn = db.conn();
+    let mailbox_ids: Vec<String> = if let Some(id) = mailbox_entity_id {
+        validate_entity_id(id)?;
+        let _ = email_attributes_for(conn, id)?;
+        vec![id.to_string()]
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mailbox_entity_id FROM mail_channels \
+                 UNION SELECT mailbox_entity_id FROM mail_messages \
+                 ORDER BY mailbox_entity_id;",
+            )
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        ids
+    };
+    let mut combined: BTreeMap<String, crate::ipc::MailboxBoundAccountSummary> = BTreeMap::new();
+    for id in mailbox_ids {
+        for summary in collect_bound_accounts(conn, &id)? {
+            combined.entry(summary.entity_id.clone()).or_insert(summary);
+        }
+    }
+    Ok(combined.into_values().collect())
+}
+
+pub fn create_appeal_from_mail(
+    db: &SqlCipherDb,
+    request: &crate::ipc::CreateAppealFromMailRequest,
+) -> RepoResult<AppealLog> {
+    validate_prefixed_id(&request.message_id, "message_id", 128)?;
+    let (message, _, _, deleted_at, _) = load_mail_message_row(db.conn(), &request.message_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("邮件不存在: {}", request.message_id)))?;
+    if deleted_at.is_some() {
+        return Err(RepoError::NotFound("邮件已删除，无法创建申诉".to_string()));
+    }
+    let platform_entity_id = request
+        .platform_entity_id
+        .clone()
+        .or_else(|| message.linked_platform_ids.first().cloned());
+    if let Some(platform_id) = &platform_entity_id {
+        ensure_entity_exists(db.conn(), platform_id)?;
+    }
+    let now = now_millis();
+    let ticket_no = request.ticket_no.clone();
+    let error_code = request.error_code.clone();
+    let summary = request.summary.clone().or_else(|| {
+        message
+            .extracted_summary
+            .as_ref()
+            .and_then(|summary| summary.summary_text.clone())
+            .or_else(|| Some(message.subject.clone()))
+    });
+    let appeal = AppealLog {
+        id: new_id("apl")?,
+        log_type: AppealLogType::Appeal,
+        platform_entity_id,
+        error_code,
+        ticket_no,
+        status: AppealStatus::Open,
+        opened_at: now,
+        closed_at: None,
+        timeline: Vec::new(),
+        template: None,
+        sensitive_audit: false,
+        related_usage_event_ids: Vec::new(),
+        summary,
+        notes: Some(format!("由邮件中枢创建：{}", request.message_id)),
+        created_at: now,
+    };
+    let timeline_json = serde_json::to_string(&appeal.timeline)
+        .map_err(|err| RepoError::Storage(err.to_string()))?;
+    let template_json = match &appeal.template {
+        Some(template) => Some(
+            serde_json::to_string(template).map_err(|err| RepoError::Storage(err.to_string()))?,
+        ),
+        None => None,
+    };
+    let related_json = serde_json::to_string(&appeal.related_usage_event_ids)
+        .map_err(|err| RepoError::Storage(err.to_string()))?;
+    db.conn()
+        .execute(
+            "INSERT INTO appeal_logs (id, log_type, platform_entity_id, error_code, ticket_no, status, \
+             opened_at, closed_at, timeline_json, template_json, sensitive_audit, \
+             related_usage_event_ids_json, summary, notes, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14);",
+            params![
+                appeal.id,
+                enum_key(&appeal.log_type)?,
+                appeal.platform_entity_id,
+                appeal.error_code,
+                appeal.ticket_no,
+                enum_key(&appeal.status)?,
+                appeal.opened_at,
+                appeal.closed_at,
+                timeline_json,
+                template_json,
+                related_json,
+                appeal.summary,
+                appeal.notes,
+                appeal.created_at,
+            ],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    Ok(appeal)
 }
 
 #[cfg(test)]

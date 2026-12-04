@@ -11,6 +11,9 @@ mod core;
 mod ipc;
 mod runtime;
 
+#[path = "core/mail/mod.rs"]
+pub(crate) mod mail;
+
 use std::time::Duration;
 
 use tauri::{Emitter, Manager};
@@ -295,6 +298,19 @@ pub fn run() {
             commands_ch02::vault_get_risk_propagation,
             commands_ch02::vault_preflight_score,
             commands_ch02::vault_get_graph_projection,
+            commands_ch02::vault_list_mail_channels,
+            commands_ch02::vault_upsert_mail_channel,
+            commands_ch02::vault_delete_mail_channel,
+            commands_ch02::vault_sync_mail_channel,
+            commands_ch02::vault_import_eml,
+            commands_ch02::vault_search_mail_messages,
+            commands_ch02::vault_get_mail_sanitized_body,
+            commands_ch02::vault_mark_mail_read,
+            commands_ch02::vault_soft_delete_mail,
+            commands_ch02::vault_create_appeal_from_mail,
+            commands_ch02::vault_discover_unmanaged_accounts,
+            commands_ch02::vault_get_active_mail_otp,
+            commands_ch02::vault_list_mailbox_accounts,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

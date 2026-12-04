@@ -24,6 +24,14 @@ pub struct ColdStore {
     key: [u8; KEY_LEN],
 }
 
+/// 解包后的加盐验证码：`code` 随作用域结束自动清零。
+pub struct SaltedOtp {
+    pub msg_id: String,
+    pub code: Zeroizing<String>,
+}
+
+const SALTED_PREFIX: &[u8; 8] = b"AVSALT1\0";
+
 impl std::fmt::Debug for ColdStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ColdStore")
@@ -93,6 +101,110 @@ impl ColdStore {
         })
     }
 
+    /// 删除冷块（用于 OTP TTL 过期擦除）。返回 `true` 表示实际删除了文件。
+    pub fn delete_blob(&self, blob_id: &str) -> Result<bool, String> {
+        validate_blob_id(blob_id)?;
+        let path = self.path_for(blob_id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(format!("删除冷块 {} 失败: {err}", path.display())),
+        }
+    }
+
+    /// 写入加盐验证码冷块：`{"msg_id","salt","code"}`。
+    ///
+    /// 盐使相同 6 位验证码在不同邮件中产生不同 `blob_id`，杜绝跨邮件碰撞与裸哈希彩虹表；
+    /// `msg_id` 在解包时强制校验，防止把 A 邮件的 OTP 指针伪造成 B 邮件。
+    pub fn put_salted_otp(
+        &self,
+        msg_id: &str,
+        code: &str,
+    ) -> Result<(ColdBlobRef, String), String> {
+        if msg_id.trim().is_empty() {
+            return Err("验证码冷块 msg_id 不得为空".to_string());
+        }
+        if !(4..=8).contains(&code.len()) || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("验证码必须是 4..=8 位数字".to_string());
+        }
+        let salt_bytes = crypto::random_bytes::<16>().map_err(|err| err.to_string())?;
+        let salt = crypto::hex_encode(&salt_bytes);
+        let payload = serde_json::json!({
+            "msg_id": msg_id,
+            "salt": salt,
+            "code": code,
+        });
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&payload).map_err(|err| format!("序列化加盐验证码失败: {err}"))?,
+        );
+        let blob = self.put(bytes.as_slice(), Some("application/json"))?;
+        Ok((blob, salt))
+    }
+
+    /// 读取并校验加盐验证码结构；返回 `None` 表示不是 OTP 冷块。
+    pub fn open_salted_otp_value(&self, blob_id: &str) -> Result<Option<SaltedOtp>, String> {
+        let bytes = Zeroizing::new(self.get(blob_id)?);
+        let value: serde_json::Value = match serde_json::from_slice(bytes.as_slice()) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let msg_id = value.get("msg_id").and_then(|v| v.as_str());
+        let salt = value.get("salt").and_then(|v| v.as_str());
+        let code = value.get("code").and_then(|v| v.as_str());
+        match (msg_id, salt, code) {
+            (Some(msg_id), Some(salt), Some(code))
+                if salt.len() == 32
+                    && salt.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && (4..=8).contains(&code.len())
+                    && code.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Ok(Some(SaltedOtp {
+                    msg_id: msg_id.to_string(),
+                    code: Zeroizing::new(code.to_string()),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 解包验证码并强制校验 `msg_id`；不匹配立即报错（伪造指针）。
+    pub fn open_salted_otp(
+        &self,
+        blob_id: &str,
+        expected_msg_id: &str,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        match self.open_salted_otp_value(blob_id)? {
+            None => Ok(None),
+            Some(otp) if otp.msg_id == expected_msg_id => Ok(Some(otp.code)),
+            Some(_) => Err("OTP 冷块 msg_id 与邮件记录不匹配（疑似伪造）".to_string()),
+        }
+    }
+
+    /// 为原始 EML / 正文写入逐邮件加盐副本（`AVSALT1\0 + 16 字节盐 + 原文`）。
+    ///
+    /// 同一封 OTP 邮件重复导入时不会因内容相同而复用同一 `blob_id`；
+    /// 过期擦除时可独立删除，不影响 `sanitized_html_ref` 阅读副本。
+    pub fn put_salted_bytes(&self, _msg_id: &str, plaintext: &[u8]) -> Result<ColdBlobRef, String> {
+        let salt = crypto::random_bytes::<16>().map_err(|err| err.to_string())?;
+        let mut payload = Vec::with_capacity(SALTED_PREFIX.len() + salt.len() + plaintext.len());
+        payload.extend_from_slice(SALTED_PREFIX);
+        payload.extend_from_slice(&salt);
+        payload.extend_from_slice(plaintext);
+        let result = self.put(&payload, None);
+        payload.zeroize();
+        result
+    }
+
+    /// 读取逐邮件加盐副本并剥离盐前缀。
+    pub fn open_salted_bytes(&self, blob_id: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        let raw = Zeroizing::new(self.get(blob_id)?);
+        let header_len = SALTED_PREFIX.len() + 16;
+        if raw.len() < header_len || &raw[..SALTED_PREFIX.len()] != SALTED_PREFIX {
+            return Err("加盐冷块头部不匹配".to_string());
+        }
+        Ok(Zeroizing::new(raw[header_len..].to_vec()))
+    }
+
     /// 只读冷块元信息（不解封明文）：`byte_len` 来自块头，`created_at` 取文件修改时间。
     ///
     /// 该辅助方法供 `field_history` 在记录高敏字段变更时补齐 `ColdBlobRef`，
@@ -100,8 +212,8 @@ impl ColdStore {
     pub fn stat(&self, blob_id: &str) -> Result<ColdBlobRef, String> {
         validate_blob_id(blob_id)?;
         let path = self.path_for(blob_id);
-        let metadata =
-            fs::metadata(&path).map_err(|err| format!("读取冷块元信息 {} 失败: {err}", path.display()))?;
+        let metadata = fs::metadata(&path)
+            .map_err(|err| format!("读取冷块元信息 {} 失败: {err}", path.display()))?;
         if !metadata.is_file() {
             return Err(format!("冷块 {} 不是普通文件", path.display()));
         }
@@ -300,6 +412,47 @@ mod tests {
         let store = ColdStore::new(&dir, [8u8; KEY_LEN]).unwrap();
         assert!(store.get("../../etc/passwd").is_err());
         assert!(store.get("ABCDEF").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salted_otp_is_unique_and_verifies_msg_id() {
+        let dir = temp_dir("otp");
+        let store = ColdStore::new(&dir, [3u8; KEY_LEN]).unwrap();
+        let (first, salt_a) = store.put_salted_otp("mail_a", "123456").unwrap();
+        let (second, salt_b) = store.put_salted_otp("mail_b", "123456").unwrap();
+        assert_ne!(first.blob_id, second.blob_id);
+        assert_ne!(salt_a, salt_b);
+        let opened = store
+            .open_salted_otp(&first.blob_id, "mail_a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.as_str(), "123456");
+        assert!(store.open_salted_otp(&first.blob_id, "mail_b").is_err());
+        assert!(store
+            .open_salted_otp(&second.blob_id, "mail_b")
+            .unwrap()
+            .is_some());
+        let raw = store.get(&first.blob_id).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value.get("salt").unwrap().as_str().unwrap().len(), 32);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salted_bytes_differ_and_delete_blob_works() {
+        let dir = temp_dir("saltedbytes");
+        let store = ColdStore::new(&dir, [4u8; KEY_LEN]).unwrap();
+        let a = store.put_salted_bytes("mail_a", b"identical body").unwrap();
+        let b = store.put_salted_bytes("mail_b", b"identical body").unwrap();
+        assert_ne!(a.blob_id, b.blob_id);
+        assert_eq!(
+            store.open_salted_bytes(&a.blob_id).unwrap().as_slice(),
+            b"identical body"
+        );
+        assert!(store.delete_blob(&a.blob_id).unwrap());
+        assert!(!store.delete_blob(&a.blob_id).unwrap());
+        assert!(store.get(&a.blob_id).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,543 @@
+//! 确定性邮件信号提取（0 LLM）：事件分类、OTP、票据号、错误码、商户/金额、外链脱敏。
+//!
+//! 关键红线：OTP 数字必须在写入关系表与 FTS5 之前从 subject / from.name / summary 中擦除，
+//! 本模块只负责提取与摘要，擦除由 `ingest` 统一执行。
+
+use crate::core::entities::MailEventClass;
+use crate::mail::parser::ParsedEmail;
+use crate::mail::sanitize::SanitizedContent;
+
+pub const OTP_MASK: &str = "••••••";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtractedMail {
+    pub event_class: MailEventClass,
+    pub otp_code: Option<String>,
+    pub otp_masked_hint: Option<String>,
+    pub confirm_links_redacted: Vec<String>,
+    pub ticket_numbers: Vec<String>,
+    pub error_codes: Vec<String>,
+    pub merchant: Option<String>,
+    pub amount_minor: Option<u64>,
+    pub currency: Option<String>,
+    pub detected_domain: Option<String>,
+    pub summary_text: String,
+}
+
+fn push_unique(target: &mut Vec<String>, value: String, max: usize) {
+    if target.len() >= max || value.trim().is_empty() {
+        return;
+    }
+    if !target.iter().any(|existing| existing == &value) {
+        target.push(value);
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn digit_runs(text: &str) -> Vec<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor].is_ascii_digit() {
+            let start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            let len = cursor - start;
+            if (4..=8).contains(&len) {
+                // 排除更长数字串的片段（如卡号/长订单号）。
+                let before_digit = start > 0 && bytes[start - 1].is_ascii_digit();
+                let after_digit = cursor < bytes.len() && bytes[cursor].is_ascii_digit();
+                if !before_digit && !after_digit {
+                    runs.push((start, text[start..cursor].to_string()));
+                }
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    runs
+}
+
+fn otp_cues() -> &'static [&'static str] {
+    &[
+        "verification code",
+        "security code",
+        "passcode",
+        "one-time",
+        "one time",
+        "otp",
+        "code:",
+        "code is",
+        "use code",
+        "验证码",
+        "驗證碼",
+        "动态码",
+        "認証コード",
+        "인증번호",
+    ]
+}
+
+pub fn extract_otp(subject: &str, text: &str) -> Option<String> {
+    let cues = otp_cues();
+    for (offset, code) in digit_runs(text) {
+        let mut window_start = offset.saturating_sub(120);
+        while window_start > 0 && !text.is_char_boundary(window_start) {
+            window_start -= 1;
+        }
+        let mut window_end = (offset + code.len() + 120).min(text.len());
+        while window_end < text.len() && !text.is_char_boundary(window_end) {
+            window_end += 1;
+        }
+        let window = text[window_start..window_end].to_ascii_lowercase();
+        if cues.iter().any(|cue| window.contains(cue)) {
+            return Some(code);
+        }
+    }
+    // subject 中命中的 4..=8 位数字仅在主题自身含明确 OTP 语义时采纳。
+    let subject_lower = subject.to_ascii_lowercase();
+    if contains_any(
+        &subject_lower,
+        &["verification", "验证码", "驗證碼", "otp", "passcode"],
+    ) {
+        if let Some((_, code)) = digit_runs(subject).into_iter().next() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn classify(subject: &str, text: &str, has_otp: bool) -> MailEventClass {
+    let haystack = format!(
+        "{}\n{}",
+        subject.to_ascii_lowercase(),
+        text.to_ascii_lowercase()
+    );
+    if has_otp
+        || contains_any(
+            &haystack,
+            &[
+                "verification code",
+                "security code",
+                "passcode",
+                "one-time",
+                "验证码",
+                "驗證碼",
+                "認証コード",
+                "인증번호",
+            ],
+        )
+    {
+        return MailEventClass::VerificationCode;
+    }
+    if contains_any(
+        &haystack,
+        &[
+            "security alert",
+            "new login",
+            "new sign-in",
+            "password changed",
+            "password reset",
+            "suspicious",
+            "unauthorized",
+            "安全提醒",
+            "异常登录",
+        ],
+    ) {
+        return MailEventClass::SecurityAlert;
+    }
+    if contains_any(
+        &haystack,
+        &[
+            "appeal",
+            "case #",
+            "case id",
+            "ticket",
+            "support request",
+            "申诉",
+            "工单",
+        ],
+    ) && !contains_any(
+        &haystack,
+        &[
+            "receipt", "invoice", "charged", "payment", "billing", "发票", "账单",
+        ],
+    ) {
+        return MailEventClass::AppealUpdate;
+    }
+    if contains_any(
+        &haystack,
+        &[
+            "receipt",
+            "invoice",
+            "order confirmed",
+            "payment received",
+            "charged",
+            "billing",
+            "发票",
+            "账单",
+            "收据",
+            "支付成功",
+        ],
+    ) {
+        return MailEventClass::BillingReceipt;
+    }
+    if contains_any(
+        &haystack,
+        &[
+            "account notice",
+            "account update",
+            "welcome to",
+            "verify your email",
+            "confirm your email",
+            "账号",
+            "账户通知",
+        ],
+    ) {
+        return MailEventClass::AccountNotice;
+    }
+    if contains_any(
+        &haystack,
+        &[
+            "unsubscribe",
+            "newsletter",
+            "promotion",
+            "sale",
+            "coupon",
+            "discount",
+            "优惠",
+            "促销",
+            "退订",
+        ],
+    ) {
+        return MailEventClass::Marketing;
+    }
+    MailEventClass::Other
+}
+
+fn extract_ticket_numbers(text: &str) -> Vec<String> {
+    let mut tickets = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if cursor + 3 <= bytes.len() && &lower[cursor..cursor + 3] == "sr-" {
+            let start = cursor;
+            let mut end = cursor + 3;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                end += 1;
+            }
+            if end - start >= 6 {
+                push_unique(&mut tickets, text[start..end].to_uppercase(), 5);
+            }
+            cursor = end;
+            continue;
+        }
+        for prefix in ["case #", "case#", "case id:", "ticket #", "ticket:", "inc"] {
+            if lower[cursor..].starts_with(prefix) {
+                let mut end = cursor + prefix.len();
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let value_start = end;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-')
+                {
+                    end += 1;
+                }
+                if end > value_start + 2 {
+                    let mut value = String::new();
+                    if prefix.starts_with("case") {
+                        value.push_str("Case #");
+                    } else if prefix.starts_with("ticket") {
+                        value.push_str("Ticket ");
+                    }
+                    value.push_str(&text[value_start..end]);
+                    push_unique(&mut tickets, value, 5);
+                }
+                cursor = end.max(cursor + 1);
+                break;
+            }
+        }
+        cursor += 1;
+    }
+    tickets
+}
+
+fn extract_error_codes(text: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if lower[cursor..].starts_with("error code") || lower[cursor..].starts_with("error:") {
+            let mut end = cursor
+                + if lower[cursor..].starts_with("error code") {
+                    10
+                } else {
+                    6
+                };
+            while end < bytes.len() && (bytes[end].is_ascii_whitespace() || bytes[end] == b'#') {
+                end += 1;
+            }
+            let start = end;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if end > start + 1 {
+                push_unique(&mut codes, text[start..end].to_ascii_uppercase(), 5);
+            }
+            cursor = end.max(cursor + 1);
+            continue;
+        }
+        if lower[cursor..].starts_with("err-") || lower[cursor..].starts_with("err_") {
+            let mut end = cursor;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+            {
+                end += 1;
+            }
+            if end > cursor + 4 {
+                push_unique(&mut codes, text[cursor..end].to_ascii_uppercase(), 5);
+            }
+            cursor = end;
+            continue;
+        }
+        cursor += 1;
+    }
+    codes
+}
+
+fn extract_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for scheme in ["https://", "http://"] {
+        let lower = text.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(scheme) {
+            let start = from + offset;
+            let mut end = start;
+            while end < text.len()
+                && !text.as_bytes()[end].is_ascii_whitespace()
+                && !matches!(text.as_bytes()[end], b'"' | b'\'' | b'<' | b'>' | b')')
+            {
+                end += 1;
+            }
+            let url = &text[start..end];
+            let host = url
+                .split("://")
+                .nth(1)
+                .unwrap_or("")
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .split('@')
+                .next_back()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            if !host.is_empty() {
+                push_unique(&mut links, format!("[link: {host}]"), 8);
+            }
+            from = end.max(start + 1);
+        }
+    }
+    links
+}
+
+fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
+    let currency_symbols = [('$', "USD"), ('€', "EUR"), ('£', "GBP"), ('¥', "CNY")];
+    let mut merchant = None;
+    for (symbol, code) in currency_symbols {
+        if let Some(position) = text.find(symbol) {
+            let tail = &text[position + symbol.len_utf8()..];
+            let digits: String = tail
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '.')
+                .collect();
+            if let Some(amount) = parse_decimal_minor(&digits) {
+                let before = text[..position].trim();
+                if let Some(last_line) = before.lines().last() {
+                    let trimmed = last_line.trim_matches(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '-' | ':' | '|' | '·')
+                    });
+                    if !trimmed.is_empty() && trimmed.len() <= 80 {
+                        merchant = Some(trimmed.to_string());
+                    }
+                }
+                return (Some(amount), Some(code.to_string()), merchant);
+            }
+        }
+    }
+    for code in ["USD", "EUR", "GBP", "CNY", "JPY", "HKD", "SGD"] {
+        if let Some(position) = text.find(code) {
+            let tail = &text[position + code.len()..];
+            let digits: String = tail
+                .trim_start()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '.')
+                .collect();
+            if let Some(amount) = parse_decimal_minor(&digits) {
+                return (Some(amount), Some(code.to_string()), None);
+            }
+        }
+    }
+    (None, None, None)
+}
+
+fn parse_decimal_minor(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim().replace(',', "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts = cleaned.splitn(2, '.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor_part = parts.next().unwrap_or("0");
+    let minor: u64 = format!("{:0<2}", &minor_part[..minor_part.len().min(2)])
+        .parse()
+        .ok()?;
+    major.checked_mul(100)?.checked_add(minor)
+}
+
+fn domain_of(address: Option<&str>) -> Option<String> {
+    address
+        .and_then(|value| value.rsplit_once('@'))
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .filter(|domain| !domain.is_empty())
+}
+
+fn summarize(
+    email: &ParsedEmail,
+    event_class: &MailEventClass,
+    merchant: Option<&str>,
+    amount_minor: Option<u64>,
+    currency: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(marketing) = merchant {
+        parts.push(marketing.to_string());
+    }
+    if let Some(amount) = amount_minor {
+        let currency = currency.unwrap_or("");
+        if amount % 100 == 0 {
+            parts.push(format!("{currency} {}.00", amount / 100));
+        } else {
+            parts.push(format!("{currency} {}.{:02}", amount / 100, amount % 100));
+        }
+    }
+    if parts.is_empty() {
+        if email.subject.trim().is_empty() {
+            parts.push(format!("{event_class:?}"));
+        } else {
+            parts.push(email.subject.trim().to_string());
+        }
+    } else if !email.subject.trim().is_empty() {
+        parts.push(email.subject.trim().to_string());
+    }
+    parts.join(" · ").chars().take(160).collect()
+}
+
+pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMail {
+    let combined_text = format!(
+        "{}\n{}\n{}",
+        email.text_plain, sanitized.plain_text, email.text_html
+    );
+    let otp_code = extract_otp(&email.subject, &combined_text);
+    let event_class = classify(&email.subject, &combined_text, otp_code.is_some());
+    let detected_domain = domain_of(email.from_address.as_deref());
+    let (amount_minor, currency, merchant) = extract_amount(&combined_text);
+    let summary_text = summarize(
+        email,
+        &event_class,
+        merchant.as_deref(),
+        amount_minor,
+        currency.as_deref(),
+    );
+    ExtractedMail {
+        event_class,
+        otp_code,
+        otp_masked_hint: Some(OTP_MASK.to_string()),
+        confirm_links_redacted: extract_links(&combined_text),
+        ticket_numbers: extract_ticket_numbers(&combined_text),
+        error_codes: extract_error_codes(&combined_text),
+        merchant,
+        amount_minor,
+        currency,
+        detected_domain,
+        summary_text,
+    }
+}
+
+/// 擦除指定 OTP 数字（含摘要/主题/发件人名），统一替换为 6 个圆点。
+pub fn redact_otp_digits(value: &str, otp: Option<&str>) -> String {
+    match otp {
+        Some(code) if !code.is_empty() => value.replace(code, OTP_MASK),
+        _ => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_otp_only_with_cue_and_redacts() {
+        assert_eq!(
+            extract_otp("登录验证码", "您的验证码是 483920，10 分钟内有效。"),
+            Some("483920".to_string())
+        );
+        assert_eq!(
+            extract_otp("Thanks for your order", "Order 123456 has shipped"),
+            None
+        );
+        assert_eq!(
+            extract_otp("Your verification code", "Use code 7788 to continue"),
+            Some("7788".to_string())
+        );
+        assert_eq!(
+            redact_otp_digits("验证码 483920", Some("483920")),
+            "验证码 ••••••"
+        );
+    }
+
+    #[test]
+    fn classifies_and_extracts_ticket_error_and_amount() {
+        let email = ParsedEmail {
+            from_address: Some("billing@shop.example".to_string()),
+            from_name: Some("Shop".to_string()),
+            to_addresses: vec![],
+            subject: "Your receipt".to_string(),
+            received_at: 0,
+            text_plain: "Case #44821 error code E-9911 charged $12.34".to_string(),
+            text_html: String::new(),
+            attachments: vec![],
+        };
+        let sanitized = SanitizedContent {
+            html: String::new(),
+            plain_text: String::new(),
+            blocked_items: vec![],
+            blocked_resource_count: 0,
+            risk_flags: vec![],
+        };
+        let extracted = extract(&email, &sanitized);
+        assert_eq!(extracted.event_class, MailEventClass::BillingReceipt);
+        assert_eq!(extracted.amount_minor, Some(1234));
+        assert_eq!(extracted.currency.as_deref(), Some("USD"));
+        assert!(extracted
+            .ticket_numbers
+            .iter()
+            .any(|value| value.contains("44821")));
+        assert!(extracted
+            .error_codes
+            .iter()
+            .any(|value| value.contains("E-9911")));
+        assert_eq!(extracted.detected_domain.as_deref(), Some("shop.example"));
+    }
+}

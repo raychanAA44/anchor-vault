@@ -33,7 +33,8 @@
     { id: "nav-ov", group: "nav", label: t("nav_ov"), hint: modCombo("1"), action: () => { appState.page = "overview"; } },
     { id: "nav-va", group: "nav", label: t("nav_va"), hint: modCombo("2"), action: () => { appState.page = "vault"; } },
     { id: "nav-re", group: "nav", label: t("nav_re"), hint: modCombo("3"), action: () => { appState.page = "register"; } },
-    { id: "nav-gr", group: "nav", label: t("nav_gr"), hint: modCombo("4"), action: () => { appState.page = "graph"; } },
+    { id: "nav-ma", group: "nav", label: t("nav_ma"), hint: modCombo("4"), action: () => { appState.page = "mail"; } },
+    { id: "nav-gr", group: "nav", label: t("nav_gr"), hint: modCombo("5"), action: () => { appState.page = "graph"; } },
   ]);
 
   function toAssetItem(e: EntitySummary): Item {

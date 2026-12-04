@@ -10,6 +10,7 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -17,18 +18,19 @@
     listEntities,
     listGroups,
     listIpSnapshots,
-    listMailMessages,
     getEntity,
     preflightScore,
     saveRegistrationDraft,
     commitRegistration,
     sealSecret,
-    revealSecret,
     refreshOverview,
     refreshGraphProjection,
+    getActiveMailOtp,
+    setActiveMailOtp,
     privateCopy,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
+  import type { MailOtpBannerDto } from "../types";
   import type {
     Checklist,
     ChecklistSlot,
@@ -78,8 +80,12 @@
   // 展开选择器
   let expandedSlot = $state<string|null>(null);
 
-  // 被动 OTP 条：初始 null，无真实命中隐藏渲染
-  let liveOtp = $state<{ code: string; from: string } | null>(null);
+  // 被动 OTP 条：零明文 MailOtpBannerDto，按 slots.email 过滤，无命中隐藏渲染
+  let passiveOtp = $state<MailOtpBannerDto | null>(null);
+  let otpNow = $state(Date.now());
+  let otpTimer: ReturnType<typeof setInterval> | null = null;
+  let otpUnlisten: UnlistenFn | null = null;
+  let slotRiskTimer: ReturnType<typeof setTimeout> | null = null;
 
   // 确认入库摘要弹出 + 真实 3 秒倒计时（关闭 / 完成 / 卸载即清，重复开启不堆叠）
   let showConfirm = $state(false);
@@ -146,9 +152,19 @@
     microTimer = setTimeout(() => { microCopied = null; }, 1200);
   }
 
-  async function copyLiveOtp() {
-    if (appState.mask || !liveOtp) return;
-    await privateCopy({ text: liveOtp.code, target_field: "otp", action: "totp_copy", kind: "otp_copy", context: "registration" }, appState.lang === "zh" ? "OTP 已复制" : "OTP copied");
+  async function copyPassiveOtp() {
+    if (appState.mask || !passiveOtp) return;
+    await privateCopy(
+      {
+        cold_blob_id: passiveOtp.cold_blob_id,
+        target_entity_id: passiveOtp.mailbox_entity_id,
+        target_field: "verification_code",
+        action: "totp_copy",
+        kind: "otp_copy",
+        context: "registration",
+      },
+      appState.lang === "zh" ? "OTP 已复制" : "OTP copied",
+    );
   }
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
@@ -226,41 +242,58 @@
     } catch { /* 保持空态 */ }
   }
 
-  async function refreshOtp() {
-    liveOtp = null;
-    if (!hasTauriRuntime()) return;
+  async function refreshPassiveOtp() {
+    passiveOtp = null;
+    if (!hasTauriRuntime() || !slots.email) return;
     try {
-      const page = await listMailMessages({});
-      const now = Date.now();
-      const items = [...(page.items ?? [])]
-        .filter((m) => m.verification_code_ref)
-        .sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
-      for (const m of items) {
-        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
-        const ref = m.verification_code_ref;
-        if (!ref) continue;
-        try {
-          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
-          const code = plain.plaintext.trim();
-          if (!code) continue;
-          const from = m.from && typeof m.from === "object"
-            ? String((m.from as { address?: unknown }).address ?? "")
-            : "";
-          liveOtp = { code, from };
-          return;
-        } catch { continue; }
-      }
-    } catch { liveOtp = null; }
+      const otp = await getActiveMailOtp(slots.email);
+      if (!otp) return;
+      if (otp.mailbox_entity_id !== slots.email) return;
+      if (otp.expires_at <= Date.now()) return;
+      passiveOtp = otp;
+    } catch { passiveOtp = null; }
   }
 
   onMount(() => {
     if (!hasTauriRuntime()) return;
     void listGroups().catch(() => {});
     void listEntities({}).catch(() => {});
-    void refreshOtp();
+    void refreshPassiveOtp();
     void refreshRisk();
+    void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
+      const otp = event.payload;
+      if (!otp || typeof otp.session_epoch !== "number") return;
+      if (appState.locked) return;
+      if (otp.mailbox_entity_id !== slots.email) return;
+      if (typeof otp.expires_at === "number" && otp.expires_at <= Date.now()) {
+        if (passiveOtp?.message_id === otp.message_id) passiveOtp = null;
+        return;
+      }
+      if (!setActiveMailOtp(otp)) return;
+      passiveOtp = otp;
+    })
+      .then((fn) => {
+        otpUnlisten = fn;
+      })
+      .catch(() => {});
+    otpTimer = setInterval(() => {
+      otpNow = Date.now();
+      if (passiveOtp && passiveOtp.expires_at <= otpNow) passiveOtp = null;
+    }, 1000);
+    return () => {
+      otpUnlisten?.();
+      otpUnlisten = null;
+      if (otpTimer) clearInterval(otpTimer);
+      otpTimer = null;
+    };
   });
 
+  onDestroy(() => {
+    if (otpTimer) clearInterval(otpTimer);
+    if (slotRiskTimer) clearTimeout(slotRiskTimer);
+  });
+
+  // 槽位切换消抖 120ms：避免快速切换反复重建 RiskWorld / 刷 IPC
   $effect(() => {
     void slots.email; void slots.phone; void slots.proxy;
     void slots.id; void slots.card; void slots.addr;
@@ -269,7 +302,23 @@
     void tempMarks.email; void tempMarks.phone; void tempMarks.proxy;
     void tempMarks.id; void tempMarks.card; void tempMarks.addr;
     void platform; void regGroup;
-    void refreshRisk();
+    if (slotRiskTimer) clearTimeout(slotRiskTimer);
+    slotRiskTimer = setTimeout(() => {
+      void refreshRisk();
+    }, 120);
+    return () => {
+      if (slotRiskTimer) clearTimeout(slotRiskTimer);
+    };
+  });
+
+  // 邮箱槽位变更即刷新被动 OTP（零明文横幅，按 slots.email 过滤）
+  $effect(() => {
+    const mailId = slots.email;
+    if (!mailId) {
+      passiveOtp = null;
+      return;
+    }
+    void refreshPassiveOtp();
   });
 
   // ---- 密码生成（CSPRNG，本地内存，不写盘、不外连） ----
@@ -357,7 +406,7 @@
     return t("pwd_rand");
   }
 
-  // ---- 防窥辅助 ----
+  // ---- 隐私遮蔽辅助 ----
   function masked(v: string): string { return appState.mask ? "••••••" : v; }
 
   // ---- 风险颜色 ----
@@ -686,7 +735,7 @@
     {/if}
     <span style="flex:1;"></span>
     <button class="btn btn-xs" onclick={() => { void saveDraft(); }}>{appState.lang === "zh" ? "保存草稿" : "Save draft"}</button>
-    <button class="btn btn-xs" onclick={() => { void refreshOtp(); }}>{appState.lang === "zh" ? "刷新 OTP" : "Refresh OTP"}</button>
+    <button class="btn btn-xs" onclick={() => { void refreshPassiveOtp(); }}>{appState.lang === "zh" ? "刷新 OTP" : "Refresh OTP"}</button>
   </div>
 
   <div class="reg-split">
@@ -939,16 +988,17 @@
         </label>
       </div>
 
-      {#if liveOtp}
+      {#if slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow}
+        {@const otpTtl = Math.max(0, Math.ceil((passiveOtp.expires_at - otpNow) / 1000))}
         <div class="otp-hint" role="status" aria-live="polite">
           <span class="f-mono" style="font-size:15px;letter-spacing:0.12em;">
-            {appState.mask ? "••••••" : liveOtp.code}
+            {passiveOtp.masked_code || "••••••"}
           </span>
-          <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({liveOtp.from})</span>
+          <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({passiveOtp.from_address}) · <span class="f-mono" style="font-variant-numeric:tabular-nums;">{otpTtl}s</span></span>
           <span style="flex:1;"></span>
           <button class="cp"
-            onclick={() => void copyLiveOtp()}>
-            {t("va_copy")}
+            onclick={() => void copyPassiveOtp()}>
+            {t("otp_copy_now")}
           </button>
         </div>
       {/if}

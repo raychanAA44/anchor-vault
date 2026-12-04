@@ -17,6 +17,7 @@ import type {
   CommitRegistrationRequest,
   CommitRegistrationResponse,
   CreateStagingProposalRequest,
+  CreateAppealFromMailRequest,
   DatabaseInitResult,
   DeleteEdgeRequest,
   DeleteEdgeResponse,
@@ -36,9 +37,33 @@ import type {
   IpcError,
   IpcErrorCode,
   ListStagingQuery,
+  DeleteMailChannelRequest,
+  DeleteMailChannelResponse,
+  DiscoverUnmanagedMailRequest,
+  DiscoverUnmanagedMailResponse,
+  GetActiveMailOtpRequest,
+  GetMailSanitizedBodyRequest,
+  ImportEmlRequest,
+  ImportEmlResponse,
+  ListMailboxAccountsRequest,
+  MailBlockedResource,
+  MailChannelView,
+  MailExtractedSignals,
   MailHubSnapshot,
   MailMessage,
+  MailMessageListItem,
   MailMessageQuery,
+  MailOtpBannerDto,
+  MailSanitizedBodyResponse,
+  MailSearchQuery,
+  MailboxBoundAccountSummary,
+  MarkMailReadRequest,
+  SoftDeleteMailRequest,
+  SoftDeleteMailResponse,
+  SyncMailChannelRequest,
+  SyncMailChannelResponse,
+  UnmanagedMailCandidate,
+  UpsertMailChannelRequest,
   OverviewSnapshot,
   Page,
   PreflightScoreRequest,
@@ -172,6 +197,20 @@ function startClipboardCountdown(ttlSecs: number): void {
  * 不匹配即判定为跨会话陈旧响应，丢弃且不回写高敏数据、错误态或加载态。
  */
 let sessionEpoch = 0;
+/** Rust 后端真实会话代次追踪：仅用于拦截旧会话延迟到达的 vault://mail-otp 事件。 */
+let backendMailEpoch: number | null = null;
+let minBackendMailEpoch = 0;
+
+function acceptBackendMailEpoch(remoteEpoch: number): boolean {
+  if (appState.locked) return false;
+  if (typeof remoteEpoch !== "number" || !Number.isFinite(remoteEpoch)) return false;
+  if (remoteEpoch < minBackendMailEpoch) return false;
+  if (backendMailEpoch !== null && remoteEpoch < backendMailEpoch) return false;
+  if (backendMailEpoch === null || remoteEpoch > backendMailEpoch) {
+    backendMailEpoch = remoteEpoch;
+  }
+  return true;
+}
 
 class VaultStoreState {
   loading = $state(false);
@@ -199,6 +238,14 @@ class VaultStoreState {
   graphProjection = $state<GraphProjectionResponse | null>(null);
   preflight = $state<PreflightScoreResponse | null>(null);
   lastRiskReport = $state<RiskPropagationReport | null>(null);
+  /* ---- Phase 2A 批 1 · 邮箱中枢 ---- */
+  mailChannels = $state<MailChannelView[]>([]);
+  mailMessages = $state<MailMessageListItem[]>([]);
+  mailTotal = $state(0);
+  mailSelectedBody = $state<MailSanitizedBodyResponse | null>(null);
+  activeMailOtp = $state<MailOtpBannerDto | null>(null);
+  mailboxAccounts = $state<MailboxBoundAccountSummary[]>([]);
+  unmanagedMailCandidates = $state<UnmanagedMailCandidate[]>([]);
 
   pendingStagingCount = $derived(
     this.stagingProposals.filter((p) => p.status === "pending").length,
@@ -450,6 +497,212 @@ export async function listMailMessages(
   return withLoading(async () =>
     invokeCommand<Page<MailMessage>>("vault_list_mail_messages", { query }),
   );
+}
+
+/* ---------------- Phase 2A 批 1 · 邮箱中枢 / 被动 OTP ---------------- */
+
+export async function listMailChannels(): Promise<MailChannelView[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.mailChannels = [];
+    return [];
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const channels = await invokeCommand<MailChannelView[]>("vault_list_mail_channels");
+    if (epoch !== sessionEpoch) return [];
+    vaultStore.mailChannels = channels ?? [];
+    return vaultStore.mailChannels;
+  });
+}
+
+export async function upsertMailChannel(request: UpsertMailChannelRequest): Promise<MailChannelView | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const saved = await invokeCommand<MailChannelView>("vault_upsert_mail_channel", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listMailChannels().catch(() => {});
+    } catch { /* 保持通道列表空态 */ }
+    return saved;
+  });
+}
+
+export async function deleteMailChannel(request: DeleteMailChannelRequest): Promise<DeleteMailChannelResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<DeleteMailChannelResponse>("vault_delete_mail_channel", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listMailChannels().catch(() => {});
+    } catch { /* 保持通道列表空态 */ }
+    return res;
+  });
+}
+
+export async function syncMailChannel(request: SyncMailChannelRequest): Promise<SyncMailChannelResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SyncMailChannelResponse>("vault_sync_mail_channel", { request });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function importEml(request: ImportEmlRequest): Promise<ImportEmlResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ImportEmlResponse>("vault_import_eml", { request });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function searchMailMessages(query: MailSearchQuery): Promise<Page<MailMessageListItem>> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.mailMessages = [];
+    vaultStore.mailTotal = 0;
+    return emptyPage<MailMessageListItem>();
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const page = await invokeCommand<Page<MailMessageListItem>>("vault_search_mail_messages", { query });
+    if (epoch !== sessionEpoch) return emptyPage<MailMessageListItem>();
+    vaultStore.mailMessages = page.items ?? [];
+    vaultStore.mailTotal = page.total ?? vaultStore.mailMessages.length;
+    return page;
+  });
+}
+
+export async function getMailSanitizedBody(message_id: string): Promise<MailSanitizedBodyResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.mailSelectedBody = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const body = await invokeCommand<MailSanitizedBodyResponse>("vault_get_mail_sanitized_body", { request: { message_id } satisfies GetMailSanitizedBodyRequest });
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.mailSelectedBody = body;
+    return body;
+  });
+}
+
+export async function markMailRead(request: MarkMailReadRequest): Promise<boolean> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return false;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    await invokeCommand<unknown>("vault_mark_mail_read", { request });
+    if (epoch !== sessionEpoch) return false;
+    return true;
+  });
+}
+
+export async function softDeleteMail(request: SoftDeleteMailRequest): Promise<SoftDeleteMailResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SoftDeleteMailResponse>("vault_soft_delete_mail", { request });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function createAppealFromMail(request: CreateAppealFromMailRequest): Promise<unknown> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<unknown>("vault_create_appeal_from_mail", { request });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function discoverUnmanagedAccounts(request: DiscoverUnmanagedMailRequest): Promise<DiscoverUnmanagedMailResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.unmanagedMailCandidates = [];
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<DiscoverUnmanagedMailResponse>("vault_discover_unmanaged_accounts", { request });
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.unmanagedMailCandidates = res.candidates ?? [];
+    if (request.create_proposals) {
+      try {
+        await listStagingProposals({ status: "pending", page: { limit: 50 } }).catch(() => {});
+      } catch { /* 待审计数刷新失败不吞没主结果 */ }
+    }
+    return res;
+  });
+}
+
+export async function getActiveMailOtp(mailbox_entity_id?: string): Promise<MailOtpBannerDto | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  const epoch = sessionEpoch;
+  const req: GetActiveMailOtpRequest = mailbox_entity_id ? { mailbox_entity_id } : {};
+  const otp = await invokeCommand<MailOtpBannerDto | null>("vault_get_active_mail_otp", { request: req });
+  if (epoch !== sessionEpoch) return null;
+  if (!otp || !acceptBackendMailEpoch(otp.session_epoch)) return null;
+  vaultStore.activeMailOtp = otp;
+  return otp;
+}
+
+export async function listMailboxAccounts(mailbox_entity_id?: string): Promise<MailboxBoundAccountSummary[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.mailboxAccounts = [];
+    return [];
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const req: ListMailboxAccountsRequest = mailbox_entity_id ? { mailbox_entity_id } : {};
+    const accounts = await invokeCommand<MailboxBoundAccountSummary[]>("vault_list_mailbox_accounts", { request: req });
+    if (epoch !== sessionEpoch) return [];
+    vaultStore.mailboxAccounts = accounts ?? [];
+    return vaultStore.mailboxAccounts;
+  });
+}
+
+export function setActiveMailOtp(otp: MailOtpBannerDto | null): boolean {
+  if (!otp) {
+    vaultStore.activeMailOtp = null;
+    return false;
+  }
+  if (!acceptBackendMailEpoch(otp.session_epoch)) return false;
+  vaultStore.activeMailOtp = otp;
+  return true;
 }
 
 export async function listIpSnapshots(
@@ -875,6 +1128,10 @@ export async function bootstrap(): Promise<void> {
 function doResetStore(): void {
   // 递增会话纪元：作废所有在途 IPC 响应，杜绝锁屏/重置后旧会话数据回填。
   sessionEpoch += 1;
+  if (backendMailEpoch !== null) {
+    minBackendMailEpoch = Math.max(minBackendMailEpoch, backendMailEpoch + 1);
+    backendMailEpoch = null;
+  }
   clearClipboardTimer();
   vaultStore.securityStatus = null;
   vaultStore.probeStatus = null;
@@ -895,6 +1152,13 @@ function doResetStore(): void {
   vaultStore.graphProjection = null;
   vaultStore.preflight = null;
   vaultStore.lastRiskReport = null;
+  vaultStore.mailChannels = [];
+  vaultStore.mailMessages = [];
+  vaultStore.mailTotal = 0;
+  vaultStore.mailSelectedBody = null;
+  vaultStore.activeMailOtp = null;
+  vaultStore.mailboxAccounts = [];
+  vaultStore.unmanagedMailCandidates = [];
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;

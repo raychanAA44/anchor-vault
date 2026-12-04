@@ -2,7 +2,7 @@
      规格书 CH-01 § 1.2 & 1.3：
      - 顶栏锁死 44px，常驻控件 ≤ 5
      - 左侧：品牌标志 + 五主视图导航
-     - 右侧：⌘K 检索（占位）/ 中英切换 / 主题切换 / ⌘. 防窥
+     - 右侧：⌘K 检索（占位）/ 中英切换 / 主题切换 / ⌘. 隐私遮蔽
      - 激活态用 box-shadow: inset，严禁动态改 padding / border-width
 -->
 <script lang="ts">
@@ -15,6 +15,7 @@
     { key: "overview", label: () => t("nav_ov") },
     { key: "vault",    label: () => t("nav_va") },
     { key: "register", label: () => t("nav_re") },
+    { key: "mail",     label: () => t("nav_ma") },
     { key: "graph",    label: () => t("nav_gr") },
   ];
 
@@ -26,7 +27,7 @@
   }
   function toggleMask() {
     appState.mask = !appState.mask;
-    // 同步 body.masked（防窥遮蔽）
+    // 同步 body.masked（隐私遮蔽）
     document.body.classList.toggle("masked", appState.mask);
   }
   function toggleLang() {
@@ -76,12 +77,12 @@
       {appState.theme === "dark" ? t("theme_light") : t("theme_dark")}
     </button>
 
-    <!-- ④ ⌘. 防窥遮蔽 -->
+    <!-- ④ ⌘. 隐私遮蔽 -->
     <button
       class="lnk"
       class:mask-on={appState.mask}
       onclick={toggleMask}
-      title={isMac ? "防窥遮蔽 ⌘." : "防窥遮蔽 Ctrl+Alt+L"}
+      title={isMac ? "隐私遮蔽 ⌘." : "隐私遮蔽 Ctrl+Alt+L"}
       aria-pressed={appState.mask}
     >
       {appState.mask ? t("mask_on") : t("mask_off")}

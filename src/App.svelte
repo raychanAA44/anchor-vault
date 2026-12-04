@@ -1,5 +1,5 @@
 <!-- Anchor Vault v4.4 · 单画布主壳
-     S0：四段骨架 / 双主题 / 防窥遮蔽 / ⌘J IDE 控制台外壳 / 中英切换
+     S0：四段骨架 / 双主题 / 隐私遮蔽 / ⌘J IDE 控制台外壳 / 中英切换
      S6：全局快捷键 / ⌘K 本地秒搜 / 按键图谱 / 冷启动与空状态 / 错误通知条 / 锁屏
      Zero-Sidebar：所有导航均为顶栏内五主视图，无前端 Router。
 -->
@@ -13,6 +13,7 @@
   import ViewOverview from "./lib/components/ViewOverview.svelte";
   import ViewVault    from "./lib/components/ViewVault.svelte";
   import ViewRegister from "./lib/components/ViewRegister.svelte";
+  import ViewMail     from "./lib/components/ViewMail.svelte";
   import ViewGraph    from "./lib/components/ViewGraph.svelte";
   import Toast        from "./lib/components/Toast.svelte";
   import EmptyState   from "./lib/components/EmptyState.svelte";
@@ -32,14 +33,14 @@
     bootstrap,
     hasTauriRuntime,
     vaultStore,
-    listMailMessages,
-    revealSecret,
     probeEnvelope,
     lockVault,
     touchActivity,
     privateCopy,
     reset as resetVaultStore,
+    setActiveMailOtp,
   } from "./lib/stores/vaultStore.svelte";
+  import type { MailOtpBannerDto } from "./lib/types";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
   let isMac = false;
@@ -107,6 +108,16 @@
   }
 
   let unlistenLocked: UnlistenFn | null = null;
+  let unlistenMailOtp: UnlistenFn | null = null;
+
+  /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
+  function handleMailOtpEvent(payload: MailOtpBannerDto): void {
+    if (appState.locked) return;
+    if (!payload || typeof payload.session_epoch !== "number") return;
+    if (!payload.cold_blob_id || !payload.mailbox_entity_id) return;
+    if (typeof payload.expires_at === "number" && payload.expires_at <= Date.now()) return;
+    setActiveMailOtp(payload);
+  }
 
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
@@ -119,6 +130,11 @@
       handleVaultLocked();
     }).then((fn) => {
       unlistenLocked = fn;
+    }).catch(() => {});
+    void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
+      handleMailOtpEvent(event.payload);
+    }).then((fn) => {
+      unlistenMailOtp = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
@@ -168,6 +184,8 @@
     return () => {
       unlistenLocked?.();
       unlistenLocked = null;
+      unlistenMailOtp?.();
+      unlistenMailOtp = null;
     };
   });
 
@@ -189,7 +207,7 @@
     if (stage) stage.scrollTop = 0;
   });
 
-  // 双主题与防窥状态唯一同步点（设置抽屉 / 冷启动 / 快捷键都走这里）
+  // 双主题与隐私遮蔽状态唯一同步点（设置抽屉 / 冷启动 / 快捷键都走这里）
   $effect(() => {
     document.documentElement.setAttribute("data-theme", appState.theme);
     document.body.classList.toggle("masked", appState.mask);
@@ -220,35 +238,14 @@
     return false;
   }
 
-  /** 读取真实活跃验证码：最新未过期 verification_code_ref，仅校验非空后经 cold_blob_id 私拷。无命中返回 null。 */
-  async function readActiveOtp(): Promise<{ coldBlobId: string; mailboxEntityId: string; from: string } | null> {
-    if (!hasTauriRuntime()) return null;
-    try {
-      const page = await listMailMessages({});
-      const now = Date.now();
-      const items = (page.items ?? []).filter((m) => m.verification_code_ref);
-      // 最新优先：received_at 倒序
-      items.sort((a, b) => (b.received_at ?? 0) - (a.received_at ?? 0));
-      for (const m of items) {
-        if (m.verification_expires_at && m.verification_expires_at <= now) continue;
-        const ref = m.verification_code_ref;
-        if (!ref) continue;
-        try {
-          const plain = await revealSecret({ cold_blob_id: ref.cold_blob_id });
-          const code = plain.plaintext?.trim();
-          if (!code) continue;
-          const from = m.from && typeof m.from === "object"
-            ? String((m.from as { address?: unknown }).address ?? "")
-            : "";
-          return { coldBlobId: ref.cold_blob_id, mailboxEntityId: m.mailbox_entity_id, from };
-        } catch {
-          continue;
-        }
-      }
-      return null;
-    } catch {
-      return null;
-    }
+  /** 读取当前活跃被动验证码（零明文）：仅用 store 横幅的 cold_blob 私拷。 */
+  function readActiveOtp(): { coldBlobId: string; mailboxEntityId: string } | null {
+    const otp = vaultStore.activeMailOtp;
+    if (!otp) return null;
+    if (appState.locked) return null;
+    if (typeof otp.expires_at === "number" && otp.expires_at <= Date.now()) return null;
+    if (!otp.cold_blob_id || !otp.mailbox_entity_id) return null;
+    return { coldBlobId: otp.cold_blob_id, mailboxEntityId: otp.mailbox_entity_id };
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -296,8 +293,8 @@
       return;
     }
 
-    // ⌘/Ctrl + 1…4 · 主视图；⌘/Ctrl + Shift + 1…3 · 控制台标签
-    if (mod && /^Digit[1-4]$/.test(e.code)) {
+    // ⌘/Ctrl + 1…5 · 主视图；⌘/Ctrl + Shift + 1…3 · 控制台标签
+    if (mod && /^Digit[1-5]$/.test(e.code)) {
       const n = Number(e.code.slice(-1));
       e.preventDefault();
       if (e.shiftKey) {
@@ -306,7 +303,7 @@
           appState.consoleOpen = true;
         }
       } else {
-        appState.page = (["overview", "vault", "register", "graph"] as const)[n - 1];
+        appState.page = (["overview", "vault", "register", "mail", "graph"] as const)[n - 1];
       }
       return;
     }
@@ -318,27 +315,29 @@
       return;
     }
 
-    // ⌘/Ctrl + Shift + C · 复制最新验证码（注册台真实 OTP，无则轻提示）
+    // ⌘/Ctrl + Shift + C · 复制当前活跃被动验证码（零明文 · cold_blob 私拷）
     if (mod && e.shiftKey && e.key.toLowerCase() === "c" && !inField) {
       e.preventDefault();
-      if (appState.page === "register") {
-        void readActiveOtp().then((otp) => {
-          if (otp && !appState.mask) {
-            void privateCopy(
-              {
-                cold_blob_id: otp.coldBlobId,
-                target_entity_id: otp.mailboxEntityId,
-                target_field: "verification_code",
-                action: "totp_copy",
-                kind: "otp_copy",
-                context: "registration",
-              },
-              t("copied"),
-            );
-          } else {
-            showToast(appState.lang === "zh" ? "无可用验证码" : "No verification code available");
-          }
-        });
+      if (!appState.mask) {
+        const otp = readActiveOtp();
+        if (otp) {
+          const ctx = appState.page === "mail" ? "mail_hub" : "registration";
+          void privateCopy(
+            {
+              cold_blob_id: otp.coldBlobId,
+              target_entity_id: otp.mailboxEntityId,
+              target_field: "verification_code",
+              action: "totp_copy",
+              kind: "otp_copy",
+              context: ctx,
+            },
+            t("copied"),
+          );
+        } else {
+          showToast(t("mail_no_otp"));
+        }
+      } else {
+        showToast(t("mask_blocked"));
       }
       return;
     }
@@ -378,6 +377,8 @@
       <ViewVault />
     {:else if appState.page === "register"}
       <ViewRegister />
+    {:else if appState.page === "mail"}
+      <ViewMail />
     {:else if appState.page === "graph"}
       <ViewGraph />
     {:else}

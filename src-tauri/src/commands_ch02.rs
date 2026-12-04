@@ -4,11 +4,12 @@
 //! * 批 2 `P1A-BE-RISK` 暂存/风险/图谱入口已全部接入真实 SQLCipher 实现；
 //! * 命令层不持有任何 SQL 字符串，仅做 DTO 映射与邻接索引刷新。
 
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::core::entities::{
-    SecretRef, UsageAction, UsageContext, UsageKind, CONTRACT_VERSION,
+    MailChannelProtocol, MailChannelTlsMode, SecretRef, UsageAction, UsageContext, UsageKind,
+    CONTRACT_VERSION,
 };
 use crate::core::fingerprint;
 use crate::core::risk;
@@ -19,22 +20,29 @@ use crate::core::{clipboard, crypto};
 use crate::ipc::{
     ActivityHeartbeatResponse, AddressFingerprintRequest, AddressFingerprintResponse, AppealLog,
     AppealLogQuery, CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
-    CommitRegistrationRequest, CommitRegistrationResponse, CreateStagingProposalRequest,
-    DatabaseInitResult, DeleteEdgeRequest, DeleteEdgeResponse, DeleteEntityRequest,
-    DeleteEntityResponse, EdgeNeighborhood, EdgeQuery, EntityDetail, EntityQuery, EntitySummary,
-    EnvelopeStatus, FieldHistoryEntry, FieldHistoryQuery, ForgeMasterKeyRequest,
-    ForgeMasterKeyResponse, GraphProjectionResponse, Group, IpSnapshot, IpSnapshotQuery, IpcError,
-    IpcErrorCode, ListStagingQuery, LockVaultResult, MailHubSnapshot, MailMessage, MailMessageQuery,
-    OverviewSnapshot, Page, PassphraseStrengthLevel, PassphraseStrengthReport,
-    PreflightScoreRequest, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
-    RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest, RegistrationDraft,
-    RegistrationDraftQuery, ResolveStagingRequest, ResolveStagingResponse, RestoreEntityRequest,
-    RevealSecretRequest, RevealSecretResponse, RiskPropagationReport, RollbackFieldRequest,
-    RollbackFieldResponse, RotatePassphraseRequest, RotatePassphraseResponse,
-    SaveRegistrationDraftRequest, SealSecretRequest, SecurityPrefs, StagingProposal,
-    UnlockVaultRequest, UnlockVaultResult, UpsertEdgeRequest, UpsertEntityRequest, UpsertGroupRequest,
-    UsageEvent, UsageEventQuery, VaultEnvelopeProbeResponse, VaultSecurityStatus,
+    CommitRegistrationRequest, CommitRegistrationResponse, CreateAppealFromMailRequest,
+    CreateStagingProposalRequest, DatabaseInitResult, DeleteEdgeRequest, DeleteEdgeResponse,
+    DeleteEntityRequest, DeleteEntityResponse, DeleteMailChannelRequest, DeleteMailChannelResponse,
+    DiscoverUnmanagedMailRequest, DiscoverUnmanagedMailResponse, EdgeNeighborhood, EdgeQuery,
+    EntityDetail, EntityQuery, EntitySummary, EnvelopeStatus, FieldHistoryEntry, FieldHistoryQuery,
+    ForgeMasterKeyRequest, ForgeMasterKeyResponse, GetActiveMailOtpRequest,
+    GetMailSanitizedBodyRequest, GraphProjectionResponse, Group, ImportEmlRequest,
+    ImportEmlResponse, IpSnapshot, IpSnapshotQuery, IpcError, IpcErrorCode,
+    ListMailboxAccountsRequest, ListStagingQuery, LockVaultResult, MailChannelView,
+    MailHubSnapshot, MailMessage, MailMessageQuery, MailOtpBannerDto, MailSanitizedBodyResponse,
+    MailSearchQuery, MarkMailReadRequest, OverviewSnapshot, Page, PassphraseStrengthLevel,
+    PassphraseStrengthReport, PreflightScoreRequest, PreflightScoreResponse, PrivateCopyRequest,
+    PrivateCopyResponse, RebindEdgeRequest, RebindEdgeResponse, RecordUsageEventRequest,
+    RegistrationDraft, RegistrationDraftQuery, ResolveStagingRequest, ResolveStagingResponse,
+    RestoreEntityRequest, RevealSecretRequest, RevealSecretResponse, RiskPropagationReport,
+    RollbackFieldRequest, RollbackFieldResponse, RotatePassphraseRequest, RotatePassphraseResponse,
+    SaveRegistrationDraftRequest, SealSecretRequest, SecurityPrefs, SoftDeleteMailRequest,
+    SoftDeleteMailResponse, StagingProposal, SyncMailChannelRequest, SyncMailChannelResponse,
+    UnlockVaultRequest, UnlockVaultResult, UpsertEdgeRequest, UpsertEntityRequest,
+    UpsertGroupRequest, UpsertMailChannelRequest, UsageEvent, UsageEventQuery,
+    VaultEnvelopeProbeResponse, VaultSecurityStatus,
 };
+use crate::mail::{bridge, ingest};
 use crate::runtime::{VaultRuntime, VaultSession};
 
 fn refresh_index(session: &mut VaultSession) -> Result<(), IpcError> {
@@ -125,10 +133,7 @@ pub async fn vault_forge_master_key(
     state: State<'_, VaultRuntime>,
     request: ForgeMasterKeyRequest,
 ) -> Result<ForgeMasterKeyResponse, IpcError> {
-    VaultRuntime::enforce_passphrase_strength(
-        &request.passphrase,
-        request.confirm_weak_ack,
-    )?;
+    VaultRuntime::enforce_passphrase_strength(&request.passphrase, request.confirm_weak_ack)?;
     let params = request
         .argon2_params
         .unwrap_or_else(VaultRuntime::default_argon2_params);
@@ -214,9 +219,7 @@ pub async fn vault_rotate_passphrase(
     request: RotatePassphraseRequest,
 ) -> Result<RotatePassphraseResponse, IpcError> {
     if state.is_locked() {
-        return Err(IpcError::crypto_locked(
-            "口令轮换要求金库处于已解锁状态",
-        ));
+        return Err(IpcError::crypto_locked("口令轮换要求金库处于已解锁状态"));
     }
     VaultRuntime::enforce_passphrase_strength(&request.new_passphrase, request.confirm_weak_ack)?;
     let data_dir = state.data_dir().to_path_buf();
@@ -266,6 +269,7 @@ pub fn vault_private_copy(
         }
         None => state.security_prefs().clipboard_ttl_secs,
     };
+    let expected_epoch = state.session_epoch();
     let target_entity_id = request.target_entity_id.clone();
     let target_field = request.target_field.clone();
     let cold_blob_id = request.cold_blob_id.clone();
@@ -274,6 +278,35 @@ pub fn vault_private_copy(
     let context = request.context.unwrap_or(UsageContext::Vault);
 
     let (sha256, usage_event_id) = state.with_session(|session| {
+        state.ensure_session_epoch(expected_epoch)?;
+
+        // Phase 2A：OTP 冷块专用复制通道（禁止明文 reveal，仅允许未过期复制）。
+        if let Some(blob_id) = cold_blob_id.as_deref() {
+            let now = crate::mail::parser::now_millis();
+            if let Some(otp) = ingest::authorize_otp_copy(&session.db, &session.cold, blob_id, now)?
+            {
+                let record = RecordUsageEventRequest {
+                    action: Some(UsageAction::PrivateCopy),
+                    kind: Some(UsageKind::OtpCopy),
+                    target_entity_id: otp.mailbox_entity_id.clone(),
+                    target_field: Some("verification_code".to_string()),
+                    platform_id: None,
+                    group_id: None,
+                    context: UsageContext::MailHub,
+                    occurred_at: None,
+                    session_id: None,
+                    detail: Some(format!("otp_copy msg={} ttl={ttl_secs}s", otp.message_id)),
+                };
+                let event =
+                    repo::record_usage_event(&session.db, &record).map_err(IpcError::from)?;
+                // 提交点 2：剪贴板写入前再次复核会话代次。
+                state.ensure_session_epoch(expected_epoch)?;
+                let sha256 = clipboard::copy_private(otp.plaintext.as_str(), ttl_secs)
+                    .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
+                return Ok((sha256, Some(event.id)));
+            }
+        }
+
         let plaintext: Zeroizing<String> = match cold_blob_id.as_deref() {
             Some(blob_id) => {
                 let bytes = session.cold.get(blob_id).map_err(IpcError::storage)?;
@@ -310,6 +343,7 @@ pub fn vault_private_copy(
             None
         };
 
+        state.ensure_session_epoch(expected_epoch)?;
         let sha256 = clipboard::copy_private(plaintext.as_str(), ttl_secs)
             .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
         Ok((sha256, usage_event_id))
@@ -324,9 +358,7 @@ pub fn vault_private_copy(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_get_security_prefs(
-    state: State<'_, VaultRuntime>,
-) -> Result<SecurityPrefs, IpcError> {
+pub fn vault_get_security_prefs(state: State<'_, VaultRuntime>) -> Result<SecurityPrefs, IpcError> {
     Ok(state.security_prefs())
 }
 
@@ -469,9 +501,7 @@ pub fn vault_list_mail_messages(
     state: State<'_, VaultRuntime>,
     query: MailMessageQuery,
 ) -> Result<Page<MailMessage>, IpcError> {
-    state.with_session(|session| {
-        repo::list_mail_messages(&session.db, &query).map_err(Into::into)
-    })
+    state.with_session(|session| repo::list_mail_messages(&session.db, &query).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -479,9 +509,7 @@ pub fn vault_list_ip_snapshots(
     state: State<'_, VaultRuntime>,
     query: IpSnapshotQuery,
 ) -> Result<Page<IpSnapshot>, IpcError> {
-    state.with_session(|session| {
-        repo::list_ip_snapshots(&session.db, &query).map_err(Into::into)
-    })
+    state.with_session(|session| repo::list_ip_snapshots(&session.db, &query).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -489,9 +517,7 @@ pub fn vault_list_usage_events(
     state: State<'_, VaultRuntime>,
     query: UsageEventQuery,
 ) -> Result<Page<UsageEvent>, IpcError> {
-    state.with_session(|session| {
-        repo::list_usage_events(&session.db, &query).map_err(Into::into)
-    })
+    state.with_session(|session| repo::list_usage_events(&session.db, &query).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -499,9 +525,7 @@ pub fn vault_list_field_history(
     state: State<'_, VaultRuntime>,
     query: FieldHistoryQuery,
 ) -> Result<Page<FieldHistoryEntry>, IpcError> {
-    state.with_session(|session| {
-        repo::list_field_history(&session.db, &query).map_err(Into::into)
-    })
+    state.with_session(|session| repo::list_field_history(&session.db, &query).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -509,9 +533,7 @@ pub fn vault_list_appeal_logs(
     state: State<'_, VaultRuntime>,
     query: AppealLogQuery,
 ) -> Result<Page<AppealLog>, IpcError> {
-    state.with_session(|session| {
-        repo::list_appeal_logs(&session.db, &query).map_err(Into::into)
-    })
+    state.with_session(|session| repo::list_appeal_logs(&session.db, &query).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -667,9 +689,8 @@ pub fn vault_record_usage_event(
     state: State<'_, VaultRuntime>,
     request: RecordUsageEventRequest,
 ) -> Result<UsageEvent, IpcError> {
-    state.with_session(|session| {
-        repo::record_usage_event(&session.db, &request).map_err(Into::into)
-    })
+    state
+        .with_session(|session| repo::record_usage_event(&session.db, &request).map_err(Into::into))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -724,7 +745,9 @@ pub fn vault_create_staging_proposal(
     state: State<'_, VaultRuntime>,
     request: CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
-    state.with_session(|session| staging::create_staging_proposal(&session.db, &session.cold, &request))
+    state.with_session(|session| {
+        staging::create_staging_proposal(&session.db, &session.cold, &request)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -733,8 +756,7 @@ pub fn vault_resolve_staging_proposal(
     request: ResolveStagingRequest,
 ) -> Result<ResolveStagingResponse, IpcError> {
     state.with_session(|session| {
-        let response =
-            staging::resolve_staging_proposal(&session.db, &session.cold, &request)?;
+        let response = staging::resolve_staging_proposal(&session.db, &session.cold, &request)?;
         refresh_index(session)?;
         Ok(response)
     })
@@ -753,9 +775,7 @@ pub fn vault_preflight_score(
     state: State<'_, VaultRuntime>,
     request: PreflightScoreRequest,
 ) -> Result<PreflightScoreResponse, IpcError> {
-    state.with_session(|session| {
-        risk::preflight_score(&session.db, &session.index, &request)
-    })
+    state.with_session(|session| risk::preflight_score(&session.db, &session.index, &request))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -763,6 +783,349 @@ pub fn vault_get_graph_projection(
     state: State<'_, VaultRuntime>,
 ) -> Result<GraphProjectionResponse, IpcError> {
     state.with_session(|session| risk::project_graph(&session.db, &session.index))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2A：邮箱中枢 13 条命令（通道 / 同步 / 阅读 / OTP / 发现）
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_mail_channels(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<MailChannelView>, IpcError> {
+    state.with_session(|session| repo::list_mail_channels(&session.db).map_err(Into::into))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_mail_channel(
+    state: State<'_, VaultRuntime>,
+    request: UpsertMailChannelRequest,
+) -> Result<MailChannelView, IpcError> {
+    state.with_session(|session| {
+        repo::upsert_mail_channel(&session.db, &session.cold, &request).map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_delete_mail_channel(
+    state: State<'_, VaultRuntime>,
+    request: DeleteMailChannelRequest,
+) -> Result<DeleteMailChannelResponse, IpcError> {
+    state.with_session(|session| {
+        repo::delete_mail_channel(&session.db, &request).map_err(Into::into)
+    })
+}
+
+fn sync_channel_frame(
+    state: &VaultRuntime,
+    channel_id: &str,
+    max_messages: u32,
+) -> Result<(bridge::SyncChannelFrame, u64, String), IpcError> {
+    state.with_session(|session| {
+        let view = repo::get_mail_channel(&session.db, channel_id)?;
+        let record = view.channel.clone();
+        if matches!(record.protocol, MailChannelProtocol::EmlImport) {
+            return Err(IpcError::invalid_argument(
+                "eml_import 通道不需要网络同步，请使用 vault_import_eml",
+            ));
+        }
+        let host = record
+            .host
+            .clone()
+            .ok_or_else(|| IpcError::validation_failed("邮箱通道缺少 host"))?;
+        let port = record
+            .port
+            .ok_or_else(|| IpcError::validation_failed("邮箱通道缺少 port"))?;
+        let credential = record
+            .credential_ref
+            .as_ref()
+            .ok_or_else(|| IpcError::validation_failed("邮箱通道缺少凭据"))?;
+        let password = Zeroizing::new(
+            String::from_utf8(
+                session
+                    .cold
+                    .get(&credential.cold_blob_id)
+                    .map_err(IpcError::storage)?,
+            )
+            .map_err(|_| IpcError::storage("邮箱凭据不是 UTF-8"))?,
+        );
+        let proxy = match record.proxy_node_id.as_deref() {
+            Some(proxy_id) => {
+                let proxy = ingest::proxy_config(&session.db, &session.cold, proxy_id)?;
+                Some(bridge::ProxyEndpointFrame {
+                    host: proxy.host,
+                    port: proxy.port,
+                    username: proxy.username.map(|value| value.to_string()),
+                    password: proxy.password.map(|value| value.to_string()),
+                })
+            }
+            None => None,
+        };
+        let username = record
+            .username
+            .clone()
+            .unwrap_or_else(|| view.mailbox_address.clone());
+        let frame = bridge::SyncChannelFrame {
+            channel_id: record.id.clone(),
+            host,
+            port,
+            tls_mode: match record.tls_mode {
+                MailChannelTlsMode::ImplicitTls => bridge::BridgeTlsMode::ImplicitTls,
+                MailChannelTlsMode::Starttls => bridge::BridgeTlsMode::Starttls,
+                MailChannelTlsMode::None => bridge::BridgeTlsMode::None,
+            },
+            username,
+            password: password.to_string(),
+            proxy,
+            folder: record.folder.clone(),
+            uidvalidity: record
+                .uidvalidity
+                .map(|value| value.min(u32::MAX as u64) as u32),
+            last_uid: record.last_uid.min(u32::MAX as u64) as u32,
+            max_messages: max_messages.clamp(1, 200),
+            is_proton_bridge: matches!(record.protocol, MailChannelProtocol::ProtonBridge),
+        };
+        Ok((frame, record.channel_version, view.mailbox_address))
+    })
+}
+
+fn sync_mail_channel_blocking(
+    app: &tauri::AppHandle,
+    request: SyncMailChannelRequest,
+) -> Result<SyncMailChannelResponse, IpcError> {
+    let state = app.state::<VaultRuntime>();
+    let epoch = state.session_epoch();
+    let now = crate::mail::parser::now_millis();
+    let max_messages = request.max_messages.unwrap_or(50).clamp(1, 200);
+    let mailbox_entity_id = state.with_session(|session| {
+        let view = repo::get_mail_channel(&session.db, &request.channel_id)?;
+        Ok(view.channel.mailbox_entity_id)
+    })?;
+    let (frame, expected_version, mailbox_address) =
+        sync_channel_frame(&state, &request.channel_id, max_messages)?;
+    let folder = frame.folder.clone();
+
+    let (handle, mut io) = bridge::spawn_supervised()?;
+    let cleanup = handle.clone();
+    if let Err(rejected) = state.register_bridge(epoch, handle) {
+        rejected.terminate_and_wait();
+        return Err(IpcError::crypto_locked(
+            "侧车注册时会话已锁定，已立即终止 mail-bridge",
+        ));
+    }
+
+    let run = (|| -> Result<SyncMailChannelResponse, IpcError> {
+        io.handshake()?;
+        let fetched = io.sync(frame)?;
+        io.shutdown()?;
+        cleanup.mark_finished();
+
+        let pairs: Vec<(u32, Vec<u8>)> = fetched
+            .messages
+            .into_iter()
+            .map(|message| (message.uid, message.raw_eml))
+            .collect();
+        let mut pending_otp = None;
+        let outcome = state.with_session(|session| {
+            state.ensure_session_epoch(epoch)?;
+            let outcome = ingest::sync_ingest(
+                &session.db,
+                &session.cold,
+                &request.channel_id,
+                expected_version,
+                &mailbox_entity_id,
+                &mailbox_address,
+                &folder,
+                fetched.uidvalidity,
+                fetched.uidvalidity_reset,
+                &pairs,
+                now,
+            )?;
+            pending_otp = outcome.pending_otp.clone();
+            Ok(outcome)
+        })?;
+
+        // 提交点 3：事件发送前再次复核会话代次。
+        if let Some(pending) = pending_otp {
+            state.ensure_session_epoch(epoch)?;
+            app.emit("vault://mail-otp", pending.banner(epoch))
+                .map_err(join_error)?;
+        }
+        Ok(SyncMailChannelResponse {
+            channel_id: request.channel_id.clone(),
+            channel_version: outcome.channel_version,
+            fetched_count: outcome.fetched_count,
+            inserted_count: outcome.inserted_count,
+            uidvalidity_reset: outcome.uidvalidity_reset,
+            sync_status: crate::core::entities::MailChannelSyncStatus::Ok,
+            last_sync_at: outcome.last_sync_at,
+            last_error: None,
+        })
+    })();
+
+    if let Err(err) = &run {
+        cleanup.terminate_and_wait();
+        let _ = state.with_session(|session| {
+            ingest::mark_channel_error(
+                &session.db,
+                &request.channel_id,
+                expected_version,
+                &err.message,
+                crate::mail::parser::now_millis(),
+            )
+        });
+    }
+    state.unregister_bridge(cleanup.id());
+    run
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_sync_mail_channel(
+    app: tauri::AppHandle,
+    request: SyncMailChannelRequest,
+) -> Result<SyncMailChannelResponse, IpcError> {
+    tauri::async_runtime::spawn_blocking(move || sync_mail_channel_blocking(&app, request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_import_eml(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    request: ImportEmlRequest,
+) -> Result<ImportEmlResponse, IpcError> {
+    let epoch = state.session_epoch();
+    let now = crate::mail::parser::now_millis();
+    let raw = match (
+        request.raw_eml_text.as_deref(),
+        request.raw_eml_base64.as_deref(),
+    ) {
+        (Some(text), _) if !text.trim().is_empty() => text.as_bytes().to_vec(),
+        (_, Some(base64)) if !base64.trim().is_empty() => bridge::base64_decode(base64)?,
+        _ => {
+            return Err(IpcError::invalid_argument(
+                "raw_eml_text 与 raw_eml_base64 至少提供一个非空值",
+            ))
+        }
+    };
+    let mut pending_otp = None;
+    let outcome = state.with_session(|session| {
+        state.ensure_session_epoch(epoch)?;
+        let outcome = ingest::ingest_eml(
+            &session.db,
+            &session.cold,
+            &request.mailbox_entity_id,
+            request.channel_id.as_deref(),
+            &raw,
+            now,
+        )?;
+        pending_otp = outcome.pending_otp.clone();
+        Ok(outcome)
+    })?;
+    if let Some(pending) = pending_otp {
+        state.ensure_session_epoch(epoch)?;
+        app.emit("vault://mail-otp", pending.banner(epoch))
+            .map_err(join_error)?;
+    }
+    Ok(ImportEmlResponse {
+        has_otp: outcome.has_otp,
+        duplicate: outcome.duplicate,
+        blocked_resource_count: outcome.blocked_resource_count,
+        message: outcome.message,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_search_mail_messages(
+    state: State<'_, VaultRuntime>,
+    query: MailSearchQuery,
+) -> Result<Page<crate::ipc::MailMessageListItem>, IpcError> {
+    let now = crate::mail::parser::now_millis();
+    state.with_session(|session| {
+        repo::purge_expired_otp(
+            &session.db,
+            &session.cold,
+            query.mailbox_entity_id.as_deref(),
+            now,
+        )?;
+        repo::search_mail_messages(&session.db, &query, now).map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_get_mail_sanitized_body(
+    state: State<'_, VaultRuntime>,
+    request: GetMailSanitizedBodyRequest,
+) -> Result<MailSanitizedBodyResponse, IpcError> {
+    let now = crate::mail::parser::now_millis();
+    state.with_session(|session| {
+        let _ = repo::purge_expired_otp(&session.db, &session.cold, None, now);
+        ingest::get_sanitized_body(&session.db, &session.cold, &request, now)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mark_mail_read(
+    state: State<'_, VaultRuntime>,
+    request: MarkMailReadRequest,
+) -> Result<MailMessage, IpcError> {
+    state.with_session(|session| repo::mark_mail_read(&session.db, &request).map_err(Into::into))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_soft_delete_mail(
+    state: State<'_, VaultRuntime>,
+    request: SoftDeleteMailRequest,
+) -> Result<SoftDeleteMailResponse, IpcError> {
+    state.with_session(|session| repo::soft_delete_mail(&session.db, &request).map_err(Into::into))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_create_appeal_from_mail(
+    state: State<'_, VaultRuntime>,
+    request: CreateAppealFromMailRequest,
+) -> Result<AppealLog, IpcError> {
+    state.with_session(|session| {
+        repo::create_appeal_from_mail(&session.db, &request).map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_discover_unmanaged_accounts(
+    state: State<'_, VaultRuntime>,
+    request: DiscoverUnmanagedMailRequest,
+) -> Result<DiscoverUnmanagedMailResponse, IpcError> {
+    state.with_session(|session| ingest::discover_unmanaged(&session.db, &session.cold, &request))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_get_active_mail_otp(
+    state: State<'_, VaultRuntime>,
+    request: GetActiveMailOtpRequest,
+) -> Result<Option<MailOtpBannerDto>, IpcError> {
+    let now = crate::mail::parser::now_millis();
+    state.with_session(|session| {
+        let epoch = state.session_epoch();
+        ingest::active_otp_banner(
+            &session.db,
+            &session.cold,
+            request.mailbox_entity_id.as_deref(),
+            epoch,
+            now,
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_mailbox_accounts(
+    state: State<'_, VaultRuntime>,
+    request: ListMailboxAccountsRequest,
+) -> Result<Vec<crate::ipc::MailboxBoundAccountSummary>, IpcError> {
+    state.with_session(|session| {
+        repo::list_mailbox_accounts(&session.db, request.mailbox_entity_id.as_deref())
+            .map_err(Into::into)
+    })
 }
 
 #[cfg(test)]
@@ -796,7 +1159,10 @@ mod tests {
         assert_eq!(status.envelope_status, EnvelopeStatus::IntegrityUnchecked);
         assert_eq!(status.outbound_connections, 0);
         assert_eq!(status.hot_store, "sqlcipher_single_source");
-        assert!(!dir.join("vault.db").exists(), "锁态不得创建/打开数据库文件");
+        assert!(
+            !dir.join("vault.db").exists(),
+            "锁态不得创建/打开数据库文件"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -839,9 +1205,7 @@ mod tests {
             &MasterKey::from_bytes([51u8; 32]),
         )
         .unwrap();
-        envelope
-            .save_atomic(&dir.join(ENVELOPE_FILE))
-            .unwrap();
+        envelope.save_atomic(&dir.join(ENVELOPE_FILE)).unwrap();
     }
 
     #[test]

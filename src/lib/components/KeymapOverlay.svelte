@@ -24,7 +24,7 @@
       rows: [
         { label: t("k_search"), mac: ["⌘", "K"], win: ["Ctrl", "K"] },
         { label: t("k_console"), mac: ["⌘", "J"], win: ["Ctrl", "J"] },
-        { label: t("k_view"), mac: ["⌘", "1…4"], win: ["Ctrl", "1…4"] },
+        { label: t("k_view"), mac: ["⌘", "1…5"], win: ["Ctrl", "1…5"] },
         { label: t("k_keymap"), mac: ["⌘", "/"], win: ["Ctrl", "/"] },
         { label: t("k_otp"), mac: ["⌘", "⇧", "C"], win: ["Ctrl", "Shift", "C"] },
       ],
