@@ -566,7 +566,7 @@ export interface MailMessage {
   linked_platform_ids?: string[];
   link_status: MailLinkStatus;
   risk_flags?: MailRiskFlag[];
-  is_read?: boolean;
+  is_read: boolean;
   labels?: string[];
   created_at: number;
 }
@@ -731,9 +731,9 @@ export interface AppealLog {
   status: AppealStatus;
   opened_at: number;
   closed_at?: number;
-  timeline?: AppealTimelineEntry[];
+  timeline: AppealTimelineEntry[];
   template?: AppealTemplate;
-  sensitive_audit?: boolean;
+  sensitive_audit: boolean;
   related_usage_event_ids?: string[];
   summary?: string;
   notes?: string;
@@ -844,9 +844,9 @@ export interface PageRequest {
 }
 
 export interface Page<T> {
-  items?: T[];
+  items: T[];
   next_cursor?: string;
-  total?: number;
+  total: number;
 }
 
 export interface EntityQuery {

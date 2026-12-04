@@ -104,6 +104,8 @@
   let runSeq = 0;
   let toolSeq = 0;
   let disposed = false;
+  let diffPulseActive = $state(false);
+  let diffPulseTimer: ReturnType<typeof setTimeout> | null = null;
 
   const quickCommands = $derived([
     { key: "q_risk", cmd: t("q_risk") },
@@ -120,6 +122,11 @@
   function clearTimers() {
     for (const id of timers) clearTimeout(id);
     timers = [];
+    if (diffPulseTimer !== null) {
+      clearTimeout(diffPulseTimer);
+      diffPulseTimer = null;
+    }
+    diffPulseActive = false;
   }
 
   function schedule(fn: () => void, ms: number) {
@@ -804,6 +811,28 @@
     }
   });
 
+  // 注入高亮 1.5s 自褪：仅驱动 diff-row 的 diff-pulse 类；撤销快照独立保留在
+  // vaultStore.consoleInjection.active，高亮褪去后仍可经 [撤销本次注入 ⌘Z] / Ctrl+Z 撤销。
+  $effect(() => {
+    const inj = vaultStore.consoleInjection;
+    void inj.seq;
+    if (inj.active && inj.pulseUntil > Date.now()) {
+      diffPulseActive = true;
+      if (diffPulseTimer !== null) clearTimeout(diffPulseTimer);
+      const wait = Math.max(0, inj.pulseUntil - Date.now());
+      diffPulseTimer = setTimeout(() => {
+        diffPulseActive = false;
+        diffPulseTimer = null;
+      }, wait);
+    } else if (!inj.active) {
+      if (diffPulseTimer !== null) {
+        clearTimeout(diffPulseTimer);
+        diffPulseTimer = null;
+      }
+      diffPulseActive = false;
+    }
+  });
+
   // 指令台打开即单次 Ollama 探活（已有结果 / 探活中不重复请求）。
   $effect(() => {
     if (appState.consoleOpen && appState.consoleTab === "cmd") void ensureOllamaProbe();
@@ -1006,7 +1035,7 @@
               {#if artifact.diffs.length > 0}
                 <div class="diff-list">
                   {#each artifact.diffs as d, i (d.slot_key + i)}
-                    <div class="diff-row" class:diff-pulse={vaultStore.consoleInjection.active}>
+                    <div class="diff-row" class:diff-pulse={diffPulseActive}>
                       <span class="diff-slot f-mono">{d.slot_key}</span>
                       <span class="diff-label">{d.label}</span>
                       <span class="diff-old f-mono">{t("cmd_diff_old")} {d.old_value || "—"}</span>
