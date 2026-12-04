@@ -917,16 +917,20 @@ export async function getMailSanitizedBody(message_id: string): Promise<MailSani
   });
 }
 
-export async function markMailRead(request: MarkMailReadRequest): Promise<boolean> {
+export async function markMailRead(request: MarkMailReadRequest): Promise<MailMessage | null> {
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
-    return false;
+    return null;
   }
   return withLoading(async () => {
     const epoch = sessionEpoch;
-    await invokeCommand<unknown>("vault_mark_mail_read", { request });
-    if (epoch !== sessionEpoch) return false;
-    return true;
+    const updated = await invokeCommand<MailMessage>("vault_mark_mail_read", { request });
+    if (epoch !== sessionEpoch) return null;
+    const idx = vaultStore.mailMessages.findIndex((item) => item.message.id === updated.id);
+    if (idx >= 0) {
+      vaultStore.mailMessages[idx] = { ...vaultStore.mailMessages[idx], message: updated };
+    }
+    return updated;
   });
 }
 
@@ -943,14 +947,14 @@ export async function softDeleteMail(request: SoftDeleteMailRequest): Promise<So
   });
 }
 
-export async function createAppealFromMail(request: CreateAppealFromMailRequest): Promise<unknown> {
+export async function createAppealFromMail(request: CreateAppealFromMailRequest): Promise<AppealLog | null> {
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
     return null;
   }
   return withLoading(async () => {
     const epoch = sessionEpoch;
-    const res = await invokeCommand<unknown>("vault_create_appeal_from_mail", { request });
+    const res = await invokeCommand<AppealLog>("vault_create_appeal_from_mail", { request });
     if (epoch !== sessionEpoch) return null;
     return res;
   });
@@ -1663,11 +1667,11 @@ export function clearConsoleInjection(): void {
   };
 }
 
-/** 合并邮箱中枢策略补丁（不涉及任何网络直连）。 */
+/** 合并邮箱中枢策略补丁（不涉及任何网络直连）。代理隔离恒为只读开启，不可关闭。 */
 export function setMailPolicy(
   patch: Partial<{ requireProxyIsolation: boolean; defaultCacheDays: 0 | 30 | 90 }>,
 ): void {
-  vaultStore.mailPolicy = { ...vaultStore.mailPolicy, ...patch };
+  vaultStore.mailPolicy = { ...vaultStore.mailPolicy, ...patch, requireProxyIsolation: true };
 }
 
 /** 预览态本地意图判定：仅用于指令台演示 diff，不产生任何持久化副作用。 */

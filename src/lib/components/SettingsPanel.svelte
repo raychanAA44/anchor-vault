@@ -222,21 +222,18 @@
   let lastCacheSync = $state<string | null>(null);
   const mailChannelViews = $derived(vaultStore.mailChannels);
 
-  function toggleProxyIsolation() {
-    setMailPolicy({ requireProxyIsolation: !mailPolicy.requireProxyIsolation });
-    if (!hasTauriRuntime()) {
-      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
-    }
-  }
-
   function setCacheDays(days: 0 | 30 | 90) {
     setMailPolicy({ defaultCacheDays: days });
     lastCacheSync = null;
+    if (hasTauriRuntime()) {
+      void syncCacheToChannels();
+    } else {
+      showToast(appState.lang === "zh" ? "已设为默认 · 新建通道生效（预览态非持久化）" : "Saved as default · applies to new channels (preview non-persistent)");
+    }
   }
 
   function isLoopbackHost(host: string | undefined): boolean {
-    const h = (host ?? "").trim().toLowerCase();
-    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+    return host?.trim() === "127.0.0.1";
   }
 
   async function syncCacheToChannels() {
@@ -248,6 +245,13 @@
     syncingCache = true;
     try {
       const views = await listMailChannels();
+      if (views.length === 0) {
+        lastCacheSync = appState.lang === "zh"
+          ? "已设为默认 · 新建通道生效"
+          : "Saved as default · applies to new channels";
+        showToast(lastCacheSync);
+        return;
+      }
       let updated = 0;
       let skipped = 0;
       for (const view of views) {
@@ -628,11 +632,10 @@
       </section>
       <section class="st-section">
         <div class="st-sec-title f-mono">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
-        <div class="st-row">
-          <span class="st-label">{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
-          <button class="st-toggle" class:on={mailPolicy.requireProxyIsolation} onclick={toggleProxyIsolation} aria-pressed={mailPolicy.requireProxyIsolation}>
-            {mailPolicy.requireProxyIsolation ? "ON" : "OFF"}
-          </button>
+        <div class="st-status-row">
+          <span class="dot-ok"></span>
+          <span>{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
+          <b class="f-mono">{appState.lang === "zh" ? "强制锁定 · 仅 127.0.0.1 Proton Bridge 免代理" : "Enforced · 127.0.0.1 Proton Bridge only"}</b>
         </div>
         <div class="st-hint f-mono">{appState.lang === "zh" ? "2A imap_readonly 经代理出站；127.0.0.1 Proton Bridge 本地回环例外" : "2A imap_readonly via proxy; 127.0.0.1 Proton Bridge loopback exempt"}</div>
         <div class="st-row">
