@@ -7,7 +7,12 @@
 //! 2. 将 `<a href>` 改写为 `[link: domain]`，剥离危险元素；
 //! 3. 交给 `ammonia` 严格白名单（无 `src`、无 `href`、无 `style`）。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode};
+use html5ever::{Attribute, LocalName, Namespace, QualName};
 
 use crate::core::entities::MailRiskFlag;
 use crate::ipc::MailBlockedResource;
@@ -29,21 +34,6 @@ fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
         .to_ascii_lowercase()
         .find(&needle.to_ascii_lowercase())
         .map(|offset| from + offset)
-}
-
-fn tag_name(lower: &str, start: usize) -> (String, usize) {
-    let bytes = lower.as_bytes();
-    let mut cursor = start + 1;
-    if cursor < bytes.len() && bytes[cursor] == b'/' {
-        cursor += 1;
-    }
-    let name_start = cursor;
-    while cursor < bytes.len()
-        && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'-' | b'_' | b':'))
-    {
-        cursor += 1;
-    }
-    (lower[name_start..cursor].to_string(), cursor)
 }
 
 fn tag_end(html: &str, from: usize) -> Option<usize> {
@@ -115,36 +105,6 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
-fn count_event_attrs(attrs: &str) -> u32 {
-    let lower = attrs.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut count = 0;
-    let mut cursor = 0;
-    while cursor + 2 < bytes.len() {
-        let is_start =
-            cursor == 0 || !bytes[cursor - 1].is_ascii_alphanumeric() && bytes[cursor - 1] != b'-';
-        if is_start
-            && bytes[cursor] == b'o'
-            && bytes[cursor + 1] == b'n'
-            && bytes[cursor + 2].is_ascii_alphanumeric()
-        {
-            let mut end = cursor + 2;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                end += 1;
-            }
-            let mut after = end;
-            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                after += 1;
-            }
-            if bytes.get(after) == Some(&b'=') {
-                count += 1;
-            }
-        }
-        cursor += 1;
-    }
-    count
-}
-
 fn url_domain(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -172,15 +132,446 @@ fn url_domain(url: &str) -> Option<String> {
     }
 }
 
-fn count_css_urls(html: &str) -> u32 {
-    let lower = html.to_ascii_lowercase();
-    let mut count = 0;
-    let mut from = 0;
-    while let Some(offset) = lower[from..].find("url(") {
-        count += 1;
-        from += offset + 4;
+/// 统计 CSS 文本中真实的 `url(...)` 函数数量。
+///
+/// 跳过注释与字符串字面量，并要求 `url` 前不是标识符字符，避免把
+/// `myurl(` 或说明文字误计为远程资源。
+fn count_css_urls(css: &str) -> u32 {
+    let bytes = css.as_bytes();
+    let mut cursor = 0usize;
+    let mut count = 0u32;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor += 2;
+            while cursor + 1 < bytes.len()
+                && !(bytes[cursor] == b'*' && bytes[cursor + 1] == b'/')
+            {
+                cursor += 1;
+            }
+            cursor = (cursor + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(bytes[cursor], b'"' | b'\'') {
+            let quote = bytes[cursor];
+            cursor += 1;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    cursor = (cursor + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[cursor] == quote {
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            continue;
+        }
+        if cursor + 3 <= bytes.len()
+            && bytes[cursor].eq_ignore_ascii_case(&b'u')
+            && bytes[cursor + 1].eq_ignore_ascii_case(&b'r')
+            && bytes[cursor + 2].eq_ignore_ascii_case(&b'l')
+            && (cursor == 0
+                || !bytes[cursor - 1].is_ascii_alphanumeric()
+                    && !matches!(bytes[cursor - 1], b'_' | b'-'))
+        {
+            let mut open = cursor + 3;
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if bytes.get(open) == Some(&b'(') {
+                let mut end = open + 1;
+                let mut quote: Option<u8> = None;
+                while end < bytes.len() {
+                    let byte = bytes[end];
+                    if let Some(q) = quote {
+                        if byte == q {
+                            quote = None;
+                        }
+                    } else if matches!(byte, b'"' | b'\'') {
+                        quote = Some(byte);
+                    } else if byte == b')' {
+                        break;
+                    }
+                    end += 1;
+                }
+                let target = css[open + 1..end].trim();
+                if !target.is_empty() {
+                    count = count.saturating_add(1);
+                }
+                cursor = (end + 1).min(bytes.len());
+                continue;
+            }
+        }
+        cursor += 1;
     }
     count
+}
+
+#[derive(Debug)]
+struct DomElemName(std::rc::Rc<QualName>);
+
+impl html5ever::tree_builder::ElemName for DomElemName {
+    fn ns(&self) -> &Namespace {
+        &self.0.ns
+    }
+
+    fn local_name(&self) -> &LocalName {
+        &self.0.local
+    }
+}
+
+#[derive(Default)]
+struct DomNode {
+    name: Option<std::rc::Rc<QualName>>,
+    attrs: Vec<Attribute>,
+    text: Option<String>,
+    children: Vec<DomHandle>,
+    parent: Option<std::rc::Weak<RefCell<DomNode>>>,
+}
+
+type DomHandle = std::rc::Rc<RefCell<DomNode>>;
+
+struct DomSink {
+    document: DomHandle,
+}
+
+impl DomSink {
+    fn new() -> Self {
+        Self {
+            document: std::rc::Rc::new(RefCell::new(DomNode::default())),
+        }
+    }
+}
+
+impl html5ever::tree_builder::TreeSink for DomSink {
+    type Handle = DomHandle;
+    type Output = Self;
+    type ElemName<'a>
+        = DomElemName
+    where
+        Self: 'a;
+
+    fn finish(self) -> Self::Output {
+        self
+    }
+
+    fn parse_error(&self, _msg: std::borrow::Cow<'static, str>) {}
+
+    fn get_document(&self) -> Self::Handle {
+        self.document.clone()
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        DomElemName(
+            target
+                .borrow()
+                .name
+                .clone()
+                .expect("elem_name called on non-element"),
+        )
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        _flags: ElementFlags,
+    ) -> Self::Handle {
+        std::rc::Rc::new(RefCell::new(DomNode {
+            name: Some(std::rc::Rc::new(name)),
+            attrs,
+            ..DomNode::default()
+        }))
+    }
+
+    fn create_comment(&self, _text: StrTendril) -> Self::Handle {
+        std::rc::Rc::new(RefCell::new(DomNode::default()))
+    }
+
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
+        std::rc::Rc::new(RefCell::new(DomNode::default()))
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        let mut parent_node = parent.borrow_mut();
+        match child {
+            NodeOrText::AppendNode(node) => {
+                detach_node(&node);
+                node.borrow_mut().parent = Some(std::rc::Rc::downgrade(parent));
+                parent_node.children.push(node);
+            }
+            NodeOrText::AppendText(text) => {
+                if let Some(last) = parent_node.children.last() {
+                    let mut last_node = last.borrow_mut();
+                    if last_node.name.is_none() {
+                        last_node
+                            .text
+                            .get_or_insert_with(String::new)
+                            .push_str(&text);
+                        return;
+                    }
+                }
+                parent_node.children.push(std::rc::Rc::new(RefCell::new(
+                    DomNode {
+                        text: Some(text.to_string()),
+                        parent: Some(std::rc::Rc::downgrade(parent)),
+                        ..DomNode::default()
+                    },
+                )));
+            }
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        let has_parent = element.borrow().parent.is_some();
+        if has_parent {
+            self.append(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_before_sibling(
+        &self,
+        sibling: &Self::Handle,
+        new_node: NodeOrText<Self::Handle>,
+    ) {
+        let Some(parent) = sibling
+            .borrow()
+            .parent
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+        else {
+            return;
+        };
+        let position = {
+            let parent_node = parent.borrow();
+            parent_node
+                .children
+                .iter()
+                .position(|child| std::rc::Rc::ptr_eq(child, sibling))
+                .unwrap_or(parent_node.children.len())
+        };
+        match new_node {
+            NodeOrText::AppendNode(node) => {
+                // 先脱离旧父节点，避免与下方 parent 的可变借用重叠（恶意嵌套可触发）。
+                detach_node(&node);
+                node.borrow_mut().parent = Some(std::rc::Rc::downgrade(&parent));
+                parent.borrow_mut().children.insert(position, node);
+            }
+            NodeOrText::AppendText(text) => {
+                let mut parent_node = parent.borrow_mut();
+                if position > 0 {
+                    let previous = parent_node.children[position - 1].clone();
+                    let mut previous_node = previous.borrow_mut();
+                    if previous_node.name.is_none() {
+                        previous_node
+                            .text
+                            .get_or_insert_with(String::new)
+                            .push_str(&text);
+                        return;
+                    }
+                }
+                parent_node.children.insert(
+                    position,
+                    std::rc::Rc::new(RefCell::new(DomNode {
+                        text: Some(text.to_string()),
+                        parent: Some(std::rc::Rc::downgrade(&parent)),
+                        ..DomNode::default()
+                    })),
+                );
+            }
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: StrTendril,
+        _public_id: StrTendril,
+        _system_id: StrTendril,
+    ) {
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        let mut node = target.borrow_mut();
+        for attr in attrs {
+            if !node
+                .attrs
+                .iter()
+                .any(|existing| existing.name == attr.name)
+            {
+                node.attrs.push(attr);
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        detach_node(target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        let children: Vec<DomHandle> = node.borrow_mut().children.drain(..).collect();
+        let mut parent_node = new_parent.borrow_mut();
+        for child in children {
+            child.borrow_mut().parent = Some(std::rc::Rc::downgrade(new_parent));
+            parent_node.children.push(child);
+        }
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        std::rc::Rc::ptr_eq(x, y)
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        target.clone()
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, _handle: &Self::Handle) -> bool {
+        false
+    }
+}
+
+fn detach_node(node: &DomHandle) {
+    let Some(parent) = node
+        .borrow()
+        .parent
+        .as_ref()
+        .and_then(std::rc::Weak::upgrade)
+    else {
+        return;
+    };
+    parent
+        .borrow_mut()
+        .children
+        .retain(|child| !std::rc::Rc::ptr_eq(child, node));
+    node.borrow_mut().parent = None;
+}
+
+#[derive(Default)]
+struct DomStats {
+    counts: HashMap<&'static str, u32>,
+    external_links: u32,
+    tracking_pixels: u32,
+    relative_images: u32,
+}
+
+impl DomStats {
+    fn bump(&mut self, kind: &'static str) {
+        *self.counts.entry(kind).or_default() += 1;
+    }
+}
+
+fn dom_attr<'a>(node: &'a DomNode, name: &str) -> Option<&'a str> {
+    node.attrs
+        .iter()
+        .find(|attr| (&*attr.name.local).eq_ignore_ascii_case(name))
+        .map(|attr| attr.value.as_ref())
+}
+
+fn dangerous_url(value: &str) -> bool {
+    let lower = value.trim_start().to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html")
+        || lower.starts_with("file:")
+}
+
+fn is_remote_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+}
+
+fn collect_dom_stats(root: &DomHandle) -> DomStats {
+    let mut stats = DomStats::default();
+    let mut stack = vec![root.clone()];
+    while let Some(handle) = stack.pop() {
+        let node = handle.borrow();
+        if let Some(name) = &node.name {
+            let tag = (&*name.local).to_ascii_lowercase();
+            match tag.as_str() {
+                "script" => stats.bump("script"),
+                "iframe" => stats.bump("iframe"),
+                "form" => stats.bump("form"),
+                "object" => stats.bump("object"),
+                "embed" => stats.bump("embed"),
+                "link" => stats.bump("link"),
+                "meta" => stats.bump("meta"),
+                "img" => {
+                    if let Some(src) = dom_attr(&node, "src") {
+                        let width = dom_attr(&node, "width")
+                            .and_then(|value| value.trim().parse::<u32>().ok());
+                        let height = dom_attr(&node, "height")
+                            .and_then(|value| value.trim().parse::<u32>().ok());
+                        if width == Some(1) && height == Some(1) {
+                            stats.tracking_pixels = stats.tracking_pixels.saturating_add(1);
+                            stats.bump("tracking_pixel");
+                        } else if is_remote_url(src) {
+                            stats.bump("remote_image");
+                        } else {
+                            stats.relative_images = stats.relative_images.saturating_add(1);
+                            stats.bump("relative_image");
+                        }
+                    }
+                }
+                "a" => {
+                    if let Some(href) = dom_attr(&node, "href") {
+                        if is_remote_url(href) {
+                            stats.external_links = stats.external_links.saturating_add(1);
+                            stats.bump("external_link");
+                        }
+                    }
+                }
+                "style" => {
+                    let mut css = String::new();
+                    for child in &node.children {
+                        if let Some(text) = &child.borrow().text {
+                            css.push_str(text);
+                        }
+                    }
+                    let urls = count_css_urls(&css);
+                    if urls > 0 {
+                        *stats.counts.entry("css_url").or_default() += urls;
+                    }
+                }
+                _ => {}
+            }
+
+            for attr in &node.attrs {
+                let attr_name = (&*attr.name.local).to_ascii_lowercase();
+                if attr_name.len() > 2
+                    && attr_name.starts_with("on")
+                    && attr_name.as_bytes()[2].is_ascii_alphanumeric()
+                {
+                    stats.bump("event_handler");
+                }
+                if attr_name == "style" {
+                    let urls = count_css_urls(attr.value.as_ref());
+                    if urls > 0 {
+                        *stats.counts.entry("css_url").or_default() += urls;
+                    }
+                }
+                if matches!(
+                    attr_name.as_str(),
+                    "href" | "src" | "action" | "formaction" | "data" | "poster" | "background"
+                ) && dangerous_url(attr.value.as_ref())
+                {
+                    stats.bump("dangerous_protocol");
+                }
+            }
+        }
+        for child in &node.children {
+            stack.push(child.clone());
+        }
+    }
+    stats
 }
 
 fn strip_element(html: &str, tag: &str) -> String {
@@ -309,79 +700,14 @@ fn plain_text_from_html(html: &str) -> String {
 }
 
 pub fn sanitize_html(raw_html: &str) -> SanitizedContent {
-    let mut counts: HashMap<&'static str, u32> = HashMap::new();
-    let mut external_links = 0u32;
-    let mut tracking_pixels = 0u32;
-    let mut relative_images = 0u32;
-
-    let mut cursor = 0;
-    while let Some(offset) = find_ci(raw_html, "<", cursor) {
-        let closing = raw_html.as_bytes().get(offset + 1) == Some(&b'/');
-        let (name, name_end) = tag_name(&raw_html.to_ascii_lowercase(), offset);
-        let Some(end) = tag_end(raw_html, name_end) else {
-            break;
-        };
-        let attrs = &raw_html[name_end..end];
-        if !closing {
-            match name.as_str() {
-                "script" => *counts.entry("script").or_default() += 1,
-                "iframe" => *counts.entry("iframe").or_default() += 1,
-                "form" => *counts.entry("form").or_default() += 1,
-                "object" => *counts.entry("object").or_default() += 1,
-                "embed" => *counts.entry("embed").or_default() += 1,
-                "link" => *counts.entry("link").or_default() += 1,
-                "meta" => *counts.entry("meta").or_default() += 1,
-                "img" => {
-                    if attr_value(attrs, "src").is_some() {
-                        let width =
-                            attr_value(attrs, "width").and_then(|value| value.parse::<u32>().ok());
-                        let height =
-                            attr_value(attrs, "height").and_then(|value| value.parse::<u32>().ok());
-                        if width == Some(1) && height == Some(1) {
-                            tracking_pixels += 1;
-                            *counts.entry("tracking_pixel").or_default() += 1;
-                        } else if attr_value(attrs, "src")
-                            .map(|src| {
-                                let lower = src.trim().to_ascii_lowercase();
-                                lower.starts_with("http://")
-                                    || lower.starts_with("https://")
-                                    || lower.starts_with("//")
-                            })
-                            .unwrap_or(false)
-                        {
-                            *counts.entry("remote_image").or_default() += 1;
-                        } else {
-                            relative_images += 1;
-                            *counts.entry("relative_image").or_default() += 1;
-                        }
-                    }
-                }
-                "a" => {
-                    if let Some(href) = attr_value(attrs, "href") {
-                        let lower = href.trim().to_ascii_lowercase();
-                        if lower.starts_with("http://")
-                            || lower.starts_with("https://")
-                            || lower.starts_with("//")
-                        {
-                            external_links += 1;
-                            *counts.entry("external_link").or_default() += 1;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let events = count_event_attrs(attrs);
-            if events > 0 {
-                *counts.entry("event_handler").or_default() += events;
-            }
-        }
-        cursor = end + 1;
-    }
-
-    let css_urls = count_css_urls(raw_html);
-    if css_urls > 0 {
-        *counts.entry("css_url").or_default() += css_urls;
-    }
+    // 关键：先按 HTML5 规范构建真实 DOM，再遍历元素/属性/文本统计。
+    // 文本里的 `&lt;img ...&gt;`、脚本内容里的假标签、畸形嵌套都不会被误计。
+    let dom = html5ever::parse_document(DomSink::new(), Default::default()).one(raw_html.to_string());
+    let stats = collect_dom_stats(&dom.document);
+    let counts = stats.counts;
+    let external_links = stats.external_links;
+    let tracking_pixels = stats.tracking_pixels;
+    let relative_images = stats.relative_images;
 
     let mut blocked_items: Vec<MailBlockedResource> = counts
         .iter()
@@ -557,5 +883,42 @@ mod tests {
         assert!(!result.plain_text.contains('<'));
         assert!(!result.plain_text.contains("https://"));
         assert_eq!(result.blocked_resource_count, 1);
+    }
+
+    #[test]
+    fn html5_dom_counts_only_real_elements_attributes_and_css() {
+        let html = r#"<div>
+            <p>Literal text: &lt;img src="https://fake.example/text.png"&gt;</p>
+            <script>var fake = '<img src="https://fake.example/script.png">';</script>
+            <img src="https://track.example/pixel.png" width="1" height="1">
+            <style>
+                /* url(https://comment.example/ignored.png) */
+                .bg { background: url("https://css.example/real.png"); }
+            </style>
+            <div style="background-image:url(https://inline.example/real.png)" onclick="steal()"></div>
+            <a href="javascript:alert(1)">bad</a>
+        </div>"#;
+        let result = sanitize_html(html);
+
+        assert_eq!(count_of(&result.blocked_items, "script"), 1);
+        assert_eq!(count_of(&result.blocked_items, "tracking_pixel"), 1);
+        assert_eq!(count_of(&result.blocked_items, "remote_image"), 0);
+        assert_eq!(count_of(&result.blocked_items, "css_url"), 2);
+        assert_eq!(count_of(&result.blocked_items, "event_handler"), 1);
+        assert_eq!(count_of(&result.blocked_items, "dangerous_protocol"), 1);
+        assert_eq!(count_of(&result.blocked_items, "external_link"), 0);
+        assert_eq!(result.blocked_resource_count, 6);
+        assert!(!result.html.contains("javascript:"));
+    }
+
+    #[test]
+    fn style_raw_text_cannot_smuggle_elements() {
+        let result = sanitize_html(
+            "<style><img src=\"https://evil.example/pixel.png\"></style><p>safe</p>",
+        );
+        assert_eq!(count_of(&result.blocked_items, "remote_image"), 0);
+        assert_eq!(count_of(&result.blocked_items, "tracking_pixel"), 0);
+        assert_eq!(result.blocked_resource_count, 0);
+        assert!(result.html.contains("safe"));
     }
 }

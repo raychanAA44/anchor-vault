@@ -176,14 +176,14 @@ fn redact_email(
     parsed: &ParsedEmail,
     extracted: &ExtractedMail,
 ) -> (String, Option<String>, String) {
-    let code = extracted.otp_code.as_deref();
+    let candidates = extracted.otp_candidates.as_slice();
     (
-        extract::redact_otp_digits(&parsed.subject, code),
+        extract::redact_otp_digits_many(&parsed.subject, candidates),
         parsed
             .from_name
             .as_deref()
-            .map(|name| extract::redact_otp_digits(name, code)),
-        extract::redact_otp_digits(&extracted.summary_text, code),
+            .map(|name| extract::redact_otp_digits_many(name, candidates)),
+        extract::redact_otp_digits_many(&extracted.summary_text, candidates),
     )
 }
 
@@ -218,14 +218,17 @@ fn prepare_message(
     uid: Option<u32>,
     remote_uid: String,
     raw_eml: &[u8],
+    store_raw: bool,
     now: i64,
 ) -> Result<(PreparedRow, Option<PendingOtp>), IpcError> {
     let parsed = parse_eml(raw_eml).map_err(IpcError::validation_failed)?;
     let sanitized = sanitize_html(&parsed.text_html);
     let extracted = extract::extract(&parsed, &sanitized);
     let (subject, from_name, summary_text) = redact_email(&parsed, &extracted);
-    let plain_preview =
-        extract::redact_otp_digits(&sanitized.plain_text, extracted.otp_code.as_deref());
+    let plain_preview = extract::redact_otp_digits_many(
+        &sanitized.plain_text,
+        extracted.otp_candidates.as_slice(),
+    );
     let message_id = new_mail_id()?;
 
     let has_otp = extracted.otp_code.is_some();
@@ -248,22 +251,32 @@ fn prepare_message(
             None => (None, None, None),
         };
 
-    let raw_ref = if has_otp {
-        cold.put_salted_bytes(&message_id, raw_eml)
-            .map_err(IpcError::storage)?
+    // 「仅元数据」通道（cache_days == 0）只保留脱敏摘要、元数据与短期 OTP 冷块，
+    // 原信 raw_eml / 正文 cold blob 一律不落盘。
+    let (raw_ref, body_ref) = if store_raw {
+        let raw_ref = if has_otp {
+            cold.put_salted_bytes(&message_id, raw_eml)
+                .map_err(IpcError::storage)?
+        } else {
+            cold.put(raw_eml, Some("message/rfc822"))
+                .map_err(IpcError::storage)?
+        };
+        let body_ref = if has_otp {
+            cold.put_salted_bytes(&message_id, parsed.text_plain.as_bytes())
+                .map_err(IpcError::storage)?
+        } else {
+            cold.put(parsed.text_plain.as_bytes(), Some("text/plain"))
+                .map_err(IpcError::storage)?
+        };
+        (Some(raw_ref), Some(body_ref))
     } else {
-        cold.put(raw_eml, Some("message/rfc822"))
-            .map_err(IpcError::storage)?
-    };
-    let body_ref = if has_otp {
-        cold.put_salted_bytes(&message_id, parsed.text_plain.as_bytes())
-            .map_err(IpcError::storage)?
-    } else {
-        cold.put(parsed.text_plain.as_bytes(), Some("text/plain"))
-            .map_err(IpcError::storage)?
+        (None, None)
     };
     let meta = build_meta(&sanitized, &extracted, &plain_preview);
-    let redacted_html = extract::redact_otp_digits(&sanitized.html, extracted.otp_code.as_deref());
+    let redacted_html = extract::redact_otp_digits_many(
+        &sanitized.html,
+        extracted.otp_candidates.as_slice(),
+    );
     let reading_copy = format!("{}{}", redacted_html, meta_comment(&meta));
     let sanitized_ref = cold
         .put(reading_copy.as_bytes(), Some("text/html; charset=utf-8"))
@@ -310,8 +323,8 @@ fn prepare_message(
         }),
         verification_code_ref: verification_ref,
         verification_expires_at,
-        raw_eml_ref: Some(raw_ref),
-        body_text_ref: Some(body_ref),
+        raw_eml_ref: raw_ref,
+        body_text_ref: body_ref,
         attachments,
         linked_platform_ids: Vec::new(),
         link_status: MailLinkStatus::Unmatched,
@@ -453,18 +466,21 @@ pub fn ingest_eml(
     now: i64,
 ) -> Result<IngestOutcome, IpcError> {
     let mailbox = ensure_mailbox(db, mailbox_entity_id)?;
+    let mut store_raw = true;
     if let Some(channel_id) = channel_id {
-        let owner: Option<String> = db
+        let owner: Option<(String, i64)> = db
             .conn()
             .query_row(
-                "SELECT mailbox_entity_id FROM mail_channels WHERE id = ?1;",
+                "SELECT mailbox_entity_id, cache_days FROM mail_channels WHERE id = ?1;",
                 params![channel_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|err| IpcError::storage(err.to_string()))?;
         match owner {
-            Some(owner) if owner == mailbox_entity_id => {}
+            Some((owner, cache_days)) if owner == mailbox_entity_id => {
+                store_raw = cache_days != 0;
+            }
             Some(_) => return Err(IpcError::invalid_argument("channel_id 不属于目标邮箱实体")),
             None => return Err(IpcError::not_found("邮箱通道不存在")),
         }
@@ -489,6 +505,7 @@ pub fn ingest_eml(
         None,
         remote_uid,
         raw_eml,
+        store_raw,
         now,
     )?;
     let blocked_resource_count = row.blocked_resource_count;
@@ -537,8 +554,15 @@ fn collect_channel_blob_refs(
     for row in rows {
         let (otp, raw, body) = row.map_err(|err| IpcError::storage(err.to_string()))?;
         for value in [otp, raw, body].into_iter().flatten() {
-            if let Ok(reference) = serde_json::from_str::<ColdBlobRef>(&value) {
-                blobs.push(reference.blob_id);
+            // OTP 用 SecretRef 形状（cold_blob_id），原信/正文用 ColdBlobRef（blob_id）。
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&value) {
+                if let Some(blob_id) = value
+                    .get("blob_id")
+                    .or_else(|| value.get("cold_blob_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    blobs.push(blob_id.to_string());
+                }
             }
         }
     }
@@ -559,6 +583,17 @@ pub fn sync_ingest(
     messages: &[(u32, Vec<u8>)],
     now: i64,
 ) -> Result<SyncIngestOutcome, IpcError> {
+    let cache_days: i64 = db
+        .conn()
+        .query_row(
+            "SELECT cache_days FROM mail_channels WHERE id = ?1;",
+            params![channel_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?
+        .ok_or_else(|| IpcError::not_found("邮箱通道不存在"))?;
+    let store_raw = cache_days != 0;
     let mut prepared = Vec::with_capacity(messages.len());
     for (uid, raw) in messages {
         let (row, otp) = prepare_message(
@@ -571,6 +606,7 @@ pub fn sync_ingest(
             Some(*uid),
             format!("uid:{remote_uidvalidity}:{uid}"),
             raw,
+            store_raw,
             now,
         )?;
         prepared.push((row, otp));
@@ -672,7 +708,8 @@ pub fn mark_channel_error(
     now: i64,
 ) -> Result<(), IpcError> {
     let error = message.chars().take(512).collect::<String>();
-    db.conn()
+    let changes = db
+        .conn()
         .execute(
             "UPDATE mail_channels SET sync_status = 'error', last_error = ?1, \
              channel_version = channel_version + 1, updated_at = ?2 \
@@ -680,7 +717,212 @@ pub fn mark_channel_error(
             params![error, now, channel_id, expected_channel_version as i64],
         )
         .map_err(|err| IpcError::storage(err.to_string()))?;
+    if changes == 0 {
+        return Err(IpcError::conflict(
+            "同步失败回写时通道版本已变化，已拒绝旧代次错误覆盖",
+        ));
+    }
     Ok(())
+}
+
+const MAIL_OTP_REDACTION_META_KEY: &str = "mail_otp_redaction_v2";
+
+/// 解锁时对存量 `mail_messages` 做一次幂等全量 OTP 脱敏修复并重建 FTS5。
+///
+/// 旧版本只擦除首个候选码，主题/摘要/发件人/阅读副本可能残留第二枚验证码；
+/// 本函数以 OTP 冷块中的真实码 + 文本候选扫描为并集，统一擦除后重建索引。
+pub fn repair_legacy_mail_redaction(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+) -> Result<u32, IpcError> {
+    let completed: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![MAIL_OTP_REDACTION_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    if completed.as_deref() == Some("1") {
+        return Ok(0);
+    }
+
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT id, subject, from_name, extracted_summary_json, \
+                        verification_code_ref_json, sanitized_html_ref_json \
+                 FROM mail_messages;",
+            )
+            .map_err(|err| IpcError::storage(err.to_string()))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(|err| IpcError::storage(err.to_string()))?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| IpcError::storage(err.to_string()))?
+    };
+
+    let tx = db
+        .conn()
+        .unchecked_transaction()
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let mut repaired = 0u32;
+    let mut obsolete_blobs = Vec::new();
+    for (message_id, subject, from_name, summary_json, verification_json, sanitized_json) in rows {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(blob_id) = verification_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .get("cold_blob_id")
+                    .or_else(|| value.get("blob_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+        {
+            if let Ok(Some(code)) = cold.open_salted_otp(&blob_id, &message_id) {
+                candidates.push(code.to_string());
+            }
+        }
+        let summary_text = summary_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .get("summary_text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        for candidate in extract::extract_otp_candidates(
+            &format!("{subject}\n{summary_text}"),
+            &summary_text,
+        ) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+
+        let mut sanitized_replacement: Option<(String, String)> = None;
+        if let Some(reference) = sanitized_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<ColdBlobRef>(raw).ok())
+        {
+            if let Ok(bytes) = cold.get(&reference.blob_id) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    for candidate in extract::extract_otp_candidates("", &text) {
+                        if !candidates.contains(&candidate) {
+                            candidates.push(candidate);
+                        }
+                    }
+                    let redacted = extract::redact_otp_digits_many(&text, &candidates);
+                    if redacted != text {
+                        let new_ref = cold
+                            .put(redacted.as_bytes(), Some("text/html; charset=utf-8"))
+                            .map_err(IpcError::storage)?;
+                        let json = serde_json::to_string(&new_ref)
+                            .map_err(|err| IpcError::storage(err.to_string()))?;
+                        sanitized_replacement = Some((json, reference.blob_id.clone()));
+                    }
+                }
+            }
+        }
+
+        let new_subject = extract::redact_otp_digits_many(&subject, &candidates);
+        let new_from_name = from_name
+            .as_deref()
+            .map(|name| extract::redact_otp_digits_many(name, &candidates));
+        let previous_summary_json = summary_json.clone();
+        let new_summary_json = summary_json.map(|raw| {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return raw;
+            };
+            if let Some(text) = value
+                .get("summary_text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            {
+                let redacted = extract::redact_otp_digits_many(&text, &candidates);
+                value["summary_text"] = serde_json::Value::String(redacted);
+                value.to_string()
+            } else {
+                raw
+            }
+        });
+
+        let changed = new_subject != subject
+            || new_from_name != from_name
+            || new_summary_json != previous_summary_json
+            || sanitized_replacement.is_some();
+        if !changed {
+            continue;
+        }
+        tx.execute(
+            "UPDATE mail_messages SET subject = ?2, from_name = ?3, \
+             extracted_summary_json = ?4, \
+             sanitized_html_ref_json = COALESCE(?5, sanitized_html_ref_json) \
+             WHERE id = ?1;",
+            params![
+                message_id,
+                new_subject,
+                new_from_name,
+                new_summary_json,
+                sanitized_replacement
+                    .as_ref()
+                    .map(|(json, _)| json.as_str())
+            ],
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+        if let Some((_, old_blob_id)) = sanitized_replacement {
+            obsolete_blobs.push(old_blob_id);
+        }
+        repaired = repaired.saturating_add(1);
+    }
+
+    // 显式重建 FTS：不依赖触发器的逐行副作用，确保存量脱敏与搜索完全一致。
+    tx.execute_batch(
+        "DELETE FROM mail_messages_fts; \
+         INSERT INTO mail_messages_fts (rowid, subject, from_address, from_name, summary_text) \
+         SELECT rowid, subject, COALESCE(from_address, ''), COALESCE(from_name, ''), \
+                COALESCE(CASE WHEN json_valid(extracted_summary_json) \
+                              THEN json_extract(extracted_summary_json, '$.summary_text') \
+                              ELSE NULL END, '') \
+         FROM mail_messages WHERE deleted_at IS NULL;",
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    tx.execute(
+        "INSERT INTO _meta (key, value) VALUES (?1, '1') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![MAIL_OTP_REDACTION_META_KEY],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    tx.commit()
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    for old_blob_id in obsolete_blobs {
+        cold.delete_blob(&old_blob_id)
+            .map_err(IpcError::storage)?;
+    }
+    Ok(repaired)
 }
 
 pub fn get_sanitized_body(
@@ -831,6 +1073,7 @@ pub struct OtpCopyOutcome {
     pub plaintext: zeroize::Zeroizing<String>,
     pub mailbox_entity_id: String,
     pub message_id: String,
+    pub channel_version: Option<u64>,
 }
 
 /// 校验 OTP 冷块可复制性：被 mail_messages 引用、未删除、未过期、msg_id 匹配。
@@ -860,18 +1103,46 @@ pub fn authorize_otp_copy(
         }
         Err(err) => return Err(IpcError::storage(err)),
     }
-    let row: Option<(String, String, Option<i64>, Option<i64>)> = db
+    let row: Option<(
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        String,
+    )> = db
         .conn()
         .query_row(
-            "SELECT id, mailbox_entity_id, deleted_at, verification_expires_at \
-             FROM mail_messages \
-             WHERE json_extract(verification_code_ref_json, '$.cold_blob_id') = ?1;",
+            "SELECT m.id, m.mailbox_entity_id, m.deleted_at, m.verification_expires_at, \
+                    m.channel_id, c.channel_version, m.remote_uid \
+             FROM mail_messages m \
+             LEFT JOIN mail_channels c ON c.id = m.channel_id \
+             WHERE json_extract(m.verification_code_ref_json, '$.cold_blob_id') = ?1;",
             params![cold_blob_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
         )
         .optional()
         .map_err(|err| IpcError::storage(err.to_string()))?;
-    let (message_id, mailbox_entity_id, deleted_at, expires_at) = row.ok_or_else(|| {
+    let (
+        message_id,
+        mailbox_entity_id,
+        deleted_at,
+        expires_at,
+        channel_id,
+        channel_version,
+        remote_uid,
+    ) = row.ok_or_else(|| {
         IpcError::new(
             crate::ipc::IpcErrorCode::Forbidden,
             "OTP 冷块未被任何邮件引用（疑似伪造）",
@@ -881,6 +1152,18 @@ pub fn authorize_otp_copy(
         return Err(IpcError::new(
             crate::ipc::IpcErrorCode::Forbidden,
             "邮件已删除，禁止复制验证码",
+        ));
+    }
+    if channel_id.is_some() && channel_version.is_none() {
+        return Err(IpcError::new(
+            crate::ipc::IpcErrorCode::Forbidden,
+            "邮件通道已删除或版本失效，禁止复制验证码",
+        ));
+    }
+    if channel_id.is_none() && remote_uid.starts_with("uid:") {
+        return Err(IpcError::new(
+            crate::ipc::IpcErrorCode::Forbidden,
+            "邮件通道已删除（ON DELETE SET NULL），禁止复制验证码",
         ));
     }
     if expires_at.unwrap_or(0) <= now {
@@ -907,6 +1190,7 @@ pub fn authorize_otp_copy(
         plaintext: code,
         mailbox_entity_id,
         message_id,
+        channel_version: channel_version.map(|value| value.max(1) as u64),
     }))
 }
 

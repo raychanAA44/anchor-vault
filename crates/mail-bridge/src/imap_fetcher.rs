@@ -42,7 +42,7 @@ pub trait MailFetcher {
 
 pub(crate) enum Transport {
     Plain(TcpStream),
-    Tls(native_tls::TlsStream<TcpStream>),
+    Tls(crate::tls::TlsTransport<TcpStream>),
 }
 
 impl std::fmt::Debug for Transport {

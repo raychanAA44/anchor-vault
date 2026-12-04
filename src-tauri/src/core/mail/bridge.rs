@@ -217,16 +217,291 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, IpcError> {
     Ok(out)
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(windows)]
+fn mask_grants_write(mask: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_WRITE_EA: u32 = 0x0010;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    mask & (FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_WRITE
+        | GENERIC_ALL)
+        != 0
+}
+
+#[cfg(windows)]
+fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const WIN_WORLD_SID: u32 = 1;
+    const WIN_BUILTIN_USERS_SID: u32 = 27;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            sid_owner: *mut *mut c_void,
+            sid_group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn CreateWellKnownSid(
+            well_known_sid_type: u32,
+            domain_sid: *const c_void,
+            sid: *mut c_void,
+            cb_sid: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            acl: *const c_void,
+            acl_information: *mut c_void,
+            acl_information_length: u32,
+            acl_information_class: u32,
+        ) -> i32;
+        fn GetAce(acl: *const c_void, ace_index: u32, ace: *mut *mut c_void) -> i32;
+        fn EqualSid(sid1: *const c_void, sid2: *const c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut dacl: *mut c_void = ptr::null_mut();
+    let mut sd: *mut c_void = ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        return Err(IpcError::storage(format!(
+            "读取 mail-bridge 路径 DACL 失败 (Win32 错误码 {status}): {}",
+            path.display()
+        )));
+    }
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let _guard = SdGuard(sd);
+
+    if dacl.is_null() {
+        return Err(IpcError::storage(format!(
+            "拒绝在无 DACL（默认全局完全控制）路径启动 mail-bridge: {}",
+            path.display()
+        )));
+    }
+
+    let mut world_sid = [0u8; 68];
+    let mut world_len = world_sid.len() as u32;
+    let mut users_sid = [0u8; 68];
+    let mut users_len = users_sid.len() as u32;
+    let world_ok = unsafe {
+        CreateWellKnownSid(
+            WIN_WORLD_SID,
+            ptr::null(),
+            world_sid.as_mut_ptr() as *mut c_void,
+            &mut world_len,
+        ) != 0
+    };
+    let users_ok = unsafe {
+        CreateWellKnownSid(
+            WIN_BUILTIN_USERS_SID,
+            ptr::null(),
+            users_sid.as_mut_ptr() as *mut c_void,
+            &mut users_len,
+        ) != 0
+    };
+
+    let mut info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    } == 0
+    {
+        return Err(IpcError::storage("读取 DACL ACE 数量失败"));
+    }
+
+    for idx in 0..info.ace_count {
+        let mut ace_ptr: *mut c_void = ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let header = unsafe { &*(ace_ptr as *const AceHeader) };
+        if header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
+        if !mask_grants_write(ace.mask) {
+            continue;
+        }
+        let sid_ptr = &ace.sid_start as *const u32 as *const c_void;
+        let is_world = world_ok && unsafe { EqualSid(sid_ptr, world_sid.as_ptr() as *const _) != 0 };
+        let is_users = users_ok && unsafe { EqualSid(sid_ptr, users_sid.as_ptr() as *const _) != 0 };
+        if is_world || is_users {
+            return Err(IpcError::storage(format!(
+                "拒绝启动全局可写/普通用户可写 DACL 路径下的 mail-bridge: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_or_symlink(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
+/// 拒绝临时目录、公共可写目录、盘符根目录与重解析点安装目录。
+fn validate_install_dir(dir: &std::path::Path) -> Result<(), IpcError> {
+    if dir.parent().is_none() {
+        return Err(IpcError::storage(
+            "拒绝从盘符根目录启动 mail-bridge（安装目录不可信）",
+        ));
+    }
+    if is_reparse_or_symlink(dir) {
+        return Err(IpcError::storage(
+            "拒绝从重解析点/符号链接目录启动 mail-bridge",
+        ));
+    }
+    let normalized = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        let temp = std::env::temp_dir();
+        let temp = temp
+            .canonicalize()
+            .unwrap_or(temp)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let forbidden = [
+            temp,
+            "c:\\windows\\temp".to_string(),
+            "c:\\users\\public".to_string(),
+            "c:\\programdata\\temp".to_string(),
+        ];
+        if forbidden.iter().any(|prefix| {
+            !prefix.is_empty()
+                && (normalized == *prefix
+                    || normalized.starts_with(&format!("{prefix}\\")))
+        }) || normalized.contains("\\appdata\\local\\temp\\")
+        {
+            return Err(IpcError::storage(
+                "拒绝从临时/全局可写目录启动 mail-bridge",
+            ));
+        }
+        validate_windows_dacl(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(dir) {
+            if meta.permissions().mode() & 0o002 != 0 {
+                return Err(IpcError::storage(
+                    "拒绝从全局可写目录启动 mail-bridge",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 严格定位当前可执行文件同目录下的侧车，禁止 `PATH` 搜索或父目录逃逸。
 pub fn resolve_bridge_executable() -> Result<PathBuf, IpcError> {
     let current = std::env::current_exe()
         .map_err(|err| IpcError::storage(format!("读取 current_exe 失败: {err}")))?;
-    let parent = current
+    let raw_parent = current
         .parent()
         .ok_or_else(|| IpcError::storage("current_exe 没有父目录"))?;
-    let parent = parent
+    validate_install_dir(raw_parent)?;
+    let parent = raw_parent
         .canonicalize()
         .map_err(|err| IpcError::storage(format!("规范化可执行文件目录失败: {err}")))?;
+    validate_install_dir(&parent)?;
 
     let mut names = Vec::new();
     let plain = if cfg!(windows) {
@@ -248,13 +523,25 @@ pub fn resolve_bridge_executable() -> Result<PathBuf, IpcError> {
 
     for name in names {
         let candidate = parent.join(&name);
+        if is_reparse_or_symlink(&candidate) {
+            return Err(IpcError::storage(format!(
+                "拒绝启动重解析点/符号链接 sidecar: {}",
+                candidate.display()
+            )));
+        }
         if candidate.is_file() {
             let canonical = candidate
                 .canonicalize()
                 .map_err(|err| IpcError::storage(format!("规范化 sidecar 路径失败: {err}")))?;
             if canonical.parent() == Some(parent.as_path()) {
+                #[cfg(windows)]
+                validate_windows_dacl(&canonical)?;
                 return Ok(canonical);
             }
+            return Err(IpcError::storage(format!(
+                "sidecar 真实路径逃逸安装目录: {}",
+                canonical.display()
+            )));
         }
     }
     Err(IpcError::not_found(format!(
@@ -267,7 +554,11 @@ static NEXT_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
 
 enum RawProcess {
     #[cfg(windows)]
-    Win32 { process: isize, job: isize },
+    Win32 {
+        process: isize,
+        job: isize,
+        thread: isize,
+    },
     #[cfg(not(windows))]
     Std(std::process::Child),
     #[cfg(test)]
@@ -275,10 +566,42 @@ enum RawProcess {
 }
 
 impl RawProcess {
+    fn resume(&mut self) -> Result<(), IpcError> {
+        match self {
+            #[cfg(windows)]
+            RawProcess::Win32 { thread, .. } => unsafe {
+                if *thread == 0 {
+                    return Ok(());
+                }
+                if win32::resume_thread(*thread as win32::Handle) == u32::MAX {
+                    return Err(IpcError::storage(format!(
+                        "ResumeThread 失败（Win32 错误码 {}）",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                    )));
+                }
+                win32::CloseHandle(*thread as win32::Handle);
+                *thread = 0;
+                Ok(())
+            },
+            #[cfg(not(windows))]
+            RawProcess::Std(_) => Ok(()),
+            #[cfg(test)]
+            RawProcess::TestChild(_) => Ok(()),
+        }
+    }
+
     fn terminate_and_wait(&mut self) {
         match self {
             #[cfg(windows)]
-            RawProcess::Win32 { process, job } => unsafe {
+            RawProcess::Win32 {
+                process,
+                job,
+                thread,
+            } => unsafe {
+                if *thread != 0 {
+                    win32::CloseHandle(*thread as win32::Handle);
+                    *thread = 0;
+                }
                 if *process != 0 {
                     win32::TerminateProcess(*process as win32::Handle, 1);
                     win32::WaitForSingleObject(*process as win32::Handle, win32::INFINITE);
@@ -315,6 +638,17 @@ impl ActiveBridge {
         self.id
     }
 
+    /// 仅 Windows 需要：注册进 `active_sidecars` 后再恢复挂起的主线程。
+    pub fn resume(&self) -> Result<(), IpcError> {
+        let mut guard = self
+            .process
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(process) => process.resume(),
+            None => Err(IpcError::storage("mail-bridge 句柄已终止，无法恢复")),
+        }
+    }
     pub fn terminate_and_wait(&self) {
         let mut guard = self
             .process
@@ -333,7 +667,15 @@ impl ActiveBridge {
         if let Some(mut process) = guard.take() {
             match &mut process {
                 #[cfg(windows)]
-                RawProcess::Win32 { process, job } => unsafe {
+                RawProcess::Win32 {
+                    process,
+                    job,
+                    thread,
+                } => unsafe {
+                    if *thread != 0 {
+                        win32::CloseHandle(*thread as win32::Handle);
+                        *thread = 0;
+                    }
                     if *process != 0 {
                         win32::WaitForSingleObject(*process as win32::Handle, 30_000);
                         win32::CloseHandle(*process as win32::Handle);
@@ -500,18 +842,36 @@ impl BridgeIo {
     }
 }
 
-pub fn spawn_supervised() -> Result<(Arc<ActiveBridge>, BridgeIo), IpcError> {
+/// 启动并登记侧车。
+///
+/// Windows 严格顺序：`CREATE_SUSPENDED` → Job Object (`KILL_ON_JOB_CLOSE`) →
+/// 调用方 `register` 写入 `active_sidecars` → `ResumeThread`。任一步失败立即
+/// `TerminateProcess` 并清理句柄，杜绝“已启动但尚未登记”的漏杀空窗。
+pub fn spawn_supervised<F>(
+    register: F,
+) -> Result<(Arc<ActiveBridge>, BridgeIo), IpcError>
+where
+    F: FnOnce(Arc<ActiveBridge>) -> Result<(), Arc<ActiveBridge>>,
+{
     let executable = resolve_bridge_executable()?;
     #[cfg(windows)]
     {
         let (process, io) = win32::spawn(&executable)?;
-        Ok((
-            Arc::new(ActiveBridge {
-                id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::SeqCst),
-                process: Mutex::new(Some(process)),
-            }),
-            io,
-        ))
+        let bridge = Arc::new(ActiveBridge {
+            id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::SeqCst),
+            process: Mutex::new(Some(process)),
+        });
+        if let Err(rejected) = register(bridge.clone()) {
+            rejected.terminate_and_wait();
+            return Err(IpcError::crypto_locked(
+                "侧车注册时会话已锁定，已立即终止 mail-bridge",
+            ));
+        }
+        if let Err(err) = bridge.resume() {
+            bridge.terminate_and_wait();
+            return Err(err);
+        }
+        Ok((bridge, io))
     }
     #[cfg(not(windows))]
     {
@@ -530,11 +890,18 @@ pub fn spawn_supervised() -> Result<(Arc<ActiveBridge>, BridgeIo), IpcError> {
             .stdout
             .take()
             .ok_or_else(|| IpcError::storage("mail-bridge stdout 不可用"))?;
+        let bridge = Arc::new(ActiveBridge {
+            id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::SeqCst),
+            process: Mutex::new(Some(RawProcess::Std(child))),
+        });
+        if let Err(rejected) = register(bridge.clone()) {
+            rejected.terminate_and_wait();
+            return Err(IpcError::crypto_locked(
+                "侧车注册时会话已锁定，已立即终止 mail-bridge",
+            ));
+        }
         Ok((
-            Arc::new(ActiveBridge {
-                id: NEXT_BRIDGE_ID.fetch_add(1, Ordering::SeqCst),
-                process: Mutex::new(Some(RawProcess::Std(child))),
-            }),
+            bridge,
             BridgeIo {
                 stdin: Box::new(stdin),
                 stdout: BufReader::new(Box::new(stdout)),
@@ -834,16 +1201,8 @@ mod win32 {
                 return Err(err);
             }
 
-            // 关键顺序：先绑定 Job，再恢复线程。
-            if ResumeThread(info.h_thread) == u32::MAX {
-                let err = fail("ResumeThread", info.h_process, info.h_thread, &mut job);
-                close_handle(&mut parent_stdin_write);
-                close_handle(&mut parent_stdout_read);
-                close_handle(&mut parent_stderr_read);
-                return Err(err);
-            }
-            CloseHandle(info.h_thread);
-
+            // 关键顺序由调用方完成：CREATE_SUSPENDED + Job 绑定后先登记注册表，
+            // 再由 ActiveBridge::resume() 恢复主线程，彻底消除登记漏杀空窗。
             let stdin = File::from_raw_handle(parent_stdin_write as _);
             let stdout = File::from_raw_handle(parent_stdout_read as _);
             let stderr = File::from_raw_handle(parent_stderr_read as _);
@@ -862,6 +1221,7 @@ mod win32 {
                 RawProcess::Win32 {
                     process: info.h_process as isize,
                     job: job as isize,
+                    thread: info.h_thread as isize,
                 },
                 BridgeIo {
                     stdin: Box::new(stdin),
@@ -869,6 +1229,10 @@ mod win32 {
                 },
             ))
         }
+    }
+
+    pub fn resume_thread(thread: Handle) -> u32 {
+        unsafe { ResumeThread(thread) }
     }
 }
 
@@ -883,6 +1247,25 @@ mod tests {
         assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
         assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
         assert!(base64_decode("!!!!").is_err());
+    }
+
+    #[test]
+    fn temp_or_public_install_dirs_are_rejected() {
+        assert!(validate_install_dir(&std::env::temp_dir()).is_err());
+        assert!(validate_install_dir(std::path::Path::new("C:\\")).is_err());
+        let current = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(validate_install_dir(&current).is_ok());
+        #[cfg(windows)]
+        {
+            assert!(validate_windows_dacl(&current).is_ok());
+            assert!(mask_grants_write(0x0002));
+            assert!(mask_grants_write(0x4000_0000));
+            assert!(!mask_grants_write(0x0012_00A9));
+        }
     }
 
     #[test]

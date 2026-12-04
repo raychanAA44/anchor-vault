@@ -21,6 +21,9 @@ csv = "1"
 # 纯 Rust 零网络邮件解析与白名单 HTML 清洗（Phase 2A：离线 .eml 导入与零追踪阅读器）
 mail-parser = { version = "1", features = ["full_encoding"] }
 ammonia = "4"
+# 与 ammonia 依赖树中的 html5ever 同版本（Cargo.lock 已存在 0.40.1），
+# 仅用于清洗前按真实 HTML5 DOM 精确统计被拦截资源，零新增外部包。
+html5ever = "0.40"
 
 # SQLCipher 关系库（ADR-001：项目所有者已批准对 01 文档的 rusqlite 例外放宽）。
 # 必须启用 bundled-sqlcipher-vendored-openssl，确保产物是加密 SQLCipher 而非明文 SQLite。

@@ -13,6 +13,8 @@ pub const OTP_MASK: &str = "••••••";
 pub struct ExtractedMail {
     pub event_class: MailEventClass,
     pub otp_code: Option<String>,
+    /// 全部命中 OTP 语义的候选码（正文与主题），用于全量脱敏而非只擦首个。
+    pub otp_candidates: Vec<String>,
     pub otp_masked_hint: Option<String>,
     pub confirm_links_redacted: Vec<String>,
     pub ticket_numbers: Vec<String>,
@@ -82,8 +84,10 @@ fn otp_cues() -> &'static [&'static str] {
     ]
 }
 
-pub fn extract_otp(subject: &str, text: &str) -> Option<String> {
+/// 返回所有命中 OTP 语义的数字候选（去重、保持出现顺序）。
+pub fn extract_otp_candidates(subject: &str, text: &str) -> Vec<String> {
     let cues = otp_cues();
+    let mut candidates = Vec::new();
     for (offset, code) in digit_runs(text) {
         let mut window_start = offset.saturating_sub(120);
         while window_start > 0 && !text.is_char_boundary(window_start) {
@@ -95,20 +99,26 @@ pub fn extract_otp(subject: &str, text: &str) -> Option<String> {
         }
         let window = text[window_start..window_end].to_ascii_lowercase();
         if cues.iter().any(|cue| window.contains(cue)) {
-            return Some(code);
+            push_unique(&mut candidates, code, 32);
         }
     }
-    // subject 中命中的 4..=8 位数字仅在主题自身含明确 OTP 语义时采纳。
+    // subject 中命中的 4..=8 位数字仅在主题自身含明确 OTP 语义时采纳；
+    // 与正文候选合并后统一全量擦除。
     let subject_lower = subject.to_ascii_lowercase();
     if contains_any(
         &subject_lower,
         &["verification", "验证码", "驗證碼", "otp", "passcode"],
     ) {
-        if let Some((_, code)) = digit_runs(subject).into_iter().next() {
-            return Some(code);
+        for (_, code) in digit_runs(subject) {
+            push_unique(&mut candidates, code, 32);
         }
     }
-    None
+    candidates
+}
+
+#[allow(dead_code)] // 保留单码便捷入口供外部/测试调用；主流程使用 candidates 全量擦除。
+pub fn extract_otp(subject: &str, text: &str) -> Option<String> {
+    extract_otp_candidates(subject, text).into_iter().next()
 }
 
 fn classify(subject: &str, text: &str, has_otp: bool) -> MailEventClass {
@@ -449,7 +459,8 @@ pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMa
         "{}\n{}\n{}",
         email.text_plain, sanitized.plain_text, email.text_html
     );
-    let otp_code = extract_otp(&email.subject, &combined_text);
+    let otp_candidates = extract_otp_candidates(&email.subject, &combined_text);
+    let otp_code = otp_candidates.first().cloned();
     let event_class = classify(&email.subject, &combined_text, otp_code.is_some());
     let detected_domain = domain_of(email.from_address.as_deref());
     let (amount_minor, currency, merchant) = extract_amount(&combined_text);
@@ -463,6 +474,7 @@ pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMa
     ExtractedMail {
         event_class,
         otp_code,
+        otp_candidates,
         otp_masked_hint: Some(OTP_MASK.to_string()),
         confirm_links_redacted: extract_links(&combined_text),
         ticket_numbers: extract_ticket_numbers(&combined_text),
@@ -475,7 +487,26 @@ pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMa
     }
 }
 
-/// 擦除指定 OTP 数字（含摘要/主题/发件人名），统一替换为 6 个圆点。
+/// 全量擦除所有 OTP 候选码（含摘要/主题/发件人名/正文），统一替换为 6 个圆点。
+pub fn redact_otp_digits_many(value: &str, candidates: &[String]) -> String {
+    let mut redacted = value.to_string();
+    // 长码优先，避免 4 位候选先替换掉 6 位码的一部分。
+    let mut ordered: Vec<&str> = candidates
+        .iter()
+        .map(String::as_str)
+        .filter(|code| !code.is_empty())
+        .collect();
+    ordered.sort_by_key(|code| std::cmp::Reverse(code.len()));
+    for code in ordered {
+        if redacted.contains(code) {
+            redacted = redacted.replace(code, OTP_MASK);
+        }
+    }
+    redacted
+}
+
+/// 兼容单码调用点：擦除指定 OTP 数字。
+#[allow(dead_code)]
 pub fn redact_otp_digits(value: &str, otp: Option<&str>) -> String {
     match otp {
         Some(code) if !code.is_empty() => value.replace(code, OTP_MASK),
@@ -504,6 +535,20 @@ mod tests {
         assert_eq!(
             redact_otp_digits("验证码 483920", Some("483920")),
             "验证码 ••••••"
+        );
+    }
+
+    #[test]
+    fn collects_all_otp_candidates_not_only_the_first() {
+        let candidates = extract_otp_candidates(
+            "Security 111111",
+            "Your verification code is 111111. Backup code is 222222. Do not share.",
+        );
+        assert!(candidates.contains(&"111111".to_string()));
+        assert!(candidates.contains(&"222222".to_string()));
+        assert_eq!(
+            redact_otp_digits_many("subject 111111 body 222222", &candidates),
+            "subject •••••• body ••••••"
         );
     }
 

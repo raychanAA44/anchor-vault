@@ -139,19 +139,116 @@ fn offline(endpoint: String, latency_ms: u64, message: &str) -> ProbeOllamaRespo
 }
 
 fn is_ollama_tags_response(response: &[u8]) -> bool {
-    if response.is_empty() {
+    let Some((header_end, separator_len)) = find_header_end(response) else {
         return false;
-    }
-    let text = String::from_utf8_lossy(response);
-    let mut lines = text.lines();
+    };
+    let head = &response[..header_end];
+    let raw_body = &response[header_end + separator_len..];
+
+    let mut lines = head.split(|byte| *byte == b'\n');
     let Some(status_line) = lines.next() else {
         return false;
     };
-    if !status_line.starts_with("HTTP/1.") || !status_line.contains(" 200") {
+    let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
+    let Ok(status_line) = std::str::from_utf8(status_line) else {
+        return false;
+    };
+    let mut parts = status_line.split_ascii_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    if !version.eq_ignore_ascii_case("HTTP/1.0") && !version.eq_ignore_ascii_case("HTTP/1.1") {
         return false;
     }
-    // 只认 Ollama `/api/tags` 的 JSON 语义，垃圾 HTML/纯文本一律离线。
-    text.contains("\"models\"")
+    if code != "200" {
+        return false;
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(&line[..colon]) else {
+            continue;
+        };
+        let Ok(value) = std::str::from_utf8(&line[colon + 1..]) else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "content-length" {
+            content_length = value.parse::<usize>().ok();
+        } else if name == "transfer-encoding"
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+
+    let body = if chunked {
+        let Some(decoded) = decode_chunked_body(raw_body) else {
+            return false;
+        };
+        decoded
+    } else if let Some(length) = content_length {
+        let Some(body) = raw_body.get(..length) else {
+            return false;
+        };
+        body.to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return false;
+    };
+    value.get("models").is_some_and(serde_json::Value::is_array)
+}
+
+fn find_header_end(response: &[u8]) -> Option<(usize, usize)> {
+    response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| (index, 4))
+        .or_else(|| {
+            response
+                .windows(2)
+                .position(|window| window == b"\n\n")
+                .map(|index| (index, 2))
+        })
+}
+
+fn decode_chunked_body(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|window| window == b"\r\n")?;
+        let size_line = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size_text = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_text, 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if data.len() < size + 2 {
+            return None;
+        }
+        if &data[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +305,41 @@ mod tests {
             spawn_listener(Some(b"HTTP/1.1 500 Internal Server Error\r\n\r\n{\"models\":[]}"));
         let probe = probe_ollama_port(port);
         assert_eq!(probe.status, OllamaProbeStatus::Offline);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn ordinary_http_200_without_ollama_tags_json_is_offline() {
+        let (port, handle) = spawn_listener(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 27\r\n\r\n<html><body>hello</body></html>",
+        ));
+        let probe = probe_ollama_port(port);
+        assert_eq!(probe.status, OllamaProbeStatus::Offline);
+        let _ = handle.join();
+
+        let (port, handle) = spawn_listener(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"foo\":[]}\n\n",
+        ));
+        let probe = probe_ollama_port(port);
+        assert_eq!(probe.status, OllamaProbeStatus::Offline);
+        let _ = handle.join();
+
+        let (port, handle) = spawn_listener(Some(
+            b"HTTP/1.1 2000 Not Found\r\nContent-Length: 14\r\n\r\n{\"models\":[]}\n\n",
+        ));
+        let probe = probe_ollama_port(port);
+        assert_eq!(probe.status, OllamaProbeStatus::Offline);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn chunked_ollama_tags_json_is_online() {
+        let (port, handle) = spawn_listener(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+              7\r\n{\"model\r\n6\r\ns\":[]}\r\n0\r\n\r\n",
+        ));
+        let probe = probe_ollama_port(port);
+        assert_eq!(probe.status, OllamaProbeStatus::Online);
         let _ = handle.join();
     }
 

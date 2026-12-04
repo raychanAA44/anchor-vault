@@ -14,7 +14,7 @@ mod protocol;
 mod socks5;
 mod tls;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -196,17 +196,49 @@ fn process_line(
     }
 }
 
+/// 单帧硬上限：任何超过 1 MiB 的 stdin 行都在解析 JSON 前拒绝，避免无界内存。
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
 fn run_loop(input: impl BufRead, out: &mut dyn Write) -> i32 {
+    let mut input = input;
     let mut handshaken = false;
-    for line in input.lines() {
-        let mut line = match line {
-            Ok(line) => line,
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        // `take(MAX + 1)` 只允许最多多读 1 字节，用于区分“恰好上限”和“超限”。
+        let mut limited = (&mut input).take(MAX_FRAME_BYTES as u64 + 1);
+        let read = match limited.read_until(b'\n', &mut line) {
+            Ok(read) => read,
             Err(err) => {
+                line.zeroize();
                 write_error(out, &BridgeError::Io(err));
                 return 1;
             }
         };
-        let trimmed = line.trim();
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_FRAME_BYTES {
+            line.zeroize();
+            write_error(
+                out,
+                &BridgeError::Protocol(format!(
+                    "协议帧超过 {MAX_FRAME_BYTES} 字节上限，已拒绝并终止"
+                )),
+            );
+            return 1;
+        }
+        let trimmed = match std::str::from_utf8(&line) {
+            Ok(text) => text.trim(),
+            Err(_) => {
+                line.zeroize();
+                write_error(
+                    out,
+                    &BridgeError::Protocol("协议帧不是合法 UTF-8".to_string()),
+                );
+                return 1;
+            }
+        };
         if trimmed.is_empty() {
             line.zeroize();
             continue;
@@ -282,6 +314,28 @@ mod tests {
                 accepted: false,
             }
         );
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected_before_json_parse() {
+        let mut input = vec![b'a'; MAX_FRAME_BYTES + 1];
+        input.push(b'\n');
+        let mut out = Vec::new();
+        let code = run_loop(Cursor::new(input), &mut out);
+        assert_eq!(code, 1);
+        let responses: Vec<BridgeResponse> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 1);
+        match &responses[0] {
+            BridgeResponse::Error { code, message } => {
+                assert_eq!(code, "protocol");
+                assert!(message.contains("上限"), "message={message}");
+            }
+            other => panic!("expected protocol error, got {other:?}"),
+        }
     }
 
     #[test]

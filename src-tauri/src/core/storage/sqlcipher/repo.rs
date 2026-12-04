@@ -1347,6 +1347,11 @@ pub fn seal_secret(cold: &ColdStore, request: &SealSecretRequest) -> RepoResult<
     if request.plaintext.trim().is_empty() {
         return Err(RepoError::InvalidArgument("明文不得为空".to_string()));
     }
+    if request.kind == SecretKind::VerificationCode {
+        return Err(RepoError::Forbidden(
+            "VerificationCode 禁止经通用封存入口写入；只能由邮件入库专用加盐通道创建".to_string(),
+        ));
+    }
     let blob = cold
         .put(
             request.plaintext.as_bytes(),
@@ -1384,6 +1389,12 @@ pub fn reveal_secret(
             "验证码冷块禁止通过 vault_reveal_secret 明文读取，请使用 OTP 复制通道".to_string(),
         ));
     }
+    authorize_generic_mail_blob(
+        db,
+        &request.cold_blob_id,
+        request.target_entity_id.as_deref(),
+        crate::mail::parser::now_millis(),
+    )?;
     let bytes = Zeroizing::new(
         cold.get(&request.cold_blob_id)
             .map_err(RepoError::Storage)?,
@@ -1418,6 +1429,157 @@ pub fn cold_blob_is_mail_otp(db: &SqlCipherDb, cold_blob_id: &str) -> RepoResult
         )
         .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
     Ok(exists != 0)
+}
+
+/// 邮件冷块用途：通用入口只允许与邮件无关的 SecretKind 冷块通过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailBlobKind {
+    VerificationCode,
+    RawEml,
+    BodyText,
+    SanitizedHtml,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailBlobGuard {
+    pub message_id: String,
+    pub mailbox_entity_id: String,
+    pub channel_id: Option<String>,
+    pub channel_version: Option<u64>,
+    pub kind: MailBlobKind,
+    pub expires_at: Option<i64>,
+    pub deleted: bool,
+}
+
+/// 查询冷块是否被邮件真相表引用，并返回用途/归属/通道版本/TTL 供通用入口鉴权。
+pub fn mail_blob_guard(
+    db: &SqlCipherDb,
+    cold_blob_id: &str,
+) -> RepoResult<Option<MailBlobGuard>> {
+    let row = db
+        .conn()
+        .query_row(
+            "SELECT m.id, m.mailbox_entity_id, m.channel_id, m.deleted_at, \
+                    m.verification_expires_at, \
+                    CASE \
+                      WHEN json_extract(m.verification_code_ref_json, '$.cold_blob_id') = ?1 \
+                        THEN 'verification_code' \
+                      WHEN json_extract(m.raw_eml_ref_json, '$.blob_id') = ?1 \
+                        OR json_extract(m.raw_eml_ref_json, '$.cold_blob_id') = ?1 \
+                        THEN 'raw_eml' \
+                      WHEN json_extract(m.body_text_ref_json, '$.blob_id') = ?1 \
+                        OR json_extract(m.body_text_ref_json, '$.cold_blob_id') = ?1 \
+                        THEN 'body_text' \
+                      WHEN json_extract(m.sanitized_html_ref_json, '$.blob_id') = ?1 \
+                        OR json_extract(m.sanitized_html_ref_json, '$.cold_blob_id') = ?1 \
+                        THEN 'sanitized_html' \
+                      ELSE NULL END, \
+                    c.channel_version \
+             FROM mail_messages m \
+             LEFT JOIN mail_channels c ON c.id = m.channel_id \
+             WHERE json_extract(m.verification_code_ref_json, '$.cold_blob_id') = ?1 \
+                OR json_extract(m.raw_eml_ref_json, '$.blob_id') = ?1 \
+                OR json_extract(m.raw_eml_ref_json, '$.cold_blob_id') = ?1 \
+                OR json_extract(m.body_text_ref_json, '$.blob_id') = ?1 \
+                OR json_extract(m.body_text_ref_json, '$.cold_blob_id') = ?1 \
+                OR json_extract(m.sanitized_html_ref_json, '$.blob_id') = ?1 \
+                OR json_extract(m.sanitized_html_ref_json, '$.cold_blob_id') = ?1 \
+             ORDER BY m.received_at DESC LIMIT 1;",
+            params![cold_blob_id],
+            |row| {
+                let kind: Option<String> = row.get(5)?;
+                let kind = match kind.as_deref() {
+                    Some("verification_code") => Some(MailBlobKind::VerificationCode),
+                    Some("raw_eml") => Some(MailBlobKind::RawEml),
+                    Some("body_text") => Some(MailBlobKind::BodyText),
+                    Some("sanitized_html") => Some(MailBlobKind::SanitizedHtml),
+                    _ => None,
+                };
+                Ok(kind.map(|kind| MailBlobGuard {
+                    message_id: row.get::<_, String>(0).unwrap_or_default(),
+                    mailbox_entity_id: row.get::<_, String>(1).unwrap_or_default(),
+                    channel_id: row.get::<_, Option<String>>(2).unwrap_or(None),
+                    channel_version: row
+                        .get::<_, Option<i64>>(6)
+                        .unwrap_or(None)
+                        .map(|value| value.max(1) as u64),
+                    kind,
+                    expires_at: row.get::<_, Option<i64>>(4).unwrap_or(None),
+                    deleted: row
+                        .get::<_, Option<i64>>(3)
+                        .unwrap_or(None)
+                        .is_some(),
+                }))
+            },
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    Ok(row.flatten())
+}
+
+/// 通用 `vault_reveal_secret` / `vault_private_copy` 的邮件冷块鉴权。
+///
+/// 硬拒 OTP、原始 EML、正文冷块、净化阅读副本与密码公式模板；若请求声明了归属实体，
+/// 则必须与邮件邮箱一致；通道已被删除或消息已软删时同样拒绝。任何不确定状态都 fail closed。
+pub fn authorize_generic_mail_blob(
+    db: &SqlCipherDb,
+    cold_blob_id: &str,
+    target_entity_id: Option<&str>,
+    now: i64,
+) -> RepoResult<()> {
+    let is_pattern_blob: i64 = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM password_patterns \
+             WHERE json_extract(template_ref_json, '$.cold_blob_id') = ?1);",
+            params![cold_blob_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    if is_pattern_blob != 0 {
+        return Err(RepoError::Forbidden(
+            "密码习惯公式模板冷块禁止经通用入口明揭或私拷".to_string(),
+        ));
+    }
+    let Some(guard) = mail_blob_guard(db, cold_blob_id)? else {
+        return Ok(());
+    };
+    if guard.kind == MailBlobKind::VerificationCode {
+        return Err(RepoError::Forbidden(
+            "验证码冷块禁止通过通用入口明揭或私拷，请使用 OTP 专用通道".to_string(),
+        ));
+    }
+    if matches!(
+        guard.kind,
+        MailBlobKind::RawEml | MailBlobKind::BodyText | MailBlobKind::SanitizedHtml
+    ) {
+        return Err(RepoError::Forbidden(
+            "原始 EML / 正文 / 邮件阅读副本冷块禁止通过通用入口读取；请使用受控阅读通道".to_string(),
+        ));
+    }
+    if guard.deleted {
+        return Err(RepoError::Forbidden("邮件已删除，冷块禁止读取".to_string()));
+    }
+    if let Some(expires_at) = guard.expires_at {
+        if expires_at <= now {
+            return Err(RepoError::Forbidden(
+                "OTP 冷块已过期，禁止通过通用入口读取".to_string(),
+            ));
+        }
+    }
+    if let Some(target) = target_entity_id {
+        if target != guard.mailbox_entity_id {
+            return Err(RepoError::Forbidden(
+                "冷块归属邮箱与请求实体不一致，禁止读取".to_string(),
+            ));
+        }
+    }
+    if guard.channel_id.is_some() && guard.channel_version.is_none() {
+        return Err(RepoError::Forbidden(
+            "邮件通道已删除或版本不可用，冷块禁止读取".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1718,10 +1880,17 @@ pub fn backfill_password_hmac(
 
     let mut scanned_blobs = 0u64;
     let mut inserted_fingerprints = 0u64;
+    let mut failed_active_blobs = 0u64;
     for (entity_id, source_kind, cold_blob_id) in candidates {
-        let Ok(bytes) = cold.get(&cold_blob_id) else {
-            // 孤立冷块：历史已损坏或文件丢失，跳过但不阻断解锁。
-            continue;
+        let bytes = match cold.get(&cold_blob_id) {
+            Ok(bytes) => bytes,
+            // 活动口令冷块不可读/不可解密时绝不写完成标记，下一次解锁必须重试。
+            // 历史/草稿中的孤立冷块允许跳过，避免永久坏链拖死启动。
+            Err(_) if source_kind == "entity_current" => {
+                failed_active_blobs = failed_active_blobs.saturating_add(1);
+                continue;
+            }
+            Err(_) => continue,
         };
         let bytes = Zeroizing::new(bytes);
         scanned_blobs += 1;
@@ -1737,23 +1906,37 @@ pub fn backfill_password_hmac(
         }
     }
 
-    tx.execute(
-        "INSERT INTO _meta (key, value) VALUES (?1, '1') \
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-        params![BACKFILL_META_KEY],
-    )
-    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
-    tx.execute(
-        "UPDATE password_patterns SET backfill_completed = 1 WHERE backfill_completed = 0;",
-        [],
-    )
-    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    let backfill_completed = failed_active_blobs == 0;
+    if backfill_completed {
+        tx.execute(
+            "INSERT INTO _meta (key, value) VALUES (?1, '1') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![BACKFILL_META_KEY],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+        tx.execute(
+            "UPDATE password_patterns SET backfill_completed = 1 WHERE backfill_completed = 0;",
+            [],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    } else {
+        tx.execute(
+            "DELETE FROM _meta WHERE key = ?1;",
+            params![BACKFILL_META_KEY],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+        tx.execute(
+            "UPDATE password_patterns SET backfill_completed = 0 WHERE backfill_completed != 0;",
+            [],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    }
     commit(tx)?;
 
     Ok(BackfillPasswordHmacResponse {
         scanned_blobs,
         inserted_fingerprints,
-        backfill_completed: true,
+        backfill_completed,
         hmac_version: HMAC_VERSION.to_string(),
     })
 }
@@ -4031,9 +4214,9 @@ pub fn upsert_mail_channel(
             } else {
                 raw_host
             };
-            if normalized != "127.0.0.1" && normalized != "::1" {
+            if normalized != "127.0.0.1" {
                 return Err(RepoError::ValidationFailed(
-                    "proton_bridge 仅允许连接 127.0.0.1 / ::1 / localhost".to_string(),
+                    "proton_bridge 仅允许连接 127.0.0.1（localhost 会归一化）".to_string(),
                 ));
             }
             host = Some(normalized);
@@ -4538,7 +4721,10 @@ fn blob_id_of(raw: Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 擦除已过期 OTP 的明文冷块（OTP / 原始 EML / 正文），保留 `sanitized_html_ref` 阅读副本。
+/// 擦除已过期 OTP 的明文冷块（OTP / 原始 EML / 正文），保留并再次脱敏阅读副本。
+///
+/// 回收前先从 OTP 冷块取出验证码，对 `sanitized_html_ref` 做一次幂等全量擦除；
+/// 即使历史上只擦除了首个候选码，过期回收后阅读副本也不会残留 OTP 明文。
 pub fn purge_expired_otp(
     db: &SqlCipherDb,
     cold: &ColdStore,
@@ -4547,7 +4733,8 @@ pub fn purge_expired_otp(
 ) -> RepoResult<u32> {
     let conn = db.conn();
     let mut sql = String::from(
-        "SELECT id, verification_code_ref_json, raw_eml_ref_json, body_text_ref_json \
+        "SELECT id, verification_code_ref_json, raw_eml_ref_json, body_text_ref_json, \
+                sanitized_html_ref_json \
          FROM mail_messages WHERE verification_code_ref_json IS NOT NULL \
            AND verification_expires_at IS NOT NULL AND verification_expires_at <= ?1",
     );
@@ -4558,24 +4745,81 @@ pub fn purge_expired_otp(
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
-    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
-        if let Some(mailbox) = mailbox_entity_id {
-            validate_entity_id(mailbox)?;
-            stmt.query_map(params![now, mailbox], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        } else {
-            stmt.query_map(params![now], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        }
-        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows: Vec<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = if let Some(mailbox) = mailbox_entity_id {
+        validate_entity_id(mailbox)?;
+        stmt.query_map(params![now, mailbox], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    } else {
+        stmt.query_map(params![now], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+    }
+    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
     let mut purged = 0u32;
-    for (message_id, otp_ref, raw_ref, body_ref) in rows {
+    for (message_id, otp_ref, raw_ref, body_ref, sanitized_ref) in rows {
+        let otp_code = otp_ref
+            .as_deref()
+            .and_then(|raw| blob_id_of(Some(raw.to_string())))
+            .and_then(|blob_id| {
+                cold.open_salted_otp(&blob_id, &message_id)
+                    .ok()
+                    .flatten()
+            });
+
+        let mut replaced_sanitized: Option<(String, String)> = None;
+        if let Some(raw) = sanitized_ref.as_deref() {
+            if let Ok(reference) = serde_json::from_str::<ColdBlobRef>(raw) {
+                if let Ok(bytes) = cold.get(&reference.blob_id) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        let mut candidates =
+                            crate::mail::extract::extract_otp_candidates("", &text);
+                        if let Some(code) = otp_code.as_ref() {
+                            let code_str = code.as_str().to_string();
+                            if !candidates.contains(&code_str) {
+                                candidates.push(code_str);
+                            }
+                        }
+                        let redacted = crate::mail::extract::redact_otp_digits_many(
+                            &text,
+                            &candidates,
+                        );
+                        if redacted != text {
+                            let new_ref = cold
+                                .put(redacted.as_bytes(), Some("text/html; charset=utf-8"))
+                                .map_err(RepoError::Storage)?;
+                            let json = serde_json::to_string(&new_ref)
+                                .map_err(|err| RepoError::Storage(err.to_string()))?;
+                            replaced_sanitized =
+                                Some((json, reference.blob_id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
         for raw in [otp_ref, raw_ref, body_ref].into_iter().flatten() {
             if let Some(blob_id) = blob_id_of(Some(raw)) {
                 cold.delete_blob(&blob_id).map_err(RepoError::Storage)?;
@@ -4583,11 +4827,18 @@ pub fn purge_expired_otp(
         }
         conn.execute(
             "UPDATE mail_messages SET verification_code_ref_json = NULL, \
-             verification_expires_at = NULL, raw_eml_ref_json = NULL, body_text_ref_json = NULL \
+             verification_expires_at = NULL, raw_eml_ref_json = NULL, body_text_ref_json = NULL, \
+             sanitized_html_ref_json = COALESCE(?2, sanitized_html_ref_json) \
              WHERE id = ?1;",
-            params![message_id],
+            params![
+                message_id,
+                replaced_sanitized.as_ref().map(|(json, _)| json.as_str())
+            ],
         )
         .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+        if let Some((_, old_blob_id)) = replaced_sanitized {
+            cold.delete_blob(&old_blob_id).map_err(RepoError::Storage)?;
+        }
         purged = purged.saturating_add(1);
     }
     Ok(purged)
