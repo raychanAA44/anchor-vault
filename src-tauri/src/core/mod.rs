@@ -14,7 +14,10 @@ pub mod fingerprint;
 pub mod graph;
 pub mod ingest;
 pub mod models;
+pub mod paste_compiler;
 pub mod risk;
+pub mod shred_scanner;
+pub mod ssh_workshop;
 pub mod staging;
 pub mod storage;
 

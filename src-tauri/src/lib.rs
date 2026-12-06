@@ -336,6 +336,17 @@ pub fn run() {
             commands_ch02::vault_generate_pattern_password,
             commands_ch02::vault_check_password_collision,
             commands_ch02::vault_backfill_password_hmac,
+            commands_ch02::vault_generate_ssh_key,
+            commands_ch02::vault_ssh_sign,
+            commands_ch02::vault_list_scan_whitelist_roots,
+            commands_ch02::vault_add_scan_whitelist_root,
+            commands_ch02::vault_remove_scan_whitelist_root,
+            commands_ch02::vault_scan_whitelist,
+            commands_ch02::vault_stage_scanned_files,
+            commands_ch02::vault_list_shred_receipts,
+            commands_ch02::vault_execute_shred,
+            commands_ch02::vault_compile_paste,
+            commands_ch02::vault_commit_paste_slot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

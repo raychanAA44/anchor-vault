@@ -4,19 +4,26 @@
 <script lang="ts">
   import { appState, setTheme, showToast, showNotice } from "../stores/appState.svelte";
   import {
+    addScanWhitelistRoot,
     backfillPasswordHmac,
     checkPassphraseStrength,
+    executeShred,
     getSecurityPrefs,
     hasTauriRuntime,
     listMailChannels,
     listPasswordPatterns,
     listProxyNodeDetails,
+    listScanWhitelistRoots,
+    listShredReceipts,
     lockVault as lockVaultIpc,
     refreshSecurityStatus,
+    removeScanWhitelistRoot,
     reset as resetVaultStore,
     rotatePassphrase,
+    scanWhitelist,
     setMailPolicy,
     setProxyEgressPolicy,
+    stageScannedFiles,
     updateSecurityPrefs,
     upsertMailChannel,
     upsertPasswordPattern,
@@ -97,6 +104,7 @@
         void getSecurityPrefs().catch(() => {});
         void listMailChannels().catch(() => {});
         void refreshProxyEgressList().catch(() => {});
+        void refreshLocalData().catch(() => {});
       }
       void loadPatterns();
     });
@@ -356,6 +364,130 @@
   let patternIsDefault = $state(false);
   let submittingPattern = $state(false);
   let backfilling = $state(false);
+
+  // ── 07 · 本地数据与自动化（白名单扫盘 / 两阶段粉碎） ──
+  let whitelistPath = $state("");
+  let whitelistLabel = $state("");
+  let whitelistBusy = $state(false);
+  let scanning = $state(false);
+  let stagingChecked = $state(false);
+  let shredBusyId = $state<string | null>(null);
+  let shredConfirmId = $state<string | null>(null);
+  let checkedIds = $state<Record<string, boolean>>({});
+  const whitelistRoots = $derived(vaultStore.whitelistRoots);
+  const scanResult = $derived(vaultStore.scanResult);
+  const shredReceipts = $derived(vaultStore.shredReceipts);
+
+  async function refreshLocalData(): Promise<void> {
+    if (!hasTauriRuntime()) return;
+    try {
+      await listScanWhitelistRoots().catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    try {
+      await listShredReceipts({}).catch(() => undefined);
+    } catch { /* 保持空态 */ }
+  }
+
+  async function addWhitelist(): Promise<void> {
+    if (whitelistBusy || !hasTauriRuntime()) return;
+    const p = whitelistPath.trim();
+    if (!p) {
+      showToast(appState.lang === "zh" ? "请填写目录路径" : "Directory path required");
+      return;
+    }
+    whitelistBusy = true;
+    try {
+      await addScanWhitelistRoot({ path: p, label: whitelistLabel.trim() || undefined });
+      whitelistPath = "";
+      whitelistLabel = "";
+      showToast(appState.lang === "zh" ? "已添加白名单" : "Whitelist added");
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "添加失败" : "Add failed"));
+    } finally {
+      whitelistBusy = false;
+    }
+  }
+
+  async function removeWhitelist(rootId: string): Promise<void> {
+    if (whitelistBusy || !hasTauriRuntime()) return;
+    whitelistBusy = true;
+    try {
+      await removeScanWhitelistRoot({ root_id: rootId });
+      showToast(appState.lang === "zh" ? "已移除" : "Removed");
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "移除失败" : "Remove failed"));
+    } finally {
+      whitelistBusy = false;
+    }
+  }
+
+  async function runScan(rootId?: string): Promise<void> {
+    if (scanning || !hasTauriRuntime()) return;
+    scanning = true;
+    try {
+      await scanWhitelist(rootId ? { root_ids: [rootId] } : { root_ids: [] });
+      checkedIds = {};
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "扫盘失败" : "Scan failed"));
+    } finally {
+      scanning = false;
+    }
+  }
+
+  function toggleChecked(findingId: string): void {
+    if (checkedIds[findingId]) {
+      const next = { ...checkedIds };
+      delete next[findingId];
+      checkedIds = next;
+    } else {
+      checkedIds = { ...checkedIds, [findingId]: true };
+    }
+  }
+
+  async function stageChecked(): Promise<void> {
+    if (stagingChecked || !hasTauriRuntime() || !scanResult) return;
+    const picks = scanResult.findings.filter((f) => checkedIds[f.finding_id] && !f.already_staged);
+    if (picks.length === 0) {
+      showToast(appState.lang === "zh" ? "请先勾选未入审的发现项" : "Select unstaged findings first");
+      return;
+    }
+    stagingChecked = true;
+    try {
+      await stageScannedFiles({
+        selections: picks.map((f) => ({
+          whitelist_root_id: f.whitelist_root_id,
+          canonical_path: f.canonical_path,
+          expected_file_sha256: f.file_sha256,
+          display_name: f.suggested_display_name,
+        })),
+      });
+      checkedIds = {};
+      showToast(appState.lang === "zh" ? "已送入待审提案" : "Staged for review");
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "送审失败" : "Stage failed"));
+    } finally {
+      stagingChecked = false;
+    }
+  }
+
+  async function confirmShred(receiptId: string): Promise<void> {
+    if (shredBusyId || !hasTauriRuntime()) return;
+    shredBusyId = receiptId;
+    try {
+      await executeShred({ receipt_id: receiptId, confirm_irreversible: true });
+      shredConfirmId = null;
+      showToast(appState.lang === "zh" ? "已执行粉碎" : "Shredded");
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "粉碎失败" : "Shred failed"));
+    } finally {
+      shredBusyId = null;
+    }
+  }
 
   async function loadPatterns() {
     if (patternsLoading) return;
@@ -801,6 +933,94 @@
           <button class="btn btn-xs" onclick={() => void backfillHmac()} disabled={backfilling}>{backfilling ? (appState.lang === "zh" ? "回填中" : "Backfilling") : (appState.lang === "zh" ? "回填存量指纹" : "Backfill fingerprints")}</button>
         </div>
       </section>
+
+      <section class="st-section">
+        <div class="st-sec-title f-mono">07 · {appState.lang === "zh" ? "本地数据与自动化" : "Local data & automation"}</div>
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
+          <input class="st-input f-mono" type="text" bind:value={whitelistPath} placeholder="C:\\Users\\..." autocomplete="off" spellcheck={false} />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "标签（可选）" : "Label (optional)"}</span>
+          <input class="st-input f-mono" type="text" bind:value={whitelistLabel} maxlength={64} />
+        </label>
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void addWhitelist()} disabled={whitelistBusy || !whitelistPath.trim()}>{whitelistBusy ? (appState.lang === "zh" ? "添加中" : "Adding") : (appState.lang === "zh" ? "添加白名单" : "Add whitelist")}</button>
+          <button class="btn btn-xs" onclick={() => void refreshLocalData()}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
+        </div>
+        {#if whitelistRoots.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无白名单目录" : "No whitelisted directories"}</div>
+        {:else}
+          {#each whitelistRoots as root (root.id)}
+            <div class="st-row">
+              <span class="st-label f-mono st-trunc" title={root.canonical_path}>{root.canonical_path}</span>
+              <span style="display:flex;gap:6px;">
+                <button class="btn btn-xs" onclick={() => void runScan(root.id)} disabled={scanning}>{scanning ? (appState.lang === "zh" ? "扫盘中" : "Scanning") : (appState.lang === "zh" ? "只读扫盘" : "Scan")}</button>
+                <button class="btn btn-xs" onclick={() => void removeWhitelist(root.id)} disabled={whitelistBusy}>{appState.lang === "zh" ? "移除" : "Remove"}</button>
+              </span>
+            </div>
+          {/each}
+        {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "阶段 1 只读扫盘：未写 ColdStore（0 冷块写入）" : "Stage 1 read-only scan: 0 ColdStore writes"}</div>
+        {#if !scanResult}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "尚未扫盘" : "Not scanned yet"}</div>
+        {:else if scanResult.findings.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "无发现项" : "No findings"}</div>
+        {:else}
+          {#each scanResult.findings as f (f.finding_id)}
+            <div class="st-row">
+              <button
+                class="st-toggle"
+                class:on={Boolean(checkedIds[f.finding_id])}
+                onclick={() => toggleChecked(f.finding_id)}
+                disabled={Boolean(f.already_staged)}
+                aria-pressed={Boolean(checkedIds[f.finding_id])}
+              >{checkedIds[f.finding_id] ? "ON" : "OFF"}</button>
+              <span class="st-label f-mono st-trunc" title={`${f.relative_path} · ${f.file_sha256}`}>
+                <span class="diff-badge">{f.kind}</span> {f.relative_path} · {f.masked_preview} · {f.file_sha256.slice(0, 12)}
+                {#if f.already_staged}
+                  <span class="diff-badge">{appState.lang === "zh" ? "已送审" : "staged"}</span>
+                {/if}
+              </span>
+            </div>
+          {/each}
+          <div class="st-actions">
+            <button class="btn btn-xs btn-gold" onclick={() => void stageChecked()} disabled={stagingChecked}>{stagingChecked ? (appState.lang === "zh" ? "送审中" : "Staging") : (appState.lang === "zh" ? "勾选送入待审提案" : "Stage checked")}</button>
+          </div>
+        {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "阶段 2 凭据粉碎回执" : "Stage 2 shred receipts"}</div>
+        {#if shredReceipts.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无粉碎回执" : "No shred receipts"}</div>
+        {:else}
+          {#each shredReceipts as r (r.id)}
+            <div class="st-row">
+              <span class="st-label f-mono st-trunc" title={r.canonical_path}>
+                <span class="diff-badge">{r.status}</span> {r.canonical_path} · {r.file_sha256.slice(0, 12)}
+              </span>
+              {#if r.status === "ready"}
+                <button class="btn btn-xs" onclick={() => { shredConfirmId = shredConfirmId === r.id ? null : r.id; }}>{appState.lang === "zh" ? "按句柄粉碎" : "Shred by handle"}</button>
+              {/if}
+            </div>
+            {#if shredConfirmId === r.id && r.status === "ready"}
+              <div class="st-rotate">
+                <span class="st-label f-mono st-trunc" title={r.canonical_path}>{r.canonical_path}</span>
+                <span class="st-hint f-mono">{r.file_sha256}</span>
+                <span class="st-warn f-mono">
+                  <span>{appState.lang === "zh" ? "仅从当前卷按 Win32 排他句柄三遍覆写并删除。SSD 磨损均衡、NTFS 日志与 Git 历史副本无法通过文件覆写抹除。" : "Overwrites 3 passes and unlinks via exclusive Win32 handle. SSD wear-leveling, NTFS journal, and Git history copies cannot be erased by file overwrite."}</span>
+                </span>
+                <div class="st-actions">
+                  <button class="btn btn-xs btn-gold" onclick={() => void confirmShred(r.id)} disabled={shredBusyId === r.id}>{shredBusyId === r.id ? (appState.lang === "zh" ? "粉碎中" : "Shredding") : (appState.lang === "zh" ? "确认不可逆粉碎" : "Confirm irreversible shred")}</button>
+                  <button class="btn btn-xs" onclick={() => { shredConfirmId = null; }}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
+                </div>
+              </div>
+            {/if}
+            {#if r.status === "shred_failed"}
+              <div class="st-err f-mono" role="alert">{r.error_message ?? (appState.lang === "zh" ? "粉碎失败" : "Shred failed")}</div>
+            {/if}
+          {/each}
+        {/if}
+      </section>
     </div>
   </div>
 {/if}
@@ -839,6 +1059,7 @@
   .st-actions { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
   .st-sub-title { font-size: 11px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; }
   .st-hint { font-size: 11px; color: var(--t-4); line-height: 1.45; }
+  .st-trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
   .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
   .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
   .st-input { border: 1px solid var(--l-2); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }

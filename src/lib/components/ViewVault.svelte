@@ -12,6 +12,8 @@
   import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
+    generateSshKey,
+    getRiskPropagation,
     hasTauriRuntime,
     vaultStore,
     listEntities,
@@ -23,6 +25,7 @@
     listFieldHistory,
     rollbackField,
     sealSecret,
+    sshSign,
     revealSecret,
     recordUsageEvent,
     refreshOverview,
@@ -43,6 +46,20 @@
   let showCreate = $state(false);
   let viewMode = $state<"cards" | "table">("cards");
   let showMatrix = $state(false);
+
+  // ---- P2B Batch 2 · 无盘 SSH 工坊 ----
+  let sshWorkshopOpen = $state(false);
+  let sshAlgo = $state<SshAlgorithm>("ed25519");
+  let sshDisplayName = $state("");
+  let sshComment = $state("");
+  let sshRegion = $state("");
+  let sshGroup = $state("");
+  let sshGenerating = $state(false);
+  let sshResult = $state<{ algorithm: string; fingerprint: string; public_key: string } | null>(null);
+  // ---- P2B Batch 2 · 离线挑战签名 ----
+  let signChallenge = $state("anchor-vault-offline-challenge");
+  let signResult = $state<string | null>(null);
+  let signing = $state(false);
 
   // 编辑状态
   let editingField = $state<string | null>(null);
@@ -128,6 +145,7 @@
   function clearRevealed() {
     revealSeq += 1;
     revealed = {};
+    signResult = null;
   }
 
   async function selectEntity(id: string) {
@@ -138,7 +156,84 @@
     try {
       await getEntity(id);
       await listFieldHistory({ entity_id: id }).catch(() => {});
+      try {
+        const d = vaultStore.selectedEntity;
+        if (d && d.entity.entity_type === "ssh_key") {
+          await getRiskPropagation(id).catch(() => {});
+        }
+      } catch { /* 保持空态 */ }
     } catch { /* 保持空态 */ }
+  }
+
+  async function doGenerateSsh(): Promise<void> {
+    if (sshGenerating || isPreview) return;
+    const name = sshDisplayName.trim();
+    if (!name) {
+      showToast(appState.lang === "zh" ? "请填写显示名" : "Display name required");
+      return;
+    }
+    sshGenerating = true;
+    try {
+      const res = await generateSshKey({
+        algorithm: sshAlgo,
+        display_name: name,
+        comment: sshComment.trim() || undefined,
+        group_ids: sshGroup ? [sshGroup] : undefined,
+        region_code: sshRegion.trim().toUpperCase() || undefined,
+      });
+      if (res) {
+        sshResult = { algorithm: res.algorithm, fingerprint: res.fingerprint, public_key: res.public_key };
+        showToast(appState.lang === "zh" ? "SSH 已生成并封存" : "SSH generated and sealed");
+      }
+    } catch {
+      showToast(appState.lang === "zh" ? "生成失败" : "Generation failed");
+    } finally {
+      sshGenerating = false;
+    }
+  }
+
+  function clearSshResult(): void {
+    sshResult = null;
+  }
+
+  function toBase64Utf8(s: string): string {
+    try {
+      const bytes = new TextEncoder().encode(s);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin);
+    } catch {
+      return "";
+    }
+  }
+
+  async function doSshSignTest(entityId: string): Promise<void> {
+    if (signing || isPreview || appState.mask) return;
+    const payload = toBase64Utf8(signChallenge || "anchor-vault-offline-challenge");
+    if (!payload) return;
+    signing = true;
+    try {
+      const res = await sshSign({ ssh_key_entity_id: entityId, namespace: "anchor-vault@ssh", payload_base64: payload });
+      signResult = res?.signature_armored ?? null;
+      if (!signResult) showToast(appState.lang === "zh" ? "签名失败" : "Sign failed");
+    } catch {
+      signResult = null;
+      showToast(appState.lang === "zh" ? "签名失败" : "Sign failed");
+    } finally {
+      signing = false;
+    }
+  }
+
+  async function copySshText(text: string, label: string, entityId?: string): Promise<void> {
+    if (appState.mask) {
+      showToast(t("mask_blocked"));
+      return;
+    }
+    if (!text) return;
+    await privateCopy(
+      { text, target_entity_id: entityId, target_field: label, action: "private_copy", context: "vault" },
+      `${t("copied")} · ${label}`,
+    );
   }
 
   onMount(() => {
@@ -491,6 +586,7 @@
     {#if selectedCat === "All"}
       <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 x 地区星阵热图" : "Service x Region matrix"}>{appState.lang === "zh" ? "总览热图" : "Matrix"}</button>
     {/if}
+    <button class="cp" class:on={sshWorkshopOpen} onclick={() => { sshWorkshopOpen = !sshWorkshopOpen; }} aria-pressed={sshWorkshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</button>
     {#if !isPreview}
       <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
         {appState.lang === "zh" ? "新建实体" : "New entity"}
@@ -764,6 +860,91 @@
             </span>
           </div>
         {/if}
+        {#if ent.entity_type === "ssh_key"}
+          {@const sshAlg = String((attrs as Record<string, unknown>)["algorithm"] ?? "—")}
+          {@const sshFp = String((attrs as Record<string, unknown>)["fingerprint"] ?? "")}
+          {@const sshPub = String((attrs as Record<string, unknown>)["public_key"] ?? "")}
+          {@const sshPrivRef = (attrs as Record<string, unknown>)["private_key_ref"] as { cold_blob_id?: string } | undefined}
+          <div class="sh-row">
+            <span class="sh-k">algorithm</span>
+            <span class="sh-cell"><b class="f-mono">{sshAlg}</b></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">fingerprint</span>
+            <span class="sh-cell"><b class="f-mono">{appState.mask ? "••••••••••••" : (sshFp || "—")}</b>
+              {#if sshFp && !appState.mask && !isPreview}
+                <button class="cp" onclick={() => { void copySshText(sshFp, "fingerprint", ent.id); }}>{t("va_copy")}</button>
+              {/if}
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">public_key</span>
+            <span class="sh-cell"><b class="f-mono ssh-pub">{appState.mask ? "••••••••••••" : (sshPub ? `${sshPub.slice(0, 42)}…` : "—")}</b>
+              {#if sshPub && !appState.mask && !isPreview}
+                <button class="cp" onclick={() => { void copySshText(sshPub, "public_key", ent.id); }}>{t("va_copy")}</button>
+              {/if}
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">private_key</span>
+            <span class="sh-cell"><b class="f-mono">{sshPrivRef?.cold_blob_id ? (appState.lang === "zh" ? "已封存 (ColdStore)" : "Sealed (ColdStore)") : (appState.lang === "zh" ? "未绑定" : "Unbound")}</b></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">{appState.lang === "zh" ? "挑战签名" : "Challenge"}</span>
+            <span class="sh-cell">
+              {#if !isPreview}
+                <input class="btn btn-xs" style="min-width:150px;" bind:value={signChallenge} aria-label="challenge" />
+                <button class="cp" disabled={signing} onclick={() => { void doSshSignTest(ent.id); }}>{signing ? (appState.lang === "zh" ? "签名中" : "Signing") : (appState.lang === "zh" ? "离线挑战签名测试" : "Offline sign test")}</button>
+              {:else}
+                <b class="f-mono">—</b>
+              {/if}
+            </span>
+          </div>
+          {#if signResult && !appState.mask}
+            <div class="sh-row">
+              <span class="sh-k">signature</span>
+              <span class="sh-cell"><b class="f-mono ssh-pub">{signResult.slice(0, 56)}…</b>
+                <button class="cp" onclick={() => { void copySshText(signResult ?? "", "signature", ent.id); }}>{t("va_copy")}</button>
+              </span>
+            </div>
+          {/if}
+          {@const riskSources = detail.risk?.sources ?? []}
+          {#if riskSources.length > 0}
+            <div class="sh-row">
+              <span class="sh-k">{appState.lang === "zh" ? "复用风险" : "Reuse risk"}</span>
+              <span class="sh-cell"><span class="tag tag-w f-mono">{appState.lang === "zh" ? `跨组复用 · ${riskSources.length} 源` : `cross-group reuse · ${riskSources.length}`}</span></span>
+            </div>
+          {/if}
+        {/if}
+        {#if ent.entity_type === "browser_container" || ent.entity_type === "platform_account"}
+          {@const sessRef = (attrs as Record<string, unknown>)["session_state_ref"] as { cold_blob_id?: string } | undefined}
+          {@const sessBlob = sessRef?.cold_blob_id}
+          <div class="sh-row">
+            <span class="sh-k">session_state</span>
+            <span class="sh-cell">
+              {#if sessBlob}
+                <b class="f-mono">{appState.lang === "zh" ? "已封存会话态 (ColdStore)" : "Sealed session (ColdStore)"} · {sessBlob.slice(0, 10)}…</b>
+                {#if !appState.mask && !isPreview}
+                  <button
+                    class="cp"
+                    onclick={() => {
+                      void privateCopy(
+                        { cold_blob_id: sessBlob, target_entity_id: ent.id, target_field: "session_state", action: "private_copy", context: "vault" },
+                        `${t("copied")} · session_state`,
+                      );
+                    }}
+                  >{t("va_copy")}</button>
+                {/if}
+              {:else}
+                <b class="f-mono">{appState.lang === "zh" ? "未绑定会话态" : "No session bound"}</b>
+              {/if}
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">storage_state</span>
+            <span class="sh-cell"><b class="f-mono">{appState.lang === "zh" ? "⌘V 粘贴 storageState.json 导入" : "Paste storageState.json via Cmd+V to import"}</b></span>
+          </div>
+        {/if}
         <div class="sh-row">
           <span class="sh-k">{t("va_history")} ({history.length})</span><span class="sh-cell">
           <button class="cp" onclick={() => { showHistory = !showHistory; }}>
@@ -816,6 +997,74 @@
     {/if}
   </section>
 </div>
+
+{#if sshWorkshopOpen}
+  <aside class="ssh-drawer" aria-label={appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}>
+    <div class="history-head">
+      <span>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</span>
+      <button class="lnk btn-xs" onclick={() => { sshWorkshopOpen = false; }}>{t("collapse")}</button>
+    </div>
+    <div class="history-body">
+      <div class="history-row">
+        <div class="h-meta"><span class="h-field">algorithm</span></div>
+        <div class="seg" role="tablist" aria-label="SSH algorithm">
+          <button class="seg-b" class:on={sshAlgo === "ed25519"} onclick={() => { sshAlgo = "ed25519"; }}>ed25519</button>
+          <button class="seg-b" class:on={sshAlgo === "rsa4096"} onclick={() => { sshAlgo = "rsa4096"; }}>rsa4096</button>
+        </div>
+      </div>
+      <div class="history-row">
+        <div class="h-meta"><span class="h-field">display_name</span></div>
+        <input class="btn btn-xs ssh-input" placeholder={appState.lang === "zh" ? "显示名（必填）" : "Display name"} bind:value={sshDisplayName} />
+      </div>
+      <div class="history-row">
+        <div class="h-meta"><span class="h-field">comment</span></div>
+        <input class="btn btn-xs ssh-input" placeholder="comment" bind:value={sshComment} />
+      </div>
+      <div class="history-row">
+        <div class="h-meta"><span class="h-field">region / group</span></div>
+        <div style="display:flex;gap:6px;">
+          <input class="btn btn-xs" style="width:80px;" placeholder="region" bind:value={sshRegion} />
+          <select class="btn btn-xs" bind:value={sshGroup} aria-label="group">
+            <option value="">— group —</option>
+            {#each groups as g (g.id)}
+              <option value={g.id}>{g.name}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      <div class="history-row">
+        <span class="h-val f-mono">{appState.lang === "zh" ? "纯内存生成 · 私钥直封 ColdStore · 硬盘 0 明文落地" : "In-memory keygen · sealed to ColdStore · 0 plaintext on disk"}</span>
+      </div>
+      <div class="history-row">
+        <button class="btn btn-xs btn-gold" disabled={sshGenerating || isPreview} onclick={() => { void doGenerateSsh(); }}>
+          {sshGenerating ? (appState.lang === "zh" ? "生成中" : "Generating") : (appState.lang === "zh" ? "生成并封存" : "Generate")}
+        </button>
+        {#if isPreview}
+          <span class="tag">{appState.lang === "zh" ? "预览模式·非持久化" : "Preview"}</span>
+        {/if}
+      </div>
+      {#if sshResult}
+        <div class="history-row">
+          <div class="h-meta"><span class="h-field">fingerprint</span></div>
+          <div class="h-val f-mono">{sshResult.fingerprint}</div>
+          {#if !appState.mask}
+            <button class="cp" onclick={() => { void copySshText(sshResult?.fingerprint ?? "", "fingerprint"); }}>{t("va_copy")}</button>
+          {/if}
+        </div>
+        <div class="history-row">
+          <div class="h-meta"><span class="h-field">public_key</span></div>
+          <div class="h-val f-mono ssh-pub">{sshResult.public_key}</div>
+          {#if !appState.mask}
+            <button class="cp" onclick={() => { void copySshText(sshResult?.public_key ?? "", "public_key"); }}>{t("va_copy")}</button>
+          {/if}
+        </div>
+        <div class="history-row">
+          <button class="cp" onclick={clearSshResult}>{appState.lang === "zh" ? "清除显示副本" : "Clear display copy"}</button>
+        </div>
+      {/if}
+    </div>
+  </aside>
+{/if}
 
 <style>
 /* ---- 次级工具栏内标题 ---- */
@@ -1006,4 +1255,15 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
 .v-empty {
   flex: 1; display: flex; align-items: center; justify-content: center;
 }
+
+/* ---- P2B Batch 2 · SSH 工坊侧抽屉（复用 history-drawer 发丝线语言） ---- */
+.ssh-drawer {
+  position: fixed; top: 84px; right: 0; bottom: 28px; width: 300px;
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--l-1);
+  background: var(--bg-1); z-index: 55;
+  animation: drawer-slide 0.18s ease-out;
+}
+.ssh-input { min-width: 170px; }
+.ssh-pub { word-break: break-all; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 </style>

@@ -14,7 +14,7 @@ use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::core::crypto;
@@ -612,26 +612,174 @@ pub fn create_staging_proposal(
 
     let id = new_id("stage")?;
     let created_at = now_millis();
-    let payload_json = to_json(&payload)?;
-    let diff_json = to_json(&diff_summary)?;
-    db.conn()
-        .execute(
-            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, \
-             expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
-             resolved_at, resolved_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, NULL);",
-            params![
-                id,
-                enum_key(&request.source)?,
-                enum_key(&request.actor)?,
-                request.target_entity_id,
-                expected_target_revision,
-                enum_key(&request.action)?,
-                payload_json,
-                diff_json,
-                created_at,
-            ],
+    insert_proposal_row(
+        db.conn(),
+        request,
+        &payload,
+        &diff_summary,
+        &id,
+        expected_target_revision.as_deref(),
+        created_at,
+    )?;
+
+    load_proposal(db.conn(), &id)?
+        .ok_or_else(|| IpcError::storage("暂存提案写入后回读失败"))
+}
+
+fn insert_proposal_row(
+    conn: &Connection,
+    request: &CreateStagingProposalRequest,
+    payload: &StagingPayload,
+    diff_summary: &StagingDiffSummary,
+    id: &str,
+    expected_target_revision: Option<&str>,
+    created_at: i64,
+) -> Result<(), IpcError> {
+    let payload_json = to_json(payload)?;
+    let diff_json = to_json(diff_summary)?;
+    conn.execute(
+        "INSERT INTO staging_proposals (id, source, actor, target_entity_id, \
+         expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
+         resolved_at, resolved_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, NULL);",
+        params![
+            id,
+            enum_key(&request.source)?,
+            enum_key(&request.actor)?,
+            request.target_entity_id,
+            expected_target_revision,
+            enum_key(&request.action)?,
+            payload_json,
+            diff_json,
+            created_at,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
+/// Stage 2 每项与粉碎回执的绑定元数据；与提案同事务写入 `_meta`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShredPendingBinding {
+    pub whitelist_root_id: String,
+    pub canonical_path: String,
+    pub volume_serial: u64,
+    pub file_index_hi: u64,
+    pub file_index_lo: u64,
+    pub file_sha256: String,
+    pub cold_blob_id: String,
+}
+
+impl ShredPendingBinding {
+    fn validate(&self) -> Result<(), IpcError> {
+        validate_id(&self.whitelist_root_id, "whitelist_root_id")?;
+        if self.canonical_path.trim().is_empty() || self.canonical_path.chars().count() > 4096 {
+            return Err(IpcError::invalid_argument(
+                "shred binding canonical_path 必须为 1..=4096 个字符",
+            ));
+        }
+        if self.file_sha256.len() != 64
+            || !self.file_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(IpcError::validation_failed(
+                "shred binding file_sha256 必须是 64 位十六进制",
+            ));
+        }
+        if self.cold_blob_id.len() != 64
+            || !self.cold_blob_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(IpcError::validation_failed(
+                "shred binding cold_blob_id 必须是 64 位十六进制",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn shred_pending_key(proposal_id: &str, item_id: &str) -> String {
+    format!("shred_pending:{proposal_id}:{item_id}")
+}
+
+/// 创建提案并在**同一 `BEGIN IMMEDIATE` 事务**内写入 `shred_pending:*` 绑定。
+pub fn create_staging_proposal_with_shred_bindings(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &CreateStagingProposalRequest,
+    bindings: &[(String, ShredPendingBinding)],
+) -> Result<StagingProposal, IpcError> {
+    validate_payload(&request.payload)?;
+    validate_payload_cold_refs(cold, &request.payload)?;
+    let known_items: HashSet<&str> = request
+        .payload
+        .entity_items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    let mut seen_items = HashSet::new();
+    for (item_id, binding) in bindings {
+        binding.validate()?;
+        if !known_items.contains(item_id.as_str()) {
+            return Err(IpcError::invalid_argument(format!(
+                "shred binding 指向未知实体条目: {item_id}"
+            )));
+        }
+        if !seen_items.insert(item_id.clone()) {
+            return Err(IpcError::invalid_argument(format!(
+                "shred binding 重复: {item_id}"
+            )));
+        }
+    }
+
+    let mut payload = request.payload.clone();
+    capture_edge_revisions(db.conn(), &mut payload)?;
+    let expected_target_revision = request
+        .expected_target_revision
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string);
+    if request.action != StagingAction::Create && request.target_entity_id.is_some() {
+        if expected_target_revision.is_none() {
+            return Err(IpcError::invalid_argument(
+                "非 create 提案指定 target_entity_id 时必须提供 expected_target_revision",
+            ));
+        }
+    }
+    let diff_summary = match &request.diff_summary {
+        Some(summary) => {
+            if summary.total_items as usize != payload.entity_items.len() + payload.edge_items.len()
+            {
+                return Err(IpcError::invalid_argument(
+                    "diff_summary.total_items 与实际条目数不一致",
+                ));
+            }
+            summary.clone()
+        }
+        None => generate_diff_summary(&payload),
+    };
+
+    let id = new_id("stage")?;
+    let created_at = now_millis();
+    let tx = Transaction::new_unchecked(db.conn(), TransactionBehavior::Immediate)
+        .map_err(|err| IpcError::storage(format!("开启 BEGIN IMMEDIATE 事务失败: {err}")))?;
+    insert_proposal_row(
+        &tx,
+        request,
+        &payload,
+        &diff_summary,
+        &id,
+        expected_target_revision.as_deref(),
+        created_at,
+    )?;
+    for (item_id, binding) in bindings {
+        let key = shred_pending_key(&id, item_id);
+        tx.execute(
+            "INSERT INTO _meta (key, value) VALUES (?1, ?2);",
+            params![key, to_json(binding)?],
         )
         .map_err(|err| IpcError::storage(err.to_string()))?;
+    }
+    tx.commit()
+        .map_err(|err| IpcError::storage(format!("提交暂存提案事务失败: {err}")))?;
 
     load_proposal(db.conn(), &id)?
         .ok_or_else(|| IpcError::storage("暂存提案写入后回读失败"))
@@ -1666,6 +1814,93 @@ fn insert_resolution_log(
     Ok(())
 }
 
+/// 审批合库同事务签发 `ready` 粉碎回执；任何校验失败都会回滚整个审批事务。
+fn issue_shred_receipt(
+    conn: &Connection,
+    cold: &ColdStore,
+    proposal_id: &str,
+    item_id: &str,
+    entity_id: &str,
+    now: i64,
+) -> Result<(), IpcError> {
+    let key = shred_pending_key(proposal_id, item_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let binding: ShredPendingBinding = serde_json::from_str(&raw).map_err(|_| {
+        IpcError::validation_failed("粉碎绑定元数据损坏，已拒绝合库")
+    })?;
+    binding.validate()?;
+
+    let bytes = cold.get(&binding.cold_blob_id).map_err(|_| {
+        IpcError::validation_failed("粉碎绑定的冷块不可解密或已丢失，已拒绝合库")
+    })?;
+    if crypto::sha256_hex(&bytes) != binding.file_sha256 {
+        return Err(IpcError::validation_failed(
+            "粉碎绑定的冷块内容与文件 SHA-256 不一致，已拒绝合库",
+        ));
+    }
+    let root_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scan_whitelist_roots WHERE id = ?1);",
+            params![binding.whitelist_root_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    if root_exists == 0 {
+        return Err(IpcError::validation_failed(
+            "粉碎绑定指向的白名单根不存在，已拒绝合库",
+        ));
+    }
+    let entity_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?1);",
+            params![entity_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| IpcError::storage(err.to_string()))?;
+    if entity_exists == 0 {
+        return Err(IpcError::validation_failed(
+            "粉碎绑定指向的实体不存在，已拒绝合库",
+        ));
+    }
+
+    let receipt_id = new_id("shred")?;
+    conn.execute(
+        "INSERT INTO shred_receipts (id, whitelist_root_id, canonical_path, volume_serial, \
+         file_index_hi, file_index_lo, file_sha256, entity_id, cold_blob_id, status, created_at, \
+         updated_at, shredded_at, error_message) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ready', ?10, ?10, NULL, NULL);",
+        params![
+            receipt_id,
+            binding.whitelist_root_id,
+            binding.canonical_path,
+            binding.volume_serial as i64,
+            binding.file_index_hi as i64,
+            binding.file_index_lo as i64,
+            binding.file_sha256,
+            entity_id,
+            binding.cold_blob_id,
+            now,
+        ],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    conn.execute(
+        "DELETE FROM _meta WHERE key = ?1;",
+        params![key],
+    )
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    Ok(())
+}
+
 pub fn resolve_staging_proposal(
     db: &SqlCipherDb,
     cold: &ColdStore,
@@ -1711,6 +1946,15 @@ pub fn resolve_staging_proposal(
     if request.action == ResolveStagingAction::Reject {
         if selection_non_empty(request.selection.as_ref()) {
             return Err(IpcError::invalid_argument("驳回动作不得携带非空 selection"));
+        }
+        // 驳回：按条目精确清理该提案全部未消费的粉碎绑定，绝不签发任何回执。
+        // 使用精确 key 而不是 LIKE，避免 proposal id 中的 `_` 被当成通配符。
+        for item in &proposal.payload.entity_items {
+            tx.execute(
+                "DELETE FROM _meta WHERE key = ?1;",
+                params![shred_pending_key(&proposal.id, &item.item_id)],
+            )
+            .map_err(|err| IpcError::storage(err.to_string()))?;
         }
         tx.execute(
             "UPDATE staging_proposals SET status = 'rejected', resolved_at = ?1, resolved_by = ?2 \
@@ -1823,20 +2067,30 @@ pub fn resolve_staging_proposal(
     }
 
     let mut applied_entity_ids = Vec::new();
+    let mut shred_applied_items: Vec<(String, String)> = Vec::new();
     for item in proposal
         .payload
         .entity_items
         .iter()
         .filter(|item| selected_entities.contains(&item.item_id))
     {
-        applied_entity_ids.push(apply_entity_item(
+        let entity_id = apply_entity_item(
             &tx,
             cold,
             &proposal,
             item,
             now,
             request.note.as_deref(),
-        )?);
+        )?;
+        if item.action != StagingAction::Archive {
+            shred_applied_items.push((item.item_id.clone(), entity_id.clone()));
+        }
+        applied_entity_ids.push(entity_id);
+    }
+    // 仅对实际选中且成功合库（非 archive）的条目，在同事务内签发 ready 回执。
+    // 未选中条目的 `_meta` 绑定原样保留，绝不提前签发。
+    for (item_id, entity_id) in &shred_applied_items {
+        issue_shred_receipt(&tx, cold, &proposal.id, item_id, entity_id, now)?;
     }
     let mut applied_edge_ids = Vec::new();
     for item in proposal
@@ -1979,8 +2233,9 @@ pub fn resolve_staging_proposal(
 mod tests {
     use super::*;
     use crate::core::entities::{
-        Actor as EntityActor, AddressAttributes, EmailAttributes, PlatformAccountAttributes,
-        PlatformAccountStatus, SecretKind, SecretRef, ServiceType,
+        Actor as EntityActor, AddressAttributes, BrowserContainerAttributes, ContainerKind,
+        ContainerStatus, EmailAttributes, PlatformAccountAttributes, PlatformAccountStatus,
+        SecretKind, SecretRef, ServiceType,
     };
     use crate::core::storage::cold::ColdStore;
     use crate::core::storage::sqlcipher::SqlCipherDb;
@@ -2992,5 +3247,394 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
+    }
+
+    fn platform_attrs(name: &str) -> PlatformAccountAttributes {
+        PlatformAccountAttributes {
+            platform_name: name.to_string(),
+            service_type: ServiceType::Subscriptions,
+            login_url: None,
+            login_method: None,
+            primary_email_id: None,
+            handle: None,
+            password_ref: None,
+            password_hint: None,
+            totp_secret_ref: None,
+            backup_codes_ref: None,
+            security_questions: Vec::new(),
+            registration_identity_id: None,
+            registration_address_snapshot: None,
+            registration_postal_code: None,
+            registration_ip_snapshot_id: None,
+            registered_at: None,
+            container_id: None,
+            status: Some(PlatformAccountStatus::Active),
+            subscription: None,
+            session_state_ref: None,
+            notes: None,
+        }
+    }
+
+    fn browser_attrs() -> BrowserContainerAttributes {
+        BrowserContainerAttributes {
+            label: "container".to_string(),
+            container_kind: Some(ContainerKind::Other),
+            profile_hint: None,
+            fingerprint_hash: None,
+            group_id: None,
+            status: Some(ContainerStatus::Active),
+            session_state_ref: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn session_state_ref_pointer_passes_validation_for_browser_and_platform() {
+        let harness = Harness::new("sessionstate");
+        let sealed = harness
+            .cold
+            .put(b"{\"cookies\":[],\"origins\":[]}", Some("application/json"))
+            .unwrap();
+        let secret = SecretRef {
+            kind: SecretKind::SessionState,
+            cold_blob_id: sealed.blob_id,
+            hint: Some("session".to_string()),
+        };
+
+        for (tag, entity_type, attributes) in [
+            (
+                "browser",
+                EntityType::BrowserContainer,
+                EntityAttributes::BrowserContainer(browser_attrs()),
+            ),
+            (
+                "platform",
+                EntityType::PlatformAccount,
+                EntityAttributes::PlatformAccount(platform_attrs("Acme")),
+            ),
+        ] {
+            let item = StagingEntityItem {
+                item_id: format!("item_{tag}"),
+                action: StagingAction::Create,
+                target_entity_id: None,
+                expected_target_revision: None,
+                entity_type,
+                display_name: Some(tag.to_string()),
+                region_code: None,
+                group_ids: Vec::new(),
+                status: None,
+                tags: Vec::new(),
+                attributes: Some(attributes),
+                field_patches: Vec::new(),
+                cold_blob_refs: vec![StagingColdBlobSlot {
+                    pointer_field: ColdBlobPointerField::SessionStateRef,
+                    secret_ref: Some(secret.clone()),
+                    cold_blob_ref: None,
+                }],
+            };
+            let proposal = create_staging_proposal(
+                &harness.db,
+                &harness.cold,
+                &CreateStagingProposalRequest {
+                    source: StagingSource::Parser,
+                    actor: EntityActor::Agent,
+                    target_entity_id: None,
+                    expected_target_revision: None,
+                    action: StagingAction::Create,
+                    payload: StagingPayload {
+                        entity_items: vec![item],
+                        edge_items: Vec::new(),
+                        note: None,
+                    },
+                    diff_summary: None,
+                },
+            )
+            .unwrap();
+            let response = resolve_staging_proposal(
+                &harness.db,
+                &harness.cold,
+                &ResolveStagingRequest {
+                    proposal_id: proposal.id,
+                    action: ResolveStagingAction::Approve,
+                    selection: None,
+                    expected_target_revision: None,
+                    resolved_by: None,
+                    note: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(response.applied_entity_ids.len(), 1);
+            let entity_id = &response.applied_entity_ids[0];
+            let stored = harness
+                .db
+                .conn()
+                .query_row(
+                    "SELECT attributes_json FROM entities WHERE id = ?1;",
+                    params![entity_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap();
+            let attributes: EntityAttributes = serde_json::from_str(&stored).unwrap();
+            let pointer = match attributes {
+                EntityAttributes::BrowserContainer(container) => container.session_state_ref,
+                EntityAttributes::PlatformAccount(platform) => platform.session_state_ref,
+                _ => panic!("unexpected entity type"),
+            }
+            .expect("SessionStateRef must be applied");
+            assert_eq!(pointer.cold_blob_id, secret.cold_blob_id);
+        }
+    }
+
+    fn binding(item: &str, root_id: &str, sha: &str, blob_id: &str) -> ShredPendingBinding {
+        ShredPendingBinding {
+            whitelist_root_id: root_id.to_string(),
+            canonical_path: format!(r"C:\whitelist\{item}.env"),
+            volume_serial: 11,
+            file_index_hi: 22,
+            file_index_lo: 33,
+            file_sha256: sha.to_string(),
+            cold_blob_id: blob_id.to_string(),
+        }
+    }
+
+    fn binding_request(items: Vec<StagingEntityItem>) -> CreateStagingProposalRequest {
+        CreateStagingProposalRequest {
+            source: StagingSource::Parser,
+            actor: EntityActor::Agent,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload {
+                entity_items: items,
+                edge_items: Vec::new(),
+                note: Some("shred binding test".to_string()),
+            },
+            diff_summary: None,
+        }
+    }
+
+    #[test]
+    fn reject_cleans_bindings_and_never_issues_receipts() {
+        let harness = Harness::new("shred-reject");
+        let root = repo::add_scan_whitelist_root(&harness.db, r"C:\whitelist", None, 1).unwrap();
+        let bytes = b"API_KEY=real-secret";
+        let blob = harness
+            .cold
+            .put(bytes, Some("application/octet-stream"))
+            .unwrap();
+        let sha = crate::core::crypto::sha256_hex(bytes);
+        let request = binding_request(vec![email_item("item_reject", "reject@example.com")]);
+        let proposal = create_staging_proposal_with_shred_bindings(
+            &harness.db,
+            &harness.cold,
+            &request,
+            &[(
+                "item_reject".to_string(),
+                binding("item_reject", &root.id, &sha, &blob.blob_id),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM _meta WHERE key LIKE 'shred_pending:%';")
+                .unwrap(),
+            1
+        );
+
+        resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Reject,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM _meta WHERE key LIKE 'shred_pending:%';")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM shred_receipts;")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn partial_approval_issues_receipt_only_for_selected_entity() {
+        let harness = Harness::new("shred-partial");
+        let root = repo::add_scan_whitelist_root(&harness.db, r"C:\whitelist", None, 1).unwrap();
+        let bytes_a = b"API_KEY=selected";
+        let bytes_b = b"API_KEY=unselected";
+        let blob_a = harness
+            .cold
+            .put(bytes_a, Some("application/octet-stream"))
+            .unwrap();
+        let blob_b = harness
+            .cold
+            .put(bytes_b, Some("application/octet-stream"))
+            .unwrap();
+        let sha_a = crate::core::crypto::sha256_hex(bytes_a);
+        let sha_b = crate::core::crypto::sha256_hex(bytes_b);
+        let request = binding_request(vec![
+            email_item("item_a", "a@example.com"),
+            email_item("item_b", "b@example.com"),
+        ]);
+        let proposal = create_staging_proposal_with_shred_bindings(
+            &harness.db,
+            &harness.cold,
+            &request,
+            &[
+                (
+                    "item_a".to_string(),
+                    binding("item_a", &root.id, &sha_a, &blob_a.blob_id),
+                ),
+                (
+                    "item_b".to_string(),
+                    binding("item_b", &root.id, &sha_b, &blob_b.blob_id),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let response = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: Some(StagingSelection {
+                    entity_item_ids: vec!["item_a".to_string()],
+                    edge_item_ids: Vec::new(),
+                }),
+                expected_target_revision: None,
+                resolved_by: Some("tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(response.applied_entity_ids.len(), 1);
+        let applied_entity_id = &response.applied_entity_ids[0];
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM shred_receipts;")
+                .unwrap(),
+            1
+        );
+        let ready_count: i64 = harness
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM shred_receipts WHERE entity_id = ?1 AND status = 'ready';",
+                params![applied_entity_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready_count, 1);
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM _meta WHERE key LIKE 'shred_pending:%';")
+                .unwrap(),
+            1
+        );
+
+        // 残余条目被驳回：只清理其绑定，绝不新增回执。
+        resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Reject,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM _meta WHERE key LIKE 'shred_pending:%';")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM shred_receipts;")
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn approval_fails_closed_when_cold_blob_no_longer_matches_file_sha() {
+        let harness = Harness::new("shred-tamper");
+        let root = repo::add_scan_whitelist_root(&harness.db, r"C:\whitelist", None, 1).unwrap();
+        let blob = harness
+            .cold
+            .put(b"original", Some("application/octet-stream"))
+            .unwrap();
+        let wrong_sha = crate::core::crypto::sha256_hex(b"different");
+        let request = binding_request(vec![email_item("item_tamper", "tamper@example.com")]);
+        let proposal = create_staging_proposal_with_shred_bindings(
+            &harness.db,
+            &harness.cold,
+            &request,
+            &[(
+                "item_tamper".to_string(),
+                binding("item_tamper", &root.id, &wrong_sha, &blob.blob_id),
+            )],
+        )
+        .unwrap();
+        let error = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::ipc::IpcErrorCode::ValidationFailed);
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM shred_receipts;")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM entities WHERE display_name = 'tamper@example.com';")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            harness
+                .db
+                .query_i64("SELECT COUNT(*) FROM _meta WHERE key LIKE 'shred_pending:%';")
+                .unwrap(),
+            1
+        );
     }
 }

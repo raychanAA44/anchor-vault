@@ -130,6 +130,30 @@ import type {
   MailOAuthLoopbackStatusResponse,
   MailOAuthRefreshRequest,
   MailOAuthRefreshResponse,
+  /* ---- Phase 2B · Batch 2：无盘 SSH 工坊 / 白名单扫盘 / 粉碎 / 全局粘贴 ---- */
+  AddScanWhitelistRootRequest,
+  CommitPasteSlotRequest,
+  CommitPasteSlotResponse,
+  CompilePasteRequest,
+  CompilePasteResponse,
+  CookieTtlSummary,
+  ExecuteShredRequest,
+  ExecuteShredResponse,
+  GenerateSshKeyRequest,
+  GenerateSshKeyResponse,
+  ListShredReceiptsQuery,
+  PasteExtractedField,
+  PasteFormatKind,
+  RemoveScanWhitelistRootRequest,
+  RemoveScanWhitelistRootResponse,
+  ScanWhitelistRequest,
+  ScanWhitelistResponse,
+  ScanWhitelistRoot,
+  ShredReceipt,
+  StageScannedFilesRequest,
+  StageScannedFilesResponse,
+  SshSignRequest,
+  SshSignResponse,
 } from "../types";
 import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 
@@ -273,6 +297,22 @@ class VaultStoreState {
   /* ---- Phase 2A 批 2 · 本地工具 / 指令台 / 习惯公式 ---- */
   ollamaProbe = $state<ProbeOllamaResponse | null>(null);
   passwordPatterns = $state<PasswordPatternSummary[]>([]);
+  /* ---- Phase 2B Batch 2 · 无盘 SSH 工坊 / 白名单扫盘 / 粉碎 / 全局粘贴 ---- */
+  whitelistRoots = $state<ScanWhitelistRoot[]>([]);
+  scanResult = $state<ScanWhitelistResponse | null>(null);
+  shredReceipts = $state<ShredReceipt[]>([]);
+  pasteCompileResult = $state<CompilePasteResponse | null>(null);
+  pasteCompiling = $state(false);
+  pastePrefill = $state<{
+    seq: number;
+    targetPlatformName?: string;
+    host?: string;
+    account?: string;
+    summary: string;
+    format: PasteFormatKind;
+    cookieTtl?: CookieTtlSummary;
+    fields: PasteExtractedField[];
+  } | null>(null);
   mailPolicy = $state<{ requireProxyIsolation: boolean; defaultCacheDays: 0 | 30 | 90 }>({
     requireProxyIsolation: true,
     defaultCacheDays: 30,
@@ -1544,6 +1584,257 @@ export async function refreshGraphProjection(): Promise<GraphProjectionResponse 
   });
 }
 
+/* ----------------- Phase 2B Batch 2 · 无盘 SSH / 白名单扫盘 / 粉碎 / 全局粘贴 ----------------- */
+
+export async function generateSshKey(
+  request: GenerateSshKeyRequest,
+): Promise<GenerateSshKeyResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<GenerateSshKeyResponse>("vault_generate_ssh_key", { request });
+    if (epoch !== sessionEpoch) return null;
+    if (!res || res.session_epoch !== sessionEpoch) return null;
+    if (res.entity) {
+      try {
+        await listEntities({ include_archived: false }).catch(() => undefined);
+      } catch { /* 保持空态 */ }
+      try {
+        await refreshOverview().catch(() => undefined);
+      } catch { /* 保持空态 */ }
+      try {
+        await refreshGraphProjection().catch(() => undefined);
+      } catch { /* 保持空态 */ }
+    }
+    return res;
+  });
+}
+
+export async function sshSign(request: SshSignRequest): Promise<SshSignResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SshSignResponse>("vault_ssh_sign", { request });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function listScanWhitelistRoots(): Promise<ScanWhitelistRoot[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.whitelistRoots = [];
+    return [];
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const list = await invokeCommand<ScanWhitelistRoot[]>("vault_list_scan_whitelist_roots");
+    if (epoch !== sessionEpoch) return [];
+    vaultStore.whitelistRoots = list ?? [];
+    return vaultStore.whitelistRoots;
+  });
+}
+
+export async function addScanWhitelistRoot(
+  request: AddScanWhitelistRootRequest,
+): Promise<ScanWhitelistRoot | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const saved = await invokeCommand<ScanWhitelistRoot>("vault_add_scan_whitelist_root", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listScanWhitelistRoots().catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    return saved;
+  });
+}
+
+export async function removeScanWhitelistRoot(
+  request: RemoveScanWhitelistRootRequest,
+): Promise<RemoveScanWhitelistRootResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RemoveScanWhitelistRootResponse>("vault_remove_scan_whitelist_root", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listScanWhitelistRoots().catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    return res;
+  });
+}
+
+export async function scanWhitelist(
+  request: ScanWhitelistRequest = { root_ids: [] },
+): Promise<ScanWhitelistResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.scanResult = null;
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ScanWhitelistResponse>("vault_scan_whitelist", { request });
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.scanResult = res;
+    try {
+      await listScanWhitelistRoots().catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    return res;
+  });
+}
+
+export async function stageScannedFiles(
+  request: StageScannedFilesRequest,
+): Promise<StageScannedFilesResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<StageScannedFilesResponse>("vault_stage_scanned_files", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listStagingProposals({ status: "pending", page: { limit: 50 } }).catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    return res;
+  });
+}
+
+export async function listShredReceipts(
+  query: ListShredReceiptsQuery = {},
+): Promise<ShredReceipt[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    vaultStore.shredReceipts = [];
+    return [];
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const list = await invokeCommand<ShredReceipt[]>("vault_list_shred_receipts", { query });
+    if (epoch !== sessionEpoch) return [];
+    vaultStore.shredReceipts = list ?? [];
+    return vaultStore.shredReceipts;
+  });
+}
+
+export async function executeShred(
+  request: ExecuteShredRequest,
+): Promise<ExecuteShredResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ExecuteShredResponse>("vault_execute_shred", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listShredReceipts({}).catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    return res;
+  });
+}
+
+export async function compilePaste(
+  request: CompilePasteRequest,
+): Promise<CompilePasteResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  const epoch = sessionEpoch;
+  vaultStore.pasteCompiling = true;
+  try {
+    const res = await withLoading(async () =>
+      invokeCommand<CompilePasteResponse>("vault_compile_paste", { request }),
+    );
+    if (epoch !== sessionEpoch) return null;
+    if (!res || res.session_epoch !== sessionEpoch) return null;
+    vaultStore.pasteCompileResult = res;
+    return res;
+  } catch {
+    return null;
+  } finally {
+    if (epoch === sessionEpoch) vaultStore.pasteCompiling = false;
+  }
+}
+
+export async function commitPasteSlot(
+  request: CommitPasteSlotRequest,
+): Promise<CommitPasteSlotResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<CommitPasteSlotResponse>("vault_commit_paste_slot", { request });
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.pasteCompileResult = null;
+    try {
+      await listStagingProposals({ status: "pending", page: { limit: 50 } }).catch(() => undefined);
+    } catch { /* 保持空态 */ }
+    if (res.updated_entity) {
+      try {
+        await listEntities({ include_archived: false }).catch(() => undefined);
+      } catch { /* 保持空态 */ }
+    }
+    return res;
+  });
+}
+
+export function clearPasteCompile(): void {
+  vaultStore.pasteCompileResult = null;
+  vaultStore.pasteCompiling = false;
+}
+
+let pastePrefillSeq = 0;
+
+export function requestPasteRegisterPrefill(res: CompilePasteResponse): void {
+  pastePrefillSeq += 1;
+  const seq = pastePrefillSeq;
+  const fields = res.fields ?? [];
+  const lower = (s: string): string => s.toLowerCase();
+  const pick = (needles: string[]): string | undefined => {
+    for (const f of fields) {
+      const k = lower(`${f.key} ${f.label}`);
+      if (needles.some((n) => k.includes(n))) return f.masked_value;
+    }
+    return undefined;
+  };
+  const platformHit = pick(["platform", "service", "target", "site"]);
+  const hostHit = pick(["host", "domain", "url", "server"]);
+  const accountHit = pick(["account", "username", "user", "email", "login", "handle"]);
+  vaultStore.pastePrefill = {
+    seq,
+    targetPlatformName: platformHit ?? res.suggested_display_name,
+    host: hostHit,
+    account: accountHit,
+    summary: res.summary,
+    format: res.format,
+    cookieTtl: res.cookie_ttl,
+    fields,
+  };
+  appState.page = "register";
+}
+
 /* ------------------------------- 聚合 ------------------------------- */
 
 export async function bootstrap(): Promise<void> {
@@ -1636,6 +1927,12 @@ function doResetStore(): void {
   vaultStore.unmanagedMailCandidates = [];
   vaultStore.ollamaProbe = null;
   vaultStore.passwordPatterns = [];
+  vaultStore.whitelistRoots = [];
+  vaultStore.scanResult = null;
+  vaultStore.shredReceipts = [];
+  vaultStore.pasteCompileResult = null;
+  vaultStore.pasteCompiling = false;
+  vaultStore.pastePrefill = null;
   vaultStore.mailPolicy = { requireProxyIsolation: true, defaultCacheDays: 30 };
   vaultStore.registerFormState = { platform: "Oracle Cloud", groupId: "", slots: {} };
   vaultStore.consoleInjection = {

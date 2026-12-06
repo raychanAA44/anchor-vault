@@ -495,6 +495,11 @@ fn normalize_fingerprint(value: &str) -> String {
     value.trim().to_lowercase()
 }
 
+/// OpenSSH `SHA256:<Base64>` 指纹的 Base64 段大小写敏感，禁止小写化。
+fn normalize_ssh_fingerprint(value: &str) -> String {
+    value.trim().to_string()
+}
+
 fn normalize_email(value: &str) -> String {
     value.trim().to_lowercase()
 }
@@ -559,7 +564,7 @@ fn entity_own_keys(entity: &Entity, world: &RiskWorld) -> BTreeSet<RiskKey> {
     let mut keys = BTreeSet::new();
     add_key(&mut keys, RiskCategory::Direct, format!("entity:{}", entity.id));
     match &entity.attributes {
-        EntityAttributes::Identity(_) | EntityAttributes::CloudAccount(_) => {}
+        EntityAttributes::Identity(_) => {}
         EntityAttributes::Address(address) => {
             add_key(
                 &mut keys,
@@ -670,6 +675,31 @@ fn entity_own_keys(entity: &Entity, world: &RiskWorld) -> BTreeSet<RiskKey> {
                 );
             }
         }
+        EntityAttributes::CloudAccount(cloud) => {
+            // 云账号引用的 SSH 公钥构成跨组复用面：把有效且未归档的 SshKey
+            // 实体特征键传播到 CloudAccount，闭合 CloudAccount <-> SshKey 污染路径。
+            for server in &cloud.servers {
+                let Some(ssh_key_id) = server.ssh_key_id.as_deref() else {
+                    continue;
+                };
+                let Some(ssh_entity) = world.by_id.get(ssh_key_id) else {
+                    continue;
+                };
+                let EntityAttributes::SshKey(ssh) = &ssh_entity.attributes else {
+                    continue;
+                };
+                add_key(
+                    &mut keys,
+                    RiskCategory::Ssh,
+                    format!("ssh_id:{}", ssh_entity.id),
+                );
+                add_key(
+                    &mut keys,
+                    RiskCategory::Ssh,
+                    format!("ssh_fp:{}", normalize_ssh_fingerprint(&ssh.fingerprint)),
+                );
+            }
+        }
         EntityAttributes::SshKey(ssh) => {
             add_key(
                 &mut keys,
@@ -679,7 +709,7 @@ fn entity_own_keys(entity: &Entity, world: &RiskWorld) -> BTreeSet<RiskKey> {
             add_key(
                 &mut keys,
                 RiskCategory::Ssh,
-                format!("ssh_fp:{}", normalize_fingerprint(&ssh.fingerprint)),
+                format!("ssh_fp:{}", normalize_ssh_fingerprint(&ssh.fingerprint)),
             );
         }
     }
@@ -1433,8 +1463,9 @@ pub fn project_graph(
 mod tests {
     use super::*;
     use crate::core::entities::{
-        AddressAttributes, CardAttributes, CardBrand, PlatformAccountAttributes,
-        PlatformAccountStatus, ServiceType, SshAlgorithm, SshKeyAttributes,
+        AddressAttributes, CardAttributes, CardBrand, CloudAccountAttributes,
+        PlatformAccountAttributes, PlatformAccountStatus, ServerEntry, ServiceType, SshAlgorithm,
+        SshKeyAttributes,
     };
     use crate::ipc::PreflightScoreRequest;
     use crate::runtime::AdjacencyIndex;
@@ -2126,4 +2157,101 @@ mod tests {
         assert_eq!(err.code, crate::ipc::IpcErrorCode::NotFound);
     }
 
+    fn ssh_attrs(fingerprint: &str) -> EntityAttributes {
+        EntityAttributes::SshKey(SshKeyAttributes {
+            algorithm: SshAlgorithm::Ed25519,
+            public_key: "ssh-ed25519 AAAA".to_string(),
+            fingerprint: fingerprint.to_string(),
+            private_key_ref: None,
+            comment: None,
+            created_at: None,
+        })
+    }
+
+    fn cloud_attrs(ssh_key_id: &str) -> EntityAttributes {
+        EntityAttributes::CloudAccount(CloudAccountAttributes {
+            console_url: "https://console.example.com".to_string(),
+            account_id: None,
+            tenancy_id: None,
+            root_credential_ref: None,
+            iam_credential_refs: Vec::new(),
+            mfa_recovery_refs: Vec::new(),
+            api_export_format: None,
+            api_export_ref: None,
+            servers: vec![ServerEntry {
+                host: "10.0.0.1".to_string(),
+                ssh_user: "root".to_string(),
+                port: Some(22),
+                os: None,
+                region_code: None,
+                ssh_key_id: Some(ssh_key_id.to_string()),
+            }],
+            notes: None,
+        })
+    }
+
+    #[test]
+    fn cloud_account_ssh_reuse_keeps_base64_fingerprint_case_sensitive() {
+        let harness = Harness::new("cloud_ssh");
+        harness.insert_group("grp_a", true);
+        harness.insert_group("grp_b", true);
+        harness.insert_entity(&entity(
+            "ent_ssh_a",
+            "SSH A",
+            RiskStatus::Normal,
+            ssh_attrs("SHA256:AbCdEf0123456789"),
+            &["grp_a"],
+        ));
+        harness.insert_entity(&entity(
+            "ent_ssh_b",
+            "SSH B",
+            RiskStatus::Normal,
+            ssh_attrs("SHA256:aBcDeF0123456789"),
+            &["grp_b"],
+        ));
+        harness.insert_entity(&entity(
+            "ent_cloud_a",
+            "Cloud A",
+            RiskStatus::Normal,
+            cloud_attrs("ent_ssh_a"),
+            &["grp_a"],
+        ));
+        harness.insert_entity(&entity(
+            "ent_cloud_b",
+            "Cloud B",
+            RiskStatus::Normal,
+            cloud_attrs("ent_ssh_b"),
+            &["grp_b"],
+        ));
+
+        let world = load_world(&harness.db).unwrap();
+        assert!(world
+            .keys_of("ent_cloud_a")
+            .contains(&RiskKey::new(
+                RiskCategory::Ssh,
+                "ssh_id:ent_ssh_a".to_string()
+            )));
+        assert!(world
+            .keys_of("ent_cloud_a")
+            .contains(&RiskKey::new(
+                RiskCategory::Ssh,
+                "ssh_fp:SHA256:AbCdEf0123456789".to_string()
+            )));
+        // 仅 Base64 大小写不同 -> 不得视为同一 SSH 指纹。
+        assert!(!world.shares_implicit("ent_cloud_a", "ent_cloud_b"));
+
+        // 将 B 的指纹改成与 A 完全一致后，跨组复用必须立即闭合。
+        let updated = serde_json::to_string(&ssh_attrs("SHA256:AbCdEf0123456789")).unwrap();
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE entities SET attributes_json = ?1 WHERE id = 'ent_ssh_b';",
+                rusqlite::params![updated],
+            )
+            .unwrap();
+        let world = load_world(&harness.db).unwrap();
+        assert!(world.shares_implicit("ent_cloud_a", "ent_cloud_b"));
+        assert!(world.cross_group_conflict("ent_cloud_a"));
+    }
 }

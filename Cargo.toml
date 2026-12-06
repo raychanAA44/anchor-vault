@@ -1,3 +1,11 @@
 [workspace]
 members = ["src-tauri", "crates/mail-bridge"]
 resolver = "2"
+
+# Phase 2B：RSA-4096 无盘密钥生成在 debug 构建下仍保持可用速度。
+# 仅提升纯 Rust 大数/模幂热点包的优化级别，不改变主 crate 的调试语义。
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

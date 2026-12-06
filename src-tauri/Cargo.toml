@@ -39,6 +39,18 @@ zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.2"
 thiserror = "2"
 
+# Phase 2B · 无盘 SSH 工坊：纯 Rust OpenSSH 私钥/SSHSIG。
+# `rsa` 仅用于密钥生成与 PKCS#1 v1.5 签名（严禁调用任何解密 API）。
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rsa = { version = "0.9", features = ["sha2"] }
+ssh-key = { version = "0.6", default-features = false, features = [
+    "std",
+    "ed25519",
+    "rsa",
+    "rand_core",
+    "getrandom",
+] }
+
 [dev-dependencies]
 # 仅测试期校验 JSON Schema；关闭默认特性以避免把 reqwest/TLS 引入依赖图。
 jsonschema = { version = "0.63", default-features = false, features = ["resolve-file"] }

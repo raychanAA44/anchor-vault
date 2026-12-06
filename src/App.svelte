@@ -31,12 +31,16 @@
   import { t } from "./lib/i18n";
   import {
     bootstrap,
+    clearPasteCompile,
+    commitPasteSlot,
+    compilePaste,
     hasTauriRuntime,
     vaultStore,
     probeEnvelope,
     lockVault,
     touchActivity,
     privateCopy,
+    requestPasteRegisterPrefill,
     reset as resetVaultStore,
     setActiveMailOtp,
   } from "./lib/stores/vaultStore.svelte";
@@ -219,6 +223,33 @@
     return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
   }
 
+  /** 全局粘贴编译：输入框内原生粘贴 100% 放行，仅捕获非输入区粘贴并送后端编译。 */
+  async function handleGlobalPaste(e: ClipboardEvent): Promise<void> {
+    if (appState.locked || appState.coldStartOpen) return;
+    if (editable(e.target as EventTarget | null) || editable(document.activeElement)) return;
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    if (!text || !text.trim()) return;
+    e.preventDefault();
+    try {
+      await compilePaste({ raw_text: text, now_secs: Math.floor(Date.now() / 1000) });
+    } catch { /* 错误已记入 vaultStore.error */ }
+  }
+
+  let pasteCommitting = $state(false);
+  async function commitPasteToStaging(): Promise<void> {
+    const slot = vaultStore.pasteCompileResult?.slot_id;
+    if (!slot || pasteCommitting) return;
+    pasteCommitting = true;
+    try {
+      await commitPasteSlot({ slot_id: slot, create_staging_proposal: true });
+      showToast(appState.lang === "zh" ? "已送入待审提案" : "Sent to staging");
+    } catch {
+      showToast(appState.lang === "zh" ? "送入待审失败" : "Staging failed");
+    } finally {
+      pasteCommitting = false;
+    }
+  }
+
   function isMaskCombo(e: KeyboardEvent): boolean {
     const mod = e.metaKey || e.ctrlKey;
     return isMac ? mod && e.key === "." : mod && e.altKey && e.key.toLowerCase() === "l";
@@ -351,7 +382,7 @@
   }
 </script>
 
-<svelte:window on:keydown={handleKeydown} on:pointerdown={noteActivity} on:wheel={noteActivity} />
+<svelte:window onkeydown={handleKeydown} onpointerdown={noteActivity} onwheel={noteActivity} onpaste={handleGlobalPaste} />
 
 <!-- 四段骨架: 44px / 1fr / auto / 28px -->
 <div
@@ -360,7 +391,7 @@
   class:masked={appState.mask}
 >
   <!-- 进度脉冲条 -->
-  <div id="pulse-line"></div>
+  <div id="pulse-line" class:active={vaultStore.pasteCompiling}></div>
 
   <!-- 顶栏 44px -->
   <TopBar />
@@ -394,6 +425,34 @@
   <IdeConsole />
   {/if}
 
+  {#if vaultStore.pasteCompileResult && !appState.locked}
+    {@const pr = vaultStore.pasteCompileResult}
+    <div class="paste-bar" role="status" aria-live="polite">
+      <span class="tag tag-g f-mono">{pr.format}</span>
+      <span class="paste-summary">{pr.summary}</span>
+      <span class="f-mono paste-meta">{pr.fields.length} fields</span>
+      {#if pr.cookie_ttl}
+        <span class="f-mono paste-meta">cookies {pr.cookie_ttl.valid_persistent_count}/{pr.cookie_ttl.total_cookies}</span>
+      {/if}
+      <span style="flex:1;"></span>
+      <button
+        class="btn btn-xs"
+        disabled={pr.format === "unknown"}
+        onclick={() => { requestPasteRegisterPrefill(pr); }}
+      >{appState.lang === "zh" ? "回填注册台" : "Fill register"}</button>
+      <button
+        class="btn btn-xs"
+        disabled={!pr.slot_id || pasteCommitting}
+        onclick={() => { void commitPasteToStaging(); }}
+      >{pasteCommitting ? (appState.lang === "zh" ? "送入中" : "Sending") : (appState.lang === "zh" ? "送入待审提案" : "To staging")}</button>
+      <button
+        class="btn btn-xs"
+        onclick={() => { clearPasteCompile(); }}
+        aria-label={appState.lang === "zh" ? "关闭" : "Close"}
+      ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
+    </div>
+  {/if}
+
   <!-- 底栏 28px -->
   <BottomBar />
 
@@ -416,4 +475,19 @@
     display: flex; align-items: center; justify-content: center;
     height: 100%; color: var(--t-4); font-size: 12px;
   }
+
+  #pulse-line.active { width: 100%; opacity: 1; }
+
+  .paste-bar {
+    position: fixed; left: 0; right: 0; bottom: 28px; height: 32px;
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: var(--bg-2); border-top: 1px solid var(--l-g);
+    font-size: 12px; color: var(--t-2); z-index: 55;
+  }
+  .paste-summary {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 42vw; color: var(--t-2);
+  }
+  .paste-meta { font-size: 11.5px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
+  .paste-bar .btn { min-height: 24px; }
 </style>

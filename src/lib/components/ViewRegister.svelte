@@ -9,10 +9,11 @@
        右翼：预填清单 + 密码策略切换 + OTP 被动展示条 + 3秒关联边核对摘要 + 确认入库
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
+    clearPasteCompile,
     hasTauriRuntime,
     vaultStore,
     listEntities,
@@ -153,6 +154,41 @@
   let lastInjectionSeq = -1;
   let lastRestoreSnapshot: RegisterSnapshot | null = null;
   let commitError = $state<string[] | null>(null);
+
+  // P2B Batch 2 · 全局粘贴预填（单调 seq 守卫，防 $effect 自环）
+  let lastPasteSeq = 0;
+  $effect(() => {
+    const pre = vaultStore.pastePrefill;
+    if (!pre || pre.seq === lastPasteSeq) return;
+    lastPasteSeq = pre.seq;
+    const cur = untrack(() => platform);
+    const nextPlatform = (pre.targetPlatformName?.trim() || pre.host?.trim() || pre.account?.trim() || "").slice(0, 120);
+    if (nextPlatform && nextPlatform !== cur) {
+      untrack(() => {
+        pulseKeys = { ...pulseKeys, platform: { old_value: cur, new_value: nextPlatform } };
+      });
+      platform = nextPlatform;
+      if (pulseTimer) clearTimeout(pulseTimer);
+      pulseTimer = setTimeout(() => {
+        pulseKeys = {};
+        pulseTimer = null;
+      }, 1500);
+    }
+  });
+
+  function clearPasteSummary(): void {
+    vaultStore.pastePrefill = null;
+    clearPasteCompile();
+  }
+
+  function formatTtlSecs(secs?: number): string {
+    if (typeof secs !== "number" || !Number.isFinite(secs)) return "—";
+    const d = new Date(secs * 1000);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${dd}`;
+  }
 
   // 原子分段速拷：选中身份 / 账单地址经 getEntity 水合后渲染 [名][姓] / [街道][城市][州][邮编]
   let identityDetail = $state<{ first_name?: string; last_name?: string } | null>(null);
@@ -344,6 +380,7 @@
     phrasePassword = "";
     randomPassword = "";
     collision = null;
+    vaultStore.pastePrefill = null;
     clearConsoleInjection();
   });
 
@@ -1202,6 +1239,34 @@
 
     <!-- 右翼：预填清单 + 确认 -->
     <section class="sheet-pane">
+      {#if vaultStore.pastePrefill}
+        {@const pre = vaultStore.pastePrefill}
+        {@const ttl = pre.cookieTtl}
+        {@const expiringSoon = ttl && typeof ttl.soonest_expires_at_secs === "number" ? ttl.soonest_expires_at_secs * 1000 - Date.now() < 7 * 86400000 : false}
+        {@const ttlBad = ttl ? ttl.expired_count > 0 || expiringSoon : false}
+        <div class="paste-strip" role="status">
+          <div class="paste-strip-head">
+            <span class="tag tag-g f-mono">{pre.format}</span>
+            <span class="paste-strip-summary">{pre.summary}</span>
+            <button class="btn btn-xs" onclick={clearPasteSummary}>{appState.lang === "zh" ? "清除粘贴摘要" : "Clear paste summary"}</button>
+          </div>
+          <div class="paste-strip-fields f-mono">
+            {#each pre.fields as f (f.key)}
+              <span class="paste-field">{f.key}: {f.masked_value}</span>
+            {/each}
+          </div>
+          {#if ttl}
+            <div class="pwd-alert" class:ttl-warn={ttlBad} role="alert">
+              <span class="f-mono">
+                {appState.lang === "zh" ? "Cookie TTL" : "Cookie TTL"} · total {ttl.total_cookies} · valid {ttl.valid_persistent_count} · session {ttl.session_only_count} · expired {ttl.expired_count} · soonest {formatTtlSecs(ttl.soonest_expires_at_secs)}
+              </span>
+              {#if ttl.domains.length > 0}
+                <span class="f-mono paste-domains">{ttl.domains.join(", ")}</span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
       <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.platform)}>
         <span>platform</span>
         <span class="sh-acts">
@@ -1761,6 +1826,17 @@
   padding: 4px 8px; border-left: 2px solid var(--err); background: var(--bg-1);
   font-size: 11.5px; line-height: 1.45;
 }
+.ttl-warn { border-left-color: var(--warn); }
+.paste-strip {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px; border-bottom: 1px solid var(--l-1);
+  background: var(--bg-1);
+}
+.paste-strip-head { display: flex; align-items: center; gap: 8px; }
+.paste-strip-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--t-2); }
+.paste-strip-fields { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; line-height: 1.45; color: var(--t-3); }
+.paste-field { white-space: nowrap; }
+.paste-domains { word-break: break-all; }
 .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 .block.diff-pulse, .sh-group.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 .diff-badge {
