@@ -1982,6 +1982,7 @@ pub fn resolve_staging_proposal(
             applied_entity_ids: Vec::new(),
             applied_edge_ids: Vec::new(),
             remaining_items: 0,
+            receipt: None,
         });
     }
 
@@ -2226,6 +2227,7 @@ pub fn resolve_staging_proposal(
         applied_entity_ids: dedupe_preserve_order(applied_entity_ids),
         applied_edge_ids: dedupe_preserve_order(applied_edge_ids),
         remaining_items,
+        receipt: None,
     })
 }
 
@@ -2297,6 +2299,7 @@ mod tests {
                 status: Some(PlatformAccountStatus::Active),
                 subscription: None,
                 session_state_ref: None,
+                cookie_ttl_summary: None,
                 notes: None,
             });
             self.db
@@ -3271,6 +3274,7 @@ mod tests {
             status: Some(PlatformAccountStatus::Active),
             subscription: None,
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }
     }
@@ -3284,6 +3288,7 @@ mod tests {
             group_id: None,
             status: Some(ContainerStatus::Active),
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }
     }

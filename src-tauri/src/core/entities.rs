@@ -19,6 +19,10 @@ pub fn contract_version() -> String {
     CONTRACT_VERSION.to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 // ---------------------------------------------------------------------------
 // 公共原子类型
 // ---------------------------------------------------------------------------
@@ -530,6 +534,24 @@ pub enum ContainerStatus {
     Retired,
 }
 
+/// 无密 Cookie 过期摘要元数据（Unix 毫秒时间戳，严禁落Cookie名/值/明文域名）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookieTtlSummary {
+    #[serde(default)]
+    pub domain_count: u32,
+    #[serde(default)]
+    pub cookie_count: u32,
+    #[serde(default)]
+    pub expired_count: u32,
+    #[serde(default)]
+    pub expiring_soon_count: u32,
+    #[serde(default)]
+    pub session_only_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expires_at: Option<TimestampMs>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserContainerAttributes {
@@ -546,6 +568,8 @@ pub struct BrowserContainerAttributes {
     pub status: Option<ContainerStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_state_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_ttl_summary: Option<CookieTtlSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -614,6 +638,8 @@ pub struct PlatformAccountAttributes {
     pub subscription: Option<Subscription>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_state_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_ttl_summary: Option<CookieTtlSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -1099,6 +1125,10 @@ pub struct ShredReceipt {
     pub shredded_at: Option<TimestampMs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    #[serde(default = "default_true")]
+    pub recoverable_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

@@ -203,6 +203,7 @@ fn analyze_storage_state(value: &serde_json::Value, now: i64) -> Option<CookieTt
         valid_persistent_count: 0,
         session_only_count: 0,
         expired_count: 0,
+        expiring_soon_count: 0,
         soonest_expires_at_secs: None,
         domains: Vec::new(),
     };
@@ -590,6 +591,7 @@ impl AnalysisOutcome {
             cookie_ttl: self.0.cookie_ttl.clone(),
             suggested_entity_type: self.0.suggested_entity_type.clone(),
             suggested_display_name: self.0.suggested_display_name.clone(),
+            prefill: None,
         }
     }
 
@@ -687,6 +689,7 @@ fn build_staging_attributes(
                 group_id: None,
                 status: Some(ContainerStatus::Active),
                 session_state_ref: Some(secret),
+                cookie_ttl_summary: None,
                 notes: Some("Phase 2B 粘贴编译器导入的 Playwright storageState".to_string()),
             }),
         )),
@@ -826,6 +829,7 @@ pub fn commit_slot(
             proposal: None,
             updated_entity: Some(updated),
             sealed_blob_ids: vec![blob.blob_id],
+            receipt: None,
         });
     }
 
@@ -873,6 +877,7 @@ pub fn commit_slot(
         proposal: Some(proposal),
         updated_entity: None,
         sealed_blob_ids: vec![blob.blob_id],
+        receipt: None,
     })
 }
 

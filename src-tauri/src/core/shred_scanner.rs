@@ -1342,6 +1342,8 @@ mod tests {
                 updated_at: 1,
                 shredded_at: None,
                 error_message: None,
+                recoverable_valid: true,
+                invalid_reason: None,
             }
         }
     }

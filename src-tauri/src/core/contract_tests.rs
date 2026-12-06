@@ -36,9 +36,10 @@ use crate::ipc::{
     CommitPasteSlotRequest, CommitPasteSlotResponse, CommitRegistrationRequest,
     CompilePasteRequest, CompilePasteResponse, ConsoleActionKind, ConsoleDegradeTier,
     ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse, CookieTtlSummary,
-    CreateAppealFromMailRequest, DeleteEdgeResponse, DeleteEntityRequest,
+    CookieTtlAlertItem, CreateAppealFromMailRequest, DeleteEdgeResponse, DeleteEntityRequest,
     DeleteMailChannelRequest, DeleteMailChannelResponse, DiscoverUnmanagedMailRequest,
-    DiscoverUnmanagedMailResponse, EnvelopeStatus, ExecuteShredRequest, ExecuteShredResponse,
+    DiscoverUnmanagedMailResponse, EntityCookieTtlSummary, EnvelopeStatus, ExecuteShredRequest,
+    ExecuteShredResponse,
     FetchMailRemoteImagesRequest, FetchMailRemoteImagesResponse, FetchedMailRemoteImage,
     ForgeMasterKeyRequest, ForgeMasterKeyResponse, GeneratePatternPasswordRequest,
     GeneratePatternPasswordResponse, GenerateSshKeyRequest, GenerateSshKeyResponse,
@@ -52,8 +53,10 @@ use crate::ipc::{
     MailOAuthRefreshRequest, MailOAuthRefreshResponse, MailOAuthStartRequest,
     MailOAuthStartResponse, MailOtpBannerDto, MailRemoteImageFailure, MailSanitizedBodyResponse,
     MailSearchQuery, MailboxBoundAccountSummary, MarkMailReadRequest, MetadataPatchValue,
-    OllamaProbeStatus, PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
-    PasteExtractedField, PasteFormatKind, PreflightCandidateScore, PreflightScoreResponse,
+    MutationDomain, MutationReceipt, OllamaProbeStatus, OverviewConflictItem, OverviewSnapshot,
+    PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
+    PasteExtractedField, PasteFormatKind, PastePrefillHint, PreflightCandidateScore,
+    PreflightScoreResponse,
     PrivateCopyRequest, PrivateCopyResponse, ProbeOllamaResponse, RebindEdgeRequest,
     RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
     ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier,
@@ -339,6 +342,7 @@ fn sample_entities_document() -> EntitiesDocument {
             group_id: Some("grp_primary".to_string()),
             status: Some(crate::core::entities::ContainerStatus::Active),
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }),
         ts,
@@ -395,6 +399,7 @@ fn sample_entities_document() -> EntitiesDocument {
                 note: None,
             }),
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }),
         ts,
@@ -1024,6 +1029,7 @@ fn staging_proposals_match_schema() {
         applied_entity_ids: vec!["ent_platform_acme".to_string()],
         applied_edge_ids: vec![],
         remaining_items: 1,
+        receipt: None,
     };
     assert_roundtrip(&resolve_res);
     assert_def_valid(
@@ -1262,6 +1268,7 @@ fn p1a_and_p1b_dtos_roundtrip() {
     let delete_edge = DeleteEdgeResponse {
         edge_id: "edge_001".to_string(),
         deleted: true,
+        receipt: None,
     };
     assert_roundtrip(&delete_edge);
 
@@ -1968,6 +1975,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
     assert_roundtrip(&DeleteMailChannelResponse {
         deleted: true,
         channel_id: "mch_001".to_string(),
+        receipt: None,
     });
     assert_roundtrip(&SyncMailChannelRequest {
         channel_id: "mch_001".to_string(),
@@ -1982,6 +1990,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         sync_status: MailChannelSyncStatus::Ok,
         last_sync_at: 1_760_000_001_000,
         last_error: None,
+        receipt: None,
     });
 
     let eml_req = ImportEmlRequest {
@@ -2021,6 +2030,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         blocked_resource_count: 1,
         has_otp: false,
         duplicate: false,
+        receipt: None,
     });
     assert_roundtrip(&MailMessageListItem {
         message: sample_msg,
@@ -2080,6 +2090,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
     assert_roundtrip(&SoftDeleteMailResponse {
         message_id: "msg_001".to_string(),
         deleted_at: Some(1_760_000_100_000),
+        receipt: None,
     });
     assert_roundtrip(&CreateAppealFromMailRequest {
         message_id: "msg_001".to_string(),
@@ -2260,6 +2271,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         inserted_fingerprints: 3,
         backfill_completed: true,
         hmac_version: "password-hmac/v1".to_string(),
+        receipt: None,
     });
 
     // 4. 0004_mail_channels_and_pattern.sql DDL/FTS5/HMAC 表约束实测。
@@ -2418,6 +2430,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
         channel: channel_view,
         session_epoch: 1,
         cred_version: 3,
+        receipt: None,
     });
 
     let root = ScanWhitelistRoot {
@@ -2450,6 +2463,8 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
         updated_at: ts,
         shredded_at: None,
         error_message: None,
+        recoverable_valid: true,
+        invalid_reason: None,
     };
     assert_valid(
         "shred_receipts.schema.json",
@@ -2519,6 +2534,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
         cred_version: 2,
         reauth_required: false,
         refreshed_at: ts,
+        receipt: None,
     });
 
     assert_roundtrip(&FetchMailRemoteImagesRequest {
@@ -2569,6 +2585,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
             hint: Some("ed25519".to_string()),
         },
         entity: None,
+        receipt: None,
     });
     let sign_req = SshSignRequest {
         ssh_key_entity_id: "ent_ssh_01".to_string(),
@@ -2594,6 +2611,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
     assert_roundtrip(&RemoveScanWhitelistRootResponse {
         root_id: "root_01".to_string(),
         removed: true,
+        receipt: None,
     });
     assert_roundtrip(&ScanWhitelistRequest {
         root_ids: vec!["root_01".to_string()],
@@ -2637,7 +2655,25 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
             target_entity_id: None,
             expected_target_revision: None,
             action: StagingAction::Create,
-            payload: StagingPayload::default(),
+            payload: StagingPayload {
+                entity_items: vec![StagingEntityItem {
+                    item_id: "item_p2c_01".to_string(),
+                    action: StagingAction::Create,
+                    target_entity_id: None,
+                    expected_target_revision: None,
+                    entity_type: EntityType::Email,
+                    display_name: Some("p2c@example.com".to_string()),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: None,
+                    field_patches: Vec::new(),
+                    cold_blob_refs: Vec::new(),
+                }],
+                edge_items: Vec::new(),
+                note: Some("p2c contract check".to_string()),
+            },
             diff_summary: StagingDiffSummary {
                 total_items: 1,
                 entity_creates: Some(1),
@@ -2656,6 +2692,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
             resolved_by: None,
         },
         staged_count: 1,
+        receipt: None,
     });
     assert_roundtrip(&ListShredReceiptsQuery {
         status: Some(ShredReceiptStatus::Ready),
@@ -2667,6 +2704,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
     assert_roundtrip(&ExecuteShredResponse {
         receipt,
         disclosure: "SSD 磨损均衡与 Git 历史可能留存副本".to_string(),
+        mutation_receipt: None,
     });
 
     let paste_req = CompilePasteRequest {
@@ -2695,11 +2733,13 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
             valid_persistent_count: 2,
             session_only_count: 1,
             expired_count: 0,
+            expiring_soon_count: 0,
             soonest_expires_at_secs: Some(1_760_086_400),
             domains: vec!["example.com".to_string()],
         }),
         suggested_entity_type: Some(EntityType::BrowserContainer),
         suggested_display_name: Some("example.com session".to_string()),
+        prefill: None,
     });
     assert_roundtrip(&CommitPasteSlotRequest {
         slot_id: "paste_slot_01".to_string(),
@@ -2712,5 +2752,257 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
         proposal: None,
         updated_entity: None,
         sealed_blob_ids: vec!["f".repeat(64)],
+        receipt: None,
+    });
+}
+
+#[test]
+fn p2c_contract_freeze_and_v5_backward_compatibility() {
+    assert_eq!(LATEST_SCHEMA_VERSION, 5);
+    let ts = 1_760_000_000_000i64;
+
+    // 1. MutationReceipt & 全 8 个 MutationDomain 往返 + ResolveStagingResponse Schema 校验
+    let receipt = MutationReceipt {
+        revision: 42,
+        domains: vec![
+            MutationDomain::Entities,
+            MutationDomain::Graph,
+            MutationDomain::Risk,
+            MutationDomain::Staging,
+            MutationDomain::ShredReceipts,
+            MutationDomain::Mail,
+            MutationDomain::CookieTtl,
+            MutationDomain::Overview,
+        ],
+        affected_entity_ids: vec!["ent_platform_01".to_string(), "ent_container_01".to_string()],
+        primary_entity_id: Some("ent_platform_01".to_string()),
+        summary: Some("approved staging batch".to_string()),
+    };
+    assert_roundtrip(&receipt);
+
+    let resolve_with_receipt = ResolveStagingResponse {
+        proposal: StagingProposal {
+            id: "stg_p2c_01".to_string(),
+            source: StagingSource::Parser,
+            actor: Actor::Agent,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload {
+                entity_items: vec![StagingEntityItem {
+                    item_id: "item_p2c_01".to_string(),
+                    action: StagingAction::Create,
+                    target_entity_id: None,
+                    expected_target_revision: None,
+                    entity_type: EntityType::Email,
+                    display_name: Some("p2c@example.com".to_string()),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: None,
+                    field_patches: Vec::new(),
+                    cold_blob_refs: Vec::new(),
+                }],
+                edge_items: Vec::new(),
+                note: Some("p2c contract check".to_string()),
+            },
+            diff_summary: StagingDiffSummary {
+                total_items: 1,
+                entity_creates: Some(1),
+                entity_updates: None,
+                entity_merges: None,
+                entity_archives: None,
+                edge_changes: None,
+                changed_fields: Vec::new(),
+                cold_blob_pointer_count: Some(1),
+                summary_text: Some("cookie update".to_string()),
+                warnings: Vec::new(),
+            },
+            status: StagingStatus::Approved,
+            created_at: ts,
+            resolved_at: Some(ts + 1000),
+            resolved_by: Some("human".to_string()),
+        },
+        applied_entity_ids: vec!["ent_platform_01".to_string()],
+        applied_edge_ids: vec![],
+        remaining_items: 0,
+        receipt: Some(receipt),
+    };
+    assert_roundtrip(&resolve_with_receipt);
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "ResolveStagingResponse",
+        &serde_json::to_value(&resolve_with_receipt).unwrap(),
+    );
+
+    // 2. OverviewSnapshot 新字段往返 + 兼容缺少新字段的旧载荷
+    let overview = OverviewSnapshot {
+        entity_counts: Default::default(),
+        risk_buckets: Default::default(),
+        usage_pulse_60d: vec![0; 60],
+        recent_usage: Vec::new(),
+        cross_group_conflicts: 1,
+        conflict_items: vec![OverviewConflictItem {
+            id: "conf_ssh_01".to_string(),
+            category: "ssh".to_string(),
+            label: "同 SSH 指纹跨组复用".to_string(),
+            severity: "err".to_string(),
+            source_entity_ids: vec!["ent_ssh_01".to_string()],
+            affected_entity_ids: vec!["ent_cloud_a".to_string(), "ent_cloud_b".to_string()],
+        }],
+        cookie_ttl_alerts: vec![CookieTtlAlertItem {
+            entity_id: "ent_container_01".to_string(),
+            entity_type: EntityType::BrowserContainer,
+            display_name: "Chrome US".to_string(),
+            expired_count: 1,
+            expiring_soon_count: 2,
+            session_only_count: 1,
+            earliest_expires_at: Some(ts + 86_400_000),
+        }],
+    };
+    assert_roundtrip(&overview);
+    let legacy_overview: OverviewSnapshot = serde_json::from_value(serde_json::json!({
+        "entity_counts": {},
+        "risk_buckets": {},
+        "usage_pulse_60d": [],
+        "cross_group_conflicts": 0
+    }))
+    .unwrap();
+    assert!(legacy_overview.conflict_items.is_empty());
+    assert!(legacy_overview.cookie_ttl_alerts.is_empty());
+
+    // 3. cookie_ttl_summary 无密元数据 + field_catalog/entities Schema 校验 + v5 向后兼容
+    let ttl_summary = EntityCookieTtlSummary {
+        domain_count: 2,
+        cookie_count: 5,
+        expired_count: 1,
+        expiring_soon_count: 1,
+        session_only_count: 1,
+        earliest_expires_at: Some(ts + 172_800_000),
+    };
+    let container_attr = EntityAttributes::BrowserContainer(BrowserContainerAttributes {
+        label: "Chrome Profile".to_string(),
+        container_kind: Some(ContainerKind::ChromeProfile),
+        profile_hint: None,
+        fingerprint_hash: None,
+        group_id: None,
+        status: Some(crate::core::entities::ContainerStatus::Active),
+        session_state_ref: None,
+        cookie_ttl_summary: Some(ttl_summary.clone()),
+        notes: None,
+    });
+    let container_val = serde_json::to_value(&container_attr).unwrap();
+    assert_def_valid(
+        "field_catalog.schema.json",
+        "BrowserContainerAttributes",
+        &container_val,
+    );
+    let platform_attr = EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+        platform_name: "Cloudflare".to_string(),
+        service_type: ServiceType::CloudServers,
+        login_url: None,
+        login_method: None,
+        primary_email_id: None,
+        handle: None,
+        password_ref: None,
+        password_hint: None,
+        totp_secret_ref: None,
+        backup_codes_ref: None,
+        security_questions: Vec::new(),
+        registration_identity_id: None,
+        registration_address_snapshot: None,
+        registration_postal_code: None,
+        registration_ip_snapshot_id: None,
+        registered_at: None,
+        container_id: None,
+        status: Some(crate::core::entities::PlatformAccountStatus::Active),
+        subscription: None,
+        session_state_ref: None,
+        cookie_ttl_summary: Some(ttl_summary),
+        notes: None,
+    });
+    assert_def_valid(
+        "field_catalog.schema.json",
+        "PlatformAccountAttributes",
+        &serde_json::to_value(&platform_attr).unwrap(),
+    );
+    let legacy_container: EntityAttributes = serde_json::from_value(serde_json::json!({
+        "kind": "browser_container",
+        "label": "v5 Legacy"
+    }))
+    .unwrap();
+    if let EntityAttributes::BrowserContainer(attrs) = legacy_container {
+        assert!(attrs.cookie_ttl_summary.is_none());
+    } else {
+        panic!("expected BrowserContainer");
+    }
+
+    // 4. ShredReceipt 读时有效性字段 + shred_receipts.schema.json + v5 默认值 true
+    let invalid_shred = ShredReceipt {
+        id: "rcpt_invalid_01".to_string(),
+        whitelist_root_id: "root_01".to_string(),
+        canonical_path: "C:\\Users\\demo\\keys\\id_ed25519".to_string(),
+        volume_serial: 1001,
+        file_index_hi: 0,
+        file_index_lo: 42,
+        file_sha256: "b".repeat(64),
+        entity_id: "ent_ssh_01".to_string(),
+        cold_blob_id: "c".repeat(64),
+        status: ShredReceiptStatus::Ready,
+        created_at: ts,
+        updated_at: ts,
+        shredded_at: None,
+        error_message: None,
+        recoverable_valid: false,
+        invalid_reason: Some("关联资产已更换冷块指针，禁止继续粉碎".to_string()),
+    };
+    assert_roundtrip(&invalid_shred);
+    assert_valid(
+        "shred_receipts.schema.json",
+        &serde_json::to_value(ShredReceiptsDocument::new(vec![invalid_shred])).unwrap(),
+    );
+    let legacy_shred: ShredReceipt = serde_json::from_value(serde_json::json!({
+        "id": "rcpt_legacy_01",
+        "whitelist_root_id": "root_01",
+        "canonical_path": "C:\\Users\\demo\\keys\\id_ed25519",
+        "volume_serial": 1001,
+        "file_index_hi": 0,
+        "file_index_lo": 42,
+        "file_sha256": "b".repeat(64),
+        "entity_id": "ent_ssh_01",
+        "cold_blob_id": "c".repeat(64),
+        "status": "ready",
+        "created_at": ts,
+        "updated_at": ts
+    }))
+    .unwrap();
+    assert!(legacy_shred.recoverable_valid);
+    assert!(legacy_shred.invalid_reason.is_none());
+
+    // 5. CompilePasteResponse.prefill 无密预填 DTO 往返
+    assert_roundtrip(&CompilePasteResponse {
+        session_epoch: 2,
+        format: PasteFormatKind::VpsSsh,
+        confidence: 92,
+        summary: "VPS SSH".to_string(),
+        slot_id: Some("paste_slot_02".to_string()),
+        slot_expires_at: Some(ts + 120_000),
+        fields: Vec::new(),
+        cookie_ttl: None,
+        suggested_entity_type: Some(EntityType::CloudAccount),
+        suggested_display_name: Some("root@203.0.113.10".to_string()),
+        prefill: Some(PastePrefillHint {
+            platform_name: Some("Hetzner".to_string()),
+            account_identifier: Some("root@203.0.113.10".to_string()),
+            email_address: Some("ops@example.com".to_string()),
+            host: Some("203.0.113.10".to_string()),
+            port: Some(22),
+            username: Some("root".to_string()),
+            otp_hint: Some("T••••••1".to_string()),
+            service_type: Some(ServiceType::CloudServers),
+            login_url: Some("https://console.hetzner.cloud".to_string()),
+            domain: Some("hetzner.cloud".to_string()),
+        }),
     });
 }

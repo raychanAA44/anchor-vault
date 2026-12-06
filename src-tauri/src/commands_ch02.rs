@@ -1428,6 +1428,7 @@ fn sync_mail_channel_blocking(
             sync_status: crate::core::entities::MailChannelSyncStatus::Ok,
             last_sync_at: outcome.last_sync_at,
             last_error: None,
+            receipt: None,
         })
     });
     if let Err(err) = &run {
@@ -1982,6 +1983,7 @@ async fn oauth_complete_with_state(
                     channel: view,
                     session_epoch: epoch,
                     cred_version: record.cred_version,
+                    receipt: None,
                 })
             })();
             return match outcome {
@@ -2030,6 +2032,7 @@ async fn oauth_complete_with_state(
                 channel: view,
                 session_epoch: epoch,
                 cred_version,
+                receipt: None,
             })
         }
     })?;
@@ -2233,6 +2236,7 @@ fn commit_oauth_refresh_result(
             cred_version: record.cred_version,
             reauth_required: record.reauth_required,
             refreshed_at: now,
+            receipt: None,
         }),
         Err(err) => Err(err),
     }
@@ -2496,6 +2500,7 @@ pub fn vault_import_eml(
         duplicate: outcome.duplicate,
         blocked_resource_count: outcome.blocked_resource_count,
         message: outcome.message,
+        receipt: None,
     })
 }
 
@@ -2763,6 +2768,7 @@ fn persist_generated_ssh_key(
             fingerprint: generated.fingerprint,
             private_key_ref: secret,
             entity,
+            receipt: None,
         })
     })
 }
@@ -2890,6 +2896,7 @@ pub fn vault_remove_scan_whitelist_root(
         Ok(RemoveScanWhitelistRootResponse {
             root_id: request.root_id,
             removed,
+            receipt: None,
         })
     })
 }
@@ -3001,6 +3008,7 @@ fn build_staged_attributes(
                 group_id: group_id.map(str::to_string),
                 status: Some(ContainerStatus::Active),
                 session_state_ref: Some(secret),
+                cookie_ttl_summary: None,
                 notes: Some("Phase 2B 白名单扫盘导入的 Playwright storageState".to_string()),
             }),
         )),
@@ -3138,6 +3146,7 @@ pub fn vault_stage_scanned_files(
         Ok(StageScannedFilesResponse {
             proposal,
             staged_count,
+            receipt: None,
         })
     })
 }
@@ -3249,6 +3258,7 @@ pub async fn vault_execute_shred(
         Ok(ExecuteShredResponse {
             receipt,
             disclosure: shred_scanner::shred_disclosure(),
+            mutation_receipt: None,
         })
     })
 }

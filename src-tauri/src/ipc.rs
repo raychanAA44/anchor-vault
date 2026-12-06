@@ -17,15 +17,42 @@ use crate::core::entities::{
     DraftStatus, Edge, EdgeMetadata, EdgeRelation, Entity, EntityAttributes, EntityType, FormMode,
     MailChannelProtocol, MailChannelRecord, MailChannelSyncStatus, MailChannelTlsMode,
     MailEventClass, MailLinkStatus, PasswordPolicy, Receipt, RiskPropagation, RiskStatus,
-    RiskTier, SecretKind, SecretRef, ShredReceiptStatus, SshAlgorithm, TempAsset, UsageAction,
-    UsageContext, UsageKind,
+    RiskTier, SecretKind, SecretRef, ServiceType, ShredReceiptStatus, SshAlgorithm, TempAsset,
+    UsageAction, UsageContext, UsageKind,
 };
 
 #[allow(unused_imports)]
 pub use crate::core::entities::{
-    AppealLog, FieldHistoryEntry, Group, IpSnapshot, MailMessage, RegistrationDraft,
-    ScanWhitelistRoot, ShredReceipt, UsageEvent,
+    AppealLog, CookieTtlSummary as EntityCookieTtlSummary, FieldHistoryEntry, Group, IpSnapshot,
+    MailMessage, RegistrationDraft, ScanWhitelistRoot, ShredReceipt, UsageEvent,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationDomain {
+    Entities,
+    Graph,
+    Risk,
+    Staging,
+    ShredReceipts,
+    Mail,
+    CookieTtl,
+    Overview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationReceipt {
+    pub revision: u64,
+    #[serde(default)]
+    pub domains: Vec<MutationDomain>,
+    #[serde(default)]
+    pub affected_entity_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
 
 fn default_page_limit() -> u16 {
     50
@@ -243,6 +270,35 @@ pub struct RiskBuckets {
     pub archived: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewConflictItem {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub severity: String,
+    #[serde(default)]
+    pub source_entity_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_entity_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookieTtlAlertItem {
+    pub entity_id: String,
+    pub entity_type: EntityType,
+    pub display_name: String,
+    #[serde(default)]
+    pub expired_count: u32,
+    #[serde(default)]
+    pub expiring_soon_count: u32,
+    #[serde(default)]
+    pub session_only_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expires_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverviewSnapshot {
@@ -256,6 +312,10 @@ pub struct OverviewSnapshot {
     pub recent_usage: Vec<UsageEvent>,
     #[serde(default)]
     pub cross_group_conflicts: u64,
+    #[serde(default)]
+    pub conflict_items: Vec<OverviewConflictItem>,
+    #[serde(default)]
+    pub cookie_ttl_alerts: Vec<CookieTtlAlertItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +423,8 @@ pub struct DeleteEntityResponse {
     pub archived_at: Option<i64>,
     pub purged: bool,
     pub affected_edge_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +462,8 @@ pub struct DeleteEdgeRequest {
 pub struct DeleteEdgeResponse {
     pub edge_id: String,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +487,8 @@ pub struct RebindEdgeRequest {
 pub struct RebindEdgeResponse {
     pub edge: Edge,
     pub history_entry: FieldHistoryEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +504,8 @@ pub struct RollbackFieldRequest {
 pub struct RollbackFieldResponse {
     pub entity: Entity,
     pub history_entry: FieldHistoryEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +557,8 @@ pub struct CommitRegistrationResponse {
     pub created_edges: Vec<Edge>,
     #[serde(default)]
     pub archived_temp_entity_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -889,6 +959,8 @@ pub struct ResolveStagingResponse {
     #[serde(default)]
     pub applied_edge_ids: Vec<String>,
     pub remaining_items: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1655,6 +1727,8 @@ pub struct DeleteMailChannelRequest {
 pub struct DeleteMailChannelResponse {
     pub deleted: bool,
     pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1677,6 +1751,8 @@ pub struct SyncMailChannelResponse {
     pub last_sync_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -1718,6 +1794,8 @@ pub struct ImportEmlResponse {
     pub blocked_resource_count: u32,
     pub has_otp: bool,
     pub duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1832,6 +1910,8 @@ pub struct SoftDeleteMailResponse {
     pub message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2184,6 +2264,8 @@ pub struct BackfillPasswordHmacResponse {
     pub inserted_fingerprints: u64,
     pub backfill_completed: bool,
     pub hmac_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2293,6 +2375,8 @@ pub struct MailOAuthCompleteResponse {
     pub channel: MailChannelView,
     pub session_epoch: u64,
     pub cred_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2340,6 +2424,8 @@ pub struct MailOAuthRefreshResponse {
     pub cred_version: u64,
     pub reauth_required: bool,
     pub refreshed_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2463,6 +2549,8 @@ pub struct GenerateSshKeyResponse {
     pub private_key_ref: SecretRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity: Option<Entity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -2511,6 +2599,8 @@ pub struct RemoveScanWhitelistRootRequest {
 pub struct RemoveScanWhitelistRootResponse {
     pub root_id: String,
     pub removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2587,6 +2677,8 @@ pub struct StageScannedFilesRequest {
 pub struct StageScannedFilesResponse {
     pub proposal: StagingProposal,
     pub staged_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2608,6 +2700,8 @@ pub struct ExecuteShredRequest {
 pub struct ExecuteShredResponse {
     pub receipt: ShredReceipt,
     pub disclosure: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_receipt: Option<MutationReceipt>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -2663,10 +2757,38 @@ pub struct CookieTtlSummary {
     pub valid_persistent_count: u32,
     pub session_only_count: u32,
     pub expired_count: u32,
+    #[serde(default)]
+    pub expiring_soon_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soonest_expires_at_secs: Option<i64>,
     #[serde(default)]
     pub domains: Vec<String>,
+}
+
+/// 粘贴编译器结构化无密预填提示（严禁回传密码/私钥/Token 明文）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PastePrefillHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_type: Option<ServiceType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2688,6 +2810,8 @@ pub struct CompilePasteResponse {
     pub suggested_entity_type: Option<EntityType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<PastePrefillHint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2713,4 +2837,6 @@ pub struct CommitPasteSlotResponse {
     pub updated_entity: Option<Entity>,
     #[serde(default)]
     pub sealed_blob_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<MutationReceipt>,
 }

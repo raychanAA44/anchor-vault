@@ -349,6 +349,37 @@
         "note": { "type": "string", "maxLength": 512 }
       }
     },
+    "MutationDomain": {
+      "type": "string",
+      "enum": [
+        "entities",
+        "graph",
+        "risk",
+        "staging",
+        "shred_receipts",
+        "mail",
+        "cookie_ttl",
+        "overview"
+      ]
+    },
+    "MutationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision"],
+      "properties": {
+        "revision": { "type": "integer", "minimum": 0 },
+        "domains": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MutationDomain" }
+        },
+        "affected_entity_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/EntityId" }
+        },
+        "primary_entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "summary": { "type": "string", "maxLength": 512 }
+      }
+    },
     "ResolveStagingResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -363,7 +394,8 @@
           "type": "array",
           "items": { "$ref": "common.schema.json#/$defs/EntityId" }
         },
-        "remaining_items": { "type": "integer", "minimum": 0 }
+        "remaining_items": { "type": "integer", "minimum": 0 },
+        "receipt": { "$ref": "#/$defs/MutationReceipt" }
       }
     },
     "StagingProposal": {

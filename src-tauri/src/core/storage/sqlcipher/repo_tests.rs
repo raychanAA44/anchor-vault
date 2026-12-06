@@ -110,6 +110,7 @@ fn platform_attrs(name: &str) -> PlatformAccountAttributes {
         status: Some(PlatformAccountStatus::Active),
         subscription: None,
         session_state_ref: None,
+        cookie_ttl_summary: None,
         notes: None,
     }
 }
@@ -1366,6 +1367,7 @@ fn commit_registration_promotes_password_ref_and_only_checked_slots_create_edges
             group_id: None,
             status: None,
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }),
         Vec::new(),

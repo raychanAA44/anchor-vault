@@ -60,7 +60,9 @@
         "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
         "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
         "shredded_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
-        "error_message": { "type": "string", "maxLength": 1024 }
+        "error_message": { "type": "string", "maxLength": 1024 },
+        "recoverable_valid": { "type": "boolean" },
+        "invalid_reason": { "type": "string", "maxLength": 1024 }
       }
     }
   }

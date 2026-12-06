@@ -1228,6 +1228,8 @@ pub fn overview_snapshot(db: &SqlCipherDb) -> RepoResult<OverviewSnapshot> {
         usage_pulse_60d: pulse,
         recent_usage,
         cross_group_conflicts: cross_group_conflicts.max(0) as u64,
+        conflict_items: Vec::new(),
+        cookie_ttl_alerts: Vec::new(),
     })
 }
 
@@ -1942,6 +1944,7 @@ pub fn backfill_password_hmac(
         inserted_fingerprints,
         backfill_completed,
         hmac_version: HMAC_VERSION.to_string(),
+        receipt: None,
     })
 }
 
@@ -2634,6 +2637,7 @@ pub fn delete_entity(
             archived_at: None,
             purged: true,
             affected_edge_count: affected_edge_count.max(0) as usize,
+            receipt: None,
         });
     }
 
@@ -2650,6 +2654,7 @@ pub fn delete_entity(
         archived_at: Some(now),
         purged: false,
         affected_edge_count: affected_edge_count.max(0) as usize,
+        receipt: None,
     })
 }
 
@@ -2755,6 +2760,7 @@ pub fn delete_edge(
     Ok(DeleteEdgeResponse {
         edge_id: request.edge_id.clone(),
         deleted: true,
+        receipt: None,
     })
 }
 
@@ -2827,6 +2833,7 @@ pub fn rebind_edge(
     Ok(RebindEdgeResponse {
         edge,
         history_entry: entry,
+        receipt: None,
     })
 }
 
@@ -2880,6 +2887,7 @@ pub fn rollback_field(
     Ok(RollbackFieldResponse {
         entity,
         history_entry: new_entry,
+        receipt: None,
     })
 }
 
@@ -3269,6 +3277,7 @@ fn temp_asset_entity(
                 group_id: None,
                 status: None,
                 session_state_ref: None,
+                cookie_ttl_summary: None,
                 notes: Some(format!("注册台临时资产 {}", asset.temp_id)),
             })
         }
@@ -3738,6 +3747,7 @@ fn commit_registration_inner(
                 status: Some(crate::core::entities::PlatformAccountStatus::Active),
                 subscription: None,
                 session_state_ref: None,
+                cookie_ttl_summary: None,
                 notes: Some(format!("由注册草稿 {} 提交生成", draft.id)),
             };
             let entity = Entity::new(
@@ -3896,6 +3906,7 @@ fn commit_registration_inner(
         platform_entity,
         created_edges,
         archived_temp_entity_ids,
+        receipt: None,
     })
 }
 
@@ -4939,6 +4950,7 @@ pub fn delete_mail_channel(
     Ok(DeleteMailChannelResponse {
         deleted: changes > 0,
         channel_id: request.channel_id.clone(),
+        receipt: None,
     })
 }
 
@@ -5060,6 +5072,7 @@ pub fn soft_delete_mail(
     Ok(SoftDeleteMailResponse {
         message_id: request.message_id.clone(),
         deleted_at,
+        receipt: None,
     })
 }
 
@@ -5614,6 +5627,8 @@ fn map_shred_receipt(row: &Row<'_>) -> rusqlite::Result<ShredReceipt> {
         updated_at: row.get(11)?,
         shredded_at: row.get(12)?,
         error_message: row.get(13)?,
+        recoverable_valid: true,
+        invalid_reason: None,
     })
 }
 

@@ -1675,6 +1675,7 @@ mod tests {
                                 status: Some(PlatformAccountStatus::Active),
                                 subscription: None,
                                 session_state_ref: None,
+                                cookie_ttl_summary: None,
                                 notes: None,
                             },
                         ),

@@ -334,6 +334,7 @@ fn platform_attrs(
         status: Some(PlatformAccountStatus::Active),
         subscription: None,
         session_state_ref: None,
+        cookie_ttl_summary: None,
         notes: None,
     })
 }
@@ -1073,6 +1074,7 @@ fn ssh_fingerprint_and_container_cross_group_are_detected() {
             group_id: None,
             status: None,
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         },
     );

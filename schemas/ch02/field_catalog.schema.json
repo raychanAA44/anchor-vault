@@ -216,6 +216,26 @@
         "notes": { "type": "string", "maxLength": 2048 }
       }
     },
+    "CookieTtlSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain_count",
+        "cookie_count",
+        "expired_count",
+        "expiring_soon_count",
+        "session_only_count"
+      ],
+      "description": "无密 Cookie 过期摘要元数据；严禁包含 Cookie 名称、值或明文域名列表。",
+      "properties": {
+        "domain_count": { "type": "integer", "minimum": 0 },
+        "cookie_count": { "type": "integer", "minimum": 0 },
+        "expired_count": { "type": "integer", "minimum": 0 },
+        "expiring_soon_count": { "type": "integer", "minimum": 0 },
+        "session_only_count": { "type": "integer", "minimum": 0 },
+        "earliest_expires_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    },
     "BrowserContainerAttributes": {
       "type": "object",
       "additionalProperties": false,
@@ -232,6 +252,7 @@
         "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
         "status": { "type": "string", "enum": ["active", "burned", "retired"] },
         "session_state_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "cookie_ttl_summary": { "$ref": "#/$defs/CookieTtlSummary" },
         "notes": { "type": "string", "maxLength": 2048 }
       }
     },
@@ -268,6 +289,7 @@
         },
         "subscription": { "$ref": "common.schema.json#/$defs/Subscription" },
         "session_state_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "cookie_ttl_summary": { "$ref": "#/$defs/CookieTtlSummary" },
         "notes": { "type": "string", "maxLength": 4096 }
       }
     },

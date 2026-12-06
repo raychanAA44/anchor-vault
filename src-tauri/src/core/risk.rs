@@ -1610,6 +1610,7 @@ mod tests {
             status: Some(PlatformAccountStatus::Active),
             subscription: None,
             session_state_ref: None,
+            cookie_ttl_summary: None,
             notes: None,
         }
     }
@@ -1772,6 +1773,7 @@ mod tests {
                 group_id: None,
                 status: None,
                 session_state_ref: None,
+                cookie_ttl_summary: None,
                 notes: None,
             }),
             &[],
@@ -1861,6 +1863,7 @@ mod tests {
                     group_id: None,
                     status: None,
                     session_state_ref: None,
+                    cookie_ttl_summary: None,
                     notes: None,
                 }),
             ),

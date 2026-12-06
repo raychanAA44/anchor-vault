@@ -325,6 +325,15 @@ export type ContainerStatus =
   "burned" |
   "retired";
 
+export interface EntityCookieTtlSummary {
+  domain_count: number;
+  cookie_count: number;
+  expired_count: number;
+  expiring_soon_count: number;
+  session_only_count: number;
+  earliest_expires_at?: TimestampMs;
+}
+
 export interface BrowserContainerAttributes {
   label: string;
   container_kind?: ContainerKind;
@@ -333,6 +342,7 @@ export interface BrowserContainerAttributes {
   group_id?: string;
   status?: ContainerStatus;
   session_state_ref?: SecretRef;
+  cookie_ttl_summary?: EntityCookieTtlSummary;
   notes?: string;
 }
 
@@ -374,6 +384,7 @@ export interface PlatformAccountAttributes {
   status?: PlatformAccountStatus;
   subscription?: Subscription;
   session_state_ref?: SecretRef;
+  cookie_ttl_summary?: EntityCookieTtlSummary;
   notes?: string;
 }
 
@@ -950,12 +961,51 @@ export interface RiskBuckets {
   archived?: number;
 }
 
+export type MutationDomain =
+  "entities" |
+  "graph" |
+  "risk" |
+  "staging" |
+  "shred_receipts" |
+  "mail" |
+  "cookie_ttl" |
+  "overview";
+
+export interface MutationReceipt {
+  revision: number;
+  domains: MutationDomain[];
+  affected_entity_ids: string[];
+  primary_entity_id?: string;
+  summary?: string;
+}
+
+export interface OverviewConflictItem {
+  id: string;
+  category: string;
+  label: string;
+  severity: string;
+  source_entity_ids: string[];
+  affected_entity_ids: string[];
+}
+
+export interface CookieTtlAlertItem {
+  entity_id: string;
+  entity_type: EntityType;
+  display_name: string;
+  expired_count: number;
+  expiring_soon_count: number;
+  session_only_count: number;
+  earliest_expires_at?: number;
+}
+
 export interface OverviewSnapshot {
   entity_counts?: Record<string, number>;
   risk_buckets?: RiskBuckets;
   usage_pulse_60d?: number[];
   recent_usage?: UsageEvent[];
   cross_group_conflicts?: number;
+  conflict_items?: OverviewConflictItem[];
+  cookie_ttl_alerts?: CookieTtlAlertItem[];
 }
 
 export interface MailHubSnapshot {
@@ -1023,6 +1073,7 @@ export interface DeleteEntityResponse {
   archived_at?: number;
   purged: boolean;
   affected_edge_count: number;
+  receipt?: MutationReceipt;
 }
 
 export interface RestoreEntityRequest {
@@ -1047,6 +1098,7 @@ export interface DeleteEdgeRequest {
 export interface DeleteEdgeResponse {
   edge_id: string;
   deleted: boolean;
+  receipt?: MutationReceipt;
 }
 
 export interface RebindEdgeRequest {
@@ -1061,6 +1113,7 @@ export interface RebindEdgeRequest {
 export interface RebindEdgeResponse {
   edge: Edge;
   history_entry: FieldHistoryEntry;
+  receipt?: MutationReceipt;
 }
 
 export interface RollbackFieldRequest {
@@ -1071,6 +1124,7 @@ export interface RollbackFieldRequest {
 export interface RollbackFieldResponse {
   entity: Entity;
   history_entry: FieldHistoryEntry;
+  receipt?: MutationReceipt;
 }
 
 export interface SaveRegistrationDraftRequest {
@@ -1102,6 +1156,7 @@ export interface CommitRegistrationResponse {
   platform_entity: Entity;
   created_edges?: Edge[];
   archived_temp_entity_ids?: string[];
+  receipt?: MutationReceipt;
 }
 
 export type StagingSource =
@@ -1332,6 +1387,7 @@ export interface ResolveStagingResponse {
   applied_entity_ids?: string[];
   applied_edge_ids?: string[];
   remaining_items: number;
+  receipt?: MutationReceipt;
 }
 
 export type RiskSeverityTier =
@@ -1730,6 +1786,7 @@ export interface DeleteMailChannelRequest {
 export interface DeleteMailChannelResponse {
   deleted: boolean;
   channel_id: string;
+  receipt?: MutationReceipt;
 }
 
 export interface SyncMailChannelRequest {
@@ -1746,6 +1803,7 @@ export interface SyncMailChannelResponse {
   sync_status: MailChannelSyncStatus;
   last_sync_at: number;
   last_error?: string;
+  receipt?: MutationReceipt;
 }
 
 export interface ImportEmlRequest {
@@ -1761,6 +1819,7 @@ export interface ImportEmlResponse {
   blocked_resource_count: number;
   has_otp: boolean;
   duplicate: boolean;
+  receipt?: MutationReceipt;
 }
 
 export interface MailSearchQuery {
@@ -1831,6 +1890,7 @@ export interface SoftDeleteMailRequest {
 export interface SoftDeleteMailResponse {
   message_id: string;
   deleted_at?: number;
+  receipt?: MutationReceipt;
 }
 
 export interface CreateAppealFromMailRequest {
@@ -2041,6 +2101,7 @@ export interface BackfillPasswordHmacResponse {
   inserted_fingerprints: number;
   backfill_completed: boolean;
   hmac_version: string;
+  receipt?: MutationReceipt;
 }
 
 // ---- Phase 2B · Batch 1 OAuth2 邮箱授权 / 单次受控代理远图拉取（1:1 对齐 src-tauri/src/ipc.rs） ----
@@ -2083,6 +2144,7 @@ export interface MailOAuthCompleteResponse {
   channel: MailChannelView;
   session_epoch: number;
   cred_version: number;
+  receipt?: MutationReceipt;
 }
 
 export interface MailOAuthLoopbackStatusRequest {
@@ -2105,6 +2167,7 @@ export interface MailOAuthRefreshResponse {
   cred_version: number;
   reauth_required: boolean;
   refreshed_at: number;
+  receipt?: MutationReceipt;
 }
 
 export interface FetchMailRemoteImagesRequest {
@@ -2171,6 +2234,8 @@ export interface ShredReceipt {
   updated_at: TimestampMs;
   shredded_at?: TimestampMs;
   error_message?: string;
+  recoverable_valid?: boolean;
+  invalid_reason?: string;
 }
 
 export type ShredReceiptsDocument = TableDocument<ShredReceipt>;
@@ -2192,6 +2257,7 @@ export interface GenerateSshKeyResponse {
   fingerprint: string;
   private_key_ref: SecretRef;
   entity?: Entity;
+  receipt?: MutationReceipt;
 }
 
 export interface SshSignRequest {
@@ -2219,6 +2285,7 @@ export interface RemoveScanWhitelistRootRequest {
 export interface RemoveScanWhitelistRootResponse {
   root_id: string;
   removed: boolean;
+  receipt?: MutationReceipt;
 }
 
 export interface ScanWhitelistRequest {
@@ -2273,6 +2340,7 @@ export interface StageScannedFilesRequest {
 export interface StageScannedFilesResponse {
   proposal: StagingProposal;
   staged_count: number;
+  receipt?: MutationReceipt;
 }
 
 export interface ListShredReceiptsQuery {
@@ -2287,6 +2355,7 @@ export interface ExecuteShredRequest {
 export interface ExecuteShredResponse {
   receipt: ShredReceipt;
   disclosure: string;
+  mutation_receipt?: MutationReceipt;
 }
 
 export interface CompilePasteRequest {
@@ -2316,8 +2385,22 @@ export interface CookieTtlSummary {
   valid_persistent_count: number;
   session_only_count: number;
   expired_count: number;
+  expiring_soon_count?: number;
   soonest_expires_at_secs?: number;
   domains: string[];
+}
+
+export interface PastePrefillHint {
+  platform_name?: string;
+  account_identifier?: string;
+  email_address?: string;
+  host?: string;
+  port?: number;
+  username?: string;
+  otp_hint?: string;
+  service_type?: ServiceType;
+  login_url?: string;
+  domain?: string;
 }
 
 export interface CompilePasteResponse {
@@ -2331,6 +2414,7 @@ export interface CompilePasteResponse {
   cookie_ttl?: CookieTtlSummary;
   suggested_entity_type?: EntityType;
   suggested_display_name?: string;
+  prefill?: PastePrefillHint;
 }
 
 export interface CommitPasteSlotRequest {
@@ -2345,4 +2429,5 @@ export interface CommitPasteSlotResponse {
   proposal?: StagingProposal;
   updated_entity?: Entity;
   sealed_blob_ids: string[];
+  receipt?: MutationReceipt;
 }

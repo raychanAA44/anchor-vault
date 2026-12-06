@@ -1408,6 +1408,7 @@ fn proposal_for_domain(
         status: Some(PlatformAccountStatus::Active),
         subscription: None,
         session_state_ref: None,
+        cookie_ttl_summary: None,
         notes: Some(format!("由邮件中枢发现：{}", candidate.message_id)),
     });
     let item = StagingEntityItem {
