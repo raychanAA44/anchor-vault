@@ -4,7 +4,7 @@
      Zero-Sidebar：所有导航均为顶栏内五主视图，无前端 Router。
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   // ---- 视图组件 ----
   import TopBar       from "./lib/components/TopBar.svelte";
@@ -28,12 +28,21 @@
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
   import { appState, clearNotice, showNotice, showToast } from "./lib/stores/appState.svelte";
+  import {
+    navigationStore,
+    openDrawer,
+    closeDrawer,
+    returnToOrigin,
+    handleTopmostEsc,
+  } from "./lib/stores/navigationStore.svelte";
   import { t } from "./lib/i18n";
   import {
+    applyMutationReceipt,
     bootstrap,
     clearPasteCompile,
     commitPasteSlot,
     compilePaste,
+    extractMutationReceipt,
     hasTauriRuntime,
     vaultStore,
     probeEnvelope,
@@ -236,19 +245,110 @@
   }
 
   let pasteCommitting = $state(false);
+  let pasteTargetId = $state("new");
+  let pasteError = $state<string | null>(null);
+
+  /** 可绑定目标：仅浏览器容器与平台账号两类实体。 */
+  let pasteCandidates = $derived(
+    vaultStore.entities.filter(
+      (e) => e.entity_type === "browser_container" || e.entity_type === "platform_account",
+    ),
+  );
+
+  function shortEntityId(id: string): string {
+    if (!id) return "";
+    return id.length > 6 ? id.slice(-6) : id;
+  }
+
+  /** 非密 prefill 标签：仅展示白名单非密字段，超长由 CSS 省略。 */
+  function pastePrefillTags(prefill: NonNullable<NonNullable<typeof vaultStore.pasteCompileResult>["prefill"]>): Array<{ label: string; value: string }> {
+    const out: Array<{ label: string; value: string }> = [];
+    const push = (label: string, v: unknown) => {
+      if (typeof v === "string" && v.trim() !== "") out.push({ label, value: v.trim() });
+    };
+    push(appState.lang === "zh" ? "平台" : "platform", prefill.platform_name);
+    push(appState.lang === "zh" ? "账号" : "account", prefill.account_identifier);
+    push("email", prefill.email_address);
+    push("host", prefill.host);
+    push("user", prefill.username);
+    push("domain", prefill.domain);
+    return out;
+  }
+
+  function pasteErrorMessage(raw: unknown): string {
+    if (raw && typeof raw === "object" && "message" in raw) {
+      const m = String((raw as { message: unknown }).message ?? "").trim();
+      if (m !== "") return m;
+    }
+    if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+    return appState.lang === "zh" ? "送入待审失败" : "Staging failed";
+  }
+
   async function commitPasteToStaging(): Promise<void> {
     const slot = vaultStore.pasteCompileResult?.slot_id;
     if (!slot || pasteCommitting) return;
     pasteCommitting = true;
+    pasteError = null;
     try {
-      await commitPasteSlot({ slot_id: slot, create_staging_proposal: true });
+      const isNew = pasteTargetId === "new";
+      const res = await commitPasteSlot(
+        isNew
+          ? { slot_id: slot, create_staging_proposal: true }
+          : { slot_id: slot, target_entity_id: pasteTargetId, create_staging_proposal: false },
+      );
+      if (!res) {
+        const msg = appState.lang === "zh" ? "后端未返回提交结果" : "Backend returned no commit result";
+        pasteError = msg;
+        showToast(msg);
+        return;
+      }
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(
+        () => undefined,
+      );
+      pasteTargetId = "new";
       showToast(appState.lang === "zh" ? "已送入待审提案" : "Sent to staging");
-    } catch {
-      showToast(appState.lang === "zh" ? "送入待审失败" : "Staging failed");
+    } catch (raw) {
+      const msg = pasteErrorMessage(raw);
+      pasteError = msg;
+      showToast(msg);
     } finally {
       pasteCommitting = false;
     }
   }
+
+  function closePasteBar(): void {
+    pasteTargetId = "new";
+    pasteError = null;
+    clearPasteCompile();
+  }
+
+  // 新粘贴槽到达时重置目标选择与错误；槽清空时同步复位。
+  $effect(() => {
+    const slot = vaultStore.pasteCompileResult?.slot_id ?? null;
+    untrack(() => {
+      if (slot === null || slot === undefined) {
+        pasteTargetId = "new";
+        pasteError = null;
+        return;
+      }
+      if (pasteTargetId !== "new") {
+        const stillThere = vaultStore.entities.some((e) => e.id === pasteTargetId);
+        if (!stillThere) pasteTargetId = "new";
+      }
+    });
+  });
+
+  // 设置抽屉双向桥接：settingsOpen 与 navigationStore.activeDrawer 互斥同步。
+  $effect(() => {
+    const wantOpen = appState.settingsOpen;
+    const drawer = navigationStore.activeDrawer;
+    if (wantOpen && drawer !== "settings") {
+      const el = untrack(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
+      openDrawer("settings", { triggerEl: el });
+    } else if (!wantOpen && drawer === "settings") {
+      untrack(() => closeDrawer(true));
+    }
+  });
 
   function isMaskCombo(e: KeyboardEvent): boolean {
     const mod = e.metaKey || e.ctrlKey;
@@ -264,9 +364,8 @@
     }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
     if (appState.keymapOpen) { appState.keymapOpen = false; return true; }
-    if (appState.settingsOpen) { appState.settingsOpen = false; return true; }
     if (appState.notice) { clearNotice(); return true; }
-    return false;
+    return handleTopmostEsc();
   }
 
   /** 读取当前活跃被动验证码（零明文）：仅用 store 横幅的 cold_blob 私拷。 */
@@ -397,8 +496,19 @@
   <TopBar />
   <NoticeBar />
 
-  <!-- 主舞台 1fr -->
+  <!-- 主舞台 1fr（行2）· 顶部含返回沿（行内 24px，不占顶栏预算） -->
   <main id="main-stage">
+    {#if navigationStore.returnStack.length > 0 && !appState.locked}
+      <div class="return-rail" role="status">
+        <span class="return-dot" aria-hidden="true"></span>
+        <span class="return-hint">{appState.lang === "zh" ? "存在可返回的来源视图" : "Returnable origin available"}</span>
+        <span style="flex:1;"></span>
+        <button
+          class="btn btn-xs return-btn"
+          onclick={() => { returnToOrigin(); }}
+        >{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
+      </div>
+    {/if}
     {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
     {#if appState.demoEmpty}
       <EmptyState view={appState.page} />
@@ -420,19 +530,35 @@
     {/if}
   </main>
 
-  <!-- 底部 IDE 控制台 auto（高度由 IdeConsole 自身管理；锁屏 / Tauri 硬冷启动态整块卸载 DOM） -->
-  {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
-  <IdeConsole />
-  {/if}
-
+  <!-- 粘贴编译条 Grid 行3：相对定位单行 32px，绝不 fixed 压盖控制台 -->
   {#if vaultStore.pasteCompileResult && !appState.locked}
     {@const pr = vaultStore.pasteCompileResult}
+    {@const prefillTags = pr.prefill ? pastePrefillTags(pr.prefill) : []}
     <div class="paste-bar" role="status" aria-live="polite">
       <span class="tag tag-g f-mono">{pr.format}</span>
       <span class="paste-summary">{pr.summary}</span>
       <span class="f-mono paste-meta">{pr.fields.length} fields</span>
       {#if pr.cookie_ttl}
         <span class="f-mono paste-meta">cookies {pr.cookie_ttl.valid_persistent_count}/{pr.cookie_ttl.total_cookies}</span>
+      {/if}
+      {#each prefillTags as tag (tag.label)}
+        <span class="tag paste-prefill-tag" title="{tag.label}: {tag.value}"><span class="paste-prefill-key f-mono">{tag.label}</span><span class="paste-prefill-val">{tag.value}</span></span>
+      {/each}
+      <label class="paste-target-wrap f-mono paste-meta" for="paste-target-select">{appState.lang === "zh" ? "目标" : "Target"}</label>
+      <select
+        id="paste-target-select"
+        class="paste-select"
+        bind:value={pasteTargetId}
+        disabled={pasteCommitting}
+        aria-label={appState.lang === "zh" ? "粘贴目标实体" : "Paste target entity"}
+      >
+        <option value="new">{appState.lang === "zh" ? "新建提案（新资产）" : "New proposal (new asset)"}{pr.suggested_display_name ? ` · ${pr.suggested_display_name}` : ""}</option>
+        {#each pasteCandidates as ent (ent.id)}
+          <option value={ent.id}>{ent.display_name} · {ent.entity_type} · {shortEntityId(ent.id)}</option>
+        {/each}
+      </select>
+      {#if pasteError}
+        <span class="f-mono paste-error" role="alert">{pasteError}</span>
       {/if}
       <span style="flex:1;"></span>
       <button
@@ -447,10 +573,15 @@
       >{pasteCommitting ? (appState.lang === "zh" ? "送入中" : "Sending") : (appState.lang === "zh" ? "送入待审提案" : "To staging")}</button>
       <button
         class="btn btn-xs"
-        onclick={() => { clearPasteCompile(); }}
+        onclick={() => { closePasteBar(); }}
         aria-label={appState.lang === "zh" ? "关闭" : "Close"}
       ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
     </div>
+  {/if}
+
+  <!-- 底部 IDE 控制台 Grid 行4（高度由 IdeConsole 自身管理；锁屏 / Tauri 硬冷启动态整块卸载 DOM） -->
+  {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
+  <IdeConsole />
   {/if}
 
   <!-- 底栏 28px -->
@@ -471,6 +602,13 @@
   :global(html[data-theme="dark"])  { color-scheme: dark; }
   :global(html[data-theme="light"]) { color-scheme: light; }
 
+  /* Grid 显式行位：TopBar(1) / 主舞台(2) / 粘贴条(3) / 控制台(4) / 底栏(5) */
+  .paste-bar { grid-row: 3; }
+  :global(#app > .ide-console) { grid-row: 4; }
+  :global(#app > #foot) { grid-row: 5; }
+  :global(#app > #top) { grid-row: 1; }
+  :global(#app > #main-stage) { grid-row: 2; }
+
   .stage-fallback {
     display: flex; align-items: center; justify-content: center;
     height: 100%; color: var(--t-4); font-size: 12px;
@@ -479,15 +617,53 @@
   #pulse-line.active { width: 100%; opacity: 1; }
 
   .paste-bar {
-    position: fixed; left: 0; right: 0; bottom: 28px; height: 32px;
+    position: relative; left: auto; right: auto; bottom: auto;
+    height: 32px; min-height: 32px; max-height: 32px;
     display: flex; align-items: center; gap: 8px; padding: 0 12px;
     background: var(--bg-2); border-top: 1px solid var(--l-g);
-    font-size: 12px; color: var(--t-2); z-index: 55;
+    font-size: 12px; line-height: 1.5; color: var(--t-2); z-index: 30;
+    overflow: hidden; white-space: nowrap; flex-shrink: 0;
   }
   .paste-summary {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    max-width: 42vw; color: var(--t-2);
+    max-width: 22vw; color: var(--t-2);
+    font-size: 12px; line-height: 1.5; flex-shrink: 1;
   }
-  .paste-meta { font-size: 11.5px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
-  .paste-bar .btn { min-height: 24px; }
+  .paste-meta { font-size: 12px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
+  .paste-bar .btn { min-height: 24px; font-size: 12px; line-height: 1.45; }
+  .paste-select {
+    height: 24px; max-width: 240px;
+    background: var(--bg-1); color: var(--t-2);
+    border: 1px solid var(--l-2); border-radius: 2px;
+    font-size: 12px; line-height: 1.45;
+    padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .paste-target-wrap { display: inline-flex; align-items: center; flex-shrink: 0; }
+  .paste-prefill-tag {
+    max-width: 180px; overflow: hidden;
+    font-size: 12px; line-height: 1.45;
+  }
+  .paste-prefill-key { color: var(--t-4); margin-right: 4px; font-size: 12px; line-height: 1.45; }
+  .paste-prefill-val {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--t-2); font-size: 12px; line-height: 1.45;
+  }
+  .paste-error {
+    color: var(--err); font-size: 12px; line-height: 1.45;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px;
+  }
+
+  /* 主舞台顶部返回沿：24px 轻提示条，不占顶栏 44px 预算 */
+  .return-rail {
+    display: flex; align-items: center; gap: 8px;
+    height: 24px; min-height: 24px; max-height: 24px; flex-shrink: 0;
+    padding: 0 12px;
+    background: var(--bg-1); border-bottom: 1px solid var(--l-1);
+    font-size: 12px; line-height: 1.45; color: var(--t-3);
+    overflow: hidden; white-space: nowrap;
+  }
+  .return-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); flex-shrink: 0; }
+  .return-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .return-btn { flex-shrink: 0; }
 </style>

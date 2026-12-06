@@ -19,6 +19,8 @@
     privateCopy,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
+  import { openTarget } from "../stores/navigationStore.svelte";
+  import type { OverviewConflictItem } from "../types";
 
   // ---- 本地 UI 状态 ----
   let activeOwner = $state("all");
@@ -97,6 +99,28 @@
   });
   const maxPulse = $derived(Math.max(16, ...pulse));
   const conflicts = $derived(overview?.cross_group_conflicts ?? 0);
+  const conflictItems = $derived(overview?.conflict_items ?? []);
+  const ttlAlerts = $derived(overview?.cookie_ttl_alerts ?? []);
+
+  function conflictTargetId(item: OverviewConflictItem): string | null {
+    return item.source_entity_ids[0] ?? item.affected_entity_ids[0] ?? null;
+  }
+  function jumpConflict(item: OverviewConflictItem, view: "vault" | "graph") {
+    const id = conflictTargetId(item);
+    if (!id) return;
+    openTarget({ view, entityId: id });
+  }
+  function conflictTagClass(severity: string): string {
+    if (severity === "err" || severity === "critical") return "tag-r";
+    if (severity === "warn") return "tag-w";
+    return "";
+  }
+  function formatDay(ts: number): string {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return "—";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
 
   function matFor(id: string): string {
     const mats = ["mat-obsidian", "mat-carbon", "mat-forest", "mat-burgundy", "mat-navy", "mat-bronze", "mat-slate", "mat-parchment"];
@@ -442,6 +466,57 @@
           <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
         {/if}
       </div>
+      {#if conflictItems.length > 0 || ttlAlerts.length > 0}
+        <section
+          class="ov-alerts"
+          aria-label={appState.lang === "zh" ? "冲突源与 Cookie 到期告警" : "Conflicts and cookie expiry alerts"}
+        >
+          {#each conflictItems as item (item.id)}
+            {@const cid = conflictTargetId(item)}
+            <div class="alert-row">
+              <span class="tag {conflictTagClass(item.severity)}">{item.severity.toUpperCase()}</span>
+              <span class="alert-main">
+                <span class="alert-label">{item.label}</span>
+                <span class="alert-meta f-mono">{item.category}</span>
+              </span>
+              <button
+                class="cp"
+                disabled={cid === null}
+                onclick={() => jumpConflict(item, "vault")}
+                aria-label={`${item.label} · ${appState.lang === "zh" ? "资产库" : "Vault"}`}
+              >{appState.lang === "zh" ? "资产" : "Vault"}</button>
+              <button
+                class="cp"
+                disabled={cid === null}
+                onclick={() => jumpConflict(item, "graph")}
+                aria-label={`${item.label} · ${appState.lang === "zh" ? "关联图谱" : "Graph"}`}
+              >{appState.lang === "zh" ? "图谱" : "Graph"}</button>
+            </div>
+          {/each}
+          {#each ttlAlerts as alert (alert.entity_id)}
+            <div class="alert-row">
+              <span class="tag tag-w">Cookie</span>
+              <span class="alert-main">
+                <span class="alert-label">{appState.mask ? "••••••" : alert.display_name}</span>
+                <span class="alert-meta f-mono">
+                  <span>{alert.entity_type}</span>
+                  <span style={alert.expired_count > 0 ? "color:var(--err);" : "color:var(--t-3);"}>{appState.lang === "zh" ? "到期" : "Exp"} {alert.expired_count}</span>
+                  <span style={alert.expiring_soon_count > 0 ? "color:var(--warn);" : "color:var(--t-3);"}>{appState.lang === "zh" ? "临期" : "Soon"} {alert.expiring_soon_count}</span>
+                  <span style="color:var(--t-3);">{appState.lang === "zh" ? "会话" : "Sess"} {alert.session_only_count}</span>
+                  {#if alert.earliest_expires_at !== undefined}
+                    <span class="alert-date">{formatDay(alert.earliest_expires_at)}</span>
+                  {/if}
+                </span>
+              </span>
+              <button
+                class="cp"
+                onclick={() => openTarget({ view: "vault", entityId: alert.entity_id })}
+                aria-label={`${alert.display_name} · ${appState.lang === "zh" ? "资产库" : "Vault"}`}
+              >{appState.lang === "zh" ? "直达" : "Open"}</button>
+            </div>
+          {/each}
+        </section>
+      {/if}
       <div class="ledger" role="listbox" aria-label={t("qa_title")}>
         {#each accounts as a, idx (a.id)}
           {@const uses = useCounts.get(a.id) ?? 0}
@@ -472,7 +547,7 @@
                   <span class="stat-ico" title={t("risk_ok")} aria-label={t("risk_ok")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
                 {/if}
               </div>
-              <!-- L5 频次 / 地区：11.5px mono tabular-nums -->
+              <!-- L5 频次 / 地区：12px mono tabular-nums -->
               <div class="l-sub f-mono">{a.entity_type} · {(a.group_ids ?? []).join(", ") || "—"} · {uses}x</div>
               <!-- P1B-FIX: 跨周期补拉期间保留固定行高，以中性占位替换过期码（0px 抖动，绝不留过期码） -->
               {#if totpAccountId === a.id}
@@ -485,7 +560,7 @@
               <svg width="24" height="24" viewBox="0 0 22 22" aria-hidden="true">
                 <circle cx="11" cy="11" r="8" fill="none" stroke="var(--l-1)" stroke-width="1.5" />
                 <circle cx="11" cy="11" r="8" fill="none" stroke="var(--gold)" stroke-width="1.5" stroke-dasharray={`${(totpFrac * 50.26).toFixed(1)} 50.26`} transform="rotate(-90 11 11)" stroke-linecap="round" />
-                <text x="11" y="14.2" text-anchor="middle" font-size="8" fill="var(--t-2)" font-family="var(--font-mono)">{totpLeft}</text>
+                <text x="11" y="14.2" text-anchor="middle" font-size="12" fill="var(--t-2)" font-family="var(--font-mono)">{totpLeft}</text>
               </svg>
             </span>
             <span class="l-uses f-mono">{uses}x</span>
@@ -687,7 +762,7 @@
     <div class="t-cell" style="border-right:none;">
       <div class="t-head">
         <strong class="t-title">{t("tel_hub")}</strong>
-        <span class="f-mono t-val" style="color:var(--err);">{conflicts} Conflict</span>
+        <span class="f-mono t-val" style="color:{conflicts > 0 ? 'var(--err)' : 'var(--t-3)'};">{conflicts} Conflict</span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 300 96" aria-hidden="true">
         <path d="M 88 24 C 150 24, 150 24, 212 24" fill="none" stroke={conflicts > 0 ? "var(--err)" : "var(--l-2)"}  stroke-width="1.4" stroke-dasharray="4 3"/>
@@ -717,8 +792,38 @@
   display: flex; flex-direction: column;
   min-height: 0; border-right: 1px solid var(--l-1);
 }
-.sub-title { font-weight: 600; color: var(--t-1); font-size: 12px; }
-.sub-hint  { font-size: 11.5px; line-height: 1.45; color: var(--t-4); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.sub-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
+.sub-hint  { font-size: 12px; line-height: 1.45; color: var(--t-4); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* ---- 冲突源 / Cookie TTL 告警（左翼紧凑滚动区，发丝线分区） ---- */
+.ov-alerts {
+  flex-shrink: 0;
+  max-height: 110px;
+  overflow-y: auto; overflow-x: hidden;
+  border-bottom: 1px solid var(--l-1);
+  background: var(--bg-1);
+}
+.alert-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--l-1);
+}
+.alert-row:last-child { border-bottom: none; }
+.alert-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.alert-label {
+  font-size: 12px; line-height: 1.45; color: var(--t-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.alert-meta {
+  display: flex; flex-wrap: wrap; gap: 0 8px;
+  font-size: 12px; line-height: 1.45; color: var(--t-4);
+}
+.alert-meta > span { white-space: nowrap; }
+.alert-date { color: var(--t-3); }
+.ov-alerts .tag { font-size: 12px; flex-shrink: 0; }
+.ov-alerts .cp  { font-size: 12px; flex-shrink: 0; }
+.ov-alerts .cp:disabled { opacity: 0.45; cursor: not-allowed; }
+.ov-alerts .cp:disabled:hover { border-color: var(--l-1); color: var(--t-3); background: transparent; }
 
 .ledger { flex: 1; overflow-y: auto; }
 
@@ -736,15 +841,15 @@
 .monogram {
   width: 24px; height: 24px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3);
   border: 1px solid var(--l-1); border-radius: 2px; flex-shrink: 0;
 }
 .l-info  { min-width: 0; }
 .l-name  { display: flex; align-items: center; gap: 6px; color: var(--t-1); font-size: 13px; font-weight: 500; }
-.l-region { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
-.l-sub   { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
-.l-uses  { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); white-space: nowrap; }
-.l-totp { font-size: 11.5px; line-height: 1.45; color: var(--t-1); letter-spacing: 0.08em; }
+.l-region { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
+.l-sub   { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
+.l-uses  { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); white-space: nowrap; }
+.l-totp { font-size: 12px; line-height: 1.45; color: var(--t-1); letter-spacing: 0.08em; }
 .l-totp-left { color: var(--gold); margin-left: 6px; }
 .totp-ring { display: inline-flex; flex-shrink: 0; }
 .l-row.cursor { background: var(--hov); }
@@ -770,7 +875,7 @@
 /* 拟态卡面 */
 .phys-card {
   position: absolute; left: 0; right: 0; height: 132px;
-  border-radius: 10px; padding: 11px 13px;
+  border-radius: 10px; padding: 12px 13px;
   cursor: pointer; user-select: none;
   display: flex; flex-direction: column; justify-content: space-between;
   box-shadow:
@@ -795,12 +900,12 @@
 
 .card-head  { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
 .card-bank  { font-size: 12px; font-weight: 600; }
-.card-last4 { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.85; }
+.card-last4 { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.85; }
 .emv { color: inherit; opacity: 0.9; margin: 2px 0; }
 .card-num   { font-size: 12.5px; letter-spacing: 0.1em; }
 .card-footer {
   display: flex; justify-content: space-between;
-  font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.9;
+  font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.9;
 }
 
 /* 卡袋前唇 */
@@ -815,7 +920,7 @@
   padding: 10px 14px;
   display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
 }
-.card-ins-title { font-size: 13px; font-weight: 600; color: var(--t-1); }
+.card-ins-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
 
 .copy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
 .cm-btn {
@@ -824,9 +929,9 @@
   text-align: left; cursor: pointer; transition: all 0.13s;
 }
 .cm-btn:hover { border-color: var(--l-g); background: var(--act); }
-.cm-label { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); margin-bottom: 2px; }
+.cm-label { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); margin-bottom: 2px; }
 .cm-btn.copied { border-color: var(--ok); }
-.cm-val   { font-size: 11.5px; color: var(--t-1); }
+.cm-val   { font-size: 12px; color: var(--t-1); }
 
 /* ---- 三联遥测带 ---- */
 .telemetry {
@@ -839,7 +944,7 @@
   border-right: 1px solid var(--l-1);
   display: flex; flex-direction: column; min-height: 0;
 }
-.t-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; margin-bottom: 4px; flex-shrink: 0; }
-.t-title { color: var(--t-1); }
-.t-val   { font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.t-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 4px; flex-shrink: 0; }
+.t-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
+.t-val   { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>

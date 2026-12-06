@@ -32,8 +32,22 @@
     refreshGraphProjection,
     privateCopy,
   } from "../stores/vaultStore.svelte";
+  import {
+    navigationStore,
+    openTarget,
+    openDrawer,
+    closeDrawer,
+  } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
-  import type { EntityType, EntitySummary, SecretRef, SshAlgorithm } from "../types";
+  import type {
+    Entity,
+    EntityCookieTtlSummary,
+    EntityType,
+    EntitySummary,
+    SecretRef,
+    ServerEntry,
+    SshAlgorithm,
+  } from "../types";
 
   type Cat = "All" | EntityType | "recycle";
   const categories: Cat[] = ["All", "platform_account", "card", "identity", "email", "phone", "address", "proxy_node", "browser_container", "cloud_account", "ssh_key"];
@@ -42,20 +56,18 @@
   let selectedCat = $state<Cat>("All");
   let selectedGroup = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
-  let showHistory = $state(false);
   let showCreate = $state(false);
   let viewMode = $state<"cards" | "table">("cards");
   let showMatrix = $state(false);
 
   // ---- P2B Batch 2 · 无盘 SSH 工坊 ----
-  let sshWorkshopOpen = $state(false);
   let sshAlgo = $state<SshAlgorithm>("ed25519");
   let sshDisplayName = $state("");
   let sshComment = $state("");
   let sshRegion = $state("");
   let sshGroup = $state("");
   let sshGenerating = $state(false);
-  let sshResult = $state<{ algorithm: string; fingerprint: string; public_key: string } | null>(null);
+  let sshResult = $state<{ algorithm: string; fingerprint: string; public_key: string; entityId: string | null } | null>(null);
   // ---- P2B Batch 2 · 离线挑战签名 ----
   let signChallenge = $state("anchor-vault-offline-challenge");
   let signResult = $state<string | null>(null);
@@ -89,6 +101,14 @@
   let newSshPub = $state("");
   let newFingerprint = $state("");
   let newConsoleUrl = $state("");
+  let newServers = $state<ServerEntry[]>([]);
+
+  // ---- 云主机 servers 详情编辑 / SSH 绑定 ----
+  let cloudServersDraft = $state<ServerEntry[] | null>(null);
+  let cloudServersSaving = $state(false);
+  let bindTargetCloudId = $state("");
+  let bindBusy = $state(false);
+  let lastCloudDetailId: string | null = null;
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const groups = $derived(vaultStore.groups);
@@ -96,6 +116,10 @@
   const archived: EntitySummary[] = $derived(vaultStore.archivedEntities);
   const detail = $derived(vaultStore.selectedEntity);
   const history = $derived(vaultStore.fieldHistory);
+  const historyOpen = $derived(navigationStore.activeDrawer === "entity_history");
+  const workshopOpen = $derived(navigationStore.activeDrawer === "ssh_workshop");
+  const sshKeyOptions = $derived(entities.filter((e) => e.entity_type === "ssh_key"));
+  const cloudAccounts = $derived(entities.filter((e) => e.entity_type === "cloud_account"));
   // P1B-UX-DEPTH: Service/Type x Region 星阵热图（仅 All 下聚合，不触碰主库）
   const matrixTypes = $derived(Array.from(new Set(entities.map((e) => e.entity_type))));
   const matrixRegions = $derived(Array.from(new Set(entities.map((e) => e.region_code || "—"))).sort());
@@ -180,9 +204,15 @@
         comment: sshComment.trim() || undefined,
         group_ids: sshGroup ? [sshGroup] : undefined,
         region_code: sshRegion.trim().toUpperCase() || undefined,
+        create_entity: true,
       });
       if (res) {
-        sshResult = { algorithm: res.algorithm, fingerprint: res.fingerprint, public_key: res.public_key };
+        sshResult = {
+          algorithm: res.algorithm,
+          fingerprint: res.fingerprint,
+          public_key: res.public_key,
+          entityId: res.entity?.id ?? null,
+        };
         showToast(appState.lang === "zh" ? "SSH 已生成并封存" : "SSH generated and sealed");
       }
     } catch {
@@ -238,6 +268,17 @@
 
   onMount(() => {
     void reload();
+    // 统一 Esc：仅在本视图的两个右侧抽屉处于 activeDrawer 槽时关闭（设置/其它抽屉由全局处理）。
+    const onEsc = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const drawer = navigationStore.activeDrawer;
+      if (drawer === "entity_history" || drawer === "ssh_workshop") {
+        closeDrawer(true);
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
   });
 
   // 隐私遮蔽一旦开启、组件卸载，立刻作废在途显露并清空明文
@@ -269,6 +310,15 @@
     if (!selectedId && list[0]) {
       void selectEntity(list[0].id);
     }
+  });
+
+  // ---- 云主机 servers 草案：仅当详情实体 id 变化时从真源重置 ----
+  $effect(() => {
+    const id = detail?.entity.id ?? null;
+    if (id === lastCloudDetailId) return;
+    lastCloudDetailId = id;
+    cloudServersDraft =
+      detail && detail.entity.entity_type === "cloud_account" ? readServers(detail.entity) : null;
   });
 
   // ---- 原地编辑写回（upsertEntity 自动压 field_history） ----
@@ -312,6 +362,132 @@
     editingField = null;
   }
   function cancelEdit() { editingField = null; }
+
+  // ---- 云主机 servers 编辑与 SSH 绑定 ----
+  function readServers(entity: Entity): ServerEntry[] {
+    const raw = (entity.attributes as unknown as Record<string, unknown>)["servers"];
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((s): s is ServerEntry => !!s && typeof s === "object")
+      .map((s) => ({ ...s }));
+  }
+
+  function setServerPort(srv: ServerEntry, raw: string): void {
+    const n = raw.trim() ? Number(raw) : NaN;
+    srv.port = Number.isInteger(n) && n >= 1 && n <= 65535 ? n : undefined;
+  }
+
+  function addNewServer(): void {
+    newServers = [...newServers, { host: "", ssh_user: "root", region_code: "" }];
+  }
+  function removeNewServer(index: number): void {
+    newServers = newServers.filter((_, i) => i !== index);
+  }
+  function addDraftServer(): void {
+    if (!cloudServersDraft) return;
+    cloudServersDraft = [...cloudServersDraft, { host: "", ssh_user: "root", region_code: "" }];
+  }
+  function removeDraftServer(index: number): void {
+    if (!cloudServersDraft) return;
+    cloudServersDraft = cloudServersDraft.filter((_, i) => i !== index);
+  }
+  function cleanServer(srv: ServerEntry): ServerEntry {
+    const out: ServerEntry = { host: srv.host.trim(), ssh_user: srv.ssh_user.trim() };
+    if (srv.port !== undefined && Number.isInteger(srv.port) && srv.port >= 1 && srv.port <= 65535) out.port = srv.port;
+    if (srv.os?.trim()) out.os = srv.os.trim();
+    if (srv.region_code?.trim()) out.region_code = srv.region_code.trim().toUpperCase();
+    if (srv.ssh_key_id) out.ssh_key_id = srv.ssh_key_id;
+    return out;
+  }
+  function serversValid(servers: ServerEntry[]): boolean {
+    return servers.every((s) => s.host.length > 0 && s.ssh_user.length > 0);
+  }
+
+  async function saveCloudServers(): Promise<void> {
+    if (!detail || !cloudServersDraft || isPreview) return;
+    const ent = detail.entity;
+    const servers = cloudServersDraft.map(cleanServer);
+    if (!serversValid(servers)) {
+      showToast(appState.lang === "zh" ? "请补全主机地址与 SSH 用户" : "Host and SSH user required");
+      return;
+    }
+    cloudServersSaving = true;
+    try {
+      const attrs = {
+        ...(ent.attributes as unknown as Record<string, unknown>),
+        servers,
+      };
+      await upsertEntity({
+        id: ent.id,
+        display_name: ent.display_name,
+        region_code: ent.region_code,
+        group_ids: ent.group_ids ?? [],
+        tags: ent.tags ?? [],
+        status: ent.status,
+        change_source: "manual_edit" as const,
+        attributes: attrs as unknown as typeof ent.attributes,
+      });
+      showToast(appState.lang === "zh" ? "云主机已保存" : "Servers saved");
+      await selectEntity(ent.id);
+      const refreshed = vaultStore.selectedEntity;
+      cloudServersDraft = refreshed ? readServers(refreshed.entity) : servers;
+      await refreshOverview().catch(() => {});
+      await refreshGraphProjection().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "保存失败" : "Save failed");
+    } finally {
+      cloudServersSaving = false;
+    }
+  }
+
+  /** 把指定 SSH 密钥实体绑定到目标云账户的首台主机，随后直达云账户详情。 */
+  async function bindSshToCloud(sshId: string): Promise<void> {
+    if (isPreview) return;
+    if (!sshId) {
+      showToast(appState.lang === "zh" ? "请先生成 SSH 密钥实体" : "Generate an SSH key entity first");
+      return;
+    }
+    const targetId = bindTargetCloudId;
+    if (!targetId) {
+      showToast(appState.lang === "zh" ? "请选择目标云账户" : "Select a target cloud account");
+      return;
+    }
+    bindBusy = true;
+    try {
+      const target = await getEntity(targetId);
+      if (!target) {
+        showToast(appState.lang === "zh" ? "云账户不存在" : "Cloud account not found");
+        return;
+      }
+      const ent = target.entity;
+      const attrs = { ...(ent.attributes as unknown as Record<string, unknown>) };
+      const servers = Array.isArray(attrs["servers"])
+        ? (attrs["servers"] as ServerEntry[]).map((s) => ({ ...s }))
+        : [];
+      if (servers.length === 0) servers.push({ host: "host-01", ssh_user: "root" });
+      servers[0].ssh_key_id = sshId;
+      attrs["servers"] = servers;
+      await upsertEntity({
+        id: ent.id,
+        display_name: ent.display_name,
+        region_code: ent.region_code,
+        group_ids: ent.group_ids ?? [],
+        tags: ent.tags ?? [],
+        status: ent.status,
+        change_source: "manual_edit" as const,
+        attributes: attrs as unknown as typeof ent.attributes,
+      });
+      showToast(appState.lang === "zh" ? "SSH 已绑定到云主机" : "SSH bound to cloud host");
+      closeDrawer(false);
+      openTarget({ view: "vault", entityId: targetId });
+      await refreshOverview().catch(() => {});
+      await refreshGraphProjection().catch(() => {});
+    } catch {
+      showToast(appState.lang === "zh" ? "绑定失败" : "Bind failed");
+    } finally {
+      bindBusy = false;
+    }
+  }
 
   // ---- 高敏按住显露与隐私复制 ----
   async function revealField(blobId: string | undefined, key: string, entityId: string, field: string) {
@@ -400,6 +576,7 @@
     newLast4 = ""; newCountry = ""; newPostal = ""; newStreet = ""; newCity = "";
     newEmail = ""; newPhoneArea = ""; newPhoneDigits = "";
     newSshAlgo = "ed25519"; newSshPub = ""; newFingerprint = ""; newConsoleUrl = "";
+    newServers = [];
   }
   function rejectCreate(zh: string, en: string) {
     showToast(appState.lang === "zh" ? zh : en);
@@ -505,13 +682,18 @@
           rejectCreate("请填写真实控制台地址（https://…）", "Real console URL required (https://…)");
           return;
         }
+        const servers = newServers.map(cleanServer);
+        if (!serversValid(servers)) {
+          rejectCreate("请补全主机地址与 SSH 用户", "Host and SSH user required");
+          return;
+        }
         let root_credential_ref: SecretRef | undefined;
         if (newSecret) {
           root_credential_ref = await sealSecret({ kind: "api_key", plaintext: newSecret, hint: "cloud root" });
         }
         await upsertEntity({
           ...base,
-          attributes: { kind: "cloud_account", console_url: consoleUrl, root_credential_ref },
+          attributes: { kind: "cloud_account", console_url: consoleUrl, root_credential_ref, servers },
         });
       } else if (newType === "ssh_key") {
         const pub = newSshPub.trim();
@@ -571,7 +753,7 @@
           role="tab" aria-selected={selectedCat === cat}
           onclick={() => { selectedCat = cat; selectedGroup = null; selectedId = null; void reload(); }}>
           {cat}
-          <span class="f-mono" style="color:var(--t-4);font-size:11.5px;line-height:1.45;">
+          <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
             {cat === "All" ? entities.length : cat === "recycle" ? archived.length : entities.filter((e) => e.entity_type === cat).length}
           </span>
         </button>
@@ -586,7 +768,7 @@
     {#if selectedCat === "All"}
       <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 x 地区星阵热图" : "Service x Region matrix"}>{appState.lang === "zh" ? "总览热图" : "Matrix"}</button>
     {/if}
-    <button class="cp" class:on={sshWorkshopOpen} onclick={() => { sshWorkshopOpen = !sshWorkshopOpen; }} aria-pressed={sshWorkshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</button>
+    <button class="cp" class:on={workshopOpen} onclick={() => { if (workshopOpen) closeDrawer(true); else openDrawer("ssh_workshop"); }} aria-pressed={workshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</button>
     {#if !isPreview}
       <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
         {appState.lang === "zh" ? "新建实体" : "New entity"}
@@ -662,6 +844,27 @@
     <button class="btn btn-xs" onclick={() => { void doCreate(); }}>{appState.lang === "zh" ? "保存" : "Save"}</button>
     <button class="btn btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
   </div>
+  {#if newType === "cloud_account"}
+    <div class="create-servers" aria-label={appState.lang === "zh" ? "云主机行编辑" : "Cloud server rows"}>
+      <div class="servers-head">
+        <span class="sub-title">{appState.lang === "zh" ? "云主机" : "Cloud servers"} ({newServers.length})</span>
+        <button class="btn btn-xs" onclick={addNewServer}>{appState.lang === "zh" ? "添加主机" : "Add host"}</button>
+      </div>
+      {#each newServers as srv, i (i)}
+        <div class="server-row">
+          <input class="sh-input" placeholder="host" aria-label="host" bind:value={srv.host} />
+          <input class="sh-input" placeholder="ssh_user" aria-label="ssh user" bind:value={srv.ssh_user} />
+          <input class="sh-input" type="number" min="1" max="65535" placeholder="22" aria-label="port"
+            value={srv.port ?? ""} oninput={(e) => setServerPort(srv, e.currentTarget.value)} />
+          <input class="sh-input" placeholder="region" aria-label="region" bind:value={srv.region_code} />
+          <button class="cp" onclick={() => removeNewServer(i)} aria-label={appState.lang === "zh" ? "删除主机" : "Remove host"}>{appState.lang === "zh" ? "删除" : "Remove"}</button>
+        </div>
+      {/each}
+      {#if newServers.length === 0}
+        <div class="servers-empty">{appState.lang === "zh" ? "尚未添加主机；保存时 servers 为空数组" : "No hosts yet; servers will be saved empty"}</div>
+      {/if}
+    </div>
+  {/if}
 {/if}
 
 <!-- 三栏主体 -->
@@ -860,6 +1063,36 @@
             </span>
           </div>
         {/if}
+        {#if ent.entity_type === "cloud_account"}
+          <div class="sh-row">
+            <span class="sh-k">servers</span>
+            <span class="sh-cell"><b class="f-mono">{cloudServersDraft?.length ?? 0}</b></span>
+            <button class="cp" onclick={addDraftServer}>{appState.lang === "zh" ? "添加主机" : "Add host"}</button>
+          </div>
+          {#if cloudServersDraft}
+            {#each cloudServersDraft as srv, i (i)}
+              <div class="server-row server-row-detail">
+                <input class="sh-input" placeholder="host" aria-label="host" bind:value={srv.host} />
+                <input class="sh-input" placeholder="ssh_user" aria-label="ssh user" bind:value={srv.ssh_user} />
+                <input class="sh-input" type="number" min="1" max="65535" placeholder="22" aria-label="port"
+                  value={srv.port ?? ""} oninput={(e) => setServerPort(srv, e.currentTarget.value)} />
+                <input class="sh-input" placeholder="region" aria-label="region" bind:value={srv.region_code} />
+                <select class="sh-select" aria-label="ssh key" bind:value={srv.ssh_key_id}>
+                  <option value="">{appState.lang === "zh" ? "未绑定 SSH" : "No SSH key"}</option>
+                  {#each sshKeyOptions as k (k.id)}
+                    <option value={k.id}>{k.display_name}</option>
+                  {/each}
+                </select>
+                <button class="cp" onclick={() => removeDraftServer(i)} aria-label={appState.lang === "zh" ? "删除主机" : "Remove host"}>{appState.lang === "zh" ? "删除" : "Remove"}</button>
+              </div>
+            {/each}
+            <div class="servers-actions">
+              <button class="btn btn-xs btn-gold" disabled={cloudServersSaving || isPreview} onclick={() => { void saveCloudServers(); }}>
+                {cloudServersSaving ? (appState.lang === "zh" ? "保存中" : "Saving") : (appState.lang === "zh" ? "保存主机" : "Save hosts")}
+              </button>
+            </div>
+          {/if}
+        {/if}
         {#if ent.entity_type === "ssh_key"}
           {@const sshAlg = String((attrs as Record<string, unknown>)["algorithm"] ?? "—")}
           {@const sshFp = String((attrs as Record<string, unknown>)["fingerprint"] ?? "")}
@@ -915,6 +1148,18 @@
               <span class="sh-cell"><span class="tag tag-w f-mono">{appState.lang === "zh" ? `跨组复用 · ${riskSources.length} 源` : `cross-group reuse · ${riskSources.length}`}</span></span>
             </div>
           {/if}
+          <div class="sh-row">
+            <span class="sh-k">{appState.lang === "zh" ? "绑定主机" : "Bind host"}</span>
+            <span class="sh-cell">
+              <select class="sh-select" bind:value={bindTargetCloudId} aria-label="target cloud account">
+                <option value="">{appState.lang === "zh" ? "选择云账户" : "Select cloud account"}</option>
+                {#each cloudAccounts as c (c.id)}
+                  <option value={c.id}>{c.display_name}</option>
+                {/each}
+              </select>
+              <button class="cp" disabled={bindBusy || isPreview || !bindTargetCloudId} onclick={() => { void bindSshToCloud(ent.id); }}>{appState.lang === "zh" ? "绑定到云主机" : "Bind to cloud host"}</button>
+            </span>
+          </div>
         {/if}
         {#if ent.entity_type === "browser_container" || ent.entity_type === "platform_account"}
           {@const sessRef = (attrs as Record<string, unknown>)["session_state_ref"] as { cold_blob_id?: string } | undefined}
@@ -945,10 +1190,43 @@
             <span class="sh-cell"><b class="f-mono">{appState.lang === "zh" ? "⌘V 粘贴 storageState.json 导入" : "Paste storageState.json via Cmd+V to import"}</b></span>
           </div>
         {/if}
+        {#if ent.entity_type === "browser_container" || ent.entity_type === "platform_account"}
+          {@const ttl = attrs["cookie_ttl_summary"] as EntityCookieTtlSummary | undefined}
+          {#if ttl}
+            <div class="sh-row">
+              <span class="sh-k">cookie_ttl</span>
+              <span class="sh-cell cookie-ttl f-mono">
+                <span class="ttl-chip">domain {ttl.domain_count}</span>
+                <span class="ttl-chip">cookie {ttl.cookie_count}</span>
+                <span class="ttl-chip" style={ttl.expired_count > 0 ? "color:var(--err);" : "color:var(--t-3);"}>expired {ttl.expired_count}</span>
+                <span class="ttl-chip">expiring_soon {ttl.expiring_soon_count}</span>
+                <span class="ttl-chip">session_only {ttl.session_only_count}</span>
+                {#if ttl.earliest_expires_at}
+                  <span class="ttl-chip">{formatTs(ttl.earliest_expires_at)}</span>
+                {/if}
+              </span>
+            </div>
+          {/if}
+        {/if}
+        {#if (detail.risk?.sources?.length ?? 0) > 0}
+          {#each (detail.risk?.sources ?? []) as src, idx (idx)}
+            <div class="sh-row">
+              <span class="sh-k f-mono" title={src.source_entity_id}>{src.source_entity_id.slice(0, 8)}</span>
+              <span class="sh-cell">
+                <span class="tag tag-w f-mono">{appState.lang === "zh" ? "风险传导" : "Risk"} · {src.weight.toFixed(2)}</span>
+                {#if src.reason}<span class="risk-reason">{src.reason}</span>{/if}
+              </span>
+              <span class="risk-actions">
+                <button class="cp" onclick={() => openTarget({ view: "vault", entityId: src.source_entity_id })}>{appState.lang === "zh" ? "资产" : "Vault"}</button>
+                <button class="cp" onclick={() => openTarget({ view: "graph", entityId: src.source_entity_id })}>{appState.lang === "zh" ? "图谱" : "Graph"}</button>
+              </span>
+            </div>
+          {/each}
+        {/if}
         <div class="sh-row">
           <span class="sh-k">{t("va_history")} ({history.length})</span><span class="sh-cell">
-          <button class="cp" onclick={() => { showHistory = !showHistory; }}>
-            {showHistory ? t("collapse") : t("va_history")}
+          <button class="cp" onclick={() => { if (historyOpen) closeDrawer(true); else openDrawer("entity_history"); }}>
+            {historyOpen ? t("collapse") : t("va_history")}
           </button>
           </span>
         </div>
@@ -967,42 +1245,47 @@
         </div>
        </div>
       </div>
-      {#if showHistory}
-        <aside class="history-drawer" aria-label="字段历史版本">
-          <div class="history-head">
-            <span>{t("va_history")}</span>
-            <button class="lnk btn-xs" onclick={() => { showHistory = false; }}>{t("collapse")}</button>
-          </div>
-          <div class="history-body">
-            {#each history as h (h.id)}
-              <div class="history-row">
-                <div class="h-meta">
-                  <span class="h-field">{h.field_path}</span>
-                  <span class="h-ts f-mono">{formatTs(h.changed_at)}</span>
-                </div>
-                <div class="h-val f-mono">{h.old_value_masked ?? ""} → {h.new_value_masked ?? ""}</div>
-                {#if !isPreview}
-                  <button class="cp" onclick={() => { void doRollback(h.id); }} aria-label="回滚">{appState.lang === "zh" ? "回滚" : "Rollback"}</button>
-                {/if}
-              </div>
-            {/each}
-            {#if history.length === 0}
-              <div class="v-empty">—</div>
-            {/if}
-          </div>
-        </aside>
-      {/if}
     {:else}
       <div class="v-empty">{appState.lang === "zh" ? (isPreview ? "预览模式·无持久化数据" : "空库 · 暂无实体") : "Empty"}</div>
     {/if}
   </section>
 </div>
 
-{#if sshWorkshopOpen}
+{#if historyOpen || workshopOpen}
+  <button class="drawer-scrim" aria-label={appState.lang === "zh" ? "关闭抽屉" : "Close drawer"} onclick={() => closeDrawer(true)}></button>
+{/if}
+
+{#if historyOpen}
+  <aside class="history-drawer" aria-label={appState.lang === "zh" ? "字段历史版本" : "Field history"}>
+    <div class="history-head">
+      <span>{t("va_history")}</span>
+      <button class="lnk btn-xs" onclick={() => closeDrawer(true)}>{t("collapse")}</button>
+    </div>
+    <div class="history-body">
+      {#each history as h (h.id)}
+        <div class="history-row">
+          <div class="h-meta">
+            <span class="h-field">{h.field_path}</span>
+            <span class="h-ts f-mono">{formatTs(h.changed_at)}</span>
+          </div>
+          <div class="h-val f-mono">{h.old_value_masked ?? ""} → {h.new_value_masked ?? ""}</div>
+          {#if !isPreview}
+            <button class="cp" onclick={() => { void doRollback(h.id); }} aria-label="回滚">{appState.lang === "zh" ? "回滚" : "Rollback"}</button>
+          {/if}
+        </div>
+      {/each}
+      {#if history.length === 0}
+        <div class="v-empty">—</div>
+      {/if}
+    </div>
+  </aside>
+{/if}
+
+{#if workshopOpen}
   <aside class="ssh-drawer" aria-label={appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}>
     <div class="history-head">
       <span>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</span>
-      <button class="lnk btn-xs" onclick={() => { sshWorkshopOpen = false; }}>{t("collapse")}</button>
+      <button class="lnk btn-xs" onclick={() => closeDrawer(true)}>{t("collapse")}</button>
     </div>
     <div class="history-body">
       <div class="history-row">
@@ -1062,13 +1345,31 @@
           <button class="cp" onclick={clearSshResult}>{appState.lang === "zh" ? "清除显示副本" : "Clear display copy"}</button>
         </div>
       {/if}
+      <div class="history-row">
+        <div class="h-meta"><span class="h-field">{appState.lang === "zh" ? "绑定到云主机" : "Bind to cloud host"}</span></div>
+        <div class="bind-row">
+          <select class="btn btn-xs" bind:value={bindTargetCloudId} aria-label="target cloud account">
+            <option value="">{appState.lang === "zh" ? "选择云账户" : "Select cloud account"}</option>
+            {#each cloudAccounts as c (c.id)}
+              <option value={c.id}>{c.display_name}</option>
+            {/each}
+          </select>
+          <button class="btn btn-xs btn-gold" disabled={bindBusy || isPreview || !sshResult?.entityId} onclick={() => { void bindSshToCloud(sshResult?.entityId ?? ""); }}>{appState.lang === "zh" ? "绑定" : "Bind"}</button>
+        </div>
+        {#if !sshResult?.entityId}
+          <div class="h-val">{appState.lang === "zh" ? "请先在上方生成并封存 SSH 密钥实体" : "Generate and seal an SSH key entity first"}</div>
+        {/if}
+        {#if cloudAccounts.length === 0}
+          <div class="h-val">{appState.lang === "zh" ? "暂无云账户：请先在资产库新建 cloud_account" : "No cloud account: create one in Vault first"}</div>
+        {/if}
+      </div>
     </div>
   </aside>
 {/if}
 
 <style>
 /* ---- 次级工具栏内标题 ---- */
-.sub-title { font-size: 12px; font-weight: 600; color: var(--t-1); }
+.sub-title { font-size: 14px; font-weight: 600; color: var(--t-1); font-family: var(--font-serif); }
 
 /* ---- 新建行：40px 定高不变，字段多时横向滚动而非换行挤压 ---- */
 .create-bar {
@@ -1079,6 +1380,25 @@
 }
 .create-bar::-webkit-scrollbar { height: 0; }
 .create-bar > * { flex: 0 0 auto; }
+
+/* ---- 云账户新建：主机行编辑（32px 行高，发丝线切分） ---- */
+.create-servers {
+  padding: 6px 14px 8px;
+  border-bottom: 1px solid var(--l-1);
+  background: var(--bg-1);
+}
+.servers-head {
+  height: 28px; display: flex; align-items: center; gap: 10px;
+}
+.servers-head .sub-title { flex: 1; }
+.server-row {
+  display: grid; grid-template-columns: 1.3fr 1fr 78px 100px auto;
+  gap: 6px; align-items: center; height: 32px;
+}
+.server-row-detail { grid-template-columns: 1.2fr 0.9fr 68px 86px 1.1fr auto; }
+.server-row .sh-input, .server-row .sh-select { width: 100%; }
+.servers-actions { display: flex; justify-content: flex-end; height: 32px; align-items: center; }
+.servers-empty { font-size: 12px; line-height: 1.45; color: var(--t-4); }
 
 /* ---- 三栏网格布局 ---- */
 .vault-grid {
@@ -1118,7 +1438,7 @@
 }
 .v-parent:hover { background: var(--hov); }
 .v-parent.on    { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
-.v-count { font-size: 11.5px; line-height: 1.45; color: var(--t-4); font-variant-numeric: tabular-nums; }
+.v-count { font-size: 12px; line-height: 1.45; color: var(--t-4); font-variant-numeric: tabular-nums; }
 
 .v-child {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1162,17 +1482,17 @@
 .v-trow:hover { background: var(--hov); }
 .v-trow.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
 .v-tname { flex: 1; min-width: 0; font-size: 12px; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.v-tsub { flex-shrink: 0; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+.v-tsub { flex-shrink: 0; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
 
 /* ---- 星阵热图（业务 × 地区）：发丝线分区，点击聚合直达明细 ---- */
 .mx-wrap { border-bottom: 1px solid var(--l-1); background: var(--bg-0); overflow-x: auto; overflow-y: auto; flex-shrink: 0; max-height: 232px; }
 .mx-row { display: grid; grid-template-columns: 96px repeat(var(--mx-n, 3), minmax(40px, 1fr)); border-bottom: 1px solid var(--l-1); min-width: 100%; }
 .mx-row:last-child { border-bottom: none; }
 .mx-head { background: var(--bg-1); position: sticky; top: 0; z-index: 1; }
-.mx-corner, .mx-h, .mx-t { display: flex; align-items: center; padding: 0 8px; min-height: 28px; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mx-corner, .mx-h, .mx-t { display: flex; align-items: center; padding: 0 8px; min-height: 28px; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mx-h { justify-content: center; padding: 0 4px; border-left: 1px solid var(--l-1); }
 .mx-t { color: var(--t-2); }
-.mx-cell { display: flex; align-items: center; justify-content: center; min-height: 28px; border-left: 1px solid var(--l-1); font-size: 11.5px; line-height: 1.45; color: var(--t-2); }
+.mx-cell { display: flex; align-items: center; justify-content: center; min-height: 28px; border-left: 1px solid var(--l-1); font-size: 12px; line-height: 1.45; color: var(--t-2); }
 button.mx-cell { cursor: pointer; background: transparent; border-top: none; border-right: none; border-bottom: none; border-radius: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 button.mx-cell:hover { outline: 1px solid var(--gold); outline-offset: -1px; }
 button.mx-cell:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
@@ -1183,7 +1503,7 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   font-size: 13px; font-weight: 500; color: var(--t-1);
   display: flex; align-items: center; gap: 6px;
 }
-.v-item-sub { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); margin-top: 2px; }
+.v-item-sub { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); margin-top: 2px; }
 
 /* ---- 右栏：本体页 ---- */
 .v-col-right { background: var(--bg-1); }
@@ -1198,8 +1518,8 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   padding: 14px 20px;
 }
 
-.v-main-title { font-size: 17px; font-weight: 600; color: var(--t-1); margin-bottom: 4px; }
-.v-region-line { font-size: 11px; color: var(--t-4); margin-bottom: 14px; }
+.v-main-title { font-size: 18px; font-weight: 600; color: var(--t-1); margin-bottom: 4px; font-family: var(--font-serif); }
+.v-region-line { font-size: 12px; color: var(--t-4); margin-bottom: 14px; }
 
 /* ---- 字段表（0px 抖动，统一 32px 行高） ---- */
 .field-table { display: flex; flex-direction: column; }
@@ -1212,17 +1532,38 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   padding: 0 2px;
   border-bottom: 1px solid var(--l-1);
 }
-.sh-k { font-size: 11px; color: var(--t-4); white-space: nowrap; }
-.sh-cell { min-width: 0; height: var(--h-cell); display: flex; align-items: center; }
+.sh-k { font-size: 12px; color: var(--t-4); white-space: nowrap; }
+.sh-cell { min-width: 0; height: var(--h-cell); display: flex; align-items: center; gap: 6px; }
+.sh-cell b { font-family: var(--font-mono); font-size: 13px; }
+.v-detail-body :global(.sh-val) { font-family: var(--font-mono); font-size: 13px; }
 
 /* sh-val / sh-input 已在 app.css 定义，此处继承 */
 
-/* ---- 历史抽屉（右侧滑出） ---- */
+/* ---- 风险传导直达 / Cookie TTL / SSH 绑定 ---- */
+.risk-reason {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; line-height: 1.45; color: var(--t-4);
+}
+.risk-actions { display: flex; align-items: center; gap: 4px; }
+.cookie-ttl { gap: 10px; overflow: hidden; }
+.ttl-chip { font-size: 12px; line-height: 1.45; color: var(--t-3); white-space: nowrap; }
+.bind-row { display: flex; align-items: center; gap: 6px; }
+
+/* ---- 抽屉遮罩（与抽屉同层，DOM 后置抽屉覆盖其上） ---- */
+.drawer-scrim {
+  position: fixed; inset: 0;
+  z-index: var(--z-drawer);
+  background: var(--drawer-scrim);
+  border: none; padding: 0; cursor: default;
+}
+
+/* ---- 历史抽屉（右侧固定滑出） ---- */
 .history-drawer {
-  width: 220px; flex-shrink: 0;
+  position: fixed; top: 84px; right: 0; bottom: 28px; width: 280px;
   display: flex; flex-direction: column;
   border-left: 1px solid var(--l-1);
   background: var(--bg-0); overflow: hidden;
+  z-index: var(--z-drawer);
   animation: drawer-slide 0.18s ease-out;
 }
 @keyframes drawer-slide {
@@ -1233,7 +1574,7 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
 .history-head {
   height: var(--h-subbar); flex-shrink: 0;
   display: flex; align-items: center; justify-content: space-between;
-  padding: 0 12px; font-size: 11.5px; font-weight: 600; color: var(--t-2);
+  padding: 0 12px; font-size: 12px; font-weight: 600; color: var(--t-2);
   border-bottom: 1px solid var(--l-1); background: var(--bg-1);
 }
 
@@ -1247,9 +1588,9 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   display: flex; justify-content: space-between; align-items: center;
   margin-bottom: 4px;
 }
-.h-field { font-size: 11.5px; line-height: 1.45; color: var(--gold); font-weight: 500; }
-.h-ts    { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
-.h-val   { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3); word-break: break-all; }
+.h-field { font-size: 12px; line-height: 1.45; color: var(--gold); font-weight: 500; }
+.h-ts    { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
+.h-val   { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3); word-break: break-all; }
 
 /* ---- 空态 ---- */
 .v-empty {
@@ -1261,7 +1602,7 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   position: fixed; top: 84px; right: 0; bottom: 28px; width: 300px;
   display: flex; flex-direction: column;
   border-left: 1px solid var(--l-1);
-  background: var(--bg-1); z-index: 55;
+  background: var(--bg-1); z-index: var(--z-drawer);
   animation: drawer-slide 0.18s ease-out;
 }
 .ssh-input { min-width: 170px; }

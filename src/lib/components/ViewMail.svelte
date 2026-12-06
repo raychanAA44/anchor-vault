@@ -33,6 +33,14 @@
     listProxyNodeDetails,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
+  import {
+    navigationStore,
+    openDrawer,
+    closeDrawer,
+    setMailChannelDraft,
+    openTarget,
+    returnToOrigin,
+  } from "../stores/navigationStore.svelte";
   import type {
     Entity,
     FetchMailRemoteImagesResponse,
@@ -52,7 +60,9 @@
   let searchText = $state("");
   let selectedMessageId = $state<string | null>(null);
   let marketingOpen = $state(false);
-  let drawerOpen = $state(false);
+  let rulesOpen = $state(false);
+  // 通道抽屉统一接入 navigationStore 互斥槽（严禁存密）
+  const drawerOpen = $derived(navigationStore.activeDrawer === "mail_channel");
   let drawerProto = $state<MailChannelProtocol>("imap_readonly");
   let drawerMailbox = $state("");
   let drawerHost = $state("");
@@ -142,6 +152,7 @@
   );
 
   const otp24Count = $derived(messages.filter((m) => m.otp_active).length);
+  const selectedMailId = $derived(selectedMessageId);
   const marketingItems = $derived(messages.filter((m) => m.message.event_class === "marketing"));
   const visibleItems = $derived(
     marketingOpen ? messages : messages.filter((m) => m.message.event_class !== "marketing"),
@@ -319,6 +330,50 @@
     remoteTargetMsg = null;
     remoteImageGen += 1;
   }
+  function snapshotMailDraft(): Record<string, unknown> {
+    const portNum = drawerPort.trim() ? Number(drawerPort.trim()) : undefined;
+    return {
+      mailboxEntityId: drawerMailbox,
+      channelId: drawerEditChannelId ?? undefined,
+      protocol: drawerProto,
+      host: drawerHost.trim() || undefined,
+      port: Number.isFinite(portNum) ? portNum : undefined,
+      tlsMode: drawerProto === "proton_bridge" ? "none" : "implicit_tls",
+      username: drawerUser.trim() || undefined,
+      proxyNodeId: drawerProxy.trim() || undefined,
+      folder: drawerFolder.trim() || "INBOX",
+      clientId: drawerClientId.trim() || undefined,
+      redirectUri: drawerRedirectUri.trim() || undefined,
+      cacheDays: drawerCacheDays,
+      workerUrl: drawerWorkerUrl.trim() || undefined,
+      dirty: true,
+    };
+  }
+  function persistMailDraft(): void {
+    if (!drawerOpen) return;
+    setMailChannelDraft(snapshotMailDraft());
+  }
+  function restoreMailDraft(): void {
+    const d = navigationStore.mailChannelDraft;
+    if (!d) return;
+    if (d.mailboxEntityId) drawerMailbox = d.mailboxEntityId;
+    if (d.channelId !== undefined) drawerEditChannelId = d.channelId ?? null;
+    if (d.protocol) drawerProto = d.protocol;
+    if (d.host !== undefined) drawerHost = d.host ?? "";
+    if (d.port !== undefined && d.port !== null) drawerPort = String(d.port);
+    if (d.username !== undefined) drawerUser = d.username ?? "";
+    if (d.proxyNodeId !== undefined) drawerProxy = d.proxyNodeId ?? "";
+    if (d.folder !== undefined) drawerFolder = d.folder ?? "INBOX";
+    if (d.clientId !== undefined) drawerClientId = d.clientId ?? "";
+    if (d.redirectUri !== undefined) drawerRedirectUri = d.redirectUri ?? "";
+    if (d.cacheDays === 0 || d.cacheDays === 30 || d.cacheDays === 90) drawerCacheDays = d.cacheDays;
+    if (d.workerUrl !== undefined) drawerWorkerUrl = d.workerUrl ?? "";
+  }
+  function openMailDrawer(): void {
+    restoreMailDraft();
+    openDrawer("mail_channel");
+    void refreshProxyDetails();
+  }
   function closeDrawerReset(): void {
     clearOAuthPollTimer();
     oauthError = null;
@@ -329,9 +384,21 @@
     oauthExpiresAt = 0;
     oauthLoopbackListening = false;
     drawerClientSecret = "";
+    drawerSecret = "";
     drawerWorkerToken = "";
     drawerEditChannelId = null;
-    drawerOpen = false;
+    // 锁屏/关闭重置清零密文输入，非密草案保留供重试
+    closeDrawer(true);
+  }
+  function goConfigureProxy(proxyId: string): void {
+    persistMailDraft();
+    const returnDrawer = navigationStore.activeDrawer === "mail_channel" ? "mail_channel" as const : "none" as const;
+    openTarget({
+      drawer: "settings",
+      settingsFocusProxyId: proxyId || null,
+      settingsFocusSection: "05",
+      returnTo: { view: "mail", drawer: returnDrawer, entityId: selectedMailId },
+    });
   }
   async function refreshProxyDetails(): Promise<void> {
     if (!hasTauriRuntime()) return;
@@ -454,6 +521,32 @@
     );
   }
 
+  function mailboxAddressFor(item: MailMessageListItem | null): string {
+    if (!item) return "";
+    const hit = channels.find(
+      (v) => v.channel.mailbox_entity_id === item.message.mailbox_entity_id || v.channel.id === item.channel_id,
+    );
+    if (hit?.mailbox_address) return hit.mailbox_address;
+    const em = emailEntities.find((e) => e.id === item.message.mailbox_entity_id);
+    return em?.display_name ?? "";
+  }
+  function continueInRegisterFor(item: MailMessageListItem | null): void {
+    const email = mailboxAddressFor(item);
+    const at = email.indexOf("@");
+    const domain = at >= 0 ? email.slice(at + 1) : (signals?.detected_domain ?? "");
+    const target = signals?.detected_domain ?? (domain || undefined) ?? (email || undefined);
+    openTarget({
+      view: "register",
+      registerHandoff: {
+        email: email || undefined,
+        domain: domain || undefined,
+        targetPlatformName: target || undefined,
+        source: "mail_otp",
+        seq: Date.now(),
+      },
+    });
+  }
+
   async function appealFromMail(ticket?: string, code?: string): Promise<void> {
     if (!selectedItem || !hasTauriRuntime()) return;
     try {
@@ -532,7 +625,7 @@
       drawerWorkerToken = "";
       clearOAuthEphemeral();
       drawerEditChannelId = null;
-      drawerOpen = false;
+      closeDrawer(true);
       await reloadChannels();
     } catch (raw) {
       const msg = raw && typeof raw === "object" && "message" in raw ? String((raw as { message: unknown }).message) : "";
@@ -544,16 +637,21 @@
 
   function openReauthDrawer(view: MailChannelView): void {
     const ch = view.channel;
-    drawerMailbox = ch.mailbox_entity_id;
+    const draft = navigationStore.mailChannelDraft;
+    drawerMailbox = ch.mailbox_entity_id || draft?.mailboxEntityId || "";
     if (ch.protocol === "gmail_oauth2" || ch.protocol === "outlook_oauth2" || ch.protocol === "cloudflare_worker") {
       drawerProto = ch.protocol;
+    } else if (draft?.protocol) {
+      drawerProto = draft.protocol;
     } else {
       drawerProto = "imap_readonly";
     }
-    drawerProxy = ch.proxy_node_id ?? "";
-    drawerFolder = ch.folder || "INBOX";
+    drawerProxy = ch.proxy_node_id ?? draft?.proxyNodeId ?? "";
+    drawerFolder = ch.folder || draft?.folder || "INBOX";
     drawerCacheDays = ch.cache_days === 0 || ch.cache_days === 30 || ch.cache_days === 90 ? ch.cache_days : 30;
+    if (draft && !ch.proxy_node_id && draft.proxyNodeId) drawerProxy = draft.proxyNodeId;
     drawerClientSecret = "";
+    drawerSecret = "";
     drawerWorkerToken = "";
     drawerEditChannelId = ch.id;
     clearOAuthPollTimer();
@@ -562,7 +660,7 @@
     oauthCallbackUrl = "";
     oauthError = null;
     oauthNotice = null;
-    drawerOpen = true;
+    openDrawer("mail_channel");
     void refreshProxyDetails();
   }
 
@@ -675,9 +773,10 @@
         return;
       }
       clearOAuthEphemeral();
+      drawerSecret = "";
       drawerWorkerToken = "";
       drawerEditChannelId = null;
-      drawerOpen = false;
+      closeDrawer(true);
       await reloadChannels();
       showToast(appState.lang === "zh" ? "授权已保存" : "Authorization saved");
     } catch (raw) {
@@ -909,6 +1008,7 @@
   $effect(() => {
     if (drawerOpen) {
       untrack(() => {
+        restoreMailDraft();
         void refreshProxyDetails();
       });
     } else {
@@ -916,6 +1016,25 @@
         clearOAuthPollTimer();
       });
     }
+  });
+
+  // 非密表单双向同步至 mailChannelDraft（绝不写入密文）
+  $effect(() => {
+    void drawerMailbox;
+    void drawerProto;
+    void drawerHost;
+    void drawerPort;
+    void drawerUser;
+    void drawerProxy;
+    void drawerFolder;
+    void drawerClientId;
+    void drawerRedirectUri;
+    void drawerCacheDays;
+    void drawerWorkerUrl;
+    void drawerEditChannelId;
+    untrack(() => {
+      persistMailDraft();
+    });
   });
 
   $effect(() => {
@@ -1018,7 +1137,7 @@
       {/if}
     </div>
     <div class="mh-foot">
-      <button class="btn btn-xs btn-gold" onclick={() => { drawerEditChannelId = null; drawerOpen = true; void refreshProxyDetails(); }}>{t("mail_add_channel")}</button>
+      <button class="btn btn-xs btn-gold" onclick={() => { drawerEditChannelId = null; openMailDrawer(); }}>{t("mail_add_channel")}</button>
     </div>
   </section>
 
@@ -1069,6 +1188,7 @@
               <span class="otp-inline">
                 <span class="f-mono otp-mask">••••••</span>
                 <button class="cp gold" onclick={() => void copyRowOtp(item)}>{t("mail_otp_copy")}</button>
+                <button class="cp" onclick={() => continueInRegisterFor(item)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
               </span>
             {/if}
             <span class="row-tools">
@@ -1132,7 +1252,13 @@
         </div>
 
         <div class="rules-card">
-          <div class="rules-head">{t("mail_rules_title")}</div>
+          <button class="rules-head" onclick={() => { rulesOpen = !rulesOpen; }} aria-expanded={rulesOpen}>
+            <span>{t("mail_rules_title")}</span>
+            <span class="fold-state">{rulesOpen ? (appState.lang === "zh" ? "收起" : "Fold") : (appState.lang === "zh" ? "展开" : "Expand")}</span>
+          </button>
+          {#if !rulesOpen}
+            <div class="rules-summary">{signals?.otp_present ? (appState.lang === "zh" ? "含验证码，可一键复制或到注册台继续" : "Has OTP; copy or continue in Register") : (appState.lang === "zh" ? "已拦截追踪，见摘要" : "Tracking blocked; see summary")} · <span class="mono">{blockedCount}</span></div>
+          {:else}
           {#if signals?.otp_present && signals?.otp_blob_id}
             {@const ttl = ttlOf(signals?.otp_expires_at)}
             <div class="otp-line">
@@ -1140,12 +1266,14 @@
               {#if signals?.otp_masked_hint}<span class="hint">{signals?.otp_masked_hint}</span>{/if}
               <span class="mono ttl">{ttl}s</span>
               <button class="cp gold" onclick={() => void copySignalOtp()}>{t("mail_otp_copy")}</button>
+              <button class="cp" onclick={() => continueInRegisterFor(selectedItem)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
             </div>
           {:else if selectedItem.otp_active && selectedItem.message.verification_code_ref}
             <div class="otp-line">
               <span class="f-mono otp-mask">••••••</span>
               {#if selectedItem.otp_masked_hint}<span class="hint">{selectedItem.otp_masked_hint}</span>{/if}
               <button class="cp gold" onclick={() => void copyRowOtp(selectedItem)}>{t("mail_otp_copy")}</button>
+              <button class="cp" onclick={() => continueInRegisterFor(selectedItem)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
             </div>
           {/if}
           {#if signals?.confirm_links_redacted?.length}
@@ -1183,6 +1311,7 @@
               >{t("mail_to_staging")}</button>
             </div>
           {/if}
+          {/if}
         </div>
 
         <div class="sandbox-wrap">
@@ -1199,11 +1328,25 @@
                   <button class="cp" disabled={true} aria-disabled="true">
                     {appState.lang === "zh" ? "仅本次经该邮箱代理加载图片" : "Load images via this proxy once"}
                   </button>
-                  <span class="warn-t">{appState.lang === "zh" ? "代理未开启受信出口拦截私网，拒绝拉取远图" : "Proxy egress not enforced; image fetch blocked"}</span>
+                  <span class="warn-t">
+                    <span>{appState.lang === "zh" ? "代理未开启受信出口拦截私网，拒绝拉取远图" : "Proxy egress not enforced; image fetch blocked"}</span>
+                    {#if selectedBoundProxyId}
+                      <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? "")}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
+                    {/if}
+                    {#if navigationStore.returnStack.length > 0}
+                      <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
+                    {/if}
+                  </span>
                 {/if}
               {:else}
                 {#if trustedProxyOptions.length === 0}
-                  <span class="warn-t">{appState.lang === "zh" ? "无可用受信出口代理，请先到设置开启" : "No trusted-egress proxy; enable one in Settings"}</span>
+                  <span class="warn-t">
+                    <span>{appState.lang === "zh" ? "无可用受信出口代理，请先到设置开启" : "No trusted-egress proxy; enable one in Settings"}</span>
+                    <button class="cp" onclick={() => goConfigureProxy(remoteProxyPick || proxyEntities[0]?.id || "")}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
+                    {#if navigationStore.returnStack.length > 0}
+                      <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
+                    {/if}
+                  </span>
                 {:else}
                   <select class="f-in" bind:value={remoteProxyPick} aria-label="proxy">
                     <option value="">—</option>
@@ -1218,7 +1361,15 @@
               {/if}
             </div>
             {#if remoteError}
-              <div class="warn-t" role="alert">{remoteError}</div>
+              <div class="warn-t" role="alert">
+                <span>{remoteError}</span>
+                {#if selectedBoundProxyId || remoteProxyPick}
+                  <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? remoteProxyPick)}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
+                {/if}
+                {#if navigationStore.returnStack.length > 0}
+                  <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
+                {/if}
+              </div>
             {/if}
           {/if}
           {#key remoteImageGen}
@@ -1432,7 +1583,14 @@
             {#if !drawerProxy.trim()}
               <div class="warn-t">{t("mail_proxy_required")}</div>
             {:else if cfEgress !== true}
-              <div class="warn-t" role="alert">{appState.lang === "zh" ? "所选代理未启用受信出口拦截私网，保存将被拒绝，请先到设置检查并开启" : "Selected proxy egress not enforced; save will be rejected"}</div>
+              {@const cfProxyId = drawerProxy.trim()}
+              <div class="warn-t" role="alert">
+                <span>{appState.lang === "zh" ? "所选代理未启用受信出口拦截私网，保存将被拒绝，请先到设置检查并开启" : "Selected proxy egress not enforced; save will be rejected"}</span>
+                <button class="cp" onclick={() => goConfigureProxy(cfProxyId)}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
+                {#if navigationStore.returnStack.length > 0}
+                  <button class="cp gold" onclick={() => { if (returnToOrigin()) void reloadChannels(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
+                {/if}
+              </div>
             {/if}
             <div class="f-lbl">Worker Endpoint URL</div>
             <input class="f-in" bind:value={drawerWorkerUrl} autocomplete="off" placeholder="https://..." />
@@ -1513,11 +1671,11 @@
     height: 40px; flex-shrink: 0; padding: 0 14px; border-bottom: 1px solid var(--l-1);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .mh-title { font-size: 12.5px; font-weight: 600; color: var(--t-1); }
-  .mh-count { font-size: 11.5px; color: var(--t-2); }
+  .mh-title { font-size: 12.5px; font-weight: 600; color: var(--t-1); font-family: var(--font-serif); }
+  .mh-count { font-size: 12px; color: var(--t-2); font-family: var(--font-mono); }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .mh-scroll { flex: 1; overflow-y: auto; padding: 8px 10px; min-height: 0; }
-  .mb-sec { font-size: 10px; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em; padding: 8px 8px 4px; text-transform: uppercase; }
+  .mb-sec { font-size: 12px; font-family: var(--font-serif); color: var(--t-4); letter-spacing: 0.08em; padding: 8px 8px 4px; text-transform: uppercase; }
   .agg {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     width: 100%; min-height: 32px; padding: 4px 8px; margin-bottom: 2px;
@@ -1526,7 +1684,7 @@
   }
   .agg:hover { background: var(--hov); color: var(--t-1); }
   .agg.on { background: var(--act); color: var(--gold); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
-  .agg .mono { font-size: 11.5px; color: var(--t-2); }
+  .agg .mono { font-size: 12px; color: var(--t-2); }
   .mb-row {
     display: flex; align-items: center; gap: 6px; width: 100%;
     min-height: 32px; padding: 4px 8px; background: transparent;
@@ -1536,13 +1694,13 @@
   .mb-row:hover { background: var(--hov); }
   .mb-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
   .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .mb-addr { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
-  .mb-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px 21px; font-size: 11px; color: var(--t-3); }
-  .mb-sub .f-mono { font-size: 10.5px; }
-  .warn-t { color: var(--warn); font-size: 11px; }
+  .mb-addr { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--font-serif); }
+  .mb-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px 21px; font-size: 12px; color: var(--t-3); font-family: var(--font-serif); }
+  .mb-sub .f-mono { font-size: 12px; font-family: var(--font-mono); }
+  .warn-t { color: var(--warn); font-size: 12px; }
   .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
-  .cand-dom { font-size: 11px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }
-  .mh-empty { padding: 10px 8px; font-size: 11.5px; color: var(--t-3); line-height: 1.5; }
+  .cand-dom { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }
+  .mh-empty { padding: 10px 8px; font-size: 12px; color: var(--t-3); line-height: 1.5; }
   .mh-empty.pad { padding: 22px 14px; }
   .mh-foot { flex-shrink: 0; padding: 8px 10px; border-top: 1px solid var(--l-1); }
   .mh-foot .btn { width: 100%; height: 24px; }
@@ -1552,7 +1710,7 @@
     padding: 0 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
   }
   .pills { display: flex; align-items: center; gap: 4px; }
-  .pills .cp { height: 24px; font-size: 11px; }
+  .pills .cp { height: 24px; font-size: 12px; }
   .pills .cp.gold { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .mail-search {
     flex: 1; height: 24px; min-width: 120px;
@@ -1568,10 +1726,10 @@
   .msg-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
   .msg-row:hover { background: var(--hov); }
   .row-main { flex: 1; min-width: 0; background: none; border: none; text-align: left; cursor: pointer; padding: 0; }
-  .row-subj { display: block; font-size: 12.5px; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .row-meta { display: block; font-size: 11px; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-subj { display: block; font-size: 12.5px; font-family: var(--font-serif); color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-meta { display: block; font-size: 12px; font-family: var(--font-mono); color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .otp-inline { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .otp-mask { letter-spacing: 0.14em; font-size: 13px; color: var(--t-1); }
+  .otp-mask { letter-spacing: 0.14em; font-size: 13px; font-family: var(--font-mono); color: var(--t-1); }
   .otp-inline .cp { height: 24px; }
   .row-tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .tag-g2 { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); flex-shrink: 0; }
@@ -1579,40 +1737,45 @@
     display: flex; align-items: center; gap: 8px; width: 100%;
     min-height: 32px; padding: 4px 12px; margin-top: 4px;
     background: var(--bg-1); border: none; border-top: 1px solid var(--l-1); border-bottom: 1px solid var(--l-1);
-    color: var(--t-3); font-size: 11.5px; cursor: pointer;
+    color: var(--t-3); font-size: 12px; cursor: pointer;
   }
   .fold-bar:hover { color: var(--gold); }
-  .fold-state { margin-left: auto; font-size: 11px; color: var(--t-4); }
+  .fold-state { margin-left: auto; font-size: 12px; color: var(--t-4); }
 
-  .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px; border-bottom: 1px solid var(--l-1); }
+  .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; border-bottom: 1px solid var(--l-1); }
   .block-bar {
     display: flex; align-items: center; gap: 8px; min-height: 32px;
     padding: 6px 10px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0);
-    font-size: 11.5px; color: var(--t-2);
+    font-size: 12px; color: var(--t-2);
   }
-  .block-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; font-size: 11px; color: var(--t-3); }
-  .rules-card { border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0); padding: 8px 10px; margin-bottom: 10px; }
-  .rules-head { font-size: 11px; font-weight: 600; color: var(--gold); margin-bottom: 6px; line-height: 1.45; }
-  .otp-line { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 0; }
-  .otp-line .hint { font-size: 11px; color: var(--t-3); }
-  .otp-line .ttl { font-size: 11px; color: var(--t-2); }
+  .block-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; font-size: 12px; color: var(--t-3); }
+  .rules-card { border-bottom: 1px solid var(--l-1); background: transparent; padding: 8px 2px; margin-bottom: 10px; }
+  .rules-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+    background: transparent; border: none; cursor: pointer; padding: 0;
+    font-size: 12px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); margin-bottom: 6px; line-height: 1.45;
+  }
+  .rules-summary { font-size: 12px; font-family: var(--font-serif); color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .otp-line { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 0; flex-wrap: wrap; }
+  .otp-line .hint { font-size: 12px; color: var(--t-3); }
+  .otp-line .ttl { font-size: 12px; color: var(--t-2); font-family: var(--font-mono); }
   .sig-sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--l-1); }
-  .sig-lbl { font-size: 11px; color: var(--t-2); margin-bottom: 4px; }
+  .sig-lbl { font-size: 12px; color: var(--t-2); margin-bottom: 4px; font-family: var(--font-serif); }
   .link-row { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 2px 0; }
-  .link-t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--t-3); }
+  .link-t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--t-3); }
   .sandbox-wrap { border: 1px solid var(--l-1); border-radius: 2px; overflow: hidden; background: var(--bg-0); }
   .sandbox-wrap iframe { display: block; width: 100%; height: 320px; border: none; background: var(--bg-0); }
-  .plain-prev { padding: 8px 10px; font-size: 11.5px; color: var(--t-3); border-top: 1px solid var(--l-1); white-space: pre-wrap; word-break: break-word; }
+  .plain-prev { padding: 8px 10px; font-size: 12px; color: var(--t-3); border-top: 1px solid var(--l-1); white-space: pre-wrap; word-break: break-word; }
   .lookup { height: 190px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; }
   .lookup-head {
     height: 32px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; font-size: 11.5px; font-weight: 600; color: var(--t-2); border-bottom: 1px solid var(--l-1);
+    padding: 0 12px; font-size: 12px; font-weight: 600; color: var(--t-2); border-bottom: 1px solid var(--l-1);
   }
   .lookup-list { flex: 1; overflow-y: auto; padding: 4px 8px; min-height: 0; }
   .acc-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 4px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
   .acc-name { color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
 
-  .drawer-bg { position: fixed; inset: 0; z-index: 120; background: rgba(0, 0, 0, 0.45); display: flex; justify-content: flex-end; }
+  .drawer-bg { position: fixed; inset: 0; z-index: var(--z-drawer); background: var(--drawer-scrim); display: flex; justify-content: flex-end; }
   .drawer {
     width: 360px; max-width: 92vw; height: 100%; background: var(--bg-1);
     border-left: 1px solid var(--l-2); display: flex; flex-direction: column; min-height: 0;
@@ -1622,7 +1785,7 @@
     padding: 0 14px; border-bottom: 1px solid var(--l-1); font-size: 13px; color: var(--t-1);
   }
   .drawer-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; min-height: 0; }
-  .f-lbl { font-size: 11px; color: var(--t-2); margin: 10px 0 4px; }
+  .f-lbl { font-size: 12px; color: var(--t-2); margin: 10px 0 4px; }
   .f-in {
     width: 100%; height: 24px; background: var(--bg-in); border: 1px solid var(--l-2);
     color: var(--t-1); border-radius: 2px; padding: 2px 8px; font-size: 12px; outline: none;
@@ -1640,17 +1803,17 @@
   .proto:hover { border-color: var(--l-g); }
   .proto.on { border-color: var(--gold); background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
   .proto strong { font-size: 12px; color: var(--t-1); font-weight: 600; }
-  .proto .hint { font-size: 11px; color: var(--t-3); }
+  .proto .hint { font-size: 12px; color: var(--t-3); }
   .drawer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
   .drawer-actions .btn { height: 24px; }
   .reauth-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 4px 8px; border-bottom: 1px solid var(--l-1); }
   .reauth-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .remote-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; padding: 6px 8px; border-bottom: 1px solid var(--l-1); }
   .remote-bar .f-in { height: 24px; min-width: 140px; }
-  .auth-preview { font-size: 11px; color: var(--t-2); word-break: break-all; border-bottom: 1px solid var(--l-1); padding: 4px 0; line-height: 1.45; }
+  .auth-preview { font-size: 12px; color: var(--t-2); word-break: break-all; border-bottom: 1px solid var(--l-1); padding: 4px 0; line-height: 1.45; }
   .st-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
-  .st-label { font-size: 11.5px; color: var(--t-2); }
-  .st-toggle { border: 1px solid var(--l-1); background: transparent; color: var(--t-3); font-size: 11px; padding: 1px 8px; min-height: 24px; cursor: pointer; }
+  .st-label { font-size: 12px; color: var(--t-2); }
+  .st-toggle { border: 1px solid var(--l-1); background: transparent; color: var(--t-3); font-size: 12px; padding: 1px 8px; min-height: 24px; cursor: pointer; }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-  .st-hint { font-size: 11px; color: var(--t-4); line-height: 1.45; }
+  .st-hint { font-size: 12px; color: var(--t-4); line-height: 1.45; }
 </style>

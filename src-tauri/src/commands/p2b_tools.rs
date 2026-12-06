@@ -1,0 +1,786 @@
+//! Phase 2B 工具域命令：本地工具 / Ollama / 口令模板 / SSH / 扫盘 / 粉碎 / 粘贴。
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Phase 2A · 批 2：本地确定性引擎 / Ollama 探活 / 习惯公式与抗撞库
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_run_local_tool(
+    state: State<'_, VaultRuntime>,
+    request: LocalToolRequest,
+) -> Result<LocalToolResponse, IpcError> {
+    state.with_session(|session| local_engine::run_local_tool(session, &request))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_probe_ollama() -> Result<ProbeOllamaResponse, IpcError> {
+    tauri::async_runtime::spawn_blocking(ollama::probe_ollama)
+        .await
+        .map_err(join_error)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_run_console_command(
+    state: State<'_, VaultRuntime>,
+    request: ConsoleRunRequest,
+) -> Result<ConsoleRunResponse, IpcError> {
+    state.with_session(|session| local_engine::run_console_command(session, &request))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_password_patterns(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<PasswordPatternSummary>, IpcError> {
+    state.with_session(|session| {
+        password_pattern::list_password_patterns(&session.db).map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_password_pattern(
+    state: State<'_, VaultRuntime>,
+    request: UpsertPasswordPatternRequest,
+) -> Result<PasswordPatternSummary, IpcError> {
+    state.with_session(|session| {
+        password_pattern::upsert_password_pattern(&session.db, &session.cold, &request)
+            .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_generate_pattern_password(
+    state: State<'_, VaultRuntime>,
+    request: GeneratePatternPasswordRequest,
+) -> Result<GeneratePatternPasswordResponse, IpcError> {
+    state.with_session(|session| {
+        password_pattern::generate_pattern_password(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+            &request,
+        )
+        .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_check_password_collision(
+    state: State<'_, VaultRuntime>,
+    request: CheckPasswordCollisionRequest,
+) -> Result<CheckPasswordCollisionResponse, IpcError> {
+    state.with_session(|session| {
+        password_pattern::check_password_collision(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+            &request,
+        )
+        .map_err(Into::into)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_backfill_password_hmac(
+    state: State<'_, VaultRuntime>,
+) -> Result<BackfillPasswordHmacResponse, IpcError> {
+    state.with_session(|session| {
+        let mut response = password_pattern::backfill_password_hmac(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+        )?;
+        response.receipt = Some(build_mutation_receipt(
+            session,
+            vec![MutationDomain::Risk, MutationDomain::Overview],
+            Vec::new(),
+            None,
+        )?);
+        Ok(response)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2B · Batch 2：无盘 SSH / 白名单扫盘与粉碎 / 全局粘贴编译
+// ---------------------------------------------------------------------------
+
+fn batch2_id(prefix: &str) -> Result<String, IpcError> {
+    let bytes = crypto::random_bytes::<16>()
+        .map_err(|err| IpcError::storage(format!("安全随机数不可用: {err}")))?;
+    Ok(format!("{prefix}_{}", crypto::hex_encode(&bytes)))
+}
+
+pub(crate) fn persist_generated_ssh_key(
+    state: &VaultRuntime,
+    epoch: u64,
+    request: &GenerateSshKeyRequest,
+    generated: ssh_workshop::GeneratedSshKey,
+) -> Result<GenerateSshKeyResponse, IpcError> {
+    // 生成可能跨越锁屏：触碰 ColdStore / SQLCipher 前必须复核会话代次。
+    state.ensure_session_epoch(epoch)?;
+    let display_name = request.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 256 {
+        return Err(IpcError::invalid_argument(
+            "display_name 必须为 1..=256 个字符",
+        ));
+    }
+
+    state.with_session(|session| {
+        state.ensure_session_epoch(epoch)?;
+        let blob = session
+            .cold
+            .put(
+                generated.private_key_pem.as_slice(),
+                Some("application/x-openssh-private-key"),
+            )
+            .map_err(IpcError::storage)?;
+        let secret = SecretRef {
+            kind: SecretKind::PrivateKey,
+            cold_blob_id: blob.blob_id,
+            hint: Some(display_name.to_string()),
+        };
+
+        let entity = if request.create_entity {
+            let attributes = EntityAttributes::SshKey(SshKeyAttributes {
+                algorithm: generated.algorithm.clone(),
+                public_key: generated.public_key.clone(),
+                fingerprint: generated.fingerprint.clone(),
+                private_key_ref: Some(secret.clone()),
+                comment: request
+                    .comment
+                    .clone()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty()),
+                created_at: Some(crate::mail::parser::now_millis()),
+            });
+            let upsert = UpsertEntityRequest {
+                id: None,
+                display_name: display_name.to_string(),
+                region_code: request.region_code.clone(),
+                group_ids: request.group_ids.clone(),
+                status: None,
+                tags: Vec::new(),
+                attributes,
+                change_source: Some(ChangeSource::ManualEdit),
+                note: Some("Phase 2B 无盘 SSH 工坊生成".to_string()),
+            };
+            let entity = repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &upsert,
+                &session.pwd_hmac,
+            )?;
+            refresh_index(session)?;
+            Some(entity)
+        } else {
+            None
+        };
+
+        let (primary_entity_id, affected_entity_ids) = match entity.as_ref() {
+            Some(entity) => (Some(entity.id.clone()), vec![entity.id.clone()]),
+            None => (None, Vec::new()),
+        };
+        let receipt = Some(build_mutation_receipt(
+            session,
+            vec![
+                MutationDomain::Entities,
+                MutationDomain::Overview,
+                MutationDomain::Graph,
+                MutationDomain::Risk,
+            ],
+            affected_entity_ids,
+            primary_entity_id,
+        )?);
+        Ok(GenerateSshKeyResponse {
+            session_epoch: epoch,
+            algorithm: generated.algorithm.clone(),
+            public_key: generated.public_key,
+            fingerprint: generated.fingerprint,
+            private_key_ref: secret,
+            entity,
+            receipt,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_generate_ssh_key(
+    state: State<'_, VaultRuntime>,
+    request: GenerateSshKeyRequest,
+) -> Result<GenerateSshKeyResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止生成 SSH 密钥"));
+    }
+    let display_name = request.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 256 {
+        return Err(IpcError::invalid_argument(
+            "display_name 必须为 1..=256 个字符",
+        ));
+    }
+    let epoch = state.session_epoch();
+    let guard = state.acquire_ssh_keygen_guard()?;
+    let algorithm = request.algorithm.clone();
+    let comment = request.comment.clone();
+    let generated = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        ssh_workshop::generate_keypair(algorithm, comment.as_deref())
+    })
+    .await
+    .map_err(join_error)??;
+
+    persist_generated_ssh_key(state.inner(), epoch, &request, generated)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_ssh_sign(
+    state: State<'_, VaultRuntime>,
+    request: SshSignRequest,
+) -> Result<SshSignResponse, IpcError> {
+    state.with_session(|session| {
+        let detail = repo::get_entity(&session.db, &request.ssh_key_entity_id)?;
+        let EntityAttributes::SshKey(key) = &detail.entity.attributes else {
+            return Err(IpcError::validation_failed("目标实体不是 SSH 密钥"));
+        };
+        let secret = key
+            .private_key_ref
+            .as_ref()
+            .ok_or_else(|| IpcError::validation_failed("SSH 密钥实体缺少 private_key_ref"))?;
+        if secret.kind != SecretKind::PrivateKey {
+            return Err(IpcError::validation_failed(
+                "private_key_ref 类型必须是 private_key",
+            ));
+        }
+        let pem = Zeroizing::new(
+            session
+                .cold
+                .get(&secret.cold_blob_id)
+                .map_err(IpcError::storage)?,
+        );
+        let payload = ssh_workshop::decode_base64(&request.payload_base64)?;
+        let signature = ssh_workshop::sign_payload(&pem, &request.namespace, &payload)?;
+
+        repo::record_usage_event(
+            &session.db,
+            &RecordUsageEventRequest {
+                action: Some(UsageAction::SshSign),
+                kind: Some(UsageKind::SshSign),
+                target_entity_id: request.ssh_key_entity_id.clone(),
+                target_field: None,
+                platform_id: None,
+                group_id: detail.entity.group_ids.first().cloned(),
+                context: UsageContext::Vault,
+                occurred_at: None,
+                session_id: None,
+                detail: Some(format!(
+                    "SSHSIG namespace={}, payload_bytes={}",
+                    request.namespace,
+                    payload.len()
+                )),
+            },
+        )?;
+
+        Ok(SshSignResponse {
+            ssh_key_entity_id: request.ssh_key_entity_id.clone(),
+            algorithm: signature.algorithm,
+            fingerprint: signature.fingerprint,
+            signature_armored: signature.signature_armored,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_scan_whitelist_roots(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<ScanWhitelistRoot>, IpcError> {
+    state.with_session(|session| repo::list_scan_whitelist_roots(&session.db).map_err(Into::into))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_add_scan_whitelist_root(
+    state: State<'_, VaultRuntime>,
+    request: AddScanWhitelistRootRequest,
+) -> Result<ScanWhitelistRoot, IpcError> {
+    state.with_session(|session| {
+        let canonical = shred_scanner::validate_new_whitelist_root(&request.path)?;
+        let root = repo::add_scan_whitelist_root(
+            &session.db,
+            &canonical,
+            request.label.as_deref(),
+            crate::mail::parser::now_millis(),
+        )?;
+        Ok(root)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_remove_scan_whitelist_root(
+    state: State<'_, VaultRuntime>,
+    request: RemoveScanWhitelistRootRequest,
+) -> Result<RemoveScanWhitelistRootResponse, IpcError> {
+    state.with_session(|session| {
+        let removed = repo::remove_scan_whitelist_root(&session.db, &request.root_id)?;
+        if !removed {
+            return Err(IpcError::not_found("白名单根不存在"));
+        }
+        let receipt = Some(build_mutation_receipt(
+            session,
+            vec![MutationDomain::Staging],
+            Vec::new(),
+            None,
+        )?);
+        Ok(RemoveScanWhitelistRootResponse {
+            root_id: request.root_id,
+            removed,
+            receipt,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_scan_whitelist(
+    state: State<'_, VaultRuntime>,
+    request: ScanWhitelistRequest,
+) -> Result<ScanWhitelistResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止扫盘"));
+    }
+    let epoch = state.session_epoch();
+    let roots = state.with_session(|session| {
+        repo::list_scan_whitelist_roots(&session.db).map_err(IpcError::from)
+    })?;
+    let root_ids = request.root_ids;
+    let output =
+        tauri::async_runtime::spawn_blocking(move || shred_scanner::scan_roots(&roots, &root_ids))
+            .await
+            .map_err(join_error)??;
+    state.ensure_session_epoch(epoch)?;
+
+    state.with_session(|session| {
+        let now = crate::mail::parser::now_millis();
+        repo::mark_scan_whitelist_roots_scanned(&session.db, &output.scanned_root_ids, now)?;
+        let mut findings = Vec::with_capacity(output.findings.len());
+        for candidate in output.findings {
+            let already_staged = repo::is_file_already_staged(
+                &session.db,
+                &candidate.canonical_path,
+                &candidate.file_sha256,
+            )?;
+            let finding_seed = format!("{}|{}", candidate.canonical_path, candidate.file_sha256);
+            let finding_id = format!(
+                "find_{}",
+                &crypto::sha256_hex(finding_seed.as_bytes())[..16]
+            );
+            findings.push(ScanCredentialFinding {
+                finding_id,
+                whitelist_root_id: candidate.whitelist_root_id,
+                canonical_path: candidate.canonical_path,
+                relative_path: candidate.relative_path,
+                file_size: candidate.file_size,
+                file_sha256: candidate.file_sha256,
+                volume_serial: candidate.volume_serial,
+                file_index_hi: candidate.file_index_hi,
+                file_index_lo: candidate.file_index_lo,
+                kind: candidate.detected.kind,
+                suggested_entity_type: candidate.detected.suggested_entity_type,
+                suggested_display_name: candidate.detected.suggested_display_name,
+                masked_preview: candidate.detected.masked_preview,
+                key_names: candidate.detected.key_names,
+                already_staged: Some(already_staged),
+            });
+        }
+        Ok(ScanWhitelistResponse {
+            scanned_roots: output.scanned_roots,
+            scanned_files: output.scanned_files,
+            skipped_entries: output.skipped_entries,
+            findings,
+        })
+    })
+}
+
+fn build_staged_attributes(
+    detected: &shred_scanner::DetectedCredential,
+    raw: &[u8],
+    blob: &ColdBlobRef,
+    label: &str,
+    group_id: Option<&str>,
+) -> Result<(EntityType, EntityAttributes), IpcError> {
+    let secret = SecretRef {
+        kind: match detected.content {
+            shred_scanner::CredentialContent::OpenSshPrivateKey
+            | shred_scanner::CredentialContent::PemPrivateKey => SecretKind::PrivateKey,
+            shred_scanner::CredentialContent::StorageState => SecretKind::SessionState,
+            _ => SecretKind::ApiKey,
+        },
+        cold_blob_id: blob.blob_id.clone(),
+        hint: Some(label.to_string()),
+    };
+    match &detected.suggested_entity_type {
+        EntityType::SshKey => {
+            let (algorithm, public_key, fingerprint) = ssh_workshop::inspect_private_key(raw)
+                .map_err(|_| IpcError::validation_failed("扫描命中的 SSH 私钥已无法解析"))?;
+            Ok((
+                EntityType::SshKey,
+                EntityAttributes::SshKey(SshKeyAttributes {
+                    algorithm,
+                    public_key,
+                    fingerprint,
+                    private_key_ref: Some(secret),
+                    comment: None,
+                    created_at: None,
+                }),
+            ))
+        }
+        EntityType::BrowserContainer => Ok((
+            EntityType::BrowserContainer,
+            EntityAttributes::BrowserContainer(BrowserContainerAttributes {
+                label: label.to_string(),
+                container_kind: Some(ContainerKind::Other),
+                profile_hint: None,
+                fingerprint_hash: None,
+                group_id: group_id.map(str::to_string),
+                status: Some(ContainerStatus::Active),
+                session_state_ref: Some(secret),
+                cookie_ttl_summary: None,
+                notes: Some("Phase 2B 白名单扫盘导入的 Playwright storageState".to_string()),
+            }),
+        )),
+        _ => Ok((
+            EntityType::CloudAccount,
+            EntityAttributes::CloudAccount(CloudAccountAttributes {
+                console_url: "https://local.whitelist.scan".to_string(),
+                account_id: None,
+                tenancy_id: None,
+                root_credential_ref: None,
+                iam_credential_refs: Vec::new(),
+                mfa_recovery_refs: Vec::new(),
+                api_export_format: Some(match detected.content {
+                    shred_scanner::CredentialContent::Env => CloudApiExportFormat::Env,
+                    shred_scanner::CredentialContent::Json => CloudApiExportFormat::Json,
+                    _ => CloudApiExportFormat::Raw,
+                }),
+                api_export_ref: Some(blob.clone()),
+                servers: Vec::new(),
+                notes: Some("Phase 2B 白名单扫盘导入的凭据导出".to_string()),
+            }),
+        )),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_stage_scanned_files(
+    state: State<'_, VaultRuntime>,
+    request: StageScannedFilesRequest,
+) -> Result<StageScannedFilesResponse, IpcError> {
+    state.with_session(|session| {
+        if request.selections.is_empty() {
+            return Err(IpcError::invalid_argument("selections 不得为空"));
+        }
+        let mut items = Vec::with_capacity(request.selections.len());
+        let mut bindings = Vec::with_capacity(request.selections.len());
+        for selection in &request.selections {
+            let root = repo::get_scan_whitelist_root(&session.db, &selection.whitelist_root_id)?
+                .ok_or_else(|| IpcError::not_found("白名单根不存在"))?;
+            if !root.enabled {
+                return Err(IpcError::conflict("白名单根已停用，拒绝暂存文件"));
+            }
+            let target = shred_scanner::normalize_path_string(&selection.canonical_path)?;
+            let verified = shred_scanner::read_file_within_root(
+                &root.canonical_path,
+                &target,
+                shred_scanner::MAX_SCAN_FILE_BYTES,
+            )?;
+            let sha = crypto::sha256_hex(&verified.bytes);
+            if !sha.eq_ignore_ascii_case(selection.expected_file_sha256.trim()) {
+                return Err(IpcError::conflict(
+                    "文件内容 SHA-256 与扫描结果不一致，拒绝暂存",
+                ));
+            }
+            let blob = session
+                .cold
+                .put(&verified.bytes, Some("application/octet-stream"))
+                .map_err(IpcError::storage)?;
+            if blob.blob_id != sha {
+                return Err(IpcError::storage("冷块内容寻址 ID 与文件 SHA-256 不一致"));
+            }
+            let detected =
+                shred_scanner::detect_credential(std::path::Path::new(&target), &verified.bytes)
+                    .ok_or_else(|| IpcError::validation_failed("文件已不再是可识别的凭据格式"))?;
+            let label = selection
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| detected.suggested_display_name.clone());
+            let (entity_type, attributes) = build_staged_attributes(
+                &detected,
+                &verified.bytes,
+                &blob,
+                &label,
+                selection.group_id.as_deref(),
+            )?;
+            let item_id = batch2_id("item")?;
+            items.push(StagingEntityItem {
+                item_id: item_id.clone(),
+                action: StagingAction::Create,
+                target_entity_id: None,
+                expected_target_revision: None,
+                entity_type,
+                display_name: Some(label),
+                region_code: None,
+                group_ids: selection.group_id.clone().into_iter().collect(),
+                status: None,
+                tags: Vec::new(),
+                attributes: Some(attributes),
+                field_patches: Vec::new(),
+                cold_blob_refs: Vec::new(),
+            });
+            bindings.push((
+                item_id,
+                staging::ShredPendingBinding {
+                    whitelist_root_id: root.id,
+                    canonical_path: target,
+                    volume_serial: verified.volume_serial,
+                    file_index_hi: verified.file_index_hi,
+                    file_index_lo: verified.file_index_lo,
+                    file_sha256: sha,
+                    cold_blob_id: blob.blob_id,
+                },
+            ));
+        }
+
+        let proposal_request = CreateStagingProposalRequest {
+            source: StagingSource::Parser,
+            actor: crate::core::entities::Actor::Agent,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload {
+                entity_items: items,
+                edge_items: Vec::new(),
+                note: Some("Phase 2B 白名单扫盘暂存".to_string()),
+            },
+            diff_summary: None,
+        };
+        let staged_count = proposal_request.payload.entity_items.len() as u32;
+        let proposal = staging::create_staging_proposal_with_shred_bindings(
+            &session.db,
+            &session.cold,
+            &proposal_request,
+            &bindings,
+        )?;
+        let receipt = Some(build_mutation_receipt(
+            session,
+            vec![MutationDomain::Staging],
+            Vec::new(),
+            None,
+        )?);
+        Ok(StageScannedFilesResponse {
+            proposal,
+            staged_count,
+            receipt,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_shred_receipts(
+    state: State<'_, VaultRuntime>,
+    query: ListShredReceiptsQuery,
+) -> Result<Vec<ShredReceipt>, IpcError> {
+    list_shred_receipts_with_state(state.inner(), query)
+}
+
+pub(crate) fn list_shred_receipts_with_state(
+    state: &VaultRuntime,
+    query: ListShredReceiptsQuery,
+) -> Result<Vec<ShredReceipt>, IpcError> {
+    state.with_session(|session| {
+        repo::list_shred_receipts(&session.db, query.status).map_err(Into::into)
+    })
+}
+
+pub(crate) fn claim_shred_receipt_for_execution(
+    state: &VaultRuntime,
+    receipt_id: &str,
+) -> Result<(ShredReceipt, String, u64), IpcError> {
+    state.with_session_epoch(|session, epoch| {
+        let receipt = repo::get_shred_receipt(&session.db, receipt_id)?
+            .ok_or_else(|| IpcError::not_found("粉碎回执不存在"))?;
+        if receipt.status != ShredReceiptStatus::Ready {
+            return Err(IpcError::conflict("粉碎回执不是 ready 状态，禁止执行"));
+        }
+        if !repo::entity_exists_for_shred(&session.db, &receipt.entity_id)? {
+            return Err(IpcError::validation_failed(
+                "粉碎回执绑定的实体不存在，拒绝执行",
+            ));
+        }
+        if !repo::entity_has_active_secret_blob(
+            &session.db,
+            &receipt.entity_id,
+            &receipt.cold_blob_id,
+        )? {
+            return Err(IpcError::validation_failed(
+                "粉碎回执绑定的冷块已不是实体当前活跃凭据，拒绝执行",
+            ));
+        }
+        let bytes = session
+            .cold
+            .get(&receipt.cold_blob_id)
+            .map_err(IpcError::storage)?;
+        if crypto::sha256_hex(&bytes) != receipt.file_sha256 {
+            return Err(IpcError::validation_failed(
+                "冷块可恢复副本 SHA-256 与回执不一致，拒绝粉碎",
+            ));
+        }
+        let root = repo::get_scan_whitelist_root(&session.db, &receipt.whitelist_root_id)?
+            .ok_or_else(|| IpcError::not_found("粉碎回执绑定的白名单根不存在"))?;
+        let affected = repo::claim_shred_receipt(
+            &session.db,
+            &receipt.id,
+            &receipt.file_sha256,
+            crate::mail::parser::now_millis(),
+        )?;
+        if affected != 1 {
+            return Err(IpcError::conflict(
+                "粉碎回执已被并发任务领取或状态已变化，拒绝重放",
+            ));
+        }
+        Ok((receipt, root.canonical_path, epoch))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_execute_shred(
+    state: State<'_, VaultRuntime>,
+    request: ExecuteShredRequest,
+) -> Result<ExecuteShredResponse, IpcError> {
+    if !request.confirm_irreversible {
+        return Err(IpcError::invalid_argument(
+            "必须显式确认不可逆粉碎（confirm_irreversible=true）",
+        ));
+    }
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止粉碎"));
+    }
+    let receipt_id = request.receipt_id;
+    // 在持有会话锁领取回执时原子绑定会话代次，领取后任何锁屏/重解锁都会让终态写回失效。
+    let (receipt, root_path, epoch) = claim_shred_receipt_for_execution(&state, &receipt_id)?;
+
+    let disk_result = tauri::async_runtime::spawn_blocking(move || {
+        shred_scanner::execute_shred(&receipt, &root_path)
+    })
+    .await;
+    let outcome = match disk_result {
+        Ok(result) => result,
+        Err(err) => Err(join_error(err)),
+    };
+
+    finalize_shred_execution(state.inner(), &receipt_id, epoch, &outcome)
+}
+
+pub(crate) fn finalize_shred_execution(
+    state: &VaultRuntime,
+    receipt_id: &str,
+    epoch: u64,
+    outcome: &Result<(), IpcError>,
+) -> Result<ExecuteShredResponse, IpcError> {
+    state.with_session_epoch(|session, current_epoch| {
+        if current_epoch != epoch {
+            return Err(IpcError::crypto_locked(
+                "会话代次已变化（已锁定），已拒绝写回粉碎终态",
+            ));
+        }
+        let now = crate::mail::parser::now_millis();
+        let (status, error_message) = match outcome {
+            Ok(()) => (ShredReceiptStatus::Shredded, None),
+            Err(err) => (ShredReceiptStatus::ShredFailed, Some(err.message.clone())),
+        };
+        let receipt = repo::finish_shred_receipt(
+            &session.db,
+            receipt_id,
+            status,
+            error_message.as_deref(),
+            now,
+        )?;
+        let mutation_receipt = Some(build_mutation_receipt(
+            session,
+            if receipt.status == ShredReceiptStatus::Shredded {
+                vec![
+                    MutationDomain::ShredReceipts,
+                    MutationDomain::Entities,
+                    MutationDomain::Overview,
+                    MutationDomain::Graph,
+                ]
+            } else {
+                vec![MutationDomain::ShredReceipts]
+            },
+            vec![receipt.entity_id.clone()],
+            Some(receipt.entity_id.clone()),
+        )?);
+        Ok(ExecuteShredResponse {
+            receipt,
+            disclosure: shred_scanner::shred_disclosure(),
+            mutation_receipt,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_compile_paste(
+    state: State<'_, VaultRuntime>,
+    request: CompilePasteRequest,
+) -> Result<CompilePasteResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止编译粘贴凭据"));
+    }
+    let (outcome, bytes) = paste_compiler::compile_request(&request)?;
+    if outcome.format() == crate::ipc::PasteFormatKind::Unknown {
+        return Ok(outcome.to_response(state.session_epoch(), None, None));
+    }
+    let slot_id = batch2_id("paste")?;
+    let expires_at = state.put_paste_slot(
+        slot_id.clone(),
+        paste_compiler::format_key(outcome.format()).to_string(),
+        bytes.to_vec(),
+        crate::mail::parser::now_millis(),
+    )?;
+    Ok(outcome.to_response(state.session_epoch(), Some(slot_id), Some(expires_at)))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_commit_paste_slot(
+    state: State<'_, VaultRuntime>,
+    request: CommitPasteSlotRequest,
+) -> Result<CommitPasteSlotResponse, IpcError> {
+    commit_paste_slot_with_state(state.inner(), request)
+}
+
+pub(crate) fn commit_paste_slot_with_state(
+    state: &VaultRuntime,
+    request: CommitPasteSlotRequest,
+) -> Result<CommitPasteSlotResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止提交粘贴槽位"));
+    }
+    // 持有会话锁后再原子消费槽位并复核代次，锁序恒为 state -> paste_slots。
+    state.with_session_epoch(|session, session_epoch| {
+        let slot = state.take_paste_slot_for_epoch(
+            &request.slot_id,
+            crate::mail::parser::now_millis(),
+            session_epoch,
+        )?;
+        let response = paste_compiler::commit_slot_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            slot,
+            &request,
+            Some(&session.pwd_hmac),
+        )?;
+        if response.updated_entity.is_some() {
+            refresh_index(session)?;
+        }
+        Ok(response)
+    })
+}

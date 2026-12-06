@@ -23,6 +23,7 @@
     preflightScore,
     saveRegistrationDraft,
     commitRegistration,
+    upsertEdge,
     sealSecret,
     refreshOverview,
     refreshGraphProjection,
@@ -36,6 +37,7 @@
     clearConsoleInjection,
   } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
+  import { navigationStore, openTarget } from "../stores/navigationStore.svelte";
   import type { CheckPasswordCollisionResponse, ConsoleDiffItem, MailOtpBannerDto } from "../types";
   import type {
     Checklist,
@@ -157,27 +159,95 @@
 
   // P2B Batch 2 · 全局粘贴预填（单调 seq 守卫，防 $effect 自环）
   let lastPasteSeq = 0;
+  function matchEmailEntityId(addr: string | null | undefined): string {
+    const needle = (addr ?? "").trim().toLowerCase();
+    if (!needle) return "";
+    const pool = untrack(() => emails);
+    const exact = pool.find((e) => e.display_name.trim().toLowerCase() === needle);
+    if (exact) return exact.id;
+    const hit = pool.find(
+      (e) => e.display_name.toLowerCase().includes(needle) || needle.includes(e.display_name.toLowerCase()),
+    );
+    return hit?.id ?? "";
+  }
+  function applyPlatformWithPulse(next: string): void {
+    const cur = untrack(() => platform);
+    const value = next.trim().slice(0, 120);
+    if (!value || value === cur) return;
+    untrack(() => {
+      pulseKeys = { ...pulseKeys, platform: { old_value: cur, new_value: value } };
+    });
+    platform = value;
+    if (pulseTimer) clearTimeout(pulseTimer);
+    pulseTimer = setTimeout(() => {
+      pulseKeys = {};
+      pulseTimer = null;
+    }, 1500);
+  }
+  function applyEmailMatch(addr: string | null | undefined, source: string): void {
+    const id = matchEmailEntityId(addr);
+    if (!id) return;
+    const cur = untrack(() => slots.email);
+    if (cur === id) return;
+    untrack(() => {
+      pulseKeys = { ...pulseKeys, email: { old_value: cur || "—", new_value: addr?.trim() ?? id } };
+    });
+    slots.email = id;
+    checked.email = true;
+    tempMarks.email = false;
+    if (pulseTimer) clearTimeout(pulseTimer);
+    pulseTimer = setTimeout(() => {
+      pulseKeys = {};
+      pulseTimer = null;
+    }, 1500);
+    void source;
+  }
   $effect(() => {
     const pre = vaultStore.pastePrefill;
     if (!pre || pre.seq === lastPasteSeq) return;
     lastPasteSeq = pre.seq;
-    const cur = untrack(() => platform);
     const nextPlatform = (pre.targetPlatformName?.trim() || pre.host?.trim() || pre.account?.trim() || "").slice(0, 120);
-    if (nextPlatform && nextPlatform !== cur) {
-      untrack(() => {
-        pulseKeys = { ...pulseKeys, platform: { old_value: cur, new_value: nextPlatform } };
-      });
-      platform = nextPlatform;
-      if (pulseTimer) clearTimeout(pulseTimer);
-      pulseTimer = setTimeout(() => {
-        pulseKeys = {};
-        pulseTimer = null;
-      }, 1500);
+    if (nextPlatform) applyPlatformWithPulse(nextPlatform);
+    const hint = vaultStore.pasteCompileResult?.prefill;
+    if (hint) {
+      prefillMeta = {
+        host: hint.host ?? hint.domain,
+        port: hint.port,
+        username: hint.username,
+        account: hint.account_identifier ?? hint.email_address,
+        domain: hint.domain,
+        loginUrl: hint.login_url,
+        otpHint: hint.otp_hint,
+        serviceType: hint.service_type,
+      };
+      applyPlatformWithPulse(hint.platform_name ?? "");
+      applyEmailMatch(hint.email_address ?? hint.account_identifier, "paste");
+    } else {
+      prefillMeta = null;
     }
+  });
+  // 跨页交接：邮箱 OTP 一键到注册台（按 seq 单调防自环）
+  $effect(() => {
+    const h = navigationStore.registerHandoff;
+    if (!h || h.seq === lastHandoffSeq) return;
+    lastHandoffSeq = h.seq;
+    const nextPlatform = (h.targetPlatformName?.trim() || h.host?.trim() || h.domain?.trim() || "").slice(0, 120);
+    if (nextPlatform) applyPlatformWithPulse(nextPlatform);
+    if (h.email) applyEmailMatch(h.email, "handoff");
+    handoffMeta = {
+      host: h.host,
+      domain: h.domain,
+      loginUrl: h.loginUrl,
+      account: h.account,
+      serviceType: h.serviceType,
+    };
   });
 
   function clearPasteSummary(): void {
     vaultStore.pastePrefill = null;
+    prefillMeta = null;
+    handoffMeta = null;
+    pasteExpanded = false;
     clearPasteCompile();
   }
 
@@ -254,10 +324,35 @@
   }
   const emails = $derived(byType("email"));
   const phones = $derived(byType("phone"));
+  const containers = $derived(byType("browser_container"));
   const proxies = $derived(byType("proxy_node"));
   const identities = $derived(byType("identity"));
   const cards = $derived(byType("card"));
   const addresses = $derived(byType("address"));
+
+  // 03 出口槽：隔离浏览器容器与独立出口代理节点拆清
+  let containerId = $state("");
+  let committedEntityId: string | null = $state(null);
+  let pasteExpanded = $state(false);
+  let lastHandoffSeq = 0;
+  let handoffMeta = $state<{
+    host?: string;
+    domain?: string;
+    loginUrl?: string;
+    account?: string;
+    serviceType?: string;
+    otpHint?: string;
+  } | null>(null);
+  let prefillMeta = $state<{
+    host?: string;
+    port?: number;
+    username?: string;
+    account?: string;
+    domain?: string;
+    loginUrl?: string;
+    otpHint?: string;
+    serviceType?: string;
+  } | null>(null);
 
   function labelOf(id: string): string {
     const found = entities.find((e) => e.id === id)?.display_name;
@@ -280,6 +375,7 @@
   $effect(() => {
     if (!slots.email && emails[0]) slots.email = emails[0].id;
     if (!slots.phone && phones[0]) slots.phone = phones[0].id;
+    if (!containerId && containers[0]) containerId = containers[0].id;
     if (!slots.proxy && proxies[0]) slots.proxy = proxies[0].id;
     if (!slots.id && identities[0]) slots.id = identities[0].id;
     if (!slots.card && cards[0]) slots.card = cards[0].id;
@@ -306,8 +402,11 @@
     if (!hasTauriRuntime()) return;
     const ids = SLOT_KINDS
       .filter((kind) => checked[kind] && !tempMarks[kind])
-      .map((kind) => slots[kind])
+      .map((kind) => (kind === "proxy" ? containerId : slots[kind]))
       .filter((id): id is string => Boolean(id));
+    if (checked.proxy && !tempMarks.proxy && slots.proxy && !ids.includes(slots.proxy)) {
+      ids.push(slots.proxy);
+    }
     try {
       await preflightScore({
         target_platform_name: platform,
@@ -499,7 +598,7 @@
 
   // 槽位切换消抖 120ms：避免快速切换反复重建 RiskWorld / 刷 IPC
   $effect(() => {
-    void slots.email; void slots.phone; void slots.proxy;
+    void slots.email; void slots.phone; void slots.proxy; void containerId;
     void slots.id; void slots.card; void slots.addr;
     void checked.email; void checked.phone; void checked.proxy;
     void checked.id; void checked.card; void checked.addr;
@@ -807,7 +906,7 @@
     return preflight?.candidates?.find((candidate) => candidate.entity_id === id);
   }
   function slotRisk(kind: SlotKind): { score: number; tier: RiskSeverityTier; linked: number; conflict: boolean; reasons: string[] } {
-    const id = slots[kind];
+    const id = kind === "proxy" ? containerId : slots[kind];
     const candidate = candidateOf(id);
     if (candidate) {
       return {
@@ -820,6 +919,20 @@
     }
     const score = riskOf(id);
     return { score, tier: scoreTier(score), linked: linkedOf(id), conflict: false, reasons: [] };
+  }
+  function proxyNodeRisk(): { score: number; tier: RiskSeverityTier; linked: number; conflict: boolean; reasons: string[] } {
+    const candidate = candidateOf(slots.proxy);
+    if (candidate) {
+      return {
+        score: candidate.score,
+        tier: candidate.tier,
+        linked: candidate.linked_count,
+        conflict: candidate.cross_group_conflict,
+        reasons: candidate.reasons ?? [],
+      };
+    }
+    const score = riskOf(slots.proxy);
+    return { score, tier: scoreTier(score), linked: linkedOf(slots.proxy), conflict: false, reasons: [] };
   }
 
   // ---- 预设切换（写 checked；读侧由 isFullPreset / isBasicPreset 派生回显） ----
@@ -839,17 +952,25 @@
     await refreshRisk();
     if (next === "rule") {
       const cands = vaultStore.preflight?.candidates ?? [];
-      for (const kind of SLOT_KINDS) {
-        if (!checked[kind] || tempMarks[kind]) continue;
-        const pool = slotList(kind);
-        if (pool.length === 0) continue;
+      const pickBest = (pool: EntitySummary[], current: string): string => {
         let best: { id: string; score: number } | null = null;
         for (const item of pool) {
           const c = cands.find((x) => x.entity_id === item.id);
           const s = c ? c.score : riskOf(item.id);
           if (!best || s < best.score) best = { id: item.id, score: s };
         }
-        if (best && slots[kind] !== best.id) slots[kind] = best.id;
+        return best && best.id !== current ? best.id : current;
+      };
+      for (const kind of SLOT_KINDS) {
+        if (!checked[kind] || tempMarks[kind]) continue;
+        if (kind === "proxy") {
+          containerId = pickBest(containers, containerId);
+          slots.proxy = pickBest(proxies, slots.proxy);
+          continue;
+        }
+        const pool = slotList(kind);
+        if (pool.length === 0) continue;
+        slots[kind] = pickBest(pool, slots[kind]);
       }
       showToast(appState.lang === "zh" ? "已按规则选出各槽最低风险候选" : "Lowest-risk candidates picked per slot");
     } else {
@@ -871,6 +992,11 @@
     if (tempMarks[kind]) {
       const draft = tempDrafts[kind];
       return `[${appState.lang === "zh" ? "临时" : "temp"}] ${masked(draft.label || draft.temp_id || "—")}`;
+    }
+    if (kind === "proxy") {
+      const c = containerId ? labelOf(containerId) : "—";
+      const p = slots.proxy ? labelOf(slots.proxy) : "—";
+      return `${masked(c)} + ${masked(p)}`;
     }
     return masked(labelOf(slots[kind]));
   }
@@ -942,6 +1068,13 @@
   function buildChecklist(): Checklist {
     const slot = (kind: SlotKind): ChecklistSlot => {
       const isTemp = checked[kind] && tempMarks[kind];
+      if (kind === "proxy") {
+        return {
+          checked: checked[kind],
+          asset_id: checked[kind] && !isTemp && containerId ? containerId : undefined,
+          is_temporary: isTemp,
+        };
+      }
       return {
         checked: checked[kind],
         asset_id: checked[kind] && !isTemp && slots[kind] ? slots[kind] : undefined,
@@ -1085,13 +1218,26 @@
             : `Temp assets not persisted: ${missing.join(", ")}`,
         );
       }
-      await commitRegistration({
+      const res = await commitRegistration({
         draft_id: draft.id,
         promote_temp_asset_ids: tempIds,
         archive_remaining_temp_assets: archiveTemp,
         group_id: regGroup || undefined,
         note: `${source} / ${authMode} / ${pwdMode}`,
       });
+      committedEntityId = res.platform_entity?.id ?? null;
+      if (committedEntityId && checked.proxy && !tempMarks.proxy && slots.proxy) {
+        try {
+          await upsertEdge({
+            from_entity_id: committedEntityId,
+            to_entity_id: slots.proxy,
+            relation: "uses",
+            group_id: regGroup || undefined,
+          });
+        } catch {
+          /* 代理使用边持久化失败不阻塞入库主流程 */
+        }
+      }
       showToast(`${platform} → ${appState.lang === "zh" ? "已入库" : "Committed"}`);
       await listEntities({}).catch(() => {});
       await refreshOverview().catch(() => {});
@@ -1154,12 +1300,26 @@
               </span>
             {/if}
             {#if !tempMarks[kind]}
-              {#if cur}
-                <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
-              {/if}
-              <span class={tierTag(info.tier)} title={info.reasons.join(" · ")}>{info.tier} · {info.score}</span>
-              {#if info.conflict}
-                <span class="tag-r" title={info.reasons.join(" · ")}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+              {#if kind === "proxy"}
+                {@const nodeInfo = proxyNodeRisk()}
+                {#if containerId}
+                  <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
+                {/if}
+                <span class={tierTag(info.tier)} title={`BrowserContainer · ${info.reasons.join(" · ")}`}>{info.tier} · {info.score}</span>
+                {#if slots.proxy}
+                  <span class={tierTag(nodeInfo.tier)} title={`proxy_node · ${nodeInfo.reasons.join(" · ")}`}>uses · {nodeInfo.tier} · {nodeInfo.score}</span>
+                {/if}
+                {#if info.conflict || nodeInfo.conflict}
+                  <span class="tag-r" title={(info.reasons.join(" · ") + " " + nodeInfo.reasons.join(" · ")).trim()}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+                {/if}
+              {:else}
+                {#if cur}
+                  <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
+                {/if}
+                <span class={tierTag(info.tier)} title={info.reasons.join(" · ")}>{info.tier} · {info.score}</span>
+                {#if info.conflict}
+                  <span class="tag-r" title={info.reasons.join(" · ")}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+                {/if}
               {/if}
             {/if}
             <span style="flex:1;"></span>
@@ -1169,6 +1329,10 @@
             </label>
             {#if tempMarks[kind]}
               <span class="temp-id f-mono" title={tempDrafts[kind].temp_id}>{tempDrafts[kind].temp_id || "—"}</span>
+            {:else if kind === "proxy"}
+              <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }} title={containerId ? `BrowserContainer: ${labelOf(containerId)}` : ""}>
+                {masked(containerId ? labelOf(containerId) : "—")} + {masked(slots.proxy ? labelOf(slots.proxy) : "—")}
+              </button>
             {:else}
               <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
                 {masked(labelOf(cur))}
@@ -1189,25 +1353,73 @@
               <div class="cand-why c-warn">{appState.lang === "zh" ? "勾选左侧方块后临时资产才随草稿提交" : "Check the slot to persist this temp asset"}</div>
             {/if}
           {:else if expandedSlot === kind}
-            <div class="blk-pills">
-              {#each list as item (item.id)}
-                {@const cand = candidateOf(item.id)}
-                <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
-                  onclick={() => { slots[kind] = item.id; expandedSlot = null; source = "manual"; }}>
-                  <span>{masked(item.display_name)}</span>
-                  <span class="f-mono" style="color:var(--t-4);font-size:11.5px;line-height:1.45;">
-                    {#if cand}
-                      {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
-                    {:else}
-                      {item.entity_type} · {item.risk_weight_max}
-                    {/if}
-                  </span>
-                </button>
-              {/each}
-              {#if list.length === 0}
-                <span class="c-warn">{appState.lang === "zh" ? "暂无该类资产" : "No assets of this kind"}</span>
-              {/if}
-            </div>
+            {#if kind === "proxy"}
+              {@const nodeInfo = proxyNodeRisk()}
+              <div class="proxy-split" role="group" aria-label="BrowserContainer">
+                <span class="proxy-lbl">BrowserContainer</span>
+                <div class="blk-pills">
+                  {#each containers as item (item.id)}
+                    {@const cand = candidateOf(item.id)}
+                    <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
+                      onclick={() => { containerId = item.id; expandedSlot = null; source = "manual"; }}>
+                      <span>{masked(item.display_name)}</span>
+                      <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
+                        {#if cand}
+                          {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
+                        {:else}
+                          {item.entity_type} · {item.risk_weight_max}
+                        {/if}
+                      </span>
+                    </button>
+                  {/each}
+                  {#if containers.length === 0}
+                    <span class="c-warn">{appState.lang === "zh" ? "暂无隔离浏览器容器" : "No browser containers"}</span>
+                  {/if}
+                </div>
+              </div>
+              <div class="proxy-split" role="group" aria-label="proxy_node">
+                <span class="proxy-lbl">proxy_node · {nodeInfo.tier} · {nodeInfo.score}</span>
+                <div class="blk-pills">
+                  {#each proxies as item (item.id)}
+                    {@const cand = candidateOf(item.id)}
+                    <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
+                      onclick={() => { slots.proxy = item.id; expandedSlot = null; source = "manual"; }}>
+                      <span>{masked(item.display_name)}</span>
+                      <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
+                        {#if cand}
+                          {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
+                        {:else}
+                          {item.entity_type} · {item.risk_weight_max}
+                        {/if}
+                      </span>
+                    </button>
+                  {/each}
+                  {#if proxies.length === 0}
+                    <span class="c-warn">{appState.lang === "zh" ? "暂无出口代理节点" : "No proxy nodes"}</span>
+                  {/if}
+                </div>
+              </div>
+            {:else}
+              <div class="blk-pills">
+                {#each list as item (item.id)}
+                  {@const cand = candidateOf(item.id)}
+                  <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
+                    onclick={() => { slots[kind] = item.id; expandedSlot = null; source = "manual"; }}>
+                    <span>{masked(item.display_name)}</span>
+                    <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
+                      {#if cand}
+                        {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
+                      {:else}
+                        {item.entity_type} · {item.risk_weight_max}
+                      {/if}
+                    </span>
+                  </button>
+                {/each}
+                {#if list.length === 0}
+                  <span class="c-warn">{appState.lang === "zh" ? "暂无该类资产" : "No assets of this kind"}</span>
+                {/if}
+              </div>
+            {/if}
           {/if}
         </div>
       {/each}
@@ -1216,7 +1428,7 @@
       <div class="ip-meter" aria-label="IP 健康体检结果">
         <div class="blk-head">
           <b>{appState.lang === "zh" ? "IP 快照体检" : "IP snapshots"}</b>
-          <span class="f-mono" style="font-size:11.5px;line-height:1.45;color:var(--t-4);">{ipSnaps.length}</span>
+          <span class="f-mono" style="font-size:12px;line-height:1.45;color:var(--t-4);">{ipSnaps.length}</span>
         </div>
         {#each ipSnaps.slice(0, 3) as snap (snap.id)}
           <div class="ip-row">
@@ -1239,30 +1451,88 @@
 
     <!-- 右翼：预填清单 + 确认 -->
     <section class="sheet-pane">
-      {#if vaultStore.pastePrefill}
+      {#if vaultStore.pastePrefill || handoffMeta || prefillMeta || (slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow) || committedEntityId || commitError}
         {@const pre = vaultStore.pastePrefill}
-        {@const ttl = pre.cookieTtl}
+        {@const ttl = pre?.cookieTtl}
         {@const expiringSoon = ttl && typeof ttl.soonest_expires_at_secs === "number" ? ttl.soonest_expires_at_secs * 1000 - Date.now() < 7 * 86400000 : false}
         {@const ttlBad = ttl ? ttl.expired_count > 0 || expiringSoon : false}
-        <div class="paste-strip" role="status">
-          <div class="paste-strip-head">
-            <span class="tag tag-g f-mono">{pre.format}</span>
-            <span class="paste-strip-summary">{pre.summary}</span>
-            <button class="btn btn-xs" onclick={clearPasteSummary}>{appState.lang === "zh" ? "清除粘贴摘要" : "Clear paste summary"}</button>
-          </div>
-          <div class="paste-strip-fields f-mono">
-            {#each pre.fields as f (f.key)}
-              <span class="paste-field">{f.key}: {f.masked_value}</span>
-            {/each}
-          </div>
-          {#if ttl}
-            <div class="pwd-alert" class:ttl-warn={ttlBad} role="alert">
-              <span class="f-mono">
-                {appState.lang === "zh" ? "Cookie TTL" : "Cookie TTL"} · total {ttl.total_cookies} · valid {ttl.valid_persistent_count} · session {ttl.session_only_count} · expired {ttl.expired_count} · soonest {formatTtlSecs(ttl.soonest_expires_at_secs)}
-              </span>
-              {#if ttl.domains.length > 0}
-                <span class="f-mono paste-domains">{ttl.domains.join(", ")}</span>
+        {@const hasOtp = Boolean(slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow)}
+        {@const otpTtl = hasOtp && passiveOtp ? Math.max(0, Math.ceil((passiveOtp.expires_at - otpNow) / 1000)) : 0}
+        <div class="status-strip" role="status">
+          <button class="status-main" onclick={() => { pasteExpanded = !pasteExpanded; }} aria-expanded={pasteExpanded} title={pre?.summary ?? ""}>
+            <span class="tag tag-g f-mono">{pre?.format ?? (handoffMeta ? "handoff" : "ready")}</span>
+            <span class="status-summary">{pre?.summary ?? (handoffMeta ? `${handoffMeta.host ?? handoffMeta.domain ?? handoffMeta.account ?? ""}` : (appState.lang === "zh" ? "就绪·无粘贴摘要" : "Ready · no paste"))}</span>
+            {#if hasOtp}
+              <span class="f-mono status-otp">OTP {otpTtl}s</span>
+            {/if}
+            {#if committedEntityId}
+              <span class="status-ok">{appState.lang === "zh" ? "已入库" : "Committed"}</span>
+            {/if}
+            {#if commitError}
+              <span class="c-err">{appState.lang === "zh" ? "提交被拒绝" : "Rejected"}</span>
+            {/if}
+            <span class="fold-state">{pasteExpanded ? (appState.lang === "zh" ? "收起" : "Fold") : (appState.lang === "zh" ? "展开" : "Expand")}</span>
+          </button>
+          {#if pasteExpanded}
+            <div class="status-detail">
+              {#if pre}
+                <div class="paste-strip-fields f-mono">
+                  {#each pre.fields as f (f.key)}
+                    <span class="paste-field">{f.key}: {f.masked_value}</span>
+                  {/each}
+                </div>
+                {#if ttl}
+                  <div class="pwd-alert" class:ttl-warn={ttlBad} role="alert">
+                    <span class="f-mono">
+                      {appState.lang === "zh" ? "Cookie TTL" : "Cookie TTL"} · total {ttl.total_cookies} · valid {ttl.valid_persistent_count} · session {ttl.session_only_count} · expired {ttl.expired_count} · soonest {formatTtlSecs(ttl.soonest_expires_at_secs)}
+                    </span>
+                    {#if ttl.domains.length > 0}
+                      <span class="f-mono paste-domains">{ttl.domains.join(", ")}</span>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
+              {#if prefillMeta && (prefillMeta.host || prefillMeta.port || prefillMeta.username || prefillMeta.account || prefillMeta.domain || prefillMeta.loginUrl || prefillMeta.otpHint)}
+                <div class="paste-strip-fields f-mono">
+                  {#if prefillMeta.host}<span class="paste-field">host: {prefillMeta.host}</span>{/if}
+                  {#if prefillMeta.port}<span class="paste-field">port: {prefillMeta.port}</span>{/if}
+                  {#if prefillMeta.username}<span class="paste-field">user: {prefillMeta.username}</span>{/if}
+                  {#if prefillMeta.account}<span class="paste-field">account: {prefillMeta.account}</span>{/if}
+                  {#if prefillMeta.domain}<span class="paste-field">domain: {prefillMeta.domain}</span>{/if}
+                  {#if prefillMeta.loginUrl}<span class="paste-field">login: {prefillMeta.loginUrl}</span>{/if}
+                  {#if prefillMeta.otpHint}<span class="paste-field">otp: {prefillMeta.otpHint}</span>{/if}
+                </div>
+              {/if}
+              {#if handoffMeta && (handoffMeta.host || handoffMeta.domain || handoffMeta.loginUrl || handoffMeta.account)}
+                <div class="paste-strip-fields f-mono">
+                  {#if handoffMeta.host}<span class="paste-field">host: {handoffMeta.host}</span>{/if}
+                  {#if handoffMeta.domain}<span class="paste-field">domain: {handoffMeta.domain}</span>{/if}
+                  {#if handoffMeta.account}<span class="paste-field">account: {handoffMeta.account}</span>{/if}
+                  {#if handoffMeta.loginUrl}<span class="paste-field">login: {handoffMeta.loginUrl}</span>{/if}
+                </div>
+              {/if}
+              {#if hasOtp && passiveOtp}
+                <div class="status-row">
+                  <span class="f-mono" style="font-size:15px;letter-spacing:0.12em;">{passiveOtp.masked_code || "••••••"}</span>
+                  <span class="status-sub">({passiveOtp.from_address}) · <span class="f-mono">{otpTtl}s</span></span>
+                  <button class="cp" onclick={() => void copyPassiveOtp()}>{t("otp_copy_now")}</button>
+                </div>
+              {/if}
+              {#if committedEntityId}
+                <div class="status-row">
+                  <span class="status-ok">{appState.lang === "zh" ? "已入库" : "Committed"} · {committedEntityId.slice(0, 12)}</span>
+                  <button class="cp" onclick={() => openTarget({ view: "vault", entityId: committedEntityId })}>{appState.lang === "zh" ? "查看新资产" : "View asset"}</button>
+                  <button class="cp" onclick={() => openTarget({ view: "graph", entityId: committedEntityId })}>{appState.lang === "zh" ? "在图谱定位" : "Locate in graph"}</button>
+                </div>
+              {/if}
+              {#if commitError}
+                <div class="status-row">
+                  <span class="c-err">{commitError.join(" · ")}</span>
+                </div>
+              {/if}
+              <div class="status-row">
+                <button class="btn btn-xs" onclick={clearPasteSummary}>{appState.lang === "zh" ? "清除粘贴摘要" : "Clear paste summary"}</button>
+              </div>
             </div>
           {/if}
         </div>
@@ -1518,21 +1788,6 @@
         </label>
       </div>
 
-      {#if slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow}
-        {@const otpTtl = Math.max(0, Math.ceil((passiveOtp.expires_at - otpNow) / 1000))}
-        <div class="otp-hint" role="status" aria-live="polite">
-          <span class="f-mono" style="font-size:15px;letter-spacing:0.12em;">
-            {passiveOtp.masked_code || "••••••"}
-          </span>
-          <span style="color:var(--t-4);font-size:11px;margin-left:6px;">({passiveOtp.from_address}) · <span class="f-mono" style="font-variant-numeric:tabular-nums;">{otpTtl}s</span></span>
-          <span style="flex:1;"></span>
-          <button class="cp"
-            onclick={() => void copyPassiveOtp()}>
-            {t("otp_copy_now")}
-          </button>
-        </div>
-      {/if}
-
       <div class="cs-actions">
         {#if collisionBlocked || patternBlocked}
           <span class="c-err pwd-status-msg" style="flex:1;">
@@ -1618,21 +1873,21 @@
   background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
   color: var(--t-1); outline: none;
 }
-.plat-input:focus { border-color: var(--gold); }
+.plat-input:focus { border-color: var(--t-3); }
 .plat-input.invalid { border-color: var(--err); }
 .pwd-input {
   width: 220px; height: var(--h-cell);
-  padding: 0 8px; font-size: 11.5px; font-family: var(--font-mono);
+  padding: 0 8px; font-size: 12px; font-family: var(--font-mono);
   background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
   color: var(--t-1); outline: none;
 }
-.pwd-input:focus { border-color: var(--gold); }
+.pwd-input:focus { border-color: var(--t-3); }
 
 .field-err-pop {
   position: absolute; left: 92px; top: 37px; z-index: 8;
   padding: 3px 8px; background: var(--bg-1);
   border: 1px solid var(--err); border-left-width: 2px;
-  font-size: 11.5px; color: var(--err); white-space: nowrap;
+  font-size: 12px; color: var(--err); white-space: nowrap;
 }
 
 /* ---- 注册台主体布局 ---- */
@@ -1652,30 +1907,30 @@
 .sync-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 5px 10px; margin-bottom: 6px;
-  border-left: 2px solid var(--gold);
-  background: var(--bg-1); font-size: 11.5px; color: var(--t-3);
+  border-bottom: 1px solid var(--l-1);
+  background: transparent; font-size: 12px; color: var(--t-3);
 }
 
 /* 紧凑分段（源切换）：行高 24px，零抖动 */
 .seg-sm { padding: 1px; flex-shrink: 0; }
-.seg-sm .seg-b { padding: 1px 8px; font-size: 11.5px; line-height: 1.45; }
+.seg-sm .seg-b { padding: 1px 8px; font-size: 12px; line-height: 1.45; }
 
 /* 原子分段速拷行：32px 行内 24px 按钮，1px 暗金聚焦环 */
 .micro-row {
   display: flex; align-items: center; gap: 6px;
   height: var(--h-row); border-bottom: 1px solid var(--l-1);
-  font-size: 11.5px; overflow: hidden;
+  font-size: 12px; overflow: hidden;
 }
-.micro-k { font-size: 11.5px; line-height: 1.45; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; flex-shrink: 0; }
+.micro-k { font-size: 12px; line-height: 1.45; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; flex-shrink: 0; }
 .micro-cp {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   height: 24px; min-width: 52px; padding: 0 8px; flex-shrink: 0;
   border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
-  color: var(--t-3); font-size: 11.5px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+  color: var(--t-3); font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
   cursor: pointer; white-space: nowrap;
 }
-.micro-cp:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
-.micro-cp:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
+.micro-cp:hover { color: var(--t-1); border-color: var(--l-1); background: var(--hov); }
+.micro-cp:focus-visible { outline: 1px solid var(--t-3); outline-offset: -1px; }
 
 /* 资产块：永不隐藏；未勾选以实色底板 + 结构发丝线降权，绝不以透明度压低对比度 */
 .block {
@@ -1689,7 +1944,7 @@
 }
 .block.unchecked:hover {
   background: var(--hov);
-  box-shadow: inset 2px 0 0 var(--gold);
+  box-shadow: inset 2px 0 0 var(--l-1);
 }
 .block.unchecked .blk-title { color: var(--t-4); }
 
@@ -1712,13 +1967,13 @@
 .temp-editor { display: flex; gap: 6px; padding: 4px 0 2px 20px; }
 .temp-input {
   flex: 1; min-width: 0; height: var(--h-cell);
-  padding: 0 8px; font-size: 11.5px; font-family: var(--font-mono);
+  padding: 0 8px; font-size: 12px; font-family: var(--font-mono);
   background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
   color: var(--t-1); outline: none;
 }
-.temp-input:focus { border-color: var(--gold); }
-.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; }
-.cand-why { padding: 3px 0 1px 20px; font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.temp-input:focus { border-color: var(--t-3); }
+.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.cand-why { padding: 3px 0 1px 20px; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cand-why.err { color: var(--err); }
 
 /* 联N徽标 */
@@ -1726,10 +1981,10 @@
   display: inline-flex; align-items: center; gap: 3px;
   height: 20px; padding: 0 6px; border-radius: 2px;
   border: 1px solid var(--l-1); background: transparent;
-  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4);
   cursor: pointer;
 }
-.lin-badge:hover { border-color: var(--gold); color: var(--gold); }
+.lin-badge:hover { border-color: var(--l-1); color: var(--t-1); }
 .lin-badge.warn  { border-color: rgba(221,160,59,0.45); color: var(--warn); }
 .lin-badge.err   { border-color: rgba(212,91,91,0.45);  color: var(--err); }
 
@@ -1737,13 +1992,13 @@
 .ip-meter {
   margin-top: 6px; padding: 5px 9px; padding-left: 20px;
   background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
-  display: flex; gap: 14px; font-size: 11px; flex-wrap: wrap;
+  display: flex; gap: 14px; font-size: 12px; flex-wrap: wrap;
 }
 .c-ok   { color: var(--ok); }
 .c-warn { color: var(--warn); }
 .c-err  { color: var(--err); }
 
-.addr-locked { font-size: 11.5px; color: var(--t-3); padding-left: 20px; margin-top: 4px; }
+.addr-locked { font-size: 12px; color: var(--t-3); padding-left: 20px; margin-top: 4px; }
 
 /* ---- 右翼：预填注册单 ---- */
 .sheet-pane {
@@ -1757,32 +2012,32 @@
 .sheet-list { flex: 1; overflow-y: auto; }
 
 .sh-group {
-  font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em;
+  font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em;
   padding: 7px 2px 3px; border-bottom: 1px solid var(--l-1);
   display: flex; justify-content: space-between; align-items: center;
 }
 
 /* sh-row 已在 app.css 定义，此处仅补充 sh-acts */
 .sh-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
-.sh-acts .sh-select { width: 92px; flex: 0 0 auto; font-size: 11px; }
+.sh-acts .sh-select { width: 92px; flex: 0 0 auto; font-size: 12px; }
 
-/* OTP 被动条 */
+/* OTP 被动条（已并入统一状态沿，此处保留兼容不再单独渲染） */
 .otp-hint {
   margin-top: 6px; padding: 5px 10px;
-  border: 1px solid var(--l-g); background: var(--act);
+  border: 1px solid var(--l-1); background: transparent;
   border-radius: 2px; display: flex; align-items: center; justify-content: space-between;
-  font-size: 11.5px; flex-shrink: 0;
+  font-size: 12px; flex-shrink: 0;
 }
 
 /* 确认入库核对摘要（内联非弹窗） */
 .confirm-summary {
-  margin-top: 8px; border: 1px solid var(--l-g); border-radius: 2px;
+  margin-top: 8px; border: 1px solid var(--l-1); border-radius: 2px;
   background: var(--bg-0); flex-shrink: 0; overflow: hidden;
 }
 .cs-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 10px; font-size: 11px; font-weight: 600; color: var(--gold);
-  border-bottom: 1px solid var(--l-1); background: var(--act);
+  padding: 6px 10px; font-size: 12px; font-weight: 600; color: var(--t-1);
+  border-bottom: 1px solid var(--l-1); background: transparent;
   line-height: 1.45;
 }
 .cd { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
@@ -1790,9 +2045,9 @@
 .cs-row {
   display: grid; grid-template-columns: 60px 1fr; gap: 8px; align-items: center;
   padding: 4px 10px; border-bottom: 1px solid var(--l-1);
-  font-size: 11.5px; color: var(--t-2);
+  font-size: 12px; color: var(--t-2);
 }
-.cs-k { font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
+.cs-k { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
 .cs-actions {
   display: flex; justify-content: flex-end; gap: 6px;
   padding: 6px 10px; border-top: 1px solid var(--l-1);
@@ -1811,39 +2066,58 @@
 .pwd-status {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 4px 2px; border-bottom: 1px solid var(--l-1);
-  font-size: 11.5px; line-height: 1.45;
+  font-size: 12px; line-height: 1.45;
 }
 .pwd-status-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pwd-status-fix { color: var(--t-4); font-size: 11.5px; line-height: 1.45; }
+.pwd-status-fix { color: var(--t-4); font-size: 12px; line-height: 1.45; }
 .pwd-badge {
   display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
   border: 1px solid var(--l-1); border-radius: 2px;
-  color: var(--t-4); font-size: 11.5px; line-height: 1.45;
+  color: var(--t-4); font-size: 12px; line-height: 1.45;
   font-variant-numeric: tabular-nums; white-space: nowrap;
 }
 .pwd-alert {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding: 4px 8px; border-left: 2px solid var(--err); background: var(--bg-1);
-  font-size: 11.5px; line-height: 1.45;
+  font-size: 12px; line-height: 1.45;
 }
 .ttl-warn { border-left-color: var(--warn); }
 .paste-strip {
   display: flex; flex-direction: column; gap: 6px;
   padding: 8px; border-bottom: 1px solid var(--l-1);
-  background: var(--bg-1);
+  background: transparent;
 }
 .paste-strip-head { display: flex; align-items: center; gap: 8px; }
 .paste-strip-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--t-2); }
-.paste-strip-fields { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; line-height: 1.45; color: var(--t-3); }
+.paste-strip-fields { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 1.45; color: var(--t-3); }
 .paste-field { white-space: nowrap; }
 .paste-domains { word-break: break-all; }
+.status-strip {
+  display: flex; flex-direction: column;
+  border-bottom: 1px solid var(--l-1);
+  background: transparent;
+}
+.status-main {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; min-height: 32px; padding: 4px 2px;
+  background: transparent; border: none; cursor: pointer;
+  color: var(--t-2); font-size: 12px; text-align: left;
+}
+.status-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-2); }
+.status-otp { color: var(--t-2); }
+.status-ok { color: var(--t-2); }
+.status-sub { color: var(--t-3); font-size: 12px; }
+.status-detail { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 8px; }
+.status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.proxy-split { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 2px 20px; }
+.proxy-lbl { font-family: var(--font-mono); font-size: 12px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.08em; }
 .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 .block.diff-pulse, .sh-group.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 .diff-badge {
   display: inline-flex; align-items: center;
   font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-  font-size: 11px; line-height: 1.45; color: var(--gold);
-  border: 1px solid var(--l-g); border-radius: 2px;
+  font-size: 12px; line-height: 1.45; color: var(--t-2);
+  border: 1px solid var(--l-1); border-radius: 2px;
   padding: 1px 5px; white-space: nowrap;
   max-width: 150px; overflow: hidden; text-overflow: ellipsis;
 }

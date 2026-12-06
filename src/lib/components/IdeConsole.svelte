@@ -14,6 +14,8 @@
     vaultStore,
     listStagingProposals,
     resolveStagingProposal,
+    extractMutationReceipt,
+    applyMutationReceipt,
     listEntities,
     listIpSnapshots,
     listRegistrationDrafts,
@@ -27,6 +29,14 @@
     applyConsoleInjection,
     undoConsoleInjection,
   } from "../stores/vaultStore.svelte";
+  import {
+    startConsoleRun,
+    appendConsoleChunk,
+    finishConsoleRun,
+    setActiveConsoleRun,
+    clearConsoleStreamStore,
+  } from "../stores/consoleStreamStore.svelte";
+  import { openTarget } from "../stores/navigationStore.svelte";
   import type {
     ConsoleDegradeTier,
     ConsoleDiffItem,
@@ -153,6 +163,10 @@
     runSeq += 1;
     const seq = runSeq;
     const alive = () => seq === runSeq && !disposed;
+    const streamRunId = `cmd-${seq}`;
+    startConsoleRun(streamRunId, q);
+    setActiveConsoleRun(streamRunId);
+    appendConsoleChunk(streamRunId, { kind: "status", text: `intent:${q.slice(0, 80)}` });
     cmdInput = q;
     running = true;
     traceCollapsed = false;
@@ -208,6 +222,8 @@
         label: appState.lang === "zh" ? "指令台执行失败" : "Console run failed",
         detail: failure, ms: fmtMs(toolElapsed), state: "done",
       });
+      appendConsoleChunk(streamRunId, { kind: "stderr", text: failure || "no console response" });
+      finishConsoleRun(streamRunId, "failed", failure || "no console response");
       running = false;
       smState = "IDLE";
       showToast(failure || (appState.lang === "zh" ? "指令台无响应" : "No console response"));
@@ -274,6 +290,8 @@
       detail: t("tr_artifact"),
       ms: fmtMs(performance.now() - readyStart), state: "done",
     });
+    appendConsoleChunk(streamRunId, { kind: "stdout", text: `${res.action} · ${res.summary.slice(0, 160)}` });
+    finishConsoleRun(streamRunId, "completed", res.summary.slice(0, 200));
     running = false;
     schedule(() => { if (seq === runSeq) traceCollapsed = true; }, 2600);
   }
@@ -353,6 +371,8 @@
     runSeq += 1;
     toolSeq += 1;
     clearTimers();
+    clearConsoleStreamStore();
+    setActiveConsoleRun(null);
     cmdInput = "";
     trace = [];
     artifact = null;
@@ -365,6 +385,7 @@
     selectedEdgeItems = {};
     stagingError = null;
     stagingLoadingMore = false;
+    scannerApprovedIds = [];
     payloadOpen = false;
     lastToolCalls = 0;
     airgapPreview = "";
@@ -418,6 +439,10 @@
     toolSeq += 1;
     const seq = toolSeq;
     const alive = () => seq === toolSeq && !disposed;
+    const streamRunId = `tool-${id}-${seq}`;
+    startConsoleRun(streamRunId, `${id} ${toolArg.trim()}`.trim());
+    setActiveConsoleRun(streamRunId);
+    appendConsoleChunk(streamRunId, { kind: "status", text: `start ${id}` });
     const t0 = performance.now();
     const kind = TOOL_KIND[id] ?? "audit";
     const argument = toolArg.trim();
@@ -453,6 +478,13 @@
     if (!alive()) return;
     const latency = res ? fmtMs(res.latency_ms) : fmtMs(performance.now() - t0);
     toolResults = { ...toolResults, [id]: buildToolResult(kind, latency, failure, res, otp) };
+    if (failure) {
+      appendConsoleChunk(streamRunId, { kind: "stderr", text: failure });
+      finishConsoleRun(streamRunId, "failed", failure);
+    } else {
+      appendConsoleChunk(streamRunId, { kind: "stdout", text: res?.summary?.slice(0, 160) ?? "ok" });
+      finishConsoleRun(streamRunId, "completed", res?.summary?.slice(0, 200) ?? "ok");
+    }
     toolRunning = false;
   }
 
@@ -527,6 +559,20 @@
   let selectedEdgeItems = $state<Record<string, string[]>>({});
   let stagingError = $state<string | null>(null);
   let stagingLoadingMore = $state(false);
+  let scannerApprovedIds = $state<string[]>([]);
+
+  function isScannerApprovedTarget(
+    source: unknown,
+    receipt: { domains?: unknown } | null | undefined,
+  ): boolean {
+    if (source === "credential_scanner") return true;
+    const domains = receipt?.domains;
+    return Array.isArray(domains) && domains.includes("shred_receipts");
+  }
+
+  function markScannerApproved(id: string): void {
+    if (!scannerApprovedIds.includes(id)) scannerApprovedIds = [...scannerApprovedIds, id];
+  }
 
   /** 取真实 IpcError.message（禁止用笼统「失败」掩盖后端原因）。 */
   function errText(raw: unknown): string {
@@ -645,16 +691,27 @@
 
   async function approveProposal(id: string) {
     const p = proposals.find((x) => x.id === id);
+    const streamRunId = `mcp-${id}`;
+    startConsoleRun(streamRunId, `approve ${id}`);
+    setActiveConsoleRun(streamRunId);
+    appendConsoleChunk(streamRunId, { kind: "status", text: `approve start source=${p?.source ?? "unknown"}` });
     try {
-      await resolveStagingProposal({
+      const res = await resolveStagingProposal({
         proposal_id: id,
         action: "approve",
         expected_target_revision: p?.expected_target_revision,
       });
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
+      if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
+      finishConsoleRun(streamRunId, "completed", `approved ${id}`);
       clearSelection(id);
       showToast(t("mcp_approved"));
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
+      const msg = errText(raw);
+      appendConsoleChunk(streamRunId, { kind: "stderr", text: msg });
+      finishConsoleRun(streamRunId, "failed", msg);
       const code = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
       if (code === "conflict" || code === "version_conflict") {
         showToast(appState.lang === "zh" ? `版本过期冲突 · 请刷新后重试 · ${errText(raw)}` : `Version conflict · refresh and retry · ${errText(raw)}`);
@@ -672,6 +729,10 @@
       showToast(appState.lang === "zh" ? "请先勾选要批准的条目" : "Select at least one item to approve");
       return;
     }
+    const streamRunId = `mcp-${id}`;
+    startConsoleRun(streamRunId, `approve-partial ${id}`);
+    setActiveConsoleRun(streamRunId);
+    appendConsoleChunk(streamRunId, { kind: "status", text: `partial start entities=${entitySel.length} edges=${edgeSel.length}` });
     try {
       const sel = {
         entity_item_ids: entitySel.length > 0 ? [...entitySel] : undefined,
@@ -683,6 +744,10 @@
         selection: sel,
         expected_target_revision: p?.expected_target_revision,
       });
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
+      if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      appendConsoleChunk(streamRunId, { kind: "stdout", text: `partial ok remaining=${res.remaining_items}` });
+      finishConsoleRun(streamRunId, "completed", `partial ${id}`);
       // 依据后端残余 payload 重置勾选：已应用条目绝不保留。
       resetSelectionToRemaining(id, res);
       showToast(
@@ -692,6 +757,9 @@
       );
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
+      const msg = errText(raw);
+      appendConsoleChunk(streamRunId, { kind: "stderr", text: msg });
+      finishConsoleRun(streamRunId, "failed", msg);
       const code = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
       if (code === "conflict" || code === "version_conflict") {
         showToast(appState.lang === "zh" ? `版本过期冲突 · 请刷新后重试 · ${errText(raw)}` : `Version conflict · refresh and retry · ${errText(raw)}`);
@@ -703,16 +771,26 @@
   }
   async function rejectProposal(id: string) {
     const p = proposals.find((x) => x.id === id);
+    const streamRunId = `mcp-${id}`;
+    startConsoleRun(streamRunId, `reject ${id}`);
+    setActiveConsoleRun(streamRunId);
+    appendConsoleChunk(streamRunId, { kind: "status", text: `reject start source=${p?.source ?? "unknown"}` });
     try {
-      await resolveStagingProposal({
+      const res = await resolveStagingProposal({
         proposal_id: id,
         action: "reject",
         expected_target_revision: p?.expected_target_revision,
       });
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging"]).catch(() => undefined);
+      appendConsoleChunk(streamRunId, { kind: "stdout", text: `rejected remaining=${res.remaining_items}` });
+      finishConsoleRun(streamRunId, "completed", `rejected ${id}`);
       clearSelection(id);
       showToast(t("mcp_rejected"));
     } catch (raw) {
-      showToast(appState.lang === "zh" ? `拒绝失败 · ${errText(raw)}` : `Reject failed · ${errText(raw)}`);
+      const msg = errText(raw);
+      appendConsoleChunk(streamRunId, { kind: "stderr", text: msg });
+      finishConsoleRun(streamRunId, "failed", msg);
+      showToast(appState.lang === "zh" ? `拒绝失败 · ${msg}` : `Reject failed · ${msg}`);
     }
   }
   async function approveAll() {
@@ -725,17 +803,28 @@
     let failed = 0;
     let firstError = "";
     for (const p of pending) {
+      const streamRunId = `mcp-${p.id}`;
+      startConsoleRun(streamRunId, `approve ${p.id}`);
+      setActiveConsoleRun(streamRunId);
+      appendConsoleChunk(streamRunId, { kind: "status", text: `batch approve start source=${p.source}` });
       try {
-        await resolveStagingProposal({
+        const res = await resolveStagingProposal({
           proposal_id: p.id,
           action: "approve",
           expected_target_revision: p.expected_target_revision,
         });
+        await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
+        if (isScannerApprovedTarget(p.source, res.receipt)) markScannerApproved(p.id);
+        appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
+        finishConsoleRun(streamRunId, "completed", `approved ${p.id}`);
         ok += 1;
         clearSelection(p.id);
       } catch (raw) {
+        const msg = errText(raw);
+        appendConsoleChunk(streamRunId, { kind: "stderr", text: msg });
+        finishConsoleRun(streamRunId, "failed", msg);
         failed += 1;
-        if (!firstError) firstError = errText(raw);
+        if (!firstError) firstError = msg;
       }
     }
     await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
@@ -840,7 +929,10 @@
 
   // 锁屏防御：锁定瞬间作废在途序列并清空控制台全部运行时状态。
   $effect(() => {
-    if (appState.locked) cancelAll();
+    if (appState.locked) {
+      clearConsoleStreamStore();
+      cancelAll();
+    }
   });
 
   function switchTab(tab: Tab) {
@@ -1191,6 +1283,17 @@
             {/if}
             <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
           </div>
+          {#if scannerApprovedIds.length > 0}
+            <div class="scanner-direct">
+              {#each scannerApprovedIds as sid (sid)}
+                <span class="scanner-direct-tip f-mono">{appState.lang === "zh" ? "扫盘已批准" : "Scanner approved"} · {sid}</span>
+                <button
+                  class="btn btn-xs"
+                  onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "07" })}
+                >{appState.lang === "zh" ? "去设置执行粉碎" : "Open shred in Settings"}</button>
+              {/each}
+            </div>
+          {/if}
 
           {#if proposals.filter((x) => x.status === "pending").length === 0}
             <div class="mp-empty f-mono">{t("mcp_no_pending")} · {t("mcp_none_left")}</div>
@@ -1248,6 +1351,12 @@
                   <button class="btn btn-xs btn-gold" onclick={() => { void approveProposal(p.id); }}>{t("mcp_approve")}</button>
                   <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{appState.lang === "zh" ? "按勾选批准" : "Approve selected"}</button>
                   <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
+                  {#if scannerApprovedIds.includes(p.id)}
+                    <button
+                      class="btn btn-xs"
+                      onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "07" })}
+                    >{appState.lang === "zh" ? "去设置执行粉碎" : "Open shred in Settings"}</button>
+                  {/if}
                 </div>
               </article>
             {/each}
@@ -1285,9 +1394,9 @@
   }
   .ide-tabs { display: flex; align-items: center; gap: 16px; }
   .ide-bar-right { display: flex; align-items: center; gap: 10px; }
-  .ide-status { font-size: 9.5px; color: var(--t-4); letter-spacing: 0.08em; }
+  .ide-status { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; }
   .probe-badge {
-    font-size: 9px; line-height: 14px; color: var(--ok); letter-spacing: 0.03em;
+    font-size: 11.5px; line-height: 1.35; color: var(--ok); letter-spacing: 0.03em;
     border: 1px solid var(--l-1); padding: 0 4px; white-space: nowrap;
   }
   .probe-badge.off { color: var(--warn); }
@@ -1307,8 +1416,8 @@
     height: 1.5px; background: var(--gold);
   }
   .tab-key {
-    font-size: 8.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 0 3px; line-height: 12px; border-radius: 1px;
+    font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
+    padding: 0 3px; line-height: 1.35; border-radius: 1px;
   }
   .ide-tab.on .tab-key { color: var(--gold); border-color: var(--l-g); }
 
@@ -1340,13 +1449,13 @@
   }
   .qt-chip {
     border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
-    font-family: var(--font-serif); font-size: 10.5px; padding: 2px 7px;
+    font-family: var(--font-serif); font-size: 11.5px; padding: 2px 7px;
     border-radius: 2px; cursor: pointer; transition: all 0.13s;
   }
   .qt-chip:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
   .qt-clear {
     margin-left: auto; border: none; background: transparent; color: var(--t-4);
-    font-size: 10.5px; cursor: pointer; font-family: var(--font-serif);
+    font-size: 11.5px; cursor: pointer; font-family: var(--font-serif);
   }
   .qt-clear:hover { color: var(--t-2); }
 
@@ -1363,7 +1472,7 @@
   .prompt-in::placeholder { color: var(--t-4); }
   .prompt-run {
     border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-family: var(--font-serif); font-size: 10.5px; padding: 2px 8px;
+    font-family: var(--font-serif); font-size: 11.5px; padding: 2px 8px;
     border-radius: 2px; cursor: pointer; white-space: nowrap;
   }
   .prompt-run:disabled {
@@ -1371,7 +1480,7 @@
     cursor: default;
   }
   .sm-pill {
-    font-size: 8.5px; color: var(--t-4); border: 1px solid var(--l-1);
+    font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
     padding: 1px 5px; border-radius: 2px; letter-spacing: 0.04em;
     max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
@@ -1379,7 +1488,7 @@
 
   .trace-pane {
     flex: 1; min-height: 0; overflow-y: auto;
-    padding: 6px 12px; font-size: 10.5px;
+    padding: 6px 12px; font-size: 11.5px;
     display: flex; flex-direction: column; gap: 3px;
   }
   .tr-row {
@@ -1388,22 +1497,22 @@
     padding-left: 5px; min-height: 16px;
   }
   .tr-row.active { border-left-color: var(--gold); }
-  .tr-no { color: var(--t-4); font-size: 9.5px; width: 16px; flex-shrink: 0; }
-  .tr-code { color: var(--gold); font-size: 9px; letter-spacing: 0.06em; width: 52px; flex-shrink: 0; }
+  .tr-no { color: var(--t-4); font-size: 11.5px; width: 16px; flex-shrink: 0; }
+  .tr-code { color: var(--gold); font-size: 11.5px; letter-spacing: 0.06em; width: 52px; flex-shrink: 0; }
   .tr-detail { color: var(--t-2); }
-  .tr-sub { color: var(--t-4); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tr-ms { margin-left: auto; color: var(--t-4); font-size: 9px; flex-shrink: 0; }
+  .tr-sub { color: var(--t-4); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tr-ms { margin-left: auto; color: var(--t-4); font-size: 11.5px; flex-shrink: 0; }
   .tr-idle { color: var(--t-4); }
   .trace-summary {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     width: 100%; border: none; background: transparent; color: var(--t-3);
-    font-size: 10.5px; cursor: pointer; padding: 3px 0; text-align: left;
+    font-size: 11.5px; cursor: pointer; padding: 3px 0; text-align: left;
   }
   .trace-summary:hover { color: var(--t-1); }
-  .ts-action { color: var(--gold); font-size: 9.5px; }
+  .ts-action { color: var(--gold); font-size: 11.5px; }
   .trace-collapse {
     align-self: flex-start; border: none; background: transparent;
-    color: var(--t-4); font-size: 9.5px; cursor: pointer; padding: 1px 0;
+    color: var(--t-4); font-size: 11.5px; cursor: pointer; padding: 1px 0;
   }
 
   /* ---- 气闸 ---- */
@@ -1412,24 +1521,24 @@
     display: flex; align-items: center; justify-content: space-between;
     padding: 0 10px;
     border-top: 1px solid var(--l-g); background: var(--bg-0);
-    font-size: 9.5px; color: var(--t-4);
+    font-size: 11.5px; color: var(--t-4);
   }
   .airgap-strip.cloud { border-top-color: var(--warn); }
   .ag-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
   .ag-shield { color: var(--ok); display: inline-flex; }
   .airgap-strip.cloud .ag-shield { color: var(--warn); }
   .ag-mode { color: var(--gold); white-space: nowrap; }
-  .ag-note { font-size: 9.5px; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ag-note { font-size: 11.5px; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ag-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .ag-btn {
-    border: none; background: transparent; color: var(--t-4); font-size: 9.5px;
+    border: none; background: transparent; color: var(--t-4); font-size: 11.5px;
     cursor: pointer; text-decoration: underline; text-underline-offset: 2px;
   }
   .ag-btn:hover, .ag-btn.on { color: var(--gold); }
   .ag-toggle { display: inline-flex; border: 1px solid var(--l-1); }
   .ag-toggle button {
     border: none; background: transparent; color: var(--t-4);
-    font-family: var(--font-mono); font-size: 8.5px; padding: 1px 6px; cursor: pointer;
+    font-family: var(--font-mono); font-size: 11.5px; padding: 1px 6px; cursor: pointer;
   }
   .ag-toggle button.on { background: var(--act); color: var(--gold); }
 
@@ -1440,50 +1549,50 @@
     max-height: calc(100% - 24px); overflow-y: auto;
   }
   .pp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
-  .pp-head strong { font-size: 10px; color: var(--gold); letter-spacing: 0.04em; }
+  .pp-head strong { font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
   .pp-code {
-    font-size: 9.5px; line-height: 1.5; color: var(--t-2);
+    font-size: 11.5px; line-height: 1.5; color: var(--t-2);
     white-space: pre-wrap; margin: 0; background: var(--bg-in); padding: 6px 8px;
     border: 1px solid var(--l-1); max-height: 88px; overflow-y: auto;
   }
-  .pp-note { font-size: 9.5px; color: var(--t-4); margin-top: 4px; }
+  .pp-note { font-size: 11.5px; color: var(--t-4); margin-top: 4px; }
 
   /* ---- 成品视口 ---- */
   .artifact-head {
     height: 31px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
     border-bottom: 1px solid var(--l-1);
   }
-  .art-title { font-size: 10px; color: var(--gold); letter-spacing: 0.04em; }
+  .art-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
   .art-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0; }
-  .art-summary { font-size: 11px; color: var(--t-2); line-height: 1.45; padding: 3px 0 5px; }
+  .art-summary { font-size: 11.5px; color: var(--t-2); line-height: 1.45; padding: 3px 0 5px; }
   .otp-banner {
     display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
     padding: 3px 6px; margin: 2px 0 4px;
     border: 1px solid var(--l-1); border-left: 2px solid var(--ok);
-    background: var(--bg-in); font-size: 10px; color: var(--t-3);
+    background: var(--bg-in); font-size: 11.5px; color: var(--t-3);
   }
-  .otp-tag { color: var(--ok); font-size: 8.5px; letter-spacing: 0.08em; }
+  .otp-tag { color: var(--ok); font-size: 11.5px; letter-spacing: 0.08em; }
   .otp-code { color: var(--ok); font-weight: 600; letter-spacing: 0.06em; }
   .diff-list { display: flex; flex-direction: column; }
   .diff-row {
     display: flex; align-items: baseline; gap: 8px; padding: 3px 0;
-    border-bottom: 1px solid var(--l-1); font-size: 11px;
+    border-bottom: 1px solid var(--l-1); font-size: 11.5px;
   }
-  .diff-slot { width: 84px; flex-shrink: 0; font-size: 9px; color: var(--gold); letter-spacing: 0.04em; }
+  .diff-slot { width: 84px; flex-shrink: 0; font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
   .diff-label { color: var(--t-3); min-width: 56px; }
   .diff-old { color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
   .diff-arrow { color: var(--gold); }
   .diff-new { color: var(--ok); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tier-badge {
-    font-family: var(--font-mono); font-size: 8.5px; letter-spacing: 0.06em;
-    color: var(--gold); border: 1px solid var(--l-g); padding: 0 4px; line-height: 14px;
+    font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.06em;
+    color: var(--gold); border: 1px solid var(--l-g); padding: 0 4px; line-height: 1.35;
     white-space: nowrap;
   }
   .tier-badge.warn { color: var(--warn); border-color: var(--warn); }
   .tier-badge.err { color: var(--err); border-color: var(--err); }
-  .art-note { font-size: 9px; color: var(--t-4); padding: 5px 0; border-top: 1px solid var(--l-1); }
+  .art-note { font-size: 11.5px; color: var(--t-4); padding: 5px 0; border-top: 1px solid var(--l-1); }
   .art-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding-bottom: 4px; }
-  .art-hint { font-size: 8.5px; color: var(--t-4); margin-left: auto; text-align: right; line-height: 1.3; }
+  .art-hint { font-size: 11.5px; color: var(--t-4); margin-left: auto; text-align: right; line-height: 1.35; }
 
   .artifact-empty {
     flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 8px;
@@ -1492,14 +1601,14 @@
   .fsm-rail { display: flex; flex-wrap: wrap; gap: 4px 10px; }
   .fsm-step {
     display: inline-flex; align-items: center; gap: 4px;
-    font-size: 11px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.02em;
+    font-size: 11.5px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.02em;
   }
   .fsm-step i { font-style: normal; color: var(--t-4); }
   .fsm-step.on { color: var(--gold); }
   .fsm-step.on i { color: var(--gold); }
   .fsm-step.passed { color: var(--t-3); }
   .ae-title { font-size: 11.5px; font-weight: 600; color: var(--t-2); margin-top: 2px; }
-  .artifact-empty p { font-size: 10.5px; color: var(--t-4); line-height: 1.5; max-width: 460px; }
+  .artifact-empty p { font-size: 11.5px; color: var(--t-4); line-height: 1.5; max-width: 460px; }
 
   /* ---- 紧凑模式 ---- */
   .cmd-pane.compact .qt-strip { display: none; }
@@ -1540,12 +1649,12 @@
     background: var(--bg-in); padding: 7px 10px;
   }
   .tp-head { display: flex; flex-direction: column; gap: 2px; padding: 2px 2px 7px; border-bottom: 1px solid var(--l-1); margin-bottom: 6px; }
-  .engine-badge { font-size: 9px; color: var(--gold); letter-spacing: 0.08em; }
-  .tp-desc { font-size: 9.5px; color: var(--t-4); line-height: 1.4; }
+  .engine-badge { font-size: 11.5px; color: var(--gold); letter-spacing: 0.08em; }
+  .tp-desc { font-size: 11.5px; color: var(--t-4); line-height: 1.4; }
   .tool-arg-row { padding: 4px 2px 6px; border-bottom: 1px solid var(--l-1); margin-bottom: 4px; flex-shrink: 0; }
   .tool-arg {
     width: 100%; height: 24px; box-sizing: border-box;
-    font-family: var(--font-mono); font-size: 10.5px;
+    font-family: var(--font-mono); font-size: 11.5px;
     background: var(--bg-0); color: var(--t-1);
     border: 1px solid var(--l-1); border-radius: 2px; padding: 0 6px; outline: none;
   }
@@ -1560,19 +1669,19 @@
   }
   .tool-row:hover { background: var(--hov); }
   .tool-row.on { border-left-color: var(--gold); background: var(--act); }
-  .tool-cmd { font-size: 9.5px; color: var(--gold); width: 66px; flex-shrink: 0; padding-top: 1px; }
+  .tool-cmd { font-size: 11.5px; color: var(--gold); width: 66px; flex-shrink: 0; padding-top: 1px; }
   .tool-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-  .tool-meta b { font-size: 11px; font-weight: 500; color: var(--t-2); }
-  .tool-meta small { font-size: 9px; color: var(--t-4); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tool-run { margin-left: auto; font-size: 9px; color: var(--t-4); flex-shrink: 0; }
+  .tool-meta b { font-size: 11.5px; font-weight: 500; color: var(--t-2); }
+  .tool-meta small { font-size: 11.5px; color: var(--t-4); line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-run { margin-left: auto; font-size: 11.5px; color: var(--t-4); flex-shrink: 0; }
   .tool-row.on .tool-run { color: var(--gold); }
 
   .tool-result { min-height: 0; overflow-y: auto; padding: 9px 14px; display: flex; flex-direction: column; }
-  .tr-loading { display: flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--t-4); padding: 6px 0; }
+  .tr-loading { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-4); padding: 6px 0; }
   .tl-bar { width: 42px; height: 1.5px; background: var(--gold); opacity: 0.7; }
   .tool-res-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
-  .tr-title { display: block; font-size: 10px; color: var(--gold); letter-spacing: 0.04em; }
-  .tr-summary { display: block; font-size: 11px; color: var(--t-2); margin-top: 2px; }
+  .tr-title { display: block; font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
+  .tr-summary { display: block; font-size: 11.5px; color: var(--t-2); margin-top: 2px; }
   .finding-list { display: flex; flex-direction: column; padding: 4px 0; border-bottom: 1px solid var(--l-1); }
   .finding {
     display: flex; align-items: baseline; gap: 8px;
@@ -1585,24 +1694,24 @@
   .finding.ok .f-dot { background: var(--ok); }
   .finding.warn .f-dot { background: var(--warn); }
   .finding.err .f-dot { background: var(--err); }
-  .f-dim { width: 108px; flex-shrink: 0; font-size: 9px; color: var(--t-4); letter-spacing: 0.03em; }
-  .f-title { font-size: 11px; font-weight: 500; color: var(--t-2); }
+  .f-dim { width: 108px; flex-shrink: 0; font-size: 11.5px; color: var(--t-4); letter-spacing: 0.03em; }
+  .f-title { font-size: 11.5px; font-weight: 500; color: var(--t-2); }
   .finding.ok .f-title { color: var(--ok); }
   .finding.warn .f-title { color: var(--warn); }
   .finding.err .f-title { color: var(--err); }
-  .f-detail { flex: 1; min-width: 0; font-size: 10px; color: var(--t-3); line-height: 1.4; }
+  .f-detail { flex: 1; min-width: 0; font-size: 11.5px; color: var(--t-3); line-height: 1.4; }
   .f-jump {
     flex-shrink: 0; border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-size: 9px; line-height: 16px; padding: 0 5px; cursor: pointer; border-radius: 2px;
+    font-size: 11.5px; line-height: 1.35; padding: 0 5px; cursor: pointer; border-radius: 2px;
   }
   .f-jump:hover { box-shadow: inset 2px 0 0 var(--gold); }
   .raw-block {
     margin: 4px 0 0; padding: 5px 7px; max-height: 110px; overflow-y: auto;
-    font-size: 9.5px; line-height: 1.45; color: var(--t-3);
+    font-size: 11.5px; line-height: 1.45; color: var(--t-3);
     background: var(--bg-in); border: 1px solid var(--l-1);
     white-space: pre-wrap; word-break: break-word;
   }
-  .tool-foot { display: flex; align-items: center; gap: 6px; margin-top: auto; padding-top: 7px; font-size: 9px; color: var(--t-4); }
+  .tool-foot { display: flex; align-items: center; gap: 6px; margin-top: auto; padding-top: 7px; font-size: 11.5px; color: var(--t-4); }
 
   /* ---- MCP ---- */
   .mcp-pane { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
@@ -1611,37 +1720,39 @@
     background: var(--bg-in); padding: 8px 12px;
   }
   .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px; }
-  .mcp-sec-title { font-size: 9px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
+  .mcp-sec-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
   .mcp-sec-title:first-child { margin-top: 0; }
   .pipe-box {
     display: flex; align-items: center; gap: 7px;
     border: 1px solid var(--l-1); background: var(--bg-0); padding: 5px 8px;
   }
-  .pipe-path { font-size: 10px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mcp-note { font-size: 9.5px; color: var(--t-4); line-height: 1.45; margin-top: 4px; }
+  .pipe-path { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mcp-note { font-size: 11.5px; color: var(--t-4); line-height: 1.45; margin-top: 4px; }
   .mcp-audit { display: flex; flex-direction: column; gap: 2px; }
-  .ma-row { display: flex; gap: 6px; font-size: 9px; color: var(--t-4); line-height: 1.45; }
+  .ma-row { display: flex; gap: 6px; font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .ma-actor { color: var(--t-3); width: 74px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ma-res { color: var(--ok); flex-shrink: 0; }
   .ma-res.bad { color: var(--err); }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
+  .scanner-direct { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--l-1); }
+  .scanner-direct-tip { font-size: 11.5px; line-height: 1.35; color: var(--warn); }
   .mp-title { display: block; font-size: 11.5px; font-weight: 600; color: var(--t-1); }
-  .mp-sub { display: block; font-size: 9.5px; color: var(--t-4); margin-top: 2px; }
-  .mp-empty { padding: 18px 0; font-size: 10.5px; color: var(--t-4); }
+  .mp-sub { display: block; font-size: 11.5px; color: var(--t-4); margin-top: 2px; }
+  .mp-empty { padding: 18px 0; font-size: 11.5px; color: var(--t-4); }
 
   .proposal { border-bottom: 1px solid var(--l-1); padding: 7px 0; }
   .prop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .prop-source { font-size: 9px; color: var(--t-4); letter-spacing: 0.03em; }
+  .prop-source { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.03em; }
   .prop-title { font-size: 11.5px; color: var(--t-2); margin-top: 3px; }
-  .prop-desc { font-size: 10px; color: var(--t-4); line-height: 1.45; margin: 2px 0 5px; }
+  .prop-desc { font-size: 11.5px; color: var(--t-4); line-height: 1.45; margin: 2px 0 5px; }
   .prop-actions { display: flex; gap: 6px; margin-top: 5px; }
   .prop-items { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
-  .prop-item { display: flex; flex-direction: column; align-items: stretch; gap: 1px; font-size: 11px; color: var(--t-2); }
+  .prop-item { display: flex; flex-direction: column; align-items: stretch; gap: 1px; font-size: 11.5px; color: var(--t-2); }
   .prop-item-main { display: flex; align-items: center; gap: 6px; cursor: pointer; }
   .prop-item input { accent-color: var(--gold); }
   .pd-line {
-    display: block; padding-left: 20px; font-size: 11px; line-height: 1.5; color: var(--t-4);
+    display: block; padding-left: 20px; font-size: 11.5px; line-height: 1.5; color: var(--t-4);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .prop-more { align-self: flex-start; margin: 8px 0 2px; }

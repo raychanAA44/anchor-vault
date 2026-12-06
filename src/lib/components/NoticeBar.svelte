@@ -3,6 +3,7 @@
 -->
 <script lang="ts">
   import { appState, clearNotice, showToast } from "../stores/appState.svelte";
+  import { openTarget } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
 
   function retry() {
@@ -11,6 +12,7 @@
   }
   function switchProxy() {
     clearNotice();
+    openTarget({ drawer: "settings", settingsFocusSection: "05" });
     showToast(t("err_switched"));
   }
 </script>
@@ -51,7 +53,7 @@
 
 <style>
   .notice-bar {
-    position: fixed; top: var(--h-topbar); left: 0; right: 0; z-index: 120;
+    position: fixed; top: var(--h-topbar); left: 0; right: 0; z-index: var(--z-notice);
     height: 38px; display: flex; align-items: center; gap: 10px;
     padding: 0 18px;
     background: var(--bg-1); border-bottom: 1px solid var(--err);
@@ -66,12 +68,12 @@
 
   .nb-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
   .nb-copy strong { font-size: 11.5px; font-weight: 600; color: var(--t-1); flex-shrink: 0; }
-  .nb-copy span { font-size: 11px; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-copy span { font-size: 11.5px; line-height: 1.45; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .nb-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .nb-btn {
     border: 1px solid var(--l-2); background: transparent; color: var(--t-2);
-    font-family: var(--font-serif); font-size: 11px; padding: 2px 8px;
+    font-family: var(--font-serif); font-size: 11.5px; line-height: 1.45; padding: 2px 8px;
     border-radius: 2px; cursor: pointer;
   }
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }

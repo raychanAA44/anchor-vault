@@ -3,6 +3,7 @@
 -->
 <script lang="ts">
   import { appState, setTheme, showToast, showNotice } from "../stores/appState.svelte";
+import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
     backfillPasswordHmac,
@@ -35,7 +36,7 @@
 
   function close() {
     clearRotationInputs();
-    appState.settingsOpen = false;
+    closeDrawer(true);
   }
 
   function toggleMask() {
@@ -44,18 +45,18 @@
   }
 
   function replayBoot() {
-    appState.settingsOpen = false;
+    closeDrawer(true);
     appState.coldStartOpen = true;
   }
 
   function demoEmpty() {
     appState.demoEmpty = !appState.demoEmpty;
-    appState.settingsOpen = false;
+    closeDrawer(true);
     showToast(appState.demoEmpty ? t("settings_empty_toggle") : t("nav_ov"));
   }
 
   function demoError() {
-    appState.settingsOpen = false;
+    closeDrawer(true);
     showNotice({
       tone: "error",
       title: t("err_channel_title"),
@@ -67,12 +68,12 @@
 
   function demoFieldError() {
     appState.demoFieldError = true;
-    appState.settingsOpen = false;
+    closeDrawer(true);
     showToast(t("err_field_demo"));
   }
 
   function openKeymap() {
-    appState.settingsOpen = false;
+    closeDrawer(true);
     appState.keymapOpen = true;
   }
 
@@ -83,21 +84,21 @@
     }
     resetVaultStore();
     appState.locked = true;
-    appState.settingsOpen = false;
+    closeDrawer(false);
     showToast(t("lock_locked_toast"));
   }
 
   // 抽屉打开即刷新真实安全状态 + 安全偏好 + 通道列表；预览态由 store 短路为空并标记 preview。
   // P0 guard：plain boolean 边沿触发 + untrack，避免同步读写 patternsLoading 造成无限微任务循环。
-  let wasSettingsOpen = false;
+  let wasDrawerOpen = false;
   $effect(() => {
-    const open = appState.settingsOpen;
+    const open = navigationStore.activeDrawer === "settings";
     if (!open) {
-      wasSettingsOpen = false;
+      wasDrawerOpen = false;
       return;
     }
-    if (wasSettingsOpen) return;
-    wasSettingsOpen = true;
+    if (wasDrawerOpen) return;
+    wasDrawerOpen = true;
     untrack(() => {
       if (hasTauriRuntime()) {
         void refreshSecurityStatus().catch(() => {});
@@ -112,11 +113,59 @@
 
   // 锁屏或关闭抽屉时立即擦除轮换输入框，防止口令残留。
   $effect(() => {
-    if (appState.locked || !appState.settingsOpen) {
+    if (appState.locked || navigationStore.activeDrawer !== "settings") {
       clearRotationInputs();
       rotationOpen = false;
     }
   });
+
+  // 同步历史：打开时自动定位滚动高亮目标代理行或 05/07 分节。
+  let pulseProxyId = $state<string | null>(null);
+  let pulseSection = $state<string | null>(null);
+  $effect(() => {
+    const open = navigationStore.activeDrawer === "settings";
+    const pid = navigationStore.settingsFocusProxyId;
+    const secFocus = navigationStore.settingsFocusSection;
+    if (!open) {
+      pulseProxyId = null;
+      pulseSection = null;
+      return;
+    }
+    pulseProxyId = pid;
+    pulseSection = secFocus;
+    if (!pid && !secFocus) return;
+    const sel = pid ? '[data-proxy-id="' + pid + '"]' : '[data-section="' + (secFocus ?? "") + '"]';
+    queueMicrotask(() => {
+      const el = document.querySelector(sel);
+      if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest" });
+    });
+  });
+
+  function shredReceiptInvalid(status: string, recoverableValid?: boolean): boolean {
+    return status === "ready" && recoverableValid === false;
+  }
+
+  function shredInvalidText(invalidReason?: string): string {
+    if (invalidReason) return invalidReason;
+    const keyed = t("shred_invalid_reason");
+    if (keyed && keyed !== "shred_invalid_reason") return keyed;
+    return appState.lang === "zh" ? "回执已失效" : "Receipt expired";
+  }
+
+  function gotoConsoleMcp(): void {
+    appState.consoleTab = "mcp";
+    appState.consoleOpen = true;
+  }
+
+  let whitelistPathEl = $state<HTMLInputElement | null>(null);
+  function focusWhitelistPath(): void {
+    whitelistPathEl?.focus();
+  }
+
+  function gotoVaultNew(): void {
+    appState.page = "vault";
+    closeDrawer(true);
+  }
 
   // ── 安全偏好（直连 vault_get/update_security_prefs） ──
   const prefs = $derived<SecurityPrefs | null>(vaultStore.securityPrefs);
@@ -371,8 +420,10 @@
   let whitelistBusy = $state(false);
   let scanning = $state(false);
   let stagingChecked = $state(false);
+  let stageSuccess = $state(false);
   let shredBusyId = $state<string | null>(null);
   let shredConfirmId = $state<string | null>(null);
+  let shredRefreshing = $state(false);
   let checkedIds = $state<Record<string, boolean>>({});
   const whitelistRoots = $derived(vaultStore.whitelistRoots);
   const scanResult = $derived(vaultStore.scanResult);
@@ -426,6 +477,7 @@
   async function runScan(rootId?: string): Promise<void> {
     if (scanning || !hasTauriRuntime()) return;
     scanning = true;
+    stageSuccess = false;
     try {
       await scanWhitelist(rootId ? { root_ids: [rootId] } : { root_ids: [] });
       checkedIds = {};
@@ -465,6 +517,7 @@
         })),
       });
       checkedIds = {};
+      stageSuccess = true;
       showToast(appState.lang === "zh" ? "已送入待审提案" : "Staged for review");
     } catch (raw) {
       const err = raw as { message?: string };
@@ -478,14 +531,33 @@
     if (shredBusyId || !hasTauriRuntime()) return;
     shredBusyId = receiptId;
     try {
-      await executeShred({ receipt_id: receiptId, confirm_irreversible: true });
+      const res = await executeShred({ receipt_id: receiptId, confirm_irreversible: true });
       shredConfirmId = null;
-      showToast(appState.lang === "zh" ? "已执行粉碎" : "Shredded");
+      const st = res?.receipt?.status;
+      if (st === "shredded") {
+        showToast(appState.lang === "zh" ? "已执行粉碎" : "Shredded");
+      } else {
+        showToast(res?.receipt?.error_message ?? (appState.lang === "zh" ? "粉碎失败" : "Shred failed"));
+      }
+      void listShredReceipts({}).catch(() => undefined);
     } catch (raw) {
       const err = raw as { message?: string };
       showToast(err.message ?? (appState.lang === "zh" ? "粉碎失败" : "Shred failed"));
     } finally {
       shredBusyId = null;
+    }
+  }
+
+  async function refreshShredReceipts(): Promise<void> {
+    if (shredRefreshing || !hasTauriRuntime()) return;
+    shredRefreshing = true;
+    try {
+      await listShredReceipts({});
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "刷新失败" : "Refresh failed"));
+    } finally {
+      shredRefreshing = false;
     }
   }
 
@@ -661,19 +733,25 @@
   });
 </script>
 
-{#if appState.settingsOpen}
+{#if navigationStore.activeDrawer === "settings"}
+  <div class="drawer-scrim" onclick={() => closeDrawer(true)} aria-hidden="true"></div>
   <div class="settings-drawer" role="dialog" aria-modal="false" aria-label={t("settings_title")}>
     <header class="st-head">
       <div>
         <strong>{t("settings_title")}</strong>
         <span class="f-mono st-sub">{t("settings_sub")}</span>
       </div>
-      <button class="lnk btn-xs" onclick={close} aria-label={t("settings_close")}>{t("collapse")}</button>
+      <span class="st-head-actions">
+        {#if navigationStore.returnStack.length > 0}
+          <button class="btn btn-xs" onclick={() => { returnToOrigin(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
+        {/if}
+        <button class="lnk btn-xs" onclick={close} aria-label={t("settings_close")}>{t("collapse")}</button>
+      </span>
     </header>
 
     <div class="st-body">
       <section class="st-section">
-        <div class="st-sec-title f-mono">01 · {t("settings_appearance")}</div>
+        <div class="st-sec-title">01 · {t("settings_appearance")}</div>
         <div class="st-row">
           <span class="st-label">{t("settings_theme")}</span>
           <div class="seg">
@@ -697,7 +775,7 @@
       </section>
 
       <section class="st-section">
-        <div class="st-sec-title f-mono">02 · {t("settings_security")}</div>
+        <div class="st-sec-title">02 · {t("settings_security")}</div>
         <div class="st-status-row">
           <span class={cipherDot}></span>
           <span>{t("settings_db")}</span>
@@ -758,19 +836,22 @@
               <input class="st-input f-mono" type="password" bind:value={confirmNew} autocomplete="new-password" />
             </label>
             {#if newPass.length > 0 && rotationReport}
-              <div class="st-hint f-mono">
-                {appState.lang === "zh" ? "强度" : "Strength"}: {rotationReport.report.level} ({rotationReport.report.score}/100)
-              </div>
+              <details class="st-details">
+                <summary class="st-summary">{appState.lang === "zh" ? "进阶参数" : "Advanced params"}</summary>
+                <div class="st-hint f-mono">
+                  {appState.lang === "zh" ? "强度" : "Strength"}: {rotationReport.report.level} ({rotationReport.report.score}/100)
+                </div>
+                {#if (rotationReport.report.warnings ?? []).length > 0}
+                  <div class="st-warn f-mono">
+                    {#each rotationReport.report.warnings ?? [] as w (w)}
+                      <span>{w}</span>
+                    {/each}
+                  </div>
+                {/if}
+              </details>
             {/if}
             {#if confirmNew.length > 0 && newPass !== confirmNew}
               <div class="st-err f-mono">{t("cold_mismatch")}</div>
-            {/if}
-            {#if (rotationReport?.report.warnings ?? []).length > 0}
-              <div class="st-warn f-mono">
-                {#each rotationReport?.report.warnings ?? [] as w (w)}
-                  <span>{w}</span>
-                {/each}
-              </div>
             {/if}
             {#if rotationError}
               <div class="st-err f-mono" role="alert">{rotationError}</div>
@@ -787,27 +868,30 @@
       </section>
 
       <section class="st-section">
-        <div class="st-sec-title f-mono">03 · {t("settings_state_lab")}</div>
-        <button class="st-lab-row" onclick={demoEmpty}>
-          <span>{t("settings_empty_toggle")}</span>
-          <span class="lab-switch" class:on={appState.demoEmpty}>{appState.demoEmpty ? "ON" : "OFF"}</span>
-        </button>
-        <button class="st-lab-row" onclick={demoError}>
-          <span>{t("settings_error_demo")}</span>
-          <span class="lab-go f-mono">ERR</span>
-        </button>
-        <button class="st-lab-row" onclick={demoFieldError}>
-          <span>{t("settings_field_error_demo")}</span>
-          <span class="lab-go f-mono">FIELD</span>
-        </button>
-        <button class="st-lab-row" onclick={openKeymap}>
-          <span>{t("settings_keymap")}</span>
-          <span class="lab-go f-mono">⌘/</span>
-        </button>
+        <div class="st-sec-title">03 · {t("settings_state_lab")}</div>
+        <details class="st-details">
+          <summary class="st-summary">{appState.lang === "zh" ? "进阶参数 / 实验开关" : "Advanced / Lab switches"}</summary>
+          <button class="st-lab-row" onclick={demoEmpty}>
+            <span>{t("settings_empty_toggle")}</span>
+            <span class="lab-switch" class:on={appState.demoEmpty}>{appState.demoEmpty ? "ON" : "OFF"}</span>
+          </button>
+          <button class="st-lab-row" onclick={demoError}>
+            <span>{t("settings_error_demo")}</span>
+            <span class="lab-go f-mono">ERR</span>
+          </button>
+          <button class="st-lab-row" onclick={demoFieldError}>
+            <span>{t("settings_field_error_demo")}</span>
+            <span class="lab-go f-mono">FIELD</span>
+          </button>
+          <button class="st-lab-row" onclick={openKeymap}>
+            <span>{t("settings_keymap")}</span>
+            <span class="lab-go f-mono">Keymap</span>
+          </button>
+        </details>
       </section>
 
       <section class="st-section st-about">
-        <div class="st-sec-title f-mono">04 · {t("settings_about")}</div>
+        <div class="st-sec-title">04 · {t("settings_about")}</div>
         <div class="about-brand">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
@@ -817,8 +901,13 @@
         </div>
         <p>{t("settings_about_body")}</p>
       </section>
-      <section class="st-section">
-        <div class="st-sec-title f-mono">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+      <section class="st-section" data-section="05" class:diff-pulse={pulseSection === "05"}>
+        <div class="st-sec-title">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+        {#if navigationStore.returnStack.length > 0}
+          <div class="st-actions">
+            <button class="btn btn-xs" onclick={() => { returnToOrigin(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
+          </div>
+        {/if}
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
@@ -846,10 +935,13 @@
         {#if proxyLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {:else if proxyDetails.length === 0}
-          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点" : "No proxy nodes"}</div>
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点 · 新建代理请去资产库" : "No proxy nodes · create one in Vault"}</div>
+          <div class="st-actions">
+            <button class="btn btn-xs" onclick={gotoVaultNew}>{appState.lang === "zh" ? "去资产库新建" : "New in Vault"}</button>
+          </div>
         {:else}
           {#each proxyDetails as px (px.id)}
-            <div class="st-row">
+            <div class="st-row" data-proxy-id={px.id} class:diff-pulse={pulseProxyId === px.id}>
               <span class="st-label f-mono">{px.display_name}{proxyHostPort(px) ? " · " + proxyHostPort(px) : ""}</span>
               <button
                 class="st-toggle"
@@ -872,7 +964,7 @@
       </section>
 
       <section class="st-section">
-        <div class="st-sec-title f-mono">06 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
+        <div class="st-sec-title">06 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
         <div class="st-status-row">
           <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
           <span class="f-mono">{hmacLabel}</span>
@@ -907,20 +999,26 @@
           <span>{appState.lang === "zh" ? "公式模板 (template_plaintext)" : "Formula template"}</span>
           <input class="st-input f-mono" type="text" bind:value={patternTemplate} autocomplete="off" spellcheck={false} />
         </label>
-        <label class="st-field">
-          <span>{appState.lang === "zh" ? "最小长度 (min_length >= 12)" : "Min length (>= 12)"}</span>
-          <input class="st-input f-mono" type="number" min={12} bind:value={minLengthText} />
-        </label>
-        <label class="st-field">
-          <span>{appState.lang === "zh" ? "字符类别数 (min_char_classes >= 3)" : "Char classes (>= 3)"}</span>
-          <input class="st-input f-mono" type="number" min={3} bind:value={minClassesText} />
-        </label>
-        <div class="st-row">
-          <span class="st-label">{appState.lang === "zh" ? "设为默认" : "Set as default"}</span>
-          <button class="st-toggle" class:on={patternIsDefault} onclick={() => { patternIsDefault = !patternIsDefault; }} aria-pressed={patternIsDefault}>
-            {patternIsDefault ? "ON" : "OFF"}
-          </button>
-        </div>
+        <details class="st-details">
+          <summary class="st-summary">{appState.lang === "zh" ? "进阶参数" : "Advanced params"}</summary>
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "最小长度 (min_length >= 12)" : "Min length (>= 12)"}</span>
+            <input class="st-input f-mono" type="number" min={12} bind:value={minLengthText} />
+          </label>
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "字符类别数 (min_char_classes >= 3)" : "Char classes (>= 3)"}</span>
+            <input class="st-input f-mono" type="number" min={3} bind:value={minClassesText} />
+          </label>
+          <div class="st-row">
+            <span class="st-label">{appState.lang === "zh" ? "设为默认" : "Set as default"}</span>
+            <button class="st-toggle" class:on={patternIsDefault} onclick={() => { patternIsDefault = !patternIsDefault; }} aria-pressed={patternIsDefault}>
+              {patternIsDefault ? "ON" : "OFF"}
+            </button>
+          </div>
+          <div class="st-actions">
+            <button class="btn btn-xs" onclick={() => void backfillHmac()} disabled={backfilling}>{backfilling ? (appState.lang === "zh" ? "回填中" : "Backfilling") : (appState.lang === "zh" ? "回填存量指纹" : "Backfill fingerprints")}</button>
+          </div>
+        </details>
         {#if patternIssues.length > 0}
           <div class="st-err f-mono" role="alert">
             {#each patternIssues as issue (issue)}
@@ -930,16 +1028,15 @@
         {/if}
         <div class="st-actions">
           <button class="btn btn-xs btn-gold" onclick={() => void submitPattern()} disabled={!patternValid || submittingPattern}>{submittingPattern ? (appState.lang === "zh" ? "保存中" : "Saving") : (appState.lang === "zh" ? "保存模板" : "Save pattern")}</button>
-          <button class="btn btn-xs" onclick={() => void backfillHmac()} disabled={backfilling}>{backfilling ? (appState.lang === "zh" ? "回填中" : "Backfilling") : (appState.lang === "zh" ? "回填存量指纹" : "Backfill fingerprints")}</button>
         </div>
       </section>
 
-      <section class="st-section">
-        <div class="st-sec-title f-mono">07 · {appState.lang === "zh" ? "本地数据与自动化" : "Local data & automation"}</div>
+      <section class="st-section" data-section="07" class:diff-pulse={pulseSection === "07"}>
+        <div class="st-sec-title">07 · {appState.lang === "zh" ? "本地数据与自动化" : "Local data & automation"}</div>
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
-          <input class="st-input f-mono" type="text" bind:value={whitelistPath} placeholder="C:\\Users\\..." autocomplete="off" spellcheck={false} />
+          <input class="st-input f-mono" type="text" bind:this={whitelistPathEl} bind:value={whitelistPath} placeholder="C:\Users\..." autocomplete="off" spellcheck={false} />
         </label>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "标签（可选）" : "Label (optional)"}</span>
@@ -950,7 +1047,10 @@
           <button class="btn btn-xs" onclick={() => void refreshLocalData()}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
         </div>
         {#if whitelistRoots.length === 0}
-          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无白名单目录" : "No whitelisted directories"}</div>
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无白名单目录 · 先填写上方目录路径" : "No whitelisted directories · fill the path above"}</div>
+          <div class="st-actions">
+            <button class="btn btn-xs" onclick={focusWhitelistPath}>{appState.lang === "zh" ? "去填写目录" : "Fill path"}</button>
+          </div>
         {:else}
           {#each whitelistRoots as root (root.id)}
             <div class="st-row">
@@ -988,6 +1088,11 @@
           <div class="st-actions">
             <button class="btn btn-xs btn-gold" onclick={() => void stageChecked()} disabled={stagingChecked}>{stagingChecked ? (appState.lang === "zh" ? "送审中" : "Staging") : (appState.lang === "zh" ? "勾选送入待审提案" : "Stage checked")}</button>
           </div>
+          {#if stageSuccess}
+            <div class="st-actions">
+              <button class="btn btn-xs" onclick={gotoConsoleMcp}>{appState.lang === "zh" ? "去指令台审核" : "Review in console"}</button>
+            </div>
+          {/if}
         {/if}
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "阶段 2 凭据粉碎回执" : "Stage 2 shred receipts"}</div>
         {#if shredReceipts.length === 0}
@@ -999,10 +1104,17 @@
                 <span class="diff-badge">{r.status}</span> {r.canonical_path} · {r.file_sha256.slice(0, 12)}
               </span>
               {#if r.status === "ready"}
-                <button class="btn btn-xs" onclick={() => { shredConfirmId = shredConfirmId === r.id ? null : r.id; }}>{appState.lang === "zh" ? "按句柄粉碎" : "Shred by handle"}</button>
+                <button
+                  class="btn btn-xs"
+                  onclick={() => { shredConfirmId = shredConfirmId === r.id ? null : r.id; }}
+                  disabled={shredReceiptInvalid(r.status, r.recoverable_valid)}
+                >{appState.lang === "zh" ? "按句柄粉碎" : "Shred by handle"}</button>
               {/if}
             </div>
-            {#if shredConfirmId === r.id && r.status === "ready"}
+            {#if shredReceiptInvalid(r.status, r.recoverable_valid)}
+              <div class="st-err f-mono" role="alert">{shredInvalidText(r.invalid_reason)}</div>
+            {/if}
+            {#if shredConfirmId === r.id && r.status === "ready" && !shredReceiptInvalid(r.status, r.recoverable_valid)}
               <div class="st-rotate">
                 <span class="st-label f-mono st-trunc" title={r.canonical_path}>{r.canonical_path}</span>
                 <span class="st-hint f-mono">{r.file_sha256}</span>
@@ -1017,6 +1129,9 @@
             {/if}
             {#if r.status === "shred_failed"}
               <div class="st-err f-mono" role="alert">{r.error_message ?? (appState.lang === "zh" ? "粉碎失败" : "Shred failed")}</div>
+              <div class="st-actions">
+                <button class="btn btn-xs" onclick={() => void refreshShredReceipts()} disabled={shredRefreshing}>{shredRefreshing ? (appState.lang === "zh" ? "刷新中" : "Refreshing") : (appState.lang === "zh" ? "刷新回执" : "Refresh receipts")}</button>
+              </div>
             {/if}
           {/each}
         {/if}
@@ -1026,43 +1141,48 @@
 {/if}
 
 <style>
+  .drawer-scrim {
+    position: fixed; top: 44px; left: 0; right: 0; bottom: 28px;
+    background: var(--drawer-scrim); z-index: var(--z-drawer);
+  }
   .settings-drawer {
     position: fixed; top: 44px; right: 0; bottom: 28px; width: 300px;
     background: var(--bg-1); border-left: 1px solid var(--l-1);
-    display: flex; flex-direction: column; z-index: 60;
+    display: flex; flex-direction: column; z-index: var(--z-drawer);
   }
   .st-head {
     height: 40px; display: flex; align-items: center; justify-content: space-between;
     padding: 0 12px; border-bottom: 1px solid var(--l-1); flex: none;
   }
   .st-head strong { font-size: 13px; color: var(--t-1); }
-  .st-sub { font-size: 11px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
+  .st-head-actions { display: flex; align-items: center; gap: 6px; }
+  .st-sub { font-size: 11.5px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
   .st-body { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
   .st-section { display: flex; flex-direction: column; gap: 6px; }
-  .st-sec-title { font-size: 11px; color: var(--t-4); letter-spacing: 0.04em; }
-  .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; }
-  .st-label { font-size: 12.5px; color: var(--t-2); }
+  .st-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.02em; }
+  .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 8px; }
+  .st-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
   .seg { display: flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
   .seg-b {
     border: none; background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 4px 10px; cursor: pointer; min-height: 24px;
+    font-size: 11.5px; padding: 4px 10px; cursor: pointer; min-height: 24px; line-height: 1.45;
   }
   .seg-b.on, .seg-b.class\:on, .seg-b[class~="on"] { background: var(--act); color: var(--gold); }
   .seg-b.on { background: var(--act); color: var(--gold); }
   .st-toggle {
     border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 3px 10px; border-radius: 3px; cursor: pointer; min-height: 24px;
+    font-size: 11.5px; padding: 3px 10px; border-radius: 3px; cursor: pointer; min-height: 24px; line-height: 1.45;
   }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); }
-  .st-status-row b { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; }
-  .st-actions { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
-  .st-sub-title { font-size: 11px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; }
-  .st-hint { font-size: 11px; color: var(--t-4); line-height: 1.45; }
+  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
+  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; }
+  .st-actions { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
+  .st-sub-title { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; line-height: 1.45; }
+  .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .st-trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
   .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
   .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
-  .st-input { border: 1px solid var(--l-2); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
+  .st-input { border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
   .st-input:focus { border-color: var(--gold); }
   .st-warn { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--warn); line-height: 1.45; }
   .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; }
@@ -1071,16 +1191,20 @@
     width: 100%; display: flex; align-items: center; justify-content: space-between;
     border: none; border-left: 1px solid transparent; background: transparent;
     padding: 6px 4px; cursor: pointer; text-align: left;
-    font-size: 11.5px; color: var(--t-2);
+    font-size: 11.5px; color: var(--t-2); line-height: 1.45;
   }
   .st-lab-row:hover { background: var(--hov); border-left-color: var(--gold); }
   .lab-switch {
-    font-family: var(--font-mono); font-size: 11px; color: var(--t-4);
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--t-4);
     border: 1px solid var(--l-1); padding: 1px 5px; border-radius: 2px; line-height: 1.45;
   }
   .lab-switch.on { color: var(--gold); border-color: var(--l-g); background: var(--act); }
-  .lab-go { font-size: 11px; color: var(--t-4); line-height: 1.45; }
+  .lab-go { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+
+  .st-details { border: 1px solid var(--l-1); border-radius: 3px; padding: 4px 6px; }
+  .st-summary { font-size: 11.5px; color: var(--t-2); cursor: pointer; line-height: 1.45; padding: 2px 0; }
+  .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 
   .about-brand { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--t-1); }
-  .st-about p { font-size: 11px; color: var(--t-4); margin-top: 4px; line-height: 1.5; }
+  .st-about p { font-size: 11.5px; color: var(--t-4); margin-top: 4px; line-height: 1.45; }
 </style>

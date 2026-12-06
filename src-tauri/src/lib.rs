@@ -6,6 +6,7 @@
 //! 3. 后台空闲监控 + Windows 会话锁定/系统挂起监听统一走 `lock_and_emit`；
 //! 4. 注册 CH-02 全部命令（含 P1B 锁屏、口令轮换、隐私剪贴板与安全偏好）。
 
+mod commands;
 mod commands_ch02;
 mod core;
 mod ipc;

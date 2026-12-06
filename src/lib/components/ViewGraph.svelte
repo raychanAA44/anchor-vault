@@ -10,8 +10,9 @@
      - >1500 节点 WebGL 降级为渐进增强目标（本阶段不实现）
 -->
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import { openTarget, registerEscHandler } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
   import {
     projectFromBackend,
@@ -136,6 +137,20 @@
         if (!cancelled) riskInfo = null;
       });
     return () => { cancelled = true; };
+  });
+
+  // ---- 跨视图焦点交接（Vault → Graph）：消费 appState.focusVaultId 定位节点 ----
+  const focusVaultId = $derived(appState.focusVaultId);
+  $effect(() => {
+    const fid = focusVaultId;
+    if (!fid || nodes.length === 0) return;
+    const hit = nodes.find((n) => n.vaultId === fid || n.id === fid);
+    if (!hit) return;
+    untrack(() => {
+      selectedId = hit.id;
+      inspectorOpen = true;
+      centerOnNode(hit);
+    });
   });
   const hoverNode = $derived(nodes.find((n) => n.id === hoverId) ?? null);
   const selectedEdges = $derived(
@@ -467,6 +482,26 @@
     const cy = (b.minY + b.maxY) / 2;
     if (animate) animateCamera(cx, cy, target, 380);
     else { cam.x = cx; cam.y = cy; cam.scale = target; zoomPct = Math.round(target * 100); }
+  }
+
+  /** 聚焦视角：动画平移到指定节点并保证可读缩放。 */
+  function centerOnNode(node: GraphNode, minScale = 1.15) {
+    if (!wrapEl) return;
+    viewW = Math.max(1, wrapEl.clientWidth);
+    viewH = Math.max(1, wrapEl.clientHeight);
+    animateCamera(node.x, node.y, clampScale(Math.max(cam.scale, minScale)), 380);
+  }
+
+  /** 消费跨视图交接焦点（不清空 focusVaultId，保持可重复定位）。 */
+  function focusFromHandoff(): boolean {
+    const fid = appState.focusVaultId;
+    if (!fid || nodes.length === 0) return false;
+    const hit = nodes.find((n) => n.vaultId === fid || n.id === fid);
+    if (!hit) return false;
+    selectedId = hit.id;
+    inspectorOpen = true;
+    centerOnNode(hit);
+    return true;
   }
 
   function advanceCamera(now: number) {
@@ -1186,8 +1221,7 @@
     const hit = nodeAt(p.x, p.y);
     if (hit) {
       if (hit.vaultId) {
-        appState.focusVaultId = hit.vaultId;
-        appState.page = "vault";
+        openTarget({ view: "vault", entityId: hit.vaultId });
         showToast(t("gr_open_vault"));
       } else {
         selectedId = hit.id;
@@ -1245,6 +1279,32 @@
     showToast(t("gr_adv_sent"));
   }
 
+  // ---- 冲突源直达 ----
+  function isConflictNode(node: GraphNode): boolean {
+    return node.risk === "conflict" || node.detail.includes("冲突") || /conflict/i.test(node.detail);
+  }
+
+  /** 从选中节点的连线中定位冲突源（无源节点则提示）。 */
+  function focusConflictSource() {
+    const node = selectedNode;
+    if (!node) return;
+    const conflictEdge =
+      selectedEdges.find((e) => e.kind === "conflict") ??
+      selectedEdges.find((e) => e.kind !== "ok") ??
+      null;
+    const peerId = conflictEdge
+      ? (conflictEdge.source === node.id ? conflictEdge.target : conflictEdge.source)
+      : null;
+    const peer = peerId ? nodes.find((n) => n.id === peerId) ?? null : null;
+    if (!peer) {
+      showToast(appState.lang === "zh" ? "该冲突节点暂无可聚焦的源节点" : "No focusable source node");
+      return;
+    }
+    selectedId = peer.id;
+    inspectorOpen = true;
+    centerOnNode(peer);
+  }
+
   function onCanvasKey(e: KeyboardEvent) {
     if (e.key === "+" || e.key === "=") { zoomBy(1.2); e.preventDefault(); }
     else if (e.key === "-") { zoomBy(1 / 1.2); e.preventDefault(); }
@@ -1254,11 +1314,23 @@
   }
 
   // ---- 生命周期 ----
+  let unregisterEsc: (() => void) | null = null;
   onMount(() => {
     readPalette();
+    // 统一 Esc 栈：Inspector 打开时优先关闭并清空选中
+    unregisterEsc = registerEscHandler("graph_inspector", () => {
+      if (inspectorOpen) {
+        inspectorOpen = false;
+        selectedId = null;
+        clearPendingRebind();
+        return true;
+      }
+      return false;
+    });
     void loadProjection().finally(() => {
       computeAccelerations();
       hitIndex.rebuild(nodes);
+      focusFromHandoff();
     });
     requestAnimationFrame(() => { fitView(false); lastFrame = 0; rafId = requestAnimationFrame(loop); });
 
@@ -1281,6 +1353,10 @@
   });
 
   onDestroy(() => {
+    if (unregisterEsc) {
+      unregisterEsc();
+      unregisterEsc = null;
+    }
     if (rafId !== null) cancelAnimationFrame(rafId);
   });
 </script>
@@ -1323,10 +1399,10 @@
     {appState.lang === "zh" ? "刷新" : "Refresh"}
   </button>
   {#if graphEmpty}
-    <span class="f-mono" style="font-size:11px;color:var(--t-4);">{appState.lang === "zh" ? "暂无图谱数据" : "No graph data"}</span>
+    <span class="f-mono" style="font-size:12px;color:var(--t-4);">{appState.lang === "zh" ? "暂无图谱数据" : "No graph data"}</span>
   {/if}
   {#if graphError}
-    <span class="f-mono" style="font-size:11px;color:var(--err);">{graphError}</span>
+    <span class="f-mono" style="font-size:12px;color:var(--err);">{graphError}</span>
   {/if}
   <button class="cp gold" onclick={sendAdvice}>
     {t("gr_adv")}
@@ -1438,9 +1514,20 @@
         <div class="insp-actions">
           <button class="btn btn-xs" onclick={() => copyField(selectedNode, selectedNode.detail)}>{t("gr_copy_field")}</button>
           {#if selectedNode.vaultId}
-            <button class="btn btn-xs" onclick={() => { appState.focusVaultId = selectedNode.vaultId!; appState.page = "vault"; }}>{t("gr_open_asset")}</button>
+            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })}>{t("gr_open_asset")}</button>
           {/if}
         </div>
+
+        {#if isConflictNode(selectedNode)}
+          <div class="insp-conflict">
+            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })}>
+              {appState.lang === "zh" ? "在资产库打开" : "Open in Vault"}
+            </button>
+            <button class="btn btn-xs btn-gold" onclick={focusConflictSource}>
+              {appState.lang === "zh" ? "聚焦源节点" : "Focus source"}
+            </button>
+          </div>
+        {/if}
 
         <div class="insp-section f-mono">{t("gr_linked_edges")} · {selectedEdges.length}</div>
         {#each selectedEdges as e (e.id + ":" + e.relation)}
@@ -1513,7 +1600,7 @@
   .sub-bar .f-mono { flex-shrink: 0; }
 
   .seg-count {
-    font-size: 11.5px; line-height: 1.45; color: var(--t-4);
+    font-size: 12px; line-height: 1.45; color: var(--t-4);
     padding-left: 4px; margin-left: 2px; border-left: 1px solid var(--l-1);
     font-variant-numeric: tabular-nums;
   }
@@ -1540,7 +1627,7 @@
     opacity: 0.94;
   }
   .g-filter-note strong { font-size: 12px; font-weight: 600; color: var(--t-1); letter-spacing: 0.03em; }
-  .g-filter-note span { font-size: 11px; color: var(--t-4); line-height: 1.45; }
+  .g-filter-note span { font-size: 12px; color: var(--t-4); line-height: 1.45; }
 
   /* ---- 右上工具 ---- */
   .g-tools {
@@ -1562,8 +1649,8 @@
     padding: 8px 10px; background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
     display: flex; flex-direction: column; gap: 4px; pointer-events: none;
   }
-  .lg-title { font-size: 11.5px; line-height: 1.45; letter-spacing: 0.16em; color: var(--t-4); margin-bottom: 2px; }
-  .lg-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--t-3); }
+  .lg-title { font-size: 12px; line-height: 1.45; letter-spacing: 0.16em; color: var(--t-4); margin-bottom: 2px; }
+  .lg-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--t-3); }
 
   .lg-shape { width: 8px; height: 8px; display: inline-block; flex-shrink: 0; border: 1px solid var(--ok); }
   .lg-shape.ok { border-radius: 50%; transform: none; }
@@ -1577,7 +1664,7 @@
     position: absolute; right: 14px; bottom: 14px;
     display: flex; align-items: center; gap: 12px;
     padding: 5px 9px; background: var(--bg-1); border: 1px solid var(--l-1);
-    font-size: 11.5px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); pointer-events: none;
+    font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); pointer-events: none;
   }
   .g-telemetry b { color: var(--t-2); font-weight: 400; }
   .g-telemetry .live::before {
@@ -1587,7 +1674,7 @@
 
   .g-hint {
     position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
-    font-size: 11.5px; line-height: 1.45; color: var(--t-4); pointer-events: none; white-space: nowrap;
+    font-size: 12px; line-height: 1.45; color: var(--t-4); pointer-events: none; white-space: nowrap;
   }
 
   /* ---- 悬停卡 ---- */
@@ -1600,8 +1687,8 @@
   }
   @keyframes tt-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
   .tt-name { font-size: 12px; font-weight: 600; color: var(--t-1); }
-  .tt-meta { font-size: 11.5px; line-height: 1.45; color: var(--gold); margin-top: 2px; letter-spacing: 0.03em; }
-  .tt-detail { font-size: 11px; color: var(--t-3); margin-top: 3px; line-height: 1.4; }
+  .tt-meta { font-size: 12px; line-height: 1.45; color: var(--gold); margin-top: 2px; letter-spacing: 0.03em; }
+  .tt-detail { font-size: 12px; color: var(--t-3); margin-top: 3px; line-height: 1.4; }
 
   /* ---- Inspector ---- */
   .inspector {
@@ -1620,29 +1707,30 @@
   }
   .insp-title-wrap { min-width: 0; display: flex; flex-direction: column; }
   .insp-title { font-size: 12px; font-weight: 600; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .insp-sub { font-size: 11.5px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.04em; }
+  .insp-sub { font-size: 12px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.04em; }
 
   .insp-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; }
 
   .insp-risk {
     display: flex; align-items: center; gap: 7px;
     padding: 7px 8px; border: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 11px; color: var(--t-2);
+    font-size: 12px; color: var(--t-2);
   }
   .insp-risk.bad { border-left: 2px solid var(--err); }
-  .insp-risk strong { font-size: 11.5px; }
-  .insp-risk-note { margin-left: auto; font-size: 11.5px; line-height: 1.45; color: var(--t-4); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .insp-risk strong { font-size: 12px; }
+  .insp-risk-note { margin-left: auto; font-size: 12px; line-height: 1.45; color: var(--t-4); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .insp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--l-1); margin-top: 10px; }
   .ig-cell { background: var(--bg-1); padding: 7px 8px; display: flex; flex-direction: column; gap: 2px; }
-  .ig-cell span { font-size: 11.5px; line-height: 1.45; color: var(--t-4); }
-  .ig-cell b { font-size: 11.5px; font-weight: 500; color: var(--t-2); }
+  .ig-cell span { font-size: 12px; line-height: 1.45; color: var(--t-4); }
+  .ig-cell b { font-size: 12px; font-weight: 500; color: var(--t-2); }
 
   .insp-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .insp-conflict { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 
   .insp-section {
     margin-top: 13px; padding-bottom: 4px;
-    font-size: 11.5px; line-height: 1.45; letter-spacing: 0.13em; color: var(--gold);
+    font-size: 12px; line-height: 1.45; letter-spacing: 0.13em; color: var(--gold);
     border-bottom: 1px solid var(--l-1);
   }
 
@@ -1658,11 +1746,11 @@
     padding: 2px 0; border: none; background: transparent; color: inherit;
     cursor: pointer; text-align: left; font: inherit;
   }
-  .ir-name { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ir-rel { margin-left: auto; font-size: 11.5px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
+  .ir-name { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ir-rel { margin-left: auto; font-size: 12px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
   .ir-rebind { flex: 0 0 auto; display: flex; gap: 4px; }
   .ir-btn {
-    padding: 1px 6px; font-size: 11px; line-height: 1.45; white-space: nowrap;
+    padding: 1px 6px; font-size: 12px; line-height: 1.45; white-space: nowrap;
     border: 1px solid var(--l-1); background: transparent; color: var(--t-4);
     cursor: pointer; font-variant-numeric: tabular-nums;
   }
@@ -1673,13 +1761,13 @@
     margin-top: 8px; padding: 6px 8px; border-left: 2px solid var(--gold);
     background: var(--bg-0); display: flex; flex-direction: column; gap: 3px;
   }
-  .irh-main { font-size: 11px; color: var(--gold); letter-spacing: 0.04em; }
-  .irh-sub { font-size: 11px; color: var(--t-3); line-height: 1.45; }
+  .irh-main { font-size: 12px; color: var(--gold); letter-spacing: 0.04em; }
+  .irh-sub { font-size: 12px; color: var(--t-3); line-height: 1.45; }
   .insp-rebind-hint .ir-btn { align-self: flex-start; margin-top: 2px; }
 
   .insp-advice { margin-top: 14px; padding: 9px; border: 1px solid var(--l-1); background: var(--bg-0); }
-  .ia-title { font-size: 11.5px; font-weight: 600; color: var(--t-1); }
-  .insp-advice p { font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--t-3); margin: 4px 0 7px; }
+  .ia-title { font-size: 12px; font-weight: 600; color: var(--t-1); }
+  .insp-advice p { font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--t-3); margin: 4px 0 7px; }
 
   .sr-only {
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
