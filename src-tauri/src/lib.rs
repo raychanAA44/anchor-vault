@@ -271,6 +271,10 @@ pub fn run() {
             commands_ch02::vault_probe_envelope,
             commands_ch02::vault_check_passphrase_strength,
             commands_ch02::vault_forge_master_key,
+            commands_ch02::vault_envelope_info,
+            commands_ch02::vault_prepare_rotation_challenge,
+            commands_ch02::vault_rotate_master_key,
+            commands_ch02::vault_unlock_with_recovery,
             commands_ch02::vault_unlock,
             commands_ch02::vault_lock,
             commands_ch02::vault_rotate_passphrase,
@@ -348,6 +352,14 @@ pub fn run() {
             commands_ch02::vault_execute_shred,
             commands_ch02::vault_compile_paste,
             commands_ch02::vault_commit_paste_slot,
+            commands_ch02::vault_create_snapshot,
+            commands_ch02::vault_list_snapshots,
+            commands_ch02::vault_rollback_snapshot,
+            commands_ch02::vault_export_avbackup,
+            commands_ch02::vault_restore_avbackup,
+            commands_ch02::vault_run_cold_gc,
+            commands_ch02::vault_export_portable_archive,
+            commands_ch02::vault_export_offline_capsule,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

@@ -2999,6 +2999,36 @@ impl std::fmt::Debug for VaultRotateMasterKeyResponse {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
+pub struct PrepareRotationChallengeResponse {
+    #[zeroize(skip)]
+    pub challenge_id: String,
+    #[zeroize(skip)]
+    pub word_positions: Vec<u8>,
+    #[zeroize(skip)]
+    pub min_display_secs: u32,
+    #[zeroize(skip)]
+    pub expires_at_ms: i64,
+    #[serde(default)]
+    pub recovery_phrase_words: Vec<String>,
+}
+
+impl std::fmt::Debug for PrepareRotationChallengeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrepareRotationChallengeResponse")
+            .field("challenge_id", &self.challenge_id)
+            .field("word_positions", &self.word_positions)
+            .field("min_display_secs", &self.min_display_secs)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field(
+                "recovery_phrase_words",
+                &format!("<redacted {} words>", self.recovery_phrase_words.len()),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct VaultUnlockWithRecoveryRequest {
     pub recovery_phrase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

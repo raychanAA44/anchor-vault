@@ -1,6 +1,11 @@
 //! 安全域命令：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 安全偏好 / 指纹。
 
 use super::*;
+use crate::core::storage::envelope;
+use crate::ipc::{
+    PrepareRotationChallengeResponse, VaultEnvelopeInfo, VaultRotateMasterKeyRequest,
+    VaultRotateMasterKeyResponse, VaultUnlockWithRecoveryRequest,
+};
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_initialize_database(
@@ -107,6 +112,7 @@ pub async fn vault_forge_master_key(
 
     let envelope_version = prepared.envelope().version;
     let argon2_params = prepared.envelope().argon2_params;
+    let recovery_phrase_words = prepared.recovery_phrase_words().to_vec();
     state.install_unlocked(epoch_before, prepared)?;
     Ok(ForgeMasterKeyResponse {
         forged: true,
@@ -114,8 +120,64 @@ pub async fn vault_forge_master_key(
         envelope_status: EnvelopeStatus::Unlocked,
         argon2_params,
         migrated_from_dev: migrate_dev_vault,
-        recovery_phrase_words: Vec::new(),
+        recovery_phrase_words,
         recovery_slots: response_slots,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_envelope_info(
+    state: State<'_, VaultRuntime>,
+) -> Result<VaultEnvelopeInfo, IpcError> {
+    state.envelope_info()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_prepare_rotation_challenge(
+    state: State<'_, VaultRuntime>,
+) -> Result<PrepareRotationChallengeResponse, IpcError> {
+    state.prepare_rotation_challenge(envelope::now_millis())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_rotate_master_key(
+    app: tauri::AppHandle,
+    request: VaultRotateMasterKeyRequest,
+) -> Result<VaultRotateMasterKeyResponse, IpcError> {
+    let now_ms = envelope::now_millis();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = app.state::<VaultRuntime>();
+        runtime
+            .inner()
+            .rotate_master_key_with_clock(request, now_ms, None)
+    })
+    .await
+    .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_unlock_with_recovery(
+    state: State<'_, VaultRuntime>,
+    request: VaultUnlockWithRecoveryRequest,
+) -> Result<UnlockVaultResult, IpcError> {
+    let data_dir = state.data_dir().to_path_buf();
+    let epoch_before = state.session_epoch();
+    let envelope_io_lock = state.envelope_io_lock();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = envelope_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        VaultRuntime::unlock_with_recovery(&data_dir, &request)
+    })
+    .await
+    .map_err(join_error)??;
+    state.install_unlocked(epoch_before, prepared)?;
+    Ok(UnlockVaultResult {
+        unlocked: true,
+        envelope_status: EnvelopeStatus::Unlocked,
+        failed_attempts: 0,
+        retry_after_secs: 0,
+        message: None,
     })
 }
 

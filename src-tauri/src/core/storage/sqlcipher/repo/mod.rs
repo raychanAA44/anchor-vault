@@ -104,6 +104,7 @@ mod entities;
 mod helpers;
 mod mail;
 mod shred_whitelist;
+pub mod snapshots;
 
 pub use self::drafts_usage::*;
 pub use self::edges_groups::*;

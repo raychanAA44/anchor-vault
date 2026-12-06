@@ -58,7 +58,8 @@ use crate::ipc::{
     MutationDomain, MutationReceipt, OllamaProbeStatus, OverviewConflictItem, OverviewSnapshot,
     PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
     PasteExtractedField, PasteFormatKind, PastePrefillHint, PortableArchiveFormat,
-    PreflightCandidateScore, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
+    PreflightCandidateScore, PreflightScoreResponse, PrepareRotationChallengeResponse,
+    PrivateCopyRequest, PrivateCopyResponse,
     ProbeOllamaResponse, RebindEdgeRequest, RecoveryPhraseChallenge, RecoveryPhraseWordAnswer,
     RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
     ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RestoreAvBackupRequest,
@@ -3340,4 +3341,33 @@ fn p3a_contract_freeze_and_0006_schema_parity() {
         under_300kb_budget: true,
     };
     assert_roundtrip(&capsule_resp);
+}
+
+#[test]
+fn prepare_rotation_challenge_response_roundtrip_and_deny_unknown_fields() {
+    let words: Vec<String> = (0..24).map(|index| format!("word{index:02}")).collect();
+    let response = PrepareRotationChallengeResponse {
+        challenge_id: "rot_1760000000000_deadbeefdeadbeef".to_string(),
+        word_positions: vec![3, 11, 22],
+        min_display_secs: 10,
+        expires_at_ms: 1_760_000_600_000,
+        recovery_phrase_words: words,
+    };
+    assert_roundtrip(&response);
+    let encoded = serde_json::to_string(&response).unwrap();
+    assert!(!encoded.contains("unsafe-inline"));
+    let debug = format!("{response:?}");
+    assert!(!debug.contains("word00"), "Debug 必须脱敏恢复词");
+    assert!(debug.contains("3"));
+    assert!(debug.contains("10"));
+
+    let mut value = serde_json::to_value(&response).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected".to_string(), Value::Bool(true));
+    assert!(
+        serde_json::from_value::<PrepareRotationChallengeResponse>(value).is_err(),
+        "deny_unknown_fields 必须拒绝未知字段"
+    );
 }

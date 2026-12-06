@@ -2632,3 +2632,11 @@ export interface ExportOfflineCapsuleResponse {
   allowed_fields_applied: string[];
   under_300kb_budget: boolean;
 }
+
+export interface PrepareRotationChallengeResponse {
+  challenge_id: string;
+  word_positions: number[];
+  min_display_secs: number;
+  expires_at_ms: number;
+  recovery_phrase_words: string[];
+}

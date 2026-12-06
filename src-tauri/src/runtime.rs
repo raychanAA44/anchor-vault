@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,20 +19,30 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::core::backup::{avbackup, capsule_export, snapshot};
 use crate::core::clipboard;
 use crate::core::crypto::{
-    self, MailCredentialKey, PwdHmacKey, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB,
-    DEFAULT_ARGON2_PARALLELISM, KEY_LEN,
+    self, MailCredentialKey, PwdHmacKey, VaultMasterKeys, DEFAULT_ARGON2_ITERATIONS,
+    DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PARALLELISM, KEY_LEN, SALT_LEN,
 };
 use crate::core::entities::MailChannelProtocol;
 use crate::core::storage::cold::ColdStore;
-use crate::core::storage::envelope::{self, EnvelopeError, VaultEnvelope, ENVELOPE_FILE};
+use crate::core::storage::envelope::{
+    self, EnvelopeError, VaultEnvelope, VaultProcessLock, ENVELOPE_FILE,
+};
 use crate::core::storage::keys::VaultKeys;
 use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
-    Argon2Params, EnvelopeStatus, IpcError, LockVaultResult, RecoverySlot, SecurityPrefs,
-    VaultEnvelopeProbeResponse,
+    Argon2Params, BiometricStatus, CapsuleExcludedSensitiveCounts, CreateSnapshotRequest,
+    CreateSnapshotResponse, EnvelopeFormatVersion, EnvelopeStatus, ExportAvBackupRequest,
+    ExportAvBackupResponse, ExportOfflineCapsuleRequest, ExportOfflineCapsuleResponse,
+    ExportPortableArchiveRequest, ExportPortableArchiveResponse, IpcError, ListSnapshotsResponse,
+    LockVaultResult, PrepareRotationChallengeResponse, RecoveryPhraseChallenge,
+    RecoverySlot, RestoreAvBackupRequest, RestoreAvBackupResponse, RollbackSnapshotRequest,
+    RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SnapshotKind, SnapshotRecordDto,
+    VaultEnvelopeInfo, VaultEnvelopeProbeResponse, VaultRotateMasterKeyRequest,
+    VaultRotateMasterKeyResponse, VaultUnlockWithRecoveryRequest,
 };
 use crate::mail::bridge::ActiveBridge;
 
@@ -41,6 +51,8 @@ pub const IDLE_LOCK_MINUTES_CHOICES: [u32; 4] = [5, 15, 30, 60];
 pub const CLIPBOARD_TTL_SECS_CHOICES: [u64; 3] = [15, 30, 60];
 #[allow(dead_code)]
 pub const OAUTH_PENDING_TTL_MS: i64 = 10 * 60 * 1000;
+pub const ROTATION_MIN_DISPLAY_SECS: u32 = 10;
+pub const ROTATION_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000;
 #[allow(dead_code)]
 pub const PASTE_TRANSIENT_TTL_MS: i64 = 120 * 1000;
 #[allow(dead_code)]
@@ -151,6 +163,42 @@ impl Drop for SshKeygenGuard {
     }
 }
 
+/// 换钥四阶段故障注入点（生产命令恒传 `None`；单测模拟进程崩溃）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RekeyFaultPoint {
+    BeforePendingWrite,
+    AfterPendingBeforeRekey,
+    AfterRekeyBeforePrimaryReplace,
+    AfterPrimaryReplaceBeforePendingDelete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockCandidateKind {
+    Primary,
+    Pending,
+    Backup,
+    Snapshot,
+}
+
+struct UnlockCandidate {
+    kind: UnlockCandidateKind,
+    envelope: VaultEnvelope,
+    path: PathBuf,
+}
+
+/// 一次性恢复词展示挑战：绑定 `session_epoch`，`lock()` 立即清零移除。
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct RotationChallengeState {
+    pub challenge_id: String,
+    pub word_positions: Vec<u8>,
+    pub words: Vec<String>,
+    pub created_at_ms: i64,
+    pub min_display_secs: u32,
+    pub expires_at_ms: i64,
+    #[zeroize(skip)]
+    pub session_epoch: u64,
+}
+
 pub struct VaultRuntime {
     data_dir: PathBuf,
     db_path: PathBuf,
@@ -158,6 +206,7 @@ pub struct VaultRuntime {
     state: Mutex<VaultSessionState>,
     security_prefs: Mutex<SecurityPrefs>,
     active_envelope: Mutex<Option<VaultEnvelope>>,
+    session_secrets: Mutex<Option<SessionKeySnapshot>>,
     last_activity_ms: AtomicI64,
     last_otp_purge_ms: AtomicI64,
     envelope_io_lock: Arc<Mutex<()>>,
@@ -168,6 +217,7 @@ pub struct VaultRuntime {
     paste_slots: Mutex<HashMap<String, PasteTransientSlot>>,
     #[allow(dead_code)]
     ssh_keygen_busy: Arc<AtomicBool>,
+    rotation_challenge: Mutex<Option<RotationChallengeState>>,
 }
 
 pub enum VaultSessionState {
@@ -184,16 +234,51 @@ pub struct VaultSession {
     pub mail_key: crate::core::crypto::MailCredentialKey,
 }
 
+/// 会话密钥快照：仅存于运行时内存，锁屏即清零丢弃。
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SessionKeySnapshot {
+    pub db_key: [u8; KEY_LEN],
+    pub cold_root_key: [u8; KEY_LEN],
+    pub hkdf_salt: [u8; SALT_LEN],
+    #[zeroize(skip)]
+    pub envelope: Option<VaultEnvelope>,
+}
+
+impl SessionKeySnapshot {
+    pub fn from_master_keys(
+        keys: &VaultMasterKeys,
+        hkdf_salt: [u8; SALT_LEN],
+        envelope: VaultEnvelope,
+    ) -> Self {
+        Self {
+            db_key: *keys.db_key,
+            cold_root_key: *keys.cold_root_key,
+            hkdf_salt,
+            envelope: Some(envelope),
+        }
+    }
+
+    pub fn master_keys(&self) -> VaultMasterKeys {
+        VaultMasterKeys::from_parts(self.db_key, self.cold_root_key)
+    }
+}
+
 /// 一次成功解锁/创建所需的全部内存对象；由 `spawn_blocking` 离线构造后
 /// 再原子安装进运行时，避免在 async 线程执行 Argon2id。
 pub struct PreparedUnlock {
     envelope: VaultEnvelope,
     session: VaultSession,
+    session_keys: SessionKeySnapshot,
+    recovery_phrase_words: Zeroizing<Vec<String>>,
 }
 
 impl PreparedUnlock {
     pub fn envelope(&self) -> &VaultEnvelope {
         &self.envelope
+    }
+
+    pub fn recovery_phrase_words(&self) -> &[String] {
+        self.recovery_phrase_words.as_slice()
     }
 }
 
@@ -201,6 +286,10 @@ impl std::fmt::Debug for PreparedUnlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedUnlock")
             .field("envelope", &self.envelope)
+            .field(
+                "recovery_phrase_words",
+                &format!("<redacted {} words>", self.recovery_phrase_words.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -279,6 +368,7 @@ impl VaultRuntime {
             state: Mutex::new(VaultSessionState::Locked),
             security_prefs: Mutex::new(security_prefs),
             active_envelope: Mutex::new(None),
+            session_secrets: Mutex::new(None),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
             last_otp_purge_ms: AtomicI64::new(0),
             envelope_io_lock: Arc::new(Mutex::new(())),
@@ -288,6 +378,7 @@ impl VaultRuntime {
             oauth_refresh_inflight: Arc::new(Mutex::new(HashMap::new())),
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
+            rotation_challenge: Mutex::new(None),
         }
     }
 
@@ -313,6 +404,12 @@ impl VaultRuntime {
             pwd_hmac,
             mail_key,
         };
+        let session_keys = SessionKeySnapshot {
+            db_key: *keys.subkeys().db(),
+            cold_root_key: *keys.subkeys().cold(),
+            hkdf_salt: [0u8; SALT_LEN],
+            envelope: None,
+        };
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| DbError::Exec(format!("密码指纹回填失败: {err}")))?;
         crate::mail::ingest::repair_legacy_mail_redaction(&session.db, &session.cold)
@@ -331,6 +428,7 @@ impl VaultRuntime {
             state: Mutex::new(VaultSessionState::Unlocked(session)),
             security_prefs: Mutex::new(load_security_prefs(&data_dir)),
             active_envelope: Mutex::new(None),
+            session_secrets: Mutex::new(Some(session_keys)),
             last_activity_ms: AtomicI64::new(envelope::now_millis()),
             last_otp_purge_ms: AtomicI64::new(0),
             envelope_io_lock: Arc::new(Mutex::new(())),
@@ -340,6 +438,7 @@ impl VaultRuntime {
             oauth_refresh_inflight: Arc::new(Mutex::new(HashMap::new())),
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
+            rotation_challenge: Mutex::new(None),
         })
     }
 
@@ -404,6 +503,12 @@ impl VaultRuntime {
             }
             if let Ok(mut slots) = self.paste_slots.lock() {
                 slots.clear();
+            }
+            if let Ok(mut challenge) = self.rotation_challenge.lock() {
+                *challenge = None;
+            }
+            if let Ok(mut secrets) = self.session_secrets.lock() {
+                *secrets = None;
             }
         }
         for bridge in to_reap {
@@ -830,6 +935,9 @@ impl VaultRuntime {
             ));
         }
         *guard = VaultSessionState::Unlocked(prepared.session);
+        if let Ok(mut secrets) = self.session_secrets.lock() {
+            *secrets = Some(prepared.session_keys);
+        }
         // 在仍持有 state 锁时写入活动信封，确保并发 lock() 一定在其后清空。
         if let Ok(mut active) = self.active_envelope.lock() {
             *active = Some(prepared.envelope);
@@ -853,6 +961,11 @@ impl VaultRuntime {
             return Err(IpcError::crypto_locked(
                 "口令轮换期间金库已锁定，已丢弃本次信封更新",
             ));
+        }
+        if let Ok(mut secrets) = self.session_secrets.lock() {
+            if let Some(secrets) = secrets.as_mut() {
+                secrets.envelope = Some(envelope.clone());
+            }
         }
         let mut active = self
             .active_envelope
@@ -979,10 +1092,11 @@ impl VaultRuntime {
         Ok(())
     }
 
-    /// 读取并校验 `vault.envelope`，执行持久化退避与 Argon2id 解锁。
+    /// 读取并校验候选信封，执行持久化退避与 Argon2id 解锁。
     ///
-    /// 主信封缺失/损坏时从同代 `.bak` 恢复；恢复成功后必须先以用户口令完成
-    /// `open_root_key`（AEAD tag + AAD 通过），才把已验证信封写回修复主文件。
+    /// 候选顺序：`vault.envelope` -> `vault.envelope.pending` -> `vault.envelope.bak`
+    /// -> 最新 `PreRekey` 快照内信封。只有「信封可解密」且「实测验库成功」才采纳；
+    /// 任何失败路径都严禁删除候选信封。
     pub fn prepare_unlock(data_dir: &Path, passphrase: &str) -> Result<PreparedUnlock, IpcError> {
         let envelope_path = data_dir.join(ENVELOPE_FILE);
         envelope::with_path_lock(&envelope_path, || {
@@ -997,53 +1111,170 @@ impl VaultRuntime {
         passphrase: &str,
         envelope_path: &Path,
     ) -> Result<PreparedUnlock, IpcError> {
-        let (mut envelope, recovered) = match VaultEnvelope::load(envelope_path) {
-            Ok(envelope) => (envelope, false),
-            Err(_) => (
-                VaultEnvelope::load_with_recovery_locked(envelope_path).map_err(envelope_error)?,
-                true,
-            ),
-        };
         let now_ms = envelope::now_millis();
-
-        if let Some(retry_after_secs) = envelope.active_cooldown_secs(now_ms) {
-            return Err(rate_limited_error(
-                envelope.failed_attempts,
-                retry_after_secs,
-            ));
+        if let Ok(primary) = VaultEnvelope::load_with_recovery_locked(envelope_path) {
+            if let Some(retry_after_secs) = primary.active_cooldown_secs(now_ms) {
+                return Err(rate_limited_error(
+                    primary.failed_attempts,
+                    retry_after_secs,
+                ));
+            }
         }
 
-        let root_key = match envelope.open_root_key(passphrase.as_bytes()) {
-            Ok(root_key) => root_key,
-            Err(_) => {
-                envelope.record_failure(now_ms);
-                let failed_attempts = envelope.failed_attempts;
-                envelope
-                    .save_atomic_locked(envelope_path)
-                    .map_err(envelope_error)?;
-                let retry_after_secs = envelope.active_cooldown_secs(now_ms).unwrap_or(0);
-                return Err(if retry_after_secs > 0 {
-                    rate_limited_error(failed_attempts, retry_after_secs)
-                } else {
-                    wrong_passphrase_error(failed_attempts)
+        let candidates = Self::collect_unlock_candidates(data_dir);
+        if candidates.is_empty() {
+            return Err(envelope_error(EnvelopeError::NotFound));
+        }
+
+        let mut decrypted_any = false;
+        let mut last_error: Option<IpcError> = None;
+        for candidate in candidates {
+            let keys = match candidate
+                .envelope
+                .open_master_keys_with_passphrase(passphrase.as_bytes())
+            {
+                Ok(keys) => keys,
+                Err(_) => continue,
+            };
+            decrypted_any = true;
+            match Self::adopt_candidate(data_dir, candidate, keys) {
+                Ok(prepared) => return Ok(prepared),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        if !decrypted_any {
+            let (failed_attempts, retry_after_secs) =
+                Self::record_primary_failure(envelope_path, now_ms)?;
+            return Err(if retry_after_secs > 0 {
+                rate_limited_error(failed_attempts, retry_after_secs)
+            } else {
+                wrong_passphrase_error(failed_attempts)
+            });
+        }
+        if let Some(err) = last_error {
+            return Err(err);
+        }
+        Err(IpcError::storage(
+            "没有任何候选信封能打开当前 vault.db；全部候选信封均已保留未删除",
+        ))
+    }
+
+    fn collect_unlock_candidates(data_dir: &Path) -> Vec<UnlockCandidate> {
+        let primary_path = envelope::envelope_path(data_dir);
+        let mut candidates = Vec::new();
+        if let Ok(envelope) = VaultEnvelope::load_with_recovery_locked(&primary_path) {
+            candidates.push(UnlockCandidate {
+                kind: UnlockCandidateKind::Primary,
+                envelope,
+                path: primary_path.clone(),
+            });
+        }
+        if let Ok(Some(envelope)) = VaultEnvelope::load_pending(data_dir) {
+            candidates.push(UnlockCandidate {
+                kind: UnlockCandidateKind::Pending,
+                envelope,
+                path: envelope::pending_envelope_path(data_dir),
+            });
+        }
+        let backup_path = envelope::envelope_backup_path(data_dir);
+        if let Ok(envelope) = VaultEnvelope::load(&backup_path) {
+            candidates.push(UnlockCandidate {
+                kind: UnlockCandidateKind::Backup,
+                envelope,
+                path: backup_path,
+            });
+        }
+        for path in snapshot::latest_snapshot_envelopes(data_dir, SnapshotKind::PreRekey) {
+            if let Ok(envelope) = VaultEnvelope::load(&path) {
+                candidates.push(UnlockCandidate {
+                    kind: UnlockCandidateKind::Snapshot,
+                    envelope,
+                    path,
                 });
             }
-        };
+        }
+        candidates
+    }
 
-        let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
-        let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
-            .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-
-        // 只有 AEAD/AAD 验证通过后才允许把恢复出的信封写回主文件。
-        if recovered || envelope.failed_attempts != 0 || envelope.cooldown_until_ms.is_some() {
-            envelope.clear_failures();
-            envelope
-                .save_atomic_locked(envelope_path)
-                .map_err(envelope_error)?;
+    fn adopt_candidate(
+        data_dir: &Path,
+        candidate: UnlockCandidate,
+        keys: VaultMasterKeys,
+    ) -> Result<PreparedUnlock, IpcError> {
+        let db_path = data_dir.join("vault.db");
+        if db_path.is_file() {
+            let probe = SqlCipherDb::open_existing_no_create(&db_path, &keys.db_key[..])
+                .map_err(|err| IpcError::storage(format!("候选信封无法打开当前库: {err}")))?;
+            drop(probe);
         }
 
-        let session = Self::open_session(data_dir, &keys)?;
-        Ok(PreparedUnlock { envelope, session })
+        let hkdf_salt = candidate
+            .envelope
+            .hkdf_salt()
+            .map_err(envelope_error)?;
+        let primary_path = envelope::envelope_path(data_dir);
+        let mut adopted = candidate.envelope.clone();
+        adopted.clear_failures();
+
+        match candidate.kind {
+            UnlockCandidateKind::Primary => {
+                adopted
+                    .save_atomic_locked(&primary_path)
+                    .map_err(envelope_error)?;
+                if VaultEnvelope::exists(&envelope::pending_envelope_path(data_dir)) {
+                    let _ = VaultEnvelope::remove_pending_synced(data_dir);
+                }
+            }
+            UnlockCandidateKind::Pending => {
+                adopted
+                    .save_primary_only_locked(&primary_path)
+                    .map_err(envelope_error)?;
+                envelope::destroy_backup_locked(&primary_path).map_err(envelope_error)?;
+                adopted
+                    .save_backup_only_locked(&primary_path)
+                    .map_err(envelope_error)?;
+                VaultEnvelope::remove_pending_synced(data_dir).map_err(envelope_error)?;
+            }
+            UnlockCandidateKind::Backup => {
+                adopted
+                    .save_atomic_locked(&primary_path)
+                    .map_err(envelope_error)?;
+            }
+            UnlockCandidateKind::Snapshot => {
+                // 只有该快照信封能打开当前库时才晋升为主信封，避免下次解锁再次漂移。
+                adopted
+                    .save_atomic_locked(&primary_path)
+                    .map_err(envelope_error)?;
+                let _ = &candidate.path;
+            }
+        }
+
+        let session = Self::open_session(data_dir, &keys, &hkdf_salt, Some(&adopted))?;
+        let session_keys =
+            SessionKeySnapshot::from_master_keys(&keys, hkdf_salt, adopted.clone());
+        Ok(PreparedUnlock {
+            envelope: adopted,
+            session,
+            session_keys,
+            recovery_phrase_words: Zeroizing::new(Vec::new()),
+        })
+    }
+
+    fn record_primary_failure(
+        envelope_path: &Path,
+        now_ms: i64,
+    ) -> Result<(u32, u64), IpcError> {
+        let Ok(mut envelope) = VaultEnvelope::load_with_recovery_locked(envelope_path) else {
+            return Ok((0, 0));
+        };
+        envelope.record_failure(now_ms);
+        let failed_attempts = envelope.failed_attempts;
+        let retry_after_secs = envelope.active_cooldown_secs(now_ms).unwrap_or(0);
+        envelope
+            .save_atomic_locked(envelope_path)
+            .map_err(envelope_error)?;
+        Ok((failed_attempts, retry_after_secs))
     }
 
     /// 创建新信封；`migrate_dev_vault` 仅 debug/test 可编译。
@@ -1107,17 +1338,35 @@ impl VaultRuntime {
                 "vault.envelope.bak 可恢复；请使用解锁恢复，禁止覆盖",
             ));
         }
+        let _ = recovery_slots; // v2 双槽信封取代 v1 恢复槽。
         envelope::validate_production_params(&params).map_err(envelope_error)?;
-        let root_key = crate::core::crypto::MasterKey::from_bytes(
+        let master_keys = VaultMasterKeys::from_parts(
             crypto::random_bytes::<KEY_LEN>()
-                .map_err(|err| IpcError::storage(format!("RootKey 随机源不可用: {err}")))?,
+                .map_err(|err| IpcError::storage(format!("DbKey 随机源不可用: {err}")))?,
+            crypto::random_bytes::<KEY_LEN>()
+                .map_err(|err| IpcError::storage(format!("ColdRootKey 随机源不可用: {err}")))?,
         );
-        let envelope =
-            VaultEnvelope::forge(passphrase.as_bytes(), params, recovery_slots, &root_key)
-                .map_err(envelope_error)?;
-        let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
-        let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
-            .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
+        let hkdf_salt = crypto::random_bytes::<SALT_LEN>()
+            .map_err(|err| IpcError::storage(format!("HKDF 盐随机源不可用: {err}")))?;
+        let words = crate::core::bip39::generate_mnemonic_24()
+            .map_err(|err| IpcError::storage(format!("24 词恢复短语生成失败: {err}")))?;
+        let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let envelope = VaultEnvelope::forge_v2(
+            passphrase.as_bytes(),
+            Some(&word_refs),
+            params,
+            &master_keys,
+            &hkdf_salt,
+            1,
+            None,
+        )
+        .map_err(envelope_error)?;
+        let opened = envelope
+            .open_master_keys_with_passphrase(passphrase.as_bytes())
+            .map_err(envelope_error)?;
+        if opened.encode_pair_bytes()[..] != master_keys.encode_pair_bytes()[..] {
+            return Err(IpcError::storage("v2 信封创建后自检失败：主密钥不一致"));
+        }
 
         let artifacts = DbArtifacts::capture(data_dir);
         // 先原子落盘信封，再打开会话；任一步失败都必须回滚本轮半成品。
@@ -1125,14 +1374,26 @@ impl VaultRuntime {
             rollback_forge_attempt(data_dir, &artifacts);
             return Err(envelope_error(err));
         }
-        let session = match Self::open_session(data_dir, &keys) {
+        let session = match Self::open_session(
+            data_dir,
+            &master_keys,
+            &hkdf_salt,
+            Some(&envelope),
+        ) {
             Ok(session) => session,
             Err(err) => {
                 rollback_forge_attempt(data_dir, &artifacts);
                 return Err(err);
             }
         };
-        Ok(PreparedUnlock { envelope, session })
+        let session_keys =
+            SessionKeySnapshot::from_master_keys(&master_keys, hkdf_salt, envelope.clone());
+        Ok(PreparedUnlock {
+            envelope,
+            session,
+            session_keys,
+            recovery_phrase_words: words,
+        })
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -1161,10 +1422,20 @@ impl VaultRuntime {
             .open_root_key(passphrase.as_bytes())
             .map_err(envelope_error)?;
         let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
-        let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
+        let master_keys = VaultMasterKeys::from_v1_root_key(&root_key, &hkdf_salt)
             .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-        // 先验证旧库/冷块在旧 RootKey 下真实可读，再落盘待清理标记与新信封。
-        let session = match Self::open_session(data_dir, &keys) {
+        // v1 兼容守卫：legacy `VaultKeys` 映射必须与 v2 主密钥对的 DbKey 完全一致。
+        let legacy = VaultKeys::from_root_key(&root_key, &hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("v1 子密钥派生失败: {err}")))?;
+        if legacy.subkeys().db()[..] != master_keys.db_key[..] {
+            return Err(IpcError::storage("v1 RootKey 映射与 v2 主密钥对不一致"));
+        }
+        let session = match Self::open_session(
+            data_dir,
+            &master_keys,
+            &hkdf_salt,
+            Some(&envelope),
+        ) {
             Ok(session) => session,
             Err(err) => {
                 rollback_db_artifacts(data_dir, &artifacts);
@@ -1189,7 +1460,14 @@ impl VaultRuntime {
         if let Err(err) = envelope::clear_dev_migration_marker(data_dir) {
             return Err(envelope_error(err));
         }
-        Ok(PreparedUnlock { envelope, session })
+        let session_keys =
+            SessionKeySnapshot::from_master_keys(&master_keys, hkdf_salt, envelope.clone());
+        Ok(PreparedUnlock {
+            envelope,
+            session,
+            session_keys,
+            recovery_phrase_words: Zeroizing::new(Vec::new()),
+        })
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -1219,10 +1497,17 @@ impl VaultRuntime {
         envelope::destroy_legacy_dev_material(data_dir).map_err(envelope_error)?;
         envelope::clear_dev_migration_marker(data_dir).map_err(envelope_error)?;
         let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
-        let keys = VaultKeys::from_root_key(&root_key, &hkdf_salt)
+        let master_keys = VaultMasterKeys::from_v1_root_key(&root_key, &hkdf_salt)
             .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
-        let session = Self::open_session(data_dir, &keys)?;
-        Ok(PreparedUnlock { envelope, session })
+        let session = Self::open_session(data_dir, &master_keys, &hkdf_salt, Some(&envelope))?;
+        let session_keys =
+            SessionKeySnapshot::from_master_keys(&master_keys, hkdf_salt, envelope.clone());
+        Ok(PreparedUnlock {
+            envelope,
+            session,
+            session_keys,
+            recovery_phrase_words: Zeroizing::new(Vec::new()),
+        })
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -1391,18 +1676,77 @@ impl VaultRuntime {
         })
     }
 
-    fn open_session(data_dir: &Path, keys: &VaultKeys) -> Result<VaultSession, IpcError> {
+    fn current_schema_version(db: &SqlCipherDb) -> Result<i64, IpcError> {
+        let has_meta = db
+            .query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_meta';",
+            )
+            .map_err(|err| IpcError::storage(format!("探测 _meta 失败: {err}")))?;
+        if has_meta == 0 {
+            return Ok(0);
+        }
+        db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )
+        .map_err(|err| IpcError::storage(format!("读取 schema_version 失败: {err}")))
+    }
+
+    /// 打开/迁移会话。迁移前强制快照门：`0 < current < LATEST` 时必须先落盘
+    /// 并通过四重取证的 `PreMigration` 快照，任何一步失败都绝不调用
+    /// `db.initialize()`，磁盘 `schema_version` 保持原值。
+    fn open_session(
+        data_dir: &Path,
+        master_keys: &VaultMasterKeys,
+        hkdf_salt: &[u8; SALT_LEN],
+        envelope_snapshot: Option<&VaultEnvelope>,
+    ) -> Result<VaultSession, IpcError> {
+        use crate::core::storage::sqlcipher::LATEST_SCHEMA_VERSION;
+
         let db_path = data_dir.join("vault.db");
-        let mut db = SqlCipherDb::open(&db_path, keys.subkeys().db())
+        let mut db = SqlCipherDb::open(&db_path, &master_keys.db_key[..])
             .map_err(|err| IpcError::storage(format!("SQLCipher 打开失败: {err}")))?;
-        db.initialize()
-            .map_err(|err| IpcError::storage(format!("SQLCipher 迁移失败: {err}")))?;
-        let cold = ColdStore::new(data_dir, *keys.subkeys().cold())
+        let current_version = Self::current_schema_version(&db)?;
+
+        let subkeys = master_keys
+            .derive_subkeys(hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("子密钥派生失败: {err}")))?;
+        let cold = ColdStore::new(data_dir, *subkeys.cold())
             .map_err(|err| IpcError::storage(format!("冷块存储初始化失败: {err}")))?;
+
+        if current_version > 0 && current_version < LATEST_SCHEMA_VERSION {
+            let record = snapshot::create_snapshot_artifacts(
+                &db,
+                &cold,
+                data_dir,
+                &master_keys,
+                hkdf_salt,
+                envelope_snapshot,
+                SnapshotKind::PreMigration,
+                Some("pre-migration"),
+                envelope::now_millis(),
+            )
+            .map_err(|err| {
+                IpcError::storage(format!("迁移前强制快照失败（已中止升级，库保持 v{current_version}）: {err}"))
+            })?;
+            db.initialize()
+                .map_err(|err| IpcError::storage(format!("SQLCipher 迁移失败: {err}")))?;
+            snapshot::insert_and_prune_snapshots(
+                &db,
+                &record,
+                data_dir,
+                snapshot::DEFAULT_MAX_RETAINED,
+            )
+            .map_err(|err| IpcError::storage(format!("写入迁移前快照记录失败: {err}")))?;
+        } else {
+            db.initialize()
+                .map_err(|err| IpcError::storage(format!("SQLCipher 迁移失败: {err}")))?;
+        }
+
         let index = AdjacencyIndex::build(&db)
             .map_err(|err| IpcError::storage(format!("邻接索引构建失败: {err}")))?;
-        let pwd_hmac = PwdHmacKey::from_bytes(*keys.subkeys().pwd_hmac());
-        let mail_key = MailCredentialKey::from_bytes(*keys.subkeys().mail());
+        let pwd_hmac = PwdHmacKey::from_bytes(*subkeys.pwd_hmac());
+        let mail_key = MailCredentialKey::from_bytes(*subkeys.mail());
+        drop(subkeys);
         let session = VaultSession {
             db,
             cold,
@@ -1420,6 +1764,980 @@ impl VaultRuntime {
         )
         .map_err(|err| IpcError::storage(format!("滞留粉碎回执收口失败: {err}")))?;
         Ok(session)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3A · 信封信息 / 轮换挑战 / 两阶段换钥 / 解锁自愈
+    // -----------------------------------------------------------------------
+
+    fn build_envelope_info(
+        envelope: Option<&VaultEnvelope>,
+        pending: Option<&VaultEnvelope>,
+    ) -> VaultEnvelopeInfo {
+        let format_version = match envelope.map(|item| item.version) {
+            Some(2) => EnvelopeFormatVersion::V2,
+            _ => EnvelopeFormatVersion::V1,
+        };
+        VaultEnvelopeInfo {
+            format_version,
+            generation: envelope.map(|item| item.generation).unwrap_or(1),
+            has_recovery_slot: envelope.map(|item| item.has_recovery_slot()).unwrap_or(false),
+            has_pending_rekey: pending.is_some(),
+            pending_generation: pending.map(|item| item.generation),
+            biometric_status: BiometricStatus::DisabledNoDpapi,
+            argon2_params: envelope.map(|item| item.argon2_params),
+        }
+    }
+
+    /// 只读探测：不运行 Argon2id，也不打开 `vault.db`。
+    pub fn envelope_info(&self) -> Result<VaultEnvelopeInfo, IpcError> {
+        let io_lock = self.envelope_io_lock();
+        let _guard = io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let primary = envelope::envelope_path(&self.data_dir);
+        let envelope = VaultEnvelope::load_with_recovery_locked(&primary).ok();
+        let pending = VaultEnvelope::load_pending(&self.data_dir)
+            .ok()
+            .flatten();
+        Ok(Self::build_envelope_info(envelope.as_ref(), pending.as_ref()))
+    }
+
+    pub fn prepare_rotation_challenge(
+        &self,
+        now_ms: i64,
+    ) -> Result<PrepareRotationChallengeResponse, IpcError> {
+        self.with_session(|_| Ok(()))?;
+        let words = crate::core::bip39::generate_mnemonic_24()
+            .map_err(|err| IpcError::storage(format!("24 词恢复短语生成失败: {err}")))?;
+        let mut positions: Vec<u8> = Vec::with_capacity(3);
+        while positions.len() < 3 {
+            let byte = crypto::random_bytes::<1>()
+                .map_err(|err| IpcError::storage(format!("随机源不可用: {err}")))?[0];
+            let position = (byte % 24) + 1;
+            if !positions.contains(&position) {
+                positions.push(position);
+            }
+        }
+        positions.sort_unstable();
+        let challenge_id = format!(
+            "rot_{now_ms}_{}",
+            crypto::hex_encode(
+                &crypto::random_bytes::<8>()
+                    .map_err(|err| IpcError::storage(format!("随机源不可用: {err}")))?
+            )
+        );
+        let expires_at_ms = now_ms + ROTATION_CHALLENGE_TTL_MS;
+        let response = PrepareRotationChallengeResponse {
+            challenge_id: challenge_id.clone(),
+            word_positions: positions.clone(),
+            min_display_secs: ROTATION_MIN_DISPLAY_SECS,
+            expires_at_ms,
+            recovery_phrase_words: words.to_vec(),
+        };
+        let state = RotationChallengeState {
+            challenge_id,
+            word_positions: positions,
+            words: words.to_vec(),
+            created_at_ms: now_ms,
+            min_display_secs: ROTATION_MIN_DISPLAY_SECS,
+            expires_at_ms,
+            session_epoch: self.session_epoch(),
+        };
+        let mut guard = self
+            .rotation_challenge
+            .lock()
+            .map_err(|_| IpcError::storage("轮换挑战锁已中毒"))?;
+        *guard = Some(state);
+        Ok(response)
+    }
+
+    fn verify_session_password(
+        snapshot: &SessionKeySnapshot,
+        password: &str,
+    ) -> Result<(), IpcError> {
+        let envelope = snapshot
+            .envelope
+            .as_ref()
+            .ok_or_else(|| IpcError::storage("当前会话缺少活动信封，无法二次鉴权"))?;
+        let keys = envelope
+            .open_master_keys_with_passphrase(password.as_bytes())
+            .map_err(|_| IpcError::validation_failed("主口令校验失败"))?;
+        if keys.db_key[..] != snapshot.db_key[..]
+            || keys.cold_root_key[..] != snapshot.cold_root_key[..]
+        {
+            return Err(IpcError::validation_failed("主口令与当前会话密钥不匹配"));
+        }
+        Ok(())
+    }
+
+    fn session_key_snapshot(&self) -> Result<SessionKeySnapshot, IpcError> {
+        self.session_secrets
+            .lock()
+            .map_err(|_| IpcError::storage("会话密钥锁已中毒"))?
+            .clone()
+            .ok_or_else(|| IpcError::crypto_locked("金库已锁定，请先解锁"))
+    }
+
+    fn rotation_answers_match(
+        challenge: &RotationChallengeState,
+        answers: &RecoveryPhraseChallenge,
+    ) -> bool {
+        if answers.challenge_id != challenge.challenge_id {
+            return false;
+        }
+        if challenge.word_positions.len() != answers.answers.len() {
+            return false;
+        }
+        for position in &challenge.word_positions {
+            let Some(answer) = answers
+                .answers
+                .iter()
+                .find(|answer| answer.position == *position)
+            else {
+                return false;
+            };
+            let expected = challenge
+                .words
+                .get((*position as usize).saturating_sub(1))
+                .map(|word| word.trim().to_lowercase())
+                .unwrap_or_default();
+            if answer.word.trim().to_lowercase() != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 两阶段 `.pending` 防变砖换钥。
+    pub fn rotate_master_key_with_clock(
+        &self,
+        request: VaultRotateMasterKeyRequest,
+        now_ms: i64,
+        fault_point: Option<RekeyFaultPoint>,
+    ) -> Result<VaultRotateMasterKeyResponse, IpcError> {
+        Self::enforce_passphrase_strength(&request.new_passphrase, request.confirm_weak_ack)?;
+        let data_dir = self.data_dir().to_path_buf();
+        let envelope_path = envelope::envelope_path(&data_dir);
+        let io_lock = self.envelope_io_lock();
+        let _io_guard = io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _process_lock = VaultProcessLock::acquire(&data_dir).map_err(|err| {
+            IpcError::conflict(format!("无法获取金库进程锁（另一实例正在运行）: {err}"))
+        })?;
+        let epoch = self.session_epoch();
+        let challenge = {
+            let mut guard = self
+                .rotation_challenge
+                .lock()
+                .map_err(|_| IpcError::storage("轮换挑战锁已中毒"))?;
+            guard
+                .take()
+                .ok_or_else(|| IpcError::invalid_argument("缺少一次性恢复词挑战；请先请求展示"))?
+        };
+        if challenge.session_epoch != epoch {
+            return Err(IpcError::crypto_locked(
+                "恢复词挑战对应的会话已变更（已锁定），请重新请求",
+            ));
+        }
+        if now_ms > challenge.expires_at_ms {
+            return Err(IpcError::validation_failed("恢复词挑战已过期，请重新请求"));
+        }
+        if now_ms < challenge.created_at_ms + i64::from(challenge.min_display_secs) * 1000 {
+            return Err(IpcError::validation_failed(
+                "恢复词展示不足 10 秒，已拒绝提前提交",
+            ));
+        }
+        let answers = request
+            .recovery_challenge
+            .as_ref()
+            .ok_or_else(|| IpcError::validation_failed("缺少恢复词回答"))?;
+        if !Self::rotation_answers_match(&challenge, answers) {
+            return Err(IpcError::validation_failed(
+                "恢复词校验失败，已拒绝换钥",
+            ));
+        }
+
+        struct Baseline {
+            cold_root_key: [u8; KEY_LEN],
+            hkdf_salt: [u8; SALT_LEN],
+            generation: u64,
+            vault_id: String,
+            params: Argon2Params,
+            pre_snapshot_id: String,
+        }
+
+        let secrets = self.session_key_snapshot()?;
+        let master_keys = secrets.master_keys();
+        let baseline = self.with_session(|session| {
+            Self::verify_session_password(&secrets, &request.current_passphrase)?;
+            let env = secrets
+                .envelope
+                .clone()
+                .ok_or_else(|| IpcError::storage("当前会话缺少活动 v2 信封"))?;
+            if env.version != envelope::ENVELOPE_VERSION_V2 {
+                return Err(IpcError::invalid_argument(
+                    "当前为 v1 信封；请先完成 v2 双槽迁移再执行换钥",
+                ));
+            }
+            let vault_id = env
+                .vault_id
+                .clone()
+                .ok_or_else(|| IpcError::storage("v2 信封缺少 vault_id"))?;
+            let params = env
+                .passphrase_slot
+                .as_ref()
+                .map(|slot| slot.argon2_params)
+                .ok_or_else(|| IpcError::storage("v2 信封缺少口令槽"))?;
+            let record = snapshot::create_snapshot_artifacts(
+                &session.db,
+                &session.cold,
+                &data_dir,
+                &master_keys,
+                &secrets.hkdf_salt,
+                Some(&env),
+                SnapshotKind::PreRekey,
+                Some("pre-rekey"),
+                now_ms,
+            )
+            .map_err(|err| IpcError::storage(format!("换钥前强制快照失败，已中止: {err}")))?;
+            snapshot::insert_and_prune_snapshots(
+                &session.db,
+                &record,
+                &data_dir,
+                snapshot::DEFAULT_MAX_RETAINED,
+            )
+            .map_err(|err| IpcError::storage(format!("写入换钥前快照记录失败: {err}")))?;
+            Ok(Baseline {
+                cold_root_key: secrets.cold_root_key,
+                hkdf_salt: secrets.hkdf_salt,
+                generation: env.generation,
+                vault_id,
+                params,
+                pre_snapshot_id: record.id,
+            })
+        })?;
+
+        let new_db_key = crypto::random_bytes::<KEY_LEN>()
+            .map_err(|err| IpcError::storage(format!("新 DbKey 随机源不可用: {err}")))?;
+        let new_keys = VaultMasterKeys::from_parts(new_db_key, baseline.cold_root_key);
+        let word_refs: Vec<&str> = challenge.words.iter().map(String::as_str).collect();
+        let new_envelope = VaultEnvelope::forge_v2(
+            request.new_passphrase.as_bytes(),
+            Some(&word_refs),
+            baseline.params,
+            &new_keys,
+            &baseline.hkdf_salt,
+            baseline.generation + 1,
+            Some(baseline.vault_id.clone()),
+        )
+        .map_err(envelope_error)?;
+
+        if fault_point == Some(RekeyFaultPoint::BeforePendingWrite) {
+            return Err(IpcError::storage("故障注入：BeforePendingWrite"));
+        }
+        new_envelope
+            .save_pending_synced(&data_dir)
+            .map_err(envelope_error)?;
+        if fault_point == Some(RekeyFaultPoint::AfterPendingBeforeRekey) {
+            return Err(IpcError::storage("故障注入：AfterPendingBeforeRekey"));
+        }
+
+        let session = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+            match std::mem::replace(&mut *guard, VaultSessionState::Locked) {
+                VaultSessionState::Unlocked(session) => session,
+                VaultSessionState::Locked => {
+                    return Err(IpcError::crypto_locked("金库已锁定，无法换钥"))
+                }
+            }
+        };
+        if self.session_epoch() != epoch {
+            drop(session);
+            return Err(IpcError::crypto_locked("换钥期间金库已锁定，已中止"));
+        }
+        if let Ok(mut secrets) = self.session_secrets.lock() {
+            *secrets = None;
+        }
+
+        let db_key_hex = Zeroizing::new(crypto::hex_encode(&new_db_key));
+        session
+            .db
+            .exit_wal_and_rekey(db_key_hex.as_str())
+            .map_err(|err| IpcError::storage(format!("数据库换钥失败: {err}")))?;
+        if fault_point == Some(RekeyFaultPoint::AfterRekeyBeforePrimaryReplace) {
+            return Err(IpcError::storage("故障注入：AfterRekeyBeforePrimaryReplace"));
+        }
+        SqlCipherDb::open_existing_no_create(&self.db_path, &new_db_key)
+            .map_err(|err| IpcError::storage(format!("换钥后复验失败: {err}")))?;
+
+        new_envelope
+            .save_primary_only_locked(&envelope_path)
+            .map_err(envelope_error)?;
+        envelope::destroy_backup_locked(&envelope_path).map_err(envelope_error)?;
+        new_envelope
+            .save_backup_only_locked(&envelope_path)
+            .map_err(envelope_error)?;
+        if fault_point == Some(RekeyFaultPoint::AfterPrimaryReplaceBeforePendingDelete) {
+            return Err(IpcError::storage(
+                "故障注入：AfterPrimaryReplaceBeforePendingDelete",
+            ));
+        }
+        VaultEnvelope::remove_pending_synced(&data_dir).map_err(envelope_error)?;
+        session
+            .db
+            .restore_wal_mode()
+            .map_err(|err| IpcError::storage(format!("恢复 WAL 模式失败: {err}")))?;
+
+        if self.session_epoch() != epoch {
+            drop(session);
+            return Err(IpcError::crypto_locked(
+                "换钥期间金库已锁定，已丢弃新会话（磁盘已安全升级）",
+            ));
+        }
+
+        let new_session_keys = SessionKeySnapshot::from_master_keys(
+            &new_keys,
+            baseline.hkdf_salt,
+            new_envelope.clone(),
+        );
+        drop(new_keys);
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+            if self.session_epoch() != epoch {
+                drop(session);
+                return Err(IpcError::crypto_locked("换钥期间金库已锁定，已丢弃新会话"));
+            }
+            *guard = VaultSessionState::Unlocked(session);
+            if let Ok(mut secrets) = self.session_secrets.lock() {
+                *secrets = Some(new_session_keys);
+            }
+            if let Ok(mut active) = self.active_envelope.lock() {
+                *active = Some(new_envelope.clone());
+            }
+        }
+        let _ = self.touch_activity();
+        let pending_probe = VaultEnvelope::load_pending(&data_dir).ok().flatten();
+        let info = Self::build_envelope_info(Some(&new_envelope), pending_probe.as_ref());
+        Ok(VaultRotateMasterKeyResponse {
+            rotated: true,
+            envelope_info: info,
+            envelope_status: EnvelopeStatus::Unlocked,
+            pre_snapshot_id: Some(baseline.pre_snapshot_id),
+            recovery_phrase_words: challenge.words.to_vec(),
+        })
+    }
+
+    /// 24 词恢复解锁（可选安全重包裹口令槽），失败时绝不删除任何候选信封。
+    pub fn unlock_with_recovery(
+        data_dir: &Path,
+        request: &VaultUnlockWithRecoveryRequest,
+    ) -> Result<PreparedUnlock, IpcError> {
+        if let Some(new_passphrase) = &request.new_passphrase {
+            Self::enforce_passphrase_strength(
+                new_passphrase,
+                request.confirm_weak_ack.unwrap_or(false),
+            )?;
+        }
+        let words: Zeroizing<Vec<String>> = Zeroizing::new(
+            request
+                .recovery_phrase
+                .split_whitespace()
+                .map(|word| word.to_string())
+                .collect(),
+        );
+        if words.len() != 24 {
+            return Err(IpcError::validation_failed("恢复短语必须为 24 个单词"));
+        }
+        let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        crate::core::bip39::mnemonic_24_to_entropy(&word_refs)
+            .map_err(|_| IpcError::validation_failed("恢复短语词表校验失败"))?;
+
+        let primary_path = envelope::envelope_path(data_dir);
+        envelope::with_path_lock(&primary_path, || {
+            let candidates = Self::collect_unlock_candidates(data_dir);
+            if candidates.is_empty() {
+                return Err(envelope_error(EnvelopeError::NotFound));
+            }
+            for candidate in candidates {
+                let keys = match candidate.envelope.open_master_keys_with_recovery(&word_refs) {
+                    Ok(keys) => keys,
+                    Err(_) => continue,
+                };
+                let db_path = data_dir.join("vault.db");
+                if SqlCipherDb::open_existing_no_create(&db_path, &keys.db_key[..]).is_err() {
+                    continue;
+                }
+                let hkdf_salt = candidate.envelope.hkdf_salt().map_err(envelope_error)?;
+                let mut adopted = candidate.envelope.clone();
+                adopted.clear_failures();
+                if let Some(new_passphrase) = &request.new_passphrase {
+                    adopted = adopted
+                        .rewrap_v2(
+                            &keys,
+                            new_passphrase.as_bytes(),
+                            Some(&word_refs),
+                            adopted.generation,
+                        )
+                        .map_err(envelope_error)?;
+                }
+                match candidate.kind {
+                    UnlockCandidateKind::Pending => {
+                        adopted
+                            .save_primary_only_locked(&primary_path)
+                            .map_err(envelope_error)?;
+                        envelope::destroy_backup_locked(&primary_path)
+                            .map_err(envelope_error)?;
+                        adopted
+                            .save_backup_only_locked(&primary_path)
+                            .map_err(envelope_error)?;
+                        VaultEnvelope::remove_pending_synced(data_dir)
+                            .map_err(envelope_error)?;
+                    }
+                    UnlockCandidateKind::Primary
+                    | UnlockCandidateKind::Backup
+                    | UnlockCandidateKind::Snapshot => {
+                        adopted
+                            .save_atomic_locked(&primary_path)
+                            .map_err(envelope_error)?;
+                        if VaultEnvelope::exists(&envelope::pending_envelope_path(data_dir)) {
+                            let _ = VaultEnvelope::remove_pending_synced(data_dir);
+                        }
+                    }
+                }
+                let session =
+                    Self::open_session(data_dir, &keys, &hkdf_salt, Some(&adopted))?;
+                let session_keys =
+                    SessionKeySnapshot::from_master_keys(&keys, hkdf_salt, adopted.clone());
+                return Ok(PreparedUnlock {
+                    envelope: adopted,
+                    session,
+                    session_keys,
+                    recovery_phrase_words: Zeroizing::new(Vec::new()),
+                });
+            }
+            Err(IpcError::storage(
+                "24 词恢复短语无法解锁任何候选信封；全部候选信封均已保留未删除",
+            ))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3A · 快照 / 备份 / 便携导出 / 冷块 GC
+    // -----------------------------------------------------------------------
+
+    fn snapshot_dto(record: &repo::snapshots::SnapshotRecord) -> SnapshotRecordDto {
+        SnapshotRecordDto {
+            id: record.id.clone(),
+            generation: record.generation,
+            kind: record.kind,
+            schema_version: record.schema_version,
+            file_name: record.file_name.clone(),
+            db_sha256: record.db_sha256.clone(),
+            referenced_blob_count: record.referenced_blobs.len() as u64,
+            envelope_path: record.envelope_path.clone(),
+            size_bytes: record.size_bytes,
+            created_at: record.created_at,
+        }
+    }
+
+    pub fn create_snapshot(
+        &self,
+        request: CreateSnapshotRequest,
+        now_ms: i64,
+    ) -> Result<CreateSnapshotResponse, IpcError> {
+        let data_dir = self.data_dir().to_path_buf();
+        let secrets = self.session_key_snapshot()?;
+        let master_keys = secrets.master_keys();
+        self.with_session(|session| {
+            let kind = request.kind;
+            let record = snapshot::create_snapshot_artifacts(
+                &session.db,
+                &session.cold,
+                &data_dir,
+                &master_keys,
+                &secrets.hkdf_salt,
+                secrets.envelope.as_ref(),
+                kind,
+                request.label.as_deref(),
+                now_ms,
+            )
+            .map_err(IpcError::storage)?;
+            let (pruned, retained) = snapshot::insert_and_prune_snapshots(
+                &session.db,
+                &record,
+                &data_dir,
+                snapshot::DEFAULT_MAX_RETAINED,
+            )
+            .map_err(IpcError::storage)?;
+            Ok(CreateSnapshotResponse {
+                snapshot: Self::snapshot_dto(&record),
+                pruned_snapshot_ids: pruned,
+                retained_count: retained,
+                cipher_integrity_ok: true,
+            })
+        })
+    }
+
+    pub fn list_snapshots(&self) -> Result<ListSnapshotsResponse, IpcError> {
+        self.with_session(|session| {
+            let records = repo::snapshots::list_snapshot_records(&session.db)
+                .map_err(IpcError::storage)?;
+            Ok(ListSnapshotsResponse {
+                snapshots: records.iter().map(Self::snapshot_dto).collect(),
+                max_retained: snapshot::DEFAULT_MAX_RETAINED,
+            })
+        })
+    }
+
+    /// 回滚到指定快照：先写 `safety_pre_snapshot`，再原子换回同代 `vault.db`
+    /// 与 `vault.envelope`，最后重新安装会话。
+    pub fn rollback_snapshot(
+        &self,
+        request: RollbackSnapshotRequest,
+        now_ms: i64,
+    ) -> Result<RollbackSnapshotResponse, IpcError> {
+        if !request.confirm_overwrite {
+            return Err(IpcError::validation_failed(
+                "回滚会覆盖当前主库；必须显式 confirm_overwrite",
+            ));
+        }
+        let data_dir = self.data_dir().to_path_buf();
+        let db_path = self.db_path.clone();
+        let envelope_path = envelope::envelope_path(&data_dir);
+        let _process_lock = VaultProcessLock::acquire(&data_dir).map_err(|err| {
+            IpcError::conflict(format!("无法获取金库进程锁（另一实例正在运行）: {err}"))
+        })?;
+        let io_lock = self.envelope_io_lock();
+        let _io_guard = io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        struct RollbackPlan {
+            record: repo::snapshots::SnapshotRecord,
+            snapshot_keys: VaultMasterKeys,
+            snapshot_envelope: VaultEnvelope,
+            snapshot_dir: PathBuf,
+            safety_record: repo::snapshots::SnapshotRecord,
+        }
+
+        let secrets = self.session_key_snapshot()?;
+        let master_keys = secrets.master_keys();
+
+        let plan = self.with_session(|session| {
+            Self::verify_session_password(&secrets, &request.master_password)?;
+            let record = repo::snapshots::get_snapshot_record(&session.db, &request.snapshot_id)
+                .map_err(IpcError::storage)?
+                .ok_or_else(|| IpcError::not_found("指定快照不存在"))?;
+            let dir = snapshot::snapshot_dir(&data_dir, &record.id);
+            let snap_db = dir.join(&record.file_name);
+            let actual_sha = sha256_file_hex(&snap_db).map_err(IpcError::storage)?;
+            if actual_sha != record.db_sha256 {
+                return Err(IpcError::storage("快照数据库 SHA-256 与记录不一致，拒绝回滚"));
+            }
+            let snap_envelope = VaultEnvelope::load(&dir.join(snapshot::SNAPSHOT_ENVELOPE_FILE))
+                .map_err(envelope_error)?;
+            let current_backup_key = master_keys
+                .derive_backup_key(&secrets.hkdf_salt)
+                .map_err(|err| IpcError::storage(format!("派生备份密钥失败: {err}")))?;
+            let manifest = snapshot::verify_snapshot_dir(&dir, &current_backup_key)
+                .map_err(IpcError::storage)?;
+            if manifest.id != record.id {
+                return Err(IpcError::storage("快照清单 ID 与数据库记录不一致"));
+            }
+            let snapshot_keys = match snap_envelope
+                .open_master_keys_with_passphrase(request.master_password.as_bytes())
+            {
+                Ok(keys) => {
+                    // 仅当冷块根一致时允许复用同代口令（回滚后冷块仍可解封）。
+                    if keys.cold_root_key[..] != secrets.cold_root_key[..] {
+                        return Err(IpcError::validation_failed(
+                            "快照信封冷块根与当前金库不一致，拒绝回滚",
+                        ));
+                    }
+                    keys
+                }
+                Err(_) => {
+                    let db_key =
+                        snapshot::unwrap_snapshot_db_key(&manifest, &current_backup_key)
+                            .map_err(IpcError::storage)?;
+                    VaultMasterKeys::from_parts(db_key, secrets.cold_root_key)
+                }
+            };
+            SqlCipherDb::verify_encrypted_sqlite_file(&snap_db, &snapshot_keys.db_key[..])
+                .map_err(|err| IpcError::storage(format!("目标快照验密失败: {err}")))?;
+
+            let safety = snapshot::create_snapshot_artifacts(
+                &session.db,
+                &session.cold,
+                &data_dir,
+                &master_keys,
+                &secrets.hkdf_salt,
+                secrets.envelope.as_ref(),
+                SnapshotKind::Manual,
+                Some("safety-pre-rollback"),
+                now_ms,
+            )
+            .map_err(|err| IpcError::storage(format!("回滚前安全快照失败，已中止: {err}")))?;
+
+            Ok(RollbackPlan {
+                record,
+                snapshot_keys,
+                snapshot_envelope: snap_envelope,
+                snapshot_dir: dir,
+                safety_record: safety,
+            })
+        })?;
+
+        // 取走并丢弃旧会话，关闭 SQLCipher 连接；同时推进代次阻断迟到提交。
+        let new_epoch = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+            let session = std::mem::replace(&mut *guard, VaultSessionState::Locked);
+            drop(session);
+            let epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Ok(mut active) = self.active_envelope.lock() {
+                *active = None;
+            }
+            if let Ok(mut secrets) = self.session_secrets.lock() {
+                *secrets = None;
+            }
+            epoch
+        };
+
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        let snap_db = plan.snapshot_dir.join(&plan.record.file_name);
+        let staged = data_dir.join(".vault.db.rollback");
+        fs::copy(&snap_db, &staged)
+            .map_err(|err| IpcError::storage(format!("复制快照数据库失败: {err}")))?;
+        {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staged)
+                .map_err(|err| IpcError::storage(format!("打开暂存数据库失败: {err}")))?;
+            file.sync_all()
+                .map_err(|err| IpcError::storage(format!("刷盘暂存数据库失败: {err}")))?;
+        }
+        replace_file_atomic(&staged, &db_path)
+            .map_err(|err| IpcError::storage(format!("原子换回快照数据库失败: {err}")))?;
+
+        let envelope_bytes = fs::read(plan.snapshot_dir.join(snapshot::SNAPSHOT_ENVELOPE_FILE))
+            .map_err(|err| IpcError::storage(format!("读取快照信封失败: {err}")))?;
+        envelope::write_atomic_synced(&envelope_path, &envelope_bytes)
+            .map_err(envelope_error)?;
+        let _ = VaultEnvelope::remove_pending_synced(&data_dir);
+        let backup_envelope = envelope::envelope_backup_path(&data_dir);
+        let _ = fs::remove_file(&backup_envelope);
+        envelope::write_atomic_synced(&backup_envelope, &envelope_bytes)
+            .map_err(envelope_error)?;
+
+        let hkdf_salt = plan
+            .snapshot_envelope
+            .hkdf_salt()
+            .map_err(envelope_error)?;
+        let final_keys = SessionKeySnapshot::from_master_keys(
+            &plan.snapshot_keys,
+            hkdf_salt,
+            plan.snapshot_envelope.clone(),
+        );
+        {
+            let check = SqlCipherDb::open_existing_no_create(&db_path, &plan.snapshot_keys.db_key[..])
+                .map_err(|err| IpcError::storage(format!("回滚后打开验证失败: {err}")))?;
+            check
+                .restore_wal_mode()
+                .map_err(|err| IpcError::storage(format!("回滚后恢复 WAL 失败: {err}")))?;
+            if !check
+                .cipher_integrity_ok()
+                .map_err(|err| IpcError::storage(format!("回滚后完整性检查失败: {err}")))?
+            {
+                return Err(IpcError::storage("回滚后 SQLCipher 完整性检查未通过"));
+            }
+        }
+        let session = Self::open_session(
+            &data_dir,
+            &plan.snapshot_keys,
+            &hkdf_salt,
+            Some(&plan.snapshot_envelope),
+        )?;
+        snapshot::insert_and_prune_snapshots(
+            &session.db,
+            &plan.safety_record,
+            &data_dir,
+            snapshot::DEFAULT_MAX_RETAINED,
+        )
+        .map_err(|err| IpcError::storage(format!("写入回滚安全快照记录失败: {err}")))?;
+        let safety_snapshot_id = plan.safety_record.id.clone();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+            if self.session_epoch() != new_epoch {
+                drop(session);
+                return Err(IpcError::crypto_locked(
+                    "回滚期间金库已锁定，新会话已丢弃（磁盘快照已就位）",
+                ));
+            }
+            *guard = VaultSessionState::Unlocked(session);
+            if let Ok(mut secrets) = self.session_secrets.lock() {
+                *secrets = Some(final_keys);
+            }
+            if let Ok(mut active) = self.active_envelope.lock() {
+                *active = Some(plan.snapshot_envelope.clone());
+            }
+        }
+        let _ = self.touch_activity();
+        Ok(RollbackSnapshotResponse {
+            rolled_back: true,
+            snapshot_id: plan.record.id,
+            restored_generation: plan.record.generation,
+            restored_schema_version: plan.record.schema_version,
+            safety_pre_snapshot_id: Some(safety_snapshot_id),
+            cipher_integrity_ok: true,
+        })
+    }
+
+    pub fn run_cold_gc(
+        &self,
+        grace_ms: u64,
+        now_ms: i64,
+    ) -> Result<RunColdGcResponse, IpcError> {
+        let data_dir = self.data_dir().to_path_buf();
+        let secrets = self.session_key_snapshot()?;
+        let master_keys = secrets.master_keys();
+        self.with_session(|session| {
+            let backup_key = master_keys
+                .derive_backup_key(&secrets.hkdf_salt)
+                .map_err(|err| IpcError::storage(format!("派生备份密钥失败: {err}")))?;
+            let stats = session.cold.run_orphan_gc(
+                || {
+                    snapshot::collect_full_cold_root_set_verified(
+                        &session.db,
+                        &session.cold,
+                        &data_dir,
+                        &backup_key,
+                    )
+                },
+                grace_ms,
+                now_ms,
+            );
+            Ok(RunColdGcResponse {
+                scanned_blobs: stats.scanned_blobs,
+                kept_by_root_set: stats.kept_by_root_set,
+                kept_by_grace_24h: stats.kept_by_grace_24h,
+                deleted_blobs: stats.deleted_blobs,
+                aborted_reason: stats.aborted_reason,
+                reclaimed_bytes: stats.reclaimed_bytes,
+            })
+        })
+    }
+
+    pub fn export_avbackup(
+        &self,
+        request: ExportAvBackupRequest,
+        now_ms: i64,
+    ) -> Result<ExportAvBackupResponse, IpcError> {
+        let data_dir = self.data_dir().to_path_buf();
+        let output = PathBuf::from(&request.output_path);
+        let _process_lock = VaultProcessLock::acquire(&data_dir).map_err(|err| {
+            IpcError::conflict(format!("无法获取金库进程锁（另一实例正在运行）: {err}"))
+        })?;
+        let secrets = self.session_key_snapshot()?;
+        let master_keys = secrets.master_keys();
+        self.with_session(|session| {
+            Self::verify_session_password(&secrets, &request.master_password)?;
+            let envelope = secrets
+                .envelope
+                .as_ref()
+                .ok_or_else(|| IpcError::storage("当前会话缺少活动信封"))?;
+            let outcome = avbackup::export_avbackup(
+                &data_dir,
+                &session.db,
+                &session.cold,
+                &master_keys,
+                &secrets.hkdf_salt,
+                envelope,
+                &output,
+                request.include_cold_blobs,
+                now_ms,
+            )
+            .map_err(IpcError::storage)?;
+            Ok(ExportAvBackupResponse {
+                output_path: outcome.output_path,
+                generation: outcome.generation,
+                schema_version: outcome.schema_version,
+                db_sha256: outcome.db_sha256,
+                blob_count: outcome.blob_count,
+                total_bytes: outcome.total_bytes,
+                cipher_integrity_ok: outcome.cipher_integrity_ok,
+            })
+        })
+    }
+
+    pub fn restore_avbackup(
+        &self,
+        request: RestoreAvBackupRequest,
+        now_ms: i64,
+    ) -> Result<RestoreAvBackupResponse, IpcError> {
+        let target = match request.target_vault_dir.as_deref() {
+            Some(value) if !value.trim().is_empty() => PathBuf::from(value),
+            _ => self.data_dir().to_path_buf(),
+        };
+        if target == self.data_dir() && !self.is_locked() {
+            return Err(IpcError::conflict(
+                "恢复备份会替换 vault.db；请先锁定当前金库再执行",
+            ));
+        }
+        let _process_lock = VaultProcessLock::acquire(&target).map_err(|err| {
+            IpcError::conflict(format!("无法获取目标金库进程锁（另一实例正在运行）: {err}"))
+        })?;
+        let backup_path = PathBuf::from(&request.backup_path);
+        let outcome = avbackup::restore_avbackup(
+            &target,
+            &backup_path,
+            request.passphrase.as_deref(),
+            request.recovery_phrase.as_deref(),
+            request.confirm_replace,
+            now_ms,
+        )
+        .map_err(IpcError::storage)?;
+        Ok(RestoreAvBackupResponse {
+            restored: true,
+            generation: outcome.generation,
+            schema_version: outcome.schema_version,
+            restored_blob_count: outcome.restored_blob_count,
+            recast_device_id: outcome.recast_device_id,
+            cipher_integrity_ok: outcome.cipher_integrity_ok,
+        })
+    }
+
+    pub fn export_portable_archive(
+        &self,
+        request: ExportPortableArchiveRequest,
+        now_ms: i64,
+    ) -> Result<ExportPortableArchiveResponse, IpcError> {
+        let output = PathBuf::from(&request.output_path);
+        let secrets = self.session_key_snapshot()?;
+        self.with_session(|session| {
+            Self::verify_session_password(&secrets, &request.master_password)?;
+            let outcome = capsule_export::export_portable_archive(
+                &session.db,
+                &output,
+                request.format,
+                request.include_secrets,
+                request.include_archived,
+                &request.group_ids,
+                now_ms,
+            )
+            .map_err(IpcError::storage)?;
+            Ok(ExportPortableArchiveResponse {
+                output_path: outcome.output_path,
+                format: request.format,
+                entity_count: outcome.entity_count,
+                edge_count: outcome.edge_count,
+                secret_fields_exported: outcome.secret_fields_exported,
+                size_bytes: outcome.size_bytes,
+                sha256: outcome.sha256,
+            })
+        })
+    }
+
+    pub fn export_offline_capsule(
+        &self,
+        request: ExportOfflineCapsuleRequest,
+        now_ms: i64,
+    ) -> Result<ExportOfflineCapsuleResponse, IpcError> {
+        let output = PathBuf::from(&request.output_path);
+        let secrets = self.session_key_snapshot()?;
+        self.with_session(|session| {
+            Self::verify_session_password(&secrets, &request.master_password)?;
+            let outcome = capsule_export::export_offline_capsule(
+                &session.db,
+                &session.cold,
+                &output,
+                &request.capsule_passphrase,
+                request.include_totp_seeds,
+                &request.allowed_fields_preview,
+                &request.group_ids,
+                request.preview_only,
+                now_ms,
+            )
+            .map_err(IpcError::storage)?;
+            Ok(ExportOfflineCapsuleResponse {
+                output_path: outcome.output_path,
+                size_bytes: outcome.size_bytes,
+                entity_count: outcome.entity_count,
+                totp_included: outcome.totp_included,
+                excluded_sensitive_counts: CapsuleExcludedSensitiveCounts {
+                    mail_messages: outcome.excluded.mail_messages,
+                    mail_otp_codes: outcome.excluded.mail_otp_codes,
+                    ssh_private_keys: outcome.excluded.ssh_private_keys,
+                    session_states: outcome.excluded.session_states,
+                    totp_seeds_omitted: outcome.excluded.totp_seeds_omitted,
+                    other_restricted_blobs: outcome.excluded.other_restricted_blobs,
+                },
+                csp_script_sha256: outcome.csp_script_sha256,
+                allowed_fields_applied: outcome.allowed_fields_applied,
+                under_300kb_budget: outcome.under_300kb_budget,
+            })
+        })
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("读取 {} 失败: {err}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("读取 {} 失败: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(crypto::hex_encode(&hasher.finalize()))
+}
+
+fn replace_file_atomic(source: &Path, dest: &Path) -> Result<(), String> {
+    let previous = dest.with_file_name(format!(
+        ".{}.prev",
+        dest.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vault".to_string())
+    ));
+    let _ = fs::remove_file(&previous);
+    let had_previous = dest.exists();
+    if had_previous {
+        fs::rename(dest, &previous)
+            .map_err(|err| format!("暂存旧文件失败: {err}"))?;
+    }
+    match fs::rename(source, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&previous);
+            Ok(())
+        }
+        Err(err) => {
+            if had_previous {
+                let _ = fs::rename(&previous, dest);
+            }
+            Err(format!("原子替换 {} 失败: {err}", dest.display()))
+        }
     }
 }
 
@@ -2505,3 +3823,1491 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod p3a_tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::core::backup::capsule_export as capsule;
+    use crate::core::backup::capsule_template as tmpl;
+    use crate::core::backup::snapshot as snap;
+    use crate::core::crypto::{VaultMasterKeys, KEY_LEN, SALT_LEN};
+    use crate::ipc::PortableArchiveFormat;
+
+    const TEST_PASS: &str = "Correct Horse Battery Staple 9!";
+    const TEST_NEW_PASS: &str = "Another Correct Horse Staple 9!";
+    const NOW: i64 = 1_900_000_000_000;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "av_p3a_{tag}_{}_{seq}_{nanos}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_params() -> Argon2Params {
+        Argon2Params {
+            memory_kib: 8 * 1024,
+            iterations: 1,
+            parallelism: 1,
+        }
+    }
+
+    fn make_envelope(
+        master: &VaultMasterKeys,
+        hkdf_salt: &[u8; SALT_LEN],
+        words: &[String],
+        passphrase: &str,
+    ) -> VaultEnvelope {
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        VaultEnvelope::forge_v2_with_test_params(
+            passphrase.as_bytes(),
+            Some(&refs),
+            test_params(),
+            master,
+            hkdf_salt,
+            1,
+            None,
+        )
+        .unwrap()
+    }
+
+    struct TestVault {
+        dir: PathBuf,
+        master: VaultMasterKeys,
+        hkdf_salt: [u8; SALT_LEN],
+        envelope: VaultEnvelope,
+        words: Vec<String>,
+        runtime: VaultRuntime,
+    }
+
+    fn build_test_vault(tag: &str) -> TestVault {
+        let dir = test_dir(tag);
+        let master = VaultMasterKeys::from_parts([0x11u8; KEY_LEN], [0x22u8; KEY_LEN]);
+        let hkdf_salt = [0x33u8; SALT_LEN];
+        let words = crate::core::bip39::generate_mnemonic_24()
+            .unwrap()
+            .to_vec();
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &master.db_key[..]).unwrap();
+        db.initialize().unwrap();
+        drop(db);
+        let envelope = make_envelope(&master, &hkdf_salt, &words, TEST_PASS);
+        envelope
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+        let session =
+            VaultRuntime::open_session(&dir, &master, &hkdf_salt, Some(&envelope)).unwrap();
+        let session_keys = SessionKeySnapshot::from_master_keys(
+            &master,
+            hkdf_salt,
+            envelope.clone(),
+        );
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        runtime
+            .install_unlocked(
+                runtime.session_epoch(),
+                PreparedUnlock {
+                    envelope: envelope.clone(),
+                    session,
+                    session_keys,
+                    recovery_phrase_words: Zeroizing::new(Vec::new()),
+                },
+            )
+            .unwrap();
+        TestVault {
+            dir,
+            master,
+            hkdf_salt,
+            envelope,
+            words,
+            runtime,
+        }
+    }
+
+    fn schema_version(runtime: &VaultRuntime) -> i64 {
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .query_i64(
+                        "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))
+            })
+            .unwrap()
+    }
+
+    fn insert_entity(
+        runtime: &VaultRuntime,
+        id: &str,
+        entity_type: &str,
+        name: &str,
+        attributes_json: &str,
+    ) {
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, 'normal', ?4, 1, 1);",
+                        rusqlite::params![id, entity_type, name, attributes_json],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn put_cold(runtime: &VaultRuntime, plaintext: &[u8]) -> String {
+        runtime
+            .with_session(|session| {
+                session
+                    .cold
+                    .put(plaintext, Some("text/plain"))
+                    .map(|item| item.blob_id)
+                    .map_err(IpcError::storage)
+            })
+            .unwrap()
+    }
+
+    fn rotation_request(
+        challenge: &PrepareRotationChallengeResponse,
+    ) -> VaultRotateMasterKeyRequest {
+        let answers = challenge
+            .word_positions
+            .iter()
+            .map(|position| crate::ipc::RecoveryPhraseWordAnswer {
+                position: *position,
+                word: challenge.recovery_phrase_words
+                    [(*position as usize).saturating_sub(1)]
+                .clone(),
+            })
+            .collect();
+        VaultRotateMasterKeyRequest {
+            current_passphrase: TEST_PASS.to_string(),
+            new_passphrase: TEST_NEW_PASS.to_string(),
+            confirm_weak_ack: false,
+            strength_check: None,
+            recovery_challenge: Some(RecoveryPhraseChallenge {
+                challenge_id: challenge.challenge_id.clone(),
+                word_positions: challenge.word_positions.clone(),
+                min_display_secs: challenge.min_display_secs,
+                expires_at_ms: Some(challenge.expires_at_ms),
+                answers,
+            }),
+            create_pre_snapshot: true,
+        }
+    }
+
+    fn assert_no_plaintext_in_dir(dir: &Path, needles: &[String]) {
+        fn visit(dir: &Path, needles: &[String]) {
+            let Ok(entries) = fs::read_dir(dir) else { return };
+            for entry in entries.filter_map(|item| item.ok()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(&path, needles);
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else { continue };
+                for needle in needles {
+                    if needle.is_empty() {
+                        continue;
+                    }
+                    let needle_bytes = needle.as_bytes();
+                    let found = bytes
+                        .windows(needle_bytes.len())
+                        .any(|window| window == needle_bytes);
+                    assert!(
+                        !found,
+                        "明文敏感串落盘: {} 包含 {}",
+                        path.display(),
+                        "<redacted>"
+                    );
+                }
+            }
+        }
+        visit(dir, needles);
+    }
+
+    /// 门禁 3：真实 v5 库 -> 迁移前强制快照 -> 独立可恢复 -> 升至 v6。
+    #[test]
+    fn pre_migration_gate_creates_recoverable_snapshot_before_v6() {
+        let dir = test_dir("gate3_ok");
+        let master = VaultMasterKeys::from_parts([0x41u8; KEY_LEN], [0x42u8; KEY_LEN]);
+        let hkdf_salt = [0x43u8; SALT_LEN];
+        let words = crate::core::bip39::generate_mnemonic_24()
+            .unwrap()
+            .to_vec();
+
+        // 真实执行 0001..0005 构造 v5 库。
+        {
+            let db = SqlCipherDb::open(&dir.join("vault.db"), &master.db_key[..]).unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;",
+            )
+            .unwrap();
+            for sql in [
+                include_str!("core/storage/migrations/0001_ch02.sql"),
+                include_str!("core/storage/migrations/0002_staging.sql"),
+                include_str!("core/storage/migrations/0003_monotonic_version_audit.sql"),
+                include_str!("core/storage/migrations/0004_mail_channels_and_pattern.sql"),
+            ] {
+                db.execute_batch(sql).unwrap();
+            }
+            db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            db.execute_batch(include_str!(
+                "core/storage/migrations/0005_phase2b_channels_whitelist.sql"
+            ))
+            .unwrap();
+            db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            db.execute_batch(
+                "INSERT INTO _meta (key, value) VALUES ('schema_version', '5')\
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            )
+            .unwrap();
+
+            let subkeys = master.derive_subkeys(&hkdf_salt).unwrap();
+            let cold = ColdStore::new(&dir, *subkeys.cold()).unwrap();
+            let blob = cold.put(b"v5 cold secret", Some("text/plain")).unwrap();
+            let attrs = format!(
+                "{{\"kind\":\"email\",\"address\":\"v5@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{}\"}}}}",
+                blob.blob_id
+            );
+            db.conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                     VALUES ('ent_v5', 'email', 'V5 Mailbox', 'normal', ?1, 1, 1);",
+                    rusqlite::params![attrs],
+                )
+                .unwrap();
+            assert_eq!(
+                db.query_i64("SELECT COALESCE(MAX(CAST(value AS INTEGER)),0) FROM _meta WHERE key='schema_version';")
+                    .unwrap(),
+                5
+            );
+        }
+        let envelope = make_envelope(&master, &hkdf_salt, &words, TEST_PASS);
+        envelope
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+        let direct = envelope
+            .open_master_keys_with_passphrase(TEST_PASS.as_bytes())
+            .unwrap();
+        assert_eq!(&direct.db_key[..], &master.db_key[..]);
+        SqlCipherDb::open_existing_no_create(&dir.join("vault.db"), &direct.db_key[..])
+            .unwrap();
+
+        let prepared = VaultRuntime::prepare_unlock(&dir, TEST_PASS).unwrap();
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        assert_eq!(schema_version(&runtime), 6);
+
+        let listed = runtime.list_snapshots().unwrap();
+        assert_eq!(listed.snapshots.len(), 1);
+        let record = &listed.snapshots[0];
+        assert_eq!(record.kind, SnapshotKind::PreMigration);
+        assert_eq!(record.schema_version, 5);
+
+        let backup_key = master.derive_backup_key(&hkdf_salt).unwrap();
+        let snap_dir = snap::snapshot_dir(&dir, &record.id);
+        let manifest = snap::verify_snapshot_dir(&snap_dir, &backup_key).unwrap();
+        assert_eq!(manifest.kind, SnapshotKind::PreMigration);
+        let snap_envelope =
+            VaultEnvelope::load(&snap_dir.join(snap::SNAPSHOT_ENVELOPE_FILE)).unwrap();
+        let snap_keys = snap_envelope
+            .open_master_keys_with_passphrase(TEST_PASS.as_bytes())
+            .unwrap();
+        assert_eq!(&snap_keys.db_key[..], &master.db_key[..]);
+        let unwrapped = snap::unwrap_snapshot_db_key(&manifest, &backup_key).unwrap();
+        assert_eq!(&unwrapped[..], &master.db_key[..]);
+        let snap_db = SqlCipherDb::open_existing_no_create(
+            &snap_dir.join(snap::SNAPSHOT_DB_FILE),
+            &snap_keys.db_key[..],
+        )
+        .unwrap();
+        assert_eq!(
+            snap_db
+                .query_i64("SELECT COALESCE(MAX(CAST(value AS INTEGER)),0) FROM _meta WHERE key='schema_version';")
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            snap_db
+                .query_i64("SELECT COUNT(*) FROM entities;")
+                .unwrap(),
+            1
+        );
+        drop(snap_db);
+        assert!(record.referenced_blob_count >= 1);
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁 3 反向：预快照失败必须中止迁移且 schema_version 保持 5。
+    #[test]
+    fn pre_migration_gate_aborts_on_missing_cold_blob_and_keeps_v5() {
+        let dir = test_dir("gate3_fail");
+        let master = VaultMasterKeys::from_parts([0x51u8; KEY_LEN], [0x52u8; KEY_LEN]);
+        let hkdf_salt = [0x53u8; SALT_LEN];
+        let words = crate::core::bip39::generate_mnemonic_24()
+            .unwrap()
+            .to_vec();
+        {
+            let db = SqlCipherDb::open(&dir.join("vault.db"), &master.db_key[..]).unwrap();
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;",
+            )
+            .unwrap();
+            for sql in [
+                include_str!("core/storage/migrations/0001_ch02.sql"),
+                include_str!("core/storage/migrations/0002_staging.sql"),
+                include_str!("core/storage/migrations/0003_monotonic_version_audit.sql"),
+                include_str!("core/storage/migrations/0004_mail_channels_and_pattern.sql"),
+            ] {
+                db.execute_batch(sql).unwrap();
+            }
+            db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            db.execute_batch(include_str!(
+                "core/storage/migrations/0005_phase2b_channels_whitelist.sql"
+            ))
+            .unwrap();
+            db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            db.execute_batch(
+                "INSERT INTO _meta (key, value) VALUES ('schema_version', '5')\
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            )
+            .unwrap();
+            let missing = "a".repeat(64);
+            let attrs = format!(
+                "{{\"kind\":\"email\",\"address\":\"broken@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{missing}\"}}}}"
+            );
+            db.conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+                     VALUES ('ent_v5_broken', 'email', 'Broken', 'normal', ?1, 1, 1);",
+                    rusqlite::params![attrs],
+                )
+                .unwrap();
+        }
+        let envelope = make_envelope(&master, &hkdf_salt, &words, TEST_PASS);
+        envelope
+            .save_atomic(&dir.join(ENVELOPE_FILE))
+            .unwrap();
+
+        let error = VaultRuntime::prepare_unlock(&dir, TEST_PASS).unwrap_err();
+        assert_eq!(error.code, crate::ipc::IpcErrorCode::Storage);
+        let db = SqlCipherDb::open_existing_no_create(
+            &dir.join("vault.db"),
+            &master.db_key[..],
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_i64("SELECT COALESCE(MAX(CAST(value AS INTEGER)),0) FROM _meta WHERE key='schema_version';")
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='snapshot_records';"
+            )
+            .unwrap(),
+            0
+        );
+        drop(db);
+        let snapshots = snap::snapshots_root(&dir);
+        assert!(
+            !snapshots.exists() || fs::read_dir(&snapshots).unwrap().next().is_none(),
+            "预快照失败后不得残留半成品目录"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_prod_vault(tag: &str) -> TestVault {
+        let dir = test_dir(tag);
+        let params = VaultRuntime::default_argon2_params();
+        let prepared =
+            VaultRuntime::prepare_forge(&dir, TEST_PASS, params, &[], false, false).unwrap();
+        let words = prepared.recovery_phrase_words().to_vec();
+        let envelope = prepared.envelope().clone();
+        let hkdf_salt = envelope.hkdf_salt().unwrap();
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        // 从运行时真实会话取回生产 forge 随机生成的主密钥。
+        let secrets = runtime.session_key_snapshot().unwrap();
+        TestVault {
+            dir,
+            master: secrets.master_keys(),
+            hkdf_salt,
+            envelope,
+            words,
+            runtime,
+        }
+    }
+
+    /// 门禁 1：4 处故障点崩溃后，新/旧任一信封必须完整打开库且 0 明文落盘。
+    #[test]
+    fn two_phase_rekey_survives_all_four_crash_points() {
+        for fault in [
+            RekeyFaultPoint::BeforePendingWrite,
+            RekeyFaultPoint::AfterPendingBeforeRekey,
+            RekeyFaultPoint::AfterRekeyBeforePrimaryReplace,
+            RekeyFaultPoint::AfterPrimaryReplaceBeforePendingDelete,
+        ] {
+            let vault = build_prod_vault(&format!("gate1_{fault:?}"));
+            let TestVault {
+                dir,
+                master,
+                words: old_words,
+                runtime,
+                ..
+            } = vault;
+
+            let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+            let request = rotation_request(&challenge);
+            let error = runtime
+                .rotate_master_key_with_clock(
+                    request,
+                    NOW + 10_001,
+                    Some(fault),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, crate::ipc::IpcErrorCode::Storage);
+            drop(runtime);
+
+            let prepared = match VaultRuntime::prepare_unlock(&dir, TEST_PASS) {
+                Ok(prepared) => prepared,
+                Err(_) => VaultRuntime::prepare_unlock(&dir, TEST_NEW_PASS)
+                    .unwrap_or_else(|err| panic!("故障 {fault:?} 后无法解锁: {err:?}")),
+            };
+            let reopened = VaultRuntime::new_locked(&dir, true);
+            reopened
+                .install_unlocked(reopened.session_epoch(), prepared)
+                .unwrap();
+            assert_eq!(schema_version(&reopened), 6);
+            assert!(
+                !dir.join("vault.envelope.pending").exists(),
+                "故障 {fault:?} 自愈后不得残留 .pending"
+            );
+
+            assert_no_plaintext_in_dir(
+                &dir,
+                &[
+                    TEST_PASS.to_string(),
+                    TEST_NEW_PASS.to_string(),
+                    challenge.recovery_phrase_words.join(" "),
+                    old_words.join(" "),
+                    crypto::hex_encode(&master.db_key[..]),
+                    crypto::hex_encode(&master.cold_root_key[..]),
+                ],
+            );
+            reopened.lock();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 门禁 1：24 词恢复解锁在 `.pending` 胜出场景可用，旧词必须被拒。
+    #[test]
+    fn recovery_unlock_heals_pending_rekey_and_rejects_old_words() {
+        let vault = build_prod_vault("gate1_recovery");
+        let TestVault {
+            dir,
+            words: old_words,
+            runtime,
+            ..
+        } = vault;
+        let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+        let request = rotation_request(&challenge);
+        assert!(runtime
+            .rotate_master_key_with_clock(
+                request,
+                NOW + 10_001,
+                Some(RekeyFaultPoint::AfterRekeyBeforePrimaryReplace),
+            )
+            .is_err());
+        drop(runtime);
+
+        let old_request = VaultUnlockWithRecoveryRequest {
+            recovery_phrase: old_words.join(" "),
+            new_passphrase: None,
+            confirm_weak_ack: None,
+            strength_check: None,
+        };
+        assert!(
+            VaultRuntime::unlock_with_recovery(&dir, &old_request).is_err(),
+            "旧 24 词不得打开已换钥的新代数据库"
+        );
+
+        let new_request = VaultUnlockWithRecoveryRequest {
+            recovery_phrase: challenge.recovery_phrase_words.join(" "),
+            new_passphrase: None,
+            confirm_weak_ack: None,
+            strength_check: None,
+        };
+        let prepared = VaultRuntime::unlock_with_recovery(&dir, &new_request).unwrap();
+        let reopened = VaultRuntime::new_locked(&dir, true);
+        reopened
+            .install_unlocked(reopened.session_epoch(), prepared)
+            .unwrap();
+        assert_eq!(schema_version(&reopened), 6);
+        assert!(!dir.join("vault.envelope.pending").exists());
+        reopened.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁 1：进程锁并发冲突 + 锁屏代次交叠 + 10 秒最短展示/过期拒收。
+    #[test]
+    fn rotation_guards_process_lock_epoch_and_display_window() {
+        let dir = test_dir("gate1_guards");
+        let first = VaultProcessLock::acquire(&dir).unwrap();
+        assert!(VaultProcessLock::acquire(&dir).is_err());
+        drop(first);
+        assert!(VaultProcessLock::acquire(&dir).is_ok());
+
+        let vault = build_test_vault("gate1_epoch");
+        let TestVault { dir: vault_dir, runtime, .. } = vault;
+        let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+        let request = rotation_request(&challenge);
+        runtime.lock();
+        let error = runtime
+            .rotate_master_key_with_clock(request, NOW + 10_001, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                crate::ipc::IpcErrorCode::CryptoLocked
+                    | crate::ipc::IpcErrorCode::ValidationFailed
+                    | crate::ipc::IpcErrorCode::InvalidArgument
+            ),
+            "锁屏后挑战必须失效: {error:?}"
+        );
+        drop(runtime);
+        let _ = fs::remove_dir_all(&vault_dir);
+
+        // 10 秒展示窗口与 10 分钟过期。
+        let vault = build_test_vault("gate1_window");
+        let TestVault { dir: vault_dir, runtime, .. } = vault;
+        let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+        let too_early = runtime
+            .rotate_master_key_with_clock(
+                rotation_request(&challenge),
+                NOW + 5_000,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(too_early.code, crate::ipc::IpcErrorCode::ValidationFailed);
+
+        let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+        let too_late = runtime
+            .rotate_master_key_with_clock(
+                rotation_request(&challenge),
+                NOW + 600_001,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(too_late.code, crate::ipc::IpcErrorCode::ValidationFailed);
+
+        // 错误恢复词回答也必须拒收。
+        let challenge = runtime.prepare_rotation_challenge(NOW).unwrap();
+        let mut request = rotation_request(&challenge);
+        if let Some(challenge_answer) = request.recovery_challenge.as_mut() {
+            if let Some(first) = challenge_answer.answers.first_mut() {
+                first.word = "definitely-wrong".to_string();
+            }
+        }
+        let wrong = runtime
+            .rotate_master_key_with_clock(request, NOW + 10_001, None)
+            .unwrap_err();
+        assert_eq!(wrong.code, crate::ipc::IpcErrorCode::ValidationFailed);
+        runtime.lock();
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    /// 门禁 2：31 次快照滚动保留 30 份，逐份可独立验密，回滚先写安全快照。
+    #[test]
+    fn thirty_snapshots_prune_and_rollback_keeps_recoverable() {
+        let vault = build_test_vault("gate2_snapshots");
+        let TestVault { dir, master, runtime, .. } = vault;
+        let blob = put_cold(&runtime, b"snapshot secret");
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"snap@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{blob}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_snap", "email", "Snap", &attrs);
+
+        for index in 0..31 {
+            let response = runtime
+                .create_snapshot(
+                    CreateSnapshotRequest {
+                        kind: SnapshotKind::Auto,
+                        label: Some(format!("auto-{index}")),
+                    },
+                    NOW + index * 1_000,
+                )
+                .unwrap();
+            assert!(response.retained_count <= 30);
+            if index == 30 {
+                assert_eq!(response.retained_count, 30);
+                assert_eq!(response.pruned_snapshot_ids.len(), 1);
+            }
+        }
+        let listed = runtime.list_snapshots().unwrap();
+        assert_eq!(listed.snapshots.len(), 30);
+        assert_eq!(
+            fs::read_dir(snap::snapshots_root(&dir)).unwrap().count(),
+            30
+        );
+        for record in &listed.snapshots {
+            let path = snap::snapshot_dir(&dir, &record.id).join(snap::SNAPSHOT_DB_FILE);
+            SqlCipherDb::verify_encrypted_sqlite_file(&path, &master.db_key[..]).unwrap();
+        }
+
+        let oldest = listed.snapshots.last().unwrap().clone();
+        let rolled = runtime
+            .rollback_snapshot(
+                RollbackSnapshotRequest {
+                    snapshot_id: oldest.id.clone(),
+                    master_password: TEST_PASS.to_string(),
+                    confirm_overwrite: true,
+                },
+                NOW + 900_000,
+            )
+            .unwrap();
+        assert!(rolled.rolled_back);
+        assert_eq!(rolled.restored_schema_version, 6);
+        let safety_id = rolled.safety_pre_snapshot_id.expect("必须写安全快照");
+        let after = runtime.list_snapshots().unwrap();
+        assert!(after.snapshots.iter().any(|record| record.id == safety_id));
+        assert_eq!(
+            runtime
+                .with_session(|session| {
+                    session
+                        .db
+                        .query_i64("SELECT COUNT(*) FROM entities;")
+                        .map_err(|err| IpcError::storage(err.to_string()))
+                })
+                .unwrap(),
+            1
+        );
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁 2：缺冷块拒发 + WAL busy 拒发。
+    #[test]
+    fn snapshot_rejects_missing_cold_blob_and_busy_wal() {
+        let vault = build_test_vault("gate2_reject");
+        let TestVault { dir, master, runtime, .. } = vault;
+        let missing = "b".repeat(64);
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"missing@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{missing}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_missing", "email", "Missing", &attrs);
+        let error = runtime
+            .create_snapshot(
+                CreateSnapshotRequest {
+                    kind: SnapshotKind::Manual,
+                    label: Some("missing-blob".to_string()),
+                },
+                NOW,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::ipc::IpcErrorCode::Storage);
+        assert_eq!(runtime.list_snapshots().unwrap().snapshots.len(), 0);
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute("DELETE FROM entities WHERE id = 'ent_missing';", [])
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let second = SqlCipherDb::open(&dir.join("vault.db"), &master.db_key[..]).unwrap();
+        second
+            .conn()
+            .execute_batch("BEGIN IMMEDIATE;")
+            .unwrap();
+        let error = runtime
+            .create_snapshot(
+                CreateSnapshotRequest {
+                    kind: SnapshotKind::Manual,
+                    label: Some("wal-busy".to_string()),
+                },
+                NOW + 1,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::ipc::IpcErrorCode::Storage);
+        second.conn().execute_batch("ROLLBACK;").unwrap();
+        drop(second);
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn file_mtime_ms(path: &Path) -> i64 {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// 门禁 2：24h 边界 + 全根集活块保护 + 坏清单 fail-closed。
+    #[test]
+    fn cold_gc_24h_boundary_and_full_root_protection() {
+        let vault = build_test_vault("gate2_gc");
+        let TestVault { dir, runtime, .. } = vault;
+        const HOUR: i64 = 60 * 60 * 1000;
+        const DAY: i64 = 24 * HOUR;
+
+        let orphan = put_cold(&runtime, b"orphan-24h");
+        let orphan_path = runtime
+            .with_session(|session| Ok(session.cold.path_for(&orphan)))
+            .unwrap();
+        let mtime = file_mtime_ms(&orphan_path);
+        let kept = runtime
+            .run_cold_gc(DAY as u64, mtime + DAY - 60_000)
+            .unwrap();
+        assert_eq!(kept.deleted_blobs, 0);
+        assert!(kept.kept_by_grace_24h >= 1);
+        assert!(orphan_path.exists());
+        let deleted = runtime
+            .run_cold_gc(DAY as u64, mtime + DAY + 60_000)
+            .unwrap();
+        assert!(deleted.deleted_blobs >= 1);
+        assert!(!orphan_path.exists());
+
+        // 快照独占引用 + password_fingerprints / import_batches / sync_pending_queue 活块。
+        let blob_snapshot = put_cold(&runtime, b"snapshot-only-root");
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"gc@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{blob_snapshot}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_gc", "email", "GC", &attrs);
+        let snap_response = runtime
+            .create_snapshot(
+                CreateSnapshotRequest {
+                    kind: SnapshotKind::Manual,
+                    label: Some("protect".to_string()),
+                },
+                NOW,
+            )
+            .unwrap();
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "UPDATE entities SET attributes_json = '{}' WHERE id = 'ent_gc';",
+                        [],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let blob_fp = put_cold(&runtime, b"fingerprint-root");
+        let blob_import = put_cold(&runtime, b"import-root");
+        let blob_sync = put_cold(&runtime, b"sync-root");
+        insert_entity(&runtime, "ent_fp", "email", "FP", "{}");
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO password_fingerprints (id, entity_id, source_kind, cold_blob_id, hmac_hex, created_at) \
+                         VALUES ('fp1', 'ent_fp', 'entity_current', ?1, ?2, 1);",
+                        rusqlite::params![blob_fp, "c".repeat(64)],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO import_batches (id, source_format, created_at, status, pre_images_json) \
+                         VALUES ('batch1', 'json', 1, 'committed', ?1);",
+                        rusqlite::params![serde_json::json!([blob_import]).to_string()],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO sync_peers (device_id, device_name, public_key_b64, updated_at) \
+                         VALUES ('peer1', 'Peer', 'cGVlci1rZXk=', 1);",
+                        [],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO sync_pending_queue (id, device_id, seq_no, delta_hash, missing_reason, referenced_blob_hashes_json, received_at) \
+                         VALUES ('q1', 'peer1', 1, 'delta-hash', 'missing', ?1, 1);",
+                        rusqlite::params![serde_json::json!([blob_sync]).to_string()],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let far_future = mtime + 365 * DAY;
+        let protected = runtime
+            .run_cold_gc(DAY as u64, far_future)
+            .unwrap();
+        assert_eq!(protected.deleted_blobs, 0);
+        assert!(protected.aborted_reason.is_none());
+        for blob in [&blob_snapshot, &blob_fp, &blob_import, &blob_sync] {
+            let path = runtime
+                .with_session(|session| Ok(session.cold.path_for(blob)))
+                .unwrap();
+            assert!(path.exists(), "活块被误删: {blob}");
+        }
+        let full_roots = runtime
+            .with_session(|session| {
+                snap::collect_full_cold_root_set(&session.db, &session.cold, &dir)
+                    .map_err(IpcError::storage)
+            })
+            .unwrap();
+        for blob in [&blob_snapshot, &blob_fp, &blob_import, &blob_sync] {
+            assert!(full_roots.contains(blob), "全根集遗漏：{blob}");
+        }
+
+        // 坏清单必须 fail-closed，连孤儿块也不得删除。
+        let orphan2 = put_cold(&runtime, b"orphan-before-corrupt-manifest");
+        let orphan2_path = runtime
+            .with_session(|session| Ok(session.cold.path_for(&orphan2)))
+            .unwrap();
+        let snap_dir = snap::snapshot_dir(&dir, &snap_response.snapshot.id);
+        let seal_path = snap_dir.join(snap::SNAPSHOT_MANIFEST_SEAL_FILE);
+        let mut seal = fs::read(&seal_path).unwrap();
+        seal.push(0);
+        fs::write(&seal_path, seal).unwrap();
+        let aborted = runtime
+            .run_cold_gc(DAY as u64, far_future)
+            .unwrap();
+        assert!(aborted.aborted_reason.is_some());
+        assert_eq!(aborted.deleted_blobs, 0);
+        assert!(orphan2_path.exists());
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁 2：`.avbackup` 导出 -> 24 词异机恢复 + device_id 重铸 + Zip Slip/验密拒绝。
+    #[test]
+    fn avbackup_export_restore_and_zip_slip_rejection() {
+        let vault = build_test_vault("gate2_avbackup");
+        let TestVault {
+            dir,
+            master,
+            hkdf_salt,
+            envelope,
+            words,
+            runtime,
+        } = vault;
+        let blob = put_cold(&runtime, b"backup cold secret");
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"backup@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{blob}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_backup", "email", "Backup", &attrs);
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .execute_batch(
+                        "INSERT INTO _meta (key, value) VALUES ('device_id', 'orig-device')\
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value;\
+                         INSERT INTO sync_peers (device_id, device_name, public_key_b64, updated_at) \
+                         VALUES ('peer_backup', 'Peer', 'cGVlci1rZXk=', 1);",
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let backup_path = dir.join("vault.avbackup");
+        let export = runtime
+            .with_session(|session| {
+                crate::core::backup::avbackup::export_avbackup(
+                    &dir,
+                    &session.db,
+                    &session.cold,
+                    &master,
+                    &hkdf_salt,
+                    &envelope,
+                    &backup_path,
+                    true,
+                    NOW,
+                )
+                .map_err(IpcError::storage)
+            })
+            .unwrap();
+        assert!(export.cipher_integrity_ok);
+        assert!(export.blob_count >= 1);
+
+        {
+            let file = fs::File::open(&backup_path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            let names: Vec<String> = (0..archive.len())
+                .map(|index| archive.by_index(index).unwrap().name().to_string())
+                .collect();
+            assert!(names.contains(&"vault.db".to_string()));
+            assert!(names.contains(&format!("blobs/{blob}.blob")));
+            assert!(names.contains(&"manifest.seal".to_string()));
+        }
+
+        let target = test_dir("gate2_restore");
+        let restored = crate::core::backup::avbackup::restore_avbackup(
+            &target,
+            &backup_path,
+            None,
+            Some(&words.join(" ")),
+            false,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(restored.schema_version, 6);
+        assert!(restored.restored_blob_count >= 1);
+        let new_device = restored.recast_device_id.clone().unwrap();
+        assert_ne!(new_device, "orig-device");
+        let db = SqlCipherDb::open_existing_no_create(
+            &target.join("vault.db"),
+            &master.db_key[..],
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_optional_text("SELECT value FROM _meta WHERE key = 'device_id';")
+                .unwrap()
+                .unwrap(),
+            new_device
+        );
+        assert_eq!(db.query_i64("SELECT COUNT(*) FROM sync_peers;").unwrap(), 1);
+        assert_eq!(db.query_i64("SELECT COUNT(*) FROM entities;").unwrap(), 1);
+        drop(db);
+        assert!(target.join("vault.envelope").is_file());
+        assert!(target
+            .join("cold")
+            .join(format!("{blob}.blob"))
+            .is_file());
+
+        // Zip Slip 拒绝。
+        let evil_dir = test_dir("gate2_evil");
+        let evil_zip = evil_dir.join("evil.avbackup");
+        {
+            let file = fs::File::create(&evil_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("../av_zip_slip_escape.txt", options).unwrap();
+            writer.write_all(b"escaped").unwrap();
+            writer.finish().unwrap();
+        }
+        let evil_target = test_dir("gate2_evil_target");
+        let error = crate::core::backup::avbackup::restore_avbackup(
+            &evil_target,
+            &evil_zip,
+            Some(TEST_PASS),
+            None,
+            false,
+            NOW,
+        )
+        .unwrap_err();
+        assert!(error.contains("路径穿越") || error.contains("不安全"));
+        assert!(!evil_target
+            .parent()
+            .unwrap()
+            .join("av_zip_slip_escape.txt")
+            .exists());
+
+        // 明文头 / 无钥 / 错钥 / 正确备份钥 四重取证。
+        let plain_path = dir.join("plain.db");
+        let mut plain = b"SQLite format 3\0".to_vec();
+        plain.extend_from_slice(&[0u8; 64]);
+        fs::write(&plain_path, plain).unwrap();
+        assert!(
+            SqlCipherDb::verify_encrypted_sqlite_file(&plain_path, &master.db_key[..])
+                .is_err()
+        );
+        let extracted = dir.join("exported.db");
+        {
+            let file = fs::File::open(&backup_path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            let mut entry = archive.by_name("vault.db").unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            fs::write(&extracted, bytes).unwrap();
+        }
+        assert!(SqlCipherDb::verify_encrypted_sqlite_file(&extracted, &[]).is_err());
+        assert!(
+            SqlCipherDb::verify_encrypted_sqlite_file(&extracted, &master.db_key[..])
+                .is_err()
+        );
+        let backup_key = master.derive_backup_key(&hkdf_salt).unwrap();
+        assert!(
+            SqlCipherDb::verify_encrypted_sqlite_file(&extracted, &backup_key[..])
+                .is_ok()
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&evil_dir);
+        let _ = fs::remove_dir_all(&evil_target);
+    }
+
+    fn capsule_payload_from_html(html: &str) -> String {
+        let marker = "type=\"application/json\">";
+        let start = html.find(marker).unwrap() + marker.len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        html[start..end].to_string()
+    }
+
+    /// 门禁 4：CSP 自检（真实 dist/capsule-shell.html）+ 固定跨语言向量 + `</script>` 零裸露。
+    #[test]
+    fn capsule_template_and_fixed_vector_roundtrip() {
+        tmpl::verify_template(tmpl::CAPSULE_SHELL_HTML).unwrap();
+        let script_hash = tmpl::capsule_script_sha256(tmpl::CAPSULE_SHELL_HTML).unwrap();
+        let csp = tmpl::extract_csp(tmpl::CAPSULE_SHELL_HTML).unwrap();
+        assert_eq!(
+            tmpl::csp_directive_hashes(&csp, "script-src").unwrap(),
+            vec![script_hash]
+        );
+        let unsafe_html = tmpl::CAPSULE_SHELL_HTML
+            .replace("script-src 'sha256-", "script-src 'unsafe-inline' 'sha256-");
+        assert!(tmpl::verify_template(&unsafe_html).is_err());
+
+        let plaintext = b"{\"note\":\"<img src=x onerror=alert(1)></script><script>alert(1)</script>\"}";
+        let salt: [u8; SALT_LEN] = std::array::from_fn(|index| index as u8);
+        let nonce: [u8; crate::core::crypto::NONCE_LEN] =
+            std::array::from_fn(|index| (0x10 + index) as u8);
+        let payload = capsule::seal_capsule_payload(
+            plaintext,
+            "anchor-vault-vector-2026",
+            &salt,
+            &nonce,
+            capsule::CapsulePayloadMeta {
+                exported_at_ms: NOW,
+                entity_count: 1,
+                totp_included: false,
+            },
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["kdf"], "scrypt");
+        assert_eq!(value["n"], 32768);
+        assert_eq!(value["r"], 8);
+        assert_eq!(value["p"], 1);
+        assert_eq!(value["aad"], "anchor-vault-offline-capsule:v1");
+        assert_eq!(
+            value["salt_b64"],
+            crate::core::storage::envelope::base64_encode(&salt)
+        );
+        assert_eq!(
+            value["nonce_b64"],
+            crate::core::storage::envelope::base64_encode(&nonce)
+        );
+
+        let opened = capsule::open_capsule_payload(&payload, "anchor-vault-vector-2026").unwrap();
+        assert_eq!(opened.as_slice(), &plaintext[..]);
+
+        let evil_payload =
+            "{\"x\":\"<img src=x onerror=alert(1)></script><script>alert(1)</script>\"}";
+        let escaped = capsule::escape_capsule_payload(evil_payload);
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains('>'));
+        assert!(!escaped.contains('&'));
+        let html = capsule::build_capsule_html(evil_payload).unwrap();
+        assert!(!html.contains("</script><script>alert(1)"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("\\u003c"));
+        assert!(!capsule::build_capsule_html(&payload)
+            .unwrap()
+            .contains("</script><script>alert(1)"));
+    }
+
+    /// 门禁 4：禁出字段 100% 拦截 + TOTP 开关 + 计数准确 + 0 明文残留。
+    #[test]
+    fn capsule_export_blocks_sensitive_fields_and_totp_toggle() {
+        let vault = build_test_vault("gate4_capsule");
+        let TestVault { dir, runtime, .. } = vault;
+        let totp = put_cold(&runtime, b"JBSWY3DPEHPK3PXP");
+        let session_blob = put_cold(&runtime, b"session-state-secret");
+        let codes = put_cold(&runtime, b"backup-codes-secret");
+        let ssh = put_cold(&runtime, b"PRIVATE-KEY-SECRET");
+        let body = put_cold(&runtime, b"mail-body-secret");
+        let otp = put_cold(&runtime, b"123456");
+        let email_attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"cap@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{totp}\"}},\"backup_codes_ref\":{{\"kind\":\"backup_codes\",\"cold_blob_id\":\"{codes}\"}},\"session_state_ref\":{{\"kind\":\"session_state\",\"cold_blob_id\":\"{session_blob}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_cap_email", "email", "Cap Mail", &email_attrs);
+        let ssh_attrs = format!(
+            "{{\"kind\":\"ssh_key\",\"algorithm\":\"ed25519\",\"public_key\":\"ssh-ed25519 AAAA\",\"fingerprint\":\"SHA256:abc\",\"private_key_ref\":{{\"kind\":\"private_key\",\"cold_blob_id\":\"{ssh}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_cap_ssh", "ssh_key", "Cap SSH", &ssh_attrs);
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO mail_messages (id, mailbox_entity_id, remote_uid, subject, received_at, event_class, verification_code_ref_json, body_text_ref_json, link_status, created_at) \
+                         VALUES ('msg_cap_1', 'ent_cap_email', 'uid-1', 'Code', 1, 'verification_code', ?1, ?2, 'linked', 1);",
+                        rusqlite::params![
+                            serde_json::json!({"cold_blob_id": otp}).to_string(),
+                            serde_json::json!({"cold_blob_id": body}).to_string(),
+                        ],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let preview_path = dir.join("preview.html");
+        let preview = runtime
+            .export_offline_capsule(
+                ExportOfflineCapsuleRequest {
+                    output_path: preview_path.to_string_lossy().into_owned(),
+                    master_password: TEST_PASS.to_string(),
+                    capsule_passphrase: "capsule-pass".to_string(),
+                    include_totp_seeds: false,
+                    allowed_fields_preview: vec!["address".to_string()],
+                    group_ids: Vec::new(),
+                    preview_only: true,
+                },
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(preview.size_bytes, 0);
+        assert!(!preview_path.exists());
+        assert!(preview.under_300kb_budget);
+        let counts = &preview.excluded_sensitive_counts;
+        assert_eq!(counts.mail_messages, 1);
+        assert_eq!(counts.mail_otp_codes, 1);
+        assert_eq!(counts.ssh_private_keys, 1);
+        assert_eq!(counts.session_states, 1);
+        assert_eq!(counts.totp_seeds_omitted, 1);
+        assert!(counts.other_restricted_blobs >= 1);
+        assert_eq!(preview.allowed_fields_applied, vec!["address".to_string()]);
+
+        let out = dir.join("capsule.html");
+        let response = runtime
+            .export_offline_capsule(
+                ExportOfflineCapsuleRequest {
+                    output_path: out.to_string_lossy().into_owned(),
+                    master_password: TEST_PASS.to_string(),
+                    capsule_passphrase: "capsule-pass".to_string(),
+                    include_totp_seeds: false,
+                    allowed_fields_preview: Vec::new(),
+                    group_ids: Vec::new(),
+                    preview_only: false,
+                },
+                NOW + 1,
+            )
+            .unwrap();
+        assert!(response.under_300kb_budget);
+        assert!(!response.totp_included);
+        let html = fs::read_to_string(&out).unwrap();
+        for needle in [
+            &totp,
+            &session_blob,
+            &ssh,
+            "JBSWY3DPEHPK3PXP",
+            "session-state-secret",
+            "PRIVATE-KEY-SECRET",
+            "mail-body-secret",
+            "capsule-pass",
+        ] {
+            assert!(!html.contains(needle), "胶囊 HTML 泄漏敏感串: {needle}");
+        }
+        let payload = capsule_payload_from_html(&html);
+        let plain = capsule::open_capsule_payload(&payload, "capsule-pass").unwrap();
+        let imported: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(imported["totp_included"], false);
+        assert_eq!(imported["vault_label"], "Anchor Vault");
+        for item in imported["items"].as_array().unwrap() {
+            assert!(item.get("title").is_some());
+            assert!(item.get("kind").is_some());
+            assert!(item.get("fields").and_then(serde_json::Value::as_array).is_some());
+            assert!(item["totp_secret"].is_null());
+            let item_str = item.to_string();
+            assert!(!item_str.contains("cold_blob_id"));
+            assert!(!item_str.contains("session-state-secret"));
+            assert!(!item_str.contains("PRIVATE-KEY-SECRET"));
+            assert!(!item_str.contains("backup-codes-secret"));
+            assert!(!item_str.contains("JBSWY3DPEHPK3PXP"));
+        }
+
+        let out_totp = dir.join("capsule_totp.html");
+        let with_totp = runtime
+            .export_offline_capsule(
+                ExportOfflineCapsuleRequest {
+                    output_path: out_totp.to_string_lossy().into_owned(),
+                    master_password: TEST_PASS.to_string(),
+                    capsule_passphrase: "capsule-pass".to_string(),
+                    include_totp_seeds: true,
+                    allowed_fields_preview: Vec::new(),
+                    group_ids: Vec::new(),
+                    preview_only: false,
+                },
+                NOW + 2,
+            )
+            .unwrap();
+        assert!(with_totp.totp_included);
+        let html = fs::read_to_string(&out_totp).unwrap();
+        let payload = capsule_payload_from_html(&html);
+        let plain = capsule::open_capsule_payload(&payload, "capsule-pass").unwrap();
+        let imported: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        let email_item = imported["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "ent_cap_email")
+            .unwrap();
+        assert_eq!(email_item["totp_secret"], "JBSWY3DPEHPK3PXP");
+        assert!(!html.contains("session-state-secret"));
+
+        let empty_pass = runtime.export_offline_capsule(
+            ExportOfflineCapsuleRequest {
+                output_path: dir.join("never.html").to_string_lossy().into_owned(),
+                master_password: TEST_PASS.to_string(),
+                capsule_passphrase: "   ".to_string(),
+                include_totp_seeds: false,
+                allowed_fields_preview: Vec::new(),
+                group_ids: Vec::new(),
+                preview_only: true,
+            },
+            NOW,
+        );
+        assert!(empty_pass.is_err());
+
+        assert_no_plaintext_in_dir(
+            &dir,
+            &[
+                "capsule-pass".to_string(),
+                "JBSWY3DPEHPK3PXP".to_string(),
+                "PRIVATE-KEY-SECRET".to_string(),
+            ],
+        );
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn pseudo_random_text(len: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(ALPHABET[(state % ALPHABET.len() as u64) as usize] as char);
+        }
+        out
+    }
+
+    /// 门禁 4：CSV 公式注入中和 + `<300KB` 预算硬拒且不落盘。
+    #[test]
+    fn portable_csv_formula_injection_and_capsule_budget_hard_reject() {
+        let vault = build_test_vault("gate4_budget");
+        let TestVault { dir, runtime, .. } = vault;
+        insert_entity(
+            &runtime,
+            "ent_csv",
+            "email",
+            "=CMD()",
+            "{\"kind\":\"email\",\"address\":\"csv@example.com\"}",
+        );
+        let csv_path = dir.join("entities.csv");
+        let exported = runtime
+            .export_portable_archive(
+                ExportPortableArchiveRequest {
+                    output_path: csv_path.to_string_lossy().into_owned(),
+                    format: PortableArchiveFormat::CsvTable,
+                    master_password: TEST_PASS.to_string(),
+                    include_secrets: false,
+                    include_archived: true,
+                    group_ids: Vec::new(),
+                },
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(exported.entity_count, 1);
+        let csv_text = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.contains("'=CMD()"));
+        assert!(!csv_text.contains(",=CMD()"));
+        assert_eq!(exported.sha256.len(), 64);
+
+        let big = pseudo_random_text(400_000);
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"big@example.com\",\"notes\":\"{big}\"}}"
+        );
+        insert_entity(&runtime, "ent_big", "email", "Big", &attrs);
+        let big_out = dir.join("big-cap.html");
+        let result = runtime.export_offline_capsule(
+            ExportOfflineCapsuleRequest {
+                output_path: big_out.to_string_lossy().into_owned(),
+                master_password: TEST_PASS.to_string(),
+                capsule_passphrase: "budget-pass".to_string(),
+                include_totp_seeds: false,
+                allowed_fields_preview: Vec::new(),
+                group_ids: Vec::new(),
+                preview_only: false,
+            },
+            NOW,
+        );
+        let error = result.unwrap_err();
+        assert!(error.message.contains("300000"));
+        assert!(!big_out.exists(), "超预算胶囊绝不落盘");
+
+        assert_no_plaintext_in_dir(&dir, &["budget-pass".to_string()]);
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁 4 端到端集成夹具：真实 Rust `export_offline_capsule` 接入 `dist/capsule-shell.html`，
+    /// 含账号/银行卡/TOTP/XSS 与被过滤的邮件/OTP/SSH 私钥/session_state；
+    /// 设 `AV_WRITE_E2E_CAPSULE_PATH` 时把产物写到外部临时路径供 Chrome Headless 20 次实测。
+    #[test]
+    fn rust_exported_real_capsule_for_chrome_e2e() {
+        let vault = build_test_vault("gate4_e2e");
+        let TestVault { dir, runtime, .. } = vault;
+        let pwd = put_cold(&runtime, b"</script><script>alert(1)</script>");
+        let totp = put_cold(&runtime, b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        let session_blob = put_cold(&runtime, b"session-state-secret-e2e");
+        let pan = put_cold(&runtime, b"4111111111111234");
+        let cvv = put_cold(&runtime, b"987");
+        let ssh = put_cold(&runtime, b"PRIVATE-KEY-SECRET-E2E");
+        let body = put_cold(&runtime, b"mail-body-secret-e2e");
+        let otp = put_cold(&runtime, b"998877");
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO groups (id, name, cross_group_isolation, created_at) \
+                         VALUES ('grp_main', '主力', 0, 1);",
+                        [],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let acct_attrs = format!(
+            "{{\"kind\":\"platform_account\",\"platform_name\":\"GitHub\",\"service_type\":\"dev_ops\",\"handle\":\"alice@example.com\",\"login_url\":\"https://github.com/login\",\"password_ref\":{{\"kind\":\"password\",\"cold_blob_id\":\"{pwd}\"}},\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{totp}\"}},\"session_state_ref\":{{\"kind\":\"session_state\",\"cold_blob_id\":\"{session_blob}\"}}}}"
+        );
+        insert_entity(
+            &runtime,
+            "ent_e2e_acct",
+            "platform_account",
+            "<img src=x onerror=alert(1)>",
+            &acct_attrs,
+        );
+
+        let card_attrs = format!(
+            "{{\"kind\":\"card\",\"brand\":\"visa\",\"last4\":\"1234\",\"expiry_month\":12,\"expiry_year\":2029,\"pan_ref\":{{\"kind\":\"pan\",\"cold_blob_id\":\"{pan}\"}},\"cvv_ref\":{{\"kind\":\"cvv\",\"cold_blob_id\":\"{cvv}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_e2e_card", "card", "Primary Visa", &card_attrs);
+
+        let ssh_attrs = format!(
+            "{{\"kind\":\"ssh_key\",\"algorithm\":\"ed25519\",\"public_key\":\"ssh-ed25519 AAAA\",\"fingerprint\":\"SHA256:xyz\",\"private_key_ref\":{{\"kind\":\"private_key\",\"cold_blob_id\":\"{ssh}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_e2e_ssh", "ssh_key", "Prod SSH", &ssh_attrs);
+
+        let mail_attrs = "{\"kind\":\"email\",\"address\":\"alice@example.com\"}";
+        insert_entity(&runtime, "ent_e2e_mail", "email", "Main Mail", mail_attrs);
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO entity_groups (entity_id, group_id) VALUES ('ent_e2e_acct', 'grp_main');",
+                        [],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO mail_messages (id, mailbox_entity_id, remote_uid, subject, received_at, event_class, verification_code_ref_json, body_text_ref_json, link_status, created_at) \
+                         VALUES ('msg_e2e_1', 'ent_e2e_mail', 'uid-e2e', 'OTP', 1, 'verification_code', ?1, ?2, 'linked', 1);",
+                        rusqlite::params![
+                            serde_json::json!({"cold_blob_id": otp}).to_string(),
+                            serde_json::json!({"cold_blob_id": body}).to_string(),
+                        ],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let out_path = dir.join("rust_e2e_capsule.html");
+        let resp = runtime
+            .export_offline_capsule(
+                ExportOfflineCapsuleRequest {
+                    output_path: out_path.to_string_lossy().into_owned(),
+                    master_password: TEST_PASS.to_string(),
+                    capsule_passphrase: "rust-e2e-capsule-pass-2026".to_string(),
+                    include_totp_seeds: true,
+                    allowed_fields_preview: Vec::new(),
+                    group_ids: Vec::new(),
+                    preview_only: false,
+                },
+                NOW,
+            )
+            .unwrap();
+        assert!(resp.under_300kb_budget);
+        assert!(resp.size_bytes < 300_000);
+        assert!(resp.totp_included);
+        assert_eq!(resp.entity_count, 4);
+        assert_eq!(resp.excluded_sensitive_counts.mail_messages, 1);
+        assert_eq!(resp.excluded_sensitive_counts.mail_otp_codes, 1);
+        assert_eq!(resp.excluded_sensitive_counts.ssh_private_keys, 1);
+        assert_eq!(resp.excluded_sensitive_counts.session_states, 1);
+
+        let html = fs::read_to_string(&out_path).unwrap();
+        assert!(!html.contains("__AV_CAPSULE_PAYLOAD__"));
+        assert!(!html.contains("mail-body-secret-e2e"));
+        assert!(!html.contains("998877"));
+        assert!(!html.contains("PRIVATE-KEY-SECRET-E2E"));
+        assert!(!html.contains("session-state-secret-e2e"));
+        assert!(!html.contains("</script><script>alert(1)"));
+
+        if let Some(ext_path) = std::env::var_os("AV_WRITE_E2E_CAPSULE_PATH") {
+            fs::write(ext_path, html.as_bytes()).unwrap();
+        }
+
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+

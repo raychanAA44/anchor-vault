@@ -1,0 +1,4 @@
+node_modules/
+!dist/
+!dist/capsule-shell.html
+!dist/capsule-shell.meta.json
