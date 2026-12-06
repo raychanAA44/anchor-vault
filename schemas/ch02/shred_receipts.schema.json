@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anchor-vault.local/schemas/ch02/shred_receipts.schema.json",
+  "title": "AnchorVault CH-02 Scan Whitelist Roots & Shred Receipts",
+  "description": "Phase 2B 白名单扫盘根目录与两阶段防 TOCTOU 粉碎回执表契约。阶段 2 仅依据已入库且经冷块校验的回执按句柄粉碎。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "items"],
+  "properties": {
+    "schema_version": { "$ref": "common.schema.json#/$defs/ContractVersion" },
+    "items": { "type": "array", "items": { "$ref": "#/$defs/ShredReceipt" } }
+  },
+  "$defs": {
+    "ShredReceiptStatus": {
+      "type": "string",
+      "enum": ["ready", "shredding", "shredded", "shred_failed"]
+    },
+    "ScanWhitelistRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "canonical_path", "enabled", "created_at", "updated_at"],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "canonical_path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "label": { "type": "string", "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "last_scanned_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
+      }
+    },
+    "ShredReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "whitelist_root_id",
+        "canonical_path",
+        "volume_serial",
+        "file_index_hi",
+        "file_index_lo",
+        "file_sha256",
+        "entity_id",
+        "cold_blob_id",
+        "status",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "whitelist_root_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "canonical_path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "volume_serial": { "type": "integer", "minimum": 0 },
+        "file_index_hi": { "type": "integer", "minimum": 0 },
+        "file_index_lo": { "type": "integer", "minimum": 0 },
+        "file_sha256": { "$ref": "common.schema.json#/$defs/BlobId" },
+        "entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "cold_blob_id": { "$ref": "common.schema.json#/$defs/BlobId" },
+        "status": { "$ref": "#/$defs/ShredReceiptStatus" },
+        "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "shredded_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "error_message": { "type": "string", "maxLength": 1024 }
+      }
+    }
+  }
+}

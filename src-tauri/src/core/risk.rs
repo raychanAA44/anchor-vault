@@ -1578,6 +1578,7 @@ mod tests {
             container_id: None,
             status: Some(PlatformAccountStatus::Active),
             subscription: None,
+            session_state_ref: None,
             notes: None,
         }
     }
@@ -1739,6 +1740,7 @@ mod tests {
                 fingerprint_hash: Some("container-fp".to_string()),
                 group_id: None,
                 status: None,
+                session_state_ref: None,
                 notes: None,
             }),
             &[],
@@ -1827,6 +1829,7 @@ mod tests {
                     fingerprint_hash: Some("container-fp".to_string()),
                     group_id: None,
                     status: None,
+                    session_state_ref: None,
                     notes: None,
                 }),
             ),

@@ -12,7 +12,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const KEY_LEN: usize = 32;
 pub const SALT_LEN: usize = 16;
@@ -127,6 +127,106 @@ impl PwdHmacKey {
 impl std::fmt::Debug for PwdHmacKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PwdHmacKey(<redacted>)")
+    }
+}
+
+/// 邮箱凭据内层 AEAD 子密钥（`HKDF_DOMAIN_MAIL`）；离开作用域自动清零。
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MailCredentialKey([u8; KEY_LEN]);
+
+impl MailCredentialKey {
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for MailCredentialKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MailCredentialKey(<redacted>)")
+    }
+}
+
+pub const MAIL_CRED_FORMAT_V0_LEGACY: u32 = 0;
+pub const MAIL_CRED_FORMAT_V1_AEAD: u32 = 1;
+const MAIL_CRED_V1_MAGIC: &[u8; 8] = b"AVMAIL1\0";
+
+fn mail_credential_aad(
+    channel_id: &str,
+    protocol: &str,
+    purpose: &str,
+) -> Result<Vec<u8>, CryptoError> {
+    if channel_id.trim().is_empty() || protocol.trim().is_empty() || purpose.trim().is_empty() {
+        return Err(CryptoError::InvalidParams(
+            "mail_credential AAD 绑定的 channel_id / protocol / purpose 不得为空".to_string(),
+        ));
+    }
+    let mut aad = Vec::with_capacity(28 + channel_id.len() + protocol.len() + purpose.len());
+    aad.extend_from_slice(b"av-mail-cred-v1\0");
+    for part in [channel_id, protocol, purpose] {
+        aad.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        aad.extend_from_slice(part.as_bytes());
+    }
+    Ok(aad)
+}
+
+/// 使用 `MailCredentialKey`（HKDF_DOMAIN_MAIL）对邮箱凭据进行内层 XChaCha20-Poly1305 封装，
+/// AAD 强绑定 `(channel_id, protocol, purpose)` 防止密料冷块跨通道/跨协议重绑。
+pub fn seal_mail_credential_v1(
+    key: &MailCredentialKey,
+    channel_id: &str,
+    protocol: &str,
+    purpose: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let aad = mail_credential_aad(channel_id, protocol, purpose)?;
+    let inner = seal(key.as_bytes(), &aad, plaintext)?;
+    let mut out = Vec::with_capacity(MAIL_CRED_V1_MAGIC.len() + inner.len());
+    out.extend_from_slice(MAIL_CRED_V1_MAGIC);
+    out.extend_from_slice(&inner);
+    Ok(out)
+}
+
+/// 解封 `cred_format_version == 1` 的邮箱凭据冷块负载。
+pub fn open_mail_credential_v1(
+    key: &MailCredentialKey,
+    channel_id: &str,
+    protocol: &str,
+    purpose: &str,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if sealed.len() < MAIL_CRED_V1_MAGIC.len() + NONCE_LEN + TAG_LEN {
+        return Err(CryptoError::InvalidPayload);
+    }
+    if &sealed[..MAIL_CRED_V1_MAGIC.len()] != MAIL_CRED_V1_MAGIC {
+        return Err(CryptoError::InvalidPayload);
+    }
+    let aad = mail_credential_aad(channel_id, protocol, purpose)?;
+    let plaintext = open(key.as_bytes(), &aad, &sealed[MAIL_CRED_V1_MAGIC.len()..])?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+/// 按 `mail_channels.cred_format_version` 分流解封邮箱凭据：
+/// * `0`：Phase 2A 旧冷块明文兼容；
+/// * `1`：`MailCredentialKey` + AAD 强绑定内层 AEAD；
+/// * 其余：硬拒绝。
+pub fn open_mail_credential_by_format(
+    key: &MailCredentialKey,
+    cred_format_version: u32,
+    channel_id: &str,
+    protocol: &str,
+    purpose: &str,
+    payload: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    match cred_format_version {
+        MAIL_CRED_FORMAT_V0_LEGACY => Ok(Zeroizing::new(payload.to_vec())),
+        MAIL_CRED_FORMAT_V1_AEAD => {
+            open_mail_credential_v1(key, channel_id, protocol, purpose, payload)
+        }
+        _ => Err(CryptoError::InvalidPayload),
     }
 }
 
@@ -552,5 +652,137 @@ mod tests {
         let rendered = format!("{master:?}");
         assert!(rendered.contains("redacted"));
         assert!(!rendered.contains("1"));
+    }
+
+    #[test]
+    fn mail_credential_key_debug_is_redacted() {
+        let key = MailCredentialKey::from_bytes([9u8; KEY_LEN]);
+        let rendered = format!("{key:?}");
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains('9'));
+    }
+
+    #[test]
+    fn mail_credential_v1_roundtrip_tamper_aad_and_v0_compat() {
+        let master = MasterKey::from_bytes([5u8; KEY_LEN]);
+        let subkeys = derive_subkeys(&master, b"mail-salt").unwrap();
+        let mail_key = MailCredentialKey::from_bytes(*subkeys.mail());
+        let wrong_key = MailCredentialKey::from_bytes(*subkeys.cold());
+        let secret = b"{\"refresh_token\":\"rt_live_secret\"}";
+
+        let sealed_a = seal_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            secret,
+        )
+        .unwrap();
+        let sealed_b = seal_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            secret,
+        )
+        .unwrap();
+        assert_ne!(sealed_a, sealed_b, "每次封装必须使用随机 24B nonce");
+
+        let opened = open_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            &sealed_a,
+        )
+        .unwrap();
+        assert_eq!(opened.as_slice(), secret);
+
+        // 篡改密文 / 魔数 / 错误密钥均须拒绝。
+        let mut tampered = sealed_a.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(open_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            &tampered,
+        )
+        .is_err());
+        assert!(open_mail_credential_v1(
+            &wrong_key,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            &sealed_a,
+        )
+        .is_err());
+
+        // 换绑 channel_id / protocol / purpose AAD 必须拒绝。
+        assert!(open_mail_credential_v1(
+            &mail_key,
+            "mch_002",
+            "gmail_oauth2",
+            "oauth_tokens",
+            &sealed_a,
+        )
+        .is_err());
+        assert!(open_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "outlook_oauth2",
+            "oauth_tokens",
+            &sealed_a,
+        )
+        .is_err());
+        assert!(open_mail_credential_v1(
+            &mail_key,
+            "mch_001",
+            "gmail_oauth2",
+            "worker_bearer",
+            &sealed_a,
+        )
+        .is_err());
+
+        // 长度前缀防拼接边界碰撞："ab"+"c" != "a"+"bc"
+        let sealed_boundary =
+            seal_mail_credential_v1(&mail_key, "ab", "c", "purpose", secret).unwrap();
+        assert!(
+            open_mail_credential_v1(&mail_key, "a", "bc", "purpose", &sealed_boundary).is_err()
+        );
+
+        // 格式分流：v0 兼容读取 Phase 2A 旧冷块；v1 绝不接受裸负载；未知版本拒绝。
+        assert_eq!(
+            open_mail_credential_by_format(
+                &mail_key,
+                MAIL_CRED_FORMAT_V0_LEGACY,
+                "mch_legacy",
+                "imap_readonly",
+                "imap_password",
+                b"legacy-app-password",
+            )
+            .unwrap()
+            .as_slice(),
+            b"legacy-app-password"
+        );
+        assert!(open_mail_credential_by_format(
+            &mail_key,
+            MAIL_CRED_FORMAT_V1_AEAD,
+            "mch_legacy",
+            "imap_readonly",
+            "imap_password",
+            b"legacy-app-password",
+        )
+        .is_err());
+        assert!(open_mail_credential_by_format(
+            &mail_key,
+            2,
+            "mch_001",
+            "gmail_oauth2",
+            "oauth_tokens",
+            &sealed_a,
+        )
+        .is_err());
     }
 }

@@ -405,6 +405,10 @@ fn otp_copy_is_rejected_after_channel_deletion() {
             folder: None,
             cache_days: Some(30),
             expected_channel_version: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
+            worker_endpoint_url: None,
         },
     )
     .unwrap()
@@ -629,6 +633,10 @@ fn cache_days_zero_keeps_metadata_and_short_lived_otp_without_raw_or_body() {
             folder: None,
             cache_days: Some(0),
             expected_channel_version: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
+            worker_endpoint_url: None,
         },
     )
     .unwrap()
@@ -741,6 +749,10 @@ fn sync_failure_writeback_rejects_stale_channel_version() {
             folder: None,
             cache_days: Some(30),
             expected_channel_version: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
+            worker_endpoint_url: None,
         },
     )
     .unwrap()
@@ -929,6 +941,10 @@ fn sync_ingest_rejects_stale_channel_version_and_honors_uidvalidity() {
             folder: None,
             cache_days: None,
             expected_channel_version: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
+            worker_endpoint_url: None,
         },
     )
     .unwrap()
@@ -1013,6 +1029,10 @@ fn mail_channel_is_projected_read_only_and_entity_cannot_overwrite_it() {
             folder: None,
             cache_days: None,
             expected_channel_version: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_redirect_uri: None,
+            worker_endpoint_url: None,
         },
     )
     .unwrap();

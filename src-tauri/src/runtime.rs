@@ -13,16 +13,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::core::clipboard;
 use crate::core::crypto::{
-    self, PwdHmacKey, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB,
+    self, MailCredentialKey, PwdHmacKey, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEMORY_KIB,
     DEFAULT_ARGON2_PARALLELISM, KEY_LEN,
 };
+use crate::core::entities::MailChannelProtocol;
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope::{self, EnvelopeError, VaultEnvelope, ENVELOPE_FILE};
 use crate::core::storage::keys::VaultKeys;
@@ -37,6 +39,117 @@ use crate::mail::bridge::ActiveBridge;
 pub const SECURITY_PREFS_FILE: &str = "security_prefs.json";
 pub const IDLE_LOCK_MINUTES_CHOICES: [u32; 4] = [5, 15, 30, 60];
 pub const CLIPBOARD_TTL_SECS_CHOICES: [u64; 3] = [15, 30, 60];
+#[allow(dead_code)]
+pub const OAUTH_PENDING_TTL_MS: i64 = 10 * 60 * 1000;
+#[allow(dead_code)]
+pub const PASTE_TRANSIENT_TTL_MS: i64 = 120 * 1000;
+#[allow(dead_code)]
+const MAX_OAUTH_PENDING_SLOTS: usize = 64;
+#[allow(dead_code)]
+const MAX_PASTE_TRANSIENT_SLOTS: usize = 32;
+
+/// OAuth2 挂起态条目：绑定 `state`、PKCE verifier、`provider`、`channel_id` 与 `session_epoch`，
+/// 单次消费并在 `lock()` 时全部清零。
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct OAuthPendingEntry {
+    pub redirect_uri: String,
+    pub pkce_verifier: Zeroizing<String>,
+    #[zeroize(skip)]
+    pub provider: MailChannelProtocol,
+    pub channel_id: Option<String>,
+    pub mailbox_entity_id: String,
+    pub client_id: String,
+    pub client_secret: Option<Zeroizing<String>>,
+    pub proxy_node_id: Option<String>,
+    pub folder: Option<String>,
+    pub cache_days: Option<u16>,
+    pub session_epoch: u64,
+    pub created_at: i64,
+    pub callback_url: Option<Zeroizing<String>>,
+    pub loopback_error: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthPendingEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthPendingEntry")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("pkce_verifier", &"<redacted>")
+            .field("provider", &self.provider)
+            .field("channel_id", &self.channel_id)
+            .field("mailbox_entity_id", &self.mailbox_entity_id)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("proxy_node_id", &self.proxy_node_id)
+            .field("session_epoch", &self.session_epoch)
+            .field("created_at", &self.created_at)
+            .field(
+                "callback_url",
+                &self.callback_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("loopback_error", &self.loopback_error)
+            .finish()
+    }
+}
+
+/// OAuth2 刷新单飞守卫：每个 `(channel_id, cred_version)` 同时最多一个刷新在途；
+/// 离开作用域按原 `session_epoch` 精确释放。
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct OAuthRefreshGuard {
+    inflight: Arc<Mutex<HashMap<(String, u64), u64>>>,
+    key: (String, u64),
+    epoch: u64,
+}
+
+impl Drop for OAuthRefreshGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            if map.get(&self.key).copied() == Some(self.epoch) {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// `⌘V` 全局粘贴编译内存瞬态槽：120 秒 TTL、绑定 `session_epoch`、单次消费、锁屏清零。
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PasteTransientSlot {
+    pub slot_id: String,
+    pub format_kind: String,
+    pub payload_bytes: Zeroizing<Vec<u8>>,
+    pub session_epoch: u64,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for PasteTransientSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteTransientSlot")
+            .field("slot_id", &self.slot_id)
+            .field("format_kind", &self.format_kind)
+            .field("payload_bytes", &"<redacted>")
+            .field("session_epoch", &self.session_epoch)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// SSH `spawn_blocking` 密钥生成并发上限 1 的 RAII 守卫。
+#[derive(Debug)]
+#[allow(dead_code)]
+pub struct SshKeygenGuard {
+    busy: Arc<AtomicBool>,
+}
+
+impl Drop for SshKeygenGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}
 
 pub struct VaultRuntime {
     data_dir: PathBuf,
@@ -50,6 +163,11 @@ pub struct VaultRuntime {
     envelope_io_lock: Arc<Mutex<()>>,
     session_epoch: AtomicU64,
     active_bridges: Mutex<Vec<Arc<ActiveBridge>>>,
+    oauth_pending: Mutex<HashMap<String, OAuthPendingEntry>>,
+    oauth_refresh_inflight: Arc<Mutex<HashMap<(String, u64), u64>>>,
+    paste_slots: Mutex<HashMap<String, PasteTransientSlot>>,
+    #[allow(dead_code)]
+    ssh_keygen_busy: Arc<AtomicBool>,
 }
 
 pub enum VaultSessionState {
@@ -62,6 +180,8 @@ pub struct VaultSession {
     pub cold: ColdStore,
     pub index: AdjacencyIndex,
     pub pwd_hmac: crate::core::crypto::PwdHmacKey,
+    #[allow(dead_code)]
+    pub mail_key: crate::core::crypto::MailCredentialKey,
 }
 
 /// 一次成功解锁/创建所需的全部内存对象；由 `spawn_blocking` 离线构造后
@@ -164,6 +284,10 @@ impl VaultRuntime {
             envelope_io_lock: Arc::new(Mutex::new(())),
             session_epoch: AtomicU64::new(0),
             active_bridges: Mutex::new(Vec::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            oauth_refresh_inflight: Arc::new(Mutex::new(HashMap::new())),
+            paste_slots: Mutex::new(HashMap::new()),
+            ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -181,11 +305,13 @@ impl VaultRuntime {
             .map_err(|err| DbError::Open(format!("冷块存储初始化失败: {err}")))?;
         let index = AdjacencyIndex::build(&db)?;
         let pwd_hmac = PwdHmacKey::from_bytes(*keys.subkeys().pwd_hmac());
+        let mail_key = MailCredentialKey::from_bytes(*keys.subkeys().mail());
         let session = VaultSession {
             db,
             cold,
             index,
             pwd_hmac,
+            mail_key,
         };
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| DbError::Exec(format!("密码指纹回填失败: {err}")))?;
@@ -204,6 +330,10 @@ impl VaultRuntime {
             envelope_io_lock: Arc::new(Mutex::new(())),
             session_epoch: AtomicU64::new(0),
             active_bridges: Mutex::new(Vec::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            oauth_refresh_inflight: Arc::new(Mutex::new(HashMap::new())),
+            paste_slots: Mutex::new(HashMap::new()),
+            ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -259,6 +389,15 @@ impl VaultRuntime {
             }
             if let Ok(mut bridges) = self.active_bridges.lock() {
                 to_reap.append(&mut bridges);
+            }
+            if let Ok(mut pending) = self.oauth_pending.lock() {
+                pending.clear();
+            }
+            if let Ok(mut inflight) = self.oauth_refresh_inflight.lock() {
+                inflight.clear();
+            }
+            if let Ok(mut slots) = self.paste_slots.lock() {
+                slots.clear();
             }
         }
         for bridge in to_reap {
@@ -332,6 +471,281 @@ impl VaultRuntime {
             .lock()
             .map(|bridges| bridges.len())
             .unwrap_or(0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2B 内存状态槽（OAuth 挂起态 / 单飞刷新锁 / PasteTransientSlot / SSH 并发闸）
+    // -----------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    pub fn insert_oauth_pending(
+        &self,
+        state: String,
+        entry: OAuthPendingEntry,
+    ) -> Result<(), IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，禁止写入 OAuth 挂起态"));
+        }
+        self.ensure_session_epoch(entry.session_epoch)?;
+        if state.trim().is_empty() {
+            return Err(IpcError::invalid_argument("OAuth state 不得为空"));
+        }
+        let now_ms = entry.created_at;
+        let mut guard = self
+            .oauth_pending
+            .lock()
+            .map_err(|_| IpcError::storage("OAuth 挂起态锁已中毒"))?;
+        guard.retain(|_, item| {
+            item.session_epoch == entry.session_epoch
+                && now_ms.saturating_sub(item.created_at) <= OAUTH_PENDING_TTL_MS
+        });
+        if guard.len() >= MAX_OAUTH_PENDING_SLOTS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, item)| item.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(state, entry);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn take_oauth_pending(
+        &self,
+        state: &str,
+        now_ms: i64,
+    ) -> Result<OAuthPendingEntry, IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，OAuth 挂起态已清除"));
+        }
+        let current_epoch = self.session_epoch();
+        let entry = {
+            let mut guard = self
+                .oauth_pending
+                .lock()
+                .map_err(|_| IpcError::storage("OAuth 挂起态锁已中毒"))?;
+            guard.remove(state)
+        }
+        .ok_or_else(|| IpcError::not_found("OAuth state 不存在或已消费"))?;
+
+        if entry.session_epoch != current_epoch {
+            drop(entry);
+            return Err(IpcError::crypto_locked(
+                "OAuth 会话代次已变更，请重新发起授权",
+            ));
+        }
+        if now_ms < entry.created_at
+            || now_ms.saturating_sub(entry.created_at) > OAUTH_PENDING_TTL_MS
+        {
+            drop(entry);
+            return Err(IpcError::conflict("OAuth 授权会话已超时（> 10 分钟），请重试"));
+        }
+        Ok(entry)
+    }
+
+    #[allow(dead_code)]
+    pub fn attach_oauth_loopback_callback(
+        &self,
+        state: &str,
+        expected_epoch: u64,
+        callback_url: Option<String>,
+        error: Option<String>,
+        now_ms: i64,
+    ) -> Result<(), IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，拒绝写入回调结果"));
+        }
+        self.ensure_session_epoch(expected_epoch)?;
+        let mut guard = self
+            .oauth_pending
+            .lock()
+            .map_err(|_| IpcError::storage("OAuth 挂起态锁已中毒"))?;
+        let entry = guard
+            .get_mut(state)
+            .ok_or_else(|| IpcError::not_found("OAuth state 不存在或已消费"))?;
+        if entry.session_epoch != expected_epoch {
+            return Err(IpcError::crypto_locked("OAuth 会话代次已变更"));
+        }
+        if now_ms.saturating_sub(entry.created_at) > OAUTH_PENDING_TTL_MS {
+            guard.remove(state);
+            return Err(IpcError::conflict("OAuth 授权会话已超时"));
+        }
+        entry.callback_url = callback_url.map(Zeroizing::new);
+        entry.loopback_error = error;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn peek_oauth_loopback_status(
+        &self,
+        state: &str,
+        now_ms: i64,
+    ) -> Result<(bool, Option<Zeroizing<String>>, Option<String>), IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定"));
+        }
+        let current_epoch = self.session_epoch();
+        let mut guard = self
+            .oauth_pending
+            .lock()
+            .map_err(|_| IpcError::storage("OAuth 挂起态锁已中毒"))?;
+        let Some(entry) = guard.get(state) else {
+            return Err(IpcError::not_found("OAuth state 不存在或已消费"));
+        };
+        if entry.session_epoch != current_epoch
+            || now_ms.saturating_sub(entry.created_at) > OAUTH_PENDING_TTL_MS
+        {
+            guard.remove(state);
+            return Err(IpcError::conflict("OAuth 授权会话已过期"));
+        }
+        let received = entry.callback_url.is_some() || entry.loopback_error.is_some();
+        Ok((
+            received,
+            entry.callback_url.clone(),
+            entry.loopback_error.clone(),
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_oauth_pending(&self) {
+        if let Ok(mut guard) = self.oauth_pending.lock() {
+            guard.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn try_acquire_oauth_refresh(
+        &self,
+        channel_id: &str,
+        cred_version: u64,
+    ) -> Result<OAuthRefreshGuard, IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，禁止刷新 OAuth 凭据"));
+        }
+        let epoch = self.session_epoch();
+        let key = (channel_id.to_string(), cred_version);
+        let mut guard = self
+            .oauth_refresh_inflight
+            .lock()
+            .map_err(|_| IpcError::storage("OAuth 刷新单飞锁已中毒"))?;
+        if guard.contains_key(&key) {
+            return Err(IpcError::conflict(
+                "该通道当前凭据版本已有进行中的 OAuth 刷新",
+            ));
+        }
+        guard.insert(key.clone(), epoch);
+        Ok(OAuthRefreshGuard {
+            inflight: Arc::clone(&self.oauth_refresh_inflight),
+            key,
+            epoch,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn put_paste_slot(
+        &self,
+        slot_id: String,
+        format_kind: String,
+        payload_bytes: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<i64, IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，禁止暂存粘贴凭据"));
+        }
+        if slot_id.trim().is_empty() {
+            return Err(IpcError::invalid_argument("slot_id 不得为空"));
+        }
+        let session_epoch = self.session_epoch();
+        let expires_at = now_ms.saturating_add(PASTE_TRANSIENT_TTL_MS);
+        let mut guard = self
+            .paste_slots
+            .lock()
+            .map_err(|_| IpcError::storage("粘贴瞬态槽锁已中毒"))?;
+        guard.retain(|_, slot| slot.session_epoch == session_epoch && now_ms <= slot.expires_at);
+        if guard.len() >= MAX_PASTE_TRANSIENT_SLOTS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, slot)| slot.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            slot_id.clone(),
+            PasteTransientSlot {
+                slot_id,
+                format_kind,
+                payload_bytes: Zeroizing::new(payload_bytes),
+                session_epoch,
+                created_at: now_ms,
+                expires_at,
+            },
+        );
+        Ok(expires_at)
+    }
+
+    #[allow(dead_code)]
+    pub fn take_paste_slot(
+        &self,
+        slot_id: &str,
+        now_ms: i64,
+    ) -> Result<PasteTransientSlot, IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，粘贴瞬态槽已清零"));
+        }
+        let current_epoch = self.session_epoch();
+        let slot = {
+            let mut guard = self
+                .paste_slots
+                .lock()
+                .map_err(|_| IpcError::storage("粘贴瞬态槽锁已中毒"))?;
+            guard.remove(slot_id)
+        }
+        .ok_or_else(|| IpcError::not_found("粘贴槽位不存在或已消费"))?;
+
+        if slot.session_epoch != current_epoch {
+            drop(slot);
+            return Err(IpcError::crypto_locked(
+                "粘贴槽位所属会话已锁定/过期，请重新粘贴",
+            ));
+        }
+        if now_ms < slot.created_at || now_ms > slot.expires_at {
+            drop(slot);
+            return Err(IpcError::conflict(
+                "粘贴瞬态槽位已超过 120 秒有效期，请重新粘贴",
+            ));
+        }
+        Ok(slot)
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_paste_slots(&self) {
+        if let Ok(mut guard) = self.paste_slots.lock() {
+            guard.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn acquire_ssh_keygen_guard(&self) -> Result<SshKeygenGuard, IpcError> {
+        if self.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，禁止生成 SSH 密钥"));
+        }
+        if self
+            .ssh_keygen_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(IpcError::conflict(
+                "已有 SSH 密钥正在生成中（并发上限 1），请等待完成",
+            ));
+        }
+        Ok(SshKeygenGuard {
+            busy: Arc::clone(&self.ssh_keygen_busy),
+        })
     }
     /// 数据命令统一入口：`Locked` 态一律 `crypto_locked`，绝不触达 SQLCipher。
     pub fn with_session<T>(
@@ -936,11 +1350,13 @@ impl VaultRuntime {
         let index = AdjacencyIndex::build(&db)
             .map_err(|err| IpcError::storage(format!("邻接索引构建失败: {err}")))?;
         let pwd_hmac = PwdHmacKey::from_bytes(*keys.subkeys().pwd_hmac());
+        let mail_key = MailCredentialKey::from_bytes(*keys.subkeys().mail());
         let session = VaultSession {
             db,
             cold,
             index,
             pwd_hmac,
+            mail_key,
         };
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| IpcError::storage(format!("密码指纹回填失败: {err}")))?;
@@ -1200,6 +1616,7 @@ mod tests {
                                 container_id: None,
                                 status: Some(PlatformAccountStatus::Active),
                                 subscription: None,
+                                session_state_ref: None,
                                 notes: None,
                             },
                         ),
@@ -1828,6 +2245,151 @@ mod tests {
         let epoch = runtime.session_epoch();
         runtime.install_unlocked(epoch, prepared).unwrap();
         assert!(!runtime.is_locked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2b_runtime_slots_enforce_ttl_single_use_epoch_concurrency_and_lock_zeroize() {
+        let dir = temp_dir("p2b-slots");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let epoch = runtime.session_epoch();
+        let now = 1_760_000_000_000i64;
+
+        // 1. OAuth 挂起态：单次消费 + 10 分钟 TTL + 锁屏清零。
+        runtime
+            .insert_oauth_pending(
+                "state_1".to_string(),
+                OAuthPendingEntry {
+                    redirect_uri: "http://127.0.0.1:43821/cb".to_string(),
+                    pkce_verifier: Zeroizing::new("verifier-secret".to_string()),
+                    provider: MailChannelProtocol::GmailOauth2,
+                    channel_id: Some("mch_1".to_string()),
+                    mailbox_entity_id: "ent_m1".to_string(),
+                    client_id: "cid_1".to_string(),
+                    client_secret: Some(Zeroizing::new("csec_1".to_string())),
+                    proxy_node_id: Some("ent_p1".to_string()),
+                    folder: None,
+                    cache_days: None,
+                    session_epoch: epoch,
+                    created_at: now,
+                    callback_url: None,
+                    loopback_error: None,
+                },
+            )
+            .unwrap();
+        runtime
+            .attach_oauth_loopback_callback(
+                "state_1",
+                epoch,
+                Some("http://127.0.0.1:43821/cb?code=abc&state=state_1".to_string()),
+                None,
+                now + 1_000,
+            )
+            .unwrap();
+        let (received, cb, err) = runtime
+            .peek_oauth_loopback_status("state_1", now + 1_500)
+            .unwrap();
+        assert!(received);
+        assert!(err.is_none());
+        assert!(cb.unwrap().contains("code=abc"));
+        let taken = runtime.take_oauth_pending("state_1", now + 2_000).unwrap();
+        assert_eq!(taken.pkce_verifier.as_str(), "verifier-secret");
+        assert!(runtime.take_oauth_pending("state_1", now + 2_000).is_err());
+
+        runtime
+            .insert_oauth_pending(
+                "state_expired".to_string(),
+                OAuthPendingEntry {
+                    redirect_uri: "http://127.0.0.1:43821/cb".to_string(),
+                    pkce_verifier: Zeroizing::new("v2".to_string()),
+                    provider: MailChannelProtocol::OutlookOauth2,
+                    channel_id: None,
+                    mailbox_entity_id: "ent_m1".to_string(),
+                    client_id: "cid_2".to_string(),
+                    client_secret: None,
+                    proxy_node_id: None,
+                    folder: None,
+                    cache_days: None,
+                    session_epoch: epoch,
+                    created_at: now,
+                    callback_url: None,
+                    loopback_error: None,
+                },
+            )
+            .unwrap();
+        assert!(runtime
+            .take_oauth_pending("state_expired", now + OAUTH_PENDING_TTL_MS + 1)
+            .is_err());
+
+        // 2. OAuth 单飞刷新锁 + SSH 并发上限 1 RAII 释放。
+        let refresh_guard = runtime.try_acquire_oauth_refresh("mch_1", 1).unwrap();
+        assert_eq!(
+            runtime.try_acquire_oauth_refresh("mch_1", 1).unwrap_err().code,
+            IpcErrorCode::Conflict
+        );
+        assert!(runtime.try_acquire_oauth_refresh("mch_1", 2).is_ok());
+        drop(refresh_guard);
+        assert!(runtime.try_acquire_oauth_refresh("mch_1", 1).is_ok());
+
+        let ssh_guard = runtime.acquire_ssh_keygen_guard().unwrap();
+        assert_eq!(
+            runtime.acquire_ssh_keygen_guard().unwrap_err().code,
+            IpcErrorCode::Conflict
+        );
+        drop(ssh_guard);
+        assert!(runtime.acquire_ssh_keygen_guard().is_ok());
+
+        // 3. PasteTransientSlot：120s TTL + 单次消费 + lock() 清零。
+        let exp = runtime
+            .put_paste_slot(
+                "slot_1".to_string(),
+                "env_secrets".to_string(),
+                b"API_KEY=secret".to_vec(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(exp, now + PASTE_TRANSIENT_TTL_MS);
+        let slot = runtime.take_paste_slot("slot_1", now + 5_000).unwrap();
+        assert_eq!(slot.payload_bytes.as_slice(), b"API_KEY=secret");
+        assert!(runtime.take_paste_slot("slot_1", now + 5_000).is_err());
+
+        runtime
+            .put_paste_slot(
+                "slot_exp".to_string(),
+                "env_secrets".to_string(),
+                b"expired".to_vec(),
+                now,
+            )
+            .unwrap();
+        assert!(runtime
+            .take_paste_slot("slot_exp", now + PASTE_TRANSIENT_TTL_MS + 1)
+            .is_err());
+
+        runtime
+            .put_paste_slot(
+                "slot_lock".to_string(),
+                "storage_state".to_string(),
+                b"cookie=1".to_vec(),
+                now,
+            )
+            .unwrap();
+        runtime.lock();
+        assert_eq!(
+            runtime
+                .take_paste_slot("slot_lock", now + 100)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::CryptoLocked
+        );
+        assert_eq!(
+            runtime
+                .acquire_ssh_keygen_guard()
+                .err()
+                .unwrap()
+                .code,
+            IpcErrorCode::CryptoLocked
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

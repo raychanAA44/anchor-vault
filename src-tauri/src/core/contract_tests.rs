@@ -22,45 +22,58 @@ use crate::core::entities::{
     MailChannelTlsMode, MailChannelsDocument, MailEventClass, MailLinkStatus, MailMessage,
     MailProtocol, Money, NetworkType, PasswordMode, PhoneAttributes, PlatformAccountAttributes,
     PlatformLoginMethod, ProxyNodeAttributes, ProxyProtocol, ProxyStatus, Receipt,
-    RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, SecretKind, SecretRef,
-    SecurityQuestion, ServerEntry, ServiceType, SshAlgorithm, SshKeyAttributes, SubjectType,
-    Subscription, SubscriptionCycle, TableDocument, TempAsset, UsageAction, UsageContext,
-    UsageEvent, UsageKind,
+    RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, ScanWhitelistRoot, SecretKind,
+    SecretRef, SecurityQuestion, ServerEntry, ServiceType, ShredReceipt, ShredReceiptStatus,
+    ShredReceiptsDocument, SshAlgorithm, SshKeyAttributes, SubjectType, Subscription,
+    SubscriptionCycle, TableDocument, TempAsset, UsageAction, UsageContext, UsageEvent, UsageKind,
 };
 use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
 use crate::ipc::{
-    mail_bridge_sidecar_filename, ActivityHeartbeatResponse, AllowedMetadataFieldPath,
-    Argon2Params, BackfillPasswordHmacResponse, CheckPassphraseStrengthRequest,
-    CheckPassphraseStrengthResponse, CheckPasswordCollisionRequest,
-    CheckPasswordCollisionResponse, ColdBlobPointerField, CommitRegistrationRequest,
-    ConsoleActionKind, ConsoleDegradeTier, ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse,
+    mail_bridge_sidecar_filename, ActivityHeartbeatResponse, AddScanWhitelistRootRequest,
+    AllowedMetadataFieldPath, Argon2Params, BackfillPasswordHmacResponse,
+    CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
+    CheckPasswordCollisionRequest, CheckPasswordCollisionResponse, ColdBlobPointerField,
+    CommitPasteSlotRequest, CommitPasteSlotResponse, CommitRegistrationRequest,
+    CompilePasteRequest, CompilePasteResponse, ConsoleActionKind, ConsoleDegradeTier,
+    ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse, CookieTtlSummary,
     CreateAppealFromMailRequest, DeleteEdgeResponse, DeleteEntityRequest,
     DeleteMailChannelRequest, DeleteMailChannelResponse, DiscoverUnmanagedMailRequest,
-    DiscoverUnmanagedMailResponse, EnvelopeStatus, ForgeMasterKeyRequest, ForgeMasterKeyResponse,
-    GeneratePatternPasswordRequest, GeneratePatternPasswordResponse, GetActiveMailOtpRequest,
-    GetMailSanitizedBodyRequest, GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup,
-    GraphProjectionNode, GraphProjectionResponse, ImportEmlRequest, ImportEmlResponse, IpcError,
-    IpcErrorCode, ListMailboxAccountsRequest, LocalToolFinding, LocalToolKind, LocalToolRequest,
-    LocalToolResponse, LocalToolSeverity, LockVaultResult, MailBlockedResource, MailChannelView,
-    MailExtractedSignals, MailMessageListItem, MailOtpBannerDto, MailSanitizedBodyResponse,
+    DiscoverUnmanagedMailResponse, EnvelopeStatus, ExecuteShredRequest, ExecuteShredResponse,
+    FetchMailRemoteImagesRequest, FetchMailRemoteImagesResponse, FetchedMailRemoteImage,
+    ForgeMasterKeyRequest, ForgeMasterKeyResponse, GeneratePatternPasswordRequest,
+    GeneratePatternPasswordResponse, GenerateSshKeyRequest, GenerateSshKeyResponse,
+    GetActiveMailOtpRequest, GetMailSanitizedBodyRequest, GraphNodeRiskState, GraphProjectionEdge,
+    GraphProjectionGroup, GraphProjectionNode, GraphProjectionResponse, ImportEmlRequest,
+    ImportEmlResponse, IpcError, IpcErrorCode, ListMailboxAccountsRequest,
+    ListShredReceiptsQuery, LocalToolFinding, LocalToolKind, LocalToolRequest, LocalToolResponse,
+    LocalToolSeverity, LockVaultResult, MailBlockedResource, MailChannelView,
+    MailExtractedSignals, MailMessageListItem, MailOAuthCompleteRequest,
+    MailOAuthCompleteResponse, MailOAuthLoopbackStatusRequest, MailOAuthLoopbackStatusResponse,
+    MailOAuthRefreshRequest, MailOAuthRefreshResponse, MailOAuthStartRequest,
+    MailOAuthStartResponse, MailOtpBannerDto, MailRemoteImageFailure, MailSanitizedBodyResponse,
     MailSearchQuery, MailboxBoundAccountSummary, MarkMailReadRequest, MetadataPatchValue,
     OllamaProbeStatus, PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
-    PreflightCandidateScore, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
-    ProbeOllamaResponse, RebindEdgeRequest, RecoverySlot, ResolveStagingAction,
-    ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier, RotatePassphraseRequest,
-    RotatePassphraseResponse, SecurityPrefs, SoftDeleteMailRequest, SoftDeleteMailResponse,
-    StagingAction, StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem,
-    StagingFieldPatch, StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection,
-    StagingSource, StagingStatus, SyncMailChannelRequest, SyncMailChannelResponse,
-    UnlockVaultRequest, UnlockVaultResult, UnmanagedMailCandidate, UpsertEntityRequest,
-    UpsertMailChannelRequest, UpsertPasswordPatternRequest, UsageEventQuery,
-    VaultEnvelopeProbeResponse, VaultSecurityStatus, MAIL_BRIDGE_BIN_STEM,
+    PasteExtractedField, PasteFormatKind, PreflightCandidateScore, PreflightScoreResponse,
+    PrivateCopyRequest, PrivateCopyResponse, ProbeOllamaResponse, RebindEdgeRequest,
+    RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
+    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier,
+    RotatePassphraseRequest, RotatePassphraseResponse, ScanCredentialFinding, ScanFindingKind,
+    ScanWhitelistRequest, ScanWhitelistResponse, SecurityPrefs, SoftDeleteMailRequest,
+    SoftDeleteMailResponse, SshSignRequest, SshSignResponse, StageScannedFileSelection,
+    StageScannedFilesRequest, StageScannedFilesResponse, StagingAction, StagingColdBlobSlot,
+    StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
+    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
+    StagingStatus, SyncMailChannelRequest, SyncMailChannelResponse, UnlockVaultRequest,
+    UnlockVaultResult, UnmanagedMailCandidate, UpsertEntityRequest, UpsertMailChannelRequest,
+    UpsertPasswordPatternRequest, UsageEventQuery, VaultEnvelopeProbeResponse,
+    VaultSecurityStatus, BRIDGE_FRAME_VERSION, BRIDGE_MAX_FRAME_BYTES, MAIL_BRIDGE_BIN_STEM,
 };
 
 const SCHEMA_FILES: &[&str] = &[
     "entities.schema.json",
     "mail_messages.schema.json",
     "mail_channels.schema.json",
+    "shred_receipts.schema.json",
     "ip_snapshots.schema.json",
     "usage_events.schema.json",
     "field_history.schema.json",
@@ -309,6 +322,7 @@ fn sample_entities_document() -> EntitiesDocument {
             target_postal_code: Some("19801".to_string()),
             group_id: Some("grp_primary".to_string()),
             status: Some(ProxyStatus::Active),
+            egress_private_ip_blocked: false,
             notes: None,
         }),
         ts,
@@ -324,6 +338,7 @@ fn sample_entities_document() -> EntitiesDocument {
             fingerprint_hash: Some("fp_hash_demo".to_string()),
             group_id: Some("grp_primary".to_string()),
             status: Some(crate::core::entities::ContainerStatus::Active),
+            session_state_ref: None,
             notes: None,
         }),
         ts,
@@ -379,6 +394,7 @@ fn sample_entities_document() -> EntitiesDocument {
                 renew_at: Some(ts + 86_400_000),
                 note: None,
             }),
+            session_state_ref: None,
             notes: None,
         }),
         ts,
@@ -1533,7 +1549,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 4);
+    assert_eq!(LATEST_SCHEMA_VERSION, 5);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -1552,7 +1568,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "4"
+            "5"
         );
         assert_eq!(
             db.query_i64(
@@ -1872,6 +1888,12 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         last_error: None,
         cache_days: 30,
         channel_version: 1,
+        cred_format_version: 0,
+        cred_version: 1,
+        reauth_required: false,
+        oauth_client_id: None,
+        oauth_redirect_uri: None,
+        worker_endpoint_url: None,
         created_at: 1_760_000_000_000,
         updated_at: 1_760_000_000_000,
     }]);
@@ -1917,6 +1939,10 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         folder: Some("INBOX".to_string()),
         cache_days: Some(30),
         expected_channel_version: Some(1),
+        oauth_client_id: None,
+        oauth_client_secret: None,
+        oauth_redirect_uri: None,
+        worker_endpoint_url: None,
     };
     assert_roundtrip(&upsert_ch);
     let ch_dbg = format!("{upsert_ch:?}");
@@ -1931,6 +1957,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         mailbox_group_ids: vec!["grp_a".to_string()],
         proxy_name: Some("US-Proxy".to_string()),
         proxy_missing_warning: false,
+        proxy_egress_private_ip_blocked: false,
         bound_account_count: 2,
     };
     assert_roundtrip(&channel_view);
@@ -2026,6 +2053,8 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
             kind: "remote_image".to_string(),
             count: 2,
         }],
+        sanitized_html_sha256: "0".repeat(64),
+        remote_image_count: 0,
         extracted_signals: MailExtractedSignals {
             otp_present: true,
             otp_blob_id: Some("d".repeat(64)),
@@ -2247,7 +2276,7 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
     let key = [12u8; crate::core::crypto::KEY_LEN];
     {
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 4);
+        assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
         db.execute_batch(
             "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
              VALUES ('ent_c4_email', 'email', 'c4@example.com', 'normal', '{\"kind\":\"email\",\"address\":\"c4@example.com\"}', 1760000000000, 1760000000000); \
@@ -2281,4 +2310,407 @@ fn p2a_mail_channel_schema_v4_migration_and_all_dtos_contract() {
         }
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
+    use zeroize::Zeroize;
+
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<MailOAuthStartRequest>();
+    assert_zeroize_on_drop::<MailOAuthCompleteRequest>();
+    assert_zeroize_on_drop::<MailOAuthLoopbackStatusResponse>();
+    assert_zeroize_on_drop::<FetchMailRemoteImagesResponse>();
+    assert_zeroize_on_drop::<GenerateSshKeyRequest>();
+    assert_zeroize_on_drop::<SshSignRequest>();
+    assert_zeroize_on_drop::<CompilePasteRequest>();
+
+    assert_eq!(BRIDGE_FRAME_VERSION, 1);
+    assert_eq!(BRIDGE_MAX_FRAME_BYTES, 4 * 1024 * 1024);
+
+    // 1. Legacy JSON 缺少 Phase 2B 新字段时，必须安全默认回落为 Fail-Closed / None。
+    let legacy_proxy_attr: EntityAttributes = serde_json::from_value(serde_json::json!({
+        "kind": "proxy_node",
+        "name": "Legacy SOCKS5",
+        "protocol": "socks5"
+    }))
+    .unwrap();
+    match legacy_proxy_attr {
+        EntityAttributes::ProxyNode(legacy_proxy) => {
+            assert!(!legacy_proxy.egress_private_ip_blocked);
+        }
+        other => panic!("expected ProxyNode, got {other:?}"),
+    }
+
+    let legacy_container_attr: EntityAttributes = serde_json::from_value(serde_json::json!({
+        "kind": "browser_container",
+        "label": "Legacy Chrome"
+    }))
+    .unwrap();
+    match legacy_container_attr {
+        EntityAttributes::BrowserContainer(legacy_container) => {
+            assert!(legacy_container.session_state_ref.is_none());
+        }
+        other => panic!("expected BrowserContainer, got {other:?}"),
+    }
+
+    let legacy_platform_attr: EntityAttributes = serde_json::from_value(serde_json::json!({
+        "kind": "platform_account",
+        "platform_name": "Legacy Cloud",
+        "service_type": "cloud_servers"
+    }))
+    .unwrap();
+    match legacy_platform_attr {
+        EntityAttributes::PlatformAccount(legacy_platform) => {
+            assert!(legacy_platform.session_state_ref.is_none());
+        }
+        other => panic!("expected PlatformAccount, got {other:?}"),
+    }
+
+    // 2. 新建 schema（mail_channels v5 + shred_receipts）校验通过。
+    let ts = 1_760_000_000_000i64;
+    let oauth_channel = MailChannelRecord {
+        id: "mch_oauth_01".to_string(),
+        mailbox_entity_id: "ent_email_01".to_string(),
+        protocol: MailChannelProtocol::GmailOauth2,
+        host: Some("imap.gmail.com".to_string()),
+        port: Some(993),
+        tls_mode: MailChannelTlsMode::ImplicitTls,
+        username: Some("ops@gmail.com".to_string()),
+        credential_ref: Some(SecretRef {
+            kind: SecretKind::OauthToken,
+            cold_blob_id: "a".repeat(64),
+            hint: Some("oauth_v1".to_string()),
+        }),
+        proxy_node_id: Some("ent_proxy_01".to_string()),
+        folder: "INBOX".to_string(),
+        uidvalidity: Some(1),
+        last_uid: 10,
+        sync_status: MailChannelSyncStatus::Ok,
+        last_sync_at: Some(ts),
+        last_error: None,
+        cache_days: 30,
+        channel_version: 2,
+        cred_format_version: 1,
+        cred_version: 3,
+        reauth_required: false,
+        oauth_client_id: Some("client-123.apps.googleusercontent.com".to_string()),
+        oauth_redirect_uri: Some("http://127.0.0.1:43821/oauth2/callback".to_string()),
+        worker_endpoint_url: None,
+        created_at: ts,
+        updated_at: ts,
+    };
+    assert_valid(
+        "mail_channels.schema.json",
+        &serde_json::to_value(MailChannelsDocument::new(vec![oauth_channel.clone()])).unwrap(),
+    );
+
+    let channel_view = MailChannelView {
+        channel: oauth_channel,
+        mailbox_address: "ops@gmail.com".to_string(),
+        mailbox_group_ids: vec!["grp_a".to_string()],
+        proxy_name: Some("US Proxy".to_string()),
+        proxy_missing_warning: false,
+        proxy_egress_private_ip_blocked: true,
+        bound_account_count: 1,
+    };
+    assert_roundtrip(&MailOAuthCompleteResponse {
+        channel: channel_view,
+        session_epoch: 1,
+        cred_version: 3,
+    });
+
+    let root = ScanWhitelistRoot {
+        id: "root_01".to_string(),
+        canonical_path: "C:\\Users\\demo\\keys".to_string(),
+        label: Some("SSH Keys".to_string()),
+        enabled: true,
+        last_scanned_at: Some(ts),
+        created_at: ts,
+        updated_at: ts,
+    };
+    assert_def_valid(
+        "shred_receipts.schema.json",
+        "ScanWhitelistRoot",
+        &serde_json::to_value(&root).unwrap(),
+    );
+
+    let receipt = ShredReceipt {
+        id: "rcpt_01".to_string(),
+        whitelist_root_id: "root_01".to_string(),
+        canonical_path: "C:\\Users\\demo\\keys\\id_ed25519".to_string(),
+        volume_serial: 1001,
+        file_index_hi: 0,
+        file_index_lo: 42,
+        file_sha256: "b".repeat(64),
+        entity_id: "ent_ssh_01".to_string(),
+        cold_blob_id: "c".repeat(64),
+        status: ShredReceiptStatus::Ready,
+        created_at: ts,
+        updated_at: ts,
+        shredded_at: None,
+        error_message: None,
+    };
+    assert_valid(
+        "shred_receipts.schema.json",
+        &serde_json::to_value(ShredReceiptsDocument::new(vec![receipt.clone()])).unwrap(),
+    );
+
+    // 3. Batch 1 & Batch 2 全部 DTO 序列化往返 + 脱敏 Debug + Zeroize 校验。
+    let mut oauth_start = MailOAuthStartRequest {
+        mailbox_entity_id: "ent_email_01".to_string(),
+        channel_id: Some("mch_oauth_01".to_string()),
+        protocol: MailChannelProtocol::GmailOauth2,
+        client_id: "client-id".to_string(),
+        client_secret: Some("super-secret-oauth-client".to_string()),
+        proxy_node_id: Some("ent_proxy_01".to_string()),
+        redirect_uri: Some("http://127.0.0.1:43821/cb".to_string()),
+        use_loopback_listener: false,
+        folder: Some("INBOX".to_string()),
+        cache_days: Some(30),
+    };
+    assert_roundtrip(&oauth_start);
+    assert!(!format!("{oauth_start:?}").contains("super-secret-oauth-client"));
+    oauth_start.zeroize();
+    assert!(oauth_start.client_secret.is_none());
+
+    assert_roundtrip(&MailOAuthStartResponse {
+        session_epoch: 1,
+        state: "state_abc".to_string(),
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth?state=state_abc".to_string(),
+        redirect_uri: "http://127.0.0.1:43821/cb".to_string(),
+        expires_at: ts + 600_000,
+        loopback_listening: false,
+    });
+
+    let oauth_complete = MailOAuthCompleteRequest {
+        state: "state_abc".to_string(),
+        callback_url: "http://127.0.0.1:43821/cb?code=secret-auth-code&state=state_abc".to_string(),
+        channel_id: Some("mch_oauth_01".to_string()),
+        mailbox_entity_id: Some("ent_email_01".to_string()),
+        proxy_node_id: Some("ent_proxy_01".to_string()),
+        client_id: Some("client-id".to_string()),
+        client_secret: Some("secret-cs".to_string()),
+        folder: None,
+        cache_days: None,
+    };
+    assert_roundtrip(&oauth_complete);
+    let complete_dbg = format!("{oauth_complete:?}");
+    assert!(!complete_dbg.contains("secret-auth-code"));
+    assert!(!complete_dbg.contains("secret-cs"));
+
+    assert_roundtrip(&MailOAuthLoopbackStatusRequest {
+        state: "state_abc".to_string(),
+    });
+    let loop_resp = MailOAuthLoopbackStatusResponse {
+        state: "state_abc".to_string(),
+        received: true,
+        callback_url: Some("http://127.0.0.1:43821/cb?code=cb-secret".to_string()),
+        error: None,
+    };
+    assert_roundtrip(&loop_resp);
+    assert!(!format!("{loop_resp:?}").contains("cb-secret"));
+
+    assert_roundtrip(&MailOAuthRefreshRequest {
+        channel_id: "mch_oauth_01".to_string(),
+    });
+    assert_roundtrip(&MailOAuthRefreshResponse {
+        channel_id: "mch_oauth_01".to_string(),
+        cred_version: 2,
+        reauth_required: false,
+        refreshed_at: ts,
+    });
+
+    assert_roundtrip(&FetchMailRemoteImagesRequest {
+        message_id: "mail_001".to_string(),
+        proxy_node_id: Some("ent_proxy_01".to_string()),
+        expected_sanitized_html_sha256: Some("d".repeat(64)),
+    });
+    let img_resp = FetchMailRemoteImagesResponse {
+        session_epoch: 1,
+        message_id: "mail_001".to_string(),
+        sanitized_html_sha256: "d".repeat(64),
+        images: vec![FetchedMailRemoteImage {
+            slot_index: 0,
+            mime: "image/png".to_string(),
+            data_uri: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+            width: 16,
+            height: 16,
+            byte_len: 12,
+            total_frame_pixels: 256,
+        }],
+        failed_slots: vec![MailRemoteImageFailure {
+            slot_index: 1,
+            reason: "svg_rejected".to_string(),
+        }],
+        total_bytes: 12,
+        total_frame_pixels: 256,
+    };
+    assert_roundtrip(&img_resp);
+    assert!(!format!("{img_resp:?}").contains("iVBORw0KGgo="));
+
+    assert_roundtrip(&GenerateSshKeyRequest {
+        algorithm: SshAlgorithm::Ed25519,
+        display_name: "Ops Ed25519".to_string(),
+        comment: Some("ops@anchor".to_string()),
+        group_ids: vec!["grp_a".to_string()],
+        region_code: Some("US".to_string()),
+        notes: None,
+        create_entity: true,
+    });
+    assert_roundtrip(&GenerateSshKeyResponse {
+        session_epoch: 1,
+        algorithm: SshAlgorithm::Ed25519,
+        public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemo".to_string(),
+        fingerprint: "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz".to_string(),
+        private_key_ref: SecretRef {
+            kind: SecretKind::PrivateKey,
+            cold_blob_id: "e".repeat(64),
+            hint: Some("ed25519".to_string()),
+        },
+        entity: None,
+    });
+    let sign_req = SshSignRequest {
+        ssh_key_entity_id: "ent_ssh_01".to_string(),
+        namespace: "file".to_string(),
+        payload_base64: "c2VjcmV0LXBheWxvYWQ=".to_string(),
+    };
+    assert_roundtrip(&sign_req);
+    assert!(!format!("{sign_req:?}").contains("c2VjcmV0LXBheWxvYWQ="));
+    assert_roundtrip(&SshSignResponse {
+        ssh_key_entity_id: "ent_ssh_01".to_string(),
+        algorithm: SshAlgorithm::Ed25519,
+        fingerprint: "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz".to_string(),
+        signature_armored: "-----BEGIN SSH SIGNATURE-----".to_string(),
+    });
+
+    assert_roundtrip(&AddScanWhitelistRootRequest {
+        path: "C:\\Users\\demo\\keys".to_string(),
+        label: Some("Keys".to_string()),
+    });
+    assert_roundtrip(&RemoveScanWhitelistRootRequest {
+        root_id: "root_01".to_string(),
+    });
+    assert_roundtrip(&RemoveScanWhitelistRootResponse {
+        root_id: "root_01".to_string(),
+        removed: true,
+    });
+    assert_roundtrip(&ScanWhitelistRequest {
+        root_ids: vec!["root_01".to_string()],
+    });
+    assert_roundtrip(&ScanWhitelistResponse {
+        scanned_roots: 1,
+        scanned_files: 3,
+        skipped_entries: vec![".git".to_string()],
+        findings: vec![ScanCredentialFinding {
+            finding_id: "f_01".to_string(),
+            whitelist_root_id: "root_01".to_string(),
+            canonical_path: "C:\\Users\\demo\\keys\\id_ed25519".to_string(),
+            relative_path: "id_ed25519".to_string(),
+            file_size: 411,
+            file_sha256: "b".repeat(64),
+            volume_serial: 1001,
+            file_index_hi: 0,
+            file_index_lo: 42,
+            kind: ScanFindingKind::SshPrivateKey,
+            suggested_entity_type: EntityType::SshKey,
+            suggested_display_name: "id_ed25519".to_string(),
+            masked_preview: "-----BEGIN OPENSSH PRIVATE KEY----- (masked)".to_string(),
+            key_names: vec!["OPENSSH_PRIVATE_KEY".to_string()],
+            already_staged: Some(false),
+        }],
+    });
+    assert_roundtrip(&StageScannedFilesRequest {
+        selections: vec![StageScannedFileSelection {
+            whitelist_root_id: "root_01".to_string(),
+            canonical_path: "C:\\Users\\demo\\keys\\id_ed25519".to_string(),
+            expected_file_sha256: "b".repeat(64),
+            group_id: Some("grp_a".to_string()),
+            display_name: Some("Ops Key".to_string()),
+        }],
+    });
+    assert_roundtrip(&StageScannedFilesResponse {
+        proposal: StagingProposal {
+            id: "stg_01".to_string(),
+            source: StagingSource::Import,
+            actor: Actor::Human,
+            target_entity_id: None,
+            expected_target_revision: None,
+            action: StagingAction::Create,
+            payload: StagingPayload::default(),
+            diff_summary: StagingDiffSummary {
+                total_items: 1,
+                entity_creates: Some(1),
+                entity_updates: None,
+                entity_merges: None,
+                entity_archives: None,
+                edge_changes: None,
+                changed_fields: Vec::new(),
+                cold_blob_pointer_count: Some(1),
+                summary_text: Some("scan".to_string()),
+                warnings: Vec::new(),
+            },
+            status: StagingStatus::Pending,
+            created_at: ts,
+            resolved_at: None,
+            resolved_by: None,
+        },
+        staged_count: 1,
+    });
+    assert_roundtrip(&ListShredReceiptsQuery {
+        status: Some(ShredReceiptStatus::Ready),
+    });
+    assert_roundtrip(&ExecuteShredRequest {
+        receipt_id: "rcpt_01".to_string(),
+        confirm_irreversible: true,
+    });
+    assert_roundtrip(&ExecuteShredResponse {
+        receipt,
+        disclosure: "SSD 磨损均衡与 Git 历史可能留存副本".to_string(),
+    });
+
+    let paste_req = CompilePasteRequest {
+        raw_text: "OPENAI_API_KEY=sk-live-secret-123".to_string(),
+        target_entity_id: None,
+        target_group_id: Some("grp_a".to_string()),
+        now_secs: Some(1_760_000_000),
+    };
+    assert_roundtrip(&paste_req);
+    assert!(!format!("{paste_req:?}").contains("sk-live-secret-123"));
+    assert_roundtrip(&CompilePasteResponse {
+        session_epoch: 1,
+        format: PasteFormatKind::PlaywrightStorageState,
+        confidence: 95,
+        summary: "storageState.json (3 cookies)".to_string(),
+        slot_id: Some("paste_slot_01".to_string()),
+        slot_expires_at: Some(ts + 120_000),
+        fields: vec![PasteExtractedField {
+            key: "session_state".to_string(),
+            label: "Session Cookies".to_string(),
+            masked_value: "3 cookies (2 valid / 1 session)".to_string(),
+            sensitive: true,
+        }],
+        cookie_ttl: Some(CookieTtlSummary {
+            total_cookies: 3,
+            valid_persistent_count: 2,
+            session_only_count: 1,
+            expired_count: 0,
+            soonest_expires_at_secs: Some(1_760_086_400),
+            domains: vec!["example.com".to_string()],
+        }),
+        suggested_entity_type: Some(EntityType::BrowserContainer),
+        suggested_display_name: Some("example.com session".to_string()),
+    });
+    assert_roundtrip(&CommitPasteSlotRequest {
+        slot_id: "paste_slot_01".to_string(),
+        target_entity_id: Some("ent_container_01".to_string()),
+        group_id: Some("grp_a".to_string()),
+        display_name: None,
+        create_staging_proposal: true,
+    });
+    assert_roundtrip(&CommitPasteSlotResponse {
+        proposal: None,
+        updated_entity: None,
+        sealed_blob_ids: vec!["f".repeat(64)],
+    });
 }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://anchor-vault.local/schemas/ch02/mail_channels.schema.json",
   "title": "AnchorVault CH-02 Mail Channels",
-  "description": "邮箱中枢通道配置与游标唯一真源（Phase 2A）。凭证只以 SecretRef 冷块指针存在；EmailAttributes.mail_channel 仅作只读投影。",
+  "description": "邮箱中枢通道配置与游标唯一真源（Phase 2B 扩展）。凭证只以 SecretRef 冷块指针存在；EmailAttributes.mail_channel 仅作只读投影。",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "items"],
@@ -13,7 +13,14 @@
   "$defs": {
     "MailChannelProtocol": {
       "type": "string",
-      "enum": ["imap_readonly", "proton_bridge", "eml_import"]
+      "enum": [
+        "imap_readonly",
+        "proton_bridge",
+        "eml_import",
+        "gmail_oauth2",
+        "outlook_oauth2",
+        "cloudflare_worker"
+      ]
     },
     "MailChannelTlsMode": {
       "type": "string",
@@ -36,6 +43,9 @@
         "sync_status",
         "cache_days",
         "channel_version",
+        "cred_format_version",
+        "cred_version",
+        "reauth_required",
         "created_at",
         "updated_at"
       ],
@@ -57,6 +67,12 @@
         "last_error": { "type": "string", "maxLength": 1024 },
         "cache_days": { "type": "integer", "enum": [0, 30, 90] },
         "channel_version": { "type": "integer", "minimum": 1 },
+        "cred_format_version": { "type": "integer", "minimum": 0 },
+        "cred_version": { "type": "integer", "minimum": 1 },
+        "reauth_required": { "type": "boolean" },
+        "oauth_client_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "oauth_redirect_uri": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "worker_endpoint_url": { "type": "string", "minLength": 1, "maxLength": 1024 },
         "created_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
         "updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" }
       }

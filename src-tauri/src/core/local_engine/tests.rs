@@ -43,6 +43,7 @@ impl Harness {
             cold,
             index,
             pwd_hmac: crate::core::crypto::PwdHmacKey::from_bytes([3u8; 32]),
+            mail_key: crate::core::crypto::MailCredentialKey::from_bytes([4u8; 32]),
         };
         Self { session, dir }
     }
@@ -302,6 +303,7 @@ fn proxy_attrs(name: &str) -> EntityAttributes {
         target_postal_code: None,
         group_id: None,
         status: Some(ProxyStatus::Active),
+        egress_private_ip_blocked: false,
         notes: None,
     })
 }
@@ -331,6 +333,7 @@ fn platform_attrs(
         container_id: None,
         status: Some(PlatformAccountStatus::Active),
         subscription: None,
+        session_state_ref: None,
         notes: None,
     })
 }
@@ -1069,6 +1072,7 @@ fn ssh_fingerprint_and_container_cross_group_are_detected() {
             fingerprint_hash: Some("shared-container-hash".to_string()),
             group_id: None,
             status: None,
+            session_state_ref: None,
             notes: None,
         },
     );

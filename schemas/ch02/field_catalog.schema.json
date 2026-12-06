@@ -58,7 +58,7 @@
       "properties": {
         "protocol": {
           "type": "string",
-          "enum": ["imap", "pop3", "jmap", "microsoft_graph", "google_gmail", "none"]
+          "enum": ["imap", "pop3", "jmap", "microsoft_graph", "google_gmail", "cloudflare_worker", "none"]
         },
         "proxy_node_id": { "$ref": "common.schema.json#/$defs/EntityId" },
         "credential_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
@@ -212,6 +212,7 @@
         "target_postal_code": { "type": "string", "maxLength": 32 },
         "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
         "status": { "type": "string", "enum": ["active", "degraded", "offline", "retired"] },
+        "egress_private_ip_blocked": { "type": "boolean" },
         "notes": { "type": "string", "maxLength": 2048 }
       }
     },
@@ -230,6 +231,7 @@
         "fingerprint_hash": { "type": "string", "maxLength": 128 },
         "group_id": { "$ref": "common.schema.json#/$defs/GroupId" },
         "status": { "type": "string", "enum": ["active", "burned", "retired"] },
+        "session_state_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
         "notes": { "type": "string", "maxLength": 2048 }
       }
     },
@@ -265,6 +267,7 @@
           "enum": ["active", "expiring", "appealing", "banned", "risk_hold", "archived"]
         },
         "subscription": { "$ref": "common.schema.json#/$defs/Subscription" },
+        "session_state_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
         "notes": { "type": "string", "maxLength": 4096 }
       }
     },

@@ -151,6 +151,7 @@ export type MailProtocol =
   "jmap" |
   "microsoft_graph" |
   "google_gmail" |
+  "cloudflare_worker" |
   "none";
 
 export type MailOnlineStatus =
@@ -308,6 +309,7 @@ export interface ProxyNodeAttributes {
   target_postal_code?: string;
   group_id?: string;
   status?: ProxyStatus;
+  egress_private_ip_blocked?: boolean;
   notes?: string;
 }
 
@@ -330,6 +332,7 @@ export interface BrowserContainerAttributes {
   fingerprint_hash?: string;
   group_id?: string;
   status?: ContainerStatus;
+  session_state_ref?: SecretRef;
   notes?: string;
 }
 
@@ -370,6 +373,7 @@ export interface PlatformAccountAttributes {
   container_id?: string;
   status?: PlatformAccountStatus;
   subscription?: Subscription;
+  session_state_ref?: SecretRef;
   notes?: string;
 }
 
@@ -1641,7 +1645,10 @@ export interface ActivityHeartbeatResponse {
 export type MailChannelProtocol =
   "imap_readonly" |
   "proton_bridge" |
-  "eml_import";
+  "eml_import" |
+  "gmail_oauth2" |
+  "outlook_oauth2" |
+  "cloudflare_worker";
 
 export type MailChannelTlsMode =
   "implicit_tls" |
@@ -1673,6 +1680,12 @@ export interface MailChannelRecord {
   last_error?: string;
   cache_days: number;
   channel_version: number;
+  cred_format_version: number;
+  cred_version: number;
+  reauth_required: boolean;
+  oauth_client_id?: string;
+  oauth_redirect_uri?: string;
+  worker_endpoint_url?: string;
   created_at: TimestampMs;
   updated_at: TimestampMs;
 }
@@ -1685,6 +1698,7 @@ export interface MailChannelView {
   mailbox_group_ids: string[];
   proxy_name?: string;
   proxy_missing_warning: boolean;
+  proxy_egress_private_ip_blocked?: boolean;
   bound_account_count: number;
 }
 
@@ -1702,6 +1716,10 @@ export interface UpsertMailChannelRequest {
   folder?: string;
   cache_days?: number;
   expected_channel_version?: number;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+  oauth_redirect_uri?: string;
+  worker_endpoint_url?: string;
 }
 
 export interface DeleteMailChannelRequest {
@@ -1796,6 +1814,8 @@ export interface MailSanitizedBodyResponse {
   blocked_resource_count: number;
   blocked_items: MailBlockedResource[];
   extracted_signals: MailExtractedSignals;
+  sanitized_html_sha256: string;
+  remote_image_count: number;
 }
 
 export interface MarkMailReadRequest {
@@ -2021,4 +2041,308 @@ export interface BackfillPasswordHmacResponse {
   inserted_fingerprints: number;
   backfill_completed: boolean;
   hmac_version: string;
+}
+
+// ---- Phase 2B · Batch 1 OAuth2 邮箱授权 / 单次受控代理远图拉取（1:1 对齐 src-tauri/src/ipc.rs） ----
+
+export interface MailOAuthStartRequest {
+  mailbox_entity_id: string;
+  channel_id?: string;
+  protocol: MailChannelProtocol;
+  client_id: string;
+  client_secret?: string;
+  proxy_node_id?: string;
+  redirect_uri?: string;
+  use_loopback_listener?: boolean;
+  folder?: string;
+  cache_days?: number;
+}
+
+export interface MailOAuthStartResponse {
+  session_epoch: number;
+  state: string;
+  authorize_url: string;
+  redirect_uri: string;
+  expires_at: number;
+  loopback_listening: boolean;
+}
+
+export interface MailOAuthCompleteRequest {
+  state: string;
+  callback_url: string;
+  channel_id?: string;
+  mailbox_entity_id?: string;
+  proxy_node_id?: string;
+  client_id?: string;
+  client_secret?: string;
+  folder?: string;
+  cache_days?: number;
+}
+
+export interface MailOAuthCompleteResponse {
+  channel: MailChannelView;
+  session_epoch: number;
+  cred_version: number;
+}
+
+export interface MailOAuthLoopbackStatusRequest {
+  state: string;
+}
+
+export interface MailOAuthLoopbackStatusResponse {
+  state: string;
+  received: boolean;
+  callback_url?: string;
+  error?: string;
+}
+
+export interface MailOAuthRefreshRequest {
+  channel_id: string;
+}
+
+export interface MailOAuthRefreshResponse {
+  channel_id: string;
+  cred_version: number;
+  reauth_required: boolean;
+  refreshed_at: number;
+}
+
+export interface FetchMailRemoteImagesRequest {
+  message_id: string;
+  proxy_node_id?: string;
+  expected_sanitized_html_sha256?: string;
+}
+
+export interface FetchedMailRemoteImage {
+  slot_index: number;
+  mime: string;
+  data_uri: string;
+  width: number;
+  height: number;
+  byte_len: number;
+  total_frame_pixels: number;
+}
+
+export interface MailRemoteImageFailure {
+  slot_index: number;
+  reason: string;
+}
+
+export interface FetchMailRemoteImagesResponse {
+  session_epoch: number;
+  message_id: string;
+  sanitized_html_sha256: string;
+  images: FetchedMailRemoteImage[];
+  failed_slots: MailRemoteImageFailure[];
+  total_bytes: number;
+  total_frame_pixels: number;
+}
+
+// ---- Phase 2B · Batch 2 无盘 SSH 工坊 / 白名单扫盘与防 TOCTOU 粉碎 / 全局粘贴编译 ----
+
+export type ShredReceiptStatus =
+  "ready" |
+  "shredding" |
+  "shredded" |
+  "shred_failed";
+
+export interface ScanWhitelistRoot {
+  id: EntityId;
+  canonical_path: string;
+  label?: string;
+  enabled: boolean;
+  last_scanned_at?: TimestampMs;
+  created_at: TimestampMs;
+  updated_at: TimestampMs;
+}
+
+export interface ShredReceipt {
+  id: EntityId;
+  whitelist_root_id: EntityId;
+  canonical_path: string;
+  volume_serial: number;
+  file_index_hi: number;
+  file_index_lo: number;
+  file_sha256: string;
+  entity_id: EntityId;
+  cold_blob_id: BlobId;
+  status: ShredReceiptStatus;
+  created_at: TimestampMs;
+  updated_at: TimestampMs;
+  shredded_at?: TimestampMs;
+  error_message?: string;
+}
+
+export type ShredReceiptsDocument = TableDocument<ShredReceipt>;
+
+export interface GenerateSshKeyRequest {
+  algorithm: SshAlgorithm;
+  display_name: string;
+  comment?: string;
+  group_ids?: string[];
+  region_code?: string;
+  notes?: string;
+  create_entity?: boolean;
+}
+
+export interface GenerateSshKeyResponse {
+  session_epoch: number;
+  algorithm: SshAlgorithm;
+  public_key: string;
+  fingerprint: string;
+  private_key_ref: SecretRef;
+  entity?: Entity;
+}
+
+export interface SshSignRequest {
+  ssh_key_entity_id: string;
+  namespace: string;
+  payload_base64: string;
+}
+
+export interface SshSignResponse {
+  ssh_key_entity_id: string;
+  algorithm: SshAlgorithm;
+  fingerprint: string;
+  signature_armored: string;
+}
+
+export interface AddScanWhitelistRootRequest {
+  path: string;
+  label?: string;
+}
+
+export interface RemoveScanWhitelistRootRequest {
+  root_id: string;
+}
+
+export interface RemoveScanWhitelistRootResponse {
+  root_id: string;
+  removed: boolean;
+}
+
+export interface ScanWhitelistRequest {
+  root_ids?: string[];
+}
+
+export type ScanFindingKind =
+  "ssh_private_key" |
+  "env_secret" |
+  "json_credential" |
+  "storage_state" |
+  "pem_key" |
+  "other";
+
+export interface ScanCredentialFinding {
+  finding_id: string;
+  whitelist_root_id: string;
+  canonical_path: string;
+  relative_path: string;
+  file_size: number;
+  file_sha256: string;
+  volume_serial: number;
+  file_index_hi: number;
+  file_index_lo: number;
+  kind: ScanFindingKind;
+  suggested_entity_type: EntityType;
+  suggested_display_name: string;
+  masked_preview: string;
+  key_names: string[];
+  already_staged?: boolean;
+}
+
+export interface ScanWhitelistResponse {
+  scanned_roots: number;
+  scanned_files: number;
+  skipped_entries: string[];
+  findings: ScanCredentialFinding[];
+}
+
+export interface StageScannedFileSelection {
+  whitelist_root_id: string;
+  canonical_path: string;
+  expected_file_sha256: string;
+  group_id?: string;
+  display_name?: string;
+}
+
+export interface StageScannedFilesRequest {
+  selections: StageScannedFileSelection[];
+}
+
+export interface StageScannedFilesResponse {
+  proposal: StagingProposal;
+  staged_count: number;
+}
+
+export interface ListShredReceiptsQuery {
+  status?: ShredReceiptStatus;
+}
+
+export interface ExecuteShredRequest {
+  receipt_id: string;
+  confirm_irreversible: boolean;
+}
+
+export interface ExecuteShredResponse {
+  receipt: ShredReceipt;
+  disclosure: string;
+}
+
+export interface CompilePasteRequest {
+  raw_text: string;
+  target_entity_id?: string;
+  target_group_id?: string;
+  now_secs?: number;
+}
+
+export type PasteFormatKind =
+  "mail_onboarding" |
+  "vps_ssh" |
+  "env_secrets" |
+  "json_credentials" |
+  "playwright_storage_state" |
+  "unknown";
+
+export interface PasteExtractedField {
+  key: string;
+  label: string;
+  masked_value: string;
+  sensitive: boolean;
+}
+
+export interface CookieTtlSummary {
+  total_cookies: number;
+  valid_persistent_count: number;
+  session_only_count: number;
+  expired_count: number;
+  soonest_expires_at_secs?: number;
+  domains: string[];
+}
+
+export interface CompilePasteResponse {
+  session_epoch: number;
+  format: PasteFormatKind;
+  confidence: number;
+  summary: string;
+  slot_id?: string;
+  slot_expires_at?: number;
+  fields: PasteExtractedField[];
+  cookie_ttl?: CookieTtlSummary;
+  suggested_entity_type?: EntityType;
+  suggested_display_name?: string;
+}
+
+export interface CommitPasteSlotRequest {
+  slot_id: string;
+  target_entity_id?: string;
+  group_id?: string;
+  display_name?: string;
+  create_staging_proposal?: boolean;
+}
+
+export interface CommitPasteSlotResponse {
+  proposal?: StagingProposal;
+  updated_entity?: Entity;
+  sealed_blob_ids: string[];
 }

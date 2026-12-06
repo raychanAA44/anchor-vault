@@ -345,6 +345,9 @@ fn project_mail_channel(
             MailChannelProtocol::ImapReadonly | MailChannelProtocol::ProtonBridge => {
                 MailProtocol::Imap
             }
+            MailChannelProtocol::GmailOauth2 => MailProtocol::GoogleGmail,
+            MailChannelProtocol::OutlookOauth2 => MailProtocol::MicrosoftGraph,
+            MailChannelProtocol::CloudflareWorker => MailProtocol::CloudflareWorker,
         },
         proxy_node_id,
         credential_ref,
@@ -3264,6 +3267,7 @@ fn temp_asset_entity(
                 fingerprint_hash: None,
                 group_id: None,
                 status: None,
+                session_state_ref: None,
                 notes: Some(format!("注册台临时资产 {}", asset.temp_id)),
             })
         }
@@ -3732,6 +3736,7 @@ fn commit_registration_inner(
                 ),
                 status: Some(crate::core::entities::PlatformAccountStatus::Active),
                 subscription: None,
+                session_state_ref: None,
                 notes: Some(format!("由注册草稿 {} 提交生成", draft.id)),
             };
             let entity = Entity::new(
@@ -3983,7 +3988,8 @@ pub fn record_usage_event(
 
 const MAIL_CHANNEL_COLUMNS: &str = "id, mailbox_entity_id, protocol, host, port, tls_mode, \
      username, credential_ref_json, proxy_node_id, folder, uidvalidity, last_uid, sync_status, \
-     last_sync_at, last_error, cache_days, channel_version, created_at, updated_at";
+     last_sync_at, last_error, cache_days, channel_version, cred_format_version, cred_version, \
+     reauth_required, oauth_client_id, oauth_redirect_uri, worker_endpoint_url, created_at, updated_at";
 
 const MAIL_MESSAGE_COLUMNS: &str = "id, mailbox_entity_id, remote_uid, folder, from_address, \
      from_name, to_addresses_json, subject, event_class, received_at, extracted_summary_json, \
@@ -4018,8 +4024,14 @@ fn map_mail_channel(row: &Row<'_>) -> rusqlite::Result<MailChannelRecord> {
         last_error: row.get(14)?,
         cache_days: row.get::<_, i64>(15)?.clamp(0, u16::MAX as i64) as u16,
         channel_version: row.get::<_, i64>(16)?.max(1) as u64,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
+        cred_format_version: row.get::<_, i64>(17)?.max(0) as u32,
+        cred_version: row.get::<_, i64>(18)?.max(1) as u64,
+        reauth_required: row.get::<_, i64>(19)? != 0,
+        oauth_client_id: row.get(20)?,
+        oauth_redirect_uri: row.get(21)?,
+        worker_endpoint_url: row.get(22)?,
+        created_at: row.get(23)?,
+        updated_at: row.get(24)?,
     })
 }
 
@@ -4041,14 +4053,27 @@ fn email_attributes_for(conn: &Connection, entity_id: &str) -> RepoResult<EmailA
     }
 }
 
+fn proxy_node_info(conn: &Connection, proxy_id: &str) -> RepoResult<Option<(String, bool)>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT display_name, attributes_json FROM entities WHERE id = ?1 AND entity_type = 'proxy_node';",
+            params![proxy_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let Some((name, attrs_json)) = row else {
+        return Ok(None);
+    };
+    let egress_blocked = match serde_json::from_str::<EntityAttributes>(&attrs_json) {
+        Ok(EntityAttributes::ProxyNode(proxy)) => proxy.egress_private_ip_blocked,
+        _ => false,
+    };
+    Ok(Some((name, egress_blocked)))
+}
+
 fn proxy_node_name(conn: &Connection, proxy_id: &str) -> RepoResult<Option<String>> {
-    conn.query_row(
-        "SELECT display_name FROM entities WHERE id = ?1 AND entity_type = 'proxy_node';",
-        params![proxy_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))
+    Ok(proxy_node_info(conn, proxy_id)?.map(|(name, _)| name))
 }
 
 fn bound_account_count(conn: &Connection, mailbox_entity_id: &str) -> RepoResult<u64> {
@@ -4070,9 +4095,12 @@ fn build_mail_channel_view(
     record: MailChannelRecord,
 ) -> RepoResult<MailChannelView> {
     let mailbox = email_attributes_for(conn, &record.mailbox_entity_id)?;
-    let proxy_name = match record.proxy_node_id.as_deref() {
-        Some(proxy_id) => proxy_node_name(conn, proxy_id)?,
-        None => None,
+    let (proxy_name, proxy_egress_private_ip_blocked) = match record.proxy_node_id.as_deref() {
+        Some(proxy_id) => match proxy_node_info(conn, proxy_id)? {
+            Some((name, egress)) => (Some(name), egress),
+            None => (None, false),
+        },
+        None => (None, false),
     };
     let proxy_missing_warning = matches!(record.protocol, MailChannelProtocol::ImapReadonly)
         && (record.proxy_node_id.is_none() || proxy_name.is_none());
@@ -4082,6 +4110,7 @@ fn build_mail_channel_view(
         mailbox_address: mailbox.address,
         proxy_name,
         proxy_missing_warning,
+        proxy_egress_private_ip_blocked,
         bound_account_count: bound_account_count(conn, &record.mailbox_entity_id)?,
         channel: record,
     })
@@ -4166,6 +4195,9 @@ pub fn upsert_mail_channel(
         MailChannelProtocol::ImapReadonly => 993,
         MailChannelProtocol::ProtonBridge => 1143,
         MailChannelProtocol::EmlImport => 0,
+        MailChannelProtocol::GmailOauth2
+        | MailChannelProtocol::OutlookOauth2
+        | MailChannelProtocol::CloudflareWorker => 443,
     });
     let mut tls_mode = request.tls_mode;
     let mut proxy_node_id = request.proxy_node_id.clone();
@@ -4177,6 +4209,13 @@ pub fn upsert_mail_channel(
         .map(str::to_string);
 
     match protocol {
+        MailChannelProtocol::GmailOauth2
+        | MailChannelProtocol::OutlookOauth2
+        | MailChannelProtocol::CloudflareWorker => {
+            return Err(RepoError::InvalidArgument(
+                "Phase 2B Batch 1 OAuth2/Cloudflare 通道接入前暂不可写入".to_string(),
+            ));
+        }
         MailChannelProtocol::ImapReadonly => {
             if host.is_none() {
                 return Err(RepoError::ValidationFailed(

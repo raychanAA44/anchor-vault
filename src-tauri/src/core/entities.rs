@@ -244,6 +244,7 @@ pub enum MailProtocol {
     Jmap,
     MicrosoftGraph,
     GoogleGmail,
+    CloudflareWorker,
     None,
 }
 
@@ -505,6 +506,8 @@ pub struct ProxyNodeAttributes {
     pub group_id: Option<GroupId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ProxyStatus>,
+    #[serde(default)]
+    pub egress_private_ip_blocked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -541,6 +544,8 @@ pub struct BrowserContainerAttributes {
     pub group_id: Option<GroupId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<ContainerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state_ref: Option<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -607,6 +612,8 @@ pub struct PlatformAccountAttributes {
     pub status: Option<PlatformAccountStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<Subscription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_state_ref: Option<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -975,6 +982,13 @@ pub enum MailChannelProtocol {
     ImapReadonly,
     ProtonBridge,
     EmlImport,
+    GmailOauth2,
+    OutlookOauth2,
+    CloudflareWorker,
+}
+
+fn default_cred_version() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1023,8 +1037,68 @@ pub struct MailChannelRecord {
     pub last_error: Option<String>,
     pub cache_days: u16,
     pub channel_version: u64,
+    #[serde(default)]
+    pub cred_format_version: u32,
+    #[serde(default = "default_cred_version")]
+    pub cred_version: u64,
+    #[serde(default)]
+    pub reauth_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_endpoint_url: Option<String>,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2B：白名单扫盘根目录与防 TOCTOU 粉碎回执（shred_receipts.schema.json）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShredReceiptStatus {
+    Ready,
+    Shredding,
+    Shredded,
+    ShredFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanWhitelistRoot {
+    pub id: EntityId,
+    pub canonical_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scanned_at: Option<TimestampMs>,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShredReceipt {
+    pub id: EntityId,
+    pub whitelist_root_id: EntityId,
+    pub canonical_path: String,
+    pub volume_serial: u64,
+    pub file_index_hi: u64,
+    pub file_index_lo: u64,
+    pub file_sha256: String,
+    pub entity_id: EntityId,
+    pub cold_blob_id: BlobId,
+    pub status: ShredReceiptStatus,
+    pub created_at: TimestampMs,
+    pub updated_at: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shredded_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1527,6 +1601,7 @@ pub type UsageEventsDocument = TableDocument<UsageEvent>;
 pub type FieldHistoryDocument = TableDocument<FieldHistoryEntry>;
 pub type AppealLogsDocument = TableDocument<AppealLog>;
 pub type RegistrationDraftsDocument = TableDocument<RegistrationDraft>;
+pub type ShredReceiptsDocument = TableDocument<ShredReceipt>;
 
 /// P2A-CONTRACT 依赖锚点（批 1 `core::mail` 落地后替换）。
 #[doc(hidden)]

@@ -956,12 +956,15 @@ pub fn get_sanitized_body(
         .verification_code_ref
         .as_ref()
         .map(|reference| reference.cold_blob_id.clone());
+    let sanitized_html_sha256 = crypto::sha256_hex(sanitized_html.as_bytes());
     Ok(MailSanitizedBodyResponse {
         message_id: message.id.clone(),
         sanitized_html,
         plain_preview: meta.plain_preview,
         blocked_resource_count: stored.blocked_resource_count,
         blocked_items: meta.blocked_items,
+        sanitized_html_sha256,
+        remote_image_count: 0,
         extracted_signals: MailExtractedSignals {
             otp_present: message.verification_code_ref.is_some(),
             otp_blob_id,
@@ -1312,6 +1315,7 @@ fn proposal_for_domain(
         container_id: None,
         status: Some(PlatformAccountStatus::Active),
         subscription: None,
+        session_state_ref: None,
         notes: Some(format!("由邮件中枢发现：{}", candidate.message_id)),
     });
     let item = StagingEntityItem {
