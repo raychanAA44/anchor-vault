@@ -4,10 +4,13 @@
 use std::path::PathBuf;
 
 use crate::core::entities::{
-    AddressAttributes, AssetType, CardAttributes, CardBrand, ChangeSource, Checklist, DraftField,
-    DraftStatus, EdgeRelation, EmailAttributes, EntityAttributes, FormMode, IpSnapshot, IpSource,
-    NetworkType, PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, SecretKind, SecretRef,
-    ServiceType, SourceTag, TempAsset, UsageAction, UsageContext, UsageKind,
+    AddressAttributes, AssetType, BrowserContainerAttributes, CardAttributes, CardBrand,
+    ChangeSource, Checklist, CloudAccountAttributes, ContainerKind, ContainerStatus,
+    CookieTtlSummary as EntityCookieTtlSummary, DraftField, DraftStatus, EdgeRelation,
+    EmailAttributes, EntityAttributes, FormMode, IpSnapshot, IpSource, NetworkType,
+    PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, SecretKind, SecretRef,
+    ServerEntry, ServiceType, ShredReceiptStatus, SourceTag, SshAlgorithm, SshKeyAttributes,
+    TempAsset, UsageAction, UsageContext, UsageKind,
 };
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{SqlCipherDb, repo};
@@ -113,6 +116,56 @@ fn platform_attrs(name: &str) -> PlatformAccountAttributes {
         cookie_ttl_summary: None,
         notes: None,
     }
+}
+
+fn ssh_attrs(fingerprint: &str) -> EntityAttributes {
+    EntityAttributes::SshKey(SshKeyAttributes {
+        algorithm: SshAlgorithm::Ed25519,
+        public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest".to_string(),
+        fingerprint: fingerprint.to_string(),
+        private_key_ref: None,
+        comment: None,
+        created_at: None,
+    })
+}
+
+fn cloud_attrs(ssh_key_id: &str) -> EntityAttributes {
+    EntityAttributes::CloudAccount(CloudAccountAttributes {
+        console_url: "https://console.example.com".to_string(),
+        account_id: None,
+        tenancy_id: None,
+        root_credential_ref: None,
+        iam_credential_refs: Vec::new(),
+        mfa_recovery_refs: Vec::new(),
+        api_export_format: None,
+        api_export_ref: None,
+        servers: vec![ServerEntry {
+            host: "203.0.113.10".to_string(),
+            ssh_user: "root".to_string(),
+            port: Some(22),
+            os: None,
+            region_code: None,
+            ssh_key_id: Some(ssh_key_id.to_string()),
+        }],
+        notes: None,
+    })
+}
+
+fn browser_attrs(
+    label: &str,
+    cookie_ttl_summary: Option<EntityCookieTtlSummary>,
+) -> EntityAttributes {
+    EntityAttributes::BrowserContainer(BrowserContainerAttributes {
+        label: label.to_string(),
+        container_kind: Some(ContainerKind::ChromeProfile),
+        profile_hint: None,
+        fingerprint_hash: None,
+        group_id: None,
+        status: Some(ContainerStatus::Active),
+        session_state_ref: None,
+        cookie_ttl_summary,
+        notes: None,
+    })
 }
 
 fn create_entity(
@@ -1712,4 +1765,232 @@ fn commit_registration_hard_rejects_cross_group_duplicate_and_banned_risk() {
         1,
         "仅测试夹具边保留，注册提交不得新增任何边"
     );
+}
+
+#[test]
+fn overview_snapshot_reports_cloud_account_ssh_reuse_conflict_sources() {
+    let h = Harness::new("overview-ssh-conflict");
+    let group_a = repo::upsert_group(
+        &h.db,
+        &UpsertGroupRequest {
+            id: Some("grp_iso_overview_a".to_string()),
+            name: "Isolated A".to_string(),
+            cross_group_isolation: true,
+            sort_order: None,
+        },
+    )
+    .unwrap();
+    let group_b = repo::upsert_group(
+        &h.db,
+        &UpsertGroupRequest {
+            id: Some("grp_iso_overview_b".to_string()),
+            name: "Isolated B".to_string(),
+            cross_group_isolation: true,
+            sort_order: None,
+        },
+    )
+    .unwrap();
+    let ssh = create_entity(
+        &h,
+        "Shared SSH",
+        ssh_attrs("SHA256:OverviewSharedFingerprint0123456789"),
+        Vec::new(),
+    );
+    let cloud_a = create_entity(
+        &h,
+        "Cloud A",
+        cloud_attrs(&ssh.id),
+        vec![group_a.id.clone()],
+    );
+    let cloud_b = create_entity(
+        &h,
+        "Cloud B",
+        cloud_attrs(&ssh.id),
+        vec![group_b.id.clone()],
+    );
+
+    let overview = repo::overview_snapshot(&h.db).unwrap();
+    assert_eq!(
+        overview.cross_group_conflicts,
+        overview.conflict_items.len() as u64,
+        "冲突计数必须与 conflict_items 完全一致"
+    );
+    let ssh_conflict = overview
+        .conflict_items
+        .iter()
+        .find(|item| item.category == "ssh")
+        .expect("必须检出 CloudAccount 跨组 SSH 复用");
+    assert_eq!(ssh_conflict.severity, "err");
+    assert!(ssh_conflict
+        .source_entity_ids
+        .iter()
+        .any(|id| id == &ssh.id));
+    assert!(ssh_conflict
+        .affected_entity_ids
+        .iter()
+        .any(|id| id == &cloud_a.id));
+    assert!(ssh_conflict
+        .affected_entity_ids
+        .iter()
+        .any(|id| id == &cloud_b.id));
+}
+
+#[test]
+fn cookie_ttl_alerts_use_metadata_only_and_ignore_session_only_cookies() {
+    let h = Harness::new("cookie-ttl-alerts");
+    let now_ms = 1_760_000_000_000_i64;
+    let expired = create_entity(
+        &h,
+        "Expired Chrome",
+        browser_attrs(
+            "Expired Chrome",
+            Some(EntityCookieTtlSummary {
+                domain_count: 1,
+                cookie_count: 3,
+                expired_count: 1,
+                expiring_soon_count: 0,
+                session_only_count: 2,
+                earliest_expires_at: Some(now_ms - 1_000),
+            }),
+        ),
+        Vec::new(),
+    );
+    let mut platform = platform_attrs("Expiring Platform");
+    platform.cookie_ttl_summary = Some(EntityCookieTtlSummary {
+        domain_count: 1,
+        cookie_count: 2,
+        expired_count: 0,
+        expiring_soon_count: 0,
+        session_only_count: 0,
+        earliest_expires_at: Some(now_ms + 2 * 24 * 60 * 60 * 1000),
+    });
+    let expiring = create_entity(
+        &h,
+        "Expiring Platform",
+        EntityAttributes::PlatformAccount(platform),
+        Vec::new(),
+    );
+    let session_only = create_entity(
+        &h,
+        "Session Only",
+        browser_attrs(
+            "Session Only",
+            Some(EntityCookieTtlSummary {
+                domain_count: 1,
+                cookie_count: 1,
+                expired_count: 0,
+                expiring_soon_count: 0,
+                session_only_count: 1,
+                earliest_expires_at: None,
+            }),
+        ),
+        Vec::new(),
+    );
+
+    // 零冷块文件：仅依赖 attributes_json 元数据也必须产出告警。
+    let alerts = repo::collect_cookie_ttl_alerts(h.db.conn(), now_ms).unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[0].entity_id, expired.id);
+    assert!(alerts[0].expired_count >= 1);
+    assert_eq!(alerts[0].earliest_expires_at, Some(now_ms - 1_000));
+    assert_eq!(alerts[1].entity_id, expiring.id);
+    assert!(alerts[1].expiring_soon_count >= 1);
+    assert!(!alerts
+        .iter()
+        .any(|alert| alert.entity_id == session_only.id));
+
+    let overview = repo::overview_snapshot(&h.db).unwrap();
+    assert_eq!(overview.cookie_ttl_alerts.len(), 2);
+}
+
+#[test]
+fn shred_receipt_validity_tracks_rebinding_and_missing_entity() {
+    let h = Harness::new("shred-validity");
+    let blob = h
+        .cold
+        .put(b"recoverable-secret", Some("text/plain"))
+        .unwrap();
+    let mut attrs = email_attrs("shred@example.com");
+    if let EntityAttributes::Email(email) = &mut attrs {
+        email.session_state_ref = Some(SecretRef {
+            kind: SecretKind::SessionState,
+            cold_blob_id: blob.blob_id.clone(),
+            hint: Some("session".to_string()),
+        });
+    }
+    let email = create_entity(&h, "shred@example.com", attrs, Vec::new());
+    h.db.conn()
+        .execute(
+            "INSERT INTO scan_whitelist_roots (id, canonical_path, enabled, created_at, updated_at) \
+             VALUES ('root_shred_validity', 'C:\\vault', 1, ?1, ?1);",
+            rusqlite::params![now()],
+        )
+        .unwrap();
+    h.db.conn()
+        .execute(
+            "INSERT INTO shred_receipts (id, whitelist_root_id, canonical_path, volume_serial, \
+             file_index_hi, file_index_lo, file_sha256, entity_id, cold_blob_id, status, \
+             created_at, updated_at) VALUES ('shred_validity_1', 'root_shred_validity', \
+             'C:\\vault\\secret.txt', 1, 0, 1, ?1, ?2, ?3, 'ready', ?4, ?4);",
+            rusqlite::params![
+                "0".repeat(64),
+                email.id,
+                blob.blob_id,
+                now()
+            ],
+        )
+        .unwrap();
+
+    let receipts = repo::list_shred_receipts(&h.db, Some(ShredReceiptStatus::Ready)).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].recoverable_valid);
+    assert!(receipts[0].invalid_reason.is_none());
+
+    // 实体换绑/解绑冷块指针后，禁止继续粉碎。
+    let mut rebound = email_attrs("shred@example.com");
+    if let EntityAttributes::Email(email_attrs_value) = &mut rebound {
+        email_attrs_value.session_state_ref = None;
+    }
+    h.db.conn()
+        .execute(
+            "UPDATE entities SET attributes_json = ?1 WHERE id = ?2;",
+            rusqlite::params![serde_json::to_string(&rebound).unwrap(), email.id],
+        )
+        .unwrap();
+    let receipts = repo::list_shred_receipts(&h.db, None).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(!receipts[0].recoverable_valid);
+    assert!(receipts[0]
+        .invalid_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("已更换或解绑冷块指针")));
+
+    // 实体行不存在时同样给明确中文原因（不依赖 list 的 FK 级联）。
+    let mut missing = receipts[0].clone();
+    missing.entity_id = "ent_missing_for_shred".to_string();
+    repo::enrich_shred_receipt_validity(&h.db, &mut missing).unwrap();
+    assert!(!missing.recoverable_valid);
+    assert!(missing
+        .invalid_reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("已不存在")));
+}
+
+#[test]
+fn mutation_revision_is_monotonic_and_persisted_in_meta() {
+    let h = Harness::new("mutation-revision");
+    let first = repo::next_mutation_revision(&h.db).unwrap();
+    let second = repo::next_mutation_revision(&h.db).unwrap();
+    assert!(first >= 1);
+    assert_eq!(second, first + 1);
+    let stored: String = h
+        .db
+        .conn()
+        .query_row(
+            "SELECT value FROM _meta WHERE key = 'mutation_revision';",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, second.to_string());
 }

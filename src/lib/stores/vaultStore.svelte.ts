@@ -154,8 +154,12 @@ import type {
   StageScannedFilesResponse,
   SshSignRequest,
   SshSignResponse,
+  MutationDomain,
+  MutationReceipt,
 } from "../types";
 import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
+import { navigationStore, resetNavigationStore } from "./navigationStore.svelte";
+import { clearConsoleStreamStore } from "./consoleStreamStore.svelte";
 
 /** 运行时哨兵：桌面 Tauri 宿主内为 true，纯浏览器为 false。 */
 export function hasTauriRuntime(): boolean {
@@ -248,6 +252,12 @@ let sessionEpoch = 0;
 /** Rust 后端真实会话代次追踪：仅用于拦截旧会话延迟到达的 vault://mail-otp 事件。 */
 let backendMailEpoch: number | null = null;
 let minBackendMailEpoch = 0;
+/** 集中式变异回执水位：仅单调递增，锁屏清零。 */
+let lastMutationRevision = 0;
+
+export function getLastMutationRevision(): number {
+  return lastMutationRevision;
+}
 
 function acceptBackendMailEpoch(remoteEpoch: number): boolean {
   if (appState.locked) return false;
@@ -258,6 +268,90 @@ function acceptBackendMailEpoch(remoteEpoch: number): boolean {
     backendMailEpoch = remoteEpoch;
   }
   return true;
+}
+
+/** 兼容提取变异回执：优先 mutation_receipt，其次校验 receipt（revision + domains 数组）。 */
+export function extractMutationReceipt(res: unknown): MutationReceipt | null {
+  if (!res || typeof res !== "object") return null;
+  const record = res as Record<string, unknown>;
+  const fromMutation = record["mutation_receipt"];
+  if (fromMutation && typeof fromMutation === "object") {
+    const candidate = fromMutation as Partial<MutationReceipt>;
+    if (typeof candidate.revision === "number" && Array.isArray(candidate.domains)) {
+      return candidate as MutationReceipt;
+    }
+  }
+  const fromReceipt = record["receipt"];
+  if (fromReceipt && typeof fromReceipt === "object") {
+    const candidate = fromReceipt as Partial<MutationReceipt>;
+    if (typeof candidate.revision === "number" && Array.isArray(candidate.domains)) {
+      return candidate as MutationReceipt;
+    }
+  }
+  return null;
+}
+
+/** 集中式变异回执分发：按目标域去重并行刷新，全部带会话纪元守卫与安全吞错。 */
+export async function applyMutationReceipt(
+  receipt?: MutationReceipt | null,
+  fallbackDomains: MutationDomain[] = [],
+): Promise<void> {
+  const epoch = sessionEpoch;
+  let domains: MutationDomain[] = [];
+  if (receipt && typeof receipt.revision === "number") {
+    if (receipt.revision > lastMutationRevision) lastMutationRevision = receipt.revision;
+    if (Array.isArray(receipt.domains)) domains = [...receipt.domains];
+  } else {
+    domains = [...fallbackDomains];
+  }
+  const target = new Set<MutationDomain>(domains);
+  if (target.size === 0) return;
+  if (epoch !== sessionEpoch) return;
+  const jobs: Array<Promise<unknown>> = [];
+  const swallow = (task: Promise<unknown>): Promise<unknown> => task.catch(() => undefined);
+  if (target.has("entities") || target.has("cookie_ttl")) {
+    jobs.push(
+      swallow(
+        (async () => {
+          await listEntities({ include_archived: false }).catch(() => undefined);
+          if (epoch !== sessionEpoch) return;
+          const selected = vaultStore.selectedEntity;
+          if (selected && receipt) {
+            const affected = receipt.affected_entity_ids ?? [];
+            const primary = receipt.primary_entity_id;
+            const selectedId = selected.entity.id;
+            if (affected.includes(selectedId) || primary === selectedId) {
+              try {
+                const detail = await getEntity(selectedId).catch(() => null);
+                if (epoch !== sessionEpoch) return;
+                if (!detail) vaultStore.selectedEntity = null;
+              } catch {
+                /* 保持旧选中，避免闪断 */
+              }
+            }
+          }
+        })(),
+      ),
+    );
+  }
+  if (target.has("overview") || target.has("risk")) {
+    jobs.push(swallow(refreshOverview()));
+  }
+  if (target.has("graph")) {
+    jobs.push(swallow(refreshGraphProjection()));
+  }
+  if (target.has("staging")) {
+    jobs.push(swallow(listStagingProposals({ status: "pending", page: { limit: 50 } })));
+  }
+  if (target.has("shred_receipts")) {
+    jobs.push(swallow(listShredReceipts({})));
+  }
+  if (target.has("mail")) {
+    jobs.push(swallow(listMailChannels()));
+    jobs.push(swallow(getMailHubSnapshot()));
+    jobs.push(swallow(listMailboxAccounts()));
+  }
+  await Promise.all(jobs);
 }
 
 class VaultStoreState {
@@ -716,6 +810,7 @@ class VaultStoreState {
           hmac_version: "password-hmac/v1",
         };
       }
+      await applyMutationReceipt(extractMutationReceipt(res), []).catch(() => undefined);
       return res;
     });
   }
@@ -886,9 +981,7 @@ export async function upsertMailChannel(request: UpsertMailChannelRequest): Prom
     const epoch = sessionEpoch;
     const saved = await invokeCommand<MailChannelView>("vault_upsert_mail_channel", { request });
     if (epoch !== sessionEpoch) return null;
-    try {
-      await listMailChannels().catch(() => {});
-    } catch { /* 保持通道列表空态 */ }
+    await applyMutationReceipt(extractMutationReceipt(saved), ["mail"]).catch(() => undefined);
     return saved;
   });
 }
@@ -902,9 +995,7 @@ export async function deleteMailChannel(request: DeleteMailChannelRequest): Prom
     const epoch = sessionEpoch;
     const res = await invokeCommand<DeleteMailChannelResponse>("vault_delete_mail_channel", { request });
     if (epoch !== sessionEpoch) return null;
-    try {
-      await listMailChannels().catch(() => {});
-    } catch { /* 保持通道列表空态 */ }
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -918,6 +1009,7 @@ export async function syncMailChannel(request: SyncMailChannelRequest): Promise<
     const epoch = sessionEpoch;
     const res = await invokeCommand<SyncMailChannelResponse>("vault_sync_mail_channel", { request });
     if (epoch !== sessionEpoch) return null;
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -931,6 +1023,7 @@ export async function importEml(request: ImportEmlRequest): Promise<ImportEmlRes
     const epoch = sessionEpoch;
     const res = await invokeCommand<ImportEmlResponse>("vault_import_eml", { request });
     if (epoch !== sessionEpoch) return null;
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -980,6 +1073,7 @@ export async function markMailRead(request: MarkMailReadRequest): Promise<MailMe
     if (idx >= 0) {
       vaultStore.mailMessages[idx] = { ...vaultStore.mailMessages[idx], message: updated };
     }
+    await applyMutationReceipt(extractMutationReceipt(updated), ["mail"]).catch(() => undefined);
     return updated;
   });
 }
@@ -993,6 +1087,7 @@ export async function softDeleteMail(request: SoftDeleteMailRequest): Promise<So
     const epoch = sessionEpoch;
     const res = await invokeCommand<SoftDeleteMailResponse>("vault_soft_delete_mail", { request });
     if (epoch !== sessionEpoch) return null;
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -1006,6 +1101,7 @@ export async function createAppealFromMail(request: CreateAppealFromMailRequest)
     const epoch = sessionEpoch;
     const res = await invokeCommand<AppealLog>("vault_create_appeal_from_mail", { request });
     if (epoch !== sessionEpoch) return null;
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -1117,9 +1213,7 @@ export async function mailOAuthComplete(
     const res = await invokeCommand<MailOAuthCompleteResponse>("vault_mail_oauth_complete", { request });
     if (epoch !== sessionEpoch) return null;
     if (!res || res.session_epoch !== sessionEpoch) return null;
-    try {
-      await listMailChannels().catch(() => {});
-    } catch { /* keep channel list */ }
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -1135,9 +1229,7 @@ export async function mailOAuthRefresh(
     const epoch = sessionEpoch;
     const res = await invokeCommand<MailOAuthRefreshResponse>("vault_mail_oauth_refresh", { request });
     if (epoch !== sessionEpoch) return null;
-    try {
-      await listMailChannels().catch(() => {});
-    } catch { /* keep channel list */ }
+    await applyMutationReceipt(extractMutationReceipt(res), ["mail"]).catch(() => undefined);
     return res;
   });
 }
@@ -1376,49 +1468,99 @@ export async function upsertGroup(request: UpsertGroupRequest): Promise<Group> {
     const saved = await invokeCommand<Group>("vault_upsert_group", { request });
     if (epoch === sessionEpoch) {
       await listGroups().catch(() => undefined);
+      await applyMutationReceipt(extractMutationReceipt(saved), ["entities", "overview"]).catch(
+        () => undefined,
+      );
     }
     return saved;
   });
 }
 
 export async function upsertEntity(request: UpsertEntityRequest): Promise<Entity> {
-  return withLoading(async () => invokeCommand<Entity>("vault_upsert_entity", { request }));
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const saved = await invokeCommand<Entity>("vault_upsert_entity", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(saved), ["entities", "overview", "graph"]).catch(
+        () => undefined,
+      );
+    }
+    return saved;
+  });
 }
 
 export async function deleteEntity(request: DeleteEntityRequest): Promise<DeleteEntityResponse> {
-  return withLoading(async () =>
-    invokeCommand<DeleteEntityResponse>("vault_delete_entity", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<DeleteEntityResponse>("vault_delete_entity", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(res), ["entities", "overview", "graph"]).catch(
+        () => undefined,
+      );
+    }
+    return res;
+  });
 }
 
 export async function restoreEntity(request: RestoreEntityRequest): Promise<Entity> {
-  return withLoading(async () =>
-    invokeCommand<Entity>("vault_restore_entity", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const saved = await invokeCommand<Entity>("vault_restore_entity", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(saved), ["entities", "overview"]).catch(
+        () => undefined,
+      );
+    }
+    return saved;
+  });
 }
 
 export async function upsertEdge(request: UpsertEdgeRequest): Promise<Edge> {
-  return withLoading(async () => invokeCommand<Edge>("vault_upsert_edge", { request }));
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const saved = await invokeCommand<Edge>("vault_upsert_edge", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(saved), ["graph"]).catch(() => undefined);
+    }
+    return saved;
+  });
 }
 
 export async function deleteEdge(request: DeleteEdgeRequest): Promise<DeleteEdgeResponse> {
-  return withLoading(async () =>
-    invokeCommand<DeleteEdgeResponse>("vault_delete_edge", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<DeleteEdgeResponse>("vault_delete_edge", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(res), ["graph"]).catch(() => undefined);
+    }
+    return res;
+  });
 }
 
 export async function rebindEdge(request: RebindEdgeRequest): Promise<RebindEdgeResponse> {
-  return withLoading(async () =>
-    invokeCommand<RebindEdgeResponse>("vault_rebind_edge", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RebindEdgeResponse>("vault_rebind_edge", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(res), ["graph"]).catch(() => undefined);
+    }
+    return res;
+  });
 }
 
 export async function rollbackField(
   request: RollbackFieldRequest,
 ): Promise<RollbackFieldResponse> {
-  return withLoading(async () =>
-    invokeCommand<RollbackFieldResponse>("vault_rollback_field", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RollbackFieldResponse>("vault_rollback_field", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(res), ["entities", "overview", "graph"]).catch(
+        () => undefined,
+      );
+    }
+    return res;
+  });
 }
 
 export async function saveRegistrationDraft(
@@ -1432,9 +1574,16 @@ export async function saveRegistrationDraft(
 export async function commitRegistration(
   request: CommitRegistrationRequest,
 ): Promise<CommitRegistrationResponse> {
-  return withLoading(async () =>
-    invokeCommand<CommitRegistrationResponse>("vault_commit_registration", { request }),
-  );
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<CommitRegistrationResponse>("vault_commit_registration", { request });
+    if (epoch === sessionEpoch) {
+      await applyMutationReceipt(extractMutationReceipt(res), ["entities", "overview", "graph", "staging"]).catch(
+        () => undefined,
+      );
+    }
+    return res;
+  });
 }
 
 export async function sealSecret(request: SealSecretRequest): Promise<SecretRef> {
@@ -1509,7 +1658,7 @@ export async function createStagingProposal(
       request,
     });
     if (epoch === sessionEpoch) {
-      await listStagingProposals({}).catch(() => undefined);
+      await applyMutationReceipt(extractMutationReceipt(created), ["staging"]).catch(() => undefined);
     }
     return created;
   });
@@ -1525,7 +1674,9 @@ export async function resolveStagingProposal(
       { request },
     );
     if (epoch === sessionEpoch) {
-      await listStagingProposals({}).catch(() => undefined);
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(
+        () => undefined,
+      );
     }
     return res;
   });
@@ -1598,17 +1749,9 @@ export async function generateSshKey(
     const res = await invokeCommand<GenerateSshKeyResponse>("vault_generate_ssh_key", { request });
     if (epoch !== sessionEpoch) return null;
     if (!res || res.session_epoch !== sessionEpoch) return null;
-    if (res.entity) {
-      try {
-        await listEntities({ include_archived: false }).catch(() => undefined);
-      } catch { /* 保持空态 */ }
-      try {
-        await refreshOverview().catch(() => undefined);
-      } catch { /* 保持空态 */ }
-      try {
-        await refreshGraphProjection().catch(() => undefined);
-      } catch { /* 保持空态 */ }
-    }
+    await applyMutationReceipt(extractMutationReceipt(res), ["entities", "overview", "graph"]).catch(
+      () => undefined,
+    );
     return res;
   });
 }
@@ -1675,6 +1818,7 @@ export async function removeScanWhitelistRoot(
     try {
       await listScanWhitelistRoots().catch(() => undefined);
     } catch { /* 保持空态 */ }
+    await applyMutationReceipt(extractMutationReceipt(res), []).catch(() => undefined);
     return res;
   });
 }
@@ -1710,9 +1854,7 @@ export async function stageScannedFiles(
     const epoch = sessionEpoch;
     const res = await invokeCommand<StageScannedFilesResponse>("vault_stage_scanned_files", { request });
     if (epoch !== sessionEpoch) return null;
-    try {
-      await listStagingProposals({ status: "pending", page: { limit: 50 } }).catch(() => undefined);
-    } catch { /* 保持空态 */ }
+    await applyMutationReceipt(extractMutationReceipt(res), ["staging"]).catch(() => undefined);
     return res;
   });
 }
@@ -1745,9 +1887,12 @@ export async function executeShred(
     const epoch = sessionEpoch;
     const res = await invokeCommand<ExecuteShredResponse>("vault_execute_shred", { request });
     if (epoch !== sessionEpoch) return null;
-    try {
-      await listShredReceipts({}).catch(() => undefined);
-    } catch { /* 保持空态 */ }
+    await applyMutationReceipt(extractMutationReceipt(res), [
+      "shred_receipts",
+      "entities",
+      "overview",
+      "graph",
+    ]).catch(() => undefined);
     return res;
   });
 }
@@ -1788,14 +1933,9 @@ export async function commitPasteSlot(
     const res = await invokeCommand<CommitPasteSlotResponse>("vault_commit_paste_slot", { request });
     if (epoch !== sessionEpoch) return null;
     vaultStore.pasteCompileResult = null;
-    try {
-      await listStagingProposals({ status: "pending", page: { limit: 50 } }).catch(() => undefined);
-    } catch { /* 保持空态 */ }
-    if (res.updated_entity) {
-      try {
-        await listEntities({ include_archived: false }).catch(() => undefined);
-      } catch { /* 保持空态 */ }
-    }
+    await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview"]).catch(
+      () => undefined,
+    );
     return res;
   });
 }
@@ -1819,14 +1959,34 @@ export function requestPasteRegisterPrefill(res: CompilePasteResponse): void {
     }
     return undefined;
   };
-  const platformHit = pick(["platform", "service", "target", "site"]);
-  const hostHit = pick(["host", "domain", "url", "server"]);
-  const accountHit = pick(["account", "username", "user", "email", "login", "handle"]);
+  const prefill = res.prefill;
+  const platformName = prefill?.platform_name ?? pick(["platform", "service", "target", "site"]) ?? res.suggested_display_name;
+  const hostName = prefill?.host ?? prefill?.domain ?? pick(["host", "domain", "url", "server"]);
+  const accountName =
+    prefill?.account_identifier ??
+    prefill?.username ??
+    prefill?.email_address ??
+    pick(["account", "username", "user", "email", "login", "handle"]);
+  const emailName = prefill?.email_address;
+  const domainName = prefill?.domain;
+  const loginUrl = prefill?.login_url;
+  const serviceType = prefill?.service_type;
+  navigationStore.registerHandoff = {
+    targetPlatformName: platformName,
+    host: hostName,
+    account: accountName,
+    email: emailName,
+    domain: domainName,
+    loginUrl,
+    serviceType,
+    source: "paste",
+    seq,
+  };
   vaultStore.pastePrefill = {
     seq,
-    targetPlatformName: platformHit ?? res.suggested_display_name,
-    host: hostHit,
-    account: accountHit,
+    targetPlatformName: platformName,
+    host: hostName,
+    account: accountName,
     summary: res.summary,
     format: res.format,
     cookieTtl: res.cookie_ttl,
@@ -1945,6 +2105,9 @@ function doResetStore(): void {
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
+  lastMutationRevision = 0;
+  resetNavigationStore();
+  clearConsoleStreamStore();
   appState.settingsOpen = false;
   appState.paletteOpen = false;
   appState.keymapOpen = false;

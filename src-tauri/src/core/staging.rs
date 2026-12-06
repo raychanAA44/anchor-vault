@@ -28,8 +28,9 @@ use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
     AllowedMetadataFieldPath, ColdBlobPointerField, CreateStagingProposalRequest, IpcError,
-    ListStagingQuery, MetadataPatchValue, Page, PageRequest, ResolveStagingAction,
-    ResolveStagingRequest, ResolveStagingResponse, StagingAction, StagingColdBlobSlot,
+    ListStagingQuery, MetadataPatchValue, MutationDomain, MutationReceipt, Page, PageRequest,
+    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, StagingAction,
+    StagingColdBlobSlot,
     StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp,
     StagingPayload, StagingProposal, StagingSelection, StagingStatus,
 };
@@ -112,7 +113,7 @@ fn page_offset(page: &PageRequest) -> Result<usize, IpcError> {
     }
 }
 
-fn entity_revision(conn: &Connection, entity_id: &str) -> Result<String, IpcError> {
+pub(crate) fn entity_revision(conn: &Connection, entity_id: &str) -> Result<String, IpcError> {
     let version: i64 = conn
         .query_row(
             "SELECT version FROM entities WHERE id = ?1;",
@@ -1476,6 +1477,29 @@ fn normalize_tags(tags: &mut Vec<String>) {
     }
 }
 
+/// 更新实体时保留既有 Cookie TTL 摘要；只有显式写入的新摘要才覆盖。
+fn preserve_cookie_ttl_summary(old: &EntityAttributes, next: &mut EntityAttributes) {
+    match (old, next) {
+        (
+            EntityAttributes::BrowserContainer(old_container),
+            EntityAttributes::BrowserContainer(next_container),
+        ) => {
+            if next_container.cookie_ttl_summary.is_none() {
+                next_container.cookie_ttl_summary = old_container.cookie_ttl_summary.clone();
+            }
+        }
+        (
+            EntityAttributes::PlatformAccount(old_platform),
+            EntityAttributes::PlatformAccount(next_platform),
+        ) => {
+            if next_platform.cookie_ttl_summary.is_none() {
+                next_platform.cookie_ttl_summary = old_platform.cookie_ttl_summary.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn apply_entity_item(
     conn: &Connection,
     cold: &ColdStore,
@@ -1581,6 +1605,10 @@ fn apply_entity_item(
             }
         }
     };
+
+    if let Some(old) = old_entity.as_ref() {
+        preserve_cookie_ttl_summary(&old.attributes, &mut entity.attributes);
+    }
 
     if item.action != StagingAction::Archive {
         apply_entity_patches(&mut entity, item)?;
@@ -1822,7 +1850,7 @@ fn issue_shred_receipt(
     item_id: &str,
     entity_id: &str,
     now: i64,
-) -> Result<(), IpcError> {
+) -> Result<bool, IpcError> {
     let key = shred_pending_key(proposal_id, item_id);
     let raw: Option<String> = conn
         .query_row(
@@ -1833,7 +1861,7 @@ fn issue_shred_receipt(
         .optional()
         .map_err(|err| IpcError::storage(err.to_string()))?;
     let Some(raw) = raw else {
-        return Ok(());
+        return Ok(false);
     };
     let binding: ShredPendingBinding = serde_json::from_str(&raw).map_err(|_| {
         IpcError::validation_failed("粉碎绑定元数据损坏，已拒绝合库")
@@ -1898,7 +1926,7 @@ fn issue_shred_receipt(
         params![key],
     )
     .map_err(|err| IpcError::storage(err.to_string()))?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn resolve_staging_proposal(
@@ -1975,6 +2003,8 @@ pub fn resolve_staging_proposal(
         proposal.status = StagingStatus::Rejected;
         proposal.resolved_at = Some(now);
         proposal.resolved_by = Some(resolved_by);
+        let mutation_revision = repo::next_mutation_revision_in_conn(&tx)?;
+        let primary_entity_id = proposal.target_entity_id.clone();
         tx.commit()
             .map_err(|err| IpcError::storage(format!("提交审批事务失败: {err}")))?;
         return Ok(ResolveStagingResponse {
@@ -1982,7 +2012,13 @@ pub fn resolve_staging_proposal(
             applied_entity_ids: Vec::new(),
             applied_edge_ids: Vec::new(),
             remaining_items: 0,
-            receipt: None,
+            receipt: Some(MutationReceipt {
+                revision: mutation_revision,
+                domains: vec![MutationDomain::Staging],
+                affected_entity_ids: Vec::new(),
+                primary_entity_id,
+                summary: Some("暂存提案已驳回".to_string()),
+            }),
         });
     }
 
@@ -2090,9 +2126,22 @@ pub fn resolve_staging_proposal(
     }
     // 仅对实际选中且成功合库（非 archive）的条目，在同事务内签发 ready 回执。
     // 未选中条目的 `_meta` 绑定原样保留，绝不提前签发。
+    let mut shred_receipts_issued = 0usize;
     for (item_id, entity_id) in &shred_applied_items {
-        issue_shred_receipt(&tx, cold, &proposal.id, item_id, entity_id, now)?;
+        if issue_shred_receipt(&tx, cold, &proposal.id, item_id, entity_id, now)? {
+            shred_receipts_issued += 1;
+        }
     }
+    let applied_has_cookie_ttl = applied_entity_ids.iter().any(|entity_id| {
+        load_entity(&tx, entity_id)
+            .ok()
+            .flatten()
+            .is_some_and(|entity| match entity.attributes {
+                EntityAttributes::BrowserContainer(attrs) => attrs.cookie_ttl_summary.is_some(),
+                EntityAttributes::PlatformAccount(attrs) => attrs.cookie_ttl_summary.is_some(),
+                _ => false,
+            })
+    });
     let mut applied_edge_ids = Vec::new();
     for item in proposal
         .payload
@@ -2219,15 +2268,53 @@ pub fn resolve_staging_proposal(
     };
     proposal.resolved_at = (remaining_items == 0).then_some(now);
     proposal.resolved_by = (remaining_items == 0).then_some(resolved_by);
+    let mutation_revision = repo::next_mutation_revision_in_conn(&tx)?;
     tx.commit()
         .map_err(|err| IpcError::storage(format!("提交审批事务失败: {err}")))?;
 
+    let applied_entity_ids = dedupe_preserve_order(applied_entity_ids);
+    let applied_edge_ids = dedupe_preserve_order(applied_edge_ids);
+    let mut receipt_domains = vec![MutationDomain::Staging];
+    if !applied_entity_ids.is_empty() {
+        receipt_domains.push(MutationDomain::Entities);
+        receipt_domains.push(MutationDomain::Overview);
+        receipt_domains.push(MutationDomain::Graph);
+        receipt_domains.push(MutationDomain::Risk);
+    } else if !applied_edge_ids.is_empty() {
+        receipt_domains.push(MutationDomain::Overview);
+        receipt_domains.push(MutationDomain::Graph);
+        receipt_domains.push(MutationDomain::Risk);
+    }
+    if shred_receipts_issued > 0 {
+        receipt_domains.push(MutationDomain::ShredReceipts);
+    }
+    if applied_has_cookie_ttl {
+        receipt_domains.push(MutationDomain::CookieTtl);
+    }
+    let primary_entity_id = if applied_entity_ids.len() == 1 {
+        Some(applied_entity_ids[0].clone())
+    } else {
+        proposal.target_entity_id.clone()
+    };
+    let receipt = Some(MutationReceipt {
+        revision: mutation_revision,
+        domains: receipt_domains,
+        affected_entity_ids: applied_entity_ids.clone(),
+        primary_entity_id,
+        summary: Some(format!(
+            "暂存提案审批：实体 {} 项 / 边 {} 项 / 剩余 {} 项",
+            applied_entity_ids.len(),
+            applied_edge_ids.len(),
+            remaining_items
+        )),
+    });
+
     Ok(ResolveStagingResponse {
         proposal,
-        applied_entity_ids: dedupe_preserve_order(applied_entity_ids),
-        applied_edge_ids: dedupe_preserve_order(applied_edge_ids),
+        applied_entity_ids,
+        applied_edge_ids,
         remaining_items,
-        receipt: None,
+        receipt,
     })
 }
 
@@ -2236,15 +2323,15 @@ mod tests {
     use super::*;
     use crate::core::entities::{
         Actor as EntityActor, AddressAttributes, BrowserContainerAttributes, ContainerKind,
-        ContainerStatus, EmailAttributes, PlatformAccountAttributes, PlatformAccountStatus,
-        SecretKind, SecretRef, ServiceType,
+        ContainerStatus, CookieTtlSummary as EntityCookieTtlSummary, EmailAttributes,
+        PlatformAccountAttributes, PlatformAccountStatus, SecretKind, SecretRef, ServiceType,
     };
     use crate::core::storage::cold::ColdStore;
     use crate::core::storage::sqlcipher::SqlCipherDb;
     use crate::ipc::{
         AllowedMetadataFieldPath, CreateStagingProposalRequest, ListStagingQuery, PageRequest,
         ResolveStagingAction, ResolveStagingRequest, StagingAction, StagingEntityItem, StagingPayload,
-        StagingSelection, StagingSource,
+        StagingSelection, StagingSource, UpsertEntityRequest,
     };
 
     struct Harness {
@@ -3641,5 +3728,112 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn resolve_staging_proposal_preserves_cookie_ttl_and_returns_mutation_receipt() {
+        let harness = Harness::new("resolve-receipt");
+        let mut initial = platform_attrs("Acme");
+        initial.cookie_ttl_summary = Some(EntityCookieTtlSummary {
+            domain_count: 1,
+            cookie_count: 2,
+            expired_count: 1,
+            expiring_soon_count: 0,
+            session_only_count: 0,
+            earliest_expires_at: Some(1_760_000_000_000),
+        });
+        let entity = repo::upsert_entity(
+            &harness.db,
+            &harness.cold,
+            &UpsertEntityRequest {
+                id: None,
+                display_name: "Acme".to_string(),
+                region_code: None,
+                group_ids: Vec::new(),
+                status: None,
+                tags: Vec::new(),
+                attributes: EntityAttributes::PlatformAccount(initial),
+                change_source: None,
+                note: None,
+            },
+        )
+        .unwrap();
+        let expected_revision = entity_revision(harness.db.conn(), &entity.id).unwrap();
+
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::Parser,
+                actor: EntityActor::Agent,
+                target_entity_id: Some(entity.id.clone()),
+                expected_target_revision: Some(expected_revision.clone()),
+                action: StagingAction::Update,
+                payload: StagingPayload {
+                    entity_items: vec![StagingEntityItem {
+                        item_id: "item_update_ttl".to_string(),
+                        action: StagingAction::Update,
+                        target_entity_id: Some(entity.id.clone()),
+                        expected_target_revision: Some(expected_revision),
+                        entity_type: EntityType::PlatformAccount,
+                        display_name: Some("Acme Renamed".to_string()),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: None,
+                        tags: Vec::new(),
+                        // 显式不携带 summary，必须由 apply_entity_item 保留旧值。
+                        attributes: Some(EntityAttributes::PlatformAccount(
+                            platform_attrs("Acme Renamed"),
+                        )),
+                        field_patches: Vec::new(),
+                        cold_blob_refs: Vec::new(),
+                    }],
+                    edge_items: Vec::new(),
+                    note: None,
+                },
+                diff_summary: None,
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: None,
+                resolved_by: Some("human:tester".to_string()),
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.applied_entity_ids, vec![entity.id.clone()]);
+        let receipt = resolved.receipt.expect("resolve must return receipt");
+        assert!(receipt.revision >= 1);
+        for domain in [
+            MutationDomain::Staging,
+            MutationDomain::Entities,
+            MutationDomain::Overview,
+            MutationDomain::Graph,
+            MutationDomain::Risk,
+            MutationDomain::CookieTtl,
+        ] {
+            assert!(
+                receipt.domains.contains(&domain),
+                "receipt missing domain {domain:?}"
+            );
+        }
+
+        let detail = repo::get_entity(&harness.db, &entity.id).unwrap();
+        let EntityAttributes::PlatformAccount(updated) = detail.entity.attributes else {
+            panic!("entity type changed");
+        };
+        assert_eq!(updated.platform_name, "Acme Renamed");
+        let summary = updated
+            .cookie_ttl_summary
+            .expect("cookie ttl summary must be preserved");
+        assert_eq!(summary.cookie_count, 2);
     }
 }

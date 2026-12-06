@@ -150,6 +150,14 @@ const ZH: Dict = {
   mail_proxy_missing: "未绑定代理",
   mail_proxy_ok: "独立代理",
   mail_bound: "绑定",
+  back_to_mail_retry: "返回邮件重试",
+  configure_proxy: "配置此代理",
+  shred_failed_msg: "粉碎失败",
+  shred_invalid_reason: "回执已失效",
+  paste_target_new: "作为新资产送审",
+  paste_target_update: "绑定更新已有资产",
+  cookie_ttl_expiring: "Cookie 临期提醒",
+  conflicts_clean: "无跨组冲突",
   // 语言切换按钮
   lang_btn: "EN",
 };
@@ -278,6 +286,14 @@ const EN: Dict = {
   mail_proxy_missing: "No proxy bound",
   mail_proxy_ok: "Isolated proxy",
   mail_bound: "bound",
+  back_to_mail_retry: "Back to mail retry",
+  configure_proxy: "Configure this proxy",
+  shred_failed_msg: "Shred failed",
+  shred_invalid_reason: "Receipt expired",
+  paste_target_new: "Submit as new asset",
+  paste_target_update: "Bind to existing asset",
+  cookie_ttl_expiring: "Cookie expiring soon",
+  conflicts_clean: "No cross-group conflicts",
   lang_btn: "中文",
 };
 

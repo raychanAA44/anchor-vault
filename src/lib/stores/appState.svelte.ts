@@ -100,10 +100,19 @@ function setPreviewMode(v: boolean) {
   appState.isPreviewMode = v;
 }
 
-/** 同步保险库安全态（含 locked 镜像） */
+/** 同步保险库安全态（含 locked 镜像，锁屏分支同步清理浮层暂存） */
 function setSecurityStatus(s: VaultSecurityStatus | null) {
   appState.securityStatus = s;
-  if (s) appState.locked = s.locked;
+  if (s) {
+    appState.locked = s.locked;
+    if (s.locked) {
+      appState.settingsOpen = false;
+      appState.paletteOpen = false;
+      appState.keymapOpen = false;
+      appState.focusVaultId = null;
+      appState.consoleDraft = "";
+    }
+  }
 }
 
 export {

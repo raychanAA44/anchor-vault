@@ -8,7 +8,7 @@
 //!   `project_graph`，禁止重复实现第二套传导逻辑；
 //! * 所有计算只读内存快照，不开启写锁、不发起任何网络请求。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row};
@@ -22,8 +22,8 @@ use crate::core::entities::{
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
     GraphNodeRiskState, GraphProjectionEdge, GraphProjectionGroup, GraphProjectionNode,
-    GraphProjectionResponse, IpcError, PreflightCandidateScore, PreflightScoreRequest,
-    PreflightScoreResponse, RiskPropagationReport, RiskSeverityTier,
+    GraphProjectionResponse, IpcError, OverviewConflictItem, PreflightCandidateScore,
+    PreflightScoreRequest, PreflightScoreResponse, RiskPropagationReport, RiskSeverityTier,
 };
 use crate::runtime::AdjacencyIndex;
 
@@ -82,6 +82,20 @@ impl RiskCategory {
             Self::Cidr => "同 /24 网段",
             Self::Ssh => "同 SSH 指纹",
             Self::Container => "同浏览器容器",
+        }
+    }
+
+    /// 总览冲突源使用的稳定分类代码。
+    fn code(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Address => "address",
+            Self::Card => "card",
+            Self::Email => "email",
+            Self::Phone => "phone",
+            Self::Cidr => "cidr",
+            Self::Ssh => "ssh",
+            Self::Container => "container",
         }
     }
 }
@@ -171,6 +185,11 @@ impl RiskWorld {
         self.closure_keys
             .get(entity_id)
             .unwrap_or_else(|| EMPTY.get_or_init(BTreeSet::new))
+    }
+
+    /// 总览冲突源唯一装载入口：复用与风险传导完全相同的世界快照与特征闭包。
+    fn load_from_conn(conn: &Connection) -> Result<Self, IpcError> {
+        load_world_in_conn(conn)
     }
 
     fn shares_implicit(&self, left: &str, right: &str) -> bool {
@@ -811,6 +830,190 @@ fn build_feature_keys(world: &mut RiskWorld) {
 
     world.closure_keys = closure;
     world.neighbors = neighbors;
+}
+
+#[derive(Debug, Default)]
+struct ConflictPair {
+    explicit: bool,
+    categories: BTreeSet<&'static str>,
+    source_ids: BTreeSet<String>,
+    affected_ids: BTreeSet<String>,
+}
+
+fn conflict_pair<'a>(
+    pairs: &'a mut BTreeMap<(String, String), ConflictPair>,
+    left: &str,
+    right: &str,
+) -> &'a mut ConflictPair {
+    let key = if left <= right {
+        (left.to_string(), right.to_string())
+    } else {
+        (right.to_string(), left.to_string())
+    };
+    pairs.entry(key).or_default()
+}
+
+/// 共享特征键对应的独立源实体（SSH 密钥 / 容器 / 地址 / 卡 / 邮箱 / 手机 / 代理）。
+fn conflict_source_ids_for_key(
+    world: &RiskWorld,
+    key: &RiskKey,
+    owners: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut sources = BTreeSet::new();
+    for prefix in [
+        "ssh_id:",
+        "container_id:",
+        "address_id:",
+        "card_id:",
+        "phone_id:",
+        "email_id:",
+        "proxy_node:",
+    ] {
+        if let Some(entity_id) = key.value.strip_prefix(prefix) {
+            if world.by_id.contains_key(entity_id) {
+                sources.insert(entity_id.to_string());
+            }
+        }
+    }
+    if sources.is_empty() {
+        for owner in owners {
+            if world.by_id.contains_key(owner) {
+                sources.insert(owner.clone());
+            }
+        }
+    }
+    sources
+}
+
+fn conflict_category_rank(category: &str) -> u8 {
+    match category {
+        "address" => 0,
+        "card" => 1,
+        "email" => 2,
+        "phone" => 3,
+        "cidr" => 4,
+        "ssh" => 5,
+        "container" => 6,
+        _ => 7,
+    }
+}
+
+/// 总览冲突源：显式跨组边 + 隐性关联跨组复用（含 CloudAccount 引用的 SSH 密钥）。
+///
+/// 完全复用 `RiskWorld` 的特征闭包与 `groups_disjoint` / `either_group_isolation`
+/// 规则，不引入第二套风控判定。同一无序实体对只产出一项，冲突分类取最高风险特征。
+pub fn collect_overview_conflicts(
+    conn: &Connection,
+) -> Result<Vec<OverviewConflictItem>, IpcError> {
+    let world = RiskWorld::load_from_conn(conn)?;
+
+    let mut own_keys: HashMap<String, BTreeSet<RiskKey>> = HashMap::new();
+    for entity in &world.entities {
+        own_keys.insert(entity.id.clone(), entity_own_keys(entity, &world));
+    }
+    let mut key_owners: BTreeMap<RiskKey, BTreeSet<String>> = BTreeMap::new();
+    for (entity_id, keys) in &own_keys {
+        for key in keys {
+            if key.category == RiskCategory::Direct {
+                continue;
+            }
+            key_owners
+                .entry(key.clone())
+                .or_default()
+                .insert(entity_id.clone());
+        }
+    }
+
+    let mut pairs: BTreeMap<(String, String), ConflictPair> = BTreeMap::new();
+
+    // 1) 显式跨组边。
+    for edge in &world.edges {
+        let from_groups = world.groups_of(&edge.from_entity_id);
+        let to_groups = world.groups_of(&edge.to_entity_id);
+        if !world.groups_disjoint(from_groups, to_groups)
+            || !world.either_group_isolation(from_groups, to_groups)
+        {
+            continue;
+        }
+        let pair = conflict_pair(&mut pairs, &edge.from_entity_id, &edge.to_entity_id);
+        pair.explicit = true;
+        pair.categories.insert("direct");
+        pair.source_ids.insert(edge.from_entity_id.clone());
+        pair.source_ids.insert(edge.to_entity_id.clone());
+        pair.affected_ids.insert(edge.from_entity_id.clone());
+        pair.affected_ids.insert(edge.to_entity_id.clone());
+    }
+
+    // 2) 隐性关联跨组复用：同一特征键被分属隔离组的实体共享。
+    for (key, owners) in &key_owners {
+        if owners.len() < 2 {
+            continue;
+        }
+        let sources = conflict_source_ids_for_key(&world, key, owners);
+        let owner_list: Vec<&String> = owners.iter().collect();
+        for left_index in 0..owner_list.len() {
+            for right_index in (left_index + 1)..owner_list.len() {
+                let left = owner_list[left_index];
+                let right = owner_list[right_index];
+                let left_groups = world.groups_of(left);
+                let right_groups = world.groups_of(right);
+                if !world.groups_disjoint(left_groups, right_groups)
+                    || !world.either_group_isolation(left_groups, right_groups)
+                {
+                    continue;
+                }
+                let pair = conflict_pair(&mut pairs, left, right);
+                pair.categories.insert(key.category.code());
+                if sources.is_empty() {
+                    pair.source_ids.insert(left.clone());
+                    pair.source_ids.insert(right.clone());
+                } else {
+                    pair.source_ids.extend(sources.iter().cloned());
+                }
+                pair.affected_ids.insert(left.clone());
+                pair.affected_ids.insert(right.clone());
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(pairs.len());
+    for ((left, right), pair) in pairs {
+        let category = if pair.explicit {
+            "direct"
+        } else {
+            pair.categories
+                .iter()
+                .copied()
+                .min_by_key(|category| conflict_category_rank(category))
+                .unwrap_or("direct")
+        };
+        let label = match category {
+            "direct" => "跨组直接关联边".to_string(),
+            other => format!(
+                "{}跨组复用",
+                match other {
+                    "address" => RiskCategory::Address.label(),
+                    "card" => RiskCategory::Card.label(),
+                    "email" => RiskCategory::Email.label(),
+                    "phone" => RiskCategory::Phone.label(),
+                    "cidr" => RiskCategory::Cidr.label(),
+                    "ssh" => RiskCategory::Ssh.label(),
+                    "container" => RiskCategory::Container.label(),
+                    _ => "关联特征",
+                }
+            ),
+        };
+        items.push(OverviewConflictItem {
+            id: format!("conf_{category}_{left}_{right}"),
+            category: category.to_string(),
+            label,
+            severity: "err".to_string(),
+            source_entity_ids: pair.source_ids.into_iter().collect(),
+            affected_entity_ids: pair.affected_ids.into_iter().collect(),
+        });
+    }
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -2256,5 +2459,54 @@ mod tests {
         let world = load_world(&harness.db).unwrap();
         assert!(world.shares_implicit("ent_cloud_a", "ent_cloud_b"));
         assert!(world.cross_group_conflict("ent_cloud_a"));
+    }
+
+    #[test]
+    fn overview_conflicts_detect_cloud_account_ssh_reuse_with_source_entity() {
+        let harness = Harness::new("overview_ssh");
+        harness.insert_group("grp_a", true);
+        harness.insert_group("grp_b", true);
+        harness.insert_entity(&entity(
+            "ent_ssh_shared",
+            "Shared SSH",
+            RiskStatus::Normal,
+            ssh_attrs("SHA256:SharedFingerprint0123456789"),
+            &[],
+        ));
+        harness.insert_entity(&entity(
+            "ent_cloud_a",
+            "Cloud A",
+            RiskStatus::Normal,
+            cloud_attrs("ent_ssh_shared"),
+            &["grp_a"],
+        ));
+        harness.insert_entity(&entity(
+            "ent_cloud_b",
+            "Cloud B",
+            RiskStatus::Normal,
+            cloud_attrs("ent_ssh_shared"),
+            &["grp_b"],
+        ));
+
+        let items = collect_overview_conflicts(harness.db.conn()).unwrap();
+        let ssh = items
+            .iter()
+            .find(|item| item.category == "ssh")
+            .expect("必须检出 CloudAccount 跨组 SSH 复用");
+        assert_eq!(ssh.severity, "err");
+        assert!(
+            ssh.source_entity_ids
+                .iter()
+                .any(|id| id == "ent_ssh_shared"),
+            "冲突源必须包含共享 SshKey 实体: {ssh:?}"
+        );
+        assert!(ssh
+            .affected_entity_ids
+            .iter()
+            .any(|id| id == "ent_cloud_a"));
+        assert!(ssh
+            .affected_entity_ids
+            .iter()
+            .any(|id| id == "ent_cloud_b"));
     }
 }

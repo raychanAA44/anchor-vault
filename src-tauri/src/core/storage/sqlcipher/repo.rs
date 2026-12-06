@@ -16,12 +16,15 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::core::crypto::{self, hmac_sha256_hex, PwdHmacKey};
+use crate::core::crypto::{self, hmac_sha256_hex};
+
+pub use crate::core::crypto::PwdHmacKey;
 use crate::password_pattern::{BACKFILL_META_KEY, HMAC_VERSION};
 use crate::core::entities::{
     Actor, AppealLog, AppealLogType, AppealStatus, CardAttributes, CardBrand, ChangeSource,
-    ColdBlobRef, DraftStatus, Edge, EdgeMetadata, EdgeRelation, EmailAttributes, Entity,
-    EntityAttributes, EntityType, FieldHistoryEntry, FormMode, Group, IdentityAttributes,
+    ColdBlobRef, CookieTtlSummary as EntityCookieTtlSummary, DraftStatus, Edge, EdgeMetadata,
+    EdgeRelation, EmailAttributes, Entity, EntityAttributes, EntityType, FieldHistoryEntry,
+    FormMode, Group, IdentityAttributes,
     IpSnapshot, IpSource, MailAttachment, MailChannel, MailChannelProtocol, MailChannelRecord,
     MailChannelSyncStatus, MailChannelTlsMode, MailEventClass, MailFrom, MailLinkStatus,
     MailMessage, MailOnlineStatus, MailProtocol, NetworkType, ProxyProtocol,
@@ -35,7 +38,7 @@ use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
     BackfillPasswordHmacResponse, CommitRegistrationRequest, CommitRegistrationResponse,
-    DeleteEdgeRequest, DeleteEdgeResponse,
+    CookieTtlAlertItem, DeleteEdgeRequest, DeleteEdgeResponse,
     DeleteEntityRequest, DeleteEntityResponse, DeleteMailChannelRequest, DeleteMailChannelResponse,
     EdgeNeighborhood, EdgeQuery, EntityDetail, EntityQuery, EntitySummary, FieldHistoryQuery,
     IpSnapshotQuery, IpcError, MailChannelView, MailHubSnapshot, MailMessageListItem,
@@ -110,6 +113,25 @@ fn new_id(prefix: &str) -> RepoResult<String> {
     let bytes = crypto::random_bytes::<16>()
         .map_err(|err| RepoError::Storage(format!("安全随机数不可用: {err}")))?;
     Ok(format!("{prefix}_{}", crypto::hex_encode(&bytes)))
+}
+
+/// 全局单调变更版本号：从 `_meta.mutation_revision` 原子自增，首次从 1 开始。
+pub fn next_mutation_revision(db: &SqlCipherDb) -> RepoResult<u64> {
+    next_mutation_revision_in_conn(db.conn())
+}
+
+/// 事务内版本号入口：与业务写入共用同一 `Connection`，回滚时一并回滚。
+pub fn next_mutation_revision_in_conn(conn: &Connection) -> RepoResult<u64> {
+    let revision: i64 = conn
+        .query_row(
+            "INSERT INTO _meta (key, value) VALUES ('mutation_revision', '1') \
+             ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(_meta.value AS INTEGER) + 1 AS TEXT) \
+             RETURNING CAST(value AS INTEGER);",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    Ok(revision.max(1) as u64)
 }
 
 fn validate_prefixed_id(value: &str, label: &str, max_len: usize) -> RepoResult<()> {
@@ -1120,6 +1142,96 @@ pub fn get_registration_draft(db: &SqlCipherDb, draft_id: &str) -> RepoResult<Re
         .ok_or_else(|| RepoError::NotFound(format!("注册草稿不存在: {draft_id}")))
 }
 
+/// 仅解析 `attributes_json.cookie_ttl_summary` 生成 Cookie 过期告警。
+///
+/// 零冷块解密：不读取 Cookie 名/值/域名原文，也不触碰 `ColdStore`。
+/// 纯会话 Cookie（`earliest_expires_at = None` 且无过期/临期计数）严禁告警。
+pub fn collect_cookie_ttl_alerts(
+    conn: &Connection,
+    now_ms: i64,
+) -> RepoResult<Vec<CookieTtlAlertItem>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, entity_type, display_name, attributes_json FROM entities \
+             WHERE status <> 'archived' \
+               AND entity_type IN ('browser_container', 'platform_account') \
+             ORDER BY id;",
+        )
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+
+    let window = 7 * DAY_MS;
+    let mut alerts = Vec::new();
+    for row in rows {
+        let (entity_id, entity_type_raw, display_name, attributes_json) =
+            row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+        let Ok(value) = serde_json::from_str::<Value>(&attributes_json) else {
+            continue;
+        };
+        let Some(summary_value) = value.get("cookie_ttl_summary") else {
+            continue;
+        };
+        if summary_value.is_null() {
+            continue;
+        }
+        let Ok(summary) =
+            serde_json::from_value::<EntityCookieTtlSummary>(summary_value.clone())
+        else {
+            continue;
+        };
+
+        let mut expired_count = summary.expired_count;
+        let mut expiring_soon_count = summary.expiring_soon_count;
+        if let Some(earliest) = summary.earliest_expires_at {
+            if earliest <= now_ms {
+                expired_count = expired_count.max(1);
+            } else if earliest <= now_ms.saturating_add(window) {
+                expiring_soon_count = expiring_soon_count.max(1);
+            }
+        }
+        // 纯会话 Cookie 或全量有效长期 Cookie：不产生任何告警。
+        if expired_count == 0 && expiring_soon_count == 0 {
+            continue;
+        }
+        let entity_type: EntityType = serde_json::from_value(Value::String(entity_type_raw))
+            .map_err(|err| RepoError::Storage(format!("实体类型解析失败: {err}")))?;
+        alerts.push(CookieTtlAlertItem {
+            entity_id,
+            entity_type,
+            display_name,
+            expired_count,
+            expiring_soon_count,
+            session_only_count: summary.session_only_count,
+            earliest_expires_at: summary.earliest_expires_at,
+        });
+    }
+
+    // 最紧急优先：已过期 > 最早到期；同刻按实体 ID 稳定排序。
+    alerts.sort_by(|left, right| {
+        let left_expired = left.expired_count > 0;
+        let right_expired = right.expired_count > 0;
+        right_expired
+            .cmp(&left_expired)
+            .then_with(|| match (left.earliest_expires_at, right.earliest_expires_at) {
+                (Some(left_at), Some(right_at)) => left_at.cmp(&right_at),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| left.entity_id.cmp(&right.entity_id))
+    });
+    Ok(alerts)
+}
+
 pub fn overview_snapshot(db: &SqlCipherDb) -> RepoResult<OverviewSnapshot> {
     let conn = db.conn();
     let mut entity_counts = BTreeMap::new();
@@ -1206,30 +1318,20 @@ pub fn overview_snapshot(db: &SqlCipherDb) -> RepoResult<OverviewSnapshot> {
         }
     }
 
-    let cross_group_conflicts: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM edges e \
-             WHERE EXISTS (SELECT 1 FROM entity_groups eg JOIN groups g ON g.id = eg.group_id \
-                           WHERE eg.entity_id = e.from_entity_id AND g.cross_group_isolation = 1) \
-               AND EXISTS (SELECT 1 FROM entity_groups eg JOIN groups g ON g.id = eg.group_id \
-                           WHERE eg.entity_id = e.to_entity_id AND g.cross_group_isolation = 1) \
-               AND NOT EXISTS (SELECT 1 FROM entity_groups a \
-                               JOIN entity_groups b ON a.group_id = b.group_id \
-                               JOIN groups g ON g.id = a.group_id AND g.cross_group_isolation = 1 \
-                               WHERE a.entity_id = e.from_entity_id AND b.entity_id = e.to_entity_id);",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| DbError::Query(err.to_string()))?;
+    // 冲突源与 Cookie TTL 告警统一复用风险世界快照；不再只统计显式跨组边。
+    let conflict_items = risk::collect_overview_conflicts(conn)
+        .map_err(|err| RepoError::Storage(err.message))?;
+    let cross_group_conflicts = conflict_items.len() as u64;
+    let cookie_ttl_alerts = collect_cookie_ttl_alerts(conn, now_millis())?;
 
     Ok(OverviewSnapshot {
         entity_counts,
         risk_buckets,
         usage_pulse_60d: pulse,
         recent_usage,
-        cross_group_conflicts: cross_group_conflicts.max(0) as u64,
-        conflict_items: Vec::new(),
-        cookie_ttl_alerts: Vec::new(),
+        cross_group_conflicts,
+        conflict_items,
+        cookie_ttl_alerts,
     })
 }
 
@@ -5749,6 +5851,44 @@ pub fn mark_scan_whitelist_roots_scanned(
     Ok(())
 }
 
+/// 仅对 `ready` 回执校验当前实体是否仍持有该冷块指针；不修改数据库。
+pub fn enrich_shred_receipt_validity(
+    db: &SqlCipherDb,
+    receipt: &mut ShredReceipt,
+) -> RepoResult<()> {
+    if receipt.status != ShredReceiptStatus::Ready {
+        return Ok(());
+    }
+    match entity_has_active_secret_blob(db, &receipt.entity_id, &receipt.cold_blob_id) {
+        Ok(true) => {
+            receipt.recoverable_valid = true;
+            receipt.invalid_reason = None;
+        }
+        Ok(false) => {
+            receipt.recoverable_valid = false;
+            receipt.invalid_reason =
+                Some("关联资产已更换或解绑冷块指针，禁止继续粉碎".to_string());
+        }
+        Err(RepoError::NotFound(_)) => {
+            receipt.recoverable_valid = false;
+            receipt.invalid_reason =
+                Some("关联实体已不存在，无法确认冷块备份可恢复性".to_string());
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
+pub fn enrich_shred_receipts_validity(
+    db: &SqlCipherDb,
+    receipts: &mut [ShredReceipt],
+) -> RepoResult<()> {
+    for receipt in receipts {
+        enrich_shred_receipt_validity(db, receipt)?;
+    }
+    Ok(())
+}
+
 pub fn list_shred_receipts(
     db: &SqlCipherDb,
     status: Option<ShredReceiptStatus>,
@@ -5771,6 +5911,7 @@ pub fn list_shred_receipts(
     for row in rows {
         receipts.push(row.map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?);
     }
+    enrich_shred_receipts_validity(db, &mut receipts)?;
     Ok(receipts)
 }
 
