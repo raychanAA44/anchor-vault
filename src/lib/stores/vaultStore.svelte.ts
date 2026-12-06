@@ -106,6 +106,26 @@ import type {
   UnlockVaultRequest,
   UnlockVaultResult,
   VaultEnvelopeProbeResponse,
+  VaultEnvelopeInfo,
+  PrepareRotationChallengeResponse,
+  VaultRotateMasterKeyRequest,
+  VaultRotateMasterKeyResponse,
+  VaultUnlockWithRecoveryRequest,
+  CreateSnapshotRequest,
+  CreateSnapshotResponse,
+  ListSnapshotsResponse,
+  SnapshotRecordDto,
+  RollbackSnapshotRequest,
+  RollbackSnapshotResponse,
+  ExportAvBackupRequest,
+  ExportAvBackupResponse,
+  RestoreAvBackupRequest,
+  RestoreAvBackupResponse,
+  RunColdGcResponse,
+  ExportPortableArchiveRequest,
+  ExportPortableArchiveResponse,
+  ExportOfflineCapsuleRequest,
+  ExportOfflineCapsuleResponse,
   /* ---- Phase 2A · 批 2：本地工具 / Ollama 探活 / 习惯公式 / 指令台 ---- */
   BackfillPasswordHmacResponse,
   CheckPasswordCollisionRequest,
@@ -430,6 +450,12 @@ class VaultStoreState {
       pwdMode: string;
     } | null;
   }>({ active: false, seq: 0, pulseUntil: 0, diffs: [], prevSnapshot: null });
+  /* ---- Phase 3A · 主权信封 / 快照 / GC / 轮换挑战 ---- */
+  envelopeInfo = $state<VaultEnvelopeInfo | null>(null);
+  snapshots = $state<SnapshotRecordDto[]>([]);
+  snapshotsMaxRetained = $state(30);
+  lastGcResult = $state<RunColdGcResponse | null>(null);
+  rotationChallenge = $state<PrepareRotationChallengeResponse | null>(null);
 
   pendingStagingCount = $derived(
     this.stagingProposals.filter((p) => p.status === "pending").length,
@@ -481,6 +507,239 @@ class VaultStoreState {
 
   async rotatePassphrase(request: RotatePassphraseRequest): Promise<RotatePassphraseResponse> {
     return invokeCommand<RotatePassphraseResponse>("vault_rotate_passphrase", { request });
+  }
+
+  /* ---- Phase 3A · 主权信封 / 快照 / .avbackup / 冷块 GC / 防锁定导出 / 离线胶囊 ---- */
+
+  async getEnvelopeInfo(): Promise<VaultEnvelopeInfo | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const epoch = sessionEpoch;
+      const preview: VaultEnvelopeInfo = {
+        format_version: 2,
+        generation: 1,
+        has_recovery_slot: true,
+        has_pending_rekey: false,
+        biometric_status: "disabled_no_dpapi",
+        argon2_params: { memory_kib: 65536, iterations: 3, parallelism: 1 },
+      };
+      if (epoch !== sessionEpoch) return null;
+      vaultStore.envelopeInfo = preview;
+      return preview;
+    }
+    const epoch = sessionEpoch;
+    const info = await invokeCommand<VaultEnvelopeInfo>("vault_envelope_info");
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.envelopeInfo = info;
+    return info;
+  }
+
+  async prepareRotationChallenge(): Promise<PrepareRotationChallengeResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<PrepareRotationChallengeResponse>(
+      "vault_prepare_rotation_challenge",
+    );
+    if (epoch !== sessionEpoch) throw previewRejected();
+    vaultStore.rotationChallenge = res;
+    return res;
+  }
+
+  async rotateMasterKey(
+    request: VaultRotateMasterKeyRequest,
+  ): Promise<VaultRotateMasterKeyResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    try {
+      const res = await invokeCommand<VaultRotateMasterKeyResponse>(
+        "vault_rotate_master_key",
+        { request },
+      );
+      if (epoch !== sessionEpoch) return res;
+      vaultStore.rotationChallenge = null;
+      void this.getEnvelopeInfo().catch(() => null);
+      void this.listSnapshots().catch(() => null);
+      void refreshSecurityStatus().catch(() => null);
+      return res;
+    } catch (raw) {
+      if (epoch === sessionEpoch) vaultStore.rotationChallenge = null;
+      throw raw;
+    }
+  }
+
+  async unlockWithRecovery(
+    request: VaultUnlockWithRecoveryRequest,
+  ): Promise<UnlockVaultResult> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<UnlockVaultResult>("vault_unlock_with_recovery", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return res;
+    void bootstrap().catch(() => undefined);
+    void this.getEnvelopeInfo().catch(() => null);
+    void this.listSnapshots().catch(() => null);
+    void refreshSecurityStatus().catch(() => null);
+    return res;
+  }
+
+  async createSnapshot(request: CreateSnapshotRequest): Promise<CreateSnapshotResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<CreateSnapshotResponse>("vault_create_snapshot", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return res;
+    void this.listSnapshots().catch(() => null);
+    return res;
+  }
+
+  async listSnapshots(): Promise<ListSnapshotsResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const epoch = sessionEpoch;
+      const previewSnap: SnapshotRecordDto = {
+        id: "preview-snapshot-1",
+        generation: 1,
+        kind: "manual",
+        schema_version: 1,
+        file_name: "preview-manual.avsnap",
+        db_sha256: "preview",
+        referenced_blob_count: 0,
+        envelope_path: "preview",
+        size_bytes: 0,
+        created_at: Date.now(),
+      };
+      const preview: ListSnapshotsResponse = {
+        snapshots: [previewSnap],
+        max_retained: 30,
+      };
+      if (epoch !== sessionEpoch) return preview;
+      vaultStore.snapshots = preview.snapshots;
+      vaultStore.snapshotsMaxRetained = preview.max_retained;
+      return preview;
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ListSnapshotsResponse>("vault_list_snapshots");
+    if (epoch !== sessionEpoch) return res;
+    vaultStore.snapshots = res.snapshots ?? [];
+    vaultStore.snapshotsMaxRetained = res.max_retained ?? 30;
+    return res;
+  }
+
+  async rollbackSnapshot(
+    request: RollbackSnapshotRequest,
+  ): Promise<RollbackSnapshotResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RollbackSnapshotResponse>("vault_rollback_snapshot", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return res;
+    void bootstrap().catch(() => undefined);
+    void this.getEnvelopeInfo().catch(() => null);
+    void this.listSnapshots().catch(() => null);
+    void refreshSecurityStatus().catch(() => null);
+    void refreshOverview().catch(() => null);
+    return res;
+  }
+
+  async exportAvBackup(
+    request: ExportAvBackupRequest,
+  ): Promise<ExportAvBackupResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return invokeCommand<ExportAvBackupResponse>("vault_export_avbackup", { request });
+  }
+
+  async restoreAvBackup(
+    request: RestoreAvBackupRequest,
+  ): Promise<RestoreAvBackupResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RestoreAvBackupResponse>("vault_restore_avbackup", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return res;
+    void this.getEnvelopeInfo().catch(() => null);
+    void this.listSnapshots().catch(() => null);
+    void refreshSecurityStatus().catch(() => null);
+    return res;
+  }
+
+  async runColdGc(): Promise<RunColdGcResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<RunColdGcResponse>("vault_run_cold_gc");
+    if (epoch !== sessionEpoch) return res;
+    vaultStore.lastGcResult = res;
+    return res;
+  }
+
+  async exportPortableArchive(
+    request: ExportPortableArchiveRequest,
+  ): Promise<ExportPortableArchiveResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return invokeCommand<ExportPortableArchiveResponse>("vault_export_portable_archive", {
+      request,
+    });
+  }
+
+  async exportOfflineCapsule(
+    request: ExportOfflineCapsuleRequest,
+  ): Promise<ExportOfflineCapsuleResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      if (request.preview_only) {
+        return {
+          output_path: request.output_path,
+          size_bytes: 0,
+          entity_count: 0,
+          totp_included: false,
+          excluded_sensitive_counts: {
+            mail_messages: 0,
+            mail_otp_codes: 0,
+            ssh_private_keys: 0,
+            session_states: 0,
+            totp_seeds_omitted: 0,
+            other_restricted_blobs: 0,
+          },
+          csp_script_sha256: "preview",
+          allowed_fields_applied: request.allowed_fields_preview ?? [],
+          under_300kb_budget: true,
+        };
+      }
+      throw previewRejected();
+    }
+    return invokeCommand<ExportOfflineCapsuleResponse>("vault_export_offline_capsule", {
+      request,
+    });
   }
 
   async getSecurityPrefs(): Promise<SecurityPrefs | null> {
@@ -2012,6 +2271,8 @@ export async function bootstrap(): Promise<void> {
     vaultStore.stagingNextCursor = null;
     syncPending(0);
     setSecurityStatus(null);
+    void vaultStore.getEnvelopeInfo().catch(() => null);
+    void vaultStore.listSnapshots().catch(() => null);
     return;
   }
   const epoch = sessionEpoch;
@@ -2039,6 +2300,8 @@ export async function bootstrap(): Promise<void> {
     vaultStore.error = null;
     setSecurityStatus(securityStatus);
     syncPending(vaultStore.stagingTotal);
+    void vaultStore.getEnvelopeInfo().catch(() => null);
+    void vaultStore.listSnapshots().catch(() => null);
   } catch (raw) {
     // 锁屏/重置后到达的陈旧失败不写回错误态，也不向调用方抛出旧会话异常。
     if (epoch !== sessionEpoch) return;
@@ -2102,6 +2365,11 @@ function doResetStore(): void {
     diffs: [],
     prevSnapshot: null,
   };
+  vaultStore.envelopeInfo = null;
+  vaultStore.snapshots = [];
+  vaultStore.snapshotsMaxRetained = 30;
+  vaultStore.lastGcResult = null;
+  vaultStore.rotationChallenge = null;
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
@@ -2149,6 +2417,72 @@ export async function rotatePassphrase(
   request: RotatePassphraseRequest,
 ): Promise<RotatePassphraseResponse> {
   return vaultStore.rotatePassphrase(request);
+}
+
+/* --------------------------- Phase 3A · 主权信封 / 快照 / 灾备 --------------------------- */
+
+export async function getEnvelopeInfo(): Promise<VaultEnvelopeInfo | null> {
+  return vaultStore.getEnvelopeInfo();
+}
+
+export async function prepareRotationChallenge(): Promise<PrepareRotationChallengeResponse> {
+  return vaultStore.prepareRotationChallenge();
+}
+
+export async function rotateMasterKey(
+  request: VaultRotateMasterKeyRequest,
+): Promise<VaultRotateMasterKeyResponse> {
+  return vaultStore.rotateMasterKey(request);
+}
+
+export async function unlockWithRecovery(
+  request: VaultUnlockWithRecoveryRequest,
+): Promise<UnlockVaultResult> {
+  return vaultStore.unlockWithRecovery(request);
+}
+
+export async function createSnapshot(
+  request: CreateSnapshotRequest,
+): Promise<CreateSnapshotResponse> {
+  return vaultStore.createSnapshot(request);
+}
+
+export async function listSnapshots(): Promise<ListSnapshotsResponse> {
+  return vaultStore.listSnapshots();
+}
+
+export async function rollbackSnapshot(
+  request: RollbackSnapshotRequest,
+): Promise<RollbackSnapshotResponse> {
+  return vaultStore.rollbackSnapshot(request);
+}
+
+export async function exportAvBackup(
+  request: ExportAvBackupRequest,
+): Promise<ExportAvBackupResponse> {
+  return vaultStore.exportAvBackup(request);
+}
+
+export async function restoreAvBackup(
+  request: RestoreAvBackupRequest,
+): Promise<RestoreAvBackupResponse> {
+  return vaultStore.restoreAvBackup(request);
+}
+
+export async function runColdGc(): Promise<RunColdGcResponse> {
+  return vaultStore.runColdGc();
+}
+
+export async function exportPortableArchive(
+  request: ExportPortableArchiveRequest,
+): Promise<ExportPortableArchiveResponse> {
+  return vaultStore.exportPortableArchive(request);
+}
+
+export async function exportOfflineCapsule(
+  request: ExportOfflineCapsuleRequest,
+): Promise<ExportOfflineCapsuleResponse> {
+  return vaultStore.exportOfflineCapsule(request);
 }
 
 export async function getSecurityPrefs(): Promise<SecurityPrefs | null> {

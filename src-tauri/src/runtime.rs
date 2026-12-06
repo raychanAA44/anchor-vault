@@ -2634,6 +2634,7 @@ impl VaultRuntime {
             Self::verify_session_password(&secrets, &request.master_password)?;
             let outcome = capsule_export::export_portable_archive(
                 &session.db,
+                &session.cold,
                 &output,
                 request.format,
                 request.include_secrets,
@@ -5156,6 +5157,7 @@ mod p3a_tests {
             )
             .unwrap();
         assert_eq!(exported.entity_count, 1);
+        assert_eq!(exported.secret_fields_exported, 0);
         let csv_text = fs::read_to_string(&csv_path).unwrap();
         assert!(csv_text.contains("'=CMD()"));
         assert!(!csv_text.contains(",=CMD()"));

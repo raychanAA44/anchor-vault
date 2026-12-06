@@ -26,7 +26,7 @@ use crate::core::backup::capsule_template::{
 use crate::core::crypto::{self, NONCE_LEN, SALT_LEN};
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope::base64_encode;
-use crate::core::storage::sqlcipher::SqlCipherDb;
+use crate::core::storage::sqlcipher::{repo, SqlCipherDb};
 use crate::ipc::{CapsuleExcludedSensitiveCounts, PortableArchiveFormat};
 
 pub const CAPSULE_AAD: &[u8] = b"anchor-vault-offline-capsule:v1";
@@ -500,14 +500,156 @@ fn load_edges(
     Ok(out)
 }
 
-fn entity_json(row: &EntityRow, include_secrets: bool, secret_count: &mut u64) -> Value {
+fn is_forbidden_mail_or_otp_key(key: &str) -> bool {
+    matches!(
+        key,
+        "verification_code_ref"
+            | "raw_eml_ref"
+            | "body_text_ref"
+            | "sanitized_html_ref"
+            | "attachment_content_ref"
+            | "attachments_ref"
+    )
+}
+
+fn portable_plaintext_key(key: &str) -> String {
+    match key {
+        "pan_ref" => "card_number".to_string(),
+        "private_key_ref" | "ssh_private_key_ref" => "ssh_private_key".to_string(),
+        "iam_credential_refs" => "iam_credentials".to_string(),
+        "mfa_recovery_refs" => "mfa_recoveries".to_string(),
+        _ => {
+            if let Some(stem) = key.strip_suffix("_refs") {
+                format!("{stem}s")
+            } else if let Some(stem) = key.strip_suffix("_ref") {
+                stem.to_string()
+            } else if let Some(stem) = key.strip_suffix("_blob") {
+                stem.to_string()
+            } else {
+                key.to_string()
+            }
+        }
+    }
+}
+
+fn decrypt_portable_blob(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    blob_id: &str,
+) -> Result<Value, String> {
+    if repo::cold_blob_is_mail_otp(db, blob_id).map_err(|err| err.to_string())? {
+        return Err(format!("验证码冷块 {blob_id} 禁止导出"));
+    }
+    if let Some(guard) = repo::mail_blob_guard(db, blob_id).map_err(|err| err.to_string())? {
+        return Err(format!(
+            "只读邮件冷块 {blob_id} ({:?}) 禁止导出",
+            guard.kind
+        ));
+    }
+    if cold.open_salted_otp_value(blob_id)?.is_some() {
+        return Err(format!("加盐验证码冷块 {blob_id} 禁止导出"));
+    }
+    let bytes = Zeroizing::new(cold.get(blob_id)?);
+    match std::str::from_utf8(bytes.as_slice()) {
+        Ok(text) => Ok(Value::String(text.to_string())),
+        Err(_) => Ok(Value::String(format!(
+            "base64:{}",
+            base64_encode(bytes.as_slice())
+        ))),
+    }
+}
+
+fn resolve_portable_ref_value(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    val: &Value,
+    secret_count: &mut u64,
+) -> Result<Option<Value>, String> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            if obj.get("kind").and_then(Value::as_str) == Some("verification_code") {
+                return Err("验证码冷块指针禁止导出".to_string());
+            }
+            if let Some(blob_id) = extract_blob_id(val) {
+                let decrypted = decrypt_portable_blob(db, cold, blob_id)?;
+                *secret_count += 1;
+                Ok(Some(decrypted))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if item.get("kind").and_then(Value::as_str) == Some("verification_code") {
+                    return Err("验证码冷块指针禁止导出".to_string());
+                }
+                if let Some(blob_id) = extract_blob_id(item) {
+                    let decrypted = decrypt_portable_blob(db, cold, blob_id)?;
+                    *secret_count += 1;
+                    out.push(decrypted);
+                }
+            }
+            Ok(Some(Value::Array(out)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn decrypt_secret_refs(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    value: &mut Value,
+    secret_count: &mut u64,
+) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            let mut ref_entries = Vec::new();
+            for (key, mut child) in entries {
+                if key.ends_with("_ref") || key.ends_with("_refs") || key.ends_with("_blob") {
+                    ref_entries.push((key, child));
+                } else {
+                    decrypt_secret_refs(db, cold, &mut child, secret_count)?;
+                    map.insert(key, child);
+                }
+            }
+            for (key, child) in ref_entries {
+                if is_forbidden_mail_or_otp_key(&key) {
+                    return Err(format!("只读邮件/OTP 字段 {key} 禁止导出"));
+                }
+                if let Some(decrypted) =
+                    resolve_portable_ref_value(db, cold, &child, secret_count)?
+                {
+                    map.insert(portable_plaintext_key(&key), decrypted);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                decrypt_secret_refs(db, cold, item, secret_count)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn entity_json(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    row: &EntityRow,
+    include_secrets: bool,
+    secret_count: &mut u64,
+) -> Result<Value, String> {
     let mut attributes = row.attributes.clone();
     if !include_secrets {
-        strip_secret_refs(&mut attributes, secret_count);
+        strip_secret_refs(&mut attributes);
     } else {
-        *secret_count += count_blob_refs(&attributes) as u64;
+        decrypt_secret_refs(db, cold, &mut attributes, secret_count)?;
     }
-    json!({
+    Ok(json!({
         "id": row.id,
         "entity_type": row.entity_type,
         "display_name": row.display_name,
@@ -516,26 +658,24 @@ fn entity_json(row: &EntityRow, include_secrets: bool, secret_count: &mut u64) -
         "tags": row.tags,
         "archived_at": row.archived_at,
         "attributes": attributes,
-    })
+    }))
 }
 
-fn strip_secret_refs(value: &mut Value, secret_count: &mut u64) {
+fn strip_secret_refs(value: &mut Value) {
     match value {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
                 if key.ends_with("_ref") || key.ends_with("_refs") || key.ends_with("_blob") {
-                    if let Some(removed) = map.remove(&key) {
-                        *secret_count += count_blob_refs(&removed).max(1) as u64;
-                    }
+                    map.remove(&key);
                 } else if let Some(child) = map.get_mut(&key) {
-                    strip_secret_refs(child, secret_count);
+                    strip_secret_refs(child);
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                strip_secret_refs(item, secret_count);
+                strip_secret_refs(item);
             }
         }
         _ => {}
@@ -601,6 +741,7 @@ fn build_csv(entities: &[Value]) -> Result<Vec<u8>, String> {
 #[allow(clippy::too_many_arguments)]
 pub fn export_portable_archive(
     db: &SqlCipherDb,
+    cold: &ColdStore,
     output_path: &Path,
     format: PortableArchiveFormat,
     include_secrets: bool,
@@ -613,10 +754,16 @@ pub fn export_portable_archive(
     let edges = load_edges(db, &entity_ids)?;
 
     let mut secret_count = 0u64;
-    let entities: Vec<Value> = rows
-        .iter()
-        .map(|row| entity_json(row, include_secrets, &mut secret_count))
-        .collect();
+    let mut entities = Vec::with_capacity(rows.len());
+    for row in &rows {
+        entities.push(entity_json(
+            db,
+            cold,
+            row,
+            include_secrets,
+            &mut secret_count,
+        )?);
+    }
 
     let bundle = json!({
         "format": "anchor-vault-portable-json",
@@ -625,13 +772,15 @@ pub fn export_portable_archive(
         "entities": entities,
         "edges": edges,
     });
-    let bundle_bytes = serde_json::to_vec_pretty(&bundle)
-        .map_err(|err| format!("序列化便携 JSON 失败: {err}"))?;
-    let csv_bytes = build_csv(&entities)?;
+    let bundle_bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(&bundle)
+            .map_err(|err| format!("序列化便携 JSON 失败: {err}"))?,
+    );
+    let csv_bytes = Zeroizing::new(build_csv(&entities)?);
 
-    let bytes = match format {
-        PortableArchiveFormat::JsonBundle => bundle_bytes,
-        PortableArchiveFormat::CsvTable => csv_bytes,
+    let bytes = Zeroizing::new(match format {
+        PortableArchiveFormat::JsonBundle => bundle_bytes.to_vec(),
+        PortableArchiveFormat::CsvTable => csv_bytes.to_vec(),
         PortableArchiveFormat::ZipArchive => {
             let mut buffer = Vec::new();
             {
@@ -641,11 +790,11 @@ pub fn export_portable_archive(
                     .compression_method(CompressionMethod::Deflated);
                 zip.start_file("entities.json", options)
                     .map_err(|err| format!("创建 ZIP 实体 JSON 失败: {err}"))?;
-                zip.write_all(&bundle_bytes)
+                zip.write_all(bundle_bytes.as_slice())
                     .map_err(|err| format!("写入 ZIP 实体 JSON 失败: {err}"))?;
                 zip.start_file("entities.csv", options)
                     .map_err(|err| format!("创建 ZIP 实体 CSV 失败: {err}"))?;
-                zip.write_all(&csv_bytes)
+                zip.write_all(csv_bytes.as_slice())
                     .map_err(|err| format!("写入 ZIP 实体 CSV 失败: {err}"))?;
                 zip.start_file("edges.json", options)
                     .map_err(|err| format!("创建 ZIP 边 JSON 失败: {err}"))?;
@@ -660,16 +809,16 @@ pub fn export_portable_archive(
             }
             buffer
         }
-    };
+    });
 
-    atomic_write(output_path, &bytes)?;
+    atomic_write(output_path, bytes.as_slice())?;
     Ok(PortableExportOutcome {
         output_path: output_path.to_string_lossy().into_owned(),
         entity_count: rows.len() as u64,
         edge_count: edges.len() as u64,
         secret_fields_exported: secret_count,
         size_bytes: bytes.len() as u64,
-        sha256: crypto::hex_encode(&Sha256::digest(&bytes)),
+        sha256: crypto::hex_encode(&Sha256::digest(bytes.as_slice())),
     })
 }
 
@@ -971,4 +1120,392 @@ pub fn export_offline_capsule(
         allowed_fields_applied: allowed_fields_preview.to_vec(),
         under_300kb_budget: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_store(tag: &str) -> (TempDirGuard, SqlCipherDb, ColdStore) {
+        let seq = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "av_capsule_export_{tag}_{}_{seq}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[0x41u8; 32]).unwrap();
+        db.initialize().unwrap();
+        let cold = ColdStore::new(&dir, [0x42u8; 32]).unwrap();
+        (TempDirGuard(dir), db, cold)
+    }
+
+    fn insert_test_entity(
+        db: &SqlCipherDb,
+        id: &str,
+        entity_type: &str,
+        display_name: &str,
+        attributes_json: &str,
+    ) {
+        db.conn()
+            .execute(
+                "INSERT INTO entities \
+                 (id, entity_type, display_name, status, attributes_json, tags_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'normal', ?4, ?5, 1000, 1000);",
+                rusqlite::params![
+                    id,
+                    entity_type,
+                    display_name,
+                    attributes_json,
+                    serde_json::json!(["=tag1", "ok"]).to_string(),
+                ],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn portable_export_without_secrets_strips_refs_and_returns_zero() {
+        let (guard, db, cold) = setup_store("no_secrets");
+        let pwd = cold.put(b"p@ss-no-export", None).unwrap().blob_id;
+        let totp = cold.put(b"JBSWY3DPEHPK3PXP", None).unwrap().blob_id;
+        let pan = cold.put(b"4111111111111234", None).unwrap().blob_id;
+        let cvv = cold.put(b"999", None).unwrap().blob_id;
+
+        insert_test_entity(
+            &db,
+            "ent_acct",
+            "platform_account",
+            "GitHub",
+            &serde_json::json!({
+                "kind": "platform_account",
+                "platform_name": "GitHub",
+                "service_type": "dev_ops",
+                "handle": "alice",
+                "password_ref": {"kind": "password", "cold_blob_id": pwd},
+                "totp_secret_ref": {"kind": "totp_secret", "cold_blob_id": totp}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_card",
+            "card",
+            "Main Card",
+            &serde_json::json!({
+                "kind": "card",
+                "brand": "visa",
+                "last4": "1234",
+                "billing_address_id": "addr_1",
+                "pan_ref": {"kind": "pan", "cold_blob_id": pan},
+                "cvv_ref": {"kind": "cvv", "cold_blob_id": cvv}
+            })
+            .to_string(),
+        );
+
+        let json_out = guard.0.join("no_secrets.json");
+        let outcome = export_portable_archive(
+            &db,
+            &cold,
+            &json_out,
+            PortableArchiveFormat::JsonBundle,
+            false,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.entity_count, 2);
+        assert_eq!(
+            outcome.secret_fields_exported, 0,
+            "include_secrets=false 时 secret_fields_exported 必须为 0"
+        );
+        let text = fs::read_to_string(&json_out).unwrap();
+        assert!(!text.contains("password_ref"));
+        assert!(!text.contains("totp_secret_ref"));
+        assert!(!text.contains("pan_ref"));
+        assert!(!text.contains("cvv_ref"));
+        assert!(!text.contains("cold_blob_id"));
+        assert!(!text.contains("p@ss-no-export"));
+        assert!(!text.contains("4111111111111234"));
+    }
+
+    #[test]
+    fn portable_export_with_secrets_decrypts_all_entity_secrets_and_neutralizes_csv() {
+        let (guard, db, cold) = setup_store("with_secrets");
+        let pwd = cold.put(b"s3cr3t-pwd!", None).unwrap().blob_id;
+        let user = cold.put(b"proxy-user", None).unwrap().blob_id;
+        let uri = cold.put(b"socks5://proxy-user:s3cr3t@10.0.0.1:1080", None).unwrap().blob_id;
+        let pan = cold.put(b"4111111111119876", None).unwrap().blob_id;
+        let cvv = cold.put(b"321", None).unwrap().blob_id;
+        let totp = cold.put(b"GEZDGNBVGY3TQOJQ", None).unwrap().blob_id;
+        let codes = cold.put(b"code-1\ncode-2", None).unwrap().blob_id;
+        let ssh = cold.put(b"-----BEGIN OPENSSH PRIVATE KEY-----", None).unwrap().blob_id;
+        let ans = cold.put(b"blue-whale", None).unwrap().blob_id;
+
+        insert_test_entity(
+            &db,
+            "ent_acct",
+            "platform_account",
+            "=CMD()",
+            &serde_json::json!({
+                "kind": "platform_account",
+                "platform_name": "GitHub",
+                "service_type": "dev_ops",
+                "handle": "alice@example.com",
+                "password_ref": {"kind": "password", "cold_blob_id": pwd},
+                "totp_secret_ref": {"kind": "totp_secret", "cold_blob_id": totp},
+                "backup_codes_ref": {"kind": "backup_codes", "cold_blob_id": codes},
+                "security_questions": [
+                    {"question": "Pet?", "answer_ref": {"kind": "security_answer", "cold_blob_id": ans}}
+                ]
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_card",
+            "card",
+            "+SUM(1,2)",
+            &serde_json::json!({
+                "kind": "card",
+                "brand": "visa",
+                "last4": "9876",
+                "billing_address_id": "addr_1",
+                "pan_ref": {"kind": "pan", "cold_blob_id": pan},
+                "cvv_ref": {"kind": "cvv", "cold_blob_id": cvv}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_proxy",
+            "proxy_node",
+            "-1+1",
+            &serde_json::json!({
+                "kind": "proxy_node",
+                "name": "US Proxy",
+                "protocol": "socks5",
+                "username_ref": {"kind": "password", "cold_blob_id": user},
+                "full_uri_ref": {"kind": "password", "cold_blob_id": uri}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_ssh",
+            "ssh_key",
+            "@evil",
+            &serde_json::json!({
+                "kind": "ssh_key",
+                "algorithm": "ed25519",
+                "public_key": "ssh-ed25519 AAAA",
+                "fingerprint": "SHA256:xyz",
+                "private_key_ref": {"kind": "private_key", "cold_blob_id": ssh}
+            })
+            .to_string(),
+        );
+
+        let json_out = guard.0.join("with_secrets.json");
+        let json_res = export_portable_archive(
+            &db,
+            &cold,
+            &json_out,
+            PortableArchiveFormat::JsonBundle,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        assert_eq!(json_res.entity_count, 4);
+        assert_eq!(json_res.secret_fields_exported, 9);
+
+        let bundle: Value = serde_json::from_str(&fs::read_to_string(&json_out).unwrap()).unwrap();
+        let ents = bundle["entities"].as_array().unwrap();
+        let acct = ents.iter().find(|e| e["id"] == "ent_acct").unwrap();
+        assert_eq!(acct["attributes"]["password"], "s3cr3t-pwd!");
+        assert_eq!(acct["attributes"]["totp_secret"], "GEZDGNBVGY3TQOJQ");
+        assert_eq!(acct["attributes"]["backup_codes"], "code-1\ncode-2");
+        assert_eq!(acct["attributes"]["security_questions"][0]["answer"], "blue-whale");
+        assert!(acct["attributes"].get("password_ref").is_none());
+
+        let card = ents.iter().find(|e| e["id"] == "ent_card").unwrap();
+        assert_eq!(card["attributes"]["card_number"], "4111111111119876");
+        assert_eq!(card["attributes"]["cvv"], "321");
+        assert!(card["attributes"].get("pan_ref").is_none());
+
+        let proxy = ents.iter().find(|e| e["id"] == "ent_proxy").unwrap();
+        assert_eq!(proxy["attributes"]["username"], "proxy-user");
+        assert_eq!(
+            proxy["attributes"]["full_uri"],
+            "socks5://proxy-user:s3cr3t@10.0.0.1:1080"
+        );
+
+        let ssh_ent = ents.iter().find(|e| e["id"] == "ent_ssh").unwrap();
+        assert_eq!(
+            ssh_ent["attributes"]["ssh_private_key"],
+            "-----BEGIN OPENSSH PRIVATE KEY-----"
+        );
+        assert!(ssh_ent["attributes"].get("private_key_ref").is_none());
+
+        let csv_out = guard.0.join("with_secrets.csv");
+        let csv_res = export_portable_archive(
+            &db,
+            &cold,
+            &csv_out,
+            PortableArchiveFormat::CsvTable,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(csv_res.secret_fields_exported, 9);
+        let csv_text = fs::read_to_string(&csv_out).unwrap();
+        assert!(csv_text.contains("'=CMD()"));
+        assert!(csv_text.contains("'+SUM(1,2)"));
+        assert!(csv_text.contains("'-1+1"));
+        assert!(csv_text.contains("'@evil"));
+        assert!(csv_text.contains("'=tag1|ok"));
+        assert!(csv_text.contains("s3cr3t-pwd!"));
+        assert!(csv_text.contains("4111111111119876"));
+
+        let zip_out = guard.0.join("with_secrets.zip");
+        let zip_res = export_portable_archive(
+            &db,
+            &cold,
+            &zip_out,
+            PortableArchiveFormat::ZipArchive,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(zip_res.secret_fields_exported, 9);
+        assert!(zip_res.size_bytes > 0);
+    }
+
+    #[test]
+    fn portable_export_rejects_mail_body_and_otp_cold_blobs() {
+        let (guard, db, cold) = setup_store("reject_mail_otp");
+        let mail_body = cold.put(b"Secret mail body content", None).unwrap().blob_id;
+        let otp_blob = cold
+            .put_salted_otp("msg_otp_1", "654321")
+            .unwrap()
+            .0
+            .blob_id;
+
+        insert_test_entity(
+            &db,
+            "ent_mail_box",
+            "email",
+            "Mailbox",
+            "{\"kind\":\"email\",\"address\":\"m@example.com\"}",
+        );
+        db.conn()
+            .execute(
+                "INSERT INTO mail_messages \
+                 (id, mailbox_entity_id, remote_uid, subject, received_at, event_class, \
+                  verification_code_ref_json, body_text_ref_json, link_status, created_at) \
+                 VALUES ('msg_otp_1', 'ent_mail_box', 'uid-1', 'OTP', 1, 'verification_code', ?1, ?2, 'linked', 1);",
+                rusqlite::params![
+                    serde_json::json!({"kind": "verification_code", "cold_blob_id": otp_blob}).to_string(),
+                    serde_json::json!({"cold_blob_id": mail_body}).to_string(),
+                ],
+            )
+            .unwrap();
+
+        // 正常实体与邮件表并存时导出不受阻
+        let ok_out = guard.0.join("ok.json");
+        let ok_res = export_portable_archive(
+            &db,
+            &cold,
+            &ok_out,
+            PortableArchiveFormat::JsonBundle,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(ok_res.secret_fields_exported, 0);
+        let ok_text = fs::read_to_string(&ok_out).unwrap();
+        assert!(!ok_text.contains("Secret mail body content"));
+        assert!(!ok_text.contains("654321"));
+
+        // 若实体非法挂接只读邮件正文冷块，导出必须硬拒且不落盘
+        insert_test_entity(
+            &db,
+            "ent_sneaky_body",
+            "platform_account",
+            "Sneaky",
+            &serde_json::json!({
+                "kind": "platform_account",
+                "platform_name": "Evil",
+                "service_type": "dev_ops",
+                "password_ref": {"kind": "password", "cold_blob_id": mail_body}
+            })
+            .to_string(),
+        );
+        let blocked_out = guard.0.join("blocked.json");
+        let err = export_portable_archive(
+            &db,
+            &cold,
+            &blocked_out,
+            PortableArchiveFormat::JsonBundle,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("禁止导出"));
+        assert!(!blocked_out.exists());
+
+        // 若实体非法挂接加盐 OTP 冷块，同样必须硬拒且不落盘
+        db.conn()
+            .execute(
+                "UPDATE entities SET attributes_json = ?1 WHERE id = 'ent_sneaky_body';",
+                rusqlite::params![serde_json::json!({
+                    "kind": "platform_account",
+                    "platform_name": "Evil",
+                    "service_type": "dev_ops",
+                    "password_ref": {"kind": "password", "cold_blob_id": otp_blob}
+                })
+                .to_string()],
+            )
+            .unwrap();
+        let err_otp = export_portable_archive(
+            &db,
+            &cold,
+            &blocked_out,
+            PortableArchiveFormat::JsonBundle,
+            true,
+            true,
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap_err();
+        assert!(err_otp.contains("禁止导出"));
+        assert!(!blocked_out.exists());
+    }
 }

@@ -5,7 +5,7 @@
      本文件是纯视觉/交互壳，主密码与恢复短语仅存在于组件内存，不写盘、不联网。
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
   import {
     bootstrap,
@@ -50,12 +50,67 @@
   let master = $state("");
   let confirm = $state("");
   let revealMaster = $state(false);
-  // Phase 1 暂无恢复短语：遗忘主口令将永久无法找回数据（强制勾选，forge 时 confirm_weak_ack 恒为 false）。
+  // CH-14：下一步将一次性展示 24 词 BIP-39 恢复短语并强制抄写备份；同时遗忘主口令与 24 词将永久锁定数据（forge 时 confirm_weak_ack 恒为 false）。
   let lossAck = $state(false);
   let forging = $state(false);
   let forgeError = $state<string | null>(null);
   let strengthReport = $state<CheckPassphraseStrengthResponse | null>(null);
   let strengthSeq = 0;
+  // ── 03 24 词一次性展示与抽检（Phase 3A · CH-14） ──
+  let forgedWords = $state<string[]>([]);
+  let quizPositions = $state<number[]>([]);
+  let quizAnswers = $state<string[]>(["", "", ""]);
+  let cooldownSecs = $state(0);
+  let showWords = $state(true);
+  let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+
+  function clearStep3Cooldown(): void {
+    if (cooldownTimer) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
+  }
+
+  function startStep3Cooldown(): void {
+    clearStep3Cooldown();
+    cooldownSecs = 10;
+    cooldownTimer = setInterval(() => {
+      if (cooldownSecs > 0) cooldownSecs -= 1;
+      if (cooldownSecs <= 0) {
+        cooldownSecs = 0;
+        clearStep3Cooldown();
+      }
+    }, 1000);
+  }
+
+  function pickQuizPositions(): void {
+    const picked = new Set<number>();
+    while (picked.size < 3) {
+      picked.add(Math.floor(Math.random() * 24) + 1);
+    }
+    quizPositions = [...picked].sort((a, b) => a - b);
+    quizAnswers = ["", "", ""];
+  }
+
+  function wipeStep3Secrets(): void {
+    forgedWords = [];
+    quizAnswers = ["", "", ""];
+    quizPositions = [];
+    showWords = true;
+  }
+
+  function wipeAllSecrets(): void {
+    master = "";
+    confirm = "";
+    strengthReport = null;
+    wipeStep3Secrets();
+    lossAck = false;
+  }
+
+  onDestroy(() => {
+    clearStep3Cooldown();
+    wipeAllSecrets();
+  });
 
   // Tauri 内实时走后端强度评估（含序列护栏防乱序）；纯预览回退本地启发式。
   $effect(() => {
@@ -108,9 +163,22 @@
       !forging,
   );
 
-  // ── 03 恢复短语（P1A-FE-WIRE：Phase 3 前无独立恢复路径，诚实说明 + 显式确认） ──
+  // ── 03 24 词强制验证（Phase 3A · CH-14） ──
   let recoveryAck = $state(false);
-  const recoveryReady = $derived(recoveryAck);
+  const hasRealWords = $derived(forgedWords.length === 24);
+  const quizAllMatch = $derived.by(() => {
+    if (forgedWords.length !== 24 || quizPositions.length !== 3) return false;
+    for (let i = 0; i < 3; i++) {
+      const pos = quizPositions[i];
+      const expected = (forgedWords[pos - 1] ?? "").trim().toLowerCase();
+      const got = (quizAnswers[i] ?? "").trim().toLowerCase();
+      if (!got || got !== expected) return false;
+    }
+    return true;
+  });
+  const recoveryReady = $derived(
+    hasRealWords ? cooldownSecs === 0 && quizAllMatch : recoveryAck,
+  );
 
   // ── 04 信任证明 ────────────────────────────────────────────
   let trustAck = $state(false);
@@ -125,6 +193,20 @@
   $effect(() => {
     if (step === 4 && hasTauriRuntime()) {
       void refreshSecurityStatus().catch(() => {});
+    }
+  });
+
+  // 进入 Step 3 且持有真实 24 词时启动 10s 不可跳过倒计时；离开 Step 3 即清理。
+  $effect(() => {
+    if (step === 3 && forgedWords.length === 24) {
+      if (cooldownSecs <= 0 && !cooldownTimer) {
+        startStep3Cooldown();
+      }
+    } else if (step !== 3) {
+      clearStep3Cooldown();
+      if (step < 3) {
+        cooldownSecs = 0;
+      }
     }
   });
 
@@ -184,12 +266,18 @@
       forgeError = null;
       const passphrase = master;
       try {
-        await forgeMasterKey({
+        const res = await forgeMasterKey({
           passphrase,
           confirm_weak_ack: false,
           strength_check: strengthReport?.report,
           migrate_dev_vault: isDevMigration,
         });
+        forgedWords = [...(res.recovery_phrase_words ?? [])];
+        if (forgedWords.length === 24) {
+          pickQuizPositions();
+          showWords = true;
+          recoveryAck = false;
+        }
         master = "";
         confirm = "";
         strengthReport = null;
@@ -197,6 +285,7 @@
         await probeEnvelope().catch(() => null);
         await refreshSecurityStatus().catch(() => null);
         step += 1;
+        if (forgedWords.length === 24) startStep3Cooldown();
       } catch (raw) {
         const err = raw as { message?: string };
         forgeError = err.message ?? (appState.lang === "zh" ? "铸造失败" : "Forge failed");
@@ -205,7 +294,16 @@
       }
       return;
     }
-    if (step === 3 && !recoveryReady) return;
+    if (step === 3) {
+      if (!recoveryReady) return;
+      if (forgedWords.length === 24) {
+        clearStep3Cooldown();
+        cooldownSecs = 0;
+        wipeStep3Secrets();
+      }
+      step += 1;
+      return;
+    }
     if (step === 5) {
       await finish();
       return;
@@ -214,6 +312,10 @@
   }
 
   function back() {
+    if (step === 3) {
+      clearStep3Cooldown();
+      cooldownSecs = 0;
+    }
     if (step > 1) step -= 1;
   }
 
@@ -243,6 +345,11 @@
       await refreshSecurityStatus().catch(() => null);
       appState.locked = false;
     }
+    clearStep3Cooldown();
+    cooldownSecs = 0;
+    wipeAllSecrets();
+    recoveryAck = false;
+    trustAck = false;
     appState.coldStartOpen = false;
     appState.page = "overview";
     showToast(t("cold_done"));
@@ -260,6 +367,11 @@
   }
 
   function closePreview() {
+    clearStep3Cooldown();
+    cooldownSecs = 0;
+    wipeAllSecrets();
+    recoveryAck = false;
+    trustAck = false;
     appState.coldStartOpen = false;
     showToast(t("cold_preview_exit"));
   }
@@ -433,7 +545,7 @@
 
           <label class="weak-ack">
             <input type="checkbox" bind:checked={lossAck} />
-            <span style="font-size:11.5px;line-height:1.45;">{appState.lang === "zh" ? "Phase 1 暂未启用恢复短语，遗忘主口令将永久无法找回数据" : "Recovery phrase is not enabled in Phase 1; forgetting the master passphrase will permanently lock your data"}</span>
+            <span style="font-size:11.5px;line-height:1.45;">{appState.lang === "zh" ? "下一步将一次性展示 24 词 BIP-39 恢复短语，请离线抄写备份；同时遗忘主口令与 24 词将永久锁定数据" : "The next step shows your 24-word BIP-39 recovery phrase once — back it up offline; losing both passphrase and 24 words locks data permanently"}</span>
           </label>
 
           {#if forgeError}
@@ -449,18 +561,72 @@
         {:else if step === 3}
           <div class="cs-eyebrow f-mono">03 · {t("cold_step3")}</div>
           <h1>{t("cold_recovery_title")}</h1>
-          <p class="cs-lead">{appState.lang === "zh" ? "BIP-39 恢复槽已预留于 vault.envelope，将在 Phase 3 开启；当前无独立恢复路径。" : "BIP-39 recovery slot is reserved in vault.envelope and will open in Phase 3; currently no standalone recovery path."}</p>
-          <div class="countdown-card ready">
-            <div class="countdown-head">
-              <span class="f-mono">PHASE 3 · VAULT.ENVELOPE</span>
-              <b>{appState.lang === "zh" ? "恢复槽已预留" : "Recovery slot reserved"}</b>
+          {#if hasRealWords}
+            <p class="cs-lead">{appState.lang === "zh" ? "已生成 24 词 BIP-39 恢复短语，仅本步一次性内存展示，不落盘。请离线抄写后完成抽检验证。" : "Your 24-word BIP-39 phrase is shown once in memory only and never written to disk. Copy it offline, then pass the spot check."}</p>
+            <div class="cs-mem-note f-mono">
+              <span class="dot-warn"></span>
+              {appState.lang === "zh" ? "仅本步一次性内存展示，不落盘 · 遮挡肩窥可切换隐藏" : "One-time memory-only display · never written to disk · toggle to hide from shoulder-surfing"}
             </div>
-            <p>{appState.lang === "zh" ? "当前版本 0 假词生成、不展示任何伪造助记词、不做伪验证；vault.envelope 已预留 recovery_slots 结构待 Phase 3 启用。请勾选确认后继续。" : "This build generates 0 fake words and performs no mock verification; recovery_slots are reserved in vault.envelope for Phase 3. Check to continue."}</p>
-            <label class="st-lab-row" style="cursor:pointer;">
-              <input type="checkbox" checked={recoveryAck} onchange={(e) => { recoveryAck = (e.target as HTMLInputElement).checked; }} />
-              <span>{appState.lang === "zh" ? "我已知晓：BIP-39 恢复槽将在 Phase 3 开启，当前无独立恢复路径" : "I understand: BIP-39 recovery opens in Phase 3; no standalone recovery path yet"}</span>
-            </label>
-          </div>
+            <div class="cs-actions-row">
+              <button class="btn btn-xs" onclick={() => { showWords = !showWords; }}>
+                {showWords ? (appState.lang === "zh" ? "隐藏助记词" : "Hide words") : (appState.lang === "zh" ? "显示助记词" : "Show words")}
+              </button>
+              <span class="cs-countdown f-mono" role="status">
+                {appState.lang === "zh" ? `抄写倒计时 ${cooldownSecs}s` : `Copy countdown ${cooldownSecs}s`}
+              </span>
+            </div>
+            <div class="cs-word-grid" aria-label={appState.lang === "zh" ? "24 词恢复短语" : "24-word recovery phrase"}>
+              {#each forgedWords as w, i (i)}
+                <div class="cs-word-cell f-mono">
+                  <span class="cs-word-no">{String(i + 1).padStart(2, "0")}</span>
+                  <span class="cs-word-val">{showWords ? w : "••••••"}</span>
+                </div>
+              {/each}
+            </div>
+            <div class="cs-quiz">
+              <div class="cs-quiz-title f-mono">
+                {appState.lang === "zh" ? "抽检验证：输入以下位置的单词（不区分大小写）" : "Spot check: type the words at these positions (case-insensitive)"}
+              </div>
+              {#each quizPositions as pos, qi (pos)}
+                <label class="cs-quiz-row">
+                  <span class="f-mono">#{pos}</span>
+                  <input
+                    class="cs-input f-mono"
+                    type="text"
+                    bind:value={quizAnswers[qi]}
+                    placeholder={appState.lang === "zh" ? `第 ${pos} 个词` : `Word #${pos}`}
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck={false}
+                  />
+                </label>
+              {/each}
+              {#if cooldownSecs > 0}
+                <div class="cs-security-note f-mono" role="status">
+                  <span class="dot-warn"></span>
+                  {appState.lang === "zh" ? `请先完成抄写，剩余 ${cooldownSecs}s 后可验证继续` : `Finish copying first · continue after ${cooldownSecs}s`}
+                </div>
+              {:else if !quizAllMatch}
+                <div class="cs-security-note f-mono" role="status">
+                  <span class="dot-warn"></span>
+                  {appState.lang === "zh" ? "请输入 3 个抽检词的正确拼写后继续" : "Type the 3 checked words exactly to continue"}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <p class="cs-lead">{appState.lang === "zh" ? "当前为预览或已铸造重放：无新的 24 词需备份，确认后可继续。" : "Preview or already-forged replay: no new 24 words to back up · confirm to continue."}</p>
+            <div class="countdown-card ready">
+              <div class="countdown-head">
+                <span class="f-mono">PREVIEW · VAULT.ENVELOPE</span>
+                <b>{appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</b>
+              </div>
+              <p>{appState.lang === "zh" ? "预览或已铸造重放不展示真实助记词，不做伪验证；桌面端真实铸造将一次性展示 24 词并强制 10 秒抄写与 3 词抽检。" : "Preview or replay shows no real words and performs no mock check; a real desktop forge shows 24 words once with a 10s copy window and 3-word spot check."}</p>
+              <label class="st-lab-row" style="cursor:pointer;">
+                <input type="checkbox" checked={recoveryAck} onchange={(e) => { recoveryAck = (e.target as HTMLInputElement).checked; }} />
+                <span>{appState.lang === "zh" ? "我已知晓：预览不持久化；已铸造重放无需重复备份" : "I understand: preview is non-persistent; replay needs no re-backup"}</span>
+              </label>
+            </div>
+          {/if}
 
         {:else if step === 4}
           <div class="cs-eyebrow f-mono">04 · {t("cold_step4")}</div>
@@ -634,11 +800,11 @@
   }
   .cs-brand { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--t-1); letter-spacing: 0.06em; }
   .cs-badge {
-    font-size: 8px; color: var(--gold); border: 1px solid var(--l-g);
+    font-size: 11.5px; color: var(--gold); border: 1px solid var(--l-g);
     padding: 1px 5px; border-radius: 2px; letter-spacing: 0.08em; margin-left: 5px;
   }
   .cs-head-right { display: flex; align-items: center; gap: 12px; }
-  .cs-stepcount { font-size: 9.5px; color: var(--t-4); letter-spacing: 0.08em; }
+  .cs-stepcount { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; }
 
   .cs-migrate {
     display: flex; align-items: center; gap: 8px;
@@ -660,14 +826,14 @@
   .cs-stepitem { display: flex; gap: 10px; padding: 9px 0; opacity: 0.55; border-left: 1px solid transparent; padding-left: 9px; }
   .cs-stepitem.on { opacity: 1; border-left-color: var(--gold); }
   .cs-stepitem.done { opacity: 0.78; }
-  .cs-stepno { font-size: 10px; color: var(--t-4); width: 18px; flex-shrink: 0; padding-top: 1px; }
+  .cs-stepno { font-size: 11.5px; color: var(--t-4); width: 18px; flex-shrink: 0; padding-top: 1px; }
   .cs-stepitem.on .cs-stepno { color: var(--gold); }
   .cs-steptext { display: flex; flex-direction: column; gap: 1px; }
   .cs-steptext b { font-size: 12.5px; font-weight: 600; color: var(--t-2); }
   .cs-stepitem.on .cs-steptext b { color: var(--t-1); }
-  .cs-steptext small { font-size: 10px; color: var(--t-4); }
+  .cs-steptext small { font-size: 11.5px; color: var(--t-4); }
   .cs-rail-note {
-    margin-top: auto; font-size: 8.5px; color: var(--t-4);
+    margin-top: auto; font-size: 11.5px; color: var(--t-4);
     display: flex; align-items: center; gap: 5px; padding-top: 18px; border-top: 1px solid var(--l-1);
   }
 
@@ -678,7 +844,7 @@
     gap: 42px; align-items: start;
   }
   .cs-content { min-width: 0; }
-  .cs-eyebrow { font-size: 9px; letter-spacing: 0.16em; color: var(--gold); margin-bottom: 8px; }
+  .cs-eyebrow { font-size: 11.5px; letter-spacing: 0.16em; color: var(--gold); margin-bottom: 8px; }
   .cs-panel h1 { font-size: 24px; line-height: 1.25; font-weight: 600; color: var(--t-1); letter-spacing: 0.01em; }
   .cs-panel h2 { font-size: 14px; font-weight: 600; color: var(--t-1); margin: 22px 0 4px; }
   .cs-lead { font-size: 12px; line-height: 1.65; color: var(--t-3); max-width: 620px; margin-top: 7px; }
@@ -696,7 +862,7 @@
   .theme-swatch { width: 100%; height: 66px; display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--l-1); }
   .theme-swatch i { display: block; }
   .theme-card b { font-size: 12.5px; color: var(--t-1); font-weight: 600; }
-  .theme-card small { font-size: 8.5px; color: var(--t-4); }
+  .theme-card small { font-size: 11.5px; color: var(--t-4); }
   .lang-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; max-width: 620px; }
   .lang-card {
     display: flex; flex-direction: column; gap: 3px; padding: 9px 11px;
@@ -705,11 +871,11 @@
   }
   .lang-card.on { border-color: var(--gold); background: var(--act); }
   .lang-card b { font-size: 12px; color: var(--t-1); font-weight: 600; }
-  .lang-card small { font-size: 9.5px; color: var(--t-4); }
+  .lang-card small { font-size: 11.5px; color: var(--t-4); }
 
   /* 02 */
   .cs-field { display: flex; flex-direction: column; gap: 4px; margin-top: 14px; max-width: 520px; }
-  .cs-field-label { font-size: 10.5px; color: var(--t-3); }
+  .cs-field-label { font-size: 11.5px; color: var(--t-3); }
   .cs-input-wrap { display: flex; align-items: center; border: 1px solid var(--l-2); background: var(--bg-in); }
   .cs-input-wrap:focus-within { border-color: var(--gold); }
   .cs-input {
@@ -718,14 +884,14 @@
   }
   .cs-eye {
     border: none; background: transparent; color: var(--t-4);
-    font-family: var(--font-serif); font-size: 10.5px; padding: 0 8px; cursor: pointer;
+    font-family: var(--font-serif); font-size: 11.5px; padding: 0 8px; cursor: pointer;
   }
   .cs-eye:hover { color: var(--gold); }
   .cs-error { font-size: 11.5px; color: var(--err); margin-top: 5px; }
 
   .entropy-box { margin-top: 16px; max-width: 520px; border: 1px solid var(--l-1); background: var(--bg-1); padding: 9px 11px; }
-  .entropy-head { display: flex; align-items: center; justify-content: space-between; font-size: 9px; color: var(--t-4); letter-spacing: 0.08em; }
-  .entropy-head b { font-size: 10.5px; font-weight: 600; letter-spacing: 0.03em; }
+  .entropy-head { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; }
+  .entropy-head b { font-size: 11.5px; font-weight: 600; letter-spacing: 0.03em; }
   .entropy-head b.weak { color: var(--err); }
   .entropy-head b.medium { color: var(--warn); }
   .entropy-head b.strong, .entropy-head b.very { color: var(--ok); }
@@ -735,21 +901,32 @@
   .ebar.filled.medium { background: var(--warn); }
   .ebar.filled.strong, .ebar.filled.very { background: var(--ok); }
   .entropy-rules { display: flex; flex-direction: column; gap: 3px; }
-  .entropy-rules span { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--t-4); }
+  .entropy-rules span { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--t-4); }
   .entropy-rules span i { width: 4px; height: 4px; border: 1px solid var(--t-4); display: inline-block; transform: rotate(45deg); }
   .entropy-rules span.pass { color: var(--t-2); }
   .entropy-rules span.pass i { background: var(--ok); border-color: var(--ok); }
-  .weak-ack { display: flex; align-items: flex-start; gap: 7px; margin-top: 12px; max-width: 560px; font-size: 10.5px; color: var(--warn); line-height: 1.5; }
+  .weak-ack { display: flex; align-items: flex-start; gap: 7px; margin-top: 12px; max-width: 560px; font-size: 11.5px; color: var(--warn); line-height: 1.5; }
   .weak-ack input { margin-top: 2px; accent-color: var(--gold); }
-  .cs-security-note { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 9px; color: var(--t-4); }
+  .cs-security-note { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11.5px; color: var(--t-4); }
 
   /* 03 · Phase 3 honest notice reuses .countdown-card below */
   .countdown-card { margin-top: 13px; max-width: 640px; border: 1px solid var(--warn); background: var(--bg-1); padding: 9px 11px; }
   .countdown-card.ready { border-color: var(--ok); }
   .countdown-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-  .countdown-head span { font-size: 8.5px; color: var(--warn); letter-spacing: 0.08em; }
+  .countdown-head span { font-size: 11.5px; color: var(--warn); letter-spacing: 0.08em; }
   .countdown-head b { font-size: 11.5px; color: var(--t-1); font-weight: 600; }
-  .countdown-card p { font-size: 10px; line-height: 1.5; color: var(--t-3); margin: 4px 0 6px; }
+  .countdown-card p { font-size: 11.5px; line-height: 1.5; color: var(--t-3); margin: 4px 0 6px; }
+  .cs-mem-note { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 11.5px; color: var(--t-3); line-height: 1.45; }
+  .cs-actions-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .cs-countdown { font-size: 11.5px; color: var(--warn); line-height: 1.45; }
+  .cs-word-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 10px; max-width: 640px; }
+  .cs-word-cell { display: flex; align-items: center; gap: 6px; border: 1px solid var(--l-1); background: var(--bg-1); padding: 6px 8px; min-height: 32px; }
+  .cs-word-no { font-size: 11.5px; color: var(--t-4); }
+  .cs-word-val { font-size: 12px; color: var(--t-1); }
+  .cs-quiz { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; max-width: 640px; }
+  .cs-quiz-title { font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
+  .cs-quiz-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); min-height: 32px; }
+  .cs-quiz-row .cs-input { flex: 1; border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
 
   /* 04 */
   .trust-hero {
@@ -759,15 +936,15 @@
   .trust-zero { font-size: 46px; line-height: 1; color: var(--ok); letter-spacing: -0.04em; }
   .trust-zero-copy { display: flex; flex-direction: column; gap: 2px; }
   .trust-zero-copy b { font-size: 12px; color: var(--t-1); font-weight: 600; }
-  .trust-zero-copy span { font-size: 8.5px; color: var(--t-4); letter-spacing: 0.06em; }
+  .trust-zero-copy span { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.06em; }
   .trust-rows { margin-top: 10px; max-width: 620px; border-top: 1px solid var(--l-1); }
-  .trust-row { display: flex; align-items: center; gap: 7px; min-height: 28px; border-bottom: 1px solid var(--l-1); font-size: 11px; color: var(--t-2); }
-  .trust-row b { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--t-4); max-width: 64%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .trust-row { display: flex; align-items: center; gap: 7px; min-height: 28px; border-bottom: 1px solid var(--l-1); font-size: 11.5px; color: var(--t-2); }
+  .trust-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-4); max-width: 64%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .airgap-sample { margin-top: 14px; max-width: 620px; }
-  .ag-sample-label { font-size: 8.5px; color: var(--t-4); letter-spacing: 0.08em; margin-bottom: 4px; }
+  .ag-sample-label { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; margin-bottom: 4px; }
   .ag-sample {
     height: 24px; display: flex; align-items: center; gap: 8px; padding: 0 9px;
-    border: 1px solid var(--l-g); background: var(--bg-0); font-size: 9px; color: var(--t-4);
+    border: 1px solid var(--l-g); background: var(--bg-0); font-size: 11.5px; color: var(--t-4);
   }
   .ag-sample .ag-shield { color: var(--ok); display: inline-flex; }
   .ag-sample span:nth-child(2) { color: var(--gold); }
@@ -783,19 +960,19 @@
   }
   .fc-top { display: flex; align-items: center; justify-content: space-between; }
   .fc-brand { font-size: 15px; font-weight: 600; letter-spacing: 0.16em; color: var(--t-1); }
-  .fc-kind { font-size: 7.5px; color: var(--t-4); letter-spacing: 0.1em; }
+  .fc-kind { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.1em; }
   .fc-chip { width: 30px; height: 23px; margin-top: 16px; border: 1px solid var(--pocket-stitch); border-radius: 3px; }
   .fc-number { font-size: 15px; color: var(--t-1); letter-spacing: 0.1em; margin-top: 15px; }
-  .fc-bottom { display: flex; align-items: center; justify-content: space-between; margin-top: auto; font-size: 8.5px; color: var(--t-3); }
+  .fc-bottom { display: flex; align-items: center; justify-content: space-between; margin-top: auto; font-size: 11.5px; color: var(--t-3); }
   .fc-watermark {
-    position: absolute; left: 16px; bottom: 30px; font-size: 8px;
+    position: absolute; left: 16px; bottom: 30px; font-size: 11.5px;
     color: var(--warn); border: 1px solid var(--warn); padding: 1px 4px;
     letter-spacing: 0.05em; opacity: 0.85;
   }
   .fc-side { display: flex; flex-direction: column; min-width: 210px; border-top: 1px solid var(--l-1); }
   .fc-side-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 6px 0; border-bottom: 1px solid var(--l-1); }
-  .fc-side-row span { font-family: var(--font-mono); font-size: 8.5px; color: var(--t-4); letter-spacing: 0.06em; }
-  .fc-side-row b { font-size: 10.5px; font-weight: 400; color: var(--t-2); }
+  .fc-side-row span { font-family: var(--font-mono); font-size: 11.5px; color: var(--t-4); letter-spacing: 0.06em; }
+  .fc-side-row b { font-size: 11.5px; font-weight: 400; color: var(--t-2); }
   .fc-side-row b.ok { color: var(--ok); }
   .first-actions { display: flex; align-items: center; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
 
@@ -810,8 +987,8 @@
   .cs-foot-actions { display: flex; align-items: center; gap: 8px; }
   .cs-next { min-width: 82px; justify-content: center; }
   .cs-next:disabled {
-    opacity: 0.55; cursor: default;
-    background: var(--bg-2); border-color: var(--l-2); color: var(--t-4);
+    cursor: default;
+    background: var(--bg-2); border-color: var(--l-1); color: var(--t-4);
   }
 
   /* ---- 右侧本机信任账本 ---- */
@@ -824,24 +1001,24 @@
   .lg-head {
     display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
     padding-bottom: 6px; border-bottom: 1px solid var(--l-1);
-    font-size: 8px; color: var(--gold); letter-spacing: 0.12em;
+    font-size: 11.5px; color: var(--gold); letter-spacing: 0.12em;
   }
-  .lg-head b { font-size: 8px; font-weight: 400; color: var(--t-4); }
+  .lg-head b { font-size: 11.5px; font-weight: 400; color: var(--t-4); }
   .cs-ledger h3 { font-size: 12.5px; font-weight: 600; color: var(--t-1); margin-top: 13px; }
-  .cs-ledger p { font-size: 10px; line-height: 1.6; color: var(--t-4); margin-top: 5px; }
+  .cs-ledger p { font-size: 11.5px; line-height: 1.6; color: var(--t-4); margin-top: 5px; }
 
   .lg-rows { margin-top: 11px; border-top: 1px solid var(--l-1); }
   .lg-rows > div {
     display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
     min-height: 24px; padding: 4px 0; border-bottom: 1px solid var(--l-1);
-    font-size: 8.5px;
+    font-size: 11.5px;
   }
   .lg-rows span { color: var(--t-4); letter-spacing: 0.05em; }
   .lg-rows b { font-weight: 400; color: var(--t-2); text-align: right; }
   .lg-rows b.ok { color: var(--ok); }
 
   .lg-scale { margin-top: 11px; display: flex; flex-direction: column; gap: 5px; }
-  .lgs { display: flex; align-items: center; gap: 7px; font-size: 9.5px; color: var(--t-3); }
+  .lgs { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--t-3); }
   .lgs i { width: 4px; height: 4px; display: inline-block; flex-shrink: 0; }
   .lgs.weak i { background: var(--err); }
   .lgs.medium i { background: var(--warn); }
@@ -850,7 +1027,7 @@
 
   .lg-list { margin-top: 11px; display: flex; flex-direction: column; gap: 5px; }
   .lg-list > div {
-    display: flex; gap: 7px; font-size: 8.5px; color: var(--t-3); line-height: 1.5;
+    display: flex; gap: 7px; font-size: 11.5px; color: var(--t-3); line-height: 1.5;
     padding-bottom: 4px; border-bottom: 1px solid var(--l-1);
   }
   .lg-list span { color: var(--gold); flex-shrink: 0; }
@@ -858,7 +1035,7 @@
   .lg-foot {
     margin-top: auto; padding-top: 18px; border-top: 1px solid var(--l-1);
     display: flex; align-items: center; gap: 5px;
-    font-size: 8px; color: var(--t-4); letter-spacing: 0.04em;
+    font-size: 11.5px; color: var(--t-4); letter-spacing: 0.04em;
   }
 
   @media (max-width: 1180px) {

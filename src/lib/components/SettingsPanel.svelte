@@ -8,7 +8,12 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     addScanWhitelistRoot,
     backfillPasswordHmac,
     checkPassphraseStrength,
+    createSnapshot,
     executeShred,
+    exportAvBackup,
+    exportOfflineCapsule,
+    exportPortableArchive,
+    getEnvelopeInfo,
     getSecurityPrefs,
     hasTauriRuntime,
     listMailChannels,
@@ -16,11 +21,17 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     listProxyNodeDetails,
     listScanWhitelistRoots,
     listShredReceipts,
+    listSnapshots,
     lockVault as lockVaultIpc,
+    prepareRotationChallenge,
     refreshSecurityStatus,
     removeScanWhitelistRoot,
     reset as resetVaultStore,
+    restoreAvBackup,
+    rollbackSnapshot,
+    rotateMasterKey,
     rotatePassphrase,
+    runColdGc,
     scanWhitelist,
     setMailPolicy,
     setProxyEgressPolicy,
@@ -30,12 +41,13 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     upsertPasswordPattern,
     vaultStore,
   } from "../stores/vaultStore.svelte";
-  import type { CheckPassphraseStrengthResponse, Entity, PasswordPatternSummary, SecurityPrefs, UpsertMailChannelRequest } from "../types";
+  import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
   import { t } from "../i18n";
   import { untrack } from "svelte";
 
   function close() {
     clearRotationInputs();
+    clearPhase3ASecrets();
     closeDrawer(true);
   }
 
@@ -79,6 +91,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
 
   function lockVault() {
     clearRotationInputs();
+    clearPhase3ASecrets();
     if (hasTauriRuntime()) {
       void lockVaultIpc().catch(() => {});
     }
@@ -107,14 +120,20 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         void refreshProxyEgressList().catch(() => {});
         void refreshLocalData().catch(() => {});
       }
+      void getEnvelopeInfo().catch(() => null);
+      void listSnapshots().catch(() => null);
       void loadPatterns();
     });
   });
 
-  // 锁屏或关闭抽屉时立即擦除轮换输入框，防止口令残留。
+  // 锁屏或关闭抽屉时立即擦除轮换与灾备输入框，防止口令残留。
   $effect(() => {
     if (appState.locked || navigationStore.activeDrawer !== "settings") {
       clearRotationInputs();
+      clearPhase3ASecrets();
+      rollbackTargetId = null;
+      rollbackConfirm = false;
+      avResConfirm = false;
       rotationOpen = false;
     }
   });
@@ -210,25 +229,45 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     }
   }
 
-  // ── 修改主口令（内联折叠表单） ──
+  // ── Phase 3A · 两阶段防变砖主口令轮换（vault_prepare_rotation_challenge → vault_rotate_master_key） ──
   let rotationOpen = $state(false);
-  let curPass = $state("");
-  let newPass = $state("");
-  let confirmNew = $state("");
-  let rotating = $state(false);
+  let rotCur = $state("");
+  let rotNew = $state("");
+  let rotConfirm = $state("");
+  let rotPreSnapshot = $state(true);
+  let rotBusy = $state(false);
+  let rotPreparing = $state(false);
   let rotationError = $state<string | null>(null);
   let rotationReport = $state<CheckPassphraseStrengthResponse | null>(null);
   let rotationSeq = 0;
+  let rotAnswers = $state<string[]>(["", "", ""]);
+  let rotCooldownSecs = $state(0);
+  let rotCooldownTimer: ReturnType<typeof setInterval> | null = null;
+  let rotLastPreSnapshotId = $state<string | null>(null);
+
+  function clearRotCooldown(): void {
+    if (rotCooldownTimer) {
+      clearInterval(rotCooldownTimer);
+      rotCooldownTimer = null;
+    }
+  }
 
   function clearRotationInputs(): void {
-    curPass = "";
-    newPass = "";
-    confirmNew = "";
+    rotCur = "";
+    rotNew = "";
+    rotConfirm = "";
+    rotAnswers = ["", "", ""];
+    rotPreSnapshot = true;
+    rotLastPreSnapshotId = null;
     rotationError = null;
+    rotationReport = null;
+    rotCooldownSecs = 0;
+    clearRotCooldown();
+    if (vaultStore.rotationChallenge) vaultStore.rotationChallenge = null;
   }
 
   $effect(() => {
-    const pwd = newPass;
+    const pwd = rotNew;
     if (!rotationOpen || !hasTauriRuntime() || pwd.length === 0) {
       rotationReport = null;
       return;
@@ -244,35 +283,420 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     return () => clearTimeout(timer);
   });
 
+  // 轮换挑战就绪即启动 min_display_secs 倒计时；关闭/完成即清理。
+  $effect(() => {
+    const ch = vaultStore.rotationChallenge;
+    if (rotationOpen && ch) {
+      clearRotCooldown();
+      rotCooldownSecs = ch.min_display_secs ?? 10;
+      rotCooldownTimer = setInterval(() => {
+        if (rotCooldownSecs > 0) rotCooldownSecs -= 1;
+        if (rotCooldownSecs <= 0) {
+          rotCooldownSecs = 0;
+          clearRotCooldown();
+        }
+      }, 1000);
+      return () => clearRotCooldown();
+    } else if (!ch) {
+      clearRotCooldown();
+      rotCooldownSecs = 0;
+    }
+  });
+
   const rotationMeets = $derived(
-    !hasTauriRuntime() ? newPass.length >= 12 : (rotationReport?.report.meets_minimum ?? false),
+    !hasTauriRuntime() ? rotNew.length >= 12 : (rotationReport?.report.meets_minimum ?? (rotNew.length >= 12)),
   );
+  const rotQuizOk = $derived.by(() => {
+    const ch = vaultStore.rotationChallenge;
+    if (!ch) return false;
+    if (rotAnswers.length !== 3) return false;
+    for (let i = 0; i < 3; i++) {
+      if (!rotAnswers[i] || !rotAnswers[i].trim()) return false;
+    }
+    return true;
+  });
   const rotationValid = $derived(
-    curPass.length > 0 && newPass.length >= 12 && newPass === confirmNew && rotationMeets && !rotating,
+    vaultStore.rotationChallenge !== null &&
+      rotCur.length > 0 &&
+      rotNew.length >= 12 &&
+      rotNew === rotConfirm &&
+      rotationMeets &&
+      rotQuizOk &&
+      rotCooldownSecs === 0 &&
+      !rotBusy &&
+      !rotPreparing,
   );
 
-  async function submitRotation() {
-    if (!rotationValid) return;
+  async function prepareChallenge(): Promise<void> {
+    if (rotPreparing) return;
     if (!hasTauriRuntime()) {
       showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
       return;
     }
-    rotating = true;
+    rotPreparing = true;
     rotationError = null;
-    const req = { current_passphrase: curPass, new_passphrase: newPass, confirm_weak_ack: false as const, strength_check: rotationReport?.report };
-    curPass = "";
-    newPass = "";
-    confirmNew = "";
+    rotAnswers = ["", "", ""];
     try {
-      await rotatePassphrase(req);
+      await prepareRotationChallenge();
+      rotLastPreSnapshotId = null;
+    } catch (raw) {
+      const err = raw as { code?: string; message?: string };
+      rotationError = err.message ?? (appState.lang === "zh" ? "生成挑战失败" : "Prepare failed");
+    } finally {
+      rotPreparing = false;
+    }
+  }
+
+  async function submitRotation(): Promise<void> {
+    const ch = vaultStore.rotationChallenge;
+    if (!ch || !rotationValid) return;
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    rotBusy = true;
+    rotationError = null;
+    const cur = rotCur;
+    const nxt = rotNew;
+    const answers = ch.word_positions.map((pos, i) => ({
+      position: pos,
+      word: (rotAnswers[i] ?? "").trim(),
+    }));
+    rotCur = "";
+    rotNew = "";
+    rotConfirm = "";
+    try {
+      const res: VaultRotateMasterKeyResponse = await rotateMasterKey({
+        current_passphrase: cur,
+        new_passphrase: nxt,
+        confirm_weak_ack: false,
+        strength_check: rotationReport?.report,
+        recovery_challenge: {
+          challenge_id: ch.challenge_id,
+          word_positions: ch.word_positions,
+          min_display_secs: ch.min_display_secs,
+          expires_at_ms: ch.expires_at_ms,
+          answers,
+        },
+        create_pre_snapshot: rotPreSnapshot,
+      });
+      rotLastPreSnapshotId = res.pre_snapshot_id ?? null;
       rotationOpen = false;
+      clearRotCooldown();
+      rotCooldownSecs = 0;
+      rotAnswers = ["", "", ""];
       await refreshSecurityStatus().catch(() => null);
-      showToast(appState.lang === "zh" ? "主口令已更新" : "Passphrase rotated");
+      await getEnvelopeInfo().catch(() => null);
+      await listSnapshots().catch(() => null);
+      showToast(appState.lang === "zh" ? "主口令已轮换" : "Master key rotated");
     } catch (raw) {
       const err = raw as { code?: string; message?: string };
       rotationError = err.message ?? (appState.lang === "zh" ? "轮换失败" : "Rotation failed");
     } finally {
-      rotating = false;
+      rotBusy = false;
+    }
+  }
+
+  // ── Phase 3A · 快照 / GC / .avbackup / 便携 / 胶囊 ──
+  let snapBusy = $state(false);
+  let snapError = $state<string | null>(null);
+  let snapOk = $state<string | null>(null);
+  let rollbackTargetId = $state<string | null>(null);
+  let rollbackPass = $state("");
+  let rollbackConfirm = $state(false);
+  let rollbackBusy = $state(false);
+  let rollbackResult = $state<RollbackSnapshotResponse | null>(null);
+  let gcBusy = $state(false);
+  let gcError = $state<string | null>(null);
+  let avExpPath = $state("");
+  let avExpPass = $state("");
+  let avExpIncludeCold = $state(true);
+  let avExpBusy = $state(false);
+  let avExpError = $state<string | null>(null);
+  let avExpResult = $state<ExportAvBackupResponse | null>(null);
+  let avResPath = $state("");
+  let avResMode = $state<"passphrase" | "recovery_phrase">("passphrase");
+  let avResPass = $state("");
+  let avResPhrase = $state("");
+  let avResConfirm = $state(false);
+  let avResBusy = $state(false);
+  let avResError = $state<string | null>(null);
+  let avResDevice = $state<string | null>(null);
+  let avResCount = $state<number | null>(null);
+  let paPath = $state("");
+  let paFormat = $state<PortableArchiveFormat>("json_bundle");
+  let paPass = $state("");
+  let paIncludeSecrets = $state(false);
+  let paIncludeArchived = $state(false);
+  let paBusy = $state(false);
+  let paError = $state<string | null>(null);
+  let paResult = $state<ExportPortableArchiveResponse | null>(null);
+  let capMaster = $state("");
+  let capPhrase = $state("");
+  let capPath = $state("");
+  let capTotp = $state(false);
+  let capBusy = $state(false);
+  let capPreviewBusy = $state(false);
+  let capError = $state<string | null>(null);
+  let capResult = $state<ExportOfflineCapsuleResponse | null>(null);
+
+  function clearPhase3ASecrets(): void {
+    rollbackPass = "";
+    avExpPass = "";
+    avResPass = "";
+    avResPhrase = "";
+    paPass = "";
+    capMaster = "";
+    capPhrase = "";
+  }
+
+  function fmtBytes(n: number): string {
+    if (!Number.isFinite(n) || n < 0) return "—";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${(n / 1024 / 1024).toFixed(2)} MiB`;
+  }
+
+  function fmtTime(ms: number): string {
+    try {
+      const d = new Date(ms);
+      const p = (x: number) => String(x).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    } catch {
+      return String(ms);
+    }
+  }
+
+  async function doCreateSnapshot(): Promise<void> {
+    if (snapBusy) return;
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    snapBusy = true;
+    snapError = null;
+    snapOk = null;
+    try {
+      const res = await createSnapshot({ kind: "manual" });
+      snapOk = appState.lang === "zh"
+        ? `已创建 ${res.snapshot.id} · 保留 ${res.retained_count} 步`
+        : `Created ${res.snapshot.id} · retained ${res.retained_count}`;
+    } catch (raw) {
+      const err = raw as { message?: string };
+      snapError = err.message ?? (appState.lang === "zh" ? "快照失败" : "Snapshot failed");
+    } finally {
+      snapBusy = false;
+    }
+  }
+
+  async function doListSnapshots(): Promise<void> {
+    snapError = null;
+    try {
+      await listSnapshots();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      snapError = err.message ?? (appState.lang === "zh" ? "刷新失败" : "Refresh failed");
+    }
+  }
+
+  async function doRollback(snapId: string): Promise<void> {
+    if (rollbackBusy) return;
+    if (!rollbackConfirm) {
+      snapError = appState.lang === "zh" ? "请先勾选确认覆盖" : "Confirm overwrite first";
+      return;
+    }
+    if (!rollbackPass) {
+      snapError = appState.lang === "zh" ? "请输入主口令" : "Enter master passphrase";
+      return;
+    }
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    rollbackBusy = true;
+    snapError = null;
+    const pwd = rollbackPass;
+    rollbackPass = "";
+    try {
+      const res = await rollbackSnapshot({
+        snapshot_id: snapId,
+        master_password: pwd,
+        confirm_overwrite: true,
+      });
+      rollbackResult = res;
+      rollbackTargetId = null;
+      rollbackConfirm = false;
+      snapOk = appState.lang === "zh"
+        ? `已回滚到代次 ${res.restored_generation} · 安全快照 ${res.safety_pre_snapshot_id ?? "—"}`
+        : `Rolled back to generation ${res.restored_generation} · safety ${res.safety_pre_snapshot_id ?? "—"}`;
+    } catch (raw) {
+      const err = raw as { message?: string };
+      snapError = err.message ?? (appState.lang === "zh" ? "回滚失败" : "Rollback failed");
+    } finally {
+      rollbackBusy = false;
+    }
+  }
+
+  async function doColdGc(): Promise<void> {
+    if (gcBusy) return;
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    gcBusy = true;
+    gcError = null;
+    try {
+      await runColdGc();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      gcError = err.message ?? (appState.lang === "zh" ? "GC 失败" : "GC failed");
+    } finally {
+      gcBusy = false;
+    }
+  }
+
+  async function doExportAv(): Promise<void> {
+    if (avExpBusy) return;
+    if (!avExpPath.trim() || !avExpPass) {
+      avExpError = appState.lang === "zh" ? "请填写输出路径与主口令" : "Enter output path and passphrase";
+      return;
+    }
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    avExpBusy = true;
+    avExpError = null;
+    const pwd = avExpPass;
+    avExpPass = "";
+    try {
+      avExpResult = await exportAvBackup({
+        output_path: avExpPath.trim(),
+        master_password: pwd,
+        include_cold_blobs: avExpIncludeCold,
+      });
+    } catch (raw) {
+      const err = raw as { message?: string };
+      avExpError = err.message ?? (appState.lang === "zh" ? "导出失败" : "Export failed");
+    } finally {
+      avExpBusy = false;
+    }
+  }
+
+  async function doRestoreAv(): Promise<void> {
+    if (avResBusy) return;
+    if (!avResPath.trim()) {
+      avResError = appState.lang === "zh" ? "请输入备份路径" : "Enter backup path";
+      return;
+    }
+    if (!avResConfirm) {
+      avResError = appState.lang === "zh" ? "请先勾选确认覆盖" : "Confirm replace first";
+      return;
+    }
+    if (avResMode === "passphrase" && !avResPass) {
+      avResError = appState.lang === "zh" ? "请输入主口令" : "Enter passphrase";
+      return;
+    }
+    if (avResMode === "recovery_phrase" && !avResPhrase.trim()) {
+      avResError = appState.lang === "zh" ? "请输入 24 词恢复短语" : "Enter recovery phrase";
+      return;
+    }
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    avResBusy = true;
+    avResError = null;
+    const pwd = avResPass;
+    const phrase = avResPhrase.trim();
+    avResPass = "";
+    avResPhrase = "";
+    try {
+      const res = await restoreAvBackup({
+        backup_path: avResPath.trim(),
+        passphrase: avResMode === "passphrase" ? pwd : undefined,
+        recovery_phrase: avResMode === "recovery_phrase" ? phrase : undefined,
+        confirm_replace: true,
+      });
+      avResDevice = res.recast_device_id ?? null;
+      avResCount = res.restored_blob_count;
+    } catch (raw) {
+      const err = raw as { message?: string };
+      avResError = err.message ?? (appState.lang === "zh" ? "复活失败" : "Restore failed");
+    } finally {
+      avResBusy = false;
+    }
+  }
+
+  async function doExportPortable(): Promise<void> {
+    if (paBusy) return;
+    if (!paPath.trim() || !paPass) {
+      paError = appState.lang === "zh" ? "请填写输出路径与主口令" : "Enter output path and passphrase";
+      return;
+    }
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    paBusy = true;
+    paError = null;
+    const pwd = paPass;
+    paPass = "";
+    try {
+      paResult = await exportPortableArchive({
+        output_path: paPath.trim(),
+        format: paFormat,
+        master_password: pwd,
+        include_secrets: paIncludeSecrets,
+        include_archived: paIncludeArchived,
+        group_ids: [],
+      });
+    } catch (raw) {
+      const err = raw as { message?: string };
+      paError = err.message ?? (appState.lang === "zh" ? "导出失败" : "Export failed");
+    } finally {
+      paBusy = false;
+    }
+  }
+
+  async function doCapsule(previewOnly: boolean): Promise<void> {
+    if (!capPath.trim() || !capMaster || !capPhrase) {
+      capError = appState.lang === "zh" ? "请填写主口令、胶囊口令与输出路径" : "Enter master, capsule passphrase and output path";
+      return;
+    }
+    if (capMaster === capPhrase) {
+      capError = appState.lang === "zh" ? "胶囊口令切勿与主口令混用" : "Capsule passphrase must differ from master";
+      return;
+    }
+    if (!hasTauriRuntime() && !previewOnly) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    if (previewOnly) capPreviewBusy = true;
+    else capBusy = true;
+    capError = null;
+    const m = capMaster;
+    const c = capPhrase;
+    if (!previewOnly) {
+      capMaster = "";
+      capPhrase = "";
+    }
+    try {
+      capResult = await exportOfflineCapsule({
+        output_path: capPath.trim(),
+        master_password: m,
+        capsule_passphrase: c,
+        include_totp_seeds: capTotp,
+        allowed_fields_preview: [],
+        group_ids: [],
+        preview_only: previewOnly,
+      });
+    } catch (raw) {
+      const err = raw as { message?: string };
+      capError = err.message ?? (appState.lang === "zh" ? "胶囊失败" : "Capsule failed");
+    } finally {
+      capBusy = false;
+      capPreviewBusy = false;
     }
   }
 
@@ -817,27 +1241,65 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {#if isPreview}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "预览模式·偏好不可调" : "Preview · prefs read-only"}</div>
         {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "主权信封与换钥" : "Sovereign envelope"}</div>
+        <div class="st-status-row">
+          <span class={vaultStore.envelopeInfo ? "dot-ok" : "dot-warn"}></span>
+          <span>{appState.lang === "zh" ? "信封版本" : "Envelope version"}</span>
+          <b class="f-mono">{vaultStore.envelopeInfo ? `v${vaultStore.envelopeInfo.format_version} · 代次 #${vaultStore.envelopeInfo.generation}` : (appState.lang === "zh" ? "未加载" : "Not loaded")}</b>
+        </div>
+        <div class="st-status-row">
+          <span class={vaultStore.envelopeInfo?.has_recovery_slot ? "dot-ok" : "dot-warn"}></span>
+          <span>{appState.lang === "zh" ? "恢复槽" : "Recovery slot"}</span>
+          <b class="f-mono">{vaultStore.envelopeInfo ? (vaultStore.envelopeInfo.has_recovery_slot ? (appState.lang === "zh" ? "已启用 24 词" : "24 words ready") : (appState.lang === "zh" ? "未启用" : "Missing")) : "—"}</b>
+        </div>
+        {#if vaultStore.envelopeInfo?.has_pending_rekey}
+          <div class="st-warn f-mono" role="status">
+            <span>{appState.lang === "zh" ? "存在未完成的换钥请求，请尽快完成两阶段轮换" : "Pending rekey exists · finish two-phase rotation soon"}</span>
+          </div>
+        {/if}
+        <div class="st-status-row">
+          <span class="dot-warn"></span>
+          <span>{appState.lang === "zh" ? "Windows Hello / 生物识别" : "Windows Hello"}</span>
+          <b class="f-mono">{appState.lang === "zh" ? "已禁用（零 DPAPI 杀毒红线）" : "Disabled (Zero-DPAPI veto)"}</b>
+        </div>
+        <div class="st-hint f-mono">{appState.lang === "zh" ? "Argon2id 参数" : "Argon2 params"}: {vaultStore.envelopeInfo?.argon2_params ? `${vaultStore.envelopeInfo.argon2_params.memory_kib} KiB · t=${vaultStore.envelopeInfo.argon2_params.iterations} · p=${vaultStore.envelopeInfo.argon2_params.parallelism}` : "—"}</div>
         <button class="st-lab-row" onclick={() => { rotationOpen = !rotationOpen; rotationError = null; }} aria-expanded={rotationOpen}>
-          <span>{appState.lang === "zh" ? "修改主口令" : "Rotate passphrase"}</span>
+          <span>{appState.lang === "zh" ? "两阶段防变砖主口令轮换" : "Two-phase master key rotation"}</span>
           <span class="lab-go f-mono">{rotationOpen ? "—" : "+"}</span>
         </button>
         {#if rotationOpen}
-          <div class="st-rotate">
-            <label class="st-field">
-              <span>{appState.lang === "zh" ? "当前主口令" : "Current passphrase"}</span>
-              <input class="st-input f-mono" type="password" bind:value={curPass} autocomplete="current-password" />
-            </label>
-            <label class="st-field">
-              <span>{appState.lang === "zh" ? "新主口令" : "New passphrase"}</span>
-              <input class="st-input f-mono" type="password" bind:value={newPass} autocomplete="new-password" />
-            </label>
-            <label class="st-field">
-              <span>{appState.lang === "zh" ? "确认新主口令" : "Confirm new"}</span>
-              <input class="st-input f-mono" type="password" bind:value={confirmNew} autocomplete="new-password" />
-            </label>
-            {#if newPass.length > 0 && rotationReport}
-              <details class="st-details">
-                <summary class="st-summary">{appState.lang === "zh" ? "进阶参数" : "Advanced params"}</summary>
+          <div class="st-block">
+            <div class="st-hint f-mono">{appState.lang === "zh" ? "步骤 A：生成新 24 词与抽检题；步骤 B：抄写 10 秒并填写抽检；步骤 C：提交轮换" : "Step A: prepare 24 words; Step B: copy 10s and answer; Step C: rotate"}</div>
+            {#if !vaultStore.rotationChallenge}
+              <div class="st-actions">
+                <button class="btn btn-xs btn-gold" onclick={() => void prepareChallenge()} disabled={rotPreparing}>{rotPreparing ? (appState.lang === "zh" ? "生成中" : "Preparing") : (appState.lang === "zh" ? "生成新 24 词与抽检题" : "Prepare 24 words")}</button>
+              </div>
+            {:else}
+              <div class="st-hint f-mono">{appState.lang === "zh" ? `抽检倒计时 ${rotCooldownSecs}s · 挑战 ${vaultStore.rotationChallenge.challenge_id}` : `Countdown ${rotCooldownSecs}s · ${vaultStore.rotationChallenge.challenge_id}`}</div>
+              <div class="st-word-grid" aria-label={appState.lang === "zh" ? "新 24 词" : "New 24 words"}>
+                {#each vaultStore.rotationChallenge.recovery_phrase_words as w, i (i)}
+                  <div class="st-word-cell f-mono">
+                    <span class="st-word-no">{String(i + 1).padStart(2, "0")}</span>
+                    <span class="st-word-val">{w}</span>
+                  </div>
+                {/each}
+              </div>
+              <div class="st-hint f-mono">{appState.lang === "zh" ? "仅内存展示，不落盘" : "Memory-only · never written to disk"}</div>
+              {#each vaultStore.rotationChallenge.word_positions as pos, qi (pos)}
+                <label class="st-field">
+                  <span>{appState.lang === "zh" ? `抽检第 ${pos} 个词` : `Word #${pos}`}</span>
+                  <input class="st-input f-mono" type="text" bind:value={rotAnswers[qi]} autocomplete="off" autocapitalize="off" spellcheck={false} placeholder={appState.lang === "zh" ? `输入第 ${pos} 个词` : `Enter word #${pos}`} />
+                </label>
+              {/each}
+              <label class="st-field">
+                <span>{appState.lang === "zh" ? "当前主口令" : "Current passphrase"}</span>
+                <input class="st-input f-mono" type="password" bind:value={rotCur} autocomplete="current-password" />
+              </label>
+              <label class="st-field">
+                <span>{appState.lang === "zh" ? "新主口令" : "New passphrase"}</span>
+                <input class="st-input f-mono" type="password" bind:value={rotNew} autocomplete="new-password" />
+              </label>
+              {#if rotNew.length > 0 && rotationReport}
                 <div class="st-hint f-mono">
                   {appState.lang === "zh" ? "强度" : "Strength"}: {rotationReport.report.level} ({rotationReport.report.score}/100)
                 </div>
@@ -848,17 +1310,29 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
                     {/each}
                   </div>
                 {/if}
-              </details>
-            {/if}
-            {#if confirmNew.length > 0 && newPass !== confirmNew}
-              <div class="st-err f-mono">{t("cold_mismatch")}</div>
+              {/if}
+              <label class="st-field">
+                <span>{appState.lang === "zh" ? "确认新主口令" : "Confirm new"}</span>
+                <input class="st-input f-mono" type="password" bind:value={rotConfirm} autocomplete="new-password" />
+              </label>
+              {#if rotConfirm.length > 0 && rotNew !== rotConfirm}
+                <div class="st-err f-mono">{t("cold_mismatch")}</div>
+              {/if}
+              <label class="st-check">
+                <input type="checkbox" bind:checked={rotPreSnapshot} />
+                <span>{appState.lang === "zh" ? "轮换前强制创建 PreRekey 快照" : "Create PreRekey snapshot before rotation"}</span>
+              </label>
+              <div class="st-actions">
+                <button class="btn btn-xs" onclick={() => void prepareChallenge()} disabled={rotPreparing}>{appState.lang === "zh" ? "重新生成" : "Regenerate"}</button>
+                <button class="btn btn-xs btn-gold" onclick={() => void submitRotation()} disabled={!rotationValid}>{rotBusy ? (appState.lang === "zh" ? "轮换中" : "Rotating") : (appState.lang === "zh" ? "确认轮换" : "Rotate")}</button>
+              </div>
+              {#if rotLastPreSnapshotId}
+                <div class="st-hint f-mono">PreRekey: {rotLastPreSnapshotId}</div>
+              {/if}
             {/if}
             {#if rotationError}
               <div class="st-err f-mono" role="alert">{rotationError}</div>
             {/if}
-            <div class="st-actions">
-              <button class="btn btn-xs btn-gold" onclick={() => void submitRotation()} disabled={!rotationValid}>{rotating ? (appState.lang === "zh" ? "更新中" : "Rotating") : (appState.lang === "zh" ? "确认轮换" : "Rotate")}</button>
-            </div>
           </div>
         {/if}
         <div class="st-actions">
@@ -990,7 +1464,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <span>{appState.lang === "zh" ? "名称 (name)" : "Name"}</span>
           <input class="st-input f-mono" type="text" bind:value={patternName} maxlength={64} />
         </label>
-        <div class="seg" role="group" aria-label="tokens">
+        <div class="seg st-tokens-seg" role="group" aria-label="tokens">
           {#each PATTERN_TOKENS as tok (tok)}
             <button class="seg-b" onclick={() => appendToken(tok)} title={tok}>{tok}</button>
           {/each}
@@ -1136,6 +1610,216 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           {/each}
         {/if}
       </section>
+      <section class="st-section" data-section="08">
+        <div class="st-sec-title">08 · {appState.lang === "zh" ? "30 步快照与冷块 GC" : "Snapshots & cold GC"}</div>
+        <div class="st-status-row">
+          <span class="dot-ok"></span>
+          <span>{appState.lang === "zh" ? "保留" : "Retained"}</span>
+          <b class="f-mono">{vaultStore.snapshots.length} / {vaultStore.snapshotsMaxRetained}</b>
+        </div>
+        {#if !hasTauriRuntime()}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "预览模式·非持久化 · 展示只读示例" : "Preview · non-persistent · read-only sample"}</div>
+        {/if}
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void doCreateSnapshot()} disabled={snapBusy}>{snapBusy ? (appState.lang === "zh" ? "创建中" : "Creating") : (appState.lang === "zh" ? "创建手动快照" : "Create manual snapshot")}</button>
+          <button class="btn btn-xs" onclick={() => void doListSnapshots()}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
+        </div>
+        {#if snapOk}
+          <div class="st-hint f-mono">{snapOk}</div>
+        {/if}
+        {#if snapError}
+          <div class="st-err f-mono" role="alert">{snapError}</div>
+        {/if}
+        {#if vaultStore.snapshots.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无快照" : "No snapshots"}</div>
+        {:else}
+          {#each vaultStore.snapshots as s (s.id)}
+            <div class="st-snap-item">
+              <div class="st-snap-head">
+                <span class="f-mono st-trunc" title={s.id}>{s.id}</span>
+                <span class="st-snap-meta f-mono">{s.kind} · #{s.generation} · v{s.schema_version}</span>
+              </div>
+              <div class="st-snap-meta f-mono">{fmtTime(s.created_at)} · {fmtBytes(s.size_bytes)} · {s.referenced_blob_count} blobs · {s.file_name}</div>
+              <div class="st-actions">
+                <button class="btn btn-xs" onclick={() => { rollbackTargetId = rollbackTargetId === s.id ? null : s.id; rollbackResult = null; }}>{rollbackTargetId === s.id ? (appState.lang === "zh" ? "收起" : "Collapse") : (appState.lang === "zh" ? "回滚到此快照" : "Rollback here")}</button>
+              </div>
+              {#if rollbackTargetId === s.id}
+                <div class="st-block">
+                  <div class="st-hint f-mono">{appState.lang === "zh" ? "回滚将覆盖当前主库（先自动创建 safety 预快照），需主口令确认" : "Rollback overwrites current DB after safety snapshot · master password required"}</div>
+                  <label class="st-field">
+                    <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
+                    <input class="st-input f-mono" type="password" bind:value={rollbackPass} autocomplete="current-password" />
+                  </label>
+                  <label class="st-check">
+                    <input type="checkbox" bind:checked={rollbackConfirm} />
+                    <span>{appState.lang === "zh" ? "确认覆盖当前主库（将先自动创建 safety 预快照）" : "Confirm overwrite (safety snapshot first)"}</span>
+                  </label>
+                  <div class="st-actions">
+                    <button class="btn btn-xs btn-gold" onclick={() => void doRollback(s.id)} disabled={rollbackBusy || !rollbackConfirm}>{rollbackBusy ? (appState.lang === "zh" ? "回滚中" : "Rolling back") : (appState.lang === "zh" ? "确认回滚" : "Confirm rollback")}</button>
+                    <button class="btn btn-xs" onclick={() => { rollbackTargetId = null; rollbackConfirm = false; }}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+        {#if rollbackResult}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? `已恢复代次 ${rollbackResult.restored_generation} · 安全快照 ${rollbackResult.safety_pre_snapshot_id ?? "—"}` : `Restored generation ${rollbackResult.restored_generation} · safety ${rollbackResult.safety_pre_snapshot_id ?? "—"}`}</div>
+        {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "24 小时孤儿冷块 GC" : "24h orphan cold GC"}</div>
+        <div class="st-actions">
+          <button class="btn btn-xs" onclick={() => void doColdGc()} disabled={gcBusy}>{gcBusy ? (appState.lang === "zh" ? "执行中" : "Running") : (appState.lang === "zh" ? "执行 24h 孤儿冷块 GC" : "Run 24h cold GC")}</button>
+        </div>
+        {#if gcError}
+          <div class="st-err f-mono" role="alert">{gcError}</div>
+        {/if}
+        {#if vaultStore.lastGcResult}
+          <div class="st-snap-meta f-mono">scanned {vaultStore.lastGcResult.scanned_blobs} · kept_root {vaultStore.lastGcResult.kept_by_root_set} · grace_24h {vaultStore.lastGcResult.kept_by_grace_24h} · deleted {vaultStore.lastGcResult.deleted_blobs} · {fmtBytes(vaultStore.lastGcResult.reclaimed_bytes)}</div>
+          {#if vaultStore.lastGcResult.aborted_reason}
+            <div class="st-warn f-mono" role="alert">
+              <span>{appState.lang === "zh" ? `未删任何冷块：${vaultStore.lastGcResult.aborted_reason}` : `No blobs deleted: ${vaultStore.lastGcResult.aborted_reason}`}</span>
+            </div>
+          {/if}
+        {/if}
+      </section>
+      <section class="st-section" data-section="09">
+        <div class="st-sec-title">09 · {appState.lang === "zh" ? "便携灾备与防锁定导出" : "Portable backup & export"}</div>
+        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "导出" : "Export"}</div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
+          <input class="st-input f-mono" type="text" bind:value={avExpPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
+          <input class="st-input f-mono" type="password" bind:value={avExpPass} autocomplete="current-password" />
+        </label>
+        <label class="st-check">
+          <input type="checkbox" bind:checked={avExpIncludeCold} />
+          <span>{appState.lang === "zh" ? "包含冷块" : "Include cold blobs"}</span>
+        </label>
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void doExportAv()} disabled={avExpBusy}>{avExpBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : (appState.lang === "zh" ? "导出 .avbackup" : "Export .avbackup")}</button>
+        </div>
+        {#if avExpError}
+          <div class="st-err f-mono" role="alert">{avExpError}</div>
+        {/if}
+        {#if avExpResult}
+          <div class="st-snap-meta f-mono">gen #{avExpResult.generation} · {avExpResult.blob_count} blobs · {fmtBytes(avExpResult.total_bytes)} · {avExpResult.cipher_integrity_ok ? "integrity ok" : "integrity error"}</div>
+        {/if}
+        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "复活" : "Restore"}</div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "备份路径" : "Backup path"}</span>
+          <input class="st-input f-mono" type="text" bind:value={avResPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+        </label>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "凭证方式" : "Credential"}</span>
+          <div class="seg" role="group" aria-label="credential">
+            <button class="seg-b" class:on={avResMode === "passphrase"} onclick={() => { avResMode = "passphrase"; }}>{appState.lang === "zh" ? "主口令" : "Passphrase"}</button>
+            <button class="seg-b" class:on={avResMode === "recovery_phrase"} onclick={() => { avResMode = "recovery_phrase"; }}>{appState.lang === "zh" ? "恢复短语" : "Phrase"}</button>
+          </div>
+        </div>
+        {#if avResMode === "passphrase"}
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "主口令" : "Passphrase"}</span>
+            <input class="st-input f-mono" type="password" bind:value={avResPass} autocomplete="current-password" />
+          </label>
+        {:else}
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "24 词恢复短语" : "Recovery phrase"}</span>
+            <input class="st-input f-mono" type="text" bind:value={avResPhrase} autocomplete="off" autocapitalize="off" spellcheck={false} />
+          </label>
+        {/if}
+        <label class="st-check">
+          <input type="checkbox" bind:checked={avResConfirm} />
+          <span>{appState.lang === "zh" ? "确认替换当前金库" : "Confirm replace vault"}</span>
+        </label>
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "复活中" : "Restoring") : (appState.lang === "zh" ? "从备份复活" : "Restore backup")}</button>
+        </div>
+        {#if avResError}
+          <div class="st-err f-mono" role="alert">{avResError}</div>
+        {/if}
+        {#if avResDevice !== null || avResCount !== null}
+          <div class="st-snap-meta f-mono">recast {avResDevice ?? "—"} · {avResCount ?? 0} blobs</div>
+        {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "防锁定导出" : "Anti-lock export"}</div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
+          <input class="st-input f-mono" type="text" bind:value={paPath} placeholder="D:\\exports\\vault.json" autocomplete="off" spellcheck={false} />
+        </label>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "格式" : "Format"}</span>
+          <div class="seg" role="group" aria-label="format">
+            <button class="seg-b" class:on={paFormat === "json_bundle"} onclick={() => { paFormat = "json_bundle"; }}>json</button>
+            <button class="seg-b" class:on={paFormat === "csv_table"} onclick={() => { paFormat = "csv_table"; }}>csv</button>
+            <button class="seg-b" class:on={paFormat === "zip_archive"} onclick={() => { paFormat = "zip_archive"; }}>zip</button>
+          </div>
+        </div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
+          <input class="st-input f-mono" type="password" bind:value={paPass} autocomplete="current-password" />
+        </label>
+        <label class="st-check">
+          <input type="checkbox" bind:checked={paIncludeSecrets} />
+          <span>{appState.lang === "zh" ? "包含明文秘密（高风险）" : "Include secrets (high risk)"}</span>
+        </label>
+        {#if paIncludeSecrets}
+          <div class="st-warn f-mono" role="alert">
+            <span>{appState.lang === "zh" ? "警告：明文秘密将写入导出文件，请存放在离线介质并及时粉碎" : "Warning: secrets will be written in plaintext · keep offline and shred after use"}</span>
+          </div>
+        {/if}
+        <label class="st-check">
+          <input type="checkbox" bind:checked={paIncludeArchived} />
+          <span>{appState.lang === "zh" ? "包含已归档" : "Include archived"}</span>
+        </label>
+        <div class="st-actions">
+          <button class="btn btn-xs btn-gold" onclick={() => void doExportPortable()} disabled={paBusy}>{paBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : (appState.lang === "zh" ? "导出便携包" : "Export package")}</button>
+        </div>
+        {#if paError}
+          <div class="st-err f-mono" role="alert">{paError}</div>
+        {/if}
+        {#if paResult}
+          <div class="st-snap-meta f-mono">{paResult.entity_count} entities · {paResult.edge_count} edges · secrets {paResult.secret_fields_exported} · {fmtBytes(paResult.size_bytes)} · {paResult.sha256}</div>
+        {/if}
+      </section>
+      <section class="st-section" data-section="10">
+        <div class="st-sec-title">10 · {appState.lang === "zh" ? "离线 HTML 胶囊（小于 300KB）" : "Offline capsule (<300KB)"}</div>
+        <div class="st-redline" role="note">
+          <span>{appState.lang === "zh" ? "红线：邮件正文/附件、邮件 OTP、SSH 私钥与浏览器 storageState 永久禁出" : "Red line: mail body/attachments, OTP, SSH private keys, and storageState are permanently blocked"}</span>
+        </div>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "主口令（二次鉴权）" : "Master passphrase"}</span>
+          <input class="st-input f-mono" type="password" bind:value={capMaster} autocomplete="current-password" />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "独立胶囊口令（切勿与主口令混用）" : "Capsule passphrase (must differ from master)"}</span>
+          <input class="st-input f-mono" type="password" bind:value={capPhrase} autocomplete="new-password" />
+        </label>
+        <label class="st-field">
+          <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
+          <input class="st-input f-mono" type="text" bind:value={capPath} placeholder="D:\\capsule\\offline.html" autocomplete="off" spellcheck={false} />
+        </label>
+        <label class="st-check">
+          <input type="checkbox" bind:checked={capTotp} />
+          <span>{appState.lang === "zh" ? "包含 TOTP 种子（默认关闭）" : "Include TOTP seeds (default off)"}</span>
+        </label>
+        <details class="st-details">
+          <summary class="st-summary">{appState.lang === "zh" ? "可选字段与分组（保持简洁）" : "Optional fields & groups"}</summary>
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "默认导出最小可用字段；如需限定可在桌面端按分组筛选" : "Minimal fields by default · filter by groups on desktop if needed"}</div>
+        </details>
+        <div class="st-actions">
+          <button class="btn btn-xs" onclick={() => void doCapsule(true)} disabled={capPreviewBusy}>{capPreviewBusy ? (appState.lang === "zh" ? "预览中" : "Previewing") : (appState.lang === "zh" ? "预览导出范围" : "Preview scope")}</button>
+          <button class="btn btn-xs btn-gold" onclick={() => void doCapsule(false)} disabled={capBusy}>{capBusy ? (appState.lang === "zh" ? "生成中" : "Generating") : (appState.lang === "zh" ? "生成离线胶囊 HTML" : "Generate capsule")}</button>
+        </div>
+        {#if capError}
+          <div class="st-err f-mono" role="alert">{capError}</div>
+        {/if}
+        {#if capResult}
+          <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {fmtBytes(capResult.size_bytes)} · {capResult.under_300kb_budget ? "under 300KB" : "over 300KB"} · {capResult.csp_script_sha256}</div>
+          <div class="st-snap-meta f-mono">fields: {(capResult.allowed_fields_applied ?? []).join(", ") || "—"}</div>
+          <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
+        {/if}
+      </section>
     </div>
   </div>
 {/if}
@@ -1146,7 +1830,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     background: var(--drawer-scrim); z-index: var(--z-drawer);
   }
   .settings-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 28px; width: 300px;
+    position: fixed; top: 44px; right: 0; bottom: 28px; width: 380px; max-width: 92vw;
     background: var(--bg-1); border-left: 1px solid var(--l-1);
     display: flex; flex-direction: column; z-index: var(--z-drawer);
   }
@@ -1175,17 +1859,29 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
-  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; }
+  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
   .st-actions { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
   .st-sub-title { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; line-height: 1.45; }
-  .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+  .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .st-trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
   .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
+  .st-block { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
+  .st-check { display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
+  .st-word-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+  .st-word-cell { display: flex; align-items: center; gap: 6px; border: 1px solid var(--l-1); background: var(--bg-0); padding: 5px 7px; min-height: 32px; }
+  .st-word-no { font-size: 11.5px; color: var(--t-4); }
+  .st-word-val { font-size: 12px; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--l-1); }
+  .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 32px; flex-wrap: wrap; }
+  .st-snap-meta { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
+  .st-tokens-seg { flex-wrap: wrap; }
+  .st-redline { border: 1px solid var(--err); padding: 6px 8px; font-size: 11.5px; color: var(--err); line-height: 1.45; }
+  .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
   .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
   .st-input { border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
   .st-input:focus { border-color: var(--gold); }
-  .st-warn { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--warn); line-height: 1.45; }
-  .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; }
+  .st-warn { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--warn); line-height: 1.45; overflow-wrap: anywhere; }
+  .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; overflow-wrap: anywhere; }
 
   .st-lab-row {
     width: 100%; display: flex; align-items: center; justify-content: space-between;
