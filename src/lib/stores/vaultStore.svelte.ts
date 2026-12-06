@@ -120,6 +120,16 @@ import type {
   PasswordPatternSummary,
   ProbeOllamaResponse,
   UpsertPasswordPatternRequest,
+  FetchMailRemoteImagesRequest,
+  FetchMailRemoteImagesResponse,
+  MailOAuthStartRequest,
+  MailOAuthStartResponse,
+  MailOAuthCompleteRequest,
+  MailOAuthCompleteResponse,
+  MailOAuthLoopbackStatusRequest,
+  MailOAuthLoopbackStatusResponse,
+  MailOAuthRefreshRequest,
+  MailOAuthRefreshResponse,
 } from "../types";
 import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 
@@ -1018,6 +1028,156 @@ export function setActiveMailOtp(otp: MailOtpBannerDto | null): boolean {
   if (!acceptBackendMailEpoch(otp.session_epoch)) return false;
   vaultStore.activeMailOtp = otp;
   return true;
+}
+
+/* ---- Phase 2B Batch 1 - OAuth2 / single-shot proxied remote images / trusted-egress policy ---- */
+
+export async function mailOAuthStart(
+  request: MailOAuthStartRequest,
+): Promise<MailOAuthStartResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<MailOAuthStartResponse>("vault_mail_oauth_start", { request });
+    if (epoch !== sessionEpoch) return null;
+    if (!res || res.session_epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function mailOAuthLoopbackStatus(
+  request: MailOAuthLoopbackStatusRequest,
+): Promise<MailOAuthLoopbackStatusResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<MailOAuthLoopbackStatusResponse>("vault_mail_oauth_loopback_status", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function mailOAuthComplete(
+  request: MailOAuthCompleteRequest,
+): Promise<MailOAuthCompleteResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<MailOAuthCompleteResponse>("vault_mail_oauth_complete", { request });
+    if (epoch !== sessionEpoch) return null;
+    if (!res || res.session_epoch !== sessionEpoch) return null;
+    try {
+      await listMailChannels().catch(() => {});
+    } catch { /* keep channel list */ }
+    return res;
+  });
+}
+
+export async function mailOAuthRefresh(
+  request: MailOAuthRefreshRequest,
+): Promise<MailOAuthRefreshResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<MailOAuthRefreshResponse>("vault_mail_oauth_refresh", { request });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listMailChannels().catch(() => {});
+    } catch { /* keep channel list */ }
+    return res;
+  });
+}
+
+export async function fetchMailRemoteImages(
+  request: FetchMailRemoteImagesRequest,
+): Promise<FetchMailRemoteImagesResponse | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<FetchMailRemoteImagesResponse>("vault_mail_fetch_remote_images", {
+      request,
+    });
+    if (epoch !== sessionEpoch) return null;
+    if (!res || res.session_epoch !== sessionEpoch) return null;
+    return res;
+  });
+}
+
+export async function listProxyNodeDetails(): Promise<Entity[]> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return [];
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const page = await invokeCommand<Page<EntitySummary>>("vault_list_entities", {
+      query: { entity_type: "proxy_node" } satisfies EntityQuery,
+    });
+    if (epoch !== sessionEpoch) return [];
+    const items = page.items ?? [];
+    const out: Entity[] = [];
+    for (const s of items) {
+      if (epoch !== sessionEpoch) return [];
+      try {
+        const detail = await invokeCommand<EntityDetail>("vault_get_entity", { entity_id: s.id });
+        if (epoch !== sessionEpoch) return [];
+        if (detail && detail.entity) out.push(detail.entity);
+      } catch { /* skip single failed detail */ }
+    }
+    return out;
+  });
+}
+
+export async function setProxyEgressPolicy(
+  proxyEntityId: string,
+  egressPrivateIpBlocked: boolean,
+): Promise<Entity | null> {
+  if (!hasTauriRuntime()) {
+    notePreviewEmpty();
+    return null;
+  }
+  return withLoading(async () => {
+    const epoch = sessionEpoch;
+    const detail = await invokeCommand<EntityDetail>("vault_get_entity", { entity_id: proxyEntityId });
+    if (epoch !== sessionEpoch) return null;
+    const entity = detail.entity;
+    const updatedAttrs = { ...(entity.attributes as unknown as Record<string, unknown>), egress_private_ip_blocked: egressPrivateIpBlocked };
+    const req: UpsertEntityRequest = {
+      id: entity.id,
+      display_name: entity.display_name,
+      region_code: entity.region_code,
+      group_ids: entity.group_ids,
+      status: entity.status,
+      tags: entity.tags,
+      attributes: updatedAttrs as unknown as UpsertEntityRequest["attributes"],
+    };
+    const saved = await invokeCommand<Entity>("vault_upsert_entity", { request: req });
+    if (epoch !== sessionEpoch) return null;
+    try {
+      await listEntities({ entity_type: "proxy_node" }).catch(() => {});
+    } catch { /* keep entity list */ }
+    try {
+      await listMailChannels().catch(() => {});
+    } catch { /* keep channel list */ }
+    return saved;
+  });
 }
 
 export async function listIpSnapshots(

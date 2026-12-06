@@ -26,6 +26,89 @@ pub struct SanitizedContent {
     pub risk_flags: Vec<MailRiskFlag>,
 }
 
+/// Ordered external `https://` image URLs, indexed by `data-av-img-slot`.
+const MAX_REMOTE_IMAGE_SLOTS: usize = 64;
+
+fn escape_html_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            ch if ch.is_control() => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Final DOM-informed pass: allow only external https images, strip their
+/// `src` (zero outbound loading), assign deterministic slot ids, and collect
+/// the ordered URL list for opt-in remote image fetch.
+fn rewrite_images_with_slots(html: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(html.len());
+    let mut urls: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(offset) = find_ci(html, "<img", cursor) {
+        let name_end = offset + 4;
+        let boundary_ok = html
+            .as_bytes()
+            .get(name_end)
+            .map(|byte| byte.is_ascii_whitespace() || *byte == b'>' || *byte == b'/')
+            .unwrap_or(false);
+        if !boundary_ok {
+            out.push_str(&html[cursor..name_end]);
+            cursor = name_end;
+            continue;
+        }
+        out.push_str(&html[cursor..offset]);
+        let Some(end) = tag_end(html, name_end) else {
+            cursor = html.len();
+            break;
+        };
+        let tag = &html[offset..end + 1];
+        let attrs = &tag[4..tag.len().saturating_sub(1)];
+        let src = attr_value(attrs, "src").unwrap_or_default();
+        let src = src.trim().trim_matches(['"', '\'']).trim();
+        let valid = src
+            .get(..8)
+            .map(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .unwrap_or(false)
+            && !src.as_bytes().iter().any(|byte| {
+                byte.is_ascii_control()
+                    || byte.is_ascii_whitespace()
+                    || matches!(*byte, b'"' | b'\'' | b'<' | b'>')
+            });
+        if valid {
+            if urls.len() >= MAX_REMOTE_IMAGE_SLOTS {
+                cursor = end + 1;
+                continue;
+            }
+            let slot = urls.len();
+            urls.push(src.to_string());
+            out.push_str(&format!("<img data-av-img-slot=\"{slot}\""));
+            if let Some(alt) = attr_value(attrs, "alt") {
+                out.push_str(" alt=\"");
+                out.push_str(&escape_html_attr(alt.trim()));
+                out.push('"');
+            }
+            for dimension in ["width", "height"] {
+                if let Some(value) = attr_value(attrs, dimension) {
+                    if let Ok(parsed) = value.trim().parse::<u32>() {
+                        out.push_str(&format!(" {dimension}=\"{parsed}\""));
+                    }
+                }
+            }
+            out.push('>');
+        }
+        cursor = end + 1;
+    }
+    out.push_str(&html[cursor..]);
+    (out, urls)
+}
+
 fn find_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
     if from > haystack.len() {
         return None;
@@ -699,7 +782,14 @@ fn plain_text_from_html(html: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[allow(dead_code)]
 pub fn sanitize_html(raw_html: &str) -> SanitizedContent {
+    sanitize_html_with_slots(raw_html).0
+}
+
+pub fn sanitize_html_with_slots(
+    raw_html: &str,
+) -> (SanitizedContent, Vec<String>, String) {
     // 关键：先按 HTML5 规范构建真实 DOM，再遍历元素/属性/文本统计。
     // 文本里的 `&lt;img ...&gt;`、脚本内容里的假标签、畸形嵌套都不会被误计。
     let dom = html5ever::parse_document(DomSink::new(), Default::default()).one(raw_html.to_string());
@@ -742,7 +832,7 @@ pub fn sanitize_html(raw_html: &str) -> SanitizedContent {
     rewritten = strip_void_tags(
         &rewritten,
         &[
-            "img", "link", "meta", "embed", "input", "button", "textarea", "select", "option",
+            "link", "meta", "embed", "input", "button", "textarea", "select", "option",
         ],
     );
 
@@ -788,11 +878,16 @@ pub fn sanitize_html(raw_html: &str) -> SanitizedContent {
         "mark",
         "figure",
         "figcaption",
+        "img",
     ] {
         tags.insert(tag);
     }
     let mut tag_attrs: HashMap<&str, HashSet<&str>> = HashMap::new();
     tag_attrs.insert("td", ["colspan", "rowspan"].into_iter().collect());
+    tag_attrs.insert(
+        "img",
+        ["src", "alt", "width", "height"].into_iter().collect(),
+    );
     tag_attrs.insert("th", ["colspan", "rowspan"].into_iter().collect());
     tag_attrs.insert("a", ["title"].into_iter().collect());
 
@@ -801,18 +896,24 @@ pub fn sanitize_html(raw_html: &str) -> SanitizedContent {
         .tags(tags)
         .tag_attributes(tag_attrs)
         .generic_attributes(HashSet::new())
-        .url_schemes(HashSet::new())
+        .url_schemes(["https"].into_iter().collect())
         .link_rel(None);
-    let html = builder.clean(&rewritten).to_string();
+    let cleaned = builder.clean(&rewritten).to_string();
+    let (html, remote_image_urls) = rewrite_images_with_slots(&cleaned);
     let plain_text = plain_text_from_html(&html);
+    let sanitized_html_sha256 = crate::core::crypto::sha256_hex(html.as_bytes());
 
-    SanitizedContent {
-        html,
-        plain_text,
-        blocked_items,
-        blocked_resource_count,
-        risk_flags,
-    }
+    (
+        SanitizedContent {
+            html,
+            plain_text,
+            blocked_items,
+            blocked_resource_count,
+            risk_flags,
+        },
+        remote_image_urls,
+        sanitized_html_sha256,
+    )
 }
 
 #[cfg(test)]
@@ -842,7 +943,7 @@ mod tests {
             <a href="https://evil.example/verify?token=secret">Verify now</a>
             <p>Hello <b>world</b></p></body></html>"#;
 
-        let result = sanitize_html(html);
+        let (result, remote_image_urls, _) = sanitize_html_with_slots(html);
         assert_eq!(count_of(&result.blocked_items, "script"), 1);
         assert_eq!(count_of(&result.blocked_items, "tracking_pixel"), 1);
         assert_eq!(count_of(&result.blocked_items, "relative_image"), 1);
@@ -858,7 +959,7 @@ mod tests {
         assert_eq!(result.blocked_resource_count, 12);
 
         assert!(!result.html.contains("<script"));
-        assert!(!result.html.contains("<img"));
+        assert!(result.html.contains("<img data-av-img-slot=\"0\""));
         assert!(!result.html.contains("<iframe"));
         assert!(!result.html.contains("<form"));
         assert!(!result.html.contains("href="));
@@ -866,6 +967,11 @@ mod tests {
         assert!(!result.html.contains("style="));
         assert!(!result.html.contains("onload"));
         assert!(!result.html.contains("https://"));
+        assert_eq!(remote_image_urls.len(), 1);
+        assert_eq!(
+            remote_image_urls[0],
+            "https://track.example/pixel.png"
+        );
         assert!(
             result.html.contains("[link: evil.example]"),
             "html={}",
@@ -920,5 +1026,41 @@ mod tests {
         assert_eq!(count_of(&result.blocked_items, "tracking_pixel"), 0);
         assert_eq!(result.blocked_resource_count, 0);
         assert!(result.html.contains("safe"));
+    }
+
+    #[test]
+    fn attacker_slot_attrs_and_data_src_are_replaced_not_trusted() {
+        let (result, remote_image_urls, sanitized_html_sha256) = sanitize_html_with_slots(
+            "<img id=\"x\" name=\"y\" srcset=\"https://evil.example/2x.png\" \
+             data-av-img-slot=\"99\" src=\"data:image/png;base64,AAAA\">\
+             <img src=\"https://cdn.example/a.png\" alt=\"A &amp; B\" width=\"32\" height=\"16\">\
+             <img src=\"http://plain.example/insecure.png\">\
+             <img src=\"https://cdn.example/b.png\">",
+        );
+        assert!(!result.html.contains("id="));
+        assert!(!result.html.contains("name="));
+        assert!(!result.html.contains("srcset="));
+        assert!(!result.html.contains("data:image"));
+        assert!(!result.html.contains("http://plain.example"));
+        assert_eq!(
+            remote_image_urls,
+            vec![
+                "https://cdn.example/a.png".to_string(),
+                "https://cdn.example/b.png".to_string()
+            ]
+        );
+        assert!(result
+            .html
+            .contains("<img data-av-img-slot=\"0\" alt=\"A &amp; B\" width=\"32\" height=\"16\">"));
+        assert!(result.html.contains("<img data-av-img-slot=\"1\">"));
+        assert!(!result.html.contains("data-av-img-slot=\"99\""));
+        assert_eq!(sanitized_html_sha256.len(), 64);
+        assert!(sanitized_html_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert_eq!(
+            sanitized_html_sha256,
+            crate::core::crypto::sha256_hex(result.html.as_bytes())
+        );
     }
 }

@@ -141,6 +141,24 @@ unsafe fn make_secbuf(
     }
 }
 
+/// Preserve `SECBUFFER_EXTRA` leftovers and discard already-consumed bytes.
+///
+/// Schannel may coalesce multiple TLS records in one read, or leave a partial
+/// record in `enc_in`. Both the handshake loop and `DecryptMessage` must drain
+/// exactly `len - extra_len` bytes so the leftover record survives.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retain_extra_bytes(buffer: &mut Vec<u8>, is_extra: bool, extra_len: usize) {
+    if is_extra && extra_len <= buffer.len() {
+        let consumed = buffer.len() - extra_len;
+        if consumed > 0 {
+            buffer.drain(..consumed);
+        }
+    } else {
+        buffer.clear();
+    }
+}
+
+
 #[cfg(windows)]
 unsafe fn make_secbuf_desc(
     bufs: &mut [windows_sys::Win32::Security::Authentication::Identity::SecBuffer],
@@ -418,12 +436,11 @@ impl<S: Read + Write> Win32SchannelStream<S> {
         extra: &windows_sys::Win32::Security::Authentication::Identity::SecBuffer,
     ) {
         use windows_sys::Win32::Security::Authentication::Identity::SECBUFFER_EXTRA;
-        if extra.BufferType == SECBUFFER_EXTRA && (extra.cbBuffer as usize) < self.enc_in.len() {
-            let consumed = self.enc_in.len() - extra.cbBuffer as usize;
-            self.enc_in.drain(..consumed);
-        } else {
-            self.enc_in.clear();
-        }
+        retain_extra_bytes(
+            &mut self.enc_in,
+            extra.BufferType == SECBUFFER_EXTRA,
+            extra.cbBuffer as usize,
+        );
     }
 
     fn finish_handshake(&mut self) -> Result<(), BridgeError> {
@@ -582,14 +599,11 @@ impl<S: Read + Write> Read for Win32SchannelStream<S> {
                     self.dec_in.clear();
                     self.dec_in.extend_from_slice(&self.enc_in[start..end]);
                     self.dec_pos = 0;
-                    if bufs[3].BufferType == SECBUFFER_EXTRA
-                        && (bufs[3].cbBuffer as usize) < self.enc_in.len()
-                    {
-                        let consumed = self.enc_in.len() - bufs[3].cbBuffer as usize;
-                        self.enc_in.drain(..consumed);
-                    } else {
-                        self.enc_in.clear();
-                    }
+                    retain_extra_bytes(
+                        &mut self.enc_in,
+                        bufs[3].BufferType == SECBUFFER_EXTRA,
+                        bufs[3].cbBuffer as usize,
+                    );
                 }
                 SEC_E_INCOMPLETE_MESSAGE => {
                     let mut chunk = [0u8; 8192];
@@ -607,14 +621,11 @@ impl<S: Read + Write> Read for Win32SchannelStream<S> {
                     return Ok(0);
                 }
                 SEC_I_RENEGOTIATE => {
-                    if bufs[3].BufferType == SECBUFFER_EXTRA
-                        && (bufs[3].cbBuffer as usize) < self.enc_in.len()
-                    {
-                        let consumed = self.enc_in.len() - bufs[3].cbBuffer as usize;
-                        self.enc_in.drain(..consumed);
-                    } else {
-                        self.enc_in.clear();
-                    }
+                    retain_extra_bytes(
+                        &mut self.enc_in,
+                        bufs[3].BufferType == SECBUFFER_EXTRA,
+                        bufs[3].cbBuffer as usize,
+                    );
                     self.perform_handshake(false)
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
                 }
@@ -772,6 +783,22 @@ mod tests {
         assert_ne!(flags & CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, 0);
         assert_ne!(schannel_cred_flags() & SCH_CRED_MANUAL_CRED_VALIDATION, 0);
         assert_ne!(schannel_init_flags() & ISC_REQ_MANUAL_CRED_VALIDATION, 0);
+    }
+
+    #[test]
+    fn secbuffer_extra_is_preserved_across_coalesced_records() {
+        let mut buffer = b"record-one-record-two".to_vec();
+        retain_extra_bytes(&mut buffer, true, b"record-two".len());
+        assert_eq!(buffer, b"record-two");
+
+        let mut partial = b"partial".to_vec();
+        let partial_len = partial.len();
+        retain_extra_bytes(&mut partial, true, partial_len);
+        assert_eq!(partial, b"partial");
+
+        let mut consumed = b"all-consumed".to_vec();
+        retain_extra_bytes(&mut consumed, false, 0);
+        assert!(consumed.is_empty());
     }
 
     #[test]

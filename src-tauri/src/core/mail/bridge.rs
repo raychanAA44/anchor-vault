@@ -35,6 +35,19 @@ pub struct ProxyEndpointFrame {
     pub password: Option<String>,
 }
 
+impl ProxyEndpointFrame {
+    fn to_body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({"host": self.host, "port": self.port});
+        if let Some(username) = self.username.as_deref() {
+            body["username"] = serde_json::Value::String(username.to_string());
+        }
+        if let Some(password) = self.password.as_deref() {
+            body["password"] = serde_json::Value::String(password.to_string());
+        }
+        body
+    }
+}
+
 impl std::fmt::Debug for ProxyEndpointFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyEndpointFrame")
@@ -46,23 +59,70 @@ impl std::fmt::Debug for ProxyEndpointFrame {
     }
 }
 
-/// 发往侧车的同步帧。口令仅在进程内存与匿名管道中短暂存在。
-#[derive(Clone, PartialEq, Eq, Serialize)]
+impl Drop for ProxyEndpointFrame {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailAuthMode {
+    Password,
+    Xoauth2,
+}
+
+/// Outbound IMAP sync frame. Credentials exist only in process memory and the
+/// anonymous pipe; `Drop` zeroizes the owned strings.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SyncChannelFrame {
     pub channel_id: String,
     pub host: String,
     pub port: u16,
     pub tls_mode: BridgeTlsMode,
     pub username: String,
-    pub password: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    pub access_token: Option<String>,
+    pub auth_mode: MailAuthMode,
     pub proxy: Option<ProxyEndpointFrame>,
     pub folder: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub uidvalidity: Option<u32>,
     pub last_uid: u32,
     pub max_messages: u32,
     pub is_proton_bridge: bool,
+    pub timeout_ms: u64,
+}
+
+impl SyncChannelFrame {
+    pub fn to_body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "channel_id": self.channel_id,
+            "host": self.host,
+            "port": self.port,
+            "tls_mode": self.tls_mode,
+            "username": self.username,
+            "auth_mode": self.auth_mode,
+            "folder": self.folder,
+            "last_uid": self.last_uid,
+            "max_messages": self.max_messages,
+            "is_proton_bridge": self.is_proton_bridge,
+            "timeout_ms": self.timeout_ms,
+        });
+        if let Some(password) = self.password.as_deref() {
+            body["password"] = serde_json::Value::String(password.to_string());
+        }
+        if let Some(access_token) = self.access_token.as_deref() {
+            body["access_token"] = serde_json::Value::String(access_token.to_string());
+        }
+        if let Some(uidvalidity) = self.uidvalidity {
+            body["uidvalidity"] = serde_json::Value::Number(uidvalidity.into());
+        }
+        if let Some(proxy) = self.proxy.as_ref() {
+            body["proxy"] = proxy.to_body();
+        }
+        body
+    }
 }
 
 impl std::fmt::Debug for SyncChannelFrame {
@@ -73,13 +133,19 @@ impl std::fmt::Debug for SyncChannelFrame {
             .field("port", &self.port)
             .field("tls_mode", &self.tls_mode)
             .field("username", &"<redacted>")
-            .field("password", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("auth_mode", &self.auth_mode)
             .field("proxy", &self.proxy)
             .field("folder", &self.folder)
             .field("uidvalidity", &self.uidvalidity)
             .field("last_uid", &self.last_uid)
             .field("max_messages", &self.max_messages)
             .field("is_proton_bridge", &self.is_proton_bridge)
+            .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
 }
@@ -87,7 +153,11 @@ impl std::fmt::Debug for SyncChannelFrame {
 impl Drop for SyncChannelFrame {
     fn drop(&mut self) {
         self.password.zeroize();
+        self.access_token.zeroize();
         if let Some(proxy) = self.proxy.as_mut() {
+            if let Some(username) = proxy.username.as_mut() {
+                username.zeroize();
+            }
             if let Some(password) = proxy.password.as_mut() {
                 password.zeroize();
             }
@@ -95,41 +165,59 @@ impl Drop for SyncChannelFrame {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum BridgeRequest {
-    Handshake { protocol_version: String },
-    SyncChannel(SyncChannelFrame),
-    Shutdown,
+/// Framed NDJSON envelope shared with the sidecar.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeFrame {
+    pub frame_version: u32,
+    pub req_id: u64,
+    pub seq: u32,
+    pub is_final: bool,
+    pub op: String,
+    #[serde(flatten)]
+    pub body: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum BridgeResponse {
-    HandshakeAck {
-        protocol_version: String,
-        accepted: bool,
-    },
-    SyncStarted {
-        channel_id: String,
-    },
-    SyncMessage {
-        channel_id: String,
-        uidvalidity: u32,
-        uid: u32,
-        raw_message_base64: String,
-    },
-    SyncCompleted {
-        channel_id: String,
-        uidvalidity: u32,
-        fetched_count: u32,
-        uidvalidity_reset: bool,
-    },
-    ShutdownAck,
-    Error {
-        code: String,
-        message: String,
-    },
+impl std::fmt::Debug for BridgeFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&str> = self.body.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        f.debug_struct("BridgeFrame")
+            .field("frame_version", &self.frame_version)
+            .field("req_id", &self.req_id)
+            .field("seq", &self.seq)
+            .field("is_final", &self.is_final)
+            .field("op", &self.op)
+            .field("body_keys", &keys)
+            .finish()
+    }
+}
+
+impl BridgeFrame {
+    pub fn request(req_id: u64, op: &str, body: serde_json::Value) -> Result<Self, IpcError> {
+        let body = body.as_object().cloned().ok_or_else(|| {
+            IpcError::storage("sidecar 请求 body 必须是 JSON 对象")
+        })?;
+        Ok(Self {
+            frame_version: crate::ipc::BRIDGE_FRAME_VERSION,
+            req_id,
+            seq: 0,
+            is_final: true,
+            op: op.to_string(),
+            body,
+        })
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.body.get(key).and_then(serde_json::Value::as_str)
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.body.get(key).and_then(serde_json::Value::as_u64)
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.body.get(key).and_then(serde_json::Value::as_bool)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -143,8 +231,42 @@ pub struct BridgeSyncOutcome {
     pub uidvalidity: u32,
     pub uidvalidity_reset: bool,
     pub messages: Vec<BridgeFetchedMessage>,
+    pub skipped_count: u32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenOutcome {
+    pub access_token: zeroize::Zeroizing<String>,
+    pub refresh_token: Option<zeroize::Zeroizing<String>>,
+    pub expires_in: Option<u64>,
+    pub token_type: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteImageSuccess {
+    pub slot_index: u32,
+    pub mime: String,
+    pub data_uri: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+    pub total_frame_pixels: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteImageFailure {
+    pub slot_index: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteImagesOutcome {
+    pub images: Vec<RemoteImageSuccess>,
+    pub failed_slots: Vec<RemoteImageFailure>,
+    pub total_bytes: u64,
+    pub total_frame_pixels: u64,
+}
 fn base64_value(byte: u8) -> Option<u8> {
     match byte {
         b'A'..=b'Z' => Some(byte - b'A'),
@@ -712,118 +834,570 @@ impl Drop for ActiveBridge {
         self.terminate_and_wait();
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenFrame {
+    pub provider: String,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub client_secret: Option<zeroize::Zeroizing<String>>,
+    pub redirect_uri: String,
+    pub code: Option<zeroize::Zeroizing<String>>,
+    pub code_verifier: Option<zeroize::Zeroizing<String>>,
+    pub refresh_token: Option<zeroize::Zeroizing<String>>,
+    pub grant_type: String,
+    pub proxy: ProxyEndpointFrame,
+    pub timeout_ms: u64,
+}
 
-fn response_kind(response: &BridgeResponse) -> &'static str {
-    match response {
-        BridgeResponse::HandshakeAck { .. } => "handshake_ack",
-        BridgeResponse::SyncStarted { .. } => "sync_started",
-        BridgeResponse::SyncMessage { .. } => "sync_message",
-        BridgeResponse::SyncCompleted { .. } => "sync_completed",
-        BridgeResponse::ShutdownAck => "shutdown_ack",
-        BridgeResponse::Error { .. } => "error",
+impl OAuthTokenFrame {
+    pub fn to_body(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "provider": self.provider,
+            "token_endpoint": self.token_endpoint,
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "grant_type": self.grant_type,
+            "proxy": self.proxy.to_body(),
+            "timeout_ms": self.timeout_ms,
+        });
+        if let Some(secret) = self.client_secret.as_ref() {
+            body["client_secret"] = serde_json::Value::String(secret.to_string());
+        }
+        if let Some(code) = self.code.as_ref() {
+            body["code"] = serde_json::Value::String(code.to_string());
+        }
+        if let Some(verifier) = self.code_verifier.as_ref() {
+            body["code_verifier"] = serde_json::Value::String(verifier.to_string());
+        }
+        if let Some(refresh) = self.refresh_token.as_ref() {
+            body["refresh_token"] = serde_json::Value::String(refresh.to_string());
+        }
+        body
     }
+}
+
+impl std::fmt::Debug for OAuthTokenFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTokenFrame")
+            .field("provider", &self.provider)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("grant_type", &self.grant_type)
+            .field("proxy", &self.proxy)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkerSyncFrame {
+    pub channel_id: String,
+    pub endpoint_url: String,
+    pub bearer_token: zeroize::Zeroizing<String>,
+    pub proxy: ProxyEndpointFrame,
+    pub last_uid: u32,
+    pub max_messages: u32,
+    pub timeout_ms: u64,
+}
+
+impl WorkerSyncFrame {
+    pub fn to_body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "channel_id": self.channel_id,
+            "endpoint_url": self.endpoint_url,
+            "bearer_token": self.bearer_token.to_string(),
+            "proxy": self.proxy.to_body(),
+            "last_uid": self.last_uid,
+            "max_messages": self.max_messages,
+            "timeout_ms": self.timeout_ms,
+        })
+    }
+}
+
+impl std::fmt::Debug for WorkerSyncFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerSyncFrame")
+            .field("channel_id", &self.channel_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("bearer_token", &"<redacted>")
+            .field("proxy", &self.proxy)
+            .field("last_uid", &self.last_uid)
+            .field("max_messages", &self.max_messages)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteImagesFrame {
+    pub slots: Vec<(u32, String)>,
+    pub proxy: ProxyEndpointFrame,
+    pub timeout_ms: u64,
+}
+
+impl RemoteImagesFrame {
+    pub fn to_body(&self) -> serde_json::Value {
+        let slots: Vec<serde_json::Value> = self
+            .slots
+            .iter()
+            .map(|(slot_index, url)| {
+                serde_json::json!({"slot_index": slot_index, "url": url})
+            })
+            .collect();
+        serde_json::json!({
+            "slots": slots,
+            "proxy": self.proxy.to_body(),
+            "timeout_ms": self.timeout_ms,
+        })
+    }
+}
+
+impl std::fmt::Debug for RemoteImagesFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteImagesFrame")
+            .field("slot_count", &self.slots.len())
+            .field("proxy", &self.proxy)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+fn frame_deadline(timeout_ms: u64, margin_ms: u64) -> std::time::Instant {
+    std::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms.saturating_add(margin_ms).max(1))
+}
+
+fn spawn_frame_reader(
+    mut stdout: BufReader<Box<dyn Read + Send>>,
+) -> std::sync::mpsc::Receiver<Result<BridgeFrame, IpcError>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            let mut line: Vec<u8> = Vec::with_capacity(8 * 1024);
+            let read_result = loop {
+                match stdout.fill_buf() {
+                    Ok(available) if available.is_empty() => {
+                        break Err(IpcError::storage("sidecar 提前关闭 stdout"));
+                    }
+                    Ok(available) => {
+                        if let Some(position) =
+                            available.iter().position(|byte| *byte == b'\n')
+                        {
+                            let take = position + 1;
+                            if line.len() + take > crate::ipc::BRIDGE_MAX_FRAME_BYTES {
+                                break Err(IpcError::storage(
+                                    "sidecar 协议帧超过 4 MiB 上限",
+                                ));
+                            }
+                            line.extend_from_slice(&available[..take]);
+                            stdout.consume(take);
+                            break Ok(());
+                        }
+                        if line.len() + available.len()
+                            > crate::ipc::BRIDGE_MAX_FRAME_BYTES
+                        {
+                            break Err(IpcError::storage(
+                                "sidecar 协议帧超过 4 MiB 上限",
+                            ));
+                        }
+                        let consumed = available.len();
+                        line.extend_from_slice(available);
+                        stdout.consume(consumed);
+                    }
+                    Err(err) => {
+                        break Err(IpcError::storage(format!(
+                            "读取 sidecar 失败: {err}"
+                        )))
+                    }
+                }
+            };
+            if let Err(err) = read_result {
+                let _ = sender.send(Err(err));
+                return;
+            }
+            let frame = serde_json::from_slice::<BridgeFrame>(&line)
+                .map_err(|err| IpcError::storage(format!("sidecar 协议帧无法解析: {err}")))
+                .and_then(|frame| {
+                    if frame.frame_version != crate::ipc::BRIDGE_FRAME_VERSION {
+                        return Err(IpcError::storage(format!(
+                            "sidecar frame_version 必须为 {}",
+                            crate::ipc::BRIDGE_FRAME_VERSION
+                        )));
+                    }
+                    Ok(frame)
+                });
+            if sender.send(frame).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
 }
 
 pub struct BridgeIo {
-    pub stdin: Box<dyn Write + Send>,
-    pub stdout: BufReader<Box<dyn Read + Send>>,
+    stdin: Box<dyn Write + Send>,
+    receiver: std::sync::mpsc::Receiver<Result<BridgeFrame, IpcError>>,
+    next_req_id: u64,
 }
 
 impl BridgeIo {
-    fn write_line<T: Serialize>(&mut self, value: &T) -> Result<(), IpcError> {
-        let mut line = serde_json::to_string(value)
+    pub fn new(
+        stdin: Box<dyn Write + Send>,
+        stdout: BufReader<Box<dyn Read + Send>>,
+    ) -> Self {
+        Self {
+            stdin,
+            receiver: spawn_frame_reader(stdout),
+            next_req_id: 1,
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        op: &str,
+        body: serde_json::Value,
+    ) -> Result<u64, IpcError> {
+        let req_id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        let frame = BridgeFrame::request(req_id, op, body)?;
+        let mut encoded = serde_json::to_string(&frame)
             .map_err(|err| IpcError::storage(format!("sidecar 协议序列化失败: {err}")))?;
+        if encoded.len() > crate::ipc::BRIDGE_MAX_FRAME_BYTES {
+            encoded.zeroize();
+            return Err(IpcError::storage("sidecar 请求帧超过 4 MiB 上限"));
+        }
         let result = self
             .stdin
-            .write_all(line.as_bytes())
+            .write_all(encoded.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
             .map_err(|err| IpcError::storage(format!("写入 sidecar 失败: {err}")));
-        line.zeroize();
-        result
+        encoded.zeroize();
+        result?;
+        Ok(req_id)
     }
 
-    pub fn read_response(&mut self) -> Result<BridgeResponse, IpcError> {
-        let mut line = String::new();
-        let read = self
-            .stdout
-            .read_line(&mut line)
-            .map_err(|err| IpcError::storage(format!("读取 sidecar 失败: {err}")))?;
-        if read == 0 {
-            line.zeroize();
-            return Err(IpcError::storage("sidecar 提前关闭 stdout"));
+    fn receive(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<BridgeFrame, IpcError> {
+        let received = match deadline {
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(IpcError::storage("mail-bridge 响应超过截止时间"));
+                }
+                self.receiver
+                    .recv_timeout(deadline.saturating_duration_since(now))
+                    .map_err(|_| IpcError::storage("mail-bridge 响应超时或通道中断"))
+            }
+            None => self
+                .receiver
+                .recv()
+                .map_err(|_| IpcError::storage("mail-bridge 输出通道已关闭")),
+        }?;
+        let frame = received?;
+        if frame.frame_version != crate::ipc::BRIDGE_FRAME_VERSION {
+            return Err(IpcError::storage(
+                "mail-bridge 返回了不支持的 frame_version",
+            ));
         }
-        let parsed = serde_json::from_str(line.trim())
-            .map_err(|err| IpcError::storage(format!("sidecar 协议帧无法解析: {err}")));
-        line.zeroize();
-        parsed
+        Ok(frame)
+    }
+
+    fn read_checked(
+        &mut self,
+        req_id: u64,
+        expected_seq: u32,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<BridgeFrame, IpcError> {
+        let frame = self.receive(deadline)?;
+        if frame.req_id != req_id {
+            return Err(IpcError::storage(format!(
+                "mail-bridge req_id 不匹配（期望 {req_id}，实际 {}）",
+                frame.req_id
+            )));
+        }
+        if frame.seq != expected_seq {
+            return Err(IpcError::storage(format!(
+                "mail-bridge seq 不连续（期望 {expected_seq}，实际 {}）",
+                frame.seq
+            )));
+        }
+        if frame.op == "error" {
+            let code = frame.get_str("code").unwrap_or("unknown").to_string();
+            let message = frame.get_str("message").unwrap_or("未知错误").to_string();
+            return Err(IpcError::storage(format!(
+                "mail-bridge 失败 [{code}]: {message}"
+            )));
+        }
+        Ok(frame)
     }
 
     pub fn handshake(&mut self) -> Result<(), IpcError> {
-        self.write_line(&BridgeRequest::Handshake {
-            protocol_version: BRIDGE_PROTOCOL_VERSION.to_string(),
-        })?;
-        match self.read_response()? {
-            BridgeResponse::HandshakeAck {
-                protocol_version,
-                accepted: true,
-            } if protocol_version == BRIDGE_PROTOCOL_VERSION => Ok(()),
-            BridgeResponse::HandshakeAck { .. } => Err(IpcError::conflict(
-                "mail-bridge 协议版本不匹配，拒绝继续发送凭据",
-            )),
-            BridgeResponse::Error { code, message } => Err(IpcError::storage(format!(
-                "mail-bridge 握手失败 [{code}]: {message}"
-            ))),
-            other => Err(IpcError::storage(format!(
-                "mail-bridge 握手返回意外帧: {}",
-                response_kind(&other)
-            ))),
+        let req_id = self.send_request(
+            "handshake",
+            serde_json::json!({"protocol_version": BRIDGE_PROTOCOL_VERSION}),
+        )?;
+        let deadline = frame_deadline(10_000, 2_000);
+        let response = self.read_checked(req_id, 0, Some(deadline))?;
+        if !response.is_final {
+            return Err(IpcError::storage("mail-bridge 握手返回非终止帧"));
         }
+        if response.op != "handshake_ack" {
+            return Err(IpcError::storage(format!(
+                "mail-bridge 握手返回意外帧: {}",
+                response.op
+            )));
+        }
+        if response.get_bool("accepted") != Some(true) {
+            return Err(IpcError::conflict("mail-bridge 拒绝当前协议版本"));
+        }
+        if response.get_str("protocol_version") != Some(BRIDGE_PROTOCOL_VERSION) {
+            return Err(IpcError::storage("mail-bridge 协议版本回显不一致"));
+        }
+        Ok(())
     }
 
     pub fn sync(&mut self, frame: SyncChannelFrame) -> Result<BridgeSyncOutcome, IpcError> {
-        self.write_line(&BridgeRequest::SyncChannel(frame))?;
-        let mut messages = Vec::new();
+        let timeout_ms = frame.timeout_ms;
+        let req_id = self.send_request("sync_channel", frame.to_body())?;
+        let deadline = frame_deadline(timeout_ms, 10_000);
+        self.collect_stream(req_id, deadline)
+    }
+
+    pub fn worker_sync(
+        &mut self,
+        frame: WorkerSyncFrame,
+    ) -> Result<BridgeSyncOutcome, IpcError> {
+        let timeout_ms = frame.timeout_ms;
+        let req_id = self.send_request("worker_sync", frame.to_body())?;
+        let deadline = frame_deadline(timeout_ms, 10_000);
+        self.collect_stream(req_id, deadline)
+    }
+
+    fn collect_stream(
+        &mut self,
+        req_id: u64,
+        deadline: std::time::Instant,
+    ) -> Result<BridgeSyncOutcome, IpcError> {
+        let mut messages: Vec<BridgeFetchedMessage> = Vec::new();
+        let mut skipped_count = 0u32;
+        let mut seq = 0u32;
         loop {
-            match self.read_response()? {
-                BridgeResponse::SyncStarted { .. } => {}
-                BridgeResponse::SyncMessage {
-                    uid,
-                    raw_message_base64,
-                    ..
-                } => {
-                    messages.push(BridgeFetchedMessage {
-                        uid,
-                        raw_eml: base64_decode(&raw_message_base64)?,
-                    });
+            let response = self.read_checked(req_id, seq, Some(deadline))?;
+            match response.op.as_str() {
+                "sync_message" => {
+                    if response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 同步消息帧不得为 is_final",
+                        ));
+                    }
+                    let uid = response
+                        .get_u64("uid")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| IpcError::storage("mail-bridge 消息缺少合法 uid"))?;
+                    let encoded = response
+                        .get_str("raw_message_base64")
+                        .ok_or_else(|| IpcError::storage("mail-bridge 消息缺少 EML"))?;
+                    let raw_eml = base64_decode(encoded)?;
+                    messages.push(BridgeFetchedMessage { uid, raw_eml });
+                    seq = seq.saturating_add(1);
                 }
-                BridgeResponse::SyncCompleted {
-                    uidvalidity,
-                    fetched_count,
-                    uidvalidity_reset,
-                    ..
-                } => {
-                    if fetched_count as usize != messages.len() {
+                "sync_message_error" => {
+                    if response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 单条消息错误帧不得为 is_final",
+                        ));
+                    }
+                    skipped_count = skipped_count.saturating_add(1);
+                    seq = seq.saturating_add(1);
+                }
+                "sync_completed" => {
+                    if !response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 同步完成帧必须 is_final=true",
+                        ));
+                    }
+                    let uidvalidity = response
+                        .get_u64("uidvalidity")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            IpcError::storage("mail-bridge 同步完成缺少 uidvalidity")
+                        })?;
+                    let uidvalidity_reset =
+                        response.get_bool("uidvalidity_reset").unwrap_or(false);
+                    let fetched_count = response.get_u64("fetched_count").unwrap_or(0);
+                    let skipped = response.get_u64("skipped_count").unwrap_or(0);
+                    if fetched_count as usize != messages.len()
+                        || skipped as u32 != skipped_count
+                    {
                         return Err(IpcError::storage(format!(
-                            "mail-bridge 报文数量不一致：声明 {fetched_count}，实际 {}",
-                            messages.len()
+                            "mail-bridge 报文数量不一致：声明 {fetched_count}+{skipped}，实际 {}+{}",
+                            messages.len(),
+                            skipped_count
                         )));
                     }
                     return Ok(BridgeSyncOutcome {
                         uidvalidity,
                         uidvalidity_reset,
                         messages,
+                        skipped_count,
                     });
-                }
-                BridgeResponse::Error { code, message } => {
-                    return Err(IpcError::storage(format!(
-                        "mail-bridge 同步失败 [{code}]: {message}"
-                    )))
                 }
                 other => {
                     return Err(IpcError::storage(format!(
-                        "mail-bridge 同步返回意外帧: {}",
-                        response_kind(&other)
+                        "mail-bridge 同步返回意外帧: {other}"
+                    )))
+                }
+            }
+        }
+    }
+
+    pub fn oauth_token(
+        &mut self,
+        frame: OAuthTokenFrame,
+    ) -> Result<OAuthTokenOutcome, IpcError> {
+        let timeout_ms = frame.timeout_ms;
+        let req_id = self.send_request("oauth_token", frame.to_body())?;
+        let deadline = frame_deadline(timeout_ms, 10_000);
+        let response = self.read_checked(req_id, 0, Some(deadline))?;
+        if !response.is_final || response.op != "oauth_token" {
+            return Err(IpcError::storage(format!(
+                "mail-bridge OAuth 返回意外帧: {}",
+                response.op
+            )));
+        }
+        let access_token = response
+            .get_str("access_token")
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| IpcError::storage("mail-bridge OAuth 响应缺少 access_token"))?;
+        Ok(OAuthTokenOutcome {
+            access_token: zeroize::Zeroizing::new(access_token.to_string()),
+            refresh_token: response
+                .get_str("refresh_token")
+                .map(|value| zeroize::Zeroizing::new(value.to_string())),
+            expires_in: response.get_u64("expires_in"),
+            token_type: response.get_str("token_type").map(str::to_string),
+            scope: response.get_str("scope").map(str::to_string),
+        })
+    }
+
+    pub fn fetch_remote_images(
+        &mut self,
+        frame: RemoteImagesFrame,
+    ) -> Result<RemoteImagesOutcome, IpcError> {
+        let timeout_ms = frame.timeout_ms.min(30_000);
+        let req_id = self.send_request("fetch_remote_images", frame.to_body())?;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.max(1));
+        let mut outcome = RemoteImagesOutcome::default();
+        let mut seq = 0u32;
+        loop {
+            let response = self.read_checked(req_id, seq, Some(deadline))?;
+            match response.op.as_str() {
+                "remote_image" => {
+                    if response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 远程图片帧不得为 is_final",
+                        ));
+                    }
+                    let slot_index = response
+                        .get_u64("slot_index")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            IpcError::storage("mail-bridge 远程图片缺少 slot_index")
+                        })?;
+                    let mime = response
+                        .get_str("mime")
+                        .ok_or_else(|| IpcError::storage("mail-bridge 远程图片缺少 mime"))?
+                        .to_string();
+                    let data_uri = response
+                        .get_str("data_uri")
+                        .ok_or_else(|| {
+                            IpcError::storage("mail-bridge 远程图片缺少 data_uri")
+                        })?
+                        .to_string();
+                    let width = response
+                        .get_u64("width")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(0);
+                    let height = response
+                        .get_u64("height")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(0);
+                    let byte_len = response.get_u64("byte_len").unwrap_or(0);
+                    let total_frame_pixels =
+                        response.get_u64("total_frame_pixels").unwrap_or(0);
+                    outcome.images.push(RemoteImageSuccess {
+                        slot_index,
+                        mime,
+                        data_uri,
+                        width,
+                        height,
+                        byte_len,
+                        total_frame_pixels,
+                    });
+                    seq = seq.saturating_add(1);
+                }
+                "remote_image_failure" => {
+                    if response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 图片失败帧不得为 is_final",
+                        ));
+                    }
+                    let slot_index = response
+                        .get_u64("slot_index")
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or_else(|| {
+                            IpcError::storage("mail-bridge 图片失败帧缺少 slot_index")
+                        })?;
+                    let reason = response
+                        .get_str("reason")
+                        .unwrap_or("image_fetch_failed")
+                        .to_string();
+                    outcome
+                        .failed_slots
+                        .push(RemoteImageFailure { slot_index, reason });
+                    seq = seq.saturating_add(1);
+                }
+                "remote_images_completed" => {
+                    if !response.is_final {
+                        return Err(IpcError::storage(
+                            "mail-bridge 图片完成帧必须 is_final=true",
+                        ));
+                    }
+                    let fetched = response.get_u64("fetched_count").unwrap_or(0);
+                    let failed = response.get_u64("failed_count").unwrap_or(0);
+                    if fetched as usize != outcome.images.len()
+                        || failed as usize != outcome.failed_slots.len()
+                    {
+                        return Err(IpcError::storage(
+                            "mail-bridge 图片结果数量与完成帧不一致",
+                        ));
+                    }
+                    outcome.total_bytes = response.get_u64("total_bytes").unwrap_or(0);
+                    outcome.total_frame_pixels =
+                        response.get_u64("total_frame_pixels").unwrap_or(0);
+                    return Ok(outcome);
+                }
+                other => {
+                    return Err(IpcError::storage(format!(
+                        "mail-bridge 图片返回意外帧: {other}"
                     )))
                 }
             }
@@ -831,14 +1405,16 @@ impl BridgeIo {
     }
 
     pub fn shutdown(&mut self) -> Result<(), IpcError> {
-        self.write_line(&BridgeRequest::Shutdown)?;
-        match self.read_response()? {
-            BridgeResponse::ShutdownAck => Ok(()),
-            other => Err(IpcError::storage(format!(
+        let req_id = self.send_request("shutdown", serde_json::json!({}))?;
+        let deadline = frame_deadline(5_000, 2_000);
+        let response = self.read_checked(req_id, 0, Some(deadline))?;
+        if !response.is_final || response.op != "shutdown_ack" {
+            return Err(IpcError::storage(format!(
                 "mail-bridge 关闭返回意外帧: {}",
-                response_kind(&other)
-            ))),
+                response.op
+            )));
         }
+        Ok(())
     }
 }
 
@@ -902,10 +1478,7 @@ where
         }
         Ok((
             bridge,
-            BridgeIo {
-                stdin: Box::new(stdin),
-                stdout: BufReader::new(Box::new(stdout)),
-            },
+            BridgeIo::new(Box::new(stdin), BufReader::new(Box::new(stdout))),
         ))
     }
 }
@@ -1223,10 +1796,10 @@ mod win32 {
                     job: job as isize,
                     thread: info.h_thread as isize,
                 },
-                BridgeIo {
-                    stdin: Box::new(stdin),
-                    stdout: std::io::BufReader::new(Box::new(stdout)),
-                },
+                BridgeIo::new(
+                    Box::new(stdin),
+                    std::io::BufReader::new(Box::new(stdout)),
+                ),
             ))
         }
     }
@@ -1302,5 +1875,217 @@ mod tests {
         bridge.terminate_and_wait();
         bridge.terminate_and_wait();
         bridge.mark_finished();
+    }
+}
+
+#[cfg(test)]
+mod batch1_bridge_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::{Duration, Instant};
+
+    fn io_with_script(script: &str) -> BridgeIo {
+        BridgeIo::new(
+            Box::new(Vec::<u8>::new()),
+            BufReader::new(Box::new(Cursor::new(script.as_bytes().to_vec()))),
+        )
+    }
+
+    fn frame_line(
+        frame_version: u32,
+        req_id: u64,
+        seq: u32,
+        is_final: bool,
+        op: &str,
+        body: serde_json::Value,
+    ) -> String {
+        let mut object = body.as_object().cloned().unwrap_or_default();
+        object.insert("frame_version".into(), serde_json::json!(frame_version));
+        object.insert("req_id".into(), serde_json::json!(req_id));
+        object.insert("seq".into(), serde_json::json!(seq));
+        object.insert("is_final".into(), serde_json::json!(is_final));
+        object.insert("op".into(), serde_json::json!(op));
+        serde_json::to_string(&object).unwrap() + "\n"
+    }
+
+    #[test]
+    fn wrong_frame_version_is_rejected() {
+        let mut io = io_with_script(&frame_line(
+            2,
+            1,
+            0,
+            true,
+            "handshake_ack",
+            serde_json::json!({"accepted": true}),
+        ));
+        assert!(io.receive(None).is_err());
+    }
+
+    #[test]
+    fn req_id_and_seq_mismatch_are_rejected() {
+        let mut io = io_with_script(&frame_line(
+            1,
+            9,
+            0,
+            true,
+            "sync_completed",
+            serde_json::json!({}),
+        ));
+        assert!(io.read_checked(1, 0, None).is_err());
+
+        let mut io = io_with_script(&frame_line(
+            1,
+            1,
+            4,
+            false,
+            "sync_message",
+            serde_json::json!({}),
+        ));
+        assert!(io.read_checked(1, 0, None).is_err());
+    }
+
+    #[test]
+    fn streaming_collects_messages_skips_and_final_summary() {
+        let encoded = base64_encode(b"From: a@example.com\r\n\r\nhello");
+        let mut script = String::new();
+        script.push_str(&frame_line(
+            1,
+            7,
+            0,
+            false,
+            "sync_message",
+            serde_json::json!({"uid": 11, "uidvalidity": 5, "raw_message_base64": encoded}),
+        ));
+        script.push_str(&frame_line(
+            1,
+            7,
+            1,
+            false,
+            "sync_message_error",
+            serde_json::json!({"uid": 12, "reason": "message_exceeds_frame_limit"}),
+        ));
+        script.push_str(&frame_line(
+            1,
+            7,
+            2,
+            true,
+            "sync_completed",
+            serde_json::json!({
+                "uidvalidity": 5,
+                "uidvalidity_reset": false,
+                "fetched_count": 1,
+                "skipped_count": 1,
+            }),
+        ));
+        let mut io = io_with_script(&script);
+        let outcome = io
+            .collect_stream(7, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(outcome.uidvalidity, 5);
+        assert_eq!(outcome.messages.len(), 1);
+        assert_eq!(outcome.messages[0].uid, 11);
+        assert_eq!(outcome.messages[0].raw_eml, b"From: a@example.com\r\n\r\nhello");
+        assert_eq!(outcome.skipped_count, 1);
+    }
+
+    #[test]
+    fn count_mismatch_in_final_summary_is_rejected() {
+        let mut script = String::new();
+        script.push_str(&frame_line(
+            1,
+            7,
+            0,
+            true,
+            "sync_completed",
+            serde_json::json!({
+                "uidvalidity": 5,
+                "fetched_count": 3,
+                "skipped_count": 0,
+            }),
+        ));
+        let mut io = io_with_script(&script);
+        assert!(io
+            .collect_stream(7, Instant::now() + Duration::from_secs(2))
+            .is_err());
+    }
+
+    #[test]
+    fn oversized_incoming_frame_is_rejected() {
+        let mut script = b"{\"frame_version\":1,\"req_id\":1,\"seq\":0,\"is_final\":true,\"op\":\"sync_completed\",\"pad\":\"".to_vec();
+        script.extend(std::iter::repeat(b'A').take(crate::ipc::BRIDGE_MAX_FRAME_BYTES + 1));
+        script.extend_from_slice(b"\"}\n");
+        let mut io = BridgeIo::new(
+            Box::new(Vec::<u8>::new()),
+            BufReader::new(Box::new(Cursor::new(script))),
+        );
+        let err = io.receive(None).unwrap_err();
+        assert!(err.message.contains("4 MiB"));
+    }
+
+    #[test]
+    fn timeout_waiting_for_hanging_sidecar_is_bounded() {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let stdout = child.stdout.take().unwrap();
+        let mut io = BridgeIo::new(
+            Box::new(Vec::<u8>::new()),
+            BufReader::new(Box::new(stdout)),
+        );
+        let started = Instant::now();
+        let err = io
+            .receive(Some(Instant::now() + Duration::from_millis(150)))
+            .unwrap_err();
+        assert!(err.message.contains("超时") || err.message.contains("中断"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let bridge = ActiveBridge::from_test_child(child);
+        bridge.terminate_and_wait();
+        bridge.terminate_and_wait();
+    }
+
+    #[test]
+    fn debug_redacts_oauth_and_worker_secrets() {
+        let frame = OAuthTokenFrame {
+            provider: "gmail_oauth2".to_string(),
+            token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
+            client_id: "client".to_string(),
+            client_secret: Some(zeroize::Zeroizing::new("secret-value".to_string())),
+            redirect_uri: "http://127.0.0.1:1/callback".to_string(),
+            code: Some(zeroize::Zeroizing::new("auth-code".to_string())),
+            code_verifier: Some(zeroize::Zeroizing::new("pkce-secret".to_string())),
+            refresh_token: Some(zeroize::Zeroizing::new("refresh-value".to_string())),
+            grant_type: "authorization_code".to_string(),
+            proxy: ProxyEndpointFrame {
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: Some("u".to_string()),
+                password: Some("p".to_string()),
+            },
+            timeout_ms: 1000,
+        };
+        let debug = format!("{frame:?}");
+        for secret in ["secret-value", "auth-code", "pkce-secret", "refresh-value"] {
+            assert!(!debug.contains(secret));
+        }
+        let worker = WorkerSyncFrame {
+            channel_id: "mch".to_string(),
+            endpoint_url: "https://worker.example/feed".to_string(),
+            bearer_token: zeroize::Zeroizing::new("bearer-secret".to_string()),
+            proxy: frame.proxy.clone(),
+            last_uid: 0,
+            max_messages: 10,
+            timeout_ms: 1000,
+        };
+        assert!(!format!("{worker:?}").contains("bearer-secret"));
     }
 }

@@ -26,7 +26,7 @@ use crate::ipc::{
 use crate::mail::bridge;
 use crate::mail::extract::{self, ExtractedMail, OTP_MASK};
 use crate::mail::parser::{parse_eml, ParsedEmail};
-use crate::mail::sanitize::{sanitize_html, SanitizedContent};
+use crate::mail::sanitize::{sanitize_html_with_slots, SanitizedContent};
 
 pub const OTP_TTL_MS: i64 = 10 * 60 * 1000;
 const PREVIEW_MAX_CHARS: usize = 280;
@@ -107,6 +107,12 @@ struct MailMeta {
     signals: MetaSignals,
     #[serde(default)]
     plain_preview: String,
+    #[serde(default)]
+    sanitized_html_sha256: String,
+    #[serde(default)]
+    remote_image_slots: Vec<String>,
+    #[serde(default)]
+    remote_image_count: u32,
 }
 
 struct PreparedRow {
@@ -191,6 +197,8 @@ fn build_meta(
     sanitized: &SanitizedContent,
     extracted: &ExtractedMail,
     plain_preview: &str,
+    sanitized_html_sha256: &str,
+    remote_image_urls: &[String],
 ) -> MailMeta {
     MailMeta {
         blocked_items: sanitized.blocked_items.clone(),
@@ -204,6 +212,17 @@ fn build_meta(
             detected_domain: extracted.detected_domain.clone(),
         },
         plain_preview: plain_preview.chars().take(PREVIEW_MAX_CHARS).collect(),
+        sanitized_html_sha256: sanitized_html_sha256.to_string(),
+        remote_image_slots: remote_image_urls.to_vec(),
+        remote_image_count: {
+            let total_remote: u32 = sanitized
+                .blocked_items
+                .iter()
+                .filter(|item| matches!(item.kind.as_str(), "remote_image" | "tracking_pixel"))
+                .map(|item| item.count)
+                .sum();
+            total_remote.max(remote_image_urls.len().min(u32::MAX as usize) as u32)
+        },
     }
 }
 
@@ -222,7 +241,8 @@ fn prepare_message(
     now: i64,
 ) -> Result<(PreparedRow, Option<PendingOtp>), IpcError> {
     let parsed = parse_eml(raw_eml).map_err(IpcError::validation_failed)?;
-    let sanitized = sanitize_html(&parsed.text_html);
+    let (sanitized, remote_image_urls, _sanitized_html_sha256) =
+        sanitize_html_with_slots(&parsed.text_html);
     let extracted = extract::extract(&parsed, &sanitized);
     let (subject, from_name, summary_text) = redact_email(&parsed, &extracted);
     let plain_preview = extract::redact_otp_digits_many(
@@ -272,10 +292,17 @@ fn prepare_message(
     } else {
         (None, None)
     };
-    let meta = build_meta(&sanitized, &extracted, &plain_preview);
     let redacted_html = extract::redact_otp_digits_many(
         &sanitized.html,
         extracted.otp_candidates.as_slice(),
+    );
+    let sanitized_html_sha256 = crypto::sha256_hex(redacted_html.as_bytes());
+    let meta = build_meta(
+        &sanitized,
+        &extracted,
+        &plain_preview,
+        &sanitized_html_sha256,
+        &remote_image_urls,
     );
     let reading_copy = format!("{}{}", redacted_html, meta_comment(&meta));
     let sanitized_ref = cold
@@ -945,6 +972,9 @@ pub fn get_sanitized_body(
         blocked_items: Vec::new(),
         signals: MetaSignals::default(),
         plain_preview: String::new(),
+        sanitized_html_sha256: String::new(),
+        remote_image_slots: Vec::new(),
+        remote_image_count: 0,
     });
     let message = &stored.message;
     let otp_active = message.verification_code_ref.is_some()
@@ -956,7 +986,16 @@ pub fn get_sanitized_body(
         .verification_code_ref
         .as_ref()
         .map(|reference| reference.cold_blob_id.clone());
-    let sanitized_html_sha256 = crypto::sha256_hex(sanitized_html.as_bytes());
+    let sanitized_html_sha256 = if meta.sanitized_html_sha256.len() == 64 {
+        meta.sanitized_html_sha256.clone()
+    } else {
+        crypto::sha256_hex(sanitized_html.as_bytes())
+    };
+    let remote_image_count = if meta.remote_image_count > 0 {
+        meta.remote_image_count
+    } else {
+        meta.remote_image_slots.len().min(u32::MAX as usize) as u32
+    };
     Ok(MailSanitizedBodyResponse {
         message_id: message.id.clone(),
         sanitized_html,
@@ -964,7 +1003,7 @@ pub fn get_sanitized_body(
         blocked_resource_count: stored.blocked_resource_count,
         blocked_items: meta.blocked_items,
         sanitized_html_sha256,
-        remote_image_count: 0,
+        remote_image_count,
         extracted_signals: MailExtractedSignals {
             otp_present: message.verification_code_ref.is_some(),
             otp_blob_id,
@@ -1002,6 +1041,58 @@ pub fn get_sanitized_body(
     })
 }
 
+pub struct RemoteImagePlan {
+    pub channel_id: Option<String>,
+    pub sanitized_html_sha256: String,
+    pub slots: Vec<(u32, String)>,
+}
+
+/// Extract only slot-indexed `https://` URLs from the encrypted sanitized body.
+/// Arbitrary caller-supplied URLs are never accepted.
+pub fn remote_image_plan(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    message_id: &str,
+    expected_sanitized_html_sha256: Option<&str>,
+) -> Result<RemoteImagePlan, IpcError> {
+    let stored = repo::get_mail_message_stored(db, message_id)?;
+    if stored.deleted_at.is_some() {
+        return Err(IpcError::not_found("邮件已删除"));
+    }
+    let reference = stored
+        .sanitized_html_ref
+        .ok_or_else(|| IpcError::not_found("邮件缺少净化阅读副本"))?;
+    let bytes = cold.get(&reference.blob_id).map_err(IpcError::storage)?;
+    let html = String::from_utf8(bytes).map_err(|_| IpcError::storage("净化阅读副本不是 UTF-8"))?;
+    let (clean_html, meta) = parse_meta(&html);
+    let meta = meta.ok_or_else(|| IpcError::not_found("净化阅读副本缺少图片元数据"))?;
+    let sanitized_html_sha256 = if meta.sanitized_html_sha256.len() == 64 {
+        meta.sanitized_html_sha256
+    } else {
+        crypto::sha256_hex(clean_html.as_bytes())
+    };
+    if let Some(expected) = expected_sanitized_html_sha256 {
+        let expected = expected.trim().to_ascii_lowercase();
+        if expected != sanitized_html_sha256 {
+            return Err(IpcError::conflict(
+                "净化阅读副本已变化，请重新打开邮件后再拉取远程图片",
+            ));
+        }
+    }
+    let slots = meta
+        .remote_image_slots
+        .into_iter()
+        .enumerate()
+        .take(20)
+        .map(|(index, url)| (index as u32, url))
+        .collect();
+    Ok(RemoteImagePlan {
+        channel_id: stored.channel_id,
+        sanitized_html_sha256,
+        slots,
+    })
+}
+
 pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
@@ -1018,7 +1109,8 @@ pub fn proxy_config(
     let raw: Option<String> = db
         .conn()
         .query_row(
-            "SELECT attributes_json FROM entities WHERE id = ?1 AND entity_type = 'proxy_node';",
+            "SELECT attributes_json FROM entities \
+             WHERE id = ?1 AND entity_type = 'proxy_node' AND archived_at IS NULL;",
             params![proxy_id],
             |row| row.get(0),
         )

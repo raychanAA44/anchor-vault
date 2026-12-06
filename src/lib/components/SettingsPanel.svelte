@@ -10,17 +10,19 @@
     hasTauriRuntime,
     listMailChannels,
     listPasswordPatterns,
+    listProxyNodeDetails,
     lockVault as lockVaultIpc,
     refreshSecurityStatus,
     reset as resetVaultStore,
     rotatePassphrase,
     setMailPolicy,
+    setProxyEgressPolicy,
     updateSecurityPrefs,
     upsertMailChannel,
     upsertPasswordPattern,
     vaultStore,
   } from "../stores/vaultStore.svelte";
-  import type { CheckPassphraseStrengthResponse, PasswordPatternSummary, SecurityPrefs, UpsertMailChannelRequest } from "../types";
+  import type { CheckPassphraseStrengthResponse, Entity, PasswordPatternSummary, SecurityPrefs, UpsertMailChannelRequest } from "../types";
   import { t } from "../i18n";
   import { untrack } from "svelte";
 
@@ -94,6 +96,7 @@
         void refreshSecurityStatus().catch(() => {});
         void getSecurityPrefs().catch(() => {});
         void listMailChannels().catch(() => {});
+        void refreshProxyEgressList().catch(() => {});
       }
       void loadPatterns();
     });
@@ -221,6 +224,58 @@
   let syncingCache = $state(false);
   let lastCacheSync = $state<string | null>(null);
   const mailChannelViews = $derived(vaultStore.mailChannels);
+  let proxyDetails = $state<Entity[]>([]);
+  let proxyLoading = $state(false);
+  let proxyTogglingId = $state<string | null>(null);
+
+  function proxyEgressOf(e: Entity): boolean {
+    const a = (e.attributes ?? {}) as unknown as Record<string, unknown>;
+    return a.egress_private_ip_blocked === true;
+  }
+  function proxyHostPort(e: Entity): string {
+    const a = (e.attributes ?? {}) as unknown as Record<string, unknown>;
+    const h = typeof a.host === "string" ? a.host : "";
+    const p = typeof a.port === "number" ? String(a.port) : "";
+    if (h && p) return h + ":" + p;
+    return h || p || "";
+  }
+  async function refreshProxyEgressList(): Promise<void> {
+    if (!hasTauriRuntime()) {
+      proxyDetails = [];
+      return;
+    }
+    if (proxyLoading) return;
+    proxyLoading = true;
+    try {
+      const list = await listProxyNodeDetails();
+      untrack(() => {
+        proxyDetails = list ?? [];
+      });
+    } catch {
+      untrack(() => {
+        proxyDetails = [];
+      });
+    } finally {
+      proxyLoading = false;
+    }
+  }
+  async function toggleProxyEgress(e: Entity): Promise<void> {
+    if (!hasTauriRuntime() || proxyTogglingId) return;
+    proxyTogglingId = e.id;
+    try {
+      const next = !proxyEgressOf(e);
+      const saved = await setProxyEgressPolicy(e.id, next);
+      if (saved) {
+        await refreshProxyEgressList();
+        showToast(appState.lang === "zh" ? (next ? "已开启受信出口" : "已关闭受信出口") : (next ? "Egress enforced ON" : "Egress enforced OFF"));
+      }
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "切换失败" : "Toggle failed"));
+    } finally {
+      proxyTogglingId = null;
+    }
+  }
 
   function setCacheDays(days: 0 | 30 | 90) {
     setMailPolicy({ defaultCacheDays: days });
@@ -655,6 +710,28 @@
         {#if lastCacheSync}
           <div class="st-hint f-mono diff-pulse">{lastCacheSync}</div>
         {/if}
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "受信出口策略（代理服务端硬拦截）" : "Trusted-egress policy"}</div>
+        {#if proxyLoading}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
+        {:else if proxyDetails.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点" : "No proxy nodes"}</div>
+        {:else}
+          {#each proxyDetails as px (px.id)}
+            <div class="st-row">
+              <span class="st-label f-mono">{px.display_name}{proxyHostPort(px) ? " · " + proxyHostPort(px) : ""}</span>
+              <button
+                class="st-toggle"
+                class:on={proxyEgressOf(px)}
+                onclick={() => void toggleProxyEgress(px)}
+                disabled={proxyTogglingId === px.id}
+                aria-pressed={proxyEgressOf(px)}
+              >{proxyEgressOf(px) ? "ON" : "OFF"}</button>
+            </div>
+          {/each}
+        {/if}
+        <div class="st-warn f-mono">
+          <span>{appState.lang === "zh" ? "默认关闭。仅当您确认该代理服务端已硬拦截私网/回环(127.0.0.1/::1)/链路本地(169.254.0.0/16)出口时才可开启，否则邮件远图与自定义 Cloudflare Worker 将被拒绝。" : "Disabled by default. Enable ONLY after verifying the proxy server blocks private, loopback, and link-local (169.254.0.0/16) egress; otherwise remote images and custom Cloudflare Workers stay blocked."}</span>
+        </div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "2A 远程追踪图与外链资源" : "2A remote tracking & externals"}</span>

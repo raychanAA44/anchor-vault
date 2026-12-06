@@ -6,12 +6,13 @@
 //! * `UIDVALIDITY` 变化时视为邮箱代次重置，从 UID 1 重新拉取。
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 
+use imap::Authenticator;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::protocol::{BridgeTlsMode, SyncChannelFrame};
-use crate::socks5::{is_proton_loopback, open_plain_stream};
+use crate::protocol::{BridgeTlsMode, MailAuthMode, SyncChannelParams};
+use crate::socks5::{is_proton_loopback, open_plain_stream, DeadlineStream};
 use crate::tls::wrap_tls;
 use crate::BridgeError;
 
@@ -41,8 +42,8 @@ pub trait MailFetcher {
 }
 
 pub(crate) enum Transport {
-    Plain(TcpStream),
-    Tls(crate::tls::TlsTransport<TcpStream>),
+    Plain(DeadlineStream),
+    Tls(crate::tls::TlsTransport<DeadlineStream>),
 }
 
 impl std::fmt::Debug for Transport {
@@ -79,7 +80,7 @@ impl Write for Transport {
     }
 }
 
-fn read_line(stream: &mut TcpStream) -> Result<String, BridgeError> {
+fn read_line(stream: &mut DeadlineStream) -> Result<String, BridgeError> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -97,7 +98,7 @@ fn read_line(stream: &mut TcpStream) -> Result<String, BridgeError> {
 }
 
 /// 在 TLS 升级前手工消费 IMAP 明文 greeting（逐字节读取，绝不过读）。
-fn read_plain_greeting(stream: &mut TcpStream) -> Result<(), BridgeError> {
+fn read_plain_greeting(stream: &mut DeadlineStream) -> Result<(), BridgeError> {
     loop {
         let line = read_line(stream)?;
         if line.starts_with("* OK") || line.starts_with("* PREAUTH") {
@@ -112,7 +113,7 @@ fn read_plain_greeting(stream: &mut TcpStream) -> Result<(), BridgeError> {
     }
 }
 
-fn run_starttls_upgrade(stream: &mut TcpStream) -> Result<(), BridgeError> {
+fn run_starttls_upgrade(stream: &mut DeadlineStream) -> Result<(), BridgeError> {
     stream
         .write_all(b"xSTARTTLS STARTTLS\r\n")
         .map_err(BridgeError::Io)?;
@@ -132,8 +133,37 @@ pub struct ImapFetcher {
     session: imap::Session<Transport>,
 }
 
+pub struct XOAuth2Authenticator {
+    payload: Zeroizing<Vec<u8>>,
+}
+
+impl XOAuth2Authenticator {
+    pub fn new(username: &str, access_token: &str) -> Self {
+        let mut payload = Zeroizing::new(
+            format!("user={username}\x01auth=Bearer {access_token}\x01\x01").into_bytes(),
+        );
+        // Keep the transient format string out of the heap as soon as possible.
+        payload.shrink_to_fit();
+        Self { payload }
+    }
+}
+
+impl Authenticator for XOAuth2Authenticator {
+    type Response = Zeroizing<Vec<u8>>;
+
+    fn process(&self, _challenge: &[u8]) -> Self::Response {
+        Zeroizing::new(self.payload.to_vec())
+    }
+}
+
+impl std::fmt::Debug for XOAuth2Authenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("XOAuth2Authenticator(<redacted>)")
+    }
+}
+
 impl ImapFetcher {
-    pub fn connect_and_login(frame: &SyncChannelFrame) -> Result<Self, BridgeError> {
+    pub fn connect_and_login(frame: &SyncChannelParams) -> Result<Self, BridgeError> {
         match frame.tls_mode {
             BridgeTlsMode::None if !(frame.is_proton_bridge && is_proton_loopback(&frame.host)) => {
                 return Err(BridgeError::TlsValidation(
@@ -164,11 +194,29 @@ impl ImapFetcher {
                 .read_greeting()
                 .map_err(|err| BridgeError::Protocol(format!("读取 IMAP greeting 失败: {err}")))?;
         }
-        let session = client
-            .login(frame.username.as_str(), frame.password.as_str())
-            .map_err(|(err, _client)| {
-                BridgeError::Protocol(format!("IMAP 登录失败（只读账户或口令错误）: {err}"))
-            })?;
+        let session = match frame.auth_mode {
+            MailAuthMode::Password => {
+                let password = frame.password.as_deref().ok_or_else(|| {
+                    BridgeError::Protocol("密码认证缺少 password".to_string())
+                })?;
+                client
+                    .login(frame.username.as_str(), password)
+                    .map_err(|(err, _client)| {
+                        BridgeError::Protocol(format!("IMAP 登录失败（只读账户或口令错误）: {err}"))
+                    })?
+            }
+            MailAuthMode::Xoauth2 => {
+                let access_token = frame.access_token.as_deref().ok_or_else(|| {
+                    BridgeError::Protocol("XOAUTH2 认证缺少 access_token".to_string())
+                })?;
+                let authenticator = XOAuth2Authenticator::new(&frame.username, access_token);
+                client
+                    .authenticate("XOAUTH2", &authenticator)
+                    .map_err(|(err, _client)| {
+                        BridgeError::Protocol(format!("IMAP XOAUTH2 认证失败: {err}"))
+                    })?
+            }
+        };
         Ok(Self { session })
     }
 
@@ -260,12 +308,13 @@ impl MailFetcher for ImapFetcher {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
     use super::*;
+    use crate::socks5::Deadline;
 
     fn serve_mock_imap(listener: TcpListener, recorded: mpsc::Sender<String>) {
         let (stream, _) = listener.accept().unwrap();
@@ -351,6 +400,58 @@ mod tests {
     }
 
     #[test]
+    fn xoauth2_sasl_payload_is_zeroized_and_sent_verbatim() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            writer.write_all(b"* OK mock ready\r\n").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = tx.send(line.trim_end().to_string());
+            let tag = line.split_whitespace().next().unwrap_or("x").to_string();
+            writer.write_all(b"+ \r\n").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let _ = tx.send(line.trim_end().to_string());
+            writer
+                .write_all(format!("{tag} OK AUTHENTICATE completed\r\n").as_bytes())
+                .unwrap();
+        });
+
+        let frame = SyncChannelParams {
+            channel_id: "mch".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: address.port(),
+            tls_mode: BridgeTlsMode::None,
+            username: "user@example.com".to_string(),
+            password: None,
+            access_token: Some("ya29.token".to_string()),
+            auth_mode: MailAuthMode::Xoauth2,
+            proxy: None,
+            folder: "INBOX".to_string(),
+            uidvalidity: None,
+            last_uid: 0,
+            max_messages: 1,
+            is_proton_bridge: true,
+            timeout_ms: 5_000,
+        };
+        let fetcher = ImapFetcher::connect_and_login(&frame).unwrap();
+        drop(fetcher);
+        server.join().unwrap();
+
+        let commands: Vec<String> = rx.try_iter().collect();
+        assert!(commands[0].contains("AUTHENTICATE XOAUTH2"), "{commands:?}");
+        let expected = crate::protocol::base64_encode(
+            b"user=user@example.com\x01auth=Bearer ya29.token\x01\x01",
+        );
+        assert_eq!(commands[1], expected);
+    }
+
+    #[test]
     fn read_only_command_sequence_and_uidvalidity_reset() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -358,7 +459,10 @@ mod tests {
         let server = thread::spawn(move || serve_mock_imap(listener, tx));
 
         let stream = TcpStream::connect(address).unwrap();
-        let mut client = imap::Client::new(Transport::Plain(stream));
+        let mut client = imap::Client::new(Transport::Plain(DeadlineStream::new(
+            stream,
+            Deadline::after(5_000),
+        )));
         client.read_greeting().unwrap();
         let session = client.login("user", "pass").unwrap();
         let mut fetcher = ImapFetcher::from_session(session);

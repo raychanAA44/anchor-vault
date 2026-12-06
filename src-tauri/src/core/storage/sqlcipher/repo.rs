@@ -24,9 +24,9 @@ use crate::core::entities::{
     EntityAttributes, EntityType, FieldHistoryEntry, FormMode, Group, IdentityAttributes,
     IpSnapshot, IpSource, MailAttachment, MailChannel, MailChannelProtocol, MailChannelRecord,
     MailChannelSyncStatus, MailChannelTlsMode, MailEventClass, MailFrom, MailLinkStatus,
-    MailMessage, MailOnlineStatus, MailProtocol, NetworkType, RegistrationDraft, RiskPropagation,
-    RiskStatus, RiskTier, SecretKind, SecretRef, SubjectType, TempAsset, UsageAction, UsageContext,
-    UsageEvent, UsageKind,
+    MailMessage, MailOnlineStatus, MailProtocol, NetworkType, ProxyProtocol,
+    RegistrationDraft, RiskPropagation, RiskStatus, RiskTier, SecretKind, SecretRef, SubjectType,
+    TempAsset, UsageAction, UsageContext, UsageEvent, UsageKind,
 };
 use crate::core::fingerprint;
 use crate::core::risk;
@@ -4056,7 +4056,8 @@ fn email_attributes_for(conn: &Connection, entity_id: &str) -> RepoResult<EmailA
 fn proxy_node_info(conn: &Connection, proxy_id: &str) -> RepoResult<Option<(String, bool)>> {
     let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT display_name, attributes_json FROM entities WHERE id = ?1 AND entity_type = 'proxy_node';",
+            "SELECT display_name, attributes_json FROM entities \
+             WHERE id = ?1 AND entity_type = 'proxy_node' AND archived_at IS NULL;",
             params![proxy_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -4072,8 +4073,183 @@ fn proxy_node_info(conn: &Connection, proxy_id: &str) -> RepoResult<Option<(Stri
     Ok(Some((name, egress_blocked)))
 }
 
-fn proxy_node_name(conn: &Connection, proxy_id: &str) -> RepoResult<Option<String>> {
-    Ok(proxy_node_info(conn, proxy_id)?.map(|(name, _)| name))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailProxyPolicy {
+    pub name: String,
+    pub egress_private_ip_blocked: bool,
+}
+
+fn egress_policy_check(egress_private_ip_blocked: bool, required: bool) -> Result<(), String> {
+    if required && !egress_private_ip_blocked {
+        return Err(
+            "代理节点必须启用 egress_private_ip_blocked 才能用于 Worker / 远程图片".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate a mail proxy node: must exist, not be archived, be SOCKS5, and
+/// (for Worker / remote-image paths) prove private-egress blocking.
+pub fn validate_mail_proxy(
+    db: &SqlCipherDb,
+    proxy_id: &str,
+    require_egress_blocked: bool,
+) -> RepoResult<MailProxyPolicy> {
+    let raw: Option<(String, String)> = db
+        .conn()
+        .query_row(
+            "SELECT display_name, attributes_json FROM entities \
+             WHERE id = ?1 AND entity_type = 'proxy_node' AND archived_at IS NULL;",
+            params![proxy_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
+    let Some((name, attrs_json)) = raw else {
+        return Err(RepoError::ValidationFailed(format!(
+            "代理节点不存在或已归档: {proxy_id}"
+        )));
+    };
+    let proxy = match serde_json::from_str::<EntityAttributes>(&attrs_json) {
+        Ok(EntityAttributes::ProxyNode(proxy)) => proxy,
+        _ => {
+            return Err(RepoError::ValidationFailed(
+                "代理节点属性损坏".to_string(),
+            ))
+        }
+    };
+    if proxy.protocol != ProxyProtocol::Socks5 {
+        return Err(RepoError::ValidationFailed(
+            "邮箱通道仅支持 SOCKS5 代理节点".to_string(),
+        ));
+    }
+    if proxy
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_none()
+        || proxy.port.unwrap_or(0) == 0
+    {
+        return Err(RepoError::ValidationFailed(
+            "代理节点缺少 host/port".to_string(),
+        ));
+    }
+    egress_policy_check(proxy.egress_private_ip_blocked, require_egress_blocked)
+        .map_err(RepoError::ValidationFailed)?;
+    Ok(MailProxyPolicy {
+        name,
+        egress_private_ip_blocked: proxy.egress_private_ip_blocked,
+    })
+}
+
+pub fn validate_mail_oauth_redirect_uri(value: &str) -> Result<(), RepoError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(RepoError::ValidationFailed(
+            "oauth_redirect_uri 非法".to_string(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'\t')
+    {
+        return Err(RepoError::ValidationFailed(
+            "oauth_redirect_uri 含非法字符".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let allowed = if lower.starts_with("https://") {
+        true
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        match rest.strip_prefix("127.0.0.1") {
+            Some(tail) => tail.is_empty() || tail.starts_with(':') || tail.starts_with('/'),
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !allowed {
+        return Err(RepoError::ValidationFailed(
+            "oauth_redirect_uri 仅允许 https:// 或 127.0.0.1 回环".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strict public HTTPS URL gate for Cloudflare Worker endpoints.
+pub fn validate_worker_endpoint_url(value: &str) -> Result<String, RepoError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 非法".to_string(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'\t')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+    {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 含非法字符".to_string(),
+        ));
+    }
+    let scheme_ok = trimmed
+        .get(..8)
+        .map(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .unwrap_or(false);
+    if !scheme_ok {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 必须为 https://".to_string(),
+        ));
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('[') {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 缺少合法 host".to_string(),
+        ));
+    }
+    let (host_raw, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if !port.bytes().all(|byte| byte.is_ascii_digit()) || port.is_empty() {
+                return Err(RepoError::ValidationFailed(
+                    "worker_endpoint_url 端口非法".to_string(),
+                ));
+            }
+            let port: u16 = port.parse().map_err(|_| {
+                RepoError::ValidationFailed("worker_endpoint_url 端口非法".to_string())
+            })?;
+            (host, port)
+        }
+        None => (authority, 443),
+    };
+    if port != 443 {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 仅允许 443 端口".to_string(),
+        ));
+    }
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        || host
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || host.starts_with("0x")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err(RepoError::ValidationFailed(
+            "worker_endpoint_url 必须是公网 HTTPS 域名".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn bound_account_count(conn: &Connection, mailbox_entity_id: &str) -> RepoResult<u64> {
@@ -4102,8 +4278,13 @@ fn build_mail_channel_view(
         },
         None => (None, false),
     };
-    let proxy_missing_warning = matches!(record.protocol, MailChannelProtocol::ImapReadonly)
-        && (record.proxy_node_id.is_none() || proxy_name.is_none());
+    let proxy_missing_warning = matches!(
+        record.protocol,
+        MailChannelProtocol::ImapReadonly
+            | MailChannelProtocol::GmailOauth2
+            | MailChannelProtocol::OutlookOauth2
+            | MailChannelProtocol::CloudflareWorker
+    ) && (record.proxy_node_id.is_none() || proxy_name.is_none());
     Ok(MailChannelView {
         mailbox_group_ids: group_ids_for(conn, &record.mailbox_entity_id)
             .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?,
@@ -4157,10 +4338,59 @@ pub fn get_mail_channel(db: &SqlCipherDb, channel_id: &str) -> RepoResult<MailCh
     build_mail_channel_view(conn, record)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailCredentialPatch {
+    pub reference: SecretRef,
+    pub format_version: u32,
+    /// Optional explicit `reauth_required` override (OAuth bundles without a
+    /// token must remain fail-closed until the user completes authorization).
+    pub reauth_required: Option<bool>,
+}
+
 pub fn upsert_mail_channel(
     db: &SqlCipherDb,
     cold: &ColdStore,
     request: &UpsertMailChannelRequest,
+) -> RepoResult<MailChannelView> {
+    upsert_mail_channel_inner(db, cold, request, None)
+}
+
+/// Batch-1 command path: credentials are sealed with the vault mail key before
+/// this call and persisted as a v1 AEAD cold blob + format marker.
+pub fn upsert_mail_channel_with_credential(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &UpsertMailChannelRequest,
+    patch: MailCredentialPatch,
+) -> RepoResult<MailChannelView> {
+    upsert_mail_channel_inner(db, cold, request, Some(patch))
+}
+
+fn worker_endpoint_host(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if !trimmed
+        .get(..8)
+        .map(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    Some(
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+            .to_ascii_lowercase(),
+    )
+}
+
+fn upsert_mail_channel_inner(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &UpsertMailChannelRequest,
+    credential_patch: Option<MailCredentialPatch>,
 ) -> RepoResult<MailChannelView> {
     if request.mailbox_entity_id.trim().is_empty() {
         return Err(RepoError::InvalidArgument(
@@ -4189,7 +4419,7 @@ pub fn upsert_mail_channel(
         .host
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_string);
     let mut port = request.port.unwrap_or(match protocol {
         MailChannelProtocol::ImapReadonly => 993,
@@ -4205,17 +4435,34 @@ pub fn upsert_mail_channel(
         .username
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let mut oauth_client_id = request
+        .oauth_client_id
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|record| record.oauth_client_id.clone()));
+    let mut oauth_redirect_uri = request
+        .oauth_redirect_uri
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|record| record.oauth_redirect_uri.clone()));
+    let mut worker_endpoint_url = request
+        .worker_endpoint_url
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|record| record.worker_endpoint_url.clone()));
+
+    // Never let an update silently strip an existing proxy binding.
+    if let Some(existing) = &existing {
+        if protocol != MailChannelProtocol::EmlImport {
+            if existing.proxy_node_id.is_some() && proxy_node_id.is_none() {
+                return Err(RepoError::ValidationFailed(
+                    "已绑定代理的邮箱通道禁止清除 proxy_node_id（防止绕过代理隔离）"
+                        .to_string(),
+                ));
+            }
+        }
+    }
 
     match protocol {
-        MailChannelProtocol::GmailOauth2
-        | MailChannelProtocol::OutlookOauth2
-        | MailChannelProtocol::CloudflareWorker => {
-            return Err(RepoError::InvalidArgument(
-                "Phase 2B Batch 1 OAuth2/Cloudflare 通道接入前暂不可写入".to_string(),
-            ));
-        }
         MailChannelProtocol::ImapReadonly => {
             if host.is_none() {
                 return Err(RepoError::ValidationFailed(
@@ -4235,16 +4482,15 @@ pub fn upsert_mail_channel(
                     "imap_readonly 必须绑定代理节点 proxy_node_id".to_string(),
                 )
             })?;
-            if proxy_node_name(db.conn(), proxy_id)?.is_none() {
-                return Err(RepoError::ValidationFailed(format!(
-                    "代理节点不存在: {proxy_id}"
-                )));
-            }
+            validate_mail_proxy(db, proxy_id, false)?;
             if username.is_none() {
                 return Err(RepoError::ValidationFailed(
                     "imap_readonly 必须配置 username".to_string(),
                 ));
             }
+            oauth_client_id = None;
+            oauth_redirect_uri = None;
+            worker_endpoint_url = None;
         }
         MailChannelProtocol::ProtonBridge => {
             let raw_host = host.clone().unwrap_or_default();
@@ -4268,12 +4514,69 @@ pub fn upsert_mail_channel(
                 ));
             }
             if let Some(proxy_id) = proxy_node_id.as_deref() {
-                if proxy_node_name(db.conn(), proxy_id)?.is_none() {
-                    return Err(RepoError::ValidationFailed(format!(
-                        "代理节点不存在: {proxy_id}"
-                    )));
-                }
+                validate_mail_proxy(db, proxy_id, false)?;
             }
+            oauth_client_id = None;
+            oauth_redirect_uri = None;
+            worker_endpoint_url = None;
+        }
+        MailChannelProtocol::GmailOauth2 | MailChannelProtocol::OutlookOauth2 => {
+            let proxy_id = proxy_node_id.as_deref().ok_or_else(|| {
+                RepoError::ValidationFailed(
+                    "OAuth2 邮箱通道必须绑定非归档 SOCKS5 代理节点".to_string(),
+                )
+            })?;
+            validate_mail_proxy(db, proxy_id, false)?;
+            if host.is_none() {
+                host = Some(match protocol {
+                    MailChannelProtocol::GmailOauth2 => "imap.gmail.com".to_string(),
+                    _ => "outlook.office365.com".to_string(),
+                });
+            }
+            port = 993;
+            tls_mode = MailChannelTlsMode::ImplicitTls;
+            if username.is_none() {
+                username = Some(mailbox.address.clone());
+            }
+            let client_id = oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    RepoError::ValidationFailed(
+                        "OAuth2 通道必须配置 oauth_client_id".to_string(),
+                    )
+                })?
+                .to_string();
+            oauth_client_id = Some(client_id);
+            if let Some(redirect) = oauth_redirect_uri.as_deref() {
+                validate_mail_oauth_redirect_uri(redirect)?;
+            }
+            worker_endpoint_url = None;
+        }
+        MailChannelProtocol::CloudflareWorker => {
+            let endpoint = worker_endpoint_url
+                .as_deref()
+                .ok_or_else(|| {
+                    RepoError::ValidationFailed(
+                        "cloudflare_worker 必须配置 worker_endpoint_url".to_string(),
+                    )
+                })?
+                .to_string();
+            let endpoint = validate_worker_endpoint_url(&endpoint)?;
+            let proxy_id = proxy_node_id.as_deref().ok_or_else(|| {
+                RepoError::ValidationFailed(
+                    "cloudflare_worker 必须绑定非归档 SOCKS5 代理节点".to_string(),
+                )
+            })?;
+            validate_mail_proxy(db, proxy_id, true)?;
+            host = worker_endpoint_host(&endpoint);
+            port = 443;
+            tls_mode = MailChannelTlsMode::ImplicitTls;
+            username = None;
+            oauth_client_id = None;
+            oauth_redirect_uri = None;
+            worker_endpoint_url = Some(endpoint);
         }
         MailChannelProtocol::EmlImport => {
             host = None;
@@ -4281,6 +4584,9 @@ pub fn upsert_mail_channel(
             tls_mode = MailChannelTlsMode::None;
             proxy_node_id = None;
             username = None;
+            oauth_client_id = None;
+            oauth_redirect_uri = None;
+            worker_endpoint_url = None;
         }
     }
     if port == 0 && protocol != MailChannelProtocol::EmlImport {
@@ -4304,20 +4610,33 @@ pub fn upsert_mail_channel(
     }
 
     let mut credential_ref = match &request.credential_ref {
-        Some(reference) => {
-            if cold.stat(&reference.cold_blob_id).is_err() {
-                return Err(RepoError::NotFound(format!(
-                    "凭据冷块不存在: {}",
-                    reference.cold_blob_id
-                )));
-            }
-            Some(reference.clone())
-        }
+        Some(reference) => Some(reference.clone()),
         None => existing
             .as_ref()
             .and_then(|record| record.credential_ref.clone()),
     };
-    if let Some(secret) = request.secret_plaintext.as_deref() {
+    let mut cred_format_version = existing
+        .as_ref()
+        .map(|record| record.cred_format_version)
+        .unwrap_or(0);
+    let mut cred_version = existing
+        .as_ref()
+        .map(|record| record.cred_version)
+        .unwrap_or(1);
+    let mut credential_changed = false;
+    let patch_reauth_required = credential_patch
+        .as_ref()
+        .and_then(|patch| patch.reauth_required);
+    if request.secret_plaintext.is_some() && credential_patch.is_some() {
+        return Err(RepoError::InvalidArgument(
+            "不得同时提供 secret_plaintext 与已封装凭据".to_string(),
+        ));
+    }
+    if let Some(patch) = credential_patch {
+        credential_ref = Some(patch.reference);
+        cred_format_version = patch.format_version;
+        credential_changed = true;
+    } else if let Some(secret) = request.secret_plaintext.as_deref() {
         if secret.trim().is_empty() {
             return Err(RepoError::ValidationFailed(
                 "secret_plaintext 不得为空白".to_string(),
@@ -4331,11 +4650,53 @@ pub fn upsert_mail_channel(
             cold_blob_id: blob.blob_id,
             hint: Some("邮箱凭据".to_string()),
         });
+        cred_format_version = 0;
+        credential_changed = true;
     }
-    if protocol != MailChannelProtocol::EmlImport && credential_ref.is_none() {
+    if credential_changed {
+        cred_version = if existing.is_some() {
+            cred_version.saturating_add(1)
+        } else {
+            1
+        };
+    }
+    if let Some(reference) = credential_ref.as_ref() {
+        if cold.stat(&reference.cold_blob_id).is_err() {
+            return Err(RepoError::NotFound(format!(
+                "凭据冷块不存在: {}",
+                reference.cold_blob_id
+            )));
+        }
+    }
+    let requires_credential = matches!(
+        protocol,
+        MailChannelProtocol::ImapReadonly
+            | MailChannelProtocol::ProtonBridge
+            | MailChannelProtocol::CloudflareWorker
+    );
+    if requires_credential && credential_ref.is_none() {
         return Err(RepoError::ValidationFailed(
-            "在线邮箱通道必须提供 secret_plaintext 或 credential_ref".to_string(),
+            "在线邮箱通道必须提供凭据".to_string(),
         ));
+    }
+    let oauth_protocol = matches!(
+        protocol,
+        MailChannelProtocol::GmailOauth2 | MailChannelProtocol::OutlookOauth2
+    );
+    let mut reauth_required = if oauth_protocol {
+        credential_ref.is_none()
+    } else {
+        false
+    };
+    if credential_changed && credential_ref.is_some() {
+        reauth_required = false;
+    } else if let Some(existing) = &existing {
+        if oauth_protocol {
+            reauth_required = existing.reauth_required;
+        }
+    }
+    if let Some(flag) = patch_reauth_required {
+        reauth_required = flag;
     }
 
     let now = now_millis();
@@ -4353,34 +4714,26 @@ pub fn upsert_mail_channel(
     };
     let credential_json = match &credential_ref {
         Some(reference) => Some(
-            serde_json::to_string(reference).map_err(|err| RepoError::Storage(err.to_string()))?,
+            serde_json::to_string(reference)
+                .map_err(|err| RepoError::Storage(err.to_string()))?,
         ),
         None => None,
     };
-    let created_at = existing
-        .as_ref()
-        .map(|record| record.created_at)
-        .unwrap_or(now);
     let channel_version = existing
         .as_ref()
         .map(|record| record.channel_version.saturating_add(1))
         .unwrap_or(1);
-    let (uidvalidity, last_uid, sync_status, last_sync_at, last_error): (
-        Option<u64>,
-        u64,
-        MailChannelSyncStatus,
-        Option<i64>,
-        Option<String>,
-    ) = match &existing {
+    let (uidvalidity, last_uid, sync_status, last_sync_at, _last_error) = match &existing {
         Some(record) => (
             record.uidvalidity,
             record.last_uid,
             record.sync_status,
             record.last_sync_at,
-            None,
+            record.last_error.clone(),
         ),
         None => (None, 0, MailChannelSyncStatus::Idle, None, None),
     };
+    let reauth_i64 = i64::from(reauth_required);
 
     let tx = begin(db)?;
     match &existing {
@@ -4389,7 +4742,9 @@ pub fn upsert_mail_channel(
                 "UPDATE mail_channels SET protocol = ?1, host = ?2, port = ?3, tls_mode = ?4, \
                  username = ?5, credential_ref_json = ?6, proxy_node_id = ?7, folder = ?8, \
                  cache_days = ?9, channel_version = ?10, sync_status = ?11, last_error = NULL, \
-                 updated_at = ?12 WHERE id = ?13;",
+                 updated_at = ?12, cred_format_version = ?13, cred_version = ?14, \
+                 reauth_required = ?15, oauth_client_id = ?16, oauth_redirect_uri = ?17, \
+                 worker_endpoint_url = ?18 WHERE id = ?19;",
                 params![
                     enum_key(&protocol)?,
                     host,
@@ -4403,6 +4758,12 @@ pub fn upsert_mail_channel(
                     channel_version as i64,
                     enum_key(&sync_status)?,
                     now,
+                    cred_format_version as i64,
+                    cred_version as i64,
+                    reauth_i64,
+                    oauth_client_id,
+                    oauth_redirect_uri,
+                    worker_endpoint_url,
                     id,
                 ],
             )
@@ -4412,8 +4773,10 @@ pub fn upsert_mail_channel(
             tx.execute(
                 "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, host, port, tls_mode, \
                  username, credential_ref_json, proxy_node_id, folder, uidvalidity, last_uid, \
-                 sync_status, last_sync_at, last_error, cache_days, channel_version, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19);",
+                 sync_status, last_sync_at, last_error, cache_days, channel_version, \
+                 cred_format_version, cred_version, reauth_required, oauth_client_id, \
+                 oauth_redirect_uri, worker_endpoint_url, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25);",
                 params![
                     id,
                     request.mailbox_entity_id,
@@ -4429,10 +4792,16 @@ pub fn upsert_mail_channel(
                     last_uid as i64,
                     enum_key(&sync_status)?,
                     last_sync_at,
-                    last_error,
+                    Option::<String>::None,
                     cache_days,
                     channel_version as i64,
-                    created_at,
+                    cred_format_version as i64,
+                    cred_version as i64,
+                    reauth_i64,
+                    oauth_client_id,
+                    oauth_redirect_uri,
+                    worker_endpoint_url,
+                    now,
                     now,
                 ],
             )
@@ -4449,8 +4818,83 @@ pub fn upsert_mail_channel(
     commit(tx)?;
     let record = load_mail_channel_by_id(db.conn(), &id)?
         .ok_or_else(|| RepoError::Storage("通道写入后回读失败".to_string()))?;
-    let _ = mailbox; // 邮箱地址已在视图构建阶段重新读取，保持单一真源。
+    let _ = mailbox;
     build_mail_channel_view(db.conn(), record)
+}
+
+/// CAS credential commit used after an OAuth exchange/refresh has already
+/// rotated the remote token. This never touches `channel_version`; it only
+/// advances `cred_version` exactly once and updates audit metadata.
+pub fn commit_mail_oauth_credential(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    channel_id: &str,
+    expected_cred_version: u64,
+    patch: MailCredentialPatch,
+    oauth_client_id: Option<&str>,
+    oauth_redirect_uri: Option<&str>,
+) -> RepoResult<MailChannelRecord> {
+    validate_prefixed_id(channel_id, "channel_id", 128)?;
+    if patch.format_version != crate::core::crypto::MAIL_CRED_FORMAT_V1_AEAD {
+        return Err(RepoError::InvalidArgument(
+            "OAuth 凭据必须使用 v1 AEAD 封装".to_string(),
+        ));
+    }
+    if cold.stat(&patch.reference.cold_blob_id).is_err() {
+        return Err(RepoError::NotFound("OAuth 凭据冷块不存在".to_string()));
+    }
+    let credential_json = serde_json::to_string(&patch.reference)
+        .map_err(|err| RepoError::Storage(err.to_string()))?;
+    let now = now_millis();
+    let changes = db
+        .conn()
+        .execute(
+            "UPDATE mail_channels SET credential_ref_json = ?1, cred_format_version = ?2, \
+             cred_version = cred_version + 1, reauth_required = 0, \
+             oauth_client_id = COALESCE(?3, oauth_client_id), \
+             oauth_redirect_uri = COALESCE(?4, oauth_redirect_uri), \
+             updated_at = ?5 WHERE id = ?6 AND cred_version = ?7;",
+            params![
+                credential_json,
+                patch.format_version as i64,
+                oauth_client_id,
+                oauth_redirect_uri,
+                now,
+                channel_id,
+                expected_cred_version as i64,
+            ],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    if changes == 0 {
+        return Err(RepoError::Conflict(
+            "OAuth 凭据版本已变化，CAS 提交被拒绝".to_string(),
+        ));
+    }
+    load_mail_channel_by_id(db.conn(), channel_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("邮箱通道不存在: {channel_id}")))
+}
+
+pub fn mark_mail_channel_reauth_required(
+    db: &SqlCipherDb,
+    channel_id: &str,
+) -> RepoResult<()> {
+    validate_prefixed_id(channel_id, "channel_id", 128)?;
+    db.conn()
+        .execute(
+            "UPDATE mail_channels SET reauth_required = 1, updated_at = ?1 WHERE id = ?2;",
+            params![now_millis(), channel_id],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    Ok(())
+}
+
+pub fn get_mail_channel_record(
+    db: &SqlCipherDb,
+    channel_id: &str,
+) -> RepoResult<MailChannelRecord> {
+    validate_prefixed_id(channel_id, "channel_id", 128)?;
+    load_mail_channel_by_id(db.conn(), channel_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("邮箱通道不存在: {channel_id}")))
 }
 
 pub fn delete_mail_channel(
@@ -4531,6 +4975,7 @@ pub fn get_mail_message(db: &SqlCipherDb, message_id: &str) -> RepoResult<MailMe
 
 pub struct StoredMailMessage {
     pub message: MailMessage,
+    pub channel_id: Option<String>,
     pub blocked_resource_count: u32,
     pub deleted_at: Option<i64>,
     pub sanitized_html_ref: Option<ColdBlobRef>,
@@ -4541,11 +4986,12 @@ pub fn get_mail_message_stored(
     message_id: &str,
 ) -> RepoResult<StoredMailMessage> {
     validate_prefixed_id(message_id, "message_id", 128)?;
-    let (message, _channel_id, blocked_resource_count, deleted_at, sanitized_html_ref) =
+    let (message, channel_id, blocked_resource_count, deleted_at, sanitized_html_ref) =
         load_mail_message_row(db.conn(), message_id)?
             .ok_or_else(|| RepoError::NotFound(format!("邮件不存在: {message_id}")))?;
     Ok(StoredMailMessage {
         message,
+        channel_id,
         blocked_resource_count,
         deleted_at,
         sanitized_html_ref,
@@ -5110,3 +5556,54 @@ pub fn create_appeal_from_mail(
 #[cfg(test)]
 #[path = "repo_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch1_policy_tests {
+    use super::*;
+
+    #[test]
+    fn worker_endpoint_requires_public_https_443() {
+        assert!(validate_worker_endpoint_url("https://mail-worker.example.com/feed").is_ok());
+        for bad in [
+            "http://mail-worker.example.com/feed",
+            "https://mail-worker.example.com:8443/feed",
+            "https://127.0.0.1/feed",
+            "https://169.254.169.254/latest",
+            "https://localhost/feed",
+            "https://worker.local/feed",
+            "https://worker.internal/feed",
+            "https://user@mail-worker.example.com/feed",
+            "https://mail-worker.example.com/feed#frag",
+        ] {
+            assert!(
+                validate_worker_endpoint_url(bad).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn egress_private_ip_block_is_mandatory_for_worker_and_images() {
+        assert!(egress_policy_check(true, true).is_ok());
+        assert!(egress_policy_check(false, true).is_err());
+        assert!(egress_policy_check(false, false).is_ok());
+    }
+
+    #[test]
+    fn oauth_redirect_allows_https_or_ipv4_loopback_only() {
+        assert!(validate_mail_oauth_redirect_uri("https://app.example.com/cb").is_ok());
+        assert!(validate_mail_oauth_redirect_uri("http://127.0.0.1:43821/cb").is_ok());
+        for bad in [
+            "http://evil.example.com/cb",
+            "http://127.0.0.1.evil.com/cb",
+            "file:///tmp/cb",
+            "javascript:alert(1)",
+            "https://app.example.com/cb\r\nX: y",
+        ] {
+            assert!(
+                validate_mail_oauth_redirect_uri(bad).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+}
