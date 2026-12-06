@@ -1164,7 +1164,8 @@ export type StagingSource =
   "imap" |
   "mcp" |
   "ide" |
-  "import";
+  "import" |
+  "sync_conflict";
 
 export type StagingAction =
   "create" |
@@ -2430,4 +2431,204 @@ export interface CommitPasteSlotResponse {
   updated_entity?: Entity;
   sealed_blob_ids: string[];
   receipt?: MutationReceipt;
+}
+
+// ---- Phase 3A · 主权密钥 / 30 步快照 / .avbackup / 冷块 GC / 防锁定导出 / <300KB 离线 HTML 胶囊 ----
+
+export type EnvelopeFormatVersion = 1 | 2;
+
+export type BiometricStatus = "disabled_no_dpapi";
+
+export interface VaultEnvelopeInfo {
+  format_version: EnvelopeFormatVersion;
+  generation: number;
+  has_recovery_slot: boolean;
+  has_pending_rekey: boolean;
+  biometric_status: BiometricStatus;
+  pending_generation?: number;
+  argon2_params?: Argon2Params;
+}
+
+export interface RecoveryPhraseWordAnswer {
+  position: number;
+  word: string;
+}
+
+export interface RecoveryPhraseChallenge {
+  challenge_id: string;
+  word_positions: number[];
+  min_display_secs: number;
+  expires_at_ms?: number;
+  answers: RecoveryPhraseWordAnswer[];
+}
+
+export interface VaultRotateMasterKeyRequest {
+  current_passphrase: string;
+  new_passphrase: string;
+  confirm_weak_ack: boolean;
+  strength_check?: PassphraseStrengthReport;
+  recovery_challenge?: RecoveryPhraseChallenge;
+  create_pre_snapshot: boolean;
+}
+
+export interface VaultRotateMasterKeyResponse {
+  rotated: boolean;
+  envelope_info: VaultEnvelopeInfo;
+  envelope_status: EnvelopeStatus;
+  pre_snapshot_id?: string;
+  recovery_phrase_words: string[];
+}
+
+export interface VaultUnlockWithRecoveryRequest {
+  recovery_phrase: string;
+  new_passphrase?: string;
+  confirm_weak_ack?: boolean;
+  strength_check?: PassphraseStrengthReport;
+}
+
+export type SnapshotKind =
+  "manual" |
+  "auto" |
+  "pre_migration" |
+  "pre_rekey";
+
+export interface SnapshotRecordDto {
+  id: string;
+  generation: number;
+  kind: SnapshotKind;
+  schema_version: number;
+  file_name: string;
+  db_sha256: string;
+  referenced_blob_count: number;
+  envelope_path: string;
+  size_bytes: number;
+  created_at: number;
+}
+
+export interface CreateSnapshotRequest {
+  kind: SnapshotKind;
+  label?: string;
+}
+
+export interface CreateSnapshotResponse {
+  snapshot: SnapshotRecordDto;
+  pruned_snapshot_ids: string[];
+  retained_count: number;
+  cipher_integrity_ok: boolean;
+}
+
+export interface ListSnapshotsResponse {
+  snapshots: SnapshotRecordDto[];
+  max_retained: number;
+}
+
+export interface RollbackSnapshotRequest {
+  snapshot_id: string;
+  master_password: string;
+  confirm_overwrite: boolean;
+}
+
+export interface RollbackSnapshotResponse {
+  rolled_back: boolean;
+  snapshot_id: string;
+  restored_generation: number;
+  restored_schema_version: number;
+  safety_pre_snapshot_id?: string;
+  cipher_integrity_ok: boolean;
+}
+
+export interface ExportAvBackupRequest {
+  output_path: string;
+  master_password: string;
+  include_cold_blobs: boolean;
+}
+
+export interface ExportAvBackupResponse {
+  output_path: string;
+  generation: number;
+  schema_version: number;
+  db_sha256: string;
+  blob_count: number;
+  total_bytes: number;
+  cipher_integrity_ok: boolean;
+}
+
+export interface RestoreAvBackupRequest {
+  backup_path: string;
+  passphrase?: string;
+  recovery_phrase?: string;
+  target_vault_dir?: string;
+  confirm_replace: boolean;
+}
+
+export interface RestoreAvBackupResponse {
+  restored: boolean;
+  generation: number;
+  schema_version: number;
+  restored_blob_count: number;
+  recast_device_id?: string;
+  cipher_integrity_ok: boolean;
+}
+
+export interface RunColdGcResponse {
+  scanned_blobs: number;
+  kept_by_root_set: number;
+  kept_by_grace_24h: number;
+  deleted_blobs: number;
+  aborted_reason?: string;
+  reclaimed_bytes: number;
+}
+
+export type PortableArchiveFormat =
+  "json_bundle" |
+  "csv_table" |
+  "zip_archive";
+
+export interface ExportPortableArchiveRequest {
+  output_path: string;
+  format: PortableArchiveFormat;
+  master_password: string;
+  include_secrets: boolean;
+  include_archived: boolean;
+  group_ids: string[];
+}
+
+export interface ExportPortableArchiveResponse {
+  output_path: string;
+  format: PortableArchiveFormat;
+  entity_count: number;
+  edge_count: number;
+  secret_fields_exported: number;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface CapsuleExcludedSensitiveCounts {
+  mail_messages: number;
+  mail_otp_codes: number;
+  ssh_private_keys: number;
+  session_states: number;
+  totp_seeds_omitted: number;
+  other_restricted_blobs: number;
+}
+
+export interface ExportOfflineCapsuleRequest {
+  output_path: string;
+  master_password: string;
+  capsule_passphrase: string;
+  include_totp_seeds: boolean;
+  allowed_fields_preview: string[];
+  group_ids: string[];
+  preview_only: boolean;
+}
+
+export interface ExportOfflineCapsuleResponse {
+  output_path: string;
+  size_bytes: number;
+  entity_count: number;
+  totp_included: boolean;
+  excluded_sensitive_counts: CapsuleExcludedSensitiveCounts;
+  csp_script_sha256: string;
+  allowed_fields_applied: string[];
+  under_300kb_budget: boolean;
 }

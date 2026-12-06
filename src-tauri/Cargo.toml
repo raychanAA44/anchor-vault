@@ -51,6 +51,11 @@ ssh-key = { version = "0.6", default-features = false, features = [
     "getrandom",
 ] }
 
+# Phase 3A/3B · 离线 HTML 胶囊 Scrypt(32768/8/1)、压缩流与导入归档（纯 Rust，0 OpenSSL/网络新增）。
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+scrypt = "0.11"
+
 [dev-dependencies]
 # 仅测试期校验 JSON Schema；关闭默认特性以避免把 reqwest/TLS 引入依赖图。
 jsonschema = { version = "0.63", default-features = false, features = ["resolve-file"] }

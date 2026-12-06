@@ -569,6 +569,7 @@ pub enum StagingSource {
     Mcp,
     Ide,
     Import,
+    SyncConflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2839,4 +2840,464 @@ pub struct CommitPasteSlotResponse {
     pub sealed_blob_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<MutationReceipt>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3A · 主权密钥（BIP-39 / 两阶段 rekey）、30 步快照、.avbackup、GC、
+// 防锁定导出与 <300KB 纯离线 HTML 胶囊冻结 DTO
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeFormatVersion {
+    V1 = 1,
+    V2 = 2,
+}
+
+impl serde::Serialize for EnvelopeFormatVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EnvelopeFormatVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            other => Err(serde::de::Error::custom(format!(
+                "unsupported envelope format_version: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiometricStatus {
+    DisabledNoDpapi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultEnvelopeInfo {
+    pub format_version: EnvelopeFormatVersion,
+    pub generation: u64,
+    pub has_recovery_slot: bool,
+    pub has_pending_rekey: bool,
+    pub biometric_status: BiometricStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argon2_params: Option<Argon2Params>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPhraseWordAnswer {
+    #[zeroize(skip)]
+    pub position: u8,
+    pub word: String,
+}
+
+impl std::fmt::Debug for RecoveryPhraseWordAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryPhraseWordAnswer")
+            .field("position", &self.position)
+            .field("word", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPhraseChallenge {
+    #[zeroize(skip)]
+    pub challenge_id: String,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub word_positions: Vec<u8>,
+    #[zeroize(skip)]
+    pub min_display_secs: u32,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub answers: Vec<RecoveryPhraseWordAnswer>,
+}
+
+impl std::fmt::Debug for RecoveryPhraseChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryPhraseChallenge")
+            .field("challenge_id", &self.challenge_id)
+            .field("word_positions", &self.word_positions)
+            .field("min_display_secs", &self.min_display_secs)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("answers", &format!("<redacted {} answers>", self.answers.len()))
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct VaultRotateMasterKeyRequest {
+    pub current_passphrase: String,
+    pub new_passphrase: String,
+    #[zeroize(skip)]
+    pub confirm_weak_ack: bool,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength_check: Option<PassphraseStrengthReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_challenge: Option<RecoveryPhraseChallenge>,
+    #[zeroize(skip)]
+    pub create_pre_snapshot: bool,
+}
+
+impl std::fmt::Debug for VaultRotateMasterKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultRotateMasterKeyRequest")
+            .field("current_passphrase", &"<redacted>")
+            .field("new_passphrase", &"<redacted>")
+            .field("confirm_weak_ack", &self.confirm_weak_ack)
+            .field("strength_check", &self.strength_check)
+            .field("recovery_challenge", &self.recovery_challenge)
+            .field("create_pre_snapshot", &self.create_pre_snapshot)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct VaultRotateMasterKeyResponse {
+    #[zeroize(skip)]
+    pub rotated: bool,
+    #[zeroize(skip)]
+    pub envelope_info: VaultEnvelopeInfo,
+    #[zeroize(skip)]
+    pub envelope_status: EnvelopeStatus,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub recovery_phrase_words: Vec<String>,
+}
+
+impl std::fmt::Debug for VaultRotateMasterKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultRotateMasterKeyResponse")
+            .field("rotated", &self.rotated)
+            .field("envelope_info", &self.envelope_info)
+            .field("envelope_status", &self.envelope_status)
+            .field("pre_snapshot_id", &self.pre_snapshot_id)
+            .field(
+                "recovery_phrase_words",
+                &format!("<redacted {} words>", self.recovery_phrase_words.len()),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct VaultUnlockWithRecoveryRequest {
+    pub recovery_phrase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_passphrase: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_weak_ack: Option<bool>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength_check: Option<PassphraseStrengthReport>,
+}
+
+impl std::fmt::Debug for VaultUnlockWithRecoveryRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultUnlockWithRecoveryRequest")
+            .field("recovery_phrase", &"<redacted>")
+            .field(
+                "new_passphrase",
+                &self.new_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("confirm_weak_ack", &self.confirm_weak_ack)
+            .field("strength_check", &self.strength_check)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotKind {
+    Manual,
+    Auto,
+    PreMigration,
+    PreRekey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRecordDto {
+    pub id: String,
+    pub generation: u64,
+    pub kind: SnapshotKind,
+    pub schema_version: i64,
+    pub file_name: String,
+    pub db_sha256: String,
+    pub referenced_blob_count: u64,
+    pub envelope_path: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSnapshotRequest {
+    pub kind: SnapshotKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSnapshotResponse {
+    pub snapshot: SnapshotRecordDto,
+    #[serde(default)]
+    pub pruned_snapshot_ids: Vec<String>,
+    pub retained_count: u64,
+    pub cipher_integrity_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSnapshotsResponse {
+    #[serde(default)]
+    pub snapshots: Vec<SnapshotRecordDto>,
+    pub max_retained: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackSnapshotRequest {
+    #[zeroize(skip)]
+    pub snapshot_id: String,
+    pub master_password: String,
+    #[zeroize(skip)]
+    pub confirm_overwrite: bool,
+}
+
+impl std::fmt::Debug for RollbackSnapshotRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RollbackSnapshotRequest")
+            .field("snapshot_id", &self.snapshot_id)
+            .field("master_password", &"<redacted>")
+            .field("confirm_overwrite", &self.confirm_overwrite)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackSnapshotResponse {
+    pub rolled_back: bool,
+    pub snapshot_id: String,
+    pub restored_generation: u64,
+    pub restored_schema_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_pre_snapshot_id: Option<String>,
+    pub cipher_integrity_ok: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAvBackupRequest {
+    #[zeroize(skip)]
+    pub output_path: String,
+    pub master_password: String,
+    #[zeroize(skip)]
+    pub include_cold_blobs: bool,
+}
+
+impl std::fmt::Debug for ExportAvBackupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportAvBackupRequest")
+            .field("output_path", &self.output_path)
+            .field("master_password", &"<redacted>")
+            .field("include_cold_blobs", &self.include_cold_blobs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAvBackupResponse {
+    pub output_path: String,
+    pub generation: u64,
+    pub schema_version: i64,
+    pub db_sha256: String,
+    pub blob_count: u64,
+    pub total_bytes: u64,
+    pub cipher_integrity_ok: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAvBackupRequest {
+    #[zeroize(skip)]
+    pub backup_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_phrase: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vault_dir: Option<String>,
+    #[zeroize(skip)]
+    pub confirm_replace: bool,
+}
+
+impl std::fmt::Debug for RestoreAvBackupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreAvBackupRequest")
+            .field("backup_path", &self.backup_path)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field(
+                "recovery_phrase",
+                &self.recovery_phrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("target_vault_dir", &self.target_vault_dir)
+            .field("confirm_replace", &self.confirm_replace)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAvBackupResponse {
+    pub restored: bool,
+    pub generation: u64,
+    pub schema_version: i64,
+    pub restored_blob_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recast_device_id: Option<String>,
+    pub cipher_integrity_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunColdGcResponse {
+    pub scanned_blobs: u64,
+    pub kept_by_root_set: u64,
+    pub kept_by_grace_24h: u64,
+    pub deleted_blobs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted_reason: Option<String>,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortableArchiveFormat {
+    JsonBundle,
+    CsvTable,
+    ZipArchive,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPortableArchiveRequest {
+    #[zeroize(skip)]
+    pub output_path: String,
+    #[zeroize(skip)]
+    pub format: PortableArchiveFormat,
+    pub master_password: String,
+    #[zeroize(skip)]
+    pub include_secrets: bool,
+    #[zeroize(skip)]
+    pub include_archived: bool,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+}
+
+impl std::fmt::Debug for ExportPortableArchiveRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportPortableArchiveRequest")
+            .field("output_path", &self.output_path)
+            .field("format", &self.format)
+            .field("master_password", &"<redacted>")
+            .field("include_secrets", &self.include_secrets)
+            .field("include_archived", &self.include_archived)
+            .field("group_ids", &self.group_ids)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPortableArchiveResponse {
+    pub output_path: String,
+    pub format: PortableArchiveFormat,
+    pub entity_count: u64,
+    pub edge_count: u64,
+    pub secret_fields_exported: u64,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapsuleExcludedSensitiveCounts {
+    pub mail_messages: u64,
+    pub mail_otp_codes: u64,
+    pub ssh_private_keys: u64,
+    pub session_states: u64,
+    pub totp_seeds_omitted: u64,
+    pub other_restricted_blobs: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ExportOfflineCapsuleRequest {
+    #[zeroize(skip)]
+    pub output_path: String,
+    pub master_password: String,
+    pub capsule_passphrase: String,
+    #[zeroize(skip)]
+    pub include_totp_seeds: bool,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub allowed_fields_preview: Vec<String>,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[zeroize(skip)]
+    pub preview_only: bool,
+}
+
+impl std::fmt::Debug for ExportOfflineCapsuleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOfflineCapsuleRequest")
+            .field("output_path", &self.output_path)
+            .field("master_password", &"<redacted>")
+            .field("capsule_passphrase", &"<redacted>")
+            .field("include_totp_seeds", &self.include_totp_seeds)
+            .field("allowed_fields_preview", &self.allowed_fields_preview)
+            .field("group_ids", &self.group_ids)
+            .field("preview_only", &self.preview_only)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportOfflineCapsuleResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub entity_count: u64,
+    pub totp_included: bool,
+    pub excluded_sensitive_counts: CapsuleExcludedSensitiveCounts,
+    pub csp_script_sha256: String,
+    #[serde(default)]
+    pub allowed_fields_applied: Vec<String>,
+    pub under_300kb_budget: bool,
 }

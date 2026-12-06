@@ -6,9 +6,12 @@
 
 #![allow(dead_code)] // Phase 1 契约/加密骨架：查询与轮换实现接入后逐项收敛。
 
+use rusqlite::types::ValueRef;
+use sha2::{Digest, Sha256};
+
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
@@ -18,6 +21,7 @@ const MIGRATION_0004_MAIL_CHANNELS_AND_PATTERN: &str =
     include_str!("../migrations/0004_mail_channels_and_pattern.sql");
 const MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST: &str =
     include_str!("../migrations/0005_phase2b_channels_whitelist.sql");
+const MIGRATION_0006_PHASE3: &str = include_str!("../migrations/0006_phase3.sql");
 
 struct Migration {
     version: i64,
@@ -44,9 +48,12 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 pub fn apply_all(db: &mut SqlCipherDb) -> Result<i64, DbError> {
-    let version = apply_migrations(db, MIGRATIONS)?;
+    let mut version = apply_migrations(db, MIGRATIONS)?;
     if version < 5 {
-        return apply_v5_migration(db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST);
+        version = apply_v5_migration(db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST)?;
+    }
+    if version < 6 {
+        version = apply_migration_0006(db, MIGRATION_0006_PHASE3)?;
     }
     Ok(version)
 }
@@ -57,7 +64,7 @@ fn restore_and_verify_foreign_keys(db: &mut SqlCipherDb) -> Result<(), DbError> 
         let enabled = db.query_i64("PRAGMA foreign_keys;")?;
         if enabled != 1 {
             return Err(DbError::Migration(format!(
-                "v5 迁移后恢复 PRAGMA foreign_keys = ON 失败（实际 {enabled}）"
+                "迁移后恢复 PRAGMA foreign_keys = ON 失败（实际 {enabled}）"
             )));
         }
         Ok(())
@@ -74,15 +81,96 @@ fn restore_and_verify_foreign_keys(db: &mut SqlCipherDb) -> Result<(), DbError> 
     Ok(())
 }
 
-fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError> {
+fn check_foreign_keys_zero(db: &SqlCipherDb, label: &str) -> Result<(), DbError> {
+    let fk_violations: i64 = {
+        let mut stmt = db
+            .conn
+            .prepare("PRAGMA foreign_key_check;")
+            .map_err(|err| DbError::Migration(format!("PRAGMA foreign_key_check 准备失败: {err}")))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|err| DbError::Migration(format!("PRAGMA foreign_key_check 执行失败: {err}")))?;
+        let mut count = 0i64;
+        while rows
+            .next()
+            .map_err(|err| DbError::Migration(format!("读取 foreign_key_check 行失败: {err}")))?
+            .is_some()
+        {
+            count += 1;
+        }
+        count
+    };
+    if fk_violations != 0 {
+        return Err(DbError::Migration(format!(
+            "{label} 迁移 PRAGMA foreign_key_check 检出 {fk_violations} 条外键违规"
+        )));
+    }
+    Ok(())
+}
+
+fn snapshot_table_digest(
+    db: &SqlCipherDb,
+    query: &str,
+    col_count: usize,
+) -> Result<(i64, [u8; 32]), DbError> {
+    let mut stmt = db
+        .conn
+        .prepare(query)
+        .map_err(|err| DbError::Migration(format!("准备表摘要快照查询失败: {err}")))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| DbError::Migration(format!("执行表摘要快照查询失败: {err}")))?;
+    let mut hasher = Sha256::new();
+    let mut count = 0i64;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| DbError::Migration(format!("读取表摘要快照行失败: {err}")))?
+    {
+        count += 1;
+        for idx in 0..col_count {
+            let val = row
+                .get_ref(idx)
+                .map_err(|err| DbError::Migration(format!("读取表摘要快照列 {idx} 失败: {err}")))?;
+            match val {
+                ValueRef::Null => hasher.update([0u8]),
+                ValueRef::Integer(v) => {
+                    hasher.update([1u8]);
+                    hasher.update(v.to_le_bytes());
+                }
+                ValueRef::Real(v) => {
+                    hasher.update([2u8]);
+                    hasher.update(v.to_bits().to_le_bytes());
+                }
+                ValueRef::Text(bytes) => {
+                    hasher.update([3u8]);
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                }
+                ValueRef::Blob(bytes) => {
+                    hasher.update([4u8]);
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                }
+            }
+        }
+    }
+    Ok((count, hasher.finalize().into()))
+}
+
+/// 在关闭外键检查（事务外）且持有 `BEGIN IMMEDIATE` 写锁的情况下执行重构型迁移，
+/// 并在全部正常与异常退出路径强制恢复并校验 `PRAGMA foreign_keys = ON`。
+fn with_fk_off_immediate_tx<F>(db: &mut SqlCipherDb, label: &str, op: F) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<i64, DbError>,
+{
     // SQLite 规定 PRAGMA foreign_keys 仅可在事务外生效；必须在 BEGIN IMMEDIATE 前关闭。
     db.execute_batch("PRAGMA foreign_keys = OFF;")
-        .map_err(|err| DbError::Migration(format!("v5 迁移前关闭 foreign_keys 失败: {err}")))?;
+        .map_err(|err| DbError::Migration(format!("{label} 迁移前关闭 foreign_keys 失败: {err}")))?;
     let fk_state = db.query_i64("PRAGMA foreign_keys;")?;
     if fk_state != 0 {
         let _ = restore_and_verify_foreign_keys(db);
         return Err(DbError::Migration(format!(
-            "v5 迁移前 PRAGMA foreign_keys = OFF 未生效（实际 {fk_state}）"
+            "{label} 迁移前 PRAGMA foreign_keys = OFF 未生效（实际 {fk_state}）"
         )));
     }
 
@@ -91,7 +179,27 @@ fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError
         return Err(err);
     }
 
-    let outcome: Result<i64, DbError> = (|| {
+    let outcome = op(db);
+    let committed = match outcome {
+        Ok(version) => match db.execute_batch("COMMIT;") {
+            Ok(()) => Ok(version),
+            Err(err) => {
+                let _ = db.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        },
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    };
+
+    restore_and_verify_foreign_keys(db)?;
+    committed
+}
+
+fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError> {
+    with_fk_off_immediate_tx(db, "v5", |db| {
         let current = db.query_i64(
             "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
         )?;
@@ -146,29 +254,7 @@ fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError
             )));
         }
 
-        let fk_violations: i64 = {
-            let mut stmt = db
-                .conn
-                .prepare("PRAGMA foreign_key_check;")
-                .map_err(|err| DbError::Migration(format!("PRAGMA foreign_key_check 准备失败: {err}")))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|err| DbError::Migration(format!("PRAGMA foreign_key_check 执行失败: {err}")))?;
-            let mut count = 0i64;
-            while rows
-                .next()
-                .map_err(|err| DbError::Migration(format!("读取 foreign_key_check 行失败: {err}")))?
-                .is_some()
-            {
-                count += 1;
-            }
-            count
-        };
-        if fk_violations != 0 {
-            return Err(DbError::Migration(format!(
-                "v5 迁移 PRAGMA foreign_key_check 检出 {fk_violations} 条外键违规"
-            )));
-        }
+        check_foreign_keys_zero(db, "v5")?;
 
         db.execute_batch(
             "INSERT INTO _meta (key, value) VALUES ('schema_version', '5')\
@@ -177,24 +263,73 @@ fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError
         .map_err(|err| DbError::Migration(format!("写入迁移 v5 版本失败: {err}")))?;
 
         Ok(5)
-    })();
+    })
+}
 
-    let committed = match outcome {
-        Ok(version) => match db.execute_batch("COMMIT;") {
-            Ok(()) => Ok(version),
-            Err(err) => {
-                let _ = db.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        },
-        Err(err) => {
-            let _ = db.execute_batch("ROLLBACK;");
-            Err(err)
+fn apply_migration_0006(db: &mut SqlCipherDb, v6_sql: &str) -> Result<i64, DbError> {
+    const PROPOSALS_SNAPSHOT_SQL: &str = "SELECT id, source, actor, target_entity_id, \
+        expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
+        resolved_at, resolved_by FROM staging_proposals ORDER BY id ASC;";
+    const LOGS_SNAPSHOT_SQL: &str = "SELECT id, proposal_id, action, applied_entity_ids_json, \
+        applied_edge_ids_json, resolved_by, resolved_at, note \
+        FROM staging_resolution_logs ORDER BY id ASC;";
+
+    with_fk_off_immediate_tx(db, "v6", |db| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 6 {
+            return Ok(current);
         }
-    };
+        if current != 5 {
+            return Err(DbError::Migration(format!(
+                "v6 迁移要求前置版本为 5，实际为 {current}"
+            )));
+        }
 
-    restore_and_verify_foreign_keys(db)?;
-    committed
+        let before_proposals = snapshot_table_digest(db, PROPOSALS_SNAPSHOT_SQL, 12)?;
+        let before_logs = snapshot_table_digest(db, LOGS_SNAPSHOT_SQL, 8)?;
+
+        db.execute_batch(v6_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v6 失败: {err}")))?;
+
+        let after_proposals = snapshot_table_digest(db, PROPOSALS_SNAPSHOT_SQL, 12)?;
+        let after_logs = snapshot_table_digest(db, LOGS_SNAPSHOT_SQL, 8)?;
+
+        if after_proposals != before_proposals {
+            return Err(DbError::Migration(format!(
+                "v6 迁移前后 staging_proposals 完整性校验失败: rows({}->{})",
+                before_proposals.0, after_proposals.0
+            )));
+        }
+        if after_logs != before_logs {
+            return Err(DbError::Migration(format!(
+                "v6 迁移前后 staging_resolution_logs 审计子表完整性校验失败: rows({}->{})",
+                before_logs.0, after_logs.0
+            )));
+        }
+
+        let staging_idx_count = db.query_i64(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'index' AND tbl_name = 'staging_proposals' \
+             AND name IN ('idx_staging_status_time', 'idx_staging_source_status', 'idx_staging_target_entity');",
+        )?;
+        if staging_idx_count != 3 {
+            return Err(DbError::Migration(format!(
+                "v6 迁移后 staging_proposals 索引数量异常（期望 3，实际 {staging_idx_count}）"
+            )));
+        }
+
+        check_foreign_keys_zero(db, "v6")?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '6')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v6 版本失败: {err}")))?;
+
+        Ok(6)
+    })
 }
 
 fn begin_immediate_with_retry(db: &SqlCipherDb) -> Result<(), DbError> {
@@ -329,7 +464,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "5"
+                LATEST_SCHEMA_VERSION.to_string()
             );
             assert_eq!(
                 db.query_text("SELECT display_name FROM entities WHERE id = 'ent_v1_plat';")
@@ -428,11 +563,11 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 5);
+            assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "5"
+                LATEST_SCHEMA_VERSION.to_string()
             );
             assert_eq!(
                 db.query_i64("SELECT version FROM entities WHERE id = 'ent_v2_plat';")
@@ -595,11 +730,11 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 5);
+            assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "5"
+                LATEST_SCHEMA_VERSION.to_string()
             );
             assert_eq!(
                 db.query_text(
@@ -660,12 +795,12 @@ mod tests {
         let key = [26u8; KEY_LEN];
 
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 5);
+        assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "5"
+            LATEST_SCHEMA_VERSION.to_string()
         );
         for table in ["mail_channels", "scan_whitelist_roots", "shred_receipts"] {
             assert_eq!(
@@ -755,7 +890,7 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 5);
+            assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
             assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
             assert_eq!(
                 db.query_text("SELECT id FROM mail_channels WHERE mailbox_entity_id = 'ent_v4_mail';")
@@ -884,7 +1019,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let mut db = SqlCipherDb::open(&p, &key).unwrap();
                 b.wait();
-                assert_eq!(db.initialize().unwrap(), 5);
+                assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
                 assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
                 assert_eq!(
                     db.query_text("SELECT channel_id FROM mail_messages WHERE id = 'msg_v4_live';")
@@ -896,6 +1031,233 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_populated_v5_with_staging_audit(path: &Path, key: &[u8]) {
+        let mut db = SqlCipherDb::open(path, key).unwrap();
+        assert_eq!(apply_migrations(&mut db, MIGRATIONS).unwrap(), 4);
+        assert_eq!(
+            apply_v5_migration(&mut db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST).unwrap(),
+            5
+        );
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at) \
+             VALUES ('ent_v5_target', 'platform_account', 'Acme V5', 'normal', '{\"kind\":\"platform_account\",\"platform_name\":\"Acme V5\",\"service_type\":\"cloud_servers\"}', 1760000000000, 1760000000000); \
+             INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('stg_v5_pending', 'parser', 'agent', NULL, NULL, 'create', '{\"entity_items\":[{\"item_id\":\"i1\",\"action\":\"create\",\"entity_type\":\"email\"}]}', '{\"total_items\":1}', 'pending', 1760000000100); \
+             INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by) \
+             VALUES ('stg_v5_approved', 'mcp', 'agent', 'ent_v5_target', 'rev_1', 'update', '{\"entity_items\":[{\"item_id\":\"i2\",\"action\":\"update\",\"target_entity_id\":\"ent_v5_target\",\"expected_target_revision\":\"rev_1\",\"entity_type\":\"platform_account\"}]}', '{\"total_items\":1}', 'approved', 1760000000200, 1760000000300, 'human:tester'); \
+             INSERT INTO staging_resolution_logs (id, proposal_id, action, applied_entity_ids_json, applied_edge_ids_json, resolved_by, resolved_at, note) \
+             VALUES ('srl_v5_01', 'stg_v5_approved', 'approve', '[\"ent_v5_target\"]', '[]', 'human:tester', 1760000000300, 'audit child must survive 0006'); \
+             INSERT INTO staging_resolution_logs (id, proposal_id, action, applied_entity_ids_json, applied_edge_ids_json, resolved_by, resolved_at, note) \
+             VALUES ('srl_v5_02', 'stg_v5_pending', 'reject', '[]', '[]', 'human:tester', 1760000000400, NULL);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fresh_db_initializes_to_v6_with_phase3_tables_and_constraints() {
+        let dir = temp_dir("fresh_v6");
+        let path = dir.join("vault.db");
+        let key = [31u8; KEY_LEN];
+
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        assert_eq!(db.initialize().unwrap(), 6);
+        assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
+        assert_eq!(
+            db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                .unwrap(),
+            "6"
+        );
+        for table in [
+            "staging_proposals",
+            "staging_resolution_logs",
+            "import_batches",
+            "sync_peers",
+            "sync_pending_queue",
+            "snapshot_records",
+        ] {
+            assert_eq!(
+                db.query_i64(&format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}';"
+                ))
+                .unwrap(),
+                1,
+                "缺少表 {table}"
+            );
+        }
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND tbl_name = 'staging_proposals' \
+                 AND name IN ('idx_staging_status_time', 'idx_staging_source_status', 'idx_staging_target_entity');"
+            )
+            .unwrap(),
+            3
+        );
+
+        db.execute_batch(
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('stg_v6_sync', 'sync_conflict', 'system', NULL, NULL, 'create', '{\"entity_items\":[{\"item_id\":\"s1\",\"action\":\"create\",\"entity_type\":\"email\"}]}', '{\"total_items\":1}', 'pending', 100); \
+             INSERT INTO import_batches (id, source_format, created_at, status, summary_json, pre_images_json, post_versions_json) \
+             VALUES ('imp_01', 'csv', 100, 'committed', '{\"created\":1}', '[]', '{}'); \
+             INSERT INTO sync_peers (device_id, device_name, public_key_b64, trusted, last_verified_seq, fork_quarantined, updated_at) \
+             VALUES ('dev_peer_1', 'Workstation', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 1, 0, 0, 100); \
+             INSERT INTO sync_pending_queue (id, device_id, seq_no, delta_hash, prev_hash, missing_reason, referenced_blob_hashes_json, received_at) \
+             VALUES ('spq_01', 'dev_peer_1', 2, 'hash_02', 'hash_01', 'missing_prev_seq', '[]', 100); \
+             INSERT INTO snapshot_records (id, generation, kind, schema_version, file_name, db_sha256, referenced_blobs_json, envelope_path, size_bytes, created_at) \
+             VALUES ('snap_01', 1, 'manual', 6, 'snap_001.db', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '[]', 'snapshots/snap_001/vault.envelope', 4096, 100);",
+        )
+        .unwrap();
+
+        for bad_sql in [
+            "INSERT INTO staging_proposals (id, source, actor, action, payload_json, diff_summary_json, status, created_at) \
+             VALUES ('bad_src', 'bogus', 'agent', 'create', '{}', '{}', 'pending', 1);",
+            "INSERT INTO import_batches (id, source_format, created_at, status) \
+             VALUES ('bad_imp', 'csv', 1, 'bogus');",
+            "INSERT INTO snapshot_records (id, generation, kind, schema_version, file_name, db_sha256, envelope_path, size_bytes, created_at) \
+             VALUES ('bad_snap', 1, 'bogus', 6, 'a.db', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'env', 1, 1);",
+        ] {
+            assert!(db.execute_batch(bad_sql).is_err(), "应拒绝非法检查约束: {bad_sql}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populated_v5_upgrades_to_v6_preserving_staging_audit_rows_and_indexes() {
+        let dir = temp_dir("v5_to_v6");
+        let path = dir.join("vault.db");
+        let key = [32u8; KEY_LEN];
+        seed_populated_v5_with_staging_audit(&path, &key);
+
+        let (before_proposals, before_logs) = {
+            let db = SqlCipherDb::open(&path, &key).unwrap();
+            assert_eq!(
+                db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                    .unwrap(),
+                "5"
+            );
+            (
+                snapshot_table_digest(
+                    &db,
+                    "SELECT id, source, actor, target_entity_id, expected_target_revision, \
+                     action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by \
+                     FROM staging_proposals ORDER BY id ASC;",
+                    12,
+                )
+                .unwrap(),
+                snapshot_table_digest(
+                    &db,
+                    "SELECT id, proposal_id, action, applied_entity_ids_json, applied_edge_ids_json, \
+                     resolved_by, resolved_at, note FROM staging_resolution_logs ORDER BY id ASC;",
+                    8,
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(before_proposals.0, 2);
+        assert_eq!(before_logs.0, 2);
+
+        {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            assert_eq!(db.initialize().unwrap(), 6);
+            assert_eq!(
+                db.query_i64("PRAGMA foreign_keys;").unwrap(),
+                1,
+                "v6 迁移成功后必须保持 PRAGMA foreign_keys = ON"
+            );
+            assert_eq!(
+                db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                    .unwrap(),
+                "6"
+            );
+
+            let after_proposals = snapshot_table_digest(
+                &db,
+                "SELECT id, source, actor, target_entity_id, expected_target_revision, \
+                 action, payload_json, diff_summary_json, status, created_at, resolved_at, resolved_by \
+                 FROM staging_proposals ORDER BY id ASC;",
+                12,
+            )
+            .unwrap();
+            let after_logs = snapshot_table_digest(
+                &db,
+                "SELECT id, proposal_id, action, applied_entity_ids_json, applied_edge_ids_json, \
+                 resolved_by, resolved_at, note FROM staging_resolution_logs ORDER BY id ASC;",
+                8,
+            )
+            .unwrap();
+            assert_eq!(after_proposals, before_proposals, "staging_proposals 内容必须 100% 一致");
+            assert_eq!(
+                after_logs, before_logs,
+                "staging_resolution_logs 审计子行哈希与行数必须 100% 一致"
+            );
+
+            assert_eq!(
+                db.query_i64(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'index' AND tbl_name = 'staging_proposals' \
+                     AND name IN ('idx_staging_status_time', 'idx_staging_source_status', 'idx_staging_target_entity');"
+                )
+                .unwrap(),
+                3
+            );
+
+            db.execute_batch(
+                "INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, diff_summary_json, status, created_at) \
+                 VALUES ('stg_v6_conflict', 'sync_conflict', 'system', 'ent_v5_target', 'rev_1', 'update', '{\"entity_items\":[{\"item_id\":\"i3\",\"action\":\"update\",\"target_entity_id\":\"ent_v5_target\",\"expected_target_revision\":\"rev_1\",\"entity_type\":\"platform_account\"}]}', '{\"total_items\":1}', 'pending', 1760000000500);",
+            )
+            .unwrap();
+            check_foreign_keys_zero(&db, "v6_test").unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_v6_migration_rolls_back_to_v5_and_restores_foreign_keys() {
+        let dir = temp_dir("v6_rollback");
+        let path = dir.join("vault.db");
+        let key = [33u8; KEY_LEN];
+        seed_populated_v5_with_staging_audit(&path, &key);
+
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        let faulty_sql = format!(
+            "{MIGRATION_0006_PHASE3}\nINSERT INTO import_batches (id, source_format, created_at, status) VALUES ('bad_batch', 'csv', 1, 'bogus_status');"
+        );
+        let err = apply_migration_0006(&mut db, &faulty_sql).unwrap_err();
+        assert!(matches!(err, DbError::Migration(_)));
+        assert_eq!(
+            db.query_i64("PRAGMA foreign_keys;").unwrap(),
+            1,
+            "v6 迁移回滚后必须恢复 PRAGMA foreign_keys = ON"
+        );
+        assert_eq!(
+            db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
+                .unwrap(),
+            "5"
+        );
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM staging_proposals;").unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM staging_resolution_logs;").unwrap(),
+            2
+        );
+        for table in ["import_batches", "sync_peers", "sync_pending_queue", "snapshot_records"] {
+            assert_eq!(
+                db.query_i64(&format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}';"
+                ))
+                .unwrap(),
+                0,
+                "回滚后不应残留表 {table}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

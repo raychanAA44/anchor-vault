@@ -30,46 +30,51 @@ use crate::core::entities::{
 use crate::core::storage::sqlcipher::{SqlCipherDb, LATEST_SCHEMA_VERSION};
 use crate::ipc::{
     mail_bridge_sidecar_filename, ActivityHeartbeatResponse, AddScanWhitelistRootRequest,
-    AllowedMetadataFieldPath, Argon2Params, BackfillPasswordHmacResponse,
-    CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
+    AllowedMetadataFieldPath, Argon2Params, BackfillPasswordHmacResponse, BiometricStatus,
+    CapsuleExcludedSensitiveCounts, CheckPassphraseStrengthRequest, CheckPassphraseStrengthResponse,
     CheckPasswordCollisionRequest, CheckPasswordCollisionResponse, ColdBlobPointerField,
     CommitPasteSlotRequest, CommitPasteSlotResponse, CommitRegistrationRequest,
     CompilePasteRequest, CompilePasteResponse, ConsoleActionKind, ConsoleDegradeTier,
-    ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse, CookieTtlSummary,
-    CookieTtlAlertItem, CreateAppealFromMailRequest, DeleteEdgeResponse, DeleteEntityRequest,
-    DeleteMailChannelRequest, DeleteMailChannelResponse, DiscoverUnmanagedMailRequest,
-    DiscoverUnmanagedMailResponse, EntityCookieTtlSummary, EnvelopeStatus, ExecuteShredRequest,
-    ExecuteShredResponse,
+    ConsoleDiffItem, ConsoleRunRequest, ConsoleRunResponse, CookieTtlAlertItem, CookieTtlSummary,
+    CreateAppealFromMailRequest, CreateSnapshotRequest, CreateSnapshotResponse,
+    DeleteEdgeResponse, DeleteEntityRequest, DeleteMailChannelRequest, DeleteMailChannelResponse,
+    DiscoverUnmanagedMailRequest, DiscoverUnmanagedMailResponse, EntityCookieTtlSummary,
+    EnvelopeFormatVersion, EnvelopeStatus, ExecuteShredRequest, ExecuteShredResponse,
+    ExportAvBackupRequest, ExportAvBackupResponse, ExportOfflineCapsuleRequest,
+    ExportOfflineCapsuleResponse, ExportPortableArchiveRequest, ExportPortableArchiveResponse,
     FetchMailRemoteImagesRequest, FetchMailRemoteImagesResponse, FetchedMailRemoteImage,
     ForgeMasterKeyRequest, ForgeMasterKeyResponse, GeneratePatternPasswordRequest,
     GeneratePatternPasswordResponse, GenerateSshKeyRequest, GenerateSshKeyResponse,
     GetActiveMailOtpRequest, GetMailSanitizedBodyRequest, GraphNodeRiskState, GraphProjectionEdge,
     GraphProjectionGroup, GraphProjectionNode, GraphProjectionResponse, ImportEmlRequest,
     ImportEmlResponse, IpcError, IpcErrorCode, ListMailboxAccountsRequest,
-    ListShredReceiptsQuery, LocalToolFinding, LocalToolKind, LocalToolRequest, LocalToolResponse,
-    LocalToolSeverity, LockVaultResult, MailBlockedResource, MailChannelView,
-    MailExtractedSignals, MailMessageListItem, MailOAuthCompleteRequest,
+    ListShredReceiptsQuery, ListSnapshotsResponse, LocalToolFinding, LocalToolKind,
+    LocalToolRequest, LocalToolResponse, LocalToolSeverity, LockVaultResult, MailBlockedResource,
+    MailChannelView, MailExtractedSignals, MailMessageListItem, MailOAuthCompleteRequest,
     MailOAuthCompleteResponse, MailOAuthLoopbackStatusRequest, MailOAuthLoopbackStatusResponse,
     MailOAuthRefreshRequest, MailOAuthRefreshResponse, MailOAuthStartRequest,
     MailOAuthStartResponse, MailOtpBannerDto, MailRemoteImageFailure, MailSanitizedBodyResponse,
     MailSearchQuery, MailboxBoundAccountSummary, MarkMailReadRequest, MetadataPatchValue,
     MutationDomain, MutationReceipt, OllamaProbeStatus, OverviewConflictItem, OverviewSnapshot,
     PassphraseStrengthLevel, PassphraseStrengthReport, PasswordPatternSummary,
-    PasteExtractedField, PasteFormatKind, PastePrefillHint, PreflightCandidateScore,
-    PreflightScoreResponse,
-    PrivateCopyRequest, PrivateCopyResponse, ProbeOllamaResponse, RebindEdgeRequest,
+    PasteExtractedField, PasteFormatKind, PastePrefillHint, PortableArchiveFormat,
+    PreflightCandidateScore, PreflightScoreResponse, PrivateCopyRequest, PrivateCopyResponse,
+    ProbeOllamaResponse, RebindEdgeRequest, RecoveryPhraseChallenge, RecoveryPhraseWordAnswer,
     RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
-    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RiskSeverityTier,
-    RotatePassphraseRequest, RotatePassphraseResponse, ScanCredentialFinding, ScanFindingKind,
-    ScanWhitelistRequest, ScanWhitelistResponse, SecurityPrefs, SoftDeleteMailRequest,
-    SoftDeleteMailResponse, SshSignRequest, SshSignResponse, StageScannedFileSelection,
-    StageScannedFilesRequest, StageScannedFilesResponse, StagingAction, StagingColdBlobSlot,
-    StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
-    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
-    StagingStatus, SyncMailChannelRequest, SyncMailChannelResponse, UnlockVaultRequest,
-    UnlockVaultResult, UnmanagedMailCandidate, UpsertEntityRequest, UpsertMailChannelRequest,
-    UpsertPasswordPatternRequest, UsageEventQuery, VaultEnvelopeProbeResponse,
-    VaultSecurityStatus, BRIDGE_FRAME_VERSION, BRIDGE_MAX_FRAME_BYTES, MAIL_BRIDGE_BIN_STEM,
+    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RestoreAvBackupRequest,
+    RestoreAvBackupResponse, RiskSeverityTier, RollbackSnapshotRequest, RollbackSnapshotResponse,
+    RotatePassphraseRequest, RotatePassphraseResponse, RunColdGcResponse, ScanCredentialFinding,
+    ScanFindingKind, ScanWhitelistRequest, ScanWhitelistResponse, SecurityPrefs, SnapshotKind,
+    SnapshotRecordDto, SoftDeleteMailRequest, SoftDeleteMailResponse, SshSignRequest,
+    SshSignResponse, StageScannedFileSelection, StageScannedFilesRequest,
+    StageScannedFilesResponse, StagingAction, StagingColdBlobSlot, StagingDiffSummary,
+    StagingEdgeItem, StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp, StagingPayload,
+    StagingProposal, StagingSelection, StagingSource, StagingStatus, SyncMailChannelRequest,
+    SyncMailChannelResponse, UnlockVaultRequest, UnlockVaultResult, UnmanagedMailCandidate,
+    UpsertEntityRequest, UpsertMailChannelRequest, UpsertPasswordPatternRequest, UsageEventQuery,
+    VaultEnvelopeInfo, VaultEnvelopeProbeResponse, VaultRotateMasterKeyRequest,
+    VaultRotateMasterKeyResponse, VaultSecurityStatus, VaultUnlockWithRecoveryRequest,
+    BRIDGE_FRAME_VERSION, BRIDGE_MAX_FRAME_BYTES, MAIL_BRIDGE_BIN_STEM,
 };
 
 const SCHEMA_FILES: &[&str] = &[
@@ -1556,7 +1561,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 5);
+    assert_eq!(LATEST_SCHEMA_VERSION, 6);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -1575,7 +1580,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "5"
+            LATEST_SCHEMA_VERSION.to_string()
         );
         assert_eq!(
             db.query_i64(
@@ -2758,7 +2763,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
 
 #[test]
 fn p2c_contract_freeze_and_v5_backward_compatibility() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 5);
+    assert_eq!(LATEST_SCHEMA_VERSION, 6);
     let ts = 1_760_000_000_000i64;
 
     // 1. MutationReceipt & 全 8 个 MutationDomain 往返 + ResolveStagingResponse Schema 校验
@@ -3005,4 +3010,334 @@ fn p2c_contract_freeze_and_v5_backward_compatibility() {
             domain: Some("hetzner.cloud".to_string()),
         }),
     });
+}
+
+#[test]
+fn p3a_contract_freeze_and_0006_schema_parity() {
+    const SQL_0006: &str = include_str!("storage/migrations/0006_phase3.sql");
+    for needle in [
+        "CREATE TABLE staging_proposals_new",
+        "'sync_conflict'",
+        "idx_staging_status_time",
+        "idx_staging_source_status",
+        "idx_staging_target_entity",
+        "CREATE TABLE import_batches",
+        "CREATE TABLE sync_peers",
+        "CREATE TABLE sync_pending_queue",
+        "CREATE TABLE snapshot_records",
+    ] {
+        assert!(SQL_0006.contains(needle), "0006_phase3.sql 缺少 {needle}");
+    }
+
+    let ts = 1_760_000_000_000i64;
+
+    // 1. StagingSource::SyncConflict 序列化 + staging_proposals.schema.json 校验
+    assert_eq!(
+        serde_json::to_value(StagingSource::SyncConflict).unwrap(),
+        serde_json::json!("sync_conflict")
+    );
+    let sync_conflict_proposal = StagingProposal {
+        id: "stg_sync_01".to_string(),
+        source: StagingSource::SyncConflict,
+        actor: Actor::System,
+        target_entity_id: Some("ent_platform_01".to_string()),
+        expected_target_revision: Some("rev_3".to_string()),
+        action: StagingAction::Update,
+        payload: StagingPayload {
+            entity_items: vec![StagingEntityItem {
+                item_id: "item_sync_01".to_string(),
+                action: StagingAction::Update,
+                target_entity_id: Some("ent_platform_01".to_string()),
+                expected_target_revision: Some("rev_3".to_string()),
+                entity_type: EntityType::PlatformAccount,
+                display_name: Some("Acme Cloud (Remote)".to_string()),
+                region_code: None,
+                group_ids: Vec::new(),
+                status: None,
+                tags: Vec::new(),
+                attributes: None,
+                field_patches: Vec::new(),
+                cold_blob_refs: Vec::new(),
+            }],
+            edge_items: Vec::new(),
+            note: Some("concurrent field edit on remote peer".to_string()),
+        },
+        diff_summary: StagingDiffSummary {
+            total_items: 1,
+            entity_creates: None,
+            entity_updates: Some(1),
+            entity_merges: None,
+            entity_archives: None,
+            edge_changes: None,
+            changed_fields: vec!["display_name".to_string()],
+            cold_blob_pointer_count: Some(0),
+            summary_text: Some("sync conflict".to_string()),
+            warnings: Vec::new(),
+        },
+        status: StagingStatus::Pending,
+        created_at: ts,
+        resolved_at: None,
+        resolved_by: None,
+    };
+    assert_roundtrip(&sync_conflict_proposal);
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &serde_json::to_value(&sync_conflict_proposal).unwrap(),
+    );
+
+    // 2. BIP-39 与两阶段 rekey DTO 双向契约 + 调试脱敏
+    let env_v1 = VaultEnvelopeInfo {
+        format_version: EnvelopeFormatVersion::V1,
+        generation: 1,
+        has_recovery_slot: false,
+        has_pending_rekey: false,
+        biometric_status: BiometricStatus::DisabledNoDpapi,
+        pending_generation: None,
+        argon2_params: Some(Argon2Params {
+            memory_kib: 65_536,
+            iterations: 3,
+            parallelism: 4,
+        }),
+    };
+    let env_v1_val = serde_json::to_value(&env_v1).unwrap();
+    assert_eq!(env_v1_val["format_version"], serde_json::json!(1));
+    assert_eq!(
+        env_v1_val["biometric_status"],
+        serde_json::json!("disabled_no_dpapi")
+    );
+    assert_roundtrip(&env_v1);
+
+    let env_v2 = VaultEnvelopeInfo {
+        format_version: EnvelopeFormatVersion::V2,
+        generation: 2,
+        has_recovery_slot: true,
+        has_pending_rekey: true,
+        biometric_status: BiometricStatus::DisabledNoDpapi,
+        pending_generation: Some(3),
+        argon2_params: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&env_v2).unwrap()["format_version"],
+        serde_json::json!(2)
+    );
+    assert_roundtrip(&env_v2);
+    assert!(serde_json::from_value::<VaultEnvelopeInfo>(serde_json::json!({
+        "format_version": 3,
+        "generation": 1,
+        "has_recovery_slot": true,
+        "has_pending_rekey": false,
+        "biometric_status": "disabled_no_dpapi"
+    }))
+    .is_err());
+
+    let challenge = RecoveryPhraseChallenge {
+        challenge_id: "chg_01".to_string(),
+        word_positions: vec![3, 11, 22],
+        min_display_secs: 10,
+        expires_at_ms: Some(ts + 300_000),
+        answers: vec![
+            RecoveryPhraseWordAnswer {
+                position: 3,
+                word: "abandon".to_string(),
+            },
+            RecoveryPhraseWordAnswer {
+                position: 11,
+                word: "ability".to_string(),
+            },
+            RecoveryPhraseWordAnswer {
+                position: 22,
+                word: "about".to_string(),
+            },
+        ],
+    };
+    assert_roundtrip(&challenge);
+    let chg_dbg = format!("{challenge:?}");
+    assert!(!chg_dbg.contains("abandon") && !chg_dbg.contains("ability"));
+
+    let rotate_req = VaultRotateMasterKeyRequest {
+        current_passphrase: "old-secret-passphrase".to_string(),
+        new_passphrase: "new-secret-passphrase".to_string(),
+        confirm_weak_ack: false,
+        strength_check: None,
+        recovery_challenge: Some(challenge),
+        create_pre_snapshot: true,
+    };
+    assert_roundtrip(&rotate_req);
+    let rot_req_dbg = format!("{rotate_req:?}");
+    assert!(!rot_req_dbg.contains("old-secret-passphrase"));
+    assert!(!rot_req_dbg.contains("new-secret-passphrase"));
+
+    let rotate_resp = VaultRotateMasterKeyResponse {
+        rotated: true,
+        envelope_info: env_v2,
+        envelope_status: EnvelopeStatus::Unlocked,
+        pre_snapshot_id: Some("snap_pre_rekey_01".to_string()),
+        recovery_phrase_words: vec!["zoo".to_string(); 24],
+    };
+    assert_roundtrip(&rotate_resp);
+    assert!(!format!("{rotate_resp:?}").contains("zoo"));
+
+    let recovery_unlock = VaultUnlockWithRecoveryRequest {
+        recovery_phrase: "abandon ability about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual adapt".to_string(),
+        new_passphrase: Some("reset-passphrase-123".to_string()),
+        confirm_weak_ack: Some(false),
+        strength_check: None,
+    };
+    assert_roundtrip(&recovery_unlock);
+    let rec_dbg = format!("{recovery_unlock:?}");
+    assert!(!rec_dbg.contains("abandon"));
+    assert!(!rec_dbg.contains("reset-passphrase-123"));
+
+    // 3. 30 步快照、.avbackup 与冷块 GC DTO 双向契约
+    let snap = SnapshotRecordDto {
+        id: "snap_001".to_string(),
+        generation: 2,
+        kind: SnapshotKind::Manual,
+        schema_version: LATEST_SCHEMA_VERSION,
+        file_name: "snap_001.db".to_string(),
+        db_sha256: "a".repeat(64),
+        referenced_blob_count: 14,
+        envelope_path: "snapshots/snap_001/vault.envelope".to_string(),
+        size_bytes: 65_536,
+        created_at: ts,
+    };
+    assert_roundtrip(&snap);
+    assert_roundtrip(&CreateSnapshotRequest {
+        kind: SnapshotKind::PreRekey,
+        label: Some("before master key rotation".to_string()),
+    });
+    assert_roundtrip(&CreateSnapshotResponse {
+        snapshot: snap.clone(),
+        pruned_snapshot_ids: vec!["snap_old_00".to_string()],
+        retained_count: 30,
+        cipher_integrity_ok: true,
+    });
+    assert_roundtrip(&ListSnapshotsResponse {
+        snapshots: vec![snap],
+        max_retained: 30,
+    });
+
+    let rollback_req = RollbackSnapshotRequest {
+        snapshot_id: "snap_001".to_string(),
+        master_password: "rollback-auth-password".to_string(),
+        confirm_overwrite: true,
+    };
+    assert_roundtrip(&rollback_req);
+    assert!(!format!("{rollback_req:?}").contains("rollback-auth-password"));
+    assert_roundtrip(&RollbackSnapshotResponse {
+        rolled_back: true,
+        snapshot_id: "snap_001".to_string(),
+        restored_generation: 2,
+        restored_schema_version: LATEST_SCHEMA_VERSION,
+        safety_pre_snapshot_id: Some("snap_safety_02".to_string()),
+        cipher_integrity_ok: true,
+    });
+
+    let export_av = ExportAvBackupRequest {
+        output_path: "D:\\backups\\vault.avbackup".to_string(),
+        master_password: "backup-auth-password".to_string(),
+        include_cold_blobs: true,
+    };
+    assert_roundtrip(&export_av);
+    assert!(!format!("{export_av:?}").contains("backup-auth-password"));
+    assert_roundtrip(&ExportAvBackupResponse {
+        output_path: "D:\\backups\\vault.avbackup".to_string(),
+        generation: 2,
+        schema_version: LATEST_SCHEMA_VERSION,
+        db_sha256: "b".repeat(64),
+        blob_count: 14,
+        total_bytes: 131_072,
+        cipher_integrity_ok: true,
+    });
+
+    let restore_av = RestoreAvBackupRequest {
+        backup_path: "D:\\backups\\vault.avbackup".to_string(),
+        passphrase: Some("restore-pass".to_string()),
+        recovery_phrase: None,
+        target_vault_dir: Some("D:\\vault_new".to_string()),
+        confirm_replace: true,
+    };
+    assert_roundtrip(&restore_av);
+    assert!(!format!("{restore_av:?}").contains("restore-pass"));
+    assert_roundtrip(&RestoreAvBackupResponse {
+        restored: true,
+        generation: 2,
+        schema_version: LATEST_SCHEMA_VERSION,
+        restored_blob_count: 14,
+        recast_device_id: Some("dev_recast_01".to_string()),
+        cipher_integrity_ok: true,
+    });
+
+    let gc_resp = RunColdGcResponse {
+        scanned_blobs: 100,
+        kept_by_root_set: 80,
+        kept_by_grace_24h: 15,
+        deleted_blobs: 5,
+        aborted_reason: Some("root_set_read_error".to_string()),
+        reclaimed_bytes: 0,
+    };
+    assert_roundtrip(&gc_resp);
+
+    // 4. 防锁定导出与 <300KB 离线 HTML 胶囊 DTO 双向契约
+    let portable_req = ExportPortableArchiveRequest {
+        output_path: "D:\\exports\\vault.zip".to_string(),
+        format: PortableArchiveFormat::ZipArchive,
+        master_password: "portable-auth-password".to_string(),
+        include_secrets: true,
+        include_archived: false,
+        group_ids: vec!["grp_primary".to_string()],
+    };
+    assert_roundtrip(&portable_req);
+    assert!(!format!("{portable_req:?}").contains("portable-auth-password"));
+    assert_roundtrip(&ExportPortableArchiveResponse {
+        output_path: "D:\\exports\\vault.zip".to_string(),
+        format: PortableArchiveFormat::ZipArchive,
+        entity_count: 12,
+        edge_count: 9,
+        secret_fields_exported: 18,
+        size_bytes: 40_960,
+        sha256: "c".repeat(64),
+    });
+
+    let capsule_req = ExportOfflineCapsuleRequest {
+        output_path: "D:\\exports\\capsule.html".to_string(),
+        master_password: "capsule-master-auth".to_string(),
+        capsule_passphrase: "capsule-independent-pass".to_string(),
+        include_totp_seeds: true,
+        allowed_fields_preview: vec![
+            "display_name".to_string(),
+            "attributes.login_url".to_string(),
+            "attributes.totp_secret_ref".to_string(),
+        ],
+        group_ids: Vec::new(),
+        preview_only: false,
+    };
+    assert_roundtrip(&capsule_req);
+    let cap_dbg = format!("{capsule_req:?}");
+    assert!(!cap_dbg.contains("capsule-master-auth"));
+    assert!(!cap_dbg.contains("capsule-independent-pass"));
+
+    let capsule_resp = ExportOfflineCapsuleResponse {
+        output_path: "D:\\exports\\capsule.html".to_string(),
+        size_bytes: 184_320,
+        entity_count: 25,
+        totp_included: true,
+        excluded_sensitive_counts: CapsuleExcludedSensitiveCounts {
+            mail_messages: 10,
+            mail_otp_codes: 3,
+            ssh_private_keys: 2,
+            session_states: 1,
+            totp_seeds_omitted: 0,
+            other_restricted_blobs: 4,
+        },
+        csp_script_sha256: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+        allowed_fields_applied: vec![
+            "display_name".to_string(),
+            "attributes.login_url".to_string(),
+            "attributes.totp_secret_ref".to_string(),
+        ],
+        under_300kb_budget: true,
+    };
+    assert_roundtrip(&capsule_resp);
 }

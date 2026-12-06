@@ -13,7 +13,7 @@
   "$defs": {
     "StagingSource": {
       "type": "string",
-      "enum": ["parser", "imap", "mcp", "ide", "import"]
+      "enum": ["parser", "imap", "mcp", "ide", "import", "sync_conflict"]
     },
     "StagingAction": {
       "type": "string",
