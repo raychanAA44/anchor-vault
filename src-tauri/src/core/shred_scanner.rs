@@ -712,12 +712,21 @@ pub fn execute_shred(
             .split_last()
             .ok_or_else(|| IpcError::conflict("回执目标路径为空"))?;
 
-        let mut parent = win32::open_root_dir(&root)?;
+        // 全程持有白名单根与各级中间目录句柄：不授予 FILE_SHARE_DELETE，
+        // 祖先/父目录在粉碎完成前无法被重命名或删除，封死路径替换 TOCTOU。
+        let mut held_dirs: Vec<win32::OwnedHandle> = Vec::new();
+        held_dirs.push(win32::open_root_dir(&root)?);
         for dir in dirs {
-            let child = win32::open_relative_dir(&parent, dir.as_os_str())?;
-            parent = child;
+            let parent = held_dirs
+                .last()
+                .ok_or_else(|| IpcError::conflict("目录句柄链意外为空"))?;
+            let child = win32::open_relative_dir(parent, dir.as_os_str())?;
+            held_dirs.push(child);
         }
-        let file = win32::open_relative_file_exclusive(&parent, file_name.as_os_str())?;
+        let parent = held_dirs
+            .last()
+            .ok_or_else(|| IpcError::conflict("目录句柄链意外为空"))?;
+        let file = win32::open_relative_file_exclusive(parent, file_name.as_os_str())?;
         let info = win32::file_info(&file)?;
         if info.is_reparse() {
             return Err(IpcError::conflict("拒绝粉碎重解析点"));
@@ -753,6 +762,9 @@ pub fn execute_shred(
             ));
         }
         win32::three_pass_overwrite_and_delete_by_handle(&file, info.size)?;
+        // 文件句柄按句柄删除完成后才释放祖先目录锁，避免删除窗口内父路径被换走。
+        drop(file);
+        drop(held_dirs);
         Ok(())
     }
     #[cfg(not(windows))]
@@ -999,7 +1011,7 @@ mod win32 {
             CreateFileW(
                 path.as_ptr(),
                 FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
                 core::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1065,7 +1077,7 @@ mod win32 {
             parent,
             name,
             FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         )?;
         let info = file_info(&owned)?;
@@ -1457,6 +1469,36 @@ mod tests {
         assert!(error.message.contains("重解析点"));
         assert!(target.exists());
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_directory_handles_block_ancestor_and_parent_rename() {
+        let fixture = Fixture::new("dir-lock");
+        let parent = fixture.root.join("a");
+        let child = parent.join("b");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("secret.env"), b"API_KEY=keep\n").unwrap();
+
+        let root_handle = win32::open_root_dir(&fixture.root_string()).unwrap();
+        let parent_handle =
+            win32::open_relative_dir(&root_handle, std::ffi::OsStr::new("a")).unwrap();
+        let child_handle =
+            win32::open_relative_dir(&parent_handle, std::ffi::OsStr::new("b")).unwrap();
+
+        assert!(
+            std::fs::rename(&fixture.root, fixture.dir.join("root-moved")).is_err(),
+            "持有白名单根目录句柄时必须拒绝祖先目录重命名"
+        );
+        assert!(
+            std::fs::rename(&parent, fixture.root.join("a-moved")).is_err(),
+            "持有中间目录句柄时必须拒绝直接父目录重命名"
+        );
+
+        drop(child_handle);
+        drop(parent_handle);
+        drop(root_handle);
+        assert!(std::fs::rename(&parent, fixture.root.join("a-moved")).is_ok());
     }
 
     #[test]

@@ -1698,7 +1698,7 @@ export interface MailChannelView {
   mailbox_group_ids: string[];
   proxy_name?: string;
   proxy_missing_warning: boolean;
-  proxy_egress_private_ip_blocked?: boolean;
+  proxy_egress_private_ip_blocked: boolean;
   bound_account_count: number;
 }
 

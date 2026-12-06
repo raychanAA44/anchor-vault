@@ -317,6 +317,12 @@ impl VaultRuntime {
             .map_err(|err| DbError::Exec(format!("密码指纹回填失败: {err}")))?;
         crate::mail::ingest::repair_legacy_mail_redaction(&session.db, &session.cold)
             .map_err(|err| DbError::Exec(format!("存量邮件脱敏修复失败: {}", err.message)))?;
+        repo::fail_orphaned_shredding_receipts(
+            &session.db,
+            "SHRED_INTERRUPTED_BY_LOCK_OR_CRASH",
+            envelope::now_millis(),
+        )
+        .map_err(|err| DbError::Exec(format!("滞留粉碎回执收口失败: {err}")))?;
 
         Ok(Self {
             data_dir: data_dir.clone(),
@@ -722,6 +728,35 @@ impl VaultRuntime {
         Ok(slot)
     }
 
+    /// 在已持有 `state` 会话锁期间原子消费槽位，并复核槽位所属代次。
+    /// 锁序必须保持 `self.state` -> `self.paste_slots`，绝不反向嵌套。
+    pub fn take_paste_slot_for_epoch(
+        &self,
+        slot_id: &str,
+        now_ms: i64,
+        expected_session_epoch: u64,
+    ) -> Result<PasteTransientSlot, IpcError> {
+        let slot = self
+            .paste_slots
+            .lock()
+            .map_err(|_| IpcError::storage("粘贴瞬态槽锁已中毒"))?
+            .remove(slot_id)
+            .ok_or_else(|| IpcError::not_found("粘贴槽位不存在或已消费"))?;
+        if slot.session_epoch != expected_session_epoch {
+            drop(slot);
+            return Err(IpcError::crypto_locked(
+                "粘贴槽位所属会话代次已变化，已拒绝提交",
+            ));
+        }
+        if now_ms < slot.created_at || now_ms > slot.expires_at {
+            drop(slot);
+            return Err(IpcError::conflict(
+                "粘贴瞬态槽位已超过 120 秒有效期，请重新粘贴",
+            ));
+        }
+        Ok(slot)
+    }
+
     #[allow(dead_code)]
     pub fn clear_paste_slots(&self) {
         if let Ok(mut guard) = self.paste_slots.lock() {
@@ -759,6 +794,23 @@ impl VaultRuntime {
         match &mut *guard {
             VaultSessionState::Locked => Err(IpcError::crypto_locked("金库已锁定，请先解锁")),
             VaultSessionState::Unlocked(session) => f(session),
+        }
+    }
+
+    /// 与 `with_session` 相同，但在持有会话锁时读取并回传当前代次，
+    /// 供调用方在同一临界区内原子复核槽位代次，消除两锁间隙。
+    pub fn with_session_epoch<T>(
+        &self,
+        f: impl FnOnce(&mut VaultSession, u64) -> Result<T, IpcError>,
+    ) -> Result<T, IpcError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| IpcError::storage("SQLCipher 会话锁已中毒"))?;
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
+        match &mut *guard {
+            VaultSessionState::Locked => Err(IpcError::crypto_locked("金库已锁定，请先解锁")),
+            VaultSessionState::Unlocked(session) => f(session, epoch),
         }
     }
 
@@ -1361,6 +1413,12 @@ impl VaultRuntime {
         repo::backfill_if_needed(&session.db, &session.cold, &session.pwd_hmac)
             .map_err(|err| IpcError::storage(format!("密码指纹回填失败: {err}")))?;
         crate::mail::ingest::repair_legacy_mail_redaction(&session.db, &session.cold)?;
+        repo::fail_orphaned_shredding_receipts(
+            &session.db,
+            "SHRED_INTERRUPTED_BY_LOCK_OR_CRASH",
+            envelope::now_millis(),
+        )
+        .map_err(|err| IpcError::storage(format!("滞留粉碎回执收口失败: {err}")))?;
         Ok(session)
     }
 }
@@ -2390,6 +2448,59 @@ mod tests {
                 .code,
             IpcErrorCode::CryptoLocked
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_slot_epoch_mismatch_is_rejected_before_any_storage_write() {
+        let dir = temp_dir("paste-epoch");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let now = envelope::now_millis();
+        let epoch = runtime.session_epoch();
+        runtime
+            .put_paste_slot(
+                "slot_epoch".to_string(),
+                "env_secrets".to_string(),
+                b"API_KEY=epoch-secret".to_vec(),
+                now,
+            )
+            .unwrap();
+
+        let cold_files_before = fs::read_dir(dir.join("cold")).unwrap().count();
+        let db_len_before = fs::metadata(dir.join("vault.db")).unwrap().len();
+        let err = runtime
+            .take_paste_slot_for_epoch("slot_epoch", now + 1, epoch + 1)
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+        assert_eq!(
+            fs::read_dir(dir.join("cold")).unwrap().count(),
+            cold_files_before,
+            "代次不匹配不得写入 ColdStore"
+        );
+        assert_eq!(
+            fs::metadata(dir.join("vault.db")).unwrap().len(),
+            db_len_before,
+            "代次不匹配不得写入 SQLCipher"
+        );
+        assert!(
+            runtime.take_paste_slot("slot_epoch", now + 2).is_err(),
+            "拒绝时槽位必须已被单次消费"
+        );
+
+        runtime
+            .put_paste_slot(
+                "slot_ok".to_string(),
+                "env_secrets".to_string(),
+                b"API_KEY=epoch-ok".to_vec(),
+                now,
+            )
+            .unwrap();
+        let slot = runtime
+            .take_paste_slot_for_epoch("slot_ok", now + 1, epoch)
+            .unwrap();
+        assert_eq!(slot.payload_bytes.as_slice(), b"API_KEY=epoch-ok");
+        runtime.lock();
         let _ = fs::remove_dir_all(&dir);
     }
 }

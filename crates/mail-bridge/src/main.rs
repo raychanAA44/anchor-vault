@@ -16,7 +16,7 @@ use std::io::{self, BufRead, Write};
 
 use serde_json::{json, Value};
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::imap_fetcher::{FetchCursor, ImapFetcher, MailFetcher};
 use crate::protocol::{
@@ -119,22 +119,72 @@ impl<R: BufRead> BoundedFrameReader<R> {
     }
 }
 
-fn serialize_frame(frame: &Frame) -> Result<String, BridgeError> {
-    let encoded = serde_json::to_string(frame)
-        .map_err(|err| BridgeError::Protocol(format!("协议序列化失败: {err}")))?;
-    if encoded.len() > MAX_FRAME_BYTES {
-        return Err(BridgeError::FrameTooLarge(format!(
-            "出站协议帧 {} 字节超过 {MAX_FRAME_BYTES} 上限",
-            encoded.len()
-        )));
+/// 有界序列化缓冲：在写入超过帧上限的第一个字节处立即失败，
+/// 绝不先全量分配再判长。离开作用域时清零协议明文。
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    #[zeroize(skip)]
+    limit: usize,
+    #[zeroize(skip)]
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            overflowed: false,
+        }
     }
-    Ok(encoded)
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let next = match self.buf.len().checked_add(chunk.len()) {
+            Some(next) => next,
+            None => {
+                self.overflowed = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "frame_too_large: length overflow",
+                ));
+            }
+        };
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("frame_too_large: {next} > {}", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_frame(frame: &Frame) -> Result<BoundedVecWriter, BridgeError> {
+    let mut writer = BoundedVecWriter::new(MAX_FRAME_BYTES);
+    if let Err(err) = serde_json::to_writer(&mut writer, frame) {
+        if writer.overflowed {
+            return Err(BridgeError::FrameTooLarge(format!(
+                "出站协议帧超过 {MAX_FRAME_BYTES} 字节上限"
+            )));
+        }
+        return Err(BridgeError::Protocol(format!("协议序列化失败: {err}")));
+    }
+    Ok(writer)
 }
 
 fn write_frame(out: &mut dyn Write, frame: &Frame) -> Result<(), BridgeError> {
     let mut encoded = serialize_frame(frame)?;
     let result = out
-        .write_all(encoded.as_bytes())
+        .write_all(&encoded.buf)
         .and_then(|_| out.write_all(b"\n"))
         .and_then(|_| out.flush())
         .map_err(BridgeError::Io);
@@ -1014,6 +1064,16 @@ mod tests {
             serialize_frame(&frame),
             Err(BridgeError::FrameTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn bounded_writer_rejects_at_limit_without_growing_buffer() {
+        let mut writer = BoundedVecWriter::new(1024);
+        writer.write_all(&vec![b'A'; 1024]).unwrap();
+        let err = writer.write_all(b"B").unwrap_err();
+        assert!(err.to_string().contains("frame_too_large"));
+        assert_eq!(writer.buf.len(), 1024);
+        assert!(writer.overflowed);
     }
 
     #[test]

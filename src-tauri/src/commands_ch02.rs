@@ -1576,7 +1576,7 @@ fn parse_oauth_callback(
     let (base, query) = callback_url
         .split_once('?')
         .ok_or_else(|| IpcError::invalid_argument("callback_url 必须包含查询参数"))?;
-    if base.trim_end_matches('/') != registered_redirect_uri.trim_end_matches('/') {
+    if base != registered_redirect_uri {
         return Err(IpcError::invalid_argument(
             "callback_url 与已登记的 redirect_uri 不匹配",
         ));
@@ -1961,34 +1961,38 @@ async fn oauth_complete_with_state(
                     bundle.refresh_token = old.refresh_token.clone();
                 }
             }
-            let reference = seal_mail_bundle(session, &channel_id, entry.provider, &bundle)?;
-            let patch = repo::MailCredentialPatch {
-                reference,
-                format_version: crypto::MAIL_CRED_FORMAT_V1_AEAD,
-                reauth_required: Some(false),
+            let outcome = (|| -> Result<MailOAuthCompleteResponse, IpcError> {
+                let reference = seal_mail_bundle(session, &channel_id, entry.provider, &bundle)?;
+                let patch = repo::MailCredentialPatch {
+                    reference,
+                    format_version: crypto::MAIL_CRED_FORMAT_V1_AEAD,
+                    reauth_required: Some(false),
+                };
+                let record = repo::commit_mail_oauth_credential(
+                    &session.db,
+                    &session.cold,
+                    &channel_id,
+                    existing.cred_version,
+                    patch,
+                    Some(entry.client_id.as_str()),
+                    Some(entry.redirect_uri.as_str()),
+                )?;
+                let view = repo::get_mail_channel(&session.db, &channel_id)?;
+                Ok(MailOAuthCompleteResponse {
+                    channel: view,
+                    session_epoch: epoch,
+                    cred_version: record.cred_version,
+                })
+            })();
+            return match outcome {
+                Ok(response) => Ok(response),
+                Err(cause) => Err(mark_oauth_reauth_on_failure(
+                    &session.db,
+                    &channel_id,
+                    existing.cred_version,
+                    cause,
+                )),
             };
-            match repo::commit_mail_oauth_credential(
-                &session.db,
-                &session.cold,
-                &channel_id,
-                existing.cred_version,
-                patch,
-                Some(entry.client_id.as_str()),
-                Some(entry.redirect_uri.as_str()),
-            ) {
-                Ok(record) => {
-                    let view = repo::get_mail_channel(&session.db, &channel_id)?;
-                    Ok(MailOAuthCompleteResponse {
-                        channel: view,
-                        session_epoch: epoch,
-                        cred_version: record.cred_version,
-                    })
-                }
-                Err(err) => {
-                    let _ = repo::mark_mail_channel_reauth_required(&session.db, &channel_id);
-                    Err(err.into())
-                }
-            }
         } else {
             let reference = seal_mail_bundle(session, &channel_id, entry.provider, &bundle)?;
             let patch = repo::MailCredentialPatch {
@@ -2131,16 +2135,43 @@ fn oauth_refresh_blocking(
     };
     let token = match run_oauth_token(&state, epoch, frame) {
         Ok(token) => token,
-        Err(err) => {
-            let _ = state.with_session(|session| {
-                repo::mark_mail_channel_reauth_required(&session.db, channel_id)
-                    .map_err(IpcError::from)
+        Err(cause) => {
+            return state.with_session(|session| {
+                match repo::mark_mail_channel_reauth_required_cas(
+                    &session.db,
+                    channel_id,
+                    record.cred_version,
+                ) {
+                    Ok(_) => Err(cause),
+                    Err(mark_err) => Err(merge_oauth_failure(cause, mark_err)),
+                }
             });
-            return Err(err);
         }
     };
     state.ensure_session_epoch(epoch)?;
     commit_oauth_refresh_result(&state, channel_id, &record, &old_bundle, &token, now)
+}
+
+/// OAuth 失败统一收口：按失败尝试所用的 `cred_version` CAS 标记 reauth；
+/// 标记自身失败时绝不吞错，而是把两段错误上下文合并返回。
+fn merge_oauth_failure(cause: IpcError, mark_err: repo::RepoError) -> IpcError {
+    IpcError {
+        code: cause.code,
+        message: format!("{}；标记 reauth_required 失败: {mark_err}", cause.message),
+        detail: cause.detail,
+    }
+}
+
+fn mark_oauth_reauth_on_failure(
+    db: &crate::core::storage::sqlcipher::SqlCipherDb,
+    channel_id: &str,
+    expected_cred_version: u64,
+    cause: IpcError,
+) -> IpcError {
+    match repo::mark_mail_channel_reauth_required_cas(db, channel_id, expected_cred_version) {
+        Ok(_) => cause,
+        Err(mark_err) => merge_oauth_failure(cause, mark_err),
+    }
 }
 
 fn commit_oauth_refresh_result(
@@ -2168,26 +2199,32 @@ fn commit_oauth_refresh_result(
         bearer_token: None,
     };
     let result = state.with_session(|session| {
-        let reference = seal_mail_bundle(session, channel_id, record.protocol, &bundle)?;
-        let patch = repo::MailCredentialPatch {
-            reference,
-            format_version: crypto::MAIL_CRED_FORMAT_V1_AEAD,
-            reauth_required: Some(false),
-        };
-        match repo::commit_mail_oauth_credential(
-            &session.db,
-            &session.cold,
-            channel_id,
-            record.cred_version,
-            patch,
-            record.oauth_client_id.as_deref(),
-            record.oauth_redirect_uri.as_deref(),
-        ) {
+        let outcome = (|| -> Result<MailChannelRecord, IpcError> {
+            let reference = seal_mail_bundle(session, channel_id, record.protocol, &bundle)?;
+            let patch = repo::MailCredentialPatch {
+                reference,
+                format_version: crypto::MAIL_CRED_FORMAT_V1_AEAD,
+                reauth_required: Some(false),
+            };
+            repo::commit_mail_oauth_credential(
+                &session.db,
+                &session.cold,
+                channel_id,
+                record.cred_version,
+                patch,
+                record.oauth_client_id.as_deref(),
+                record.oauth_redirect_uri.as_deref(),
+            )
+            .map_err(IpcError::from)
+        })();
+        match outcome {
             Ok(record) => Ok(record),
-            Err(err) => {
-                let _ = repo::mark_mail_channel_reauth_required(&session.db, channel_id);
-                Err(err.into())
-            }
+            Err(cause) => Err(mark_oauth_reauth_on_failure(
+                &session.db,
+                channel_id,
+                record.cred_version,
+                cause,
+            )),
         }
     });
     match result {
@@ -2265,12 +2302,17 @@ async fn oauth_refresh_with_state(
     .await
     {
         Ok(token) => token,
-        Err(err) => {
-            let _ = state.with_session(|session| {
-                repo::mark_mail_channel_reauth_required(&session.db, channel_id)
-                    .map_err(IpcError::from)
+        Err(cause) => {
+            return state.with_session(|session| {
+                match repo::mark_mail_channel_reauth_required_cas(
+                    &session.db,
+                    channel_id,
+                    record.cred_version,
+                ) {
+                    Ok(_) => Err(cause),
+                    Err(mark_err) => Err(merge_oauth_failure(cause, mark_err)),
+                }
             });
-            return Err(err);
         }
     };
     state.ensure_session_epoch(epoch)?;
@@ -3110,22 +3152,12 @@ pub fn vault_list_shred_receipts(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn vault_execute_shred(
-    state: State<'_, VaultRuntime>,
-    request: ExecuteShredRequest,
-) -> Result<ExecuteShredResponse, IpcError> {
-    if !request.confirm_irreversible {
-        return Err(IpcError::invalid_argument(
-            "必须显式确认不可逆粉碎（confirm_irreversible=true）",
-        ));
-    }
-    if state.is_locked() {
-        return Err(IpcError::crypto_locked("金库已锁定，禁止粉碎"));
-    }
-    let receipt_id = request.receipt_id;
-    let (receipt, root_path) = state.with_session(|session| {
-        let receipt = repo::get_shred_receipt(&session.db, &receipt_id)?
+fn claim_shred_receipt_for_execution(
+    state: &VaultRuntime,
+    receipt_id: &str,
+) -> Result<(ShredReceipt, String, u64), IpcError> {
+    state.with_session_epoch(|session, epoch| {
+        let receipt = repo::get_shred_receipt(&session.db, receipt_id)?
             .ok_or_else(|| IpcError::not_found("粉碎回执不存在"))?;
         if receipt.status != ShredReceiptStatus::Ready {
             return Err(IpcError::conflict("粉碎回执不是 ready 状态，禁止执行"));
@@ -3133,6 +3165,15 @@ pub async fn vault_execute_shred(
         if !repo::entity_exists_for_shred(&session.db, &receipt.entity_id)? {
             return Err(IpcError::validation_failed(
                 "粉碎回执绑定的实体不存在，拒绝执行",
+            ));
+        }
+        if !repo::entity_has_active_secret_blob(
+            &session.db,
+            &receipt.entity_id,
+            &receipt.cold_blob_id,
+        )? {
+            return Err(IpcError::validation_failed(
+                "粉碎回执绑定的冷块已不是实体当前活跃凭据，拒绝执行",
             ));
         }
         let bytes = session
@@ -3157,8 +3198,26 @@ pub async fn vault_execute_shred(
                 "粉碎回执已被并发任务领取或状态已变化，拒绝重放",
             ));
         }
-        Ok((receipt, root.canonical_path))
-    })?;
+        Ok((receipt, root.canonical_path, epoch))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_execute_shred(
+    state: State<'_, VaultRuntime>,
+    request: ExecuteShredRequest,
+) -> Result<ExecuteShredResponse, IpcError> {
+    if !request.confirm_irreversible {
+        return Err(IpcError::invalid_argument(
+            "必须显式确认不可逆粉碎（confirm_irreversible=true）",
+        ));
+    }
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止粉碎"));
+    }
+    let receipt_id = request.receipt_id;
+    // 在持有会话锁领取回执时原子绑定会话代次，领取后任何锁屏/重解锁都会让终态写回失效。
+    let (receipt, root_path, epoch) = claim_shred_receipt_for_execution(&state, &receipt_id)?;
 
     let disk_result = tauri::async_runtime::spawn_blocking(move || {
         shred_scanner::execute_shred(&receipt, &root_path)
@@ -3169,7 +3228,12 @@ pub async fn vault_execute_shred(
         Err(err) => Err(join_error(err)),
     };
 
-    state.with_session(|session| {
+    state.with_session_epoch(|session, current_epoch| {
+        if current_epoch != epoch {
+            return Err(IpcError::crypto_locked(
+                "会话代次已变化（已锁定），已拒绝写回粉碎终态",
+            ));
+        }
         let now = crate::mail::parser::now_millis();
         let (status, error_message) = match &outcome {
             Ok(()) => (ShredReceiptStatus::Shredded, None),
@@ -3223,12 +3287,13 @@ pub fn vault_commit_paste_slot(
     if state.is_locked() {
         return Err(IpcError::crypto_locked("金库已锁定，禁止提交粘贴槽位"));
     }
-    // 先单次消费瞬态槽，再进入 SQLCipher 会话锁；两锁绝不嵌套，避免自锁。
-    let slot = state.take_paste_slot(
-        &request.slot_id,
-        crate::mail::parser::now_millis(),
-    )?;
-    state.with_session(|session| {
+    // 持有会话锁后再原子消费槽位并复核代次，锁序恒为 state -> paste_slots。
+    state.with_session_epoch(|session, session_epoch| {
+        let slot = state.take_paste_slot_for_epoch(
+            &request.slot_id,
+            crate::mail::parser::now_millis(),
+            session_epoch,
+        )?;
         let response = paste_compiler::commit_slot(
             &session.db,
             &session.cold,
@@ -3500,6 +3565,24 @@ mod batch1_oauth_tests {
             parse_oauth_callback("http://127.0.0.1:43821/callback?state=deadbeef", redirect, "deadbeef")
                 .is_err()
         );
+        assert!(
+            parse_oauth_callback(
+                "http://127.0.0.1:43821/callback/?code=abc&state=deadbeef",
+                redirect,
+                "deadbeef"
+            )
+            .is_err(),
+            "结尾斜杠差异必须精确拒绝"
+        );
+        assert!(
+            parse_oauth_callback(
+                "http://127.0.0.1:43821/callback?code=abc&state=deadbeef",
+                "http://127.0.0.1:43821/callback/",
+                "deadbeef"
+            )
+            .is_err(),
+            "反向结尾斜杠差异同样必须拒绝"
+        );
         assert!(parse_oauth_callback(
             "http://127.0.0.1:43821/callback?error=access_denied&state=deadbeef",
             redirect,
@@ -3587,5 +3670,371 @@ mod batch1_oauth_tests {
         )
         .is_err());
         assert!(format!("{bundle:?}").contains("<redacted>"));
+    }
+}
+
+#[cfg(test)]
+mod p2b_fix_tests {
+    use super::*;
+    use crate::core::storage::keys::VaultKeys;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use rusqlite::params;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-p2bfix-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_runtime(tag: &str) -> (PathBuf, VaultRuntime) {
+        let dir = temp_dir(tag);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        (dir, runtime)
+    }
+
+    fn insert_email_entity(runtime: &VaultRuntime, entity_id: &str, attributes: &serde_json::Value) {
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO entities (id, entity_type, display_name, status, \
+                         attributes_json, created_at, updated_at) \
+                         VALUES (?1, 'email', 'p2bfix@example.com', 'normal', ?2, 1, 1);",
+                        params![entity_id, attributes.to_string()],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn insert_oauth_channel(
+        runtime: &VaultRuntime,
+        entity_id: &str,
+        channel_id: &str,
+        cred_version: u64,
+    ) {
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, tls_mode, \
+                         folder, last_uid, sync_status, cache_days, channel_version, \
+                         cred_format_version, cred_version, reauth_required, oauth_client_id, \
+                         oauth_redirect_uri, created_at, updated_at) \
+                         VALUES (?1, ?2, 'gmail_oauth2', 'implicit_tls', 'INBOX', 0, 'idle', 30, \
+                         1, 1, ?3, 0, 'client-id', 'http://127.0.0.1:43821/callback', 1, 1);",
+                        params![channel_id, entity_id, cred_version as i64],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn token_outcome() -> bridge::OAuthTokenOutcome {
+        bridge::OAuthTokenOutcome {
+            access_token: Zeroizing::new("new-access".to_string()),
+            refresh_token: Some(Zeroizing::new("new-refresh".to_string())),
+            expires_in: Some(3600),
+            token_type: Some("Bearer".to_string()),
+            scope: None,
+        }
+    }
+
+    fn old_bundle() -> MailCredentialBundle {
+        MailCredentialBundle {
+            access_token: Some("old-access".to_string()),
+            refresh_token: Some("old-refresh".to_string()),
+            client_secret: None,
+            token_type: Some("Bearer".to_string()),
+            expires_at: None,
+            scope: None,
+            password: None,
+            bearer_token: None,
+        }
+    }
+
+    #[test]
+    fn oauth_cold_write_failure_marks_reauth_under_attempted_version() {
+        let (dir, runtime) = open_runtime("oauth-cold-fail");
+        insert_email_entity(
+            &runtime,
+            "ent_p2b_oauth",
+            &serde_json::json!({"kind": "email", "address": "oauth@example.com"}),
+        );
+        insert_oauth_channel(&runtime, "ent_p2b_oauth", "mch_p2b_oauth", 1);
+        let record = runtime
+            .with_session(|session| {
+                repo::get_mail_channel_record(&session.db, "mch_p2b_oauth").map_err(IpcError::from)
+            })
+            .unwrap();
+
+        std::fs::remove_dir_all(dir.join("cold")).unwrap();
+        std::fs::write(dir.join("cold"), b"blocked-cold-dir").unwrap();
+        let err = commit_oauth_refresh_result(
+            &runtime,
+            "mch_p2b_oauth",
+            &record,
+            &old_bundle(),
+            &token_outcome(),
+            1_000,
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+
+        let after = runtime
+            .with_session(|session| {
+                repo::get_mail_channel_record(&session.db, "mch_p2b_oauth").map_err(IpcError::from)
+            })
+            .unwrap();
+        assert!(after.reauth_required);
+        assert_eq!(after.cred_version, record.cred_version);
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_cas_conflict_never_marks_newer_credential() {
+        let (dir, runtime) = open_runtime("oauth-cas-conflict");
+        insert_email_entity(
+            &runtime,
+            "ent_p2b_oauth",
+            &serde_json::json!({"kind": "email", "address": "oauth@example.com"}),
+        );
+        insert_oauth_channel(&runtime, "ent_p2b_oauth", "mch_p2b_oauth", 2);
+        let mut stale = runtime
+            .with_session(|session| {
+                repo::get_mail_channel_record(&session.db, "mch_p2b_oauth").map_err(IpcError::from)
+            })
+            .unwrap();
+        let current_version = stale.cred_version;
+        stale.cred_version = current_version.saturating_sub(1);
+
+        let err = commit_oauth_refresh_result(
+            &runtime,
+            "mch_p2b_oauth",
+            &stale,
+            &old_bundle(),
+            &token_outcome(),
+            1_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Conflict);
+
+        let after = runtime
+            .with_session(|session| {
+                repo::get_mail_channel_record(&session.db, "mch_p2b_oauth").map_err(IpcError::from)
+            })
+            .unwrap();
+        assert_eq!(after.cred_version, current_version);
+        assert!(
+            !after.reauth_required,
+            "CAS 冲突时不得用陈旧版本误标新凭据"
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reauth_mark_failure_is_merged_into_original_error() {
+        let dir = temp_dir("oauth-mark-merge");
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[9u8; 32]).unwrap();
+        db.initialize().unwrap();
+        db.conn()
+            .execute("DROP TABLE mail_channels;", [])
+            .unwrap();
+        let err = mark_oauth_reauth_on_failure(
+            &db,
+            "mch_p2b_oauth",
+            1,
+            IpcError::storage("原始冷块写入失败"),
+        );
+        assert!(err.message.contains("原始冷块写入失败"));
+        assert!(err.message.contains("标记 reauth_required 失败"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ShredFixture {
+        dir: PathBuf,
+        file: PathBuf,
+        root_id: String,
+        receipt_id: String,
+        old_blob_id: String,
+        new_blob_id: String,
+    }
+
+    fn insert_shred_fixture(runtime: &VaultRuntime, tag: &str) -> ShredFixture {
+        let dir = runtime.data_dir().to_path_buf();
+        let root_dir = dir.join(format!("root-{tag}"));
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let file = root_dir.join("secret.env");
+        std::fs::write(&file, b"SECRET=old-value\n").unwrap();
+        let old_bytes = b"SECRET=old-value\n";
+        let root_path = root_dir.to_string_lossy().to_string();
+        let file_path = file.to_string_lossy().to_string();
+
+        let (old_blob_id, new_blob_id, root_id) = runtime
+            .with_session(|session| {
+                let old_blob = session
+                    .cold
+                    .put(old_bytes, Some("application/octet-stream"))
+                    .map_err(IpcError::storage)?;
+                let new_blob = session
+                    .cold
+                    .put(b"SECRET=new-value\n", Some("application/octet-stream"))
+                    .map_err(IpcError::storage)?;
+                let root =
+                    repo::add_scan_whitelist_root(&session.db, &root_path, Some("p2bfix"), 1)?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO entities (id, entity_type, display_name, status, \
+                         attributes_json, created_at, updated_at) \
+                         VALUES ('ent_p2b_shred', 'email', 'shred@example.com', 'normal', ?1, 1, 1);",
+                        params![serde_json::json!({
+                            "kind": "email",
+                            "address": "shred@example.com",
+                            "totp_secret_ref": {
+                                "kind": "totp_secret",
+                                "cold_blob_id": new_blob.blob_id
+                            }
+                        })
+                        .to_string()],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO field_history (id, entity_id, field_path, old_value_ref_json, \
+                         change_source, actor, changed_at) \
+                         VALUES ('hist_p2b_shred', 'ent_p2b_shred', 'attributes.totp_secret_ref', \
+                         ?1, 'manual_edit', 'human', 1);",
+                        params![serde_json::json!({
+                            "kind": "totp_secret",
+                            "cold_blob_id": old_blob.blob_id
+                        })
+                        .to_string()],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                let file_sha256 = crypto::sha256_hex(old_bytes);
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "INSERT INTO shred_receipts (id, whitelist_root_id, canonical_path, \
+                         volume_serial, file_index_hi, file_index_lo, file_sha256, entity_id, \
+                         cold_blob_id, status, created_at, updated_at, shredded_at, error_message) \
+                         VALUES ('rcpt_p2b_shred', ?1, ?2, 1, 2, 3, ?3, 'ent_p2b_shred', ?4, \
+                         'ready', 1, 1, NULL, NULL);",
+                        params![root.id, file_path, file_sha256, old_blob.blob_id],
+                    )
+                    .map_err(|err| IpcError::storage(err.to_string()))?;
+                Ok((
+                    old_blob.blob_id,
+                    new_blob.blob_id,
+                    root.id,
+                ))
+            })
+            .unwrap();
+
+        ShredFixture {
+            dir,
+            file,
+            root_id,
+            receipt_id: "rcpt_p2b_shred".to_string(),
+            old_blob_id,
+            new_blob_id,
+        }
+    }
+
+    #[test]
+    fn shred_rejects_receipt_when_active_secret_points_to_new_blob() {
+        let (_dir, runtime) = open_runtime("shred-active-blob");
+        let fixture = insert_shred_fixture(&runtime, "active");
+        let disk_before = std::fs::read(&fixture.file).unwrap();
+        let err = claim_shred_receipt_for_execution(&runtime, &fixture.receipt_id).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(std::fs::read(&fixture.file).unwrap(), disk_before);
+
+        let receipt = runtime
+            .with_session(|session| {
+                repo::get_shred_receipt(&session.db, &fixture.receipt_id).map_err(IpcError::from)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, ShredReceiptStatus::Ready);
+        assert_eq!(receipt.cold_blob_id, fixture.old_blob_id);
+        assert_ne!(receipt.cold_blob_id, fixture.new_blob_id);
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&fixture.dir);
+        let _ = fixture.root_id;
+    }
+
+    #[test]
+    fn orphaned_shredding_receipt_is_failed_on_reopen_and_not_reclaimed() {
+        let (dir, runtime) = open_runtime("shred-orphan-runtime");
+        let fixture = insert_shred_fixture(&runtime, "orphan");
+        runtime
+            .with_session(|session| {
+                let claimed = repo::claim_shred_receipt(
+                    &session.db,
+                    &fixture.receipt_id,
+                    &crypto::sha256_hex(b"SECRET=old-value\n"),
+                    10,
+                )?;
+                assert_eq!(claimed, 1);
+                Ok(())
+            })
+            .unwrap();
+        runtime.lock();
+        drop(runtime);
+
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let reopened = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let receipt = reopened
+            .with_session(|session| {
+                repo::get_shred_receipt(&session.db, &fixture.receipt_id).map_err(IpcError::from)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, ShredReceiptStatus::ShredFailed);
+        assert_eq!(
+            receipt.error_message.as_deref(),
+            Some("SHRED_INTERRUPTED_BY_LOCK_OR_CRASH")
+        );
+        let reclaimed = reopened
+            .with_session(|session| {
+                repo::claim_shred_receipt(
+                    &session.db,
+                    &fixture.receipt_id,
+                    &crypto::sha256_hex(b"SECRET=old-value\n"),
+                    11,
+                )
+                .map_err(IpcError::from)
+            })
+            .unwrap();
+        assert_eq!(reclaimed, 0, "shred_failed 回执不得自动重试");
+        reopened.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

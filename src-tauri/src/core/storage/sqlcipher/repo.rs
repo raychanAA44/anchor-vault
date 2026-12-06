@@ -4889,6 +4889,23 @@ pub fn mark_mail_channel_reauth_required(
     Ok(())
 }
 
+/// 仅在 `cred_version` 仍等于失败尝试所用版本时标记 `reauth_required`；
+/// 并发轮换后的新凭据绝不会被陈旧失败覆盖。
+pub fn mark_mail_channel_reauth_required_cas(
+    db: &SqlCipherDb,
+    channel_id: &str,
+    expected_cred_version: u64,
+) -> RepoResult<usize> {
+    validate_prefixed_id(channel_id, "channel_id", 128)?;
+    db.conn()
+        .execute(
+            "UPDATE mail_channels SET reauth_required = 1, updated_at = ?1 \
+             WHERE id = ?2 AND cred_version = ?3;",
+            params![now_millis(), channel_id, expected_cred_version as i64],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))
+}
+
 pub fn get_mail_channel_record(
     db: &SqlCipherDb,
     channel_id: &str,
@@ -5793,10 +5810,11 @@ pub fn finish_shred_receipt(
         ));
     }
     let shredded_at = matches!(status, ShredReceiptStatus::Shredded).then_some(now);
-    db.conn()
+    let changes = db
+        .conn()
         .execute(
             "UPDATE shred_receipts SET status = ?1, updated_at = ?2, shredded_at = ?3, \
-             error_message = ?4 WHERE id = ?5;",
+             error_message = ?4 WHERE id = ?5 AND status = 'shredding';",
             params![
                 enum_key(&status)?,
                 now,
@@ -5806,9 +5824,31 @@ pub fn finish_shred_receipt(
             ],
         )
         .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    if changes == 0 {
+        return Err(RepoError::Conflict(
+            "粉碎回执已不再处于 shredding，拒绝陈旧线程覆盖终态".to_string(),
+        ));
+    }
     get_shred_receipt(db, receipt_id)?.ok_or_else(|| {
         RepoError::Storage("粉碎回执更新后回读失败".to_string())
     })
+}
+
+/// 会话重开时将上次进程/锁屏中断遗留的 `shredding` 统一落为 `shred_failed`。
+/// 绝不自动重试：磁盘是否已部分覆写不可证明，必须由用户重新扫描并确认。
+pub fn fail_orphaned_shredding_receipts(
+    db: &SqlCipherDb,
+    reason: &str,
+    now: i64,
+) -> RepoResult<usize> {
+    let reason: String = reason.chars().take(512).collect();
+    db.conn()
+        .execute(
+            "UPDATE shred_receipts SET status = 'shred_failed', error_message = ?1, \
+             updated_at = ?2 WHERE status = 'shredding';",
+            params![reason, now],
+        )
+        .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))
 }
 
 pub fn entity_exists_for_shred(db: &SqlCipherDb, entity_id: &str) -> RepoResult<bool> {
@@ -5822,6 +5862,63 @@ pub fn entity_exists_for_shred(db: &SqlCipherDb, entity_id: &str) -> RepoResult<
         )
         .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?;
     Ok(exists != 0)
+}
+
+fn collect_active_secret_ref_blob_ids(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("kind") {
+                if let Some(Value::String(blob_id)) = map.get("cold_blob_id") {
+                    out.push(blob_id.clone());
+                }
+            }
+            for child in map.values() {
+                collect_active_secret_ref_blob_ids(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_active_secret_ref_blob_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 仅从实体当前 `attributes_json` 中提取活跃 `SecretRef.cold_blob_id`，
+/// 明确忽略 `field_history` 中的历史引用。
+pub fn entity_active_secret_blob_ids(
+    db: &SqlCipherDb,
+    entity_id: &str,
+) -> RepoResult<Vec<String>> {
+    validate_entity_id(entity_id)?;
+    let attributes_json: String = db
+        .conn()
+        .query_row(
+            "SELECT attributes_json FROM entities WHERE id = ?1;",
+            params![entity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(DbError::Query(err.to_string())))?
+        .ok_or_else(|| RepoError::NotFound(format!("实体不存在: {entity_id}")))?;
+    let attributes: EntityAttributes = serde_json::from_str(&attributes_json)
+        .map_err(|err| RepoError::Storage(format!("实体 attributes_json 解析失败: {err}")))?;
+    let value = serde_json::to_value(&attributes)
+        .map_err(|err| RepoError::Storage(format!("实体属性序列化失败: {err}")))?;
+    let mut ids = Vec::new();
+    collect_active_secret_ref_blob_ids(&value, &mut ids);
+    Ok(ids)
+}
+
+pub fn entity_has_active_secret_blob(
+    db: &SqlCipherDb,
+    entity_id: &str,
+    cold_blob_id: &str,
+) -> RepoResult<bool> {
+    Ok(entity_active_secret_blob_ids(db, entity_id)?
+        .iter()
+        .any(|blob_id| blob_id == cold_blob_id))
 }
 
 /// 判断文件是否已在待审绑定或粉碎回执中出现（path + sha256 双匹配）。
@@ -5963,6 +6060,47 @@ mod p2b_storage_tests {
                 .unwrap();
         }
 
+        fn set_entity_attributes(&self, entity_id: &str, attributes: &Value) {
+            self.db
+                .conn()
+                .execute(
+                    "UPDATE entities SET attributes_json = ?1 WHERE id = ?2;",
+                    params![attributes.to_string(), entity_id],
+                )
+                .unwrap();
+        }
+
+        fn insert_history_blob_ref(&self, entity_id: &str, blob_id: &str) {
+            self.db
+                .conn()
+                .execute(
+                    "INSERT INTO field_history (id, entity_id, field_path, old_value_ref_json, \
+                     change_source, actor, changed_at) \
+                     VALUES ('hist_fix', ?1, 'attributes.totp_secret_ref', ?2, 'manual_edit', 'human', 1);",
+                    params![
+                        entity_id,
+                        serde_json::json!({"kind": "totp_secret", "cold_blob_id": blob_id})
+                            .to_string()
+                    ],
+                )
+                .unwrap();
+        }
+
+        fn insert_mail_channel(&self, channel_id: &str, cred_version: u64) {
+            self.db
+                .conn()
+                .execute(
+                    "INSERT INTO mail_channels (id, mailbox_entity_id, protocol, tls_mode, folder, \
+                     last_uid, sync_status, cache_days, channel_version, cred_format_version, \
+                     cred_version, reauth_required, oauth_client_id, oauth_redirect_uri, \
+                     created_at, updated_at) \
+                     VALUES (?1, 'ent_shred', 'gmail_oauth2', 'implicit_tls', 'INBOX', 0, 'idle', \
+                     30, 1, 1, ?2, 0, 'client', 'http://127.0.0.1:43821/cb', 1, 1);",
+                    params![channel_id, cred_version as i64],
+                )
+                .unwrap();
+        }
+
         fn insert_receipt(&self, root_id: &str) -> String {
             let receipt_id = "shred_test".to_string();
             self.db
@@ -6083,5 +6221,149 @@ mod p2b_storage_tests {
             SHA
         )
         .unwrap());
+    }
+
+    #[test]
+    fn reauth_mark_cas_is_strictly_version_scoped() {
+        let harness = Harness::new("reauth-cas");
+        harness.insert_entity();
+        harness.insert_mail_channel("mch_fix", 2);
+
+        assert_eq!(
+            mark_mail_channel_reauth_required_cas(&harness.db, "mch_fix", 2).unwrap(),
+            1
+        );
+        assert!(
+            get_mail_channel_record(&harness.db, "mch_fix")
+                .unwrap()
+                .reauth_required
+        );
+
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE mail_channels SET reauth_required = 0, updated_at = 1 WHERE id = 'mch_fix';",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            mark_mail_channel_reauth_required_cas(&harness.db, "mch_fix", 1).unwrap(),
+            0
+        );
+        assert!(
+            !get_mail_channel_record(&harness.db, "mch_fix")
+                .unwrap()
+                .reauth_required,
+            "陈旧 cred_version 绝不允许误标新凭据"
+        );
+    }
+
+    #[test]
+    fn orphaned_shredding_receipts_fail_closed_and_never_retry() {
+        let harness = Harness::new("orphan");
+        let root = add_scan_whitelist_root(&harness.db, r"C:\whitelist", None, 1).unwrap();
+        harness.insert_entity();
+        let receipt_id = harness.insert_receipt(&root.id);
+        assert_eq!(
+            claim_shred_receipt(&harness.db, &receipt_id, SHA, 10).unwrap(),
+            1
+        );
+        assert_eq!(
+            fail_orphaned_shredding_receipts(
+                &harness.db,
+                "SHRED_INTERRUPTED_BY_LOCK_OR_CRASH",
+                20,
+            )
+            .unwrap(),
+            1
+        );
+        let receipt = get_shred_receipt(&harness.db, &receipt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.status, ShredReceiptStatus::ShredFailed);
+        assert_eq!(
+            receipt.error_message.as_deref(),
+            Some("SHRED_INTERRUPTED_BY_LOCK_OR_CRASH")
+        );
+        assert_eq!(
+            fail_orphaned_shredding_receipts(
+                &harness.db,
+                "SHRED_INTERRUPTED_BY_LOCK_OR_CRASH",
+                21,
+            )
+            .unwrap(),
+            0,
+            "只允许收口一次"
+        );
+        assert_eq!(
+            claim_shred_receipt(&harness.db, &receipt_id, SHA, 30).unwrap(),
+            0,
+            "shred_failed 回执绝不允许再次领取自动重试"
+        );
+    }
+
+    #[test]
+    fn finish_shred_receipt_rejects_stale_overwrite_after_terminal_state() {
+        let harness = Harness::new("finish-stale");
+        let root = add_scan_whitelist_root(&harness.db, r"C:\whitelist", None, 1).unwrap();
+        harness.insert_entity();
+        let receipt_id = harness.insert_receipt(&root.id);
+        assert_eq!(
+            claim_shred_receipt(&harness.db, &receipt_id, SHA, 10).unwrap(),
+            1
+        );
+        let finished = finish_shred_receipt(
+            &harness.db,
+            &receipt_id,
+            ShredReceiptStatus::Shredded,
+            None,
+            11,
+        )
+        .unwrap();
+        assert_eq!(finished.status, ShredReceiptStatus::Shredded);
+        let err = finish_shred_receipt(
+            &harness.db,
+            &receipt_id,
+            ShredReceiptStatus::ShredFailed,
+            Some("late"),
+            12,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RepoError::Conflict(_)));
+        assert_eq!(
+            get_shred_receipt(&harness.db, &receipt_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ShredReceiptStatus::Shredded
+        );
+    }
+
+    #[test]
+    fn active_secret_blob_lookup_ignores_field_history() {
+        let harness = Harness::new("active-secret");
+        harness.insert_entity();
+        harness.set_entity_attributes(
+            "ent_shred",
+            &serde_json::json!({
+                "kind": "email",
+                "address": "shred@example.com",
+                "totp_secret_ref": {
+                    "kind": "totp_secret",
+                    "cold_blob_id": "new_blob"
+                }
+            }),
+        );
+        harness.insert_history_blob_ref("ent_shred", "old_blob");
+        assert_eq!(
+            entity_active_secret_blob_ids(&harness.db, "ent_shred").unwrap(),
+            vec!["new_blob".to_string()]
+        );
+        assert!(entity_has_active_secret_blob(&harness.db, "ent_shred", "new_blob").unwrap());
+        assert!(
+            !entity_has_active_secret_blob(&harness.db, "ent_shred", "old_blob").unwrap(),
+            "field_history 中的旧冷块不得视为活跃凭据"
+        );
     }
 }

@@ -7,11 +7,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::ipc::{mail_bridge_sidecar_filename, IpcError};
 
@@ -981,6 +981,68 @@ fn frame_deadline(timeout_ms: u64, margin_ms: u64) -> std::time::Instant {
         + std::time::Duration::from_millis(timeout_ms.saturating_add(margin_ms).max(1))
 }
 
+/// 有界序列化缓冲：在写入越过 4 MiB 上限的第一个字节处立即失败，
+/// 绝不先 `to_string` / `to_vec` 全量分配再判长。
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    #[zeroize(skip)]
+    limit: usize,
+    #[zeroize(skip)]
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            overflowed: false,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let next = match self.buf.len().checked_add(chunk.len()) {
+            Some(next) => next,
+            None => {
+                self.overflowed = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "frame_too_large: length overflow",
+                ));
+            }
+        };
+        if next > self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("frame_too_large: {next} > {}", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_frame(frame: &BridgeFrame) -> Result<BoundedVecWriter, IpcError> {
+    let mut writer = BoundedVecWriter::new(crate::ipc::BRIDGE_MAX_FRAME_BYTES);
+    if let Err(err) = serde_json::to_writer(&mut writer, frame) {
+        if writer.overflowed {
+            return Err(IpcError::storage("sidecar 请求帧超过 4 MiB 上限"));
+        }
+        return Err(IpcError::storage(format!(
+            "sidecar 协议序列化失败: {err}"
+        )));
+    }
+    Ok(writer)
+}
+
 fn spawn_frame_reader(
     mut stdout: BufReader<Box<dyn Read + Send>>,
 ) -> std::sync::mpsc::Receiver<Result<BridgeFrame, IpcError>> {
@@ -1052,6 +1114,7 @@ pub struct BridgeIo {
     stdin: Box<dyn Write + Send>,
     receiver: std::sync::mpsc::Receiver<Result<BridgeFrame, IpcError>>,
     next_req_id: u64,
+    bridge: Option<Arc<ActiveBridge>>,
 }
 
 impl BridgeIo {
@@ -1063,30 +1126,64 @@ impl BridgeIo {
             stdin,
             receiver: spawn_frame_reader(stdout),
             next_req_id: 1,
+            bridge: None,
         }
+    }
+
+    /// 绑定监督句柄：stdin 写阻塞超过截止时间时由看门狗终止并回收侧车。
+    pub fn attach_bridge(&mut self, bridge: Arc<ActiveBridge>) {
+        self.bridge = Some(bridge);
+    }
+
+    pub fn with_bridge(mut self, bridge: Arc<ActiveBridge>) -> Self {
+        self.attach_bridge(bridge);
+        self
     }
 
     fn send_request(
         &mut self,
         op: &str,
         body: serde_json::Value,
+        deadline: std::time::Instant,
     ) -> Result<u64, IpcError> {
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.saturating_add(1);
         let frame = BridgeFrame::request(req_id, op, body)?;
-        let mut encoded = serde_json::to_string(&frame)
-            .map_err(|err| IpcError::storage(format!("sidecar 协议序列化失败: {err}")))?;
-        if encoded.len() > crate::ipc::BRIDGE_MAX_FRAME_BYTES {
+        let mut encoded = serialize_frame(&frame)?;
+        if std::time::Instant::now() >= deadline {
             encoded.zeroize();
-            return Err(IpcError::storage("sidecar 请求帧超过 4 MiB 上限"));
+            return Err(IpcError::storage(
+                "mail-bridge 请求写入超过截止时间，已拒绝发送",
+            ));
         }
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = self.bridge.clone().map(|bridge| {
+            let timed_out = Arc::clone(&timed_out);
+            std::thread::spawn(move || {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if done_rx.recv_timeout(remaining).is_err() {
+                    timed_out.store(true, Ordering::SeqCst);
+                    bridge.terminate_and_wait();
+                }
+            })
+        });
         let result = self
             .stdin
-            .write_all(encoded.as_bytes())
+            .write_all(&encoded.buf)
             .and_then(|_| self.stdin.write_all(b"\n"))
             .and_then(|_| self.stdin.flush())
             .map_err(|err| IpcError::storage(format!("写入 sidecar 失败: {err}")));
+        let _ = done_tx.send(());
+        if let Some(watchdog) = watchdog {
+            let _ = watchdog.join();
+        }
         encoded.zeroize();
+        if timed_out.load(Ordering::SeqCst) {
+            return Err(IpcError::storage(
+                "mail-bridge 请求写入超过截止时间（侧车未读取 stdin），已终止侧车",
+            ));
+        }
         result?;
         Ok(req_id)
     }
@@ -1149,11 +1246,12 @@ impl BridgeIo {
     }
 
     pub fn handshake(&mut self) -> Result<(), IpcError> {
+        let deadline = frame_deadline(10_000, 2_000);
         let req_id = self.send_request(
             "handshake",
             serde_json::json!({"protocol_version": BRIDGE_PROTOCOL_VERSION}),
+            deadline,
         )?;
-        let deadline = frame_deadline(10_000, 2_000);
         let response = self.read_checked(req_id, 0, Some(deadline))?;
         if !response.is_final {
             return Err(IpcError::storage("mail-bridge 握手返回非终止帧"));
@@ -1175,8 +1273,8 @@ impl BridgeIo {
 
     pub fn sync(&mut self, frame: SyncChannelFrame) -> Result<BridgeSyncOutcome, IpcError> {
         let timeout_ms = frame.timeout_ms;
-        let req_id = self.send_request("sync_channel", frame.to_body())?;
         let deadline = frame_deadline(timeout_ms, 10_000);
+        let req_id = self.send_request("sync_channel", frame.to_body(), deadline)?;
         self.collect_stream(req_id, deadline)
     }
 
@@ -1185,8 +1283,8 @@ impl BridgeIo {
         frame: WorkerSyncFrame,
     ) -> Result<BridgeSyncOutcome, IpcError> {
         let timeout_ms = frame.timeout_ms;
-        let req_id = self.send_request("worker_sync", frame.to_body())?;
         let deadline = frame_deadline(timeout_ms, 10_000);
+        let req_id = self.send_request("worker_sync", frame.to_body(), deadline)?;
         self.collect_stream(req_id, deadline)
     }
 
@@ -1273,8 +1371,8 @@ impl BridgeIo {
         frame: OAuthTokenFrame,
     ) -> Result<OAuthTokenOutcome, IpcError> {
         let timeout_ms = frame.timeout_ms;
-        let req_id = self.send_request("oauth_token", frame.to_body())?;
         let deadline = frame_deadline(timeout_ms, 10_000);
+        let req_id = self.send_request("oauth_token", frame.to_body(), deadline)?;
         let response = self.read_checked(req_id, 0, Some(deadline))?;
         if !response.is_final || response.op != "oauth_token" {
             return Err(IpcError::storage(format!(
@@ -1302,9 +1400,9 @@ impl BridgeIo {
         frame: RemoteImagesFrame,
     ) -> Result<RemoteImagesOutcome, IpcError> {
         let timeout_ms = frame.timeout_ms.min(30_000);
-        let req_id = self.send_request("fetch_remote_images", frame.to_body())?;
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_millis(timeout_ms.max(1));
+        let req_id = self.send_request("fetch_remote_images", frame.to_body(), deadline)?;
         let mut outcome = RemoteImagesOutcome::default();
         let mut seq = 0u32;
         loop {
@@ -1405,8 +1503,8 @@ impl BridgeIo {
     }
 
     pub fn shutdown(&mut self) -> Result<(), IpcError> {
-        let req_id = self.send_request("shutdown", serde_json::json!({}))?;
         let deadline = frame_deadline(5_000, 2_000);
+        let req_id = self.send_request("shutdown", serde_json::json!({}), deadline)?;
         let response = self.read_checked(req_id, 0, Some(deadline))?;
         if !response.is_final || response.op != "shutdown_ack" {
             return Err(IpcError::storage(format!(
@@ -1447,7 +1545,7 @@ where
             bridge.terminate_and_wait();
             return Err(err);
         }
-        Ok((bridge, io))
+        Ok((bridge.clone(), io.with_bridge(bridge)))
     }
     #[cfg(not(windows))]
     {
@@ -1477,8 +1575,9 @@ where
             ));
         }
         Ok((
-            bridge,
-            BridgeIo::new(Box::new(stdin), BufReader::new(Box::new(stdout))),
+            bridge.clone(),
+            BridgeIo::new(Box::new(stdin), BufReader::new(Box::new(stdout)))
+                .with_bridge(bridge),
         ))
     }
 }
@@ -2007,6 +2106,76 @@ mod batch1_bridge_tests {
         assert!(io
             .collect_stream(7, Instant::now() + Duration::from_secs(2))
             .is_err());
+    }
+
+    #[test]
+    fn oversized_outgoing_frame_is_rejected_during_bounded_serialization() {
+        let frame = BridgeFrame::request(
+            1,
+            "sync_channel",
+            serde_json::json!({"pad": "A".repeat(crate::ipc::BRIDGE_MAX_FRAME_BYTES)}),
+        )
+        .unwrap();
+        let err = match serialize_frame(&frame) {
+            Ok(_) => panic!("超限帧必须在有界序列化阶段被拒绝"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("4 MiB"));
+    }
+
+    #[test]
+    fn bounded_writer_stops_at_limit_without_growing() {
+        let mut writer = BoundedVecWriter::new(64);
+        writer.write_all(&[b'A'; 64]).unwrap();
+        let err = writer.write_all(b"B").unwrap_err();
+        assert!(err.to_string().contains("frame_too_large"));
+        assert_eq!(writer.buf.len(), 64);
+        assert!(writer.overflowed);
+    }
+
+    #[test]
+    fn blocked_stdin_write_is_reaped_by_watchdog() {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        } else {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let bridge = ActiveBridge::from_test_child(child);
+        let mut io = BridgeIo::new(Box::new(stdin), BufReader::new(Box::new(stdout)));
+        io.attach_bridge(bridge.clone());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let started = Instant::now();
+        let err = io
+            .send_request(
+                "sync_channel",
+                serde_json::json!({"pad": "A".repeat(3 * 1024 * 1024)}),
+                deadline,
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("超时") || err.message.contains("截止时间"),
+            "{}",
+            err.message
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            bridge.process.lock().unwrap().is_none(),
+            "看门狗必须在超时后终止并回收侧车"
+        );
     }
 
     #[test]

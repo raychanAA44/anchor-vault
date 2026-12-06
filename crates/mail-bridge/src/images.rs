@@ -310,8 +310,12 @@ fn inspect_gif(bytes: &[u8]) -> Result<ImageInfo, String> {
                 }
                 offset = skip_gif_sub_blocks(bytes, cursor + 1)?;
                 frame_count += 1;
+                // 每帧解码后都必须铺满逻辑画布，预算按画布面积计而非局部子帧。
+                let full_canvas_pixels = (width as u64)
+                    .checked_mul(height as u64)
+                    .ok_or_else(|| "pixel_budget_overflow".to_string())?;
                 frame_pixels = frame_pixels
-                    .checked_add(frame_width as u64 * frame_height as u64)
+                    .checked_add(full_canvas_pixels)
                     .ok_or_else(|| "pixel_budget_overflow".to_string())?;
             }
             _ => return Err("gif_block_invalid".to_string()),
@@ -377,16 +381,22 @@ fn inspect_webp(bytes: &[u8]) -> Result<ImageInfo, String> {
                 if length < 16 {
                     return Err("webp_anmf_invalid".to_string());
                 }
-                let width = le_u24(bytes, data_start + 6)
+                let frame_width = le_u24(bytes, data_start + 6)
                     .ok_or_else(|| "webp_anmf_invalid".to_string())?
                     + 1;
-                let height = le_u24(bytes, data_start + 9)
+                let frame_height = le_u24(bytes, data_start + 9)
                     .ok_or_else(|| "webp_anmf_invalid".to_string())?
                     + 1;
-                validate_dimensions(width, height)?;
+                validate_dimensions(frame_width, frame_height)?;
+                let (canvas_width, canvas_height) = canvas
+                    .ok_or_else(|| "webp_anmf_canvas_missing".to_string())?;
                 frame_count += 1;
+                // ANMF 仅为画布上的局部子帧；解码像素按完整 VP8X 画布累计。
+                let full_canvas_pixels = (canvas_width as u64)
+                    .checked_mul(canvas_height as u64)
+                    .ok_or_else(|| "pixel_budget_overflow".to_string())?;
                 frame_pixels = frame_pixels
-                    .checked_add(width as u64 * height as u64)
+                    .checked_add(full_canvas_pixels)
                     .ok_or_else(|| "pixel_budget_overflow".to_string())?;
             }
             b"VP8 " => {
@@ -522,6 +532,73 @@ mod tests {
         out
     }
 
+    fn gif_with_subframes(
+        canvas_width: u16,
+        canvas_height: u16,
+        frame_width: u16,
+        frame_height: u16,
+        frames: usize,
+    ) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend_from_slice(&canvas_width.to_le_bytes());
+        out.extend_from_slice(&canvas_height.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0]);
+        for _ in 0..frames {
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&frame_width.to_le_bytes());
+            out.extend_from_slice(&frame_height.to_le_bytes());
+            out.push(0);
+            out.push(2);
+            out.push(1);
+            out.push(0);
+            out.push(0);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    fn webp_anim_with_subframes(
+        canvas_width: u32,
+        canvas_height: u32,
+        frame_width: u32,
+        frame_height: u32,
+        frames: u32,
+    ) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        let mut vp8x = vec![0x02, 0, 0, 0];
+        vp8x.push((canvas_width - 1) as u8);
+        vp8x.push(((canvas_width - 1) >> 8) as u8);
+        vp8x.push(((canvas_width - 1) >> 16) as u8);
+        vp8x.push((canvas_height - 1) as u8);
+        vp8x.push(((canvas_height - 1) >> 8) as u8);
+        vp8x.push(((canvas_height - 1) >> 16) as u8);
+        chunks.extend_from_slice(b"VP8X");
+        chunks.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+        chunks.extend_from_slice(&vp8x);
+        chunks.extend_from_slice(b"ANIM");
+        chunks.extend_from_slice(&6u32.to_le_bytes());
+        chunks.extend_from_slice(&[0; 6]);
+        for _ in 0..frames {
+            let mut anmf = vec![0; 16];
+            anmf[6] = (frame_width - 1) as u8;
+            anmf[7] = ((frame_width - 1) >> 8) as u8;
+            anmf[8] = ((frame_width - 1) >> 16) as u8;
+            anmf[9] = (frame_height - 1) as u8;
+            anmf[10] = ((frame_height - 1) >> 8) as u8;
+            anmf[11] = ((frame_height - 1) >> 16) as u8;
+            chunks.extend_from_slice(b"ANMF");
+            chunks.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+            chunks.extend_from_slice(&anmf);
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&chunks);
+        out
+    }
+
     fn webp_anim(width: u32, height: u32, frames: u32) -> Vec<u8> {
         let mut chunks = Vec::new();
         let mut vp8x = vec![0x02, 0, 0, 0];
@@ -611,6 +688,25 @@ mod tests {
         let third = inspect(&gif(1, 1, 1)).unwrap();
         assert_eq!(
             check_batch_pixel_budget(total, &third).unwrap_err(),
+            "pixel_budget_exceeded"
+        );
+    }
+
+    #[test]
+    fn gif_and_animated_webp_budget_must_use_full_canvas_not_subframes() {
+        let gif = inspect(&gif_with_subframes(4000, 4000, 10, 10, 3)).unwrap();
+        assert_eq!(gif.frame_count, 3);
+        assert_eq!(gif.frame_pixels, 48_000_000);
+        assert_eq!(
+            check_batch_pixel_budget(0, &gif).unwrap_err(),
+            "pixel_budget_exceeded"
+        );
+
+        let webp = inspect(&webp_anim_with_subframes(4000, 4000, 10, 10, 3)).unwrap();
+        assert_eq!(webp.frame_count, 3);
+        assert_eq!(webp.frame_pixels, 48_000_000);
+        assert_eq!(
+            check_batch_pixel_budget(0, &webp).unwrap_err(),
             "pixel_budget_exceeded"
         );
     }

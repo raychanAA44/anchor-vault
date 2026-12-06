@@ -313,12 +313,10 @@ fn parse_response_head<R: BufRead>(
             _ => {}
         }
     }
-    if let Some(first) = content_lengths.first().copied() {
-        if content_lengths.iter().any(|value| *value != first) {
-            return Err(BridgeError::Http(
-                "多个 Content-Length 相互冲突".to_string(),
-            ));
-        }
+    if content_lengths.len() > 1 {
+        return Err(BridgeError::Http(
+            "重复 Content-Length 已按协议歧义拒绝".to_string(),
+        ));
     }
     if !content_lengths.is_empty() && !transfer_encodings.is_empty() {
         return Err(BridgeError::Http(
@@ -662,6 +660,17 @@ mod tests {
             b"abcd",
         )));
         assert!(parse_response_head(&mut reader).is_err());
+    }
+
+    #[test]
+    fn duplicate_equal_content_length_is_rejected_before_body_read() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n";
+        let mut reader = BufReader::new(OneByte(Cursor::new(framed(head, b"hello"))));
+        let err = parse_response_head(&mut reader).unwrap_err();
+        assert!(matches!(err, BridgeError::Http(message) if message.contains("重复 Content-Length")));
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, b"hello", "解析响应头阶段不得读取响应体");
     }
 
     struct OneByte<R>(R);
