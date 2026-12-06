@@ -12,10 +12,11 @@ pub mod repo;
 #[allow(unused_imports)]
 pub use migrations::{apply_all, LATEST_SCHEMA_VERSION};
 
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use zeroize::Zeroizing;
 
 use crate::core::crypto::KEY_LEN;
@@ -66,6 +67,138 @@ impl SqlCipherDb {
         db.verify_key()?;
         db.apply_pragmas()?;
         Ok(db)
+    }
+
+    /// 只打开已存在的加密库：绝不带 `SQLITE_OPEN_CREATE`，缺库必须显式报错。
+    #[allow(dead_code)]
+    pub fn open_existing_no_create(path: &Path, db_key: &[u8]) -> Result<Self, DbError> {
+        if db_key.len() != KEY_LEN {
+            return Err(DbError::Open(format!(
+                "数据库密钥必须为 {KEY_LEN} 字节，实际 {} 字节",
+                db_key.len()
+            )));
+        }
+        if !path.is_file() {
+            return Err(DbError::Open(format!(
+                "数据库文件不存在: {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| DbError::Open(err.to_string()))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|err| DbError::Open(format!("设置 busy_timeout 失败: {err}")))?;
+        set_key(&conn, db_key)?;
+
+        let db = Self { conn };
+        db.verify_key()?;
+        let version = db.cipher_version()?;
+        if version.trim().is_empty() {
+            return Err(DbError::Open("cipher_version 为空，非 SQLCipher 数据库".to_string()));
+        }
+        if !db.cipher_integrity_ok()? {
+            return Err(DbError::Open("cipher_integrity_check 未通过".to_string()));
+        }
+        let quick_check = db.query_text("PRAGMA quick_check;")?;
+        if !quick_check.trim().eq_ignore_ascii_case("ok") {
+            return Err(DbError::Open(format!(
+                "quick_check 未通过: {quick_check}"
+            )));
+        }
+        db.execute_batch(
+            "PRAGMA cipher_memory_security = ON;\
+             PRAGMA foreign_keys = ON;\
+             PRAGMA trusted_schema = OFF;",
+        )?;
+        Ok(db)
+    }
+
+    /// 四重取证：非明文头、无密钥读失败、错误密钥读失败、正确密钥完整校验通过。
+    #[allow(dead_code)]
+    pub fn verify_encrypted_sqlite_file(path: &Path, db_key: &[u8]) -> Result<String, DbError> {
+        if db_key.len() != KEY_LEN {
+            return Err(DbError::Open(format!(
+                "数据库密钥必须为 {KEY_LEN} 字节，实际 {} 字节",
+                db_key.len()
+            )));
+        }
+        if !path.is_file() {
+            return Err(DbError::Open(format!(
+                "数据库文件不存在: {}",
+                path.display()
+            )));
+        }
+        let mut header = [0u8; 16];
+        {
+            let mut file = std::fs::File::open(path)
+                .map_err(|err| DbError::Open(format!("读取数据库头部失败: {err}")))?;
+            file.read_exact(&mut header)
+                .map_err(|err| DbError::Open(format!("读取数据库头部失败: {err}")))?;
+        }
+        if header == *b"SQLite format 3\0" {
+            return Err(DbError::Open(
+                "数据库文件为明文 SQLite 头部，拒绝视为加密库".to_string(),
+            ));
+        }
+
+        {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|err| DbError::Open(err.to_string()))?;
+            if conn
+                .query_row("SELECT count(*) FROM sqlite_master;", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .is_ok()
+            {
+                return Err(DbError::Open(
+                    "无密钥即可读取 sqlite_master，文件并非 SQLCipher 加密库".to_string(),
+                ));
+            }
+        }
+
+        let mut wrong_key = Zeroizing::new([0u8; KEY_LEN]);
+        wrong_key.copy_from_slice(db_key);
+        wrong_key[0] ^= 0xff;
+        {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|err| DbError::Open(err.to_string()))?;
+            set_key(&conn, &wrong_key[..])?;
+            if conn
+                .query_row("SELECT count(*) FROM sqlite_master;", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .is_ok()
+            {
+                return Err(DbError::Open(
+                    "错误密钥仍可读取 sqlite_master，拒绝通过".to_string(),
+                ));
+            }
+        }
+
+        let db = Self::open_existing_no_create(path, db_key)?;
+        let version = db.cipher_version()?;
+        if version.trim().is_empty() {
+            return Err(DbError::Open("cipher_version 为空".to_string()));
+        }
+        if !db.cipher_integrity_ok()? {
+            return Err(DbError::Open("cipher_integrity_check 未通过".to_string()));
+        }
+        let integrity = db.query_text("PRAGMA integrity_check;")?;
+        if !integrity.trim().eq_ignore_ascii_case("ok") {
+            return Err(DbError::Open(format!(
+                "integrity_check 未通过: {integrity}"
+            )));
+        }
+        Ok(version)
     }
 
     /// 打开后执行全部待应用迁移，返回最终 `_meta.schema_version`。
@@ -124,6 +257,89 @@ impl SqlCipherDb {
         let key_hex = Zeroizing::new(crate::core::crypto::hex_encode(new_key));
         let pragma = Zeroizing::new(format!("PRAGMA rekey = \"x'{}'\";", key_hex.as_str()));
         self.execute_batch(pragma.as_str())
+    }
+
+    /// 静默排空 WAL：先 TRUNCATE 一次，再确认 `(busy, log, checkpointed) == (0, 0, 0)`。
+    #[allow(dead_code)]
+    pub fn checkpoint_truncate_quiesced(&self) -> Result<(), DbError> {
+        let mode = self.query_text("PRAGMA journal_mode;")?;
+        if !mode.trim().eq_ignore_ascii_case("wal") {
+            return Ok(());
+        }
+
+        let (busy, log, checkpointed) = self.wal_checkpoint_truncate()?;
+        if busy != 0 || log != checkpointed {
+            return Err(DbError::Exec(format!(
+                "WAL checkpoint 未静默: busy={busy}, log={log}, checkpointed={checkpointed}"
+            )));
+        }
+
+        let (busy, log, checkpointed) = self.wal_checkpoint_truncate()?;
+        if (busy, log, checkpointed) != (0, 0, 0) {
+            return Err(DbError::Exec(format!(
+                "WAL 截断后仍有残留: busy={busy}, log={log}, checkpointed={checkpointed}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn wal_checkpoint_truncate(&self) -> Result<(i64, i64, i64), DbError> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|err| DbError::Exec(err.to_string()))
+    }
+
+    /// 退出 WAL（`DELETE` + `synchronous=FULL`）后原地换钥，确保换钥落盘完整。
+    #[allow(dead_code)]
+    pub fn exit_wal_and_rekey(&self, new_db_key_hex: &str) -> Result<(), DbError> {
+        if new_db_key_hex.len() != KEY_LEN * 2
+            || !new_db_key_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(DbError::Open(
+                "新数据库密钥必须是 64 位十六进制字符".to_string(),
+            ));
+        }
+        self.checkpoint_truncate_quiesced()?;
+
+        let mode = self
+            .conn
+            .query_row("PRAGMA journal_mode = DELETE;", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|err| DbError::Exec(err.to_string()))?;
+        if !mode.trim().eq_ignore_ascii_case("delete") {
+            return Err(DbError::Exec(format!(
+                "退出 WAL 失败，当前 journal_mode={mode}"
+            )));
+        }
+        self.execute_batch("PRAGMA synchronous = FULL;")?;
+
+        let key_hex = Zeroizing::new(new_db_key_hex.to_string());
+        let pragma = Zeroizing::new(format!("PRAGMA rekey = \"x'{}'\";", key_hex.as_str()));
+        self.execute_batch(pragma.as_str())?;
+
+        // DELETE + FULL 下 rekey 已同步写盘；这里再确认连接仍可读且确实处于 DELETE 模式。
+        self.verify_key()?;
+        let mode = self.query_text("PRAGMA journal_mode;")?;
+        if !mode.trim().eq_ignore_ascii_case("delete") {
+            return Err(DbError::Exec(format!(
+                "换钥后 journal_mode 异常: {mode}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_wal_mode(&self) -> Result<(), DbError> {
+        self.ensure_wal_mode()?;
+        self.execute_batch("PRAGMA synchronous = NORMAL;")
     }
 
     #[allow(dead_code)]
@@ -321,5 +537,105 @@ mod tests {
     #[test]
     fn linked_version_is_reported() {
         assert!(!linked_sqlite_version().is_empty());
+    }
+
+    #[test]
+    fn checkpoint_truncate_quiesced_rejects_active_reader() {
+        let dir = temp_dir("checkpoint-busy");
+        let path = dir.join("vault.db");
+        let key = [21u8; KEY_LEN];
+        let db = open_initialized(&path, &key);
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_ckpt', 'identity', 'Checkpoint', 'normal', '{}', 2, 2);",
+        )
+        .unwrap();
+
+        let second = SqlCipherDb::open(&path, &key).unwrap();
+        second
+            .execute_batch("BEGIN; SELECT count(*) FROM _meta;")
+            .unwrap();
+        assert!(
+            db.checkpoint_truncate_quiesced().is_err(),
+            "存在未结束读事务时不得声称 WAL 已静默截断"
+        );
+        second.execute_batch("ROLLBACK;").unwrap();
+        drop(second);
+
+        db.checkpoint_truncate_quiesced().unwrap();
+        assert_eq!(
+            db.query_text("PRAGMA journal_mode;").unwrap().trim(),
+            "wal"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_wal_and_rekey_switches_key_and_leaves_no_plaintext() {
+        let dir = temp_dir("rekey");
+        let path = dir.join("vault.db");
+        let old_key = [31u8; KEY_LEN];
+        let new_key = [32u8; KEY_LEN];
+        let db = open_initialized(&path, &old_key);
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_rekey', 'identity', 'Rekey', 'normal', '{}', 3, 3);",
+        )
+        .unwrap();
+
+        let new_hex = crate::core::crypto::hex_encode(&new_key);
+        db.exit_wal_and_rekey(&new_hex).unwrap();
+        assert_eq!(
+            db.query_text("PRAGMA journal_mode;").unwrap().trim(),
+            "delete"
+        );
+        drop(db);
+
+        assert!(matches!(
+            SqlCipherDb::open(&path, &old_key),
+            Err(DbError::InvalidKey)
+        ));
+        let version = SqlCipherDb::verify_encrypted_sqlite_file(&path, &new_key).unwrap();
+        assert!(!version.trim().is_empty());
+
+        let reopened = SqlCipherDb::open_existing_no_create(&path, &new_key).unwrap();
+        assert_eq!(
+            reopened
+                .query_text("SELECT display_name FROM entities WHERE id='ent_rekey';")
+                .unwrap(),
+            "Rekey"
+        );
+        reopened.restore_wal_mode().unwrap();
+        assert_eq!(
+            reopened.query_text("PRAGMA journal_mode;").unwrap().trim(),
+            "wal"
+        );
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.windows(16).any(|window| window == b"SQLite format 3\0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_existing_no_create_never_creates_missing_file() {
+        let dir = temp_dir("no-create");
+        let path = dir.join("missing.db");
+        assert!(!path.exists());
+        assert!(matches!(
+            SqlCipherDb::open_existing_no_create(&path, &[41u8; KEY_LEN]),
+            Err(DbError::Open(_))
+        ));
+        assert!(!path.exists(), "缺库绝不能静默创建空文件");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_encrypted_sqlite_file_rejects_plaintext_header() {
+        let dir = temp_dir("plaintext-header");
+        let path = dir.join("plain.db");
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.extend_from_slice(&[0u8; 84]);
+        fs::write(&path, bytes).unwrap();
+        assert!(SqlCipherDb::verify_encrypted_sqlite_file(&path, &[51u8; KEY_LEN]).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

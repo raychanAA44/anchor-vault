@@ -24,11 +24,13 @@ pub const DEFAULT_ARGON2_MEMORY_KIB: u32 = 64 * 1024;
 pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
 
-const HKDF_DOMAIN_DB: &[u8] = b"anchor-vault/sqlcipher/v1";
+pub const HKDF_DOMAIN_DB: &[u8] = b"anchor-vault/sqlcipher/v1";
 const HKDF_DOMAIN_HOT: &[u8] = b"anchor-vault/hot-graph/v1";
 const HKDF_DOMAIN_COLD: &[u8] = b"anchor-vault/cold-blob/v1";
 const HKDF_DOMAIN_MAIL: &[u8] = b"anchor-vault/mail-credential/v1";
 pub const HKDF_DOMAIN_PWD_HMAC: &[u8] = b"anchor-vault/password-hmac/v1";
+pub const HKDF_DOMAIN_SYNC: &[u8] = b"anchor-vault/sync-delta/v1";
+pub const HKDF_DOMAIN_BACKUP: &[u8] = b"anchor-vault/avbackup/v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -549,9 +551,173 @@ pub fn assess_passphrase(passphrase: &str) -> PassphraseAssessment {
     }
 }
 
+/// v1/v2 主密钥对：`db_key` 直接作为 SQLCipher 密钥，`cold_root_key` 作为冷块、
+/// 热块、邮件凭据与同步/备份等子密钥的 HKDF 根。
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct VaultMasterKeys {
+    pub db_key: Zeroizing<[u8; KEY_LEN]>,
+    pub cold_root_key: Zeroizing<[u8; KEY_LEN]>,
+}
+
+impl std::fmt::Debug for VaultMasterKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VaultMasterKeys(<redacted>)")
+    }
+}
+
+fn derive_domain_key(
+    root: &[u8; KEY_LEN],
+    hkdf_salt: &[u8],
+    domain: &[u8],
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    Hkdf::<Sha256>::new(Some(hkdf_salt), root)
+        .expand(domain, &mut out[..])
+        .map_err(|_| CryptoError::KdfFailed)?;
+    Ok(out)
+}
+
+impl VaultMasterKeys {
+    pub fn from_parts(db_key: [u8; KEY_LEN], cold_root_key: [u8; KEY_LEN]) -> Self {
+        Self {
+            db_key: Zeroizing::new(db_key),
+            cold_root_key: Zeroizing::new(cold_root_key),
+        }
+    }
+
+    /// v1 兼容映射：`db_key = HKDF(RootKey, DB)`，`cold_root_key = RootKey`。
+    pub fn from_v1_root_key(
+        root_key: &MasterKey,
+        hkdf_salt: &[u8],
+    ) -> Result<Self, CryptoError> {
+        let mut db_key = Zeroizing::new([0u8; KEY_LEN]);
+        Hkdf::<Sha256>::new(Some(hkdf_salt), root_key.as_bytes())
+            .expand(HKDF_DOMAIN_DB, &mut db_key[..])
+            .map_err(|_| CryptoError::KdfFailed)?;
+        Ok(Self::from_parts(*db_key, *root_key.as_bytes()))
+    }
+
+    /// 使用 `cold_root_key` 派生热块/冷块/邮件/密码 HMAC 子密钥，并把
+    /// `db` 显式替换为 `db_key`。对 v1 RootKey 而言与
+    /// `derive_subkeys(root_key, hkdf_salt)` 五域字节完全一致。
+    pub fn derive_subkeys(&self, hkdf_salt: &[u8]) -> Result<SubKeys, CryptoError> {
+        let mut keys = derive_subkeys(&MasterKey::from_bytes(*self.cold_root_key), hkdf_salt)?;
+        keys.db.copy_from_slice(&self.db_key[..]);
+        Ok(keys)
+    }
+
+    pub fn derive_sync_key(
+        &self,
+        hkdf_salt: &[u8],
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+        derive_domain_key(&self.cold_root_key, hkdf_salt, HKDF_DOMAIN_SYNC)
+    }
+
+    pub fn derive_backup_key(
+        &self,
+        hkdf_salt: &[u8],
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+        derive_domain_key(&self.cold_root_key, hkdf_salt, HKDF_DOMAIN_BACKUP)
+    }
+
+    /// 编码为 `DbKey(32B) || ColdRootKey(32B)`，供信封 v2 双槽共同包裹。
+    pub fn encode_pair_bytes(&self) -> Zeroizing<[u8; KEY_LEN * 2]> {
+        let mut out = Zeroizing::new([0u8; KEY_LEN * 2]);
+        out[..KEY_LEN].copy_from_slice(&self.db_key[..]);
+        out[KEY_LEN..].copy_from_slice(&self.cold_root_key[..]);
+        out
+    }
+
+    pub fn decode_pair_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        if bytes.len() != KEY_LEN * 2 {
+            return Err(CryptoError::InvalidPayload);
+        }
+        let mut db_key = Zeroizing::new([0u8; KEY_LEN]);
+        db_key.copy_from_slice(&bytes[..KEY_LEN]);
+        let mut cold_root_key = Zeroizing::new([0u8; KEY_LEN]);
+        cold_root_key.copy_from_slice(&bytes[KEY_LEN..]);
+        Ok(Self {
+            db_key,
+            cold_root_key,
+        })
+    }
+}
+
+/// 纯 Rust Scrypt 派生（log_n=15, N=32768, r=8, p=1, len=32），用于移动胶囊口令。
+pub fn derive_capsule_scrypt_key(
+    passphrase: &str,
+    salt: &[u8; SALT_LEN],
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+    let params = scrypt::Params::new(15, 8, 1, KEY_LEN)
+        .map_err(|err| CryptoError::InvalidParams(err.to_string()))?;
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    scrypt::scrypt(passphrase.as_bytes(), salt, &params, &mut out[..])
+        .map_err(|_| CryptoError::KdfFailed)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_root_key_mapping_preserves_all_subkeys() {
+        let root = MasterKey::from_bytes([0x5a; KEY_LEN]);
+        let salt = [0x17u8; SALT_LEN];
+        let legacy = derive_subkeys(&root, &salt).unwrap();
+        let master = VaultMasterKeys::from_v1_root_key(&root, &salt).unwrap();
+        let mapped = master.derive_subkeys(&salt).unwrap();
+
+        assert_eq!(mapped.db(), legacy.db());
+        assert_eq!(mapped.hot(), legacy.hot());
+        assert_eq!(mapped.cold(), legacy.cold());
+        assert_eq!(mapped.mail(), legacy.mail());
+        assert_eq!(mapped.pwd_hmac(), legacy.pwd_hmac());
+        assert_eq!(&master.db_key[..], &legacy.db()[..]);
+        assert_eq!(&master.cold_root_key[..], &root.as_bytes()[..]);
+    }
+
+    #[test]
+    fn sync_and_backup_domains_are_isolated() {
+        let master = VaultMasterKeys::from_parts([1u8; KEY_LEN], [2u8; KEY_LEN]);
+        let salt = [9u8; SALT_LEN];
+        let sync = master.derive_sync_key(&salt).unwrap();
+        let backup = master.derive_backup_key(&salt).unwrap();
+        let subkeys = master.derive_subkeys(&salt).unwrap();
+
+        assert_ne!(&sync[..], &backup[..]);
+        assert_ne!(&sync[..], &subkeys.cold()[..]);
+        assert_ne!(&backup[..], &subkeys.cold()[..]);
+    }
+
+    #[test]
+    fn scrypt_key_is_deterministic_and_bound() {
+        let salt = [0x33u8; SALT_LEN];
+        let first = derive_capsule_scrypt_key("correct horse battery staple", &salt).unwrap();
+        let second = derive_capsule_scrypt_key("correct horse battery staple", &salt).unwrap();
+        assert_eq!(&first[..], &second[..]);
+
+        let other_pass = derive_capsule_scrypt_key("Correct horse battery staple", &salt).unwrap();
+        assert_ne!(&first[..], &other_pass[..]);
+        let other_salt = derive_capsule_scrypt_key(
+            "correct horse battery staple",
+            &[0x34u8; SALT_LEN],
+        )
+        .unwrap();
+        assert_ne!(&first[..], &other_salt[..]);
+    }
+
+    #[test]
+    fn pair_bytes_roundtrip_and_length_guard() {
+        let master = VaultMasterKeys::from_parts([7u8; KEY_LEN], [8u8; KEY_LEN]);
+        let encoded = master.encode_pair_bytes();
+        assert_eq!(encoded.len(), KEY_LEN * 2);
+        let decoded = VaultMasterKeys::decode_pair_bytes(&encoded[..]).unwrap();
+        assert_eq!(&decoded.db_key[..], &master.db_key[..]);
+        assert_eq!(&decoded.cold_root_key[..], &master.cold_root_key[..]);
+        assert!(VaultMasterKeys::decode_pair_bytes(&encoded[..KEY_LEN]).is_err());
+        assert!(VaultMasterKeys::decode_pair_bytes(&[0u8; KEY_LEN * 2 + 1]).is_err());
+    }
 
     #[test]
     fn argon2id_is_deterministic_and_salt_sensitive() {

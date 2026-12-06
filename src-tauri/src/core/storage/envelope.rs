@@ -13,8 +13,11 @@
 //! * 进程内按信封路径串行化，临时文件名包含 PID 与原子序号，主信封损坏时
 //!   仅在 `.bak` 同代可完整解析的前提下恢复，绝不以坏主文件覆盖好备份。
 
+#![allow(dead_code)] // Phase 3A v2 双槽/进程锁公开接缝，命令层接入前由契约测试覆盖。
+
 use std::collections::HashMap;
 use std::fs;
+use std::fs::TryLockError;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +27,9 @@ use argon2::Params;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::core::bip39;
 use crate::core::crypto::{
-    self, CryptoError, MasterKey, KEY_LEN, NONCE_LEN, SALT_LEN, TAG_LEN,
+    self, CryptoError, MasterKey, VaultMasterKeys, KEY_LEN, NONCE_LEN, SALT_LEN, TAG_LEN,
 };
 use crate::ipc::{Argon2Params, RecoverySlot};
 
@@ -34,6 +38,9 @@ pub const ENVELOPE_BACKUP_FILE: &str = "vault.envelope.bak";
 #[allow(dead_code)] // 仅作为测试断言用的历史固定名；生产使用唯一临时文件。
 pub const ENVELOPE_TMP_FILE: &str = "vault.envelope.tmp";
 pub const ENVELOPE_VERSION: u32 = 1;
+pub const ENVELOPE_VERSION_V2: u32 = 2;
+pub const ENVELOPE_PENDING_FILE: &str = "vault.envelope.pending";
+pub const VAULT_LOCK_FILE: &str = "vault.lock";
 
 /// CH-14 生产最低强度：64 MiB / 3 次迭代 / 并行度 1..=4。
 pub const MIN_ARGON2_MEMORY_KIB: u32 = 65_536;
@@ -47,6 +54,7 @@ pub const BACKOFF_STEP_6_SECS: u64 = 15;
 pub const BACKOFF_STEP_7_SECS: u64 = 60;
 
 const AAD_DOMAIN: &[u8] = b"anchor-vault/vault-envelope/aad/v1";
+const AAD_V2_PREFIX: &str = "anchor-vault:envelope:v2";
 const ENVELOPE_TMP_SUFFIX: &str = "tmp";
 
 static ENVELOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +80,10 @@ pub enum EnvelopeError {
     InvalidArgument(String),
     #[error("强度校验失败: {0}")]
     ValidationFailed(String),
+    #[error("金库正被另一进程或操作锁定: {0}")]
+    Busy(String),
+    #[error("助记词非法: {0}")]
+    Mnemonic(#[from] bip39::Bip39Error),
 }
 
 impl EnvelopeError {
@@ -89,17 +101,73 @@ impl EnvelopeError {
 #[serde(deny_unknown_fields)]
 pub struct VaultEnvelope {
     pub version: u32,
+    #[serde(
+        default = "default_argon2_params",
+        skip_serializing_if = "argon2_params_is_empty"
+    )]
     pub argon2_params: Argon2Params,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kdf_salt_b64: String,
     pub hkdf_salt_b64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce_b64: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_slots: Vec<RecoverySlot>,
     #[serde(default)]
     pub failed_attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wrapped_root_key_b64: String,
+    /// v2 金库 UUID v4；v1 信封缺省为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    /// 密钥代际；v1 缺省为 1，v2 必须 >= 1。
+    #[serde(default = "default_generation")]
+    pub generation: u64,
+    /// v2 口令槽：独立盐/nonce/Argon2id 参数，包裹 `DbKey || ColdRootKey`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase_slot: Option<EnvelopeV2Slot>,
+    /// v2 恢复槽：24 词熵 + 独立盐/nonce/Argon2id 参数，包裹同一对密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_slot: Option<EnvelopeV2Slot>,
+}
+
+/// v2 双槽之一；密文字段在 `Debug` 中一律脱敏。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeV2Slot {
+    pub kdf_salt_b64: String,
+    pub nonce_b64: String,
+    pub argon2_params: Argon2Params,
+    pub wrapped_keys_b64: String,
+}
+
+impl std::fmt::Debug for EnvelopeV2Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvelopeV2Slot")
+            .field("kdf_salt_b64", &self.kdf_salt_b64)
+            .field("nonce_b64", &self.nonce_b64)
+            .field("argon2_params", &self.argon2_params)
+            .field("wrapped_keys_b64", &"<redacted ciphertext>")
+            .finish()
+    }
+}
+
+fn default_generation() -> u64 {
+    1
+}
+
+fn default_argon2_params() -> Argon2Params {
+    Argon2Params {
+        memory_kib: 0,
+        iterations: 0,
+        parallelism: 0,
+    }
+}
+
+fn argon2_params_is_empty(params: &Argon2Params) -> bool {
+    params.memory_kib == 0 && params.iterations == 0 && params.parallelism == 0
 }
 
 impl std::fmt::Debug for VaultEnvelope {
@@ -114,6 +182,10 @@ impl std::fmt::Debug for VaultEnvelope {
             .field("failed_attempts", &self.failed_attempts)
             .field("cooldown_until_ms", &self.cooldown_until_ms)
             .field("wrapped_root_key_b64", &"<redacted ciphertext>")
+            .field("vault_id", &self.vault_id)
+            .field("generation", &self.generation)
+            .field("passphrase_slot", &self.passphrase_slot)
+            .field("recovery_slot", &self.recovery_slot)
             .finish()
     }
 }
@@ -154,7 +226,9 @@ impl VaultEnvelope {
             Err(primary_err) => {
                 let backup_path = backup_path(path);
                 match Self::load(&backup_path).and_then(|envelope| {
-                    envelope.aad()?;
+                    if envelope.version == ENVELOPE_VERSION {
+                        envelope.aad()?;
+                    }
                     Ok(envelope)
                 }) {
                     Ok(envelope) => Ok(envelope),
@@ -200,24 +274,77 @@ impl VaultEnvelope {
             if Self::load(path).is_ok() {
                 let previous = fs::read(path)
                     .map_err(|err| EnvelopeError::io("读取待备份 vault.envelope", err))?;
-                write_atomic_bytes(&backup_path(path), &previous)?;
+                write_atomic_synced(&backup_path(path), &previous)?;
             }
         }
-        write_atomic_bytes(path, &bytes)
+        write_atomic_synced(path, &bytes)
     }
 
     /// 仅提交主信封，不触碰 `.bak`（口令轮换专用：旧 `.bak` 必须先零覆写销毁）。
     pub(crate) fn save_primary_only_locked(&self, path: &Path) -> Result<(), EnvelopeError> {
         self.validate_shape()?;
         let bytes = self.serialize_bytes()?;
-        write_atomic_bytes(path, &bytes)
+        write_atomic_synced(path, &bytes)
     }
 
     /// 仅写入同代 `.bak` 副本。
     pub(crate) fn save_backup_only_locked(&self, path: &Path) -> Result<(), EnvelopeError> {
         self.validate_shape()?;
         let bytes = self.serialize_bytes()?;
-        write_atomic_bytes(&backup_path(path), &bytes)
+        write_atomic_synced(&backup_path(path), &bytes)
+    }
+
+    /// 写入纯密文 `.pending`：先做形状与「无明文字段」双重校验，再原子刷盘。
+    pub fn save_pending_synced(&self, data_dir: &Path) -> Result<(), EnvelopeError> {
+        self.validate_shape()?;
+        self.assert_no_plaintext_secret_fields()?;
+        let bytes = self.serialize_bytes()?;
+        write_atomic_synced(&pending_envelope_path(data_dir), &bytes)
+    }
+
+    pub fn load_pending(data_dir: &Path) -> Result<Option<Self>, EnvelopeError> {
+        let path = pending_envelope_path(data_dir);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(EnvelopeError::io(&format!("读取 {}", path.display()), err)),
+        };
+        let envelope: Self = serde_json::from_slice(&bytes)
+            .map_err(|err| EnvelopeError::corrupt(format!("解析 .pending 信封失败: {err}")))?;
+        envelope.validate_shape()?;
+        envelope.assert_no_plaintext_secret_fields()?;
+        Ok(Some(envelope))
+    }
+
+    pub fn remove_pending_synced(data_dir: &Path) -> Result<(), EnvelopeError> {
+        let path = pending_envelope_path(data_dir);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(EnvelopeError::io(&format!("删除 {}", path.display()), err)),
+        }
+        sync_parent_directory(&path)
+    }
+
+    /// 关联函数别名，方便调用方统一以 `VaultEnvelope::` 前缀寻址。
+    pub fn pending_envelope_path(data_dir: &Path) -> PathBuf {
+        crate::core::storage::envelope::pending_envelope_path(data_dir)
+    }
+
+    /// 关联函数别名；语义与模块级 `write_atomic_synced` 完全一致。
+    pub fn write_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), EnvelopeError> {
+        crate::core::storage::envelope::write_atomic_synced(path, bytes)
+    }
+
+    fn assert_no_plaintext_secret_fields(&self) -> Result<(), EnvelopeError> {
+        let value = serde_json::to_value(self)
+            .map_err(|err| EnvelopeError::corrupt(format!("检查 .pending 字段失败: {err}")))?;
+        if json_contains_forbidden_secret_field(&value) {
+            return Err(EnvelopeError::InvalidArgument(
+                ".pending 信封禁止包含明文密钥/助记词字段".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn serialize_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
@@ -228,12 +355,16 @@ impl VaultEnvelope {
     }
 
     fn validate_shape(&self) -> Result<(), EnvelopeError> {
-        if self.version != ENVELOPE_VERSION {
-            return Err(EnvelopeError::corrupt(format!(
-                "不支持的 vault.envelope 版本: {}",
-                self.version
-            )));
+        match self.version {
+            ENVELOPE_VERSION => self.validate_v1_shape(),
+            ENVELOPE_VERSION_V2 => self.validate_v2_shape(),
+            other => Err(EnvelopeError::corrupt(format!(
+                "不支持的 vault.envelope 版本: {other}"
+            ))),
         }
+    }
+
+    fn validate_v1_shape(&self) -> Result<(), EnvelopeError> {
         if self.argon2_params.memory_kib == 0 || self.argon2_params.iterations == 0 {
             return Err(EnvelopeError::corrupt("argon2_params 非法"));
         }
@@ -245,6 +376,59 @@ impl VaultEnvelope {
         if wrapped.len() != KEY_LEN + TAG_LEN {
             return Err(EnvelopeError::corrupt(format!(
                 "wrapped_root_key 长度非法: {}",
+                wrapped.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_v2_shape(&self) -> Result<(), EnvelopeError> {
+        let vault_id = self
+            .vault_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 vault_id"))?;
+        if !is_uuid_v4(vault_id) {
+            return Err(EnvelopeError::corrupt("v2 信封 vault_id 必须是 UUID v4"));
+        }
+        if self.generation < 1 {
+            return Err(EnvelopeError::corrupt("v2 信封 generation 必须 >= 1"));
+        }
+        self.hkdf_salt()?;
+        let passphrase_slot = self
+            .passphrase_slot
+            .as_ref()
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 passphrase_slot"))?;
+        Self::validate_v2_slot(passphrase_slot, "passphrase")?;
+        if let Some(recovery_slot) = self.recovery_slot.as_ref() {
+            Self::validate_v2_slot(recovery_slot, "recovery")?;
+        }
+        Ok(())
+    }
+
+    fn validate_v2_slot(slot: &EnvelopeV2Slot, kind: &str) -> Result<(), EnvelopeError> {
+        decode_fixed::<SALT_LEN>(&slot.kdf_salt_b64, &format!("{kind}.kdf_salt"))?;
+        decode_fixed::<NONCE_LEN>(&slot.nonce_b64, &format!("{kind}.nonce"))?;
+        if slot.argon2_params.memory_kib == 0
+            || slot.argon2_params.iterations == 0
+            || slot.argon2_params.parallelism == 0
+        {
+            return Err(EnvelopeError::corrupt(format!(
+                "{kind}.argon2_params 非法"
+            )));
+        }
+        Params::new(
+            slot.argon2_params.memory_kib,
+            slot.argon2_params.iterations,
+            slot.argon2_params.parallelism,
+            Some(KEY_LEN),
+        )
+        .map_err(|err| EnvelopeError::corrupt(format!("{kind}.argon2_params 非法: {err}")))?;
+        let wrapped = base64_decode(&slot.wrapped_keys_b64)?;
+        if wrapped.len() != KEY_LEN * 2 + TAG_LEN {
+            return Err(EnvelopeError::corrupt(format!(
+                "{kind}.wrapped_keys 长度非法: {}",
                 wrapped.len()
             )));
         }
@@ -307,6 +491,13 @@ impl VaultEnvelope {
     }
 
     pub fn recovery_slot_kinds(&self) -> Vec<String> {
+        if self.version == ENVELOPE_VERSION_V2 {
+            return if self.recovery_slot.is_some() {
+                vec!["bip39_24".to_string()]
+            } else {
+                Vec::new()
+            };
+        }
         self.recovery_slots
             .iter()
             .map(|slot| slot.kind.clone())
@@ -357,6 +548,288 @@ impl VaultEnvelope {
         )?;
         next.clear_failures();
         next.verify(new_passphrase, root_key)?;
+        Ok(next)
+    }
+
+    /// v2 生产锻造：双槽共同包裹 `DbKey || ColdRootKey`，强制生产 Argon2id 参数。
+    #[allow(clippy::too_many_arguments)]
+    pub fn forge_v2(
+        passphrase: &[u8],
+        recovery_words: Option<&[&str]>,
+        params: Argon2Params,
+        keys: &VaultMasterKeys,
+        hkdf_salt: &[u8; SALT_LEN],
+        generation: u64,
+        vault_id: Option<String>,
+    ) -> Result<Self, EnvelopeError> {
+        validate_production_params(&params)?;
+        Self::forge_v2_inner(
+            passphrase,
+            recovery_words,
+            params,
+            keys,
+            hkdf_salt,
+            generation,
+            vault_id,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forge_v2_with_test_params(
+        passphrase: &[u8],
+        recovery_words: Option<&[&str]>,
+        params: Argon2Params,
+        keys: &VaultMasterKeys,
+        hkdf_salt: &[u8; SALT_LEN],
+        generation: u64,
+        vault_id: Option<String>,
+    ) -> Result<Self, EnvelopeError> {
+        Self::forge_v2_inner(
+            passphrase,
+            recovery_words,
+            params,
+            keys,
+            hkdf_salt,
+            generation,
+            vault_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forge_v2_inner(
+        passphrase: &[u8],
+        recovery_words: Option<&[&str]>,
+        params: Argon2Params,
+        keys: &VaultMasterKeys,
+        hkdf_salt: &[u8; SALT_LEN],
+        generation: u64,
+        vault_id: Option<String>,
+    ) -> Result<Self, EnvelopeError> {
+        if generation < 1 {
+            return Err(EnvelopeError::InvalidArgument(
+                "v2 信封 generation 必须 >= 1".to_string(),
+            ));
+        }
+        let vault_id = match vault_id {
+            Some(value) => {
+                let trimmed = value.trim();
+                if !is_uuid_v4(trimmed) {
+                    return Err(EnvelopeError::InvalidArgument(
+                        "v2 信封 vault_id 必须是 UUID v4".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => generate_uuid_v4()?,
+        };
+
+        let pair = keys.encode_pair_bytes();
+        let passphrase_slot = Self::build_v2_slot(
+            passphrase,
+            &pair[..],
+            params,
+            &vault_id,
+            generation,
+            "passphrase",
+        )?;
+        let recovery_slot = match recovery_words {
+            Some(words) => {
+                let entropy = bip39::mnemonic_24_to_entropy(words)?;
+                Some(Self::build_v2_slot(
+                    entropy.as_slice(),
+                    &pair[..],
+                    params,
+                    &vault_id,
+                    generation,
+                    "recovery",
+                )?)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            version: ENVELOPE_VERSION_V2,
+            argon2_params: params,
+            kdf_salt_b64: String::new(),
+            hkdf_salt_b64: base64_encode(hkdf_salt),
+            nonce_b64: String::new(),
+            recovery_slots: Vec::new(),
+            failed_attempts: 0,
+            cooldown_until_ms: None,
+            wrapped_root_key_b64: String::new(),
+            vault_id: Some(vault_id),
+            generation,
+            passphrase_slot: Some(passphrase_slot),
+            recovery_slot,
+        })
+    }
+
+    fn build_v2_slot(
+        kdf_material: &[u8],
+        plaintext: &[u8],
+        params: Argon2Params,
+        vault_id: &str,
+        generation: u64,
+        kind: &str,
+    ) -> Result<EnvelopeV2Slot, EnvelopeError> {
+        let kdf_salt = crypto::random_bytes::<SALT_LEN>()?;
+        let nonce = crypto::random_bytes::<NONCE_LEN>()?;
+        let kek = crypto::derive_master_key(
+            kdf_material,
+            &kdf_salt,
+            params.memory_kib,
+            params.iterations,
+            params.parallelism,
+        )?;
+        let aad = v2_aad(vault_id, generation, kind);
+        let wrapped = Zeroizing::new(crypto::seal_with_nonce(
+            kek.as_bytes(),
+            &aad,
+            &nonce,
+            plaintext,
+        )?);
+        Ok(EnvelopeV2Slot {
+            kdf_salt_b64: base64_encode(&kdf_salt),
+            nonce_b64: base64_encode(&nonce),
+            argon2_params: params,
+            wrapped_keys_b64: base64_encode(&wrapped[..]),
+        })
+    }
+
+    /// 统一解锁入口：v1 走 `open_root_key` 映射；v2 解包口令槽 64 字节密钥对。
+    pub fn open_master_keys_with_passphrase(
+        &self,
+        passphrase: &[u8],
+    ) -> Result<VaultMasterKeys, EnvelopeError> {
+        match self.version {
+            ENVELOPE_VERSION => {
+                let root_key = self.open_root_key(passphrase)?;
+                let hkdf_salt = self.hkdf_salt()?;
+                VaultMasterKeys::from_v1_root_key(&root_key, &hkdf_salt)
+                    .map_err(EnvelopeError::Crypto)
+            }
+            ENVELOPE_VERSION_V2 => {
+                let slot = self
+                    .passphrase_slot
+                    .as_ref()
+                    .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 passphrase_slot"))?;
+                self.open_v2_slot(slot, "passphrase", passphrase)
+            }
+            other => Err(EnvelopeError::InvalidArgument(format!(
+                "不支持的信封版本: {other}"
+            ))),
+        }
+    }
+
+    /// v2 恢复槽解锁：24 词 -> 32 字节熵 -> 独立盐 Argon2id -> 解包同一密钥对。
+    pub fn open_master_keys_with_recovery(
+        &self,
+        words: &[&str],
+    ) -> Result<VaultMasterKeys, EnvelopeError> {
+        if self.version != ENVELOPE_VERSION_V2 {
+            return Err(EnvelopeError::InvalidArgument(
+                "v1 信封不支持恢复槽".to_string(),
+            ));
+        }
+        let slot = self
+            .recovery_slot
+            .as_ref()
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封未配置恢复槽"))?;
+        let entropy = bip39::mnemonic_24_to_entropy(words)?;
+        self.open_v2_slot(slot, "recovery", entropy.as_slice())
+    }
+
+    pub fn has_recovery_slot(&self) -> bool {
+        self.version == ENVELOPE_VERSION_V2 && self.recovery_slot.is_some()
+    }
+
+    fn open_v2_slot(
+        &self,
+        slot: &EnvelopeV2Slot,
+        kind: &str,
+        kdf_material: &[u8],
+    ) -> Result<VaultMasterKeys, EnvelopeError> {
+        let vault_id = self
+            .vault_id
+            .as_deref()
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 vault_id"))?;
+        let kdf_salt =
+            decode_fixed::<SALT_LEN>(&slot.kdf_salt_b64, &format!("{kind}.kdf_salt"))?;
+        let nonce = decode_fixed::<NONCE_LEN>(&slot.nonce_b64, &format!("{kind}.nonce"))?;
+        let wrapped = base64_decode(&slot.wrapped_keys_b64)?;
+        if wrapped.len() != KEY_LEN * 2 + TAG_LEN {
+            return Err(EnvelopeError::corrupt(format!(
+                "{kind}.wrapped_keys 长度非法: {}",
+                wrapped.len()
+            )));
+        }
+        let kek = crypto::derive_master_key(
+            kdf_material,
+            &kdf_salt,
+            slot.argon2_params.memory_kib,
+            slot.argon2_params.iterations,
+            slot.argon2_params.parallelism,
+        )?;
+        let aad = v2_aad(vault_id, self.generation, kind);
+        let plaintext = Zeroizing::new(crypto::open_with_nonce(
+            kek.as_bytes(),
+            &aad,
+            &nonce,
+            &wrapped,
+        )?);
+        VaultMasterKeys::decode_pair_bytes(&plaintext[..]).map_err(EnvelopeError::Crypto)
+    }
+
+    /// v2 重包裹：保留 `vault_id` / `hkdf_salt` / Argon2id 参数，刷新双槽盐与 nonce。
+    pub fn rewrap_v2(
+        &self,
+        keys: &VaultMasterKeys,
+        new_passphrase: &[u8],
+        new_recovery_words: Option<&[&str]>,
+        new_generation: u64,
+    ) -> Result<Self, EnvelopeError> {
+        if self.version != ENVELOPE_VERSION_V2 {
+            return Err(EnvelopeError::InvalidArgument(
+                "仅 v2 信封支持 rewrap_v2".to_string(),
+            ));
+        }
+        if new_generation < 1 {
+            return Err(EnvelopeError::InvalidArgument(
+                "new_generation 必须 >= 1".to_string(),
+            ));
+        }
+        let vault_id = self
+            .vault_id
+            .clone()
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 vault_id"))?;
+        let hkdf_salt = self.hkdf_salt()?;
+        let params = self
+            .passphrase_slot
+            .as_ref()
+            .ok_or_else(|| EnvelopeError::corrupt("v2 信封缺少 passphrase_slot"))?
+            .argon2_params;
+        let next = Self::forge_v2_inner(
+            new_passphrase,
+            new_recovery_words,
+            params,
+            keys,
+            &hkdf_salt,
+            new_generation,
+            Some(vault_id),
+        )?;
+
+        let opened = next.open_master_keys_with_passphrase(new_passphrase)?;
+        let expected = keys.encode_pair_bytes();
+        if opened.encode_pair_bytes()[..] != expected[..] {
+            return Err(EnvelopeError::corrupt("v2 重包裹后主密钥不一致"));
+        }
+        if let Some(words) = new_recovery_words {
+            let recovered = next.open_master_keys_with_recovery(words)?;
+            if recovered.encode_pair_bytes()[..] != expected[..] {
+                return Err(EnvelopeError::corrupt("v2 重包裹后恢复槽密钥不一致"));
+            }
+        }
         Ok(next)
     }
 
@@ -411,6 +884,10 @@ impl VaultEnvelope {
             failed_attempts: 0,
             cooldown_until_ms: None,
             wrapped_root_key_b64: String::new(),
+            vault_id: None,
+            generation: default_generation(),
+            passphrase_slot: None,
+            recovery_slot: None,
         };
         let aad = envelope.aad()?;
         let kek = envelope.derive_kek(passphrase)?;
@@ -635,6 +1112,51 @@ pub(crate) fn forge_with_test_params(
 // 内部辅助：AAD / base64 / 文件权限
 // ---------------------------------------------------------------------------
 
+fn v2_aad(vault_id: &str, generation: u64, slot_kind: &str) -> Vec<u8> {
+    format!("{AAD_V2_PREFIX}:{vault_id}:{generation}:{slot_kind}").into_bytes()
+}
+
+fn generate_uuid_v4() -> Result<String, EnvelopeError> {
+    let mut bytes = crypto::random_bytes::<16>()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = crypto::hex_encode(&bytes);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn is_uuid_v4(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    bytes[14] == b'4'
+        && matches!(
+            bytes[19].to_ascii_lowercase(),
+            b'8' | b'9' | b'a' | b'b'
+        )
+}
+
 fn canonical_aad(
     version: u32,
     params: &Argon2Params,
@@ -792,6 +1314,46 @@ pub fn with_path_lock<T>(path: &Path, operation: impl FnOnce() -> T) -> T {
     result
 }
 
+/// 跨进程排他文件锁：`try_lock` 在 Windows 上走 `LockFileEx`，绝不经 DPAPI。
+pub struct VaultProcessLock {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl VaultProcessLock {
+    pub fn acquire(data_dir: &Path) -> Result<Self, EnvelopeError> {
+        fs::create_dir_all(data_dir)
+            .map_err(|err| EnvelopeError::io(&format!("创建目录 {}", data_dir.display()), err))?;
+        let path = data_dir.join(VAULT_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .map_err(|err| EnvelopeError::io(&format!("打开 {}", path.display()), err))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file, path }),
+            Err(TryLockError::WouldBlock) => {
+                Err(EnvelopeError::Busy(path.display().to_string()))
+            }
+            Err(TryLockError::Error(err)) => Err(EnvelopeError::io(
+                &format!("锁定 {}", path.display()),
+                err,
+            )),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VaultProcessLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 fn path_lock(path: &Path) -> Arc<Mutex<()>> {
     let registry = ENVELOPE_PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = absolute_path(path);
@@ -827,7 +1389,12 @@ fn unique_temp_path(target: &Path) -> PathBuf {
     ))
 }
 
-fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), EnvelopeError> {
+/// 原子写入 + `sync_all` + 父目录持久项刷新。
+///
+/// 临时文件必须 `create_new(true)`（唯一 PID/序号名），`fs::rename` 在 Unix 上
+/// 覆盖目标、Windows 上要求目标不存在；父目录同步在 Unix 上必须成功，
+/// Windows 上目录句柄常被拒绝，因此安全尝试但不因 `PermissionDenied` 假报错。
+pub fn write_atomic_synced(path: &Path, bytes: &[u8]) -> Result<(), EnvelopeError> {
     let parent = path
         .parent()
         .ok_or_else(|| EnvelopeError::Io(format!("非法信封路径: {}", path.display())))?;
@@ -846,13 +1413,75 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), EnvelopeError> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    fs::rename(&tmp, path).map_err(|err| {
+    if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        EnvelopeError::io("原子替换信封文件", err)
-    })?;
+        return Err(EnvelopeError::io("原子替换信封文件", err));
+    }
     #[cfg(unix)]
     set_mode_600(path);
+    sync_parent_directory(path)?;
     Ok(())
+}
+
+fn sync_parent_directory(path: &Path) -> Result<(), EnvelopeError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|err| {
+                EnvelopeError::io(&format!("刷新目录持久项 {}", parent.display()), err)
+            })?;
+    }
+    #[cfg(windows)]
+    {
+        // Windows 目录句柄的刷盘常被 ACL/共享模式拒绝；安全尝试即可。
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+pub fn pending_envelope_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ENVELOPE_PENDING_FILE)
+}
+
+fn json_contains_forbidden_secret_field(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, inner)| {
+            is_forbidden_secret_field(key) || json_contains_forbidden_secret_field(inner)
+        }),
+        serde_json::Value::Array(items) => {
+            items.iter().any(json_contains_forbidden_secret_field)
+        }
+        _ => false,
+    }
+}
+
+fn is_forbidden_secret_field(name: &str) -> bool {
+    matches!(
+        name,
+        "mnemonic"
+            | "mnemonic_phrase"
+            | "seed"
+            | "seed_phrase"
+            | "entropy"
+            | "passphrase"
+            | "password"
+            | "private_key"
+            | "secret_key"
+            | "recovery_words"
+            | "db_key"
+            | "cold_root_key"
+            | "root_key"
+    )
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -968,6 +1597,193 @@ mod tests {
             root,
         )
         .unwrap()
+    }
+
+    const RECOVERY_PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+
+    fn recovery_words() -> Vec<&'static str> {
+        RECOVERY_PHRASE.split(' ').collect()
+    }
+
+    fn test_keys() -> VaultMasterKeys {
+        VaultMasterKeys::from_parts([0x21u8; KEY_LEN], [0x42u8; KEY_LEN])
+    }
+
+    #[test]
+    fn v2_dual_slots_open_same_keys_and_aad_rejects_tamper() {
+        let dir = temp_dir("v2-dual");
+        let hkdf_salt = [0x11u8; SALT_LEN];
+        let keys = test_keys();
+        let words = recovery_words();
+        assert!(VaultEnvelope::forge_v2(
+            b"v2 passphrase 1!",
+            None,
+            test_params(),
+            &keys,
+            &hkdf_salt,
+            1,
+            None
+        )
+        .is_err());
+
+        let envelope = VaultEnvelope::forge_v2_with_test_params(
+            b"v2 passphrase 1!",
+            Some(&words),
+            test_params(),
+            &keys,
+            &hkdf_salt,
+            3,
+            None,
+        )
+        .unwrap();
+        assert_eq!(envelope.version, ENVELOPE_VERSION_V2);
+        assert_eq!(envelope.argon2_params, test_params());
+        assert_eq!(envelope.recovery_slot_kinds(), vec!["bip39_24".to_string()]);
+        assert!(envelope.has_recovery_slot());
+        assert!(envelope.vault_id.as_deref().is_some_and(is_uuid_v4));
+
+        let expected = keys.encode_pair_bytes();
+        let by_pass = envelope
+            .open_master_keys_with_passphrase(b"v2 passphrase 1!")
+            .unwrap();
+        assert_eq!(&by_pass.encode_pair_bytes()[..], &expected[..]);
+        let by_words = envelope
+            .open_master_keys_with_recovery(&words)
+            .unwrap();
+        assert_eq!(&by_words.encode_pair_bytes()[..], &expected[..]);
+
+        let mut tampered_id = envelope.clone();
+        tampered_id.vault_id = Some("00000000-0000-4000-8000-000000000000".to_string());
+        assert!(matches!(
+            tampered_id.open_master_keys_with_passphrase(b"v2 passphrase 1!"),
+            Err(EnvelopeError::Crypto(CryptoError::DecryptFailed))
+        ));
+
+        let mut tampered_generation = envelope.clone();
+        tampered_generation.generation += 1;
+        assert!(tampered_generation
+            .open_master_keys_with_passphrase(b"v2 passphrase 1!")
+            .is_err());
+
+        let mut swapped = envelope.clone();
+        swapped.passphrase_slot = envelope.recovery_slot.clone();
+        swapped.recovery_slot = envelope.passphrase_slot.clone();
+        assert!(swapped
+            .open_master_keys_with_passphrase(b"v2 passphrase 1!")
+            .is_err());
+        assert!(swapped.open_master_keys_with_recovery(&words).is_err());
+
+        let mut wrong_words = words.clone();
+        wrong_words[23] = "abandon";
+        assert!(envelope
+            .open_master_keys_with_recovery(&wrong_words)
+            .is_err());
+
+        let path = dir.join(ENVELOPE_FILE);
+        envelope.save_atomic(&path).unwrap();
+        let loaded = VaultEnvelope::load(&path).unwrap();
+        assert_eq!(loaded, envelope);
+        assert_eq!(
+            &loaded
+                .open_master_keys_with_recovery(&words)
+                .unwrap()
+                .encode_pair_bytes()[..],
+            &expected[..]
+        );
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"version\": 2"));
+        assert!(!json.contains("wrapped_root_key_b64"));
+
+        let rewrapped = loaded
+            .rewrap_v2(&keys, b"v2 passphrase 2!", None, 4)
+            .unwrap();
+        assert!(!rewrapped.has_recovery_slot());
+        assert!(rewrapped
+            .open_master_keys_with_passphrase(b"v2 passphrase 1!")
+            .is_err());
+        assert_eq!(
+            &rewrapped
+                .open_master_keys_with_passphrase(b"v2 passphrase 2!")
+                .unwrap()
+                .encode_pair_bytes()[..],
+            &expected[..]
+        );
+        assert!(rewrapped.open_master_keys_with_recovery(&words).is_err());
+        assert!(rewrapped.recovery_slot_kinds().is_empty());
+        rewrapped.save_atomic(&path).unwrap();
+        fs::write(&path, b"{ corrupt v2 primary").unwrap();
+        let recovered_v2 = VaultEnvelope::load_with_recovery(&path).unwrap();
+        assert_eq!(recovered_v2, loaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_envelope_maps_to_identical_master_subkeys() {
+        let root = MasterKey::from_bytes([0x33u8; KEY_LEN]);
+        let envelope = build(b"v1 compatibility 1!", test_params(), &root);
+        let hkdf_salt = envelope.hkdf_salt().unwrap();
+        let keys = envelope
+            .open_master_keys_with_passphrase(b"v1 compatibility 1!")
+            .unwrap();
+        let mapped = keys.derive_subkeys(&hkdf_salt).unwrap();
+        let legacy = crypto::derive_subkeys(&root, &hkdf_salt).unwrap();
+        assert_eq!(&mapped.db()[..], &legacy.db()[..]);
+        assert_eq!(&mapped.hot()[..], &legacy.hot()[..]);
+        assert_eq!(&mapped.cold()[..], &legacy.cold()[..]);
+        assert_eq!(&mapped.mail()[..], &legacy.mail()[..]);
+        assert_eq!(&mapped.pwd_hmac()[..], &legacy.pwd_hmac()[..]);
+        assert!(!envelope.has_recovery_slot());
+        assert!(envelope
+            .open_master_keys_with_recovery(&recovery_words())
+            .is_err());
+    }
+
+    #[test]
+    fn pending_envelope_is_ciphertext_only_and_removable() {
+        let dir = temp_dir("pending");
+        let keys = test_keys();
+        let words = recovery_words();
+        let envelope = VaultEnvelope::forge_v2_with_test_params(
+            b"pending passphrase 1!",
+            Some(&words),
+            test_params(),
+            &keys,
+            &[0x55u8; SALT_LEN],
+            1,
+            None,
+        )
+        .unwrap();
+        envelope.save_pending_synced(&dir).unwrap();
+        let pending = pending_envelope_path(&dir);
+        assert!(pending.is_file());
+        let text = fs::read_to_string(&pending).unwrap();
+        assert!(!text.contains("pending passphrase 1!"));
+        assert!(!text.contains("legal winner"));
+        assert!(!text.contains("\"passphrase\":"));
+        assert!(!text.contains("\"mnemonic\":"));
+
+        let loaded = VaultEnvelope::load_pending(&dir).unwrap().unwrap();
+        assert_eq!(loaded, envelope);
+        VaultEnvelope::remove_pending_synced(&dir).unwrap();
+        assert!(VaultEnvelope::load_pending(&dir).unwrap().is_none());
+        assert!(!pending.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_lock_is_exclusive_and_released_on_drop() {
+        let dir = temp_dir("process-lock");
+        let first = VaultProcessLock::acquire(&dir).unwrap();
+        assert!(dir.join(VAULT_LOCK_FILE).is_file());
+        assert!(first.path().ends_with(VAULT_LOCK_FILE));
+        assert!(matches!(
+            VaultProcessLock::acquire(&dir),
+            Err(EnvelopeError::Busy(_))
+        ));
+        drop(first);
+        let second = VaultProcessLock::acquire(&dir).unwrap();
+        drop(second);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,9 +5,13 @@
 
 #![allow(dead_code)] // Phase 1 契约/加密骨架：查询与轮换实现接入后逐项收敛。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -18,10 +22,45 @@ const MAGIC: &[u8; 8] = b"AVCOLD1\0";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = MAGIC.len() + 1 + 8;
 const MAX_COLD_PLAINTEXT: usize = 256 * 1024 * 1024;
+static COLD_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct ColdStore {
     dir: PathBuf,
     key: [u8; KEY_LEN],
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    gc_mutex: Arc<Mutex<()>>,
+}
+
+/// `put` 写块期间持有的活块引用计数守卫；最后一个守卫释放时移除条目。
+pub struct InFlightColdGuard {
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    blob_id: String,
+}
+
+impl Drop for InFlightColdGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match map.get_mut(&self.blob_id) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                map.remove(&self.blob_id);
+            }
+            None => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ColdGcStats {
+    pub scanned_blobs: u64,
+    pub kept_by_root_set: u64,
+    pub kept_by_grace_24h: u64,
+    pub deleted_blobs: u64,
+    pub aborted_reason: Option<String>,
+    pub reclaimed_bytes: u64,
 }
 
 /// 解包后的加盐验证码：`code` 随作用域结束自动清零。
@@ -52,7 +91,27 @@ impl ColdStore {
         let dir = data_dir.as_ref().join("cold");
         fs::create_dir_all(&dir)
             .map_err(|err| format!("创建冷块目录 {} 失败: {err}", dir.display()))?;
-        Ok(Self { dir, key })
+        Ok(Self {
+            dir,
+            key,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            gc_mutex: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// 标记某冷块正在写入/读取；与 GC 的最终根集复核配合防止误删活块。
+    pub fn track_in_flight(&self, blob_id: &str) -> Result<InFlightColdGuard, String> {
+        validate_blob_id(blob_id)?;
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(blob_id.to_string()).or_insert(0) += 1;
+        drop(map);
+        Ok(InFlightColdGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            blob_id: blob_id.to_string(),
+        })
     }
 
     pub fn put(&self, plaintext: &[u8], mime: Option<&str>) -> Result<ColdBlobRef, String> {
@@ -66,8 +125,10 @@ impl ColdStore {
         let blob_id = crypto::sha256_hex(plaintext);
         let path = self.path_for(&blob_id);
         let created_at = now_millis();
+        let _in_flight = self.track_in_flight(&blob_id)?;
 
         if path.is_file() {
+            self.verify_existing_blob(&blob_id)?;
             return Ok(ColdBlobRef {
                 blob_id,
                 byte_len: plaintext.len() as u64,
@@ -92,13 +153,33 @@ impl ColdStore {
         out.extend_from_slice(&header);
         out.extend_from_slice(&sealed);
 
-        self.write_atomic(&path, &out)?;
+        match self.write_atomic(&path, &out)? {
+            ColdPublish::Created => {}
+            ColdPublish::AlreadyPresent => self.verify_existing_blob(&blob_id)?,
+        }
         Ok(ColdBlobRef {
             blob_id,
             byte_len: plaintext.len() as u64,
             mime: mime.map(str::to_string),
             created_at,
         })
+    }
+
+    fn verify_existing_blob(&self, blob_id: &str) -> Result<(), String> {
+        let path = self.path_for(blob_id);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("读取已存在冷块 {} 失败: {err}", path.display()))?;
+        if !metadata.file_type().is_file() {
+            return Err(format!(
+                "已存在冷块 {} 不是普通文件，拒绝静默复用",
+                path.display()
+            ));
+        }
+        let verified = Zeroizing::new(self.get(blob_id).map_err(|err| {
+            format!("已存在冷块 {blob_id} 校验失败，拒绝静默复用: {err}")
+        })?);
+        let _ = verified.len();
+        Ok(())
     }
 
     /// 删除冷块（用于 OTP TTL 过期擦除）。返回 `true` 表示实际删除了文件。
@@ -306,11 +387,22 @@ impl ColdStore {
         aad
     }
 
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let tmp = path.with_extension("blob.tmp");
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<ColdPublish, String> {
+        let blob_id = path
+            .file_stem()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_string());
+        let sequence = COLD_TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+        let tmp = self.dir.join(format!(
+            ".{blob_id}.{}.{sequence}.coldtmp",
+            std::process::id()
+        ));
         let result = (|| {
-            let mut file =
-                fs::File::create(&tmp).map_err(|err| format!("创建冷块临时文件失败: {err}"))?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|err| format!("创建冷块临时文件失败: {err}"))?;
             file.write_all(bytes)
                 .map_err(|err| format!("写入冷块临时文件失败: {err}"))?;
             file.sync_all()
@@ -321,19 +413,156 @@ impl ColdStore {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
-        match fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(_err) if path.is_file() => {
-                // 并发去重：另一线程已写入相同内容，直接复用。
+
+        // `hard_link` 是不覆盖发布：目标已存在时返回 AlreadyExists，绝不覆盖现有块；
+        // Unix `rename` 会静默覆盖，因此不能用于并发去重发布。
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {
                 let _ = fs::remove_file(&tmp);
-                Ok(())
+                sync_directory_best_effort(&self.dir);
+                Ok(ColdPublish::Created)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&tmp);
+                Ok(ColdPublish::AlreadyPresent)
             }
             Err(err) => {
                 let _ = fs::remove_file(&tmp);
-                Err(format!("原子替换冷块 {} 失败: {err}", path.display()))
+                Err(format!("原子发布冷块 {} 失败: {err}", path.display()))
             }
         }
     }
+
+    /// 全根集防竞态 GC：初次筛选后用 `gc_mutex` 复核根集与活块集合再删除。
+    pub fn run_orphan_gc<F>(
+        &self,
+        root_collector: F,
+        grace_ms: u64,
+        now_ms: i64,
+    ) -> ColdGcStats
+    where
+        F: Fn() -> Result<HashSet<String>, String>,
+    {
+        let mut stats = ColdGcStats::default();
+        let roots = match root_collector() {
+            Ok(roots) => roots,
+            Err(reason) => {
+                stats.aborted_reason = Some(reason);
+                return stats;
+            }
+        };
+        let in_flight = self.in_flight_snapshot();
+
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return stats;
+        };
+        let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(blob_id) = standard_blob_id(&file_name) else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            stats.scanned_blobs += 1;
+            let Some(mtime_ms) = metadata_millis(&metadata) else {
+                continue;
+            };
+            if roots.contains(blob_id) || in_flight.contains_key(blob_id) {
+                stats.kept_by_root_set += 1;
+                continue;
+            }
+            if mtime_ms as i128 + grace_ms as i128 > now_ms as i128 {
+                stats.kept_by_grace_24h += 1;
+                continue;
+            }
+            candidates.push((blob_id.to_string(), entry.path(), metadata.len()));
+        }
+
+        if candidates.is_empty() {
+            return stats;
+        }
+
+        let _gc_guard = self
+            .gc_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let final_roots = match root_collector() {
+            Ok(roots) => roots,
+            Err(reason) => {
+                stats.aborted_reason = Some(reason);
+                return stats;
+            }
+        };
+        let final_in_flight = self.in_flight_snapshot();
+        for (blob_id, path, byte_len) in candidates {
+            if final_roots.contains(&blob_id) || final_in_flight.contains_key(&blob_id) {
+                stats.kept_by_root_set += 1;
+                continue;
+            }
+            if let Ok(metadata) = fs::metadata(&path) {
+                if let Some(current_mtime) = metadata_millis(&metadata) {
+                    if current_mtime as i128 + grace_ms as i128 > now_ms as i128 {
+                        stats.kept_by_grace_24h += 1;
+                        continue;
+                    }
+                }
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    stats.deleted_blobs += 1;
+                    stats.reclaimed_bytes = stats.reclaimed_bytes.saturating_add(byte_len);
+                }
+                Err(err) => {
+                    stats.aborted_reason =
+                        Some(format!("删除孤儿冷块 {} 失败: {err}", path.display()));
+                    break;
+                }
+            }
+        }
+        stats
+    }
+
+    fn in_flight_snapshot(&self) -> HashMap<String, usize> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+enum ColdPublish {
+    Created,
+    AlreadyPresent,
+}
+
+fn standard_blob_id(file_name: &str) -> Option<&str> {
+    let stem = file_name.strip_suffix(".blob")?;
+    if stem.len() != 64 {
+        return None;
+    }
+    stem.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        .then_some(stem)
+}
+
+fn metadata_millis(metadata: &fs::Metadata) -> Option<i64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+}
+
+fn sync_directory_best_effort(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|directory| directory.sync_all());
 }
 
 fn validate_blob_id(blob_id: &str) -> Result<(), String> {
@@ -453,6 +682,128 @@ mod tests {
         assert!(store.delete_blob(&a.blob_id).unwrap());
         assert!(!store.delete_blob(&a.blob_id).unwrap());
         assert!(store.get(&a.blob_id).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_put_dedups_and_reuses_valid_blob() {
+        let dir = temp_dir("concurrent");
+        let store = ColdStore::new(&dir, [9u8; KEY_LEN]).unwrap();
+        let payload = b"concurrent cold payload with enough entropy 0123456789";
+        let ids = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| store.put(payload, None).unwrap().blob_id))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(ids.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(store.get(&ids[0]).unwrap(), payload);
+        let blob_count = fs::read_dir(&store.dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".blob"))
+            .count();
+        assert_eq!(blob_count, 1, "并发 put 必须只发布一个冷块");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_existing_blob_is_never_silently_reused() {
+        let dir = temp_dir("corrupt-existing");
+        let store = ColdStore::new(&dir, [10u8; KEY_LEN]).unwrap();
+        let payload = b"payload that will be corrupted on disk";
+        let blob_id = crypto::sha256_hex(payload);
+        let path = store.path_for(&blob_id);
+        fs::write(&path, b"definitely-not-a-cold-blob").unwrap();
+
+        match store.put(payload, None) {
+            Ok(_) => panic!("损坏冷块绝不能被静默复用"),
+            Err(err) => assert!(err.contains("拒绝静默复用"), "unexpected error: {err}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"definitely-not-a-cold-blob");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_honours_24h_grace_and_in_flight_guard() {
+        let dir = temp_dir("gc-grace");
+        let store = ColdStore::new(&dir, [11u8; KEY_LEN]).unwrap();
+        let blob = store.put(b"orphan candidate", None).unwrap();
+        let path = store.path_for(&blob.blob_id);
+        let base_ms = metadata_millis(&fs::metadata(&path).unwrap()).unwrap();
+        let grace_ms = 24 * 60 * 60 * 1000;
+
+        let stats = store.run_orphan_gc(
+            || Ok(HashSet::new()),
+            grace_ms,
+            base_ms + 23 * 60 * 60 * 1000 + 59 * 60 * 1000,
+        );
+        assert_eq!(stats.kept_by_grace_24h, 1);
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(path.exists());
+
+        let guard = store.track_in_flight(&blob.blob_id).unwrap();
+        let later = base_ms + 24 * 60 * 60 * 1000 + 60 * 60 * 1000;
+        let stats = store.run_orphan_gc(|| Ok(HashSet::new()), 0, later);
+        assert_eq!(stats.kept_by_root_set, 1);
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(path.exists());
+        drop(guard);
+
+        let stats = store.run_orphan_gc(|| Ok(HashSet::new()), 0, later);
+        assert_eq!(stats.deleted_blobs, 1);
+        assert!(stats.reclaimed_bytes > 0);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_root_collector_failure_is_fail_closed() {
+        let dir = temp_dir("gc-roots");
+        let store = ColdStore::new(&dir, [12u8; KEY_LEN]).unwrap();
+        let blob = store.put(b"live blob protected by roots", None).unwrap();
+        let path = store.path_for(&blob.blob_id);
+
+        let stats = store.run_orphan_gc(|| Err("root table unavailable".to_string()), 0, i64::MAX);
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(stats.aborted_reason.is_some());
+        assert!(path.exists());
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stats = store.run_orphan_gc(
+            || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(HashSet::new())
+                } else {
+                    Err("second root pass failed".to_string())
+                }
+            },
+            0,
+            i64::MAX,
+        );
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(stats.aborted_reason.is_some());
+        assert!(path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_ignores_nonstandard_files() {
+        let dir = temp_dir("gc-nonstandard");
+        let store = ColdStore::new(&dir, [13u8; KEY_LEN]).unwrap();
+        let upper = format!("{}.blob", "A".repeat(64));
+        fs::write(store.dir.join("README.txt"), b"keep").unwrap();
+        fs::write(store.dir.join("short.blob"), b"keep").unwrap();
+        fs::write(store.dir.join(upper), b"keep").unwrap();
+
+        let stats = store.run_orphan_gc(|| Ok(HashSet::new()), 0, i64::MAX);
+        assert_eq!(stats.scanned_blobs, 0);
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(store.dir.join("README.txt").exists());
+        assert!(store.dir.join("short.blob").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
