@@ -10,7 +10,13 @@ import { appState } from "./appState.svelte";
 import type { Page } from "./appState.svelte";
 import type { MailChannelProtocol, MailChannelTlsMode } from "../types";
 
-export type RightDrawerKind = "none" | "settings" | "ssh_workshop" | "mail_channel" | "entity_history";
+export type RightDrawerKind =
+  | "none"
+  | "settings"
+  | "ssh_workshop"
+  | "mail_channel"
+  | "entity_history"
+  | "import_wizard";
 
 export interface NavigationOrigin {
   view: Page;
@@ -74,6 +80,7 @@ interface EscEntry {
 /** 单右侧抽屉互斥槽 + 跨页交接上下文（Svelte 5 Runes 响应式单例）。 */
 export const navigationStore = $state({
   activeDrawer: "none" as RightDrawerKind,
+  importWizardOpen: false as boolean,
   settingsFocusProxyId: null as string | null,
   settingsFocusSection: null as string | null,
   entityHistoryEntityId: null as string | null,
@@ -82,6 +89,8 @@ export const navigationStore = $state({
   mailChannelDraft: null as MailChannelDraft | null,
   escStack: [] as EscEntry[],
   lastFocusEl: null as HTMLElement | null,
+  focusSyncConflictEntityId: null as string | null,
+  focusSyncConflictSeq: 0 as number,
 });
 
 /** 白名单拷贝：显式剥离任何高敏字段，绝不残留明文密码与令牌。 */
@@ -125,8 +134,12 @@ function trackTriggerEl(triggerEl?: HTMLElement | null): void {
   }
 }
 
-function syncSettingsOpen(): void {
-  appState.settingsOpen = navigationStore.activeDrawer === "settings";
+function syncDrawerFlags(): void {
+  const isSettings = navigationStore.activeDrawer === "settings";
+  const isImportWizard = navigationStore.activeDrawer === "import_wizard";
+  appState.settingsOpen = isSettings;
+  appState.importWizardOpen = isImportWizard;
+  navigationStore.importWizardOpen = isImportWizard;
 }
 
 /** 类型化跨页交接：压栈返回源、切换视图与焦点、互斥开抽屉。 */
@@ -155,13 +168,13 @@ export function openTarget(target: NavigationTarget): void {
   if (target.drawer && target.drawer !== "none") {
     trackTriggerEl(target.triggerEl ?? null);
     navigationStore.activeDrawer = target.drawer;
-    syncSettingsOpen();
+    syncDrawerFlags();
   } else if (target.drawer === "none") {
     navigationStore.activeDrawer = "none";
     navigationStore.settingsFocusProxyId = null;
     navigationStore.settingsFocusSection = null;
     navigationStore.entityHistoryEntityId = null;
-    syncSettingsOpen();
+    syncDrawerFlags();
   }
 }
 
@@ -175,7 +188,37 @@ export function openDrawer(
   navigationStore.settingsFocusSection = opts?.settingsFocusSection ?? null;
   navigationStore.entityHistoryEntityId = opts?.entityHistoryEntityId ?? null;
   trackTriggerEl(opts?.triggerEl ?? null);
-  syncSettingsOpen();
+  syncDrawerFlags();
+}
+
+/** 互斥打开 5 步导入向导（自动关闭设置/SSH/详情/邮件抽屉，保证单右抽屉 <= 1）。 */
+export function openImportWizard(opts?: { triggerEl?: HTMLElement | null }): void {
+  openDrawer("import_wizard", { triggerEl: opts?.triggerEl ?? null });
+}
+
+/** 关闭导入向导抽屉并按需归还焦点。 */
+export function closeImportWizard(restoreFocus = true): void {
+  if (navigationStore.activeDrawer === "import_wizard") {
+    closeDrawer(restoreFocus);
+  } else {
+    navigationStore.importWizardOpen = false;
+    appState.importWizardOpen = false;
+  }
+}
+
+/** 切开底部 IDE 控制台并聚焦对应实体的同步冲突 Diff 审单卡。 */
+export function focusSyncConflict(entityId: string): void {
+  const clean = entityId.trim();
+  if (!clean) return;
+  appState.consoleTab = "mcp";
+  appState.consoleOpen = true;
+  navigationStore.focusSyncConflictEntityId = clean;
+  navigationStore.focusSyncConflictSeq += 1;
+}
+
+/** 清除同步冲突一次性聚焦锚点。 */
+export function clearFocusSyncConflict(): void {
+  navigationStore.focusSyncConflictEntityId = null;
 }
 
 /** 关闭抽屉：清空聚焦上下文、保留非密草案、归还焦点。 */
@@ -184,7 +227,7 @@ export function closeDrawer(restoreFocus = true): void {
   navigationStore.settingsFocusProxyId = null;
   navigationStore.settingsFocusSection = null;
   navigationStore.entityHistoryEntityId = null;
-  syncSettingsOpen();
+  syncDrawerFlags();
   if (restoreFocus) {
     const el = navigationStore.lastFocusEl;
     navigationStore.lastFocusEl = null;
@@ -208,13 +251,13 @@ export function returnToOrigin(): boolean {
   }
   if (origin.drawer && origin.drawer !== "none") {
     navigationStore.activeDrawer = origin.drawer;
-    syncSettingsOpen();
+    syncDrawerFlags();
   } else {
     navigationStore.activeDrawer = "none";
     navigationStore.settingsFocusProxyId = null;
     navigationStore.settingsFocusSection = null;
     navigationStore.entityHistoryEntityId = null;
-    syncSettingsOpen();
+    syncDrawerFlags();
   }
   return true;
 }
@@ -252,6 +295,7 @@ export function handleTopmostEsc(): boolean {
 /** 锁屏强制清零：清空抽屉、交接、返回栈、非密草案、Esc 栈与焦点。 */
 export function resetNavigationStore(): void {
   navigationStore.activeDrawer = "none";
+  navigationStore.importWizardOpen = false;
   navigationStore.settingsFocusProxyId = null;
   navigationStore.settingsFocusSection = null;
   navigationStore.entityHistoryEntityId = null;
@@ -260,5 +304,8 @@ export function resetNavigationStore(): void {
   navigationStore.mailChannelDraft = null;
   navigationStore.escStack = [];
   navigationStore.lastFocusEl = null;
+  navigationStore.focusSyncConflictEntityId = null;
+  navigationStore.focusSyncConflictSeq = 0;
   appState.settingsOpen = false;
+  appState.importWizardOpen = false;
 }

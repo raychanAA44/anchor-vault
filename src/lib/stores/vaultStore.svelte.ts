@@ -176,6 +176,35 @@ import type {
   SshSignResponse,
   MutationDomain,
   MutationReceipt,
+  /* ---- Phase 3B · 原生系统对话框 / 5 步导入向导 / 零外连增量同步 ---- */
+  PickFileRequest,
+  SaveFileRequest,
+  PickFolderRequest,
+  PickPathResponse,
+  RevealInFolderRequest,
+  RevealInFolderResponse,
+  ImportProbeRequest,
+  ImportProbeResponse,
+  ImportPreviewRequest,
+  ImportPreviewResponse,
+  ImportCommitRequest,
+  ImportCommitResponse,
+  ImportBatchSummaryDto,
+  ListImportBatchesResponse,
+  ImportRollbackBatchRequest,
+  ImportRollbackBatchResponse,
+  ExportFailedImportCsvRequest,
+  ExportFailedImportCsvResponse,
+  WriteImportTemplateRequest,
+  WriteImportTemplateResponse,
+  SyncConfigDto,
+  UpdateSyncConfigRequest,
+  SyncPeerDto,
+  ListSyncPeersResponse,
+  TrustSyncPeerRequest,
+  SyncDeltaExportResponse,
+  SyncScanApplyResponse,
+  SyncConflictEntityIdsResponse,
 } from "../types";
 import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 import { navigationStore, resetNavigationStore } from "./navigationStore.svelte";
@@ -363,6 +392,9 @@ export async function applyMutationReceipt(
   if (target.has("staging")) {
     jobs.push(swallow(listStagingProposals({ status: "pending", page: { limit: 50 } })));
   }
+  if (target.has("staging") || target.has("entities")) {
+    jobs.push(swallow(vaultStore.refreshSyncConflictEntityIds()));
+  }
   if (target.has("shred_receipts")) {
     jobs.push(swallow(listShredReceipts({})));
   }
@@ -456,6 +488,11 @@ class VaultStoreState {
   snapshotsMaxRetained = $state(30);
   lastGcResult = $state<RunColdGcResponse | null>(null);
   rotationChallenge = $state<PrepareRotationChallengeResponse | null>(null);
+  /* ---- Phase 3B · 导入向导 / 多端增量同步 / 同步冲突实体 ---- */
+  importBatches = $state<ImportBatchSummaryDto[]>([]);
+  syncConfig = $state<SyncConfigDto | null>(null);
+  syncPeers = $state<SyncPeerDto[]>([]);
+  syncConflictEntityIds = $state<string[]>([]);
 
   pendingStagingCount = $derived(
     this.stagingProposals.filter((p) => p.status === "pending").length,
@@ -588,6 +625,7 @@ class VaultStoreState {
     void bootstrap().catch(() => undefined);
     void this.getEnvelopeInfo().catch(() => null);
     void this.listSnapshots().catch(() => null);
+    void this.refreshSyncConflictEntityIds().catch(() => null);
     void refreshSecurityStatus().catch(() => null);
     return res;
   }
@@ -654,6 +692,7 @@ class VaultStoreState {
     void bootstrap().catch(() => undefined);
     void this.getEnvelopeInfo().catch(() => null);
     void this.listSnapshots().catch(() => null);
+    void this.refreshSyncConflictEntityIds().catch(() => null);
     void refreshSecurityStatus().catch(() => null);
     void refreshOverview().catch(() => null);
     return res;
@@ -683,6 +722,7 @@ class VaultStoreState {
     if (epoch !== sessionEpoch) return res;
     void this.getEnvelopeInfo().catch(() => null);
     void this.listSnapshots().catch(() => null);
+    void this.refreshSyncConflictEntityIds().catch(() => null);
     void refreshSecurityStatus().catch(() => null);
     return res;
   }
@@ -740,6 +780,259 @@ class VaultStoreState {
     return invokeCommand<ExportOfflineCapsuleResponse>("vault_export_offline_capsule", {
       request,
     });
+  }
+
+  /* ---- Phase 3B · 原生系统文件/目录选择器（4 条） ---- */
+
+  async pickFile(request: PickFileRequest = {}): Promise<PickPathResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return { cancelled: true };
+    }
+    return invokeCommand<PickPathResponse>("vault_pick_file", { request });
+  }
+
+  async saveFile(request: SaveFileRequest = {}): Promise<PickPathResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return { cancelled: true };
+    }
+    return invokeCommand<PickPathResponse>("vault_save_file", { request });
+  }
+
+  async pickFolder(request: PickFolderRequest = {}): Promise<PickPathResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return { cancelled: true };
+    }
+    return invokeCommand<PickPathResponse>("vault_pick_folder", { request });
+  }
+
+  async revealInFolder(request: RevealInFolderRequest): Promise<RevealInFolderResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      return { revealed: false, canonical_path: request.path };
+    }
+    return invokeCommand<RevealInFolderResponse>("vault_reveal_in_folder", { request });
+  }
+
+  /* ---- Phase 3B · 5 步导入向导与原子回滚（7 条） ---- */
+
+  async importProbeFile(request: ImportProbeRequest): Promise<ImportProbeResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () =>
+      invokeCommand<ImportProbeResponse>("vault_import_probe_file", { request }),
+    );
+  }
+
+  async importPreview(request: ImportPreviewRequest): Promise<ImportPreviewResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () =>
+      invokeCommand<ImportPreviewResponse>("vault_import_preview", { request }),
+    );
+  }
+
+  async importCommit(request: ImportCommitRequest): Promise<ImportCommitResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<ImportCommitResponse>("vault_import_commit", { request });
+      if (epoch !== sessionEpoch) return res;
+      await applyMutationReceipt(extractMutationReceipt(res), [
+        "entities",
+        "overview",
+        "graph",
+        "staging",
+      ]).catch(() => undefined);
+      await this.listImportBatches().catch(() => ({ batches: [] }));
+      await this.refreshSyncConflictEntityIds().catch(() => ({ entity_ids: [] }));
+      return res;
+    });
+  }
+
+  async listImportBatches(): Promise<ListImportBatchesResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      vaultStore.importBatches = [];
+      return { batches: [] };
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ListImportBatchesResponse>("vault_import_list_batches");
+    if (epoch !== sessionEpoch) return { batches: [] };
+    vaultStore.importBatches = res.batches ?? [];
+    return res;
+  }
+
+  async rollbackImportBatch(
+    request: ImportRollbackBatchRequest,
+  ): Promise<ImportRollbackBatchResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<ImportRollbackBatchResponse>("vault_import_rollback_batch", {
+        request,
+      });
+      if (epoch !== sessionEpoch) return res;
+      await applyMutationReceipt(extractMutationReceipt(res), [
+        "entities",
+        "overview",
+        "graph",
+        "staging",
+      ]).catch(() => undefined);
+      await this.listImportBatches().catch(() => ({ batches: [] }));
+      await this.refreshSyncConflictEntityIds().catch(() => ({ entity_ids: [] }));
+      return res;
+    });
+  }
+
+  async exportFailedImportCsv(
+    request: ExportFailedImportCsvRequest,
+  ): Promise<ExportFailedImportCsvResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return invokeCommand<ExportFailedImportCsvResponse>("vault_import_export_failed_csv", {
+      request,
+    });
+  }
+
+  async writeImportTemplate(
+    request: WriteImportTemplateRequest,
+  ): Promise<WriteImportTemplateResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return invokeCommand<WriteImportTemplateResponse>("vault_import_write_template", { request });
+  }
+
+  /* ---- Phase 3B · 零外连本地文件夹增量同步（7 条） ---- */
+
+  async getSyncConfig(): Promise<SyncConfigDto | null> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      const epoch = sessionEpoch;
+      const preview: SyncConfigDto = {
+        enabled: false,
+        device_id: "preview-device",
+        device_name: "Preview Device",
+        device_public_key_b64: "preview",
+        exclude_mail_messages: true,
+        last_export_seq: 0,
+      };
+      if (epoch !== sessionEpoch) return null;
+      vaultStore.syncConfig = preview;
+      return preview;
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SyncConfigDto>("vault_sync_get_config");
+    if (epoch !== sessionEpoch) return null;
+    vaultStore.syncConfig = res;
+    return res;
+  }
+
+  async updateSyncConfig(request: UpdateSyncConfigRequest): Promise<SyncConfigDto> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SyncConfigDto>("vault_sync_update_config", { request });
+    if (epoch !== sessionEpoch) return res;
+    vaultStore.syncConfig = res;
+    return res;
+  }
+
+  async listSyncPeers(): Promise<ListSyncPeersResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      vaultStore.syncPeers = [];
+      return { peers: [] };
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<ListSyncPeersResponse>("vault_sync_list_peers");
+    if (epoch !== sessionEpoch) return { peers: [] };
+    vaultStore.syncPeers = res.peers ?? [];
+    return res;
+  }
+
+  async trustSyncPeer(request: TrustSyncPeerRequest): Promise<SyncPeerDto> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SyncPeerDto>("vault_sync_trust_peer", { request });
+    if (epoch !== sessionEpoch) return res;
+    await this.listSyncPeers().catch(() => ({ peers: [] }));
+    return res;
+  }
+
+  async exportSyncDelta(): Promise<SyncDeltaExportResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<SyncDeltaExportResponse>("vault_sync_export_delta");
+      if (epoch !== sessionEpoch) return res;
+      await this.getSyncConfig().catch(() => null);
+      return res;
+    });
+  }
+
+  async scanAndApplySync(): Promise<SyncScanApplyResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      throw previewRejected();
+    }
+    return withLoading(async () => {
+      const epoch = sessionEpoch;
+      const res = await invokeCommand<SyncScanApplyResponse>("vault_sync_scan_and_apply");
+      if (epoch !== sessionEpoch) return res;
+      await applyMutationReceipt(extractMutationReceipt(res), [
+        "staging",
+        "entities",
+        "overview",
+        "graph",
+      ]).catch(() => undefined);
+      await Promise.allSettled([
+        this.refreshSyncConflictEntityIds(),
+        this.listSyncPeers(),
+        this.getSyncConfig(),
+        listStagingProposals({ status: "pending", page: { limit: 50 } }),
+      ]);
+      return res;
+    });
+  }
+
+  async refreshSyncConflictEntityIds(): Promise<SyncConflictEntityIdsResponse> {
+    if (!hasTauriRuntime()) {
+      notePreviewEmpty();
+      vaultStore.syncConflictEntityIds = [];
+      return { entity_ids: [] };
+    }
+    const epoch = sessionEpoch;
+    const res = await invokeCommand<SyncConflictEntityIdsResponse>(
+      "vault_sync_list_conflict_entity_ids",
+    );
+    if (epoch !== sessionEpoch) return { entity_ids: [] };
+    vaultStore.syncConflictEntityIds = res.entity_ids ?? [];
+    return res;
   }
 
   async getSecurityPrefs(): Promise<SecurityPrefs | null> {
@@ -1936,6 +2229,7 @@ export async function resolveStagingProposal(
       await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(
         () => undefined,
       );
+      await vaultStore.refreshSyncConflictEntityIds().catch(() => null);
     }
     return res;
   });
@@ -2269,10 +2563,14 @@ export async function bootstrap(): Promise<void> {
     vaultStore.stagingProposals = [];
     vaultStore.stagingTotal = 0;
     vaultStore.stagingNextCursor = null;
+    vaultStore.importBatches = [];
+    vaultStore.syncPeers = [];
+    vaultStore.syncConflictEntityIds = [];
     syncPending(0);
     setSecurityStatus(null);
     void vaultStore.getEnvelopeInfo().catch(() => null);
     void vaultStore.listSnapshots().catch(() => null);
+    void vaultStore.getSyncConfig().catch(() => null);
     return;
   }
   const epoch = sessionEpoch;
@@ -2302,6 +2600,7 @@ export async function bootstrap(): Promise<void> {
     syncPending(vaultStore.stagingTotal);
     void vaultStore.getEnvelopeInfo().catch(() => null);
     void vaultStore.listSnapshots().catch(() => null);
+    void vaultStore.refreshSyncConflictEntityIds().catch(() => null);
   } catch (raw) {
     // 锁屏/重置后到达的陈旧失败不写回错误态，也不向调用方抛出旧会话异常。
     if (epoch !== sessionEpoch) return;
@@ -2370,6 +2669,10 @@ function doResetStore(): void {
   vaultStore.snapshotsMaxRetained = 30;
   vaultStore.lastGcResult = null;
   vaultStore.rotationChallenge = null;
+  vaultStore.importBatches = [];
+  vaultStore.syncConfig = null;
+  vaultStore.syncPeers = [];
+  vaultStore.syncConflictEntityIds = [];
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
@@ -2377,6 +2680,7 @@ function doResetStore(): void {
   resetNavigationStore();
   clearConsoleStreamStore();
   appState.settingsOpen = false;
+  appState.importWizardOpen = false;
   appState.paletteOpen = false;
   appState.keymapOpen = false;
   appState.focusVaultId = null;
@@ -2483,6 +2787,96 @@ export async function exportOfflineCapsule(
   request: ExportOfflineCapsuleRequest,
 ): Promise<ExportOfflineCapsuleResponse> {
   return vaultStore.exportOfflineCapsule(request);
+}
+
+/* --------------------------- Phase 3B · 原生对话框 / 导入向导 / 增量同步 --------------------------- */
+
+export async function pickFile(request: PickFileRequest = {}): Promise<PickPathResponse> {
+  return vaultStore.pickFile(request);
+}
+
+export async function saveFile(request: SaveFileRequest = {}): Promise<PickPathResponse> {
+  return vaultStore.saveFile(request);
+}
+
+export async function pickFolder(request: PickFolderRequest = {}): Promise<PickPathResponse> {
+  return vaultStore.pickFolder(request);
+}
+
+export async function revealInFolder(
+  request: RevealInFolderRequest,
+): Promise<RevealInFolderResponse> {
+  return vaultStore.revealInFolder(request);
+}
+
+export async function importProbeFile(
+  request: ImportProbeRequest,
+): Promise<ImportProbeResponse> {
+  return vaultStore.importProbeFile(request);
+}
+
+export async function importPreview(
+  request: ImportPreviewRequest,
+): Promise<ImportPreviewResponse> {
+  return vaultStore.importPreview(request);
+}
+
+export async function importCommit(
+  request: ImportCommitRequest,
+): Promise<ImportCommitResponse> {
+  return vaultStore.importCommit(request);
+}
+
+export async function listImportBatches(): Promise<ListImportBatchesResponse> {
+  return vaultStore.listImportBatches();
+}
+
+export async function rollbackImportBatch(
+  request: ImportRollbackBatchRequest,
+): Promise<ImportRollbackBatchResponse> {
+  return vaultStore.rollbackImportBatch(request);
+}
+
+export async function exportFailedImportCsv(
+  request: ExportFailedImportCsvRequest,
+): Promise<ExportFailedImportCsvResponse> {
+  return vaultStore.exportFailedImportCsv(request);
+}
+
+export async function writeImportTemplate(
+  request: WriteImportTemplateRequest,
+): Promise<WriteImportTemplateResponse> {
+  return vaultStore.writeImportTemplate(request);
+}
+
+export async function getSyncConfig(): Promise<SyncConfigDto | null> {
+  return vaultStore.getSyncConfig();
+}
+
+export async function updateSyncConfig(
+  request: UpdateSyncConfigRequest,
+): Promise<SyncConfigDto> {
+  return vaultStore.updateSyncConfig(request);
+}
+
+export async function listSyncPeers(): Promise<ListSyncPeersResponse> {
+  return vaultStore.listSyncPeers();
+}
+
+export async function trustSyncPeer(request: TrustSyncPeerRequest): Promise<SyncPeerDto> {
+  return vaultStore.trustSyncPeer(request);
+}
+
+export async function exportSyncDelta(): Promise<SyncDeltaExportResponse> {
+  return vaultStore.exportSyncDelta();
+}
+
+export async function scanAndApplySync(): Promise<SyncScanApplyResponse> {
+  return vaultStore.scanAndApplySync();
+}
+
+export async function refreshSyncConflictEntityIds(): Promise<SyncConflictEntityIdsResponse> {
+  return vaultStore.refreshSyncConflictEntityIds();
 }
 
 export async function getSecurityPrefs(): Promise<SecurityPrefs | null> {

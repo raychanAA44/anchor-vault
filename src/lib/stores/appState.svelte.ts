@@ -45,6 +45,7 @@ const appState = $state({
 
   // ---- S6 浮层 / 状态预览 ----
   settingsOpen: false,
+  importWizardOpen: false,
   keymapOpen: false,
   paletteOpen: false,
   coldStartOpen: false,
@@ -107,6 +108,7 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
     appState.locked = s.locked;
     if (s.locked) {
       appState.settingsOpen = false;
+      appState.importWizardOpen = false;
       appState.paletteOpen = false;
       appState.keymapOpen = false;
       appState.focusVaultId = null;
