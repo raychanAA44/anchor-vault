@@ -1,0 +1,703 @@
+//! Phase 3B 导入批次仓储：单事务提交、防误抹回滚与批次查询。
+//!
+//! 约束：
+//! * `import_batches.pre_images_json` 内所有 `blob_id` / `cold_blob_id` 必须是
+//!   64 位小写 hex 字符串；可选字段使用 `skip_serializing_if`，绝不写 `null`；
+//! * 回滚只恢复导入前的完整实体快照，导入后被手工修改的实体一律跳过；
+//! * 新建实体被批次外实体引用时拒绝删除（`skipped_has_dependents`）。
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+
+use crate::core::entities::{ChangeSource, Entity, EntityAttributes, Group, SecretRef};
+use crate::ipc::ImportRowFailure;
+use crate::core::storage::cold::ColdStore;
+use crate::core::storage::sqlcipher::SqlCipherDb;
+use crate::password_pattern::HMAC_VERSION;
+
+use super::entities::insert_password_fingerprint_ignore;
+use super::helpers::{
+    begin, commit, history_for_entity_update, insert_history_row, load_entity_by_id,
+    next_mutation_revision_in_conn, replace_entity_groups, upsert_entity_row,
+};
+use super::{RepoError, RepoResult};
+
+const BATCH_STATUS_COMMITTED: &str = "committed";
+const BATCH_STATUS_ROLLED_BACK: &str = "rolled_back";
+const BATCH_STATUS_PARTIAL: &str = "partial_rollback";
+
+#[derive(Debug, Clone)]
+pub struct ImportEntityUpdate {
+    pub old: Entity,
+    pub new: Entity,
+    pub old_group_ids: Vec<String>,
+    pub old_password_hmac: Option<String>,
+    pub old_password_blob_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportBatchWritePlan {
+    pub batch_id: String,
+    pub source_format: String,
+    pub now_ms: i64,
+    pub undo_deadline_ms: i64,
+    pub summary_json: String,
+    pub groups: Vec<Group>,
+    pub created_entities: Vec<Entity>,
+    pub updated_entities: Vec<ImportEntityUpdate>,
+    pub created_edges: Vec<crate::core::entities::Edge>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitBatchOutcome {
+    pub undo_deadline_ms: i64,
+    pub revision: u64,
+    pub created_count: u64,
+    pub updated_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportBatchRecord {
+    pub id: String,
+    pub source_format: String,
+    pub status: String,
+    pub created_at: i64,
+    pub summary_json: String,
+    pub pre_images_json: String,
+    pub post_versions_json: String,
+    pub rolled_back_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RollbackBatchOutcome {
+    pub status: String,
+    pub reverted_created: u64,
+    pub reverted_updated: u64,
+    pub skipped_modified_after_import: u64,
+    pub skipped_has_dependents: u64,
+    pub already_rolled_back: bool,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PreImages {
+    #[serde(default)]
+    updated: Vec<PreImageUpdate>,
+    #[serde(default)]
+    created_entities: Vec<PreImageCreatedEntity>,
+    #[serde(default)]
+    created_edges: Vec<String>,
+    #[serde(default)]
+    created_groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreImageUpdate {
+    entity_id: String,
+    entity: Entity,
+    group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_password_hmac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_password_blob_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreImageCreatedEntity {
+    entity_id: String,
+    entity_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct BatchSummary {
+    #[serde(default)]
+    created_count: u64,
+    #[serde(default)]
+    updated_count: u64,
+    #[serde(default)]
+    skipped_count: u64,
+    #[serde(default)]
+    failed_count: u64,
+    #[serde(default)]
+    failed_rows: Vec<ImportRowFailure>,
+}
+
+pub fn commit_import_batch(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    pwd_key: &crate::core::crypto::PwdHmacKey,
+    plan: &ImportBatchWritePlan,
+) -> RepoResult<CommitBatchOutcome> {
+    let tx = begin(db)?;
+
+    for group in &plan.groups {
+        tx.execute(
+            "INSERT OR IGNORE INTO groups \
+             (id, name, cross_group_isolation, sort_order, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            rusqlite::params![
+                group.id,
+                group.name,
+                if group.cross_group_isolation { 1 } else { 0 },
+                group.sort_order.unwrap_or(0).min(i64::MAX as u64) as i64,
+                group.created_at,
+                group.updated_at,
+            ],
+        )
+        .map_err(|err| RepoError::Db(crate::core::storage::sqlcipher::DbError::Exec(err.to_string())))?;
+    }
+
+    // 先落新建实体（地址/身份/卡/账号），再更新既有实体：
+    // 既有卡的新账单地址可能来自本批次新建地址，必须已存在才能通过 SSOT 校验。
+    for entity in &plan.created_entities {
+        super::helpers::validate_entity_attributes(cold, &entity.attributes)?;
+        super::helpers::validate_card_billing(&tx, &entity.attributes)?;
+        upsert_entity_row(&tx, entity)?;
+        replace_entity_groups(&tx, &entity.id, &entity.group_ids)?;
+        record_password_fingerprints(&tx, cold, entity, pwd_key)?;
+    }
+
+    for update in &plan.updated_entities {
+        if load_entity_by_id(&tx, &update.new.id)?.is_none() {
+            return Err(RepoError::NotFound(format!(
+                "待更新实体不存在: {}",
+                update.new.id
+            )));
+        }
+        super::helpers::validate_entity_attributes(cold, &update.new.attributes)?;
+        super::helpers::validate_card_billing(&tx, &update.new.attributes)?;
+        let mut history = history_for_entity_update(
+            &update.old,
+            &update.new,
+            cold,
+            ChangeSource::BulkImport,
+            Some("批量导入".to_string()),
+            plan.now_ms,
+        )?;
+        for entry in &mut history {
+            entry.actor = crate::core::entities::Actor::Import;
+            entry.batch_id = Some(plan.batch_id.clone());
+            insert_history_row(&tx, entry)?;
+        }
+        upsert_entity_row(&tx, &update.new)?;
+        replace_entity_groups(&tx, &update.new.id, &update.new.group_ids)?;
+        record_password_fingerprints(&tx, cold, &update.new, pwd_key)?;
+    }
+
+    for edge in &plan.created_edges {
+        tx.execute(
+            "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, group_id, \
+             first_seen_at, last_seen_at, metadata_json, risk_json, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            rusqlite::params![
+                edge.id,
+                edge.from_entity_id,
+                edge.to_entity_id,
+                super::helpers::enum_key(&edge.relation)?,
+                edge.group_id,
+                edge.first_seen_at,
+                edge.last_seen_at,
+                edge.metadata
+                    .as_ref()
+                    .map(super::helpers::to_json)
+                    .transpose()?
+                    .unwrap_or_else(|| "{}".to_string()),
+                super::helpers::to_json(&edge.risk_propagation)?,
+                edge.created_at,
+            ],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+    }
+
+    let mut pre_images = PreImages::default();
+    for update in &plan.updated_entities {
+        pre_images.updated.push(PreImageUpdate {
+            entity_id: update.old.id.clone(),
+            entity: update.old.clone(),
+            group_ids: update.old_group_ids.clone(),
+            old_password_hmac: update.old_password_hmac.as_deref().map(encode_hmac),
+            old_password_blob_id: update.old_password_blob_id.clone(),
+        });
+    }
+    for entity in &plan.created_entities {
+        let entity_type = serde_json::to_value(&entity.entity_type)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "identity".to_string());
+        pre_images.created_entities.push(PreImageCreatedEntity {
+            entity_id: entity.id.clone(),
+            entity_type,
+        });
+    }
+    pre_images.created_edges = plan
+        .created_edges
+        .iter()
+        .map(|edge| edge.id.clone())
+        .collect();
+    pre_images.created_groups = plan.groups.iter().map(|group| group.id.clone()).collect();
+
+    let mut post_versions = BTreeMap::<String, i64>::new();
+    for entity in plan
+        .created_entities
+        .iter()
+        .chain(plan.updated_entities.iter().map(|update| &update.new))
+    {
+        let version: i64 = tx
+            .query_row(
+                "SELECT version FROM entities WHERE id = ?1;",
+                rusqlite::params![entity.id],
+                |row| row.get(0),
+            )
+            .map_err(|err| {
+                crate::core::storage::sqlcipher::DbError::Query(err.to_string())
+            })?;
+        post_versions.insert(entity.id.clone(), version);
+    }
+
+    let pre_images_json = serde_json::to_string(&pre_images)
+        .map_err(|err| RepoError::Storage(format!("序列化导入前快照失败: {err}")))?;
+    let post_versions_json = serde_json::to_string(&post_versions)
+        .map_err(|err| RepoError::Storage(format!("序列化导入后版本失败: {err}")))?;
+    tx.execute(
+        "INSERT INTO import_batches \
+         (id, source_format, created_at, status, summary_json, pre_images_json, post_versions_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        rusqlite::params![
+            plan.batch_id,
+            plan.source_format,
+            plan.now_ms,
+            BATCH_STATUS_COMMITTED,
+            plan.summary_json,
+            pre_images_json,
+            post_versions_json,
+        ],
+    )
+    .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+
+    let revision = next_mutation_revision_in_conn(&tx)?;
+    commit(tx)?;
+    Ok(CommitBatchOutcome {
+        undo_deadline_ms: plan.undo_deadline_ms,
+        revision,
+        created_count: plan.created_entities.len() as u64,
+        updated_count: plan.updated_entities.len() as u64,
+    })
+}
+
+fn record_password_fingerprints(
+    conn: &rusqlite::Connection,
+    cold: &ColdStore,
+    entity: &Entity,
+    pwd_key: &crate::core::crypto::PwdHmacKey,
+) -> RepoResult<()> {
+    let mut refs: Vec<&SecretRef> = Vec::new();
+    match &entity.attributes {
+        EntityAttributes::PlatformAccount(account) => {
+            if let Some(reference) = &account.password_ref {
+                if reference.kind == crate::core::entities::SecretKind::Password {
+                    refs.push(reference);
+                }
+            }
+        }
+        EntityAttributes::CloudAccount(cloud) => {
+            if let Some(reference) = &cloud.root_credential_ref {
+                if reference.kind == crate::core::entities::SecretKind::Password {
+                    refs.push(reference);
+                }
+            }
+        }
+        _ => {}
+    }
+    for reference in refs {
+        let bytes = zeroize::Zeroizing::new(
+            cold.get(&reference.cold_blob_id)
+                .map_err(|err| RepoError::Storage(format!("读取密码冷块失败: {err}")))?,
+        );
+        let hmac = crate::core::crypto::hmac_sha256_hex(pwd_key.as_bytes(), bytes.as_slice());
+        insert_password_fingerprint_ignore(
+            conn,
+            &entity.id,
+            "entity_current",
+            &reference.cold_blob_id,
+            &hmac,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn load_import_batch(
+    db: &SqlCipherDb,
+    batch_id: &str,
+) -> RepoResult<Option<ImportBatchRecord>> {
+    db.conn()
+        .query_row(
+            "SELECT id, source_format, status, created_at, summary_json, pre_images_json, \
+             post_versions_json, rolled_back_at FROM import_batches WHERE id = ?1;",
+            rusqlite::params![batch_id],
+            map_batch,
+        )
+        .optional()
+        .map_err(|err| RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(err.to_string())))
+}
+
+pub fn list_import_batches(db: &SqlCipherDb) -> RepoResult<Vec<ImportBatchRecord>> {
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT id, source_format, status, created_at, summary_json, pre_images_json, \
+             post_versions_json, rolled_back_at FROM import_batches \
+             ORDER BY created_at DESC, id DESC;",
+        )
+        .map_err(|err| RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(err.to_string())))?;
+    let rows = stmt
+        .query_map([], map_batch)
+        .map_err(|err| RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(err.to_string())))?;
+    let mut batches = Vec::new();
+    for row in rows {
+        batches.push(row.map_err(|err| {
+            RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(err.to_string()))
+        })?);
+    }
+    Ok(batches)
+}
+
+fn map_batch(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImportBatchRecord> {
+    Ok(ImportBatchRecord {
+        id: row.get(0)?,
+        source_format: row.get(1)?,
+        status: row.get(2)?,
+        created_at: row.get(3)?,
+        summary_json: row.get(4)?,
+        pre_images_json: row.get(5)?,
+        post_versions_json: row.get(6)?,
+        rolled_back_at: row.get(7)?,
+    })
+}
+
+fn batch_summary(batch: &ImportBatchRecord) -> BatchSummary {
+    serde_json::from_str(&batch.summary_json).unwrap_or_default()
+}
+
+pub fn batch_failed_rows(batch: &ImportBatchRecord) -> Vec<ImportRowFailure> {
+    batch_summary(batch).failed_rows
+}
+
+pub fn batch_counts(batch: &ImportBatchRecord) -> (u64, u64, u64, u64) {
+    let summary = batch_summary(batch);
+    (
+        summary.created_count,
+        summary.updated_count,
+        summary.skipped_count,
+        summary.failed_count,
+    )
+}
+
+pub fn rollback_import_batch(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    batch_id: &str,
+    now_ms: i64,
+) -> RepoResult<RollbackBatchOutcome> {
+    let batch = load_import_batch(db, batch_id)?
+        .ok_or_else(|| RepoError::NotFound(format!("导入批次不存在: {batch_id}")))?;
+    if batch.status == BATCH_STATUS_ROLLED_BACK {
+        return Ok(RollbackBatchOutcome {
+            status: BATCH_STATUS_ROLLED_BACK.to_string(),
+            already_rolled_back: true,
+            ..RollbackBatchOutcome::default()
+        });
+    }
+
+    let pre_images: PreImages = serde_json::from_str(&batch.pre_images_json)
+        .map_err(|err| RepoError::Storage(format!("导入前快照损坏: {err}")))?;
+    let post_versions: BTreeMap<String, i64> = serde_json::from_str(&batch.post_versions_json)
+        .map_err(|err| RepoError::Storage(format!("导入后版本快照损坏: {err}")))?;
+    let created_edge_ids = pre_images
+        .created_edges
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    let tx = begin(db)?;
+
+    // 1) 先清理本批次新建的边，避免后续删除实体触发外键级联误伤。
+    for edge_id in &created_edge_ids {
+        tx.execute(
+            "DELETE FROM edges WHERE id = ?1;",
+            rusqlite::params![edge_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+    }
+
+    let mut outcome = RollbackBatchOutcome {
+        status: BATCH_STATUS_ROLLED_BACK.to_string(),
+        ..RollbackBatchOutcome::default()
+    };
+
+    // 2) 恢复被更新的实体：仅当当前版本仍等于导入提交版本。
+    for update in &pre_images.updated {
+        let current = load_entity_by_id(&tx, &update.entity_id)?;
+        let Some(current) = current else {
+            outcome.skipped_modified_after_import += 1;
+            continue;
+        };
+        let current_version: i64 = tx
+            .query_row(
+                "SELECT version FROM entities WHERE id = ?1;",
+                rusqlite::params![update.entity_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        let expected = post_versions.get(&update.entity_id).copied();
+        if expected != Some(current_version) {
+            outcome.skipped_modified_after_import += 1;
+            continue;
+        }
+
+        let mut history = history_for_entity_update(
+            &current,
+            &update.entity,
+            cold,
+            ChangeSource::FieldRestore,
+            Some("导入批次回滚".to_string()),
+            now_ms,
+        )?;
+        for entry in &mut history {
+            entry.actor = crate::core::entities::Actor::Import;
+            entry.batch_id = Some(batch_id.to_string());
+            insert_history_row(&tx, entry)?;
+        }
+        upsert_entity_row(&tx, &update.entity)?;
+        replace_entity_groups(&tx, &update.entity_id, &update.group_ids)?;
+
+        tx.execute(
+            "DELETE FROM password_fingerprints WHERE entity_id = ?1 AND source_kind = 'entity_current';",
+            rusqlite::params![update.entity_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        if let (Some(hmac), Some(blob_id)) =
+            (decode_hmac(update.old_password_hmac.as_deref()), update.old_password_blob_id.as_deref())
+        {
+            insert_password_fingerprint_ignore(
+                &tx,
+                &update.entity_id,
+                "entity_current",
+                blob_id,
+                &hmac,
+            )?;
+        }
+        outcome.reverted_updated += 1;
+    }
+
+    // 3) 删除本批次新建实体：版本变动或存在批次外依赖时跳过。
+    for created in &pre_images.created_entities {
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM entities WHERE id = ?1;",
+                rusqlite::params![created.entity_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        let Some(current_version) = current_version else {
+            // 已被用户手工删除，视为已还原。
+            outcome.reverted_created += 1;
+            continue;
+        };
+        let expected = post_versions.get(&created.entity_id).copied();
+        if expected != Some(current_version) {
+            outcome.skipped_modified_after_import += 1;
+            continue;
+        }
+        if has_external_dependents(&tx, &created.entity_id, &created_edge_ids)? {
+            outcome.skipped_has_dependents += 1;
+            continue;
+        }
+
+        tx.execute(
+            "DELETE FROM field_history WHERE entity_id = ?1;",
+            rusqlite::params![created.entity_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        tx.execute(
+            "DELETE FROM password_fingerprints WHERE entity_id = ?1;",
+            rusqlite::params![created.entity_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        tx.execute(
+            "DELETE FROM entity_groups WHERE entity_id = ?1;",
+            rusqlite::params![created.entity_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        tx.execute(
+            "DELETE FROM entities WHERE id = ?1;",
+            rusqlite::params![created.entity_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        outcome.reverted_created += 1;
+    }
+
+    // 4) 清理本批次新建且已无引用的分组。
+    for group_id in &pre_images.created_groups {
+        let entity_refs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM entity_groups WHERE group_id = ?1;",
+                rusqlite::params![group_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        let edge_refs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE group_id = ?1;",
+                rusqlite::params![group_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        if entity_refs == 0 && edge_refs == 0 {
+            tx.execute(
+                "DELETE FROM groups WHERE id = ?1;",
+                rusqlite::params![group_id],
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        }
+    }
+
+    if outcome.skipped_modified_after_import > 0 || outcome.skipped_has_dependents > 0 {
+        outcome.status = BATCH_STATUS_PARTIAL.to_string();
+    }
+    tx.execute(
+        "UPDATE import_batches SET status = ?1, rolled_back_at = ?2 WHERE id = ?3;",
+        rusqlite::params![outcome.status, now_ms, batch_id],
+    )
+    .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+
+    outcome.revision = next_mutation_revision_in_conn(&tx)?;
+    commit(tx)?;
+    Ok(outcome)
+}
+
+fn has_external_dependents(
+    conn: &rusqlite::Connection,
+    entity_id: &str,
+    created_edges: &BTreeSet<String>,
+) -> RepoResult<bool> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM edges WHERE from_entity_id = ?1 OR to_entity_id = ?1;")
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params![entity_id], |row| row.get::<_, String>(0))
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+    for row in rows {
+        let edge_id = row.map_err(|err| {
+            crate::core::storage::sqlcipher::DbError::Query(err.to_string())
+        })?;
+        if !created_edges.contains(&edge_id) {
+            return Ok(true);
+        }
+    }
+    // 邮件 / 使用审计 / 申诉 / 邮箱通道均属于不可静默丢弃的外部数据。
+    for (table, column) in [
+        ("mail_messages", "mailbox_entity_id"),
+        ("mail_channels", "mailbox_entity_id"),
+        ("usage_events", "target_entity_id"),
+        ("appeal_logs", "platform_entity_id"),
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+                rusqlite::params![table],
+                |row| row.get(0),
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        if exists == 0 {
+            continue;
+        }
+        let refs: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1;"),
+                rusqlite::params![entity_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+        if refs > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn encode_hmac(hmac: &str) -> String {
+    format!("{HMAC_VERSION}:{hmac}")
+}
+
+fn decode_hmac(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    if let Some((version, hmac)) = value.split_once(':') {
+        if version == HMAC_VERSION && hmac.len() == 64 {
+            return Some(hmac.to_string());
+        }
+    }
+    (value.len() == 64).then(|| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::entities::{IdentityAttributes, RiskStatus, SubjectType};
+    use crate::core::import::test_support::ImportHarness;
+    use crate::ipc::UpsertEntityRequest;
+
+    fn seed_entity(harness: &ImportHarness, display_name: &str) -> Entity {
+        let request = UpsertEntityRequest {
+            id: None,
+            display_name: display_name.to_string(),
+            region_code: None,
+            group_ids: Vec::new(),
+            status: Some(RiskStatus::Normal),
+            tags: Vec::new(),
+            attributes: EntityAttributes::Identity(IdentityAttributes {
+                chinese_name: None,
+                first_name: Some(display_name.to_string()),
+                last_name: None,
+                subject_type: SubjectType::NaturalPerson,
+                date_of_birth: None,
+                incorporation_date: None,
+                nationality: None,
+                primary_address_id: None,
+                documents: Vec::new(),
+                notes: None,
+            }),
+            change_source: None,
+            note: None,
+        };
+        crate::core::storage::sqlcipher::repo::upsert_entity(
+            &harness.db,
+            &harness.cold,
+            &request,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pre_images_never_serialize_null_blob_fields() {
+        let harness = ImportHarness::new("preimage-null");
+        let old = seed_entity(&harness, "Old");
+        let pre = PreImageUpdate {
+            entity_id: old.id.clone(),
+            entity: old,
+            group_ids: Vec::new(),
+            old_password_hmac: None,
+            old_password_blob_id: None,
+        };
+        let json = serde_json::to_string(&PreImages {
+            updated: vec![pre],
+            ..PreImages::default()
+        })
+        .unwrap();
+        assert!(!json.contains("null"));
+        let reparsed: PreImages = serde_json::from_str(&json).unwrap();
+        assert_eq!(reparsed.updated.len(), 1);
+    }
+}

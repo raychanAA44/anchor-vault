@@ -10,6 +10,7 @@ pub mod clipboard;
 pub mod crypto;
 pub mod entities;
 pub mod fingerprint;
+pub mod import;
 pub mod os_dialog;
 // V0.1 图谱/导入夹具仍保留确定性解析与回归测试；生产启动路径不引用其任何类型。
 // 由于 Cargo.toml 在本工单冻结，`calamine` / `csv` 必须保持生产依赖引用，

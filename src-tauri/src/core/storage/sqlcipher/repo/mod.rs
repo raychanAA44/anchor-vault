@@ -102,6 +102,7 @@ mod drafts_usage;
 mod edges_groups;
 mod entities;
 mod helpers;
+pub mod import_batches;
 mod mail;
 mod shred_whitelist;
 pub mod snapshots;
