@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { appState, showToast, type Page } from "../stores/appState.svelte";
+  import { openImportWizard } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
 
   let { view }: { view: Page } = $props();
@@ -15,7 +16,8 @@
     showToast(t("empty_ov_create"));
   }
   function importBase() {
-    showToast(t("empty_ov_import"));
+    appState.demoEmpty = false;
+    openImportWizard();
   }
   function toRegister() {
     appState.demoEmpty = false;

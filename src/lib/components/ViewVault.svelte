@@ -37,6 +37,8 @@
     openTarget,
     openDrawer,
     closeDrawer,
+    openImportWizard,
+    focusSyncConflict,
   } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
   import type {
@@ -111,6 +113,7 @@
   let lastCloudDetailId: string | null = null;
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const syncConflictSet = $derived(new Set(vaultStore.syncConflictEntityIds));
   const groups = $derived(vaultStore.groups);
   const entities: EntitySummary[] = $derived(vaultStore.entities);
   const archived: EntitySummary[] = $derived(vaultStore.archivedEntities);
@@ -768,6 +771,7 @@
     {#if selectedCat === "All"}
       <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 x 地区星阵热图" : "Service x Region matrix"}>{appState.lang === "zh" ? "总览热图" : "Matrix"}</button>
     {/if}
+    <button class="cp" class:on={navigationStore.activeDrawer === "import_wizard"} onclick={() => openImportWizard()} title={appState.lang === "zh" ? "打开导入向导" : "Open import wizard"}>{appState.lang === "zh" ? "导入" : "Import"}</button>
     <button class="cp" class:on={workshopOpen} onclick={() => { if (workshopOpen) closeDrawer(true); else openDrawer("ssh_workshop"); }} aria-pressed={workshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</button>
     {#if !isPreview}
       <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
@@ -943,13 +947,18 @@
               <button class="btn btn-xs v-restore-btn" onclick={() => { void (async () => { await restoreEntity({ entity_id: r.id }); showToast(t("restored")); await reload(); })(); }} aria-label={`${t("restore")} ${r.display_name}`}>{t("restore")}</button>
             </div>
           {:else}
-            <button class="v-item" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
-              <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
-              <span>
-                <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
-                <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
-              </span>
-            </button>
+            <div class="v-sync-wrap">
+              <button class="v-item" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
+                <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
+                <span>
+                  <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
+                  <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+                </span>
+              </button>
+              {#if syncConflictSet.has(r.id)}
+                <button class="tag tag-w v-sync-tag" onclick={() => focusSyncConflict(r.id)} title={appState.lang === "zh" ? "查看同步冲突审单" : "Review sync conflict"} aria-label={`${r.display_name} · ${appState.lang === "zh" ? "同步冲突" : "sync conflict"}`}>[同步冲突]</button>
+              {/if}
+            </div>
           {/if}
         {/each}
       {:else}
@@ -961,6 +970,9 @@
                 <span class="f-mono v-tname">{appState.mask ? "••••••" : r.display_name}</span>
                 <span class="f-mono v-tsub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}{selectedCat === "recycle" ? ` · ${rg.age}d/${rg.left}` : ""}</span>
               </button>
+              {#if syncConflictSet.has(r.id)}
+                <button class="tag tag-w v-sync-tag" onclick={() => focusSyncConflict(r.id)} title={appState.lang === "zh" ? "查看同步冲突审单" : "Review sync conflict"} aria-label={`${r.display_name} · ${appState.lang === "zh" ? "同步冲突" : "sync conflict"}`}>[同步冲突]</button>
+              {/if}
               {#if selectedCat === "recycle" && !isPreview}
                 <button class="btn btn-xs v-restore-btn" onclick={() => { void restoreEntity({ entity_id: r.id }); }} aria-label={`${t("restore")} ${r.display_name}`}>{t("restore")}</button>
               {/if}
@@ -987,6 +999,11 @@
        <div class="v-detail-body">
         <div class="v-main-title">{appState.mask ? "••••••" : ent.display_name}</div>
         <div class="v-region-line">{ent.entity_type}{ent.region_code ? ` · ${ent.region_code}` : ""}</div>
+        {#if syncConflictSet.has(ent.id)}
+          <div class="v-sync-line">
+            <button class="tag tag-w v-sync-tag" onclick={() => focusSyncConflict(ent.id)} title={appState.lang === "zh" ? "查看同步冲突审单" : "Review sync conflict"} aria-label={`${ent.display_name} · ${appState.lang === "zh" ? "同步冲突" : "sync conflict"}`}>[同步冲突]</button>
+          </div>
+        {/if}
         <div class="field-table">
         <div class="sh-row">
           <span class="sh-k">ID</span><span class="sh-cell"><b class="f-mono">{ent.id}</b></span>
@@ -1504,6 +1521,15 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
   display: flex; align-items: center; gap: 6px;
 }
 .v-item-sub { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); margin-top: 2px; }
+
+/* P3B-FE-A · 同步冲突角标：兄弟元素包裹容器，严禁按钮嵌套按钮 */
+.v-sync-wrap { display: flex; align-items: center; border-bottom: 1px solid var(--l-1); }
+.v-sync-wrap .v-item { flex: 1; min-width: 0; border-bottom: none; }
+.v-sync-line { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+.v-sync-tag { font-family: var(--font-mono); cursor: pointer; flex-shrink: 0; }
+.v-sync-tag:hover { border-color: var(--gold); color: var(--gold); }
+.v-trow-wrap .v-sync-tag { margin-right: 8px; }
+.v-sync-wrap .v-sync-tag { margin-right: 8px; }
 
 /* ---- 右栏：本体页 ---- */
 .v-col-right { background: var(--bg-1); }
