@@ -30,7 +30,12 @@ pub fn vault_resolve_staging_proposal(
     request: ResolveStagingRequest,
 ) -> Result<ResolveStagingResponse, IpcError> {
     state.with_session(|session| {
-        let response = staging::resolve_staging_proposal(&session.db, &session.cold, &request)?;
+        let response = staging::resolve_staging_proposal_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            Some(&session.pwd_hmac),
+            &request,
+        )?;
         refresh_index(session)?;
         Ok(response)
     })

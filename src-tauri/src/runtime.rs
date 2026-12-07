@@ -3067,6 +3067,82 @@ impl VaultRuntime {
         })
     }
 
+    /// Phase 3B：解锁完成后后台异步静默执行的 24h 冷块 GC。
+    /// 失败仅记录诊断日志并安静退出，绝不阻塞解锁、绝不锁定会话。
+    pub fn spawn_background_cold_gc(app: tauri::AppHandle, expected_epoch: u64) {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            std::thread::yield_now();
+            let Some(runtime) = tauri::Manager::try_state::<VaultRuntime>(&app) else {
+                return;
+            };
+            let now_ms = envelope::now_millis();
+            let _ = runtime.run_silent_background_cold_gc(expected_epoch, now_ms);
+        });
+    }
+
+    pub fn run_silent_background_cold_gc(
+        &self,
+        expected_epoch: u64,
+        now_ms: i64,
+    ) -> Option<RunColdGcResponse> {
+        const GRACE_24H_MS: u64 = 24 * 60 * 60 * 1000;
+        if self.session_epoch() != expected_epoch {
+            return None;
+        }
+        let data_dir = self.data_dir().to_path_buf();
+        let _process_lock = match VaultProcessLock::acquire(&data_dir) {
+            Ok(guard) => guard,
+            Err(EnvelopeError::Busy(_)) => return None,
+            Err(err) => {
+                eprintln!("[anchor-vault] background cold gc skipped (process lock): {err}");
+                return None;
+            }
+        };
+        let secrets = match self.session_key_snapshot() {
+            Ok(secrets) => secrets,
+            Err(_) => return None,
+        };
+        let master_keys = secrets.master_keys();
+        let backup_key = match master_keys.derive_backup_key(&secrets.hkdf_salt) {
+            Ok(key) => key,
+            Err(err) => {
+                eprintln!("[anchor-vault] background cold gc skipped (derive backup key): {err}");
+                return None;
+            }
+        };
+        match self.with_session_epoch_checked(expected_epoch, |session, _| {
+            let stats = session.cold.run_orphan_gc(
+                || {
+                    snapshot::collect_full_cold_root_set_verified(
+                        &session.db,
+                        &session.cold,
+                        &data_dir,
+                        &backup_key,
+                    )
+                },
+                GRACE_24H_MS,
+                now_ms,
+            );
+            if let Some(reason) = &stats.aborted_reason {
+                eprintln!("[anchor-vault] background cold gc aborted: {reason}");
+            }
+            Ok(RunColdGcResponse {
+                scanned_blobs: stats.scanned_blobs,
+                kept_by_root_set: stats.kept_by_root_set,
+                kept_by_grace_24h: stats.kept_by_grace_24h,
+                deleted_blobs: stats.deleted_blobs,
+                aborted_reason: stats.aborted_reason,
+                reclaimed_bytes: stats.reclaimed_bytes,
+            })
+        }) {
+            Ok(result) => Some(result),
+            Err(err) => {
+                eprintln!("[anchor-vault] background cold gc skipped: {}", err.message);
+                None
+            }
+        }
+    }
+
     /// B-B9：规范化导出目标路径（剥离 `\\?\`、大小写归一、解析别名/符号链接），
     /// 硬拒落入金库数据目录内部。
     fn validated_export_path(data_dir: &Path, output: &str) -> Result<PathBuf, IpcError> {
@@ -7051,6 +7127,75 @@ mod p3a_tests {
         runtime.lock();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn silent_background_cold_gc_sweeps_24h_orphans_and_respects_epoch_or_lock() {
+        const DAY: i64 = 86_400_000;
+        let vault = build_test_vault("bg_cold_gc");
+        let TestVault { dir, runtime, .. } = vault;
+        let epoch = runtime.session_epoch();
+
+        let live_blob = put_cold(&runtime, b"live-secret-keep");
+        let attrs = format!(
+            "{{\"kind\":\"email\",\"address\":\"bg@example.com\",\"totp_secret_ref\":{{\"kind\":\"totp_secret\",\"cold_blob_id\":\"{live_blob}\"}}}}"
+        );
+        insert_entity(&runtime, "ent_bg_gc_1", "email", "BG Keep", &attrs);
+        let orphan_old = put_cold(&runtime, b"orphan-24h-old-delete");
+        let orphan_path = runtime
+            .with_session(|session| Ok(session.cold.path_for(&orphan_old)))
+            .unwrap();
+        let live_path = runtime
+            .with_session(|session| Ok(session.cold.path_for(&live_blob)))
+            .unwrap();
+        let mtime = file_mtime_ms(&orphan_path);
+
+        // 错误代次（模拟解锁后立刻锁屏）静默跳过，不删冷块。
+        assert!(runtime
+            .run_silent_background_cold_gc(epoch.wrapping_add(1), mtime + DAY + 120_000)
+            .is_none());
+        assert!(orphan_path.exists());
+
+        // 若另一个跨进程句柄已占用文件锁，则静默跳过，不阻塞。
+        {
+            let lock_file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(dir.join(envelope::VAULT_LOCK_FILE))
+                .unwrap();
+            if lock_file.try_lock().is_ok() {
+                assert!(runtime
+                    .run_silent_background_cold_gc(epoch, mtime + DAY + 120_000)
+                    .is_none());
+                let _ = lock_file.unlock();
+            }
+        }
+        assert!(orphan_path.exists());
+
+        // 24h 宽限期内保留孤立块，绝不误删刚生成的临时块。
+        let kept = runtime
+            .run_silent_background_cold_gc(epoch, mtime + DAY - 60_000)
+            .expect("unlocked within grace period should run");
+        assert_eq!(kept.deleted_blobs, 0);
+        assert!(kept.kept_by_grace_24h >= 1);
+        assert!(orphan_path.exists());
+
+        // 超过 24h 后静默清理孤立冷块，同时保留活实体冷块。
+        let stats = runtime
+            .run_silent_background_cold_gc(epoch, mtime + DAY + 60_000)
+            .expect("unlocked matching epoch should run background gc");
+        assert!(stats.aborted_reason.is_none());
+        assert!(stats.deleted_blobs >= 1);
+        assert!(!orphan_path.exists());
+        assert!(live_path.exists());
+
+        // 锁屏后代次失效，后台 GC 安静跳过且不报错。
+        runtime.lock();
+        assert!(runtime
+            .run_silent_background_cold_gc(epoch, mtime + DAY + 240_000)
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -16,11 +16,12 @@ use rusqlite::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
-use crate::core::crypto;
+use crate::core::crypto::{self, PwdHmacKey};
 use crate::core::entities::{
     Actor, CardAttributes, ChangeSource, ColdBlobRef, Edge, EdgeMetadata, EdgeRelation, Entity,
-    EntityAttributes, EntityType, FieldHistoryEntry, RiskStatus,
+    EntityAttributes, EntityType, FieldHistoryEntry, RiskStatus, SecretKind, SecretRef,
 };
 use crate::core::fingerprint;
 use crate::core::storage::cold::ColdStore;
@@ -30,9 +31,10 @@ use crate::ipc::{
     AllowedMetadataFieldPath, ColdBlobPointerField, CreateStagingProposalRequest, IpcError,
     ListStagingQuery, MetadataPatchValue, MutationDomain, MutationReceipt, Page, PageRequest,
     ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, StagingAction,
-    StagingColdBlobSlot,
-    StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch, StagingFieldPatchOp,
-    StagingPayload, StagingProposal, StagingSelection, StagingStatus,
+    StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
+    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
+    StagingStatus, SyncConflictChoiceMode, SyncConflictDetail, SyncConflictFieldChoice,
+    SyncConflictKind,
 };
 
 const PAGE_MAX: usize = 200;
@@ -1030,9 +1032,16 @@ fn set_json_path(root: &mut Value, path: &str, value: Value) -> Result<(), IpcEr
                 IpcError::validation_failed(format!("字段路径数组下标越界: {path}"))
             })?;
         } else {
-            let object = current.as_object_mut().ok_or_else(|| {
-                IpcError::validation_failed(format!("字段路径不可写: {path}"))
-            })?;
+            let object = if current.is_null() {
+                *current = Value::Object(Map::new());
+                current
+                    .as_object_mut()
+                    .ok_or_else(|| IpcError::validation_failed(format!("字段路径不可写: {path}")))?
+            } else {
+                current
+                    .as_object_mut()
+                    .ok_or_else(|| IpcError::validation_failed(format!("字段路径不可写: {path}")))?
+            };
             current = object
                 .entry((*segment).to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -1510,6 +1519,399 @@ fn preserve_cookie_ttl_summary(old: &EntityAttributes, next: &mut EntityAttribut
     }
 }
 
+fn get_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in json_path(path) {
+        if let Ok(index) = segment.parse::<usize>() {
+            current = current.as_array()?.get(index)?;
+        } else {
+            current = current.as_object()?.get(segment)?;
+        }
+    }
+    Some(current)
+}
+
+fn secret_kind_for_conflict_path(path: &str) -> Option<SecretKind> {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("password_ref") || lower.contains("root_credential_ref") {
+        Some(SecretKind::Password)
+    } else if lower.contains("totp_secret_ref") {
+        Some(SecretKind::TotpSecret)
+    } else if lower.contains("backup_codes_ref") {
+        Some(SecretKind::BackupCodes)
+    } else if lower.contains("pan_ref") || lower.contains("number_ref") {
+        Some(SecretKind::Pan)
+    } else if lower.contains("cvv_ref") {
+        Some(SecretKind::Cvv)
+    } else if lower.contains("private_key_ref") {
+        Some(SecretKind::PrivateKey)
+    } else if lower.contains("session_state_ref") {
+        Some(SecretKind::SessionState)
+    } else if lower.contains("credential_ref") || lower.contains("iam_credential_refs") {
+        Some(SecretKind::OauthToken)
+    } else if lower.contains("security_questions") {
+        Some(SecretKind::SecurityAnswer)
+    } else {
+        None
+    }
+}
+
+fn apply_sync_conflict_manual_value(
+    cold: &ColdStore,
+    merged_value: &mut Value,
+    field: &str,
+    sensitive: bool,
+    manual_value: Option<&str>,
+    now: i64,
+) -> Result<(), IpcError> {
+    if field == "status" {
+        let raw = manual_value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| IpcError::invalid_argument("status 手工裁决不得为空"))?;
+        let parsed: RiskStatus =
+            serde_json::from_value(Value::String(raw.to_ascii_lowercase())).map_err(|_| {
+                IpcError::validation_failed(
+                    "status 手工裁决仅支持 normal / suspicious / compromised / archived",
+                )
+            })?;
+        set_json_path(merged_value, "status", enum_key(&parsed).map(Value::String)?)?;
+        if parsed == RiskStatus::Archived {
+            set_json_path(merged_value, "archived_at", Value::Number(now.into()))?;
+        } else {
+            set_json_path(merged_value, "archived_at", Value::Null)?;
+        }
+        return Ok(());
+    }
+
+    if sensitive || field.ends_with(".cold_blob_id") || field.ends_with(".blob_id") || field.ends_with("_ref")
+    {
+        let secret = Zeroizing::new(
+            manual_value
+                .ok_or_else(|| IpcError::invalid_argument(format!("{field} 手工密料不得为空")))?
+                .to_string(),
+        );
+        if secret.trim().is_empty() {
+            return Err(IpcError::validation_failed(format!(
+                "{field} 手工密料不得为空"
+            )));
+        }
+        let blob = cold
+            .put(secret.as_bytes(), None)
+            .map_err(|err| IpcError::storage(format!("加密写入同步冲突手工密料失败: {err}")))?;
+        if let Some(parent_ref_path) = field.strip_suffix(".cold_blob_id") {
+            let existing_parent = get_json_path(merged_value, parent_ref_path).cloned();
+            match existing_parent {
+                Some(Value::Object(mut map)) => {
+                    map.insert("cold_blob_id".to_string(), Value::String(blob.blob_id));
+                    return set_json_path(merged_value, parent_ref_path, Value::Object(map));
+                }
+                _ => {
+                    let kind = secret_kind_for_conflict_path(parent_ref_path)
+                        .unwrap_or(SecretKind::Password);
+                    let secret_ref = SecretRef {
+                        kind,
+                        cold_blob_id: blob.blob_id,
+                        hint: None,
+                    };
+                    let secret_val = serde_json::to_value(&secret_ref)
+                        .map_err(|err| IpcError::storage(err.to_string()))?;
+                    return set_json_path(merged_value, parent_ref_path, secret_val);
+                }
+            }
+        }
+        if let Some(parent_blob_path) = field.strip_suffix(".blob_id") {
+            let blob_ref = ColdBlobRef {
+                blob_id: blob.blob_id,
+                byte_len: blob.byte_len,
+                mime: None,
+                created_at: now,
+            };
+            let blob_val = serde_json::to_value(&blob_ref)
+                .map_err(|err| IpcError::storage(err.to_string()))?;
+            return set_json_path(merged_value, parent_blob_path, blob_val);
+        }
+        if let Some(kind) = secret_kind_for_conflict_path(field) {
+            let secret_ref = SecretRef {
+                kind,
+                cold_blob_id: blob.blob_id,
+                hint: None,
+            };
+            let secret_val = serde_json::to_value(&secret_ref)
+                .map_err(|err| IpcError::storage(err.to_string()))?;
+            return set_json_path(merged_value, field, secret_val);
+        }
+        let blob_ref = ColdBlobRef {
+            blob_id: blob.blob_id,
+            byte_len: blob.byte_len,
+            mime: None,
+            created_at: now,
+        };
+        let blob_val = serde_json::to_value(&blob_ref)
+            .map_err(|err| IpcError::storage(err.to_string()))?;
+        return set_json_path(merged_value, field, blob_val);
+    }
+
+    let raw_text = manual_value
+        .ok_or_else(|| IpcError::invalid_argument(format!("{field} 手工裁决不得为空")))?;
+    let value = match field {
+        "tags" | "group_ids" => {
+            let arr = raw_text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_string()))
+                .collect();
+            Value::Array(arr)
+        }
+        "region_code" => {
+            let trimmed = raw_text.trim();
+            if trimmed.is_empty() {
+                Value::Null
+            } else {
+                Value::String(trimmed.to_ascii_uppercase())
+            }
+        }
+        _ => match get_json_path(merged_value, field) {
+            Some(Value::Bool(_)) => raw_text
+                .trim()
+                .parse::<bool>()
+                .map(Value::Bool)
+                .map_err(|_| IpcError::validation_failed(format!("{field} 必须是布尔值")))?,
+            Some(Value::Number(_)) => raw_text
+                .trim()
+                .parse::<i64>()
+                .map(|n| Value::Number(n.into()))
+                .map_err(|_| IpcError::validation_failed(format!("{field} 必须是整数")))?,
+            _ => Value::String(raw_text.to_string()),
+        },
+    };
+    set_json_path(merged_value, field, value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sync_conflict_item(
+    conn: &Connection,
+    cold: &ColdStore,
+    pwd_hmac: Option<&PwdHmacKey>,
+    proposal: &StagingProposal,
+    item: &StagingEntityItem,
+    detail: &SyncConflictDetail,
+    choices: &[SyncConflictFieldChoice],
+    now: i64,
+    note: Option<&str>,
+) -> Result<String, IpcError> {
+    let target = item
+        .target_entity_id
+        .as_deref()
+        .or(proposal.target_entity_id.as_deref())
+        .ok_or_else(|| IpcError::invalid_argument("同步冲突提案缺少 target_entity_id"))?;
+    validate_id(target, "target_entity_id")?;
+    let current_ver: i64 = conn
+        .query_row("SELECT version FROM entities WHERE id = ?1;", [target], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?
+        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+    if current_ver != detail.local_version as i64 {
+        return Err(IpcError::conflict(
+            "目标实体已被并发修改，同步冲突提案版本锚点已过期",
+        ));
+    }
+
+    let old_entity = load_entity(conn, target)?
+        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {target}")))?;
+    if old_entity.entity_type != item.entity_type {
+        return Err(IpcError::validation_failed(format!(
+            "既有实体类型 {:?} 与冲突提案类型 {:?} 不一致",
+            old_entity.entity_type, item.entity_type
+        )));
+    }
+
+    let mut choice_map: BTreeMap<&str, &SyncConflictFieldChoice> = BTreeMap::new();
+    for choice in choices {
+        let trimmed = choice.field.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_argument("conflict_resolutions.field 不得为空"));
+        }
+        if choice_map.insert(trimmed, choice).is_some() {
+            return Err(IpcError::invalid_argument(format!(
+                "conflict_resolutions 存在重复字段: {trimmed}"
+            )));
+        }
+        if !detail.field_diffs.iter().any(|diff| diff.field == trimmed) {
+            return Err(IpcError::invalid_argument(format!(
+                "字段 {trimmed} 不在当前同步冲突 Diff 列表中"
+            )));
+        }
+    }
+
+    // 重建提案携带的远端候选实体。
+    let mut remote_entity = if item.action == StagingAction::Archive {
+        Entity {
+            status: RiskStatus::Archived,
+            archived_at: Some(now),
+            updated_at: now,
+            ..old_entity.clone()
+        }
+    } else {
+        Entity {
+            entity_type: item.entity_type.clone(),
+            display_name: item
+                .display_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| old_entity.display_name.clone()),
+            region_code: item
+                .region_code
+                .clone()
+                .or_else(|| old_entity.region_code.clone()),
+            group_ids: if item.group_ids.is_empty() {
+                old_entity.group_ids.clone()
+            } else {
+                item.group_ids.clone()
+            },
+            status: item.status.clone().unwrap_or_else(|| old_entity.status.clone()),
+            tags: if item.tags.is_empty() {
+                old_entity.tags.clone()
+            } else {
+                item.tags.clone()
+            },
+            attributes: item
+                .attributes
+                .clone()
+                .unwrap_or_else(|| old_entity.attributes.clone()),
+            updated_at: now,
+            archived_at: None,
+            ..old_entity.clone()
+        }
+    };
+    preserve_cookie_ttl_summary(&old_entity.attributes, &mut remote_entity.attributes);
+    if item.action != StagingAction::Archive {
+        apply_entity_patches(&mut remote_entity, item)?;
+    }
+
+    let mut entity = if choice_map.is_empty() {
+        remote_entity
+    } else {
+        let old_value = serde_json::to_value(&old_entity)
+            .map_err(|err| IpcError::storage(err.to_string()))?;
+        let remote_value = serde_json::to_value(&remote_entity)
+            .map_err(|err| IpcError::storage(err.to_string()))?;
+        let status_choice = choice_map.get("status").map(|c| c.choice);
+        // 若是 DeleteVsEdit 且用户选择保留本地归档态，基线取 old_value；其余以远端为默认合成起点再按选定字段覆写。
+        let mut merged_value = if detail.conflict_kind == SyncConflictKind::DeleteVsEdit
+            && status_choice == Some(SyncConflictChoiceMode::KeepLocal)
+        {
+            old_value.clone()
+        } else {
+            remote_value.clone()
+        };
+
+        for diff in &detail.field_diffs {
+            let Some(choice) = choice_map.get(diff.field.as_str()) else {
+                continue;
+            };
+            match choice.choice {
+                SyncConflictChoiceMode::KeepLocal => {
+                    if diff.field == "status" {
+                        if let Some(status_val) = old_value.get("status").cloned() {
+                            set_json_path(&mut merged_value, "status", status_val)?;
+                        }
+                        if let Some(archived_val) = old_value.get("archived_at").cloned() {
+                            set_json_path(&mut merged_value, "archived_at", archived_val)?;
+                        } else {
+                            clear_json_path(&mut merged_value, "archived_at");
+                        }
+                    } else {
+                        match get_json_path(&old_value, &diff.field).cloned() {
+                            Some(val) => set_json_path(&mut merged_value, &diff.field, val)?,
+                            None => clear_json_path(&mut merged_value, &diff.field),
+                        }
+                    }
+                }
+                SyncConflictChoiceMode::UseRemote => {
+                    if diff.field == "status" {
+                        if let Some(status_val) = remote_value.get("status").cloned() {
+                            set_json_path(&mut merged_value, "status", status_val)?;
+                        }
+                        if let Some(archived_val) = remote_value.get("archived_at").cloned() {
+                            set_json_path(&mut merged_value, "archived_at", archived_val)?;
+                        } else {
+                            clear_json_path(&mut merged_value, "archived_at");
+                        }
+                    } else {
+                        match get_json_path(&remote_value, &diff.field).cloned() {
+                            Some(val) => set_json_path(&mut merged_value, &diff.field, val)?,
+                            None => clear_json_path(&mut merged_value, &diff.field),
+                        }
+                    }
+                }
+                SyncConflictChoiceMode::ManualValue => {
+                    apply_sync_conflict_manual_value(
+                        cold,
+                        &mut merged_value,
+                        &diff.field,
+                        diff.sensitive,
+                        choice.manual_value.as_deref(),
+                        now,
+                    )?;
+                }
+            }
+        }
+        serde_json::from_value::<Entity>(merged_value).map_err(|err| {
+            IpcError::validation_failed(format!("冲突裁决合成后的实体字段不合法: {err}"))
+        })?
+    };
+
+    fill_address_fingerprint(&mut entity.attributes);
+    validate_card_billing(conn, &entity.attributes)?;
+    if entity.entity_type != entity.attributes.entity_type() {
+        return Err(IpcError::validation_failed(format!(
+            "entity_type {:?} 与 attributes.kind {:?} 不一致",
+            entity.entity_type,
+            entity.attributes.entity_type()
+        )));
+    }
+    normalize_group_ids(conn, &mut entity.group_ids, now)?;
+    normalize_tags(&mut entity.tags);
+    if entity.status == RiskStatus::Archived {
+        entity.archived_at.get_or_insert(now);
+    } else {
+        entity.archived_at = None;
+    }
+    entity.created_at = old_entity.created_at;
+    entity.updated_at = now;
+    if entity.display_name.trim().is_empty() {
+        return Err(IpcError::invalid_argument("display_name 不得为空"));
+    }
+    if entity.display_name.chars().count() > 256 {
+        return Err(IpcError::invalid_argument(
+            "display_name 不得超过 256 个字符",
+        ));
+    }
+    repo::validate_entity_attributes(cold, &entity.attributes).map_err(IpcError::from)?;
+
+    write_entity_row(conn, &entity)?;
+    replace_entity_groups(conn, &entity.id, &entity.group_ids)?;
+    for entry in history_entries(
+        &old_entity,
+        &entity,
+        &proposal.actor,
+        &proposal.id,
+        note.map(str::to_string),
+        now,
+    )? {
+        insert_history_row(conn, &entry)?;
+    }
+    if let Some(pwd) = pwd_hmac {
+        repo::refresh_entity_current_password_fingerprints(conn, cold, &entity, pwd)
+            .map_err(IpcError::from)?;
+    }
+    Ok(entity.id)
+}
+
 fn apply_entity_item(
     conn: &Connection,
     cold: &ColdStore,
@@ -1939,9 +2341,19 @@ fn issue_shred_receipt(
     Ok(true)
 }
 
+#[allow(dead_code)]
 pub fn resolve_staging_proposal(
     db: &SqlCipherDb,
     cold: &ColdStore,
+    request: &ResolveStagingRequest,
+) -> Result<ResolveStagingResponse, IpcError> {
+    resolve_staging_proposal_with_pwd_hmac(db, cold, None, request)
+}
+
+pub fn resolve_staging_proposal_with_pwd_hmac(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    pwd_hmac: Option<&PwdHmacKey>,
     request: &ResolveStagingRequest,
 ) -> Result<ResolveStagingResponse, IpcError> {
     validate_id(&request.proposal_id, "proposal_id")?;
@@ -1960,6 +2372,11 @@ pub fn resolve_staging_proposal(
         .ok_or_else(|| IpcError::not_found(format!("暂存提案不存在: {}", request.proposal_id)))?;
     if proposal.status != StagingStatus::Pending {
         return Err(IpcError::conflict("暂存提案已处理，不能重复审批"));
+    }
+    if proposal.source != StagingSource::SyncConflict && !request.conflict_resolutions.is_empty() {
+        return Err(IpcError::invalid_argument(
+            "仅 source = 'sync_conflict' 的提案可提交 conflict_resolutions",
+        ));
     }
 
     let resolved_by = request
@@ -2048,6 +2465,15 @@ pub fn resolve_staging_proposal(
     let (selected_entities, selected_edges) =
         selected_ids(&proposal, request.selection.as_ref())?;
 
+    let sync_conflict_detail = if proposal.source == StagingSource::SyncConflict {
+        let detail = proposal.diff_summary.sync_conflict.as_ref().ok_or_else(|| {
+            IpcError::validation_failed("sync_conflict 提案缺少 diff_summary.sync_conflict 明细")
+        })?;
+        Some(detail)
+    } else {
+        None
+    };
+
     let mut pre_entity_revisions: BTreeMap<String, String> = BTreeMap::new();
     for item in proposal
         .payload
@@ -2082,6 +2508,14 @@ pub fn resolve_staging_proposal(
             return Err(IpcError::conflict(
                 "实体项缺少版本锚点，拒绝静默覆盖并发修改",
             ));
+        }
+        if let Some(detail) = sync_conflict_detail {
+            let sync_expected = format!("rev_{}", detail.local_version);
+            if current != sync_expected {
+                return Err(IpcError::conflict(
+                    "目标实体已被并发修改，同步冲突提案版本已过期",
+                ));
+            }
         }
         pre_entity_revisions.insert(target.to_string(), current);
     }
@@ -2121,14 +2555,28 @@ pub fn resolve_staging_proposal(
         .iter()
         .filter(|item| selected_entities.contains(&item.item_id))
     {
-        let entity_id = apply_entity_item(
-            &tx,
-            cold,
-            &proposal,
-            item,
-            now,
-            request.note.as_deref(),
-        )?;
+        let entity_id = if let Some(detail) = sync_conflict_detail {
+            apply_sync_conflict_item(
+                &tx,
+                cold,
+                pwd_hmac,
+                &proposal,
+                item,
+                detail,
+                &request.conflict_resolutions,
+                now,
+                request.note.as_deref(),
+            )?
+        } else {
+            apply_entity_item(
+                &tx,
+                cold,
+                &proposal,
+                item,
+                now,
+                request.note.as_deref(),
+            )?
+        };
         if item.action != StagingAction::Archive {
             shred_applied_items.push((item.item_id.clone(), entity_id.clone()));
         }
@@ -3864,5 +4312,508 @@ mod tests {
             .cookie_ttl_summary
             .expect("cookie ttl summary must be preserved");
         assert_eq!(summary.cookie_count, 2);
+    }
+
+    #[test]
+    fn sync_conflict_manual_resolution_supports_keep_local_use_remote_and_manual_secret() {
+        let harness = Harness::new("sync_conflict_field_edit");
+        let pwd_hmac = PwdHmacKey::from_bytes([0x55; 32]);
+        let local_blob = harness.cold.put(b"LocalSecret#1", None).unwrap();
+        let remote_blob = harness.cold.put(b"RemoteSecret#2", None).unwrap();
+
+        let local_attrs = EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+            platform_name: "LocalAcme".to_string(),
+            service_type: ServiceType::Subscriptions,
+            login_url: Some("https://acme.example".to_string()),
+            login_method: None,
+            primary_email_id: None,
+            handle: Some("alice".to_string()),
+            password_ref: Some(SecretRef {
+                kind: SecretKind::Password,
+                cold_blob_id: local_blob.blob_id.clone(),
+                hint: None,
+            }),
+            password_hint: None,
+            totp_secret_ref: None,
+            backup_codes_ref: None,
+            security_questions: Vec::new(),
+            registration_identity_id: None,
+            registration_address_snapshot: None,
+            registration_postal_code: None,
+            registration_ip_snapshot_id: None,
+            registered_at: None,
+            container_id: None,
+            status: Some(PlatformAccountStatus::Active),
+            subscription: None,
+            session_state_ref: None,
+            cookie_ttl_summary: None,
+            notes: Some("local-note".to_string()),
+        });
+        harness
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, \
+                 created_at, updated_at, version) \
+                 VALUES ('ent_sc_1', 'platform_account', 'LocalAcme', 'normal', ?1, 10, 20, 2);",
+                params![serde_json::to_string(&local_attrs).unwrap()],
+            )
+            .unwrap();
+
+        let mut remote_attrs = match local_attrs.clone() {
+            EntityAttributes::PlatformAccount(p) => p,
+            _ => unreachable!(),
+        };
+        remote_attrs.platform_name = "RemoteAcme".to_string();
+        remote_attrs.notes = Some("remote-note".to_string());
+        remote_attrs.password_ref = Some(SecretRef {
+            kind: SecretKind::Password,
+            cold_blob_id: remote_blob.blob_id.clone(),
+            hint: None,
+        });
+        let remote_entity_attrs = EntityAttributes::PlatformAccount(remote_attrs);
+
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::SyncConflict,
+                actor: EntityActor::System,
+                target_entity_id: Some("ent_sc_1".to_string()),
+                expected_target_revision: Some("rev_2".to_string()),
+                action: StagingAction::Update,
+                payload: StagingPayload {
+                    entity_items: vec![StagingEntityItem {
+                        item_id: "item_sc_1".to_string(),
+                        action: StagingAction::Update,
+                        target_entity_id: Some("ent_sc_1".to_string()),
+                        expected_target_revision: Some("rev_2".to_string()),
+                        entity_type: EntityType::PlatformAccount,
+                        display_name: Some("RemoteAcme".to_string()),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: Some(RiskStatus::Normal),
+                        tags: Vec::new(),
+                        attributes: Some(remote_entity_attrs),
+                        field_patches: Vec::new(),
+                        cold_blob_refs: Vec::new(),
+                    }],
+                    edge_items: Vec::new(),
+                    note: None,
+                },
+                diff_summary: Some(StagingDiffSummary {
+                    total_items: 1,
+                    entity_creates: None,
+                    entity_updates: Some(1),
+                    entity_merges: None,
+                    entity_archives: None,
+                    edge_changes: None,
+                    changed_fields: vec![
+                        "display_name".to_string(),
+                        "attributes.notes".to_string(),
+                        "attributes.password_ref.cold_blob_id".to_string(),
+                    ],
+                    cold_blob_pointer_count: Some(1),
+                    summary_text: Some("同步冲突".to_string()),
+                    warnings: Vec::new(),
+                    sync_conflict: Some(crate::ipc::SyncConflictDetail {
+                        entity_id: "ent_sc_1".to_string(),
+                        display_name: "LocalAcme".to_string(),
+                        remote_device_id: "devRemote".to_string(),
+                        remote_device_name: "Remote".to_string(),
+                        remote_updated_at: 30,
+                        base_version: 1,
+                        local_version: 2,
+                        conflict_kind: SyncConflictKind::FieldEdit,
+                        field_diffs: vec![
+                            crate::ipc::SyncConflictFieldDiff {
+                                field: "display_name".to_string(),
+                                local_value: Some("LocalAcme".to_string()),
+                                remote_value: Some("RemoteAcme".to_string()),
+                                sensitive: false,
+                                local_secret_ref: None,
+                                remote_secret_ref: None,
+                                local_cold_blob_ref: None,
+                                remote_cold_blob_ref: None,
+                            },
+                            crate::ipc::SyncConflictFieldDiff {
+                                field: "attributes.notes".to_string(),
+                                local_value: Some("local-note".to_string()),
+                                remote_value: Some("remote-note".to_string()),
+                                sensitive: false,
+                                local_secret_ref: None,
+                                remote_secret_ref: None,
+                                local_cold_blob_ref: None,
+                                remote_cold_blob_ref: None,
+                            },
+                            crate::ipc::SyncConflictFieldDiff {
+                                field: "attributes.password_ref.cold_blob_id".to_string(),
+                                local_value: None,
+                                remote_value: None,
+                                sensitive: true,
+                                local_secret_ref: None,
+                                remote_secret_ref: None,
+                                local_cold_blob_ref: Some(crate::core::entities::ColdBlobRef {
+                                    blob_id: local_blob.blob_id.clone(),
+                                    byte_len: 0,
+                                    mime: None,
+                                    created_at: 0,
+                                }),
+                                remote_cold_blob_ref: Some(crate::core::entities::ColdBlobRef {
+                                    blob_id: remote_blob.blob_id.clone(),
+                                    byte_len: 0,
+                                    mime: None,
+                                    created_at: 0,
+                                }),
+                            },
+                        ],
+                    }),
+                }),
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_staging_proposal_with_pwd_hmac(
+            &harness.db,
+            &harness.cold,
+            Some(&pwd_hmac),
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_2".to_string()),
+                resolved_by: Some("human:resolver".to_string()),
+                note: Some("manual merge".to_string()),
+                conflict_resolutions: vec![
+                    SyncConflictFieldChoice {
+                        field: "display_name".to_string(),
+                        choice: SyncConflictChoiceMode::KeepLocal,
+                        manual_value: None,
+                    },
+                    SyncConflictFieldChoice {
+                        field: "attributes.notes".to_string(),
+                        choice: SyncConflictChoiceMode::UseRemote,
+                        manual_value: None,
+                    },
+                    SyncConflictFieldChoice {
+                        field: "attributes.password_ref.cold_blob_id".to_string(),
+                        choice: SyncConflictChoiceMode::ManualValue,
+                        manual_value: Some("UserChosen!Secret#42".to_string()),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resolved.proposal.status, StagingStatus::Approved);
+        assert_eq!(resolved.applied_entity_ids, vec!["ent_sc_1".to_string()]);
+        let detail = repo::get_entity(&harness.db, "ent_sc_1").unwrap();
+        assert_eq!(detail.entity.display_name, "LocalAcme");
+        assert_eq!(entity_revision(harness.db.conn(), "ent_sc_1").unwrap(), "rev_3");
+        let EntityAttributes::PlatformAccount(attrs) = detail.entity.attributes else {
+            panic!("expected platform account");
+        };
+        assert_eq!(attrs.notes.as_deref(), Some("remote-note"));
+        let new_blob_id = attrs.password_ref.unwrap().cold_blob_id;
+        assert_ne!(new_blob_id, local_blob.blob_id);
+        assert_ne!(new_blob_id, remote_blob.blob_id);
+        assert_eq!(harness.cold.get(&new_blob_id).unwrap(), b"UserChosen!Secret#42");
+
+        // 密码指纹已随新密码刷新，且明文秘钥绝未落盘 SQLite。
+        let stored_hmac: String = harness
+            .db
+            .query_text("SELECT hmac_hex FROM password_fingerprints WHERE entity_id = 'ent_sc_1';")
+            .unwrap();
+        assert_eq!(
+            stored_hmac,
+            crypto::hmac_sha256_hex(pwd_hmac.as_bytes(), b"UserChosen!Secret#42")
+        );
+        let attrs_raw: String = harness
+            .db
+            .query_text("SELECT attributes_json FROM entities WHERE id = 'ent_sc_1';")
+            .unwrap();
+        assert!(!attrs_raw.contains("UserChosen!Secret#42"));
+    }
+
+    #[test]
+    fn sync_conflict_delete_vs_edit_and_stale_version_lock() {
+        let harness = Harness::new("sync_conflict_delete_stale");
+        harness.insert_platform("ent_dve_1", "KeepOrArchive", 10);
+
+        let make_archive_conflict = |id: &str| {
+            create_staging_proposal(
+                &harness.db,
+                &harness.cold,
+                &CreateStagingProposalRequest {
+                    source: StagingSource::SyncConflict,
+                    actor: EntityActor::System,
+                    target_entity_id: Some("ent_dve_1".to_string()),
+                    expected_target_revision: Some("rev_1".to_string()),
+                    action: StagingAction::Archive,
+                    payload: StagingPayload {
+                        entity_items: vec![StagingEntityItem {
+                            item_id: format!("item_{id}"),
+                            action: StagingAction::Archive,
+                            target_entity_id: Some("ent_dve_1".to_string()),
+                            expected_target_revision: Some("rev_1".to_string()),
+                            entity_type: EntityType::PlatformAccount,
+                            display_name: Some("KeepOrArchive".to_string()),
+                            region_code: None,
+                            group_ids: Vec::new(),
+                            status: Some(RiskStatus::Archived),
+                            tags: Vec::new(),
+                            attributes: None,
+                            field_patches: Vec::new(),
+                            cold_blob_refs: Vec::new(),
+                        }],
+                        edge_items: Vec::new(),
+                        note: None,
+                    },
+                    diff_summary: Some(StagingDiffSummary {
+                        total_items: 1,
+                        entity_creates: None,
+                        entity_updates: None,
+                        entity_merges: None,
+                        entity_archives: Some(1),
+                        edge_changes: None,
+                        changed_fields: vec!["status".to_string()],
+                        cold_blob_pointer_count: Some(0),
+                        summary_text: Some("删改冲突".to_string()),
+                        warnings: Vec::new(),
+                        sync_conflict: Some(crate::ipc::SyncConflictDetail {
+                            entity_id: "ent_dve_1".to_string(),
+                            display_name: "KeepOrArchive".to_string(),
+                            remote_device_id: "devR".to_string(),
+                            remote_device_name: "Remote".to_string(),
+                            remote_updated_at: 20,
+                            base_version: 0,
+                            local_version: 1,
+                            conflict_kind: SyncConflictKind::DeleteVsEdit,
+                            field_diffs: vec![crate::ipc::SyncConflictFieldDiff {
+                                field: "status".to_string(),
+                                local_value: Some("normal".to_string()),
+                                remote_value: Some("archived".to_string()),
+                                sensitive: false,
+                                local_secret_ref: None,
+                                remote_secret_ref: None,
+                                local_cold_blob_ref: None,
+                                remote_cold_blob_ref: None,
+                            }],
+                        }),
+                    }),
+                },
+            )
+            .unwrap()
+        };
+
+        let p1 = make_archive_conflict("keep");
+        // 先保留本机（normal），实体 version 升到 2。
+        resolve_staging_proposal_with_pwd_hmac(
+            &harness.db,
+            &harness.cold,
+            None,
+            &ResolveStagingRequest {
+                proposal_id: p1.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_1".to_string()),
+                resolved_by: None,
+                note: None,
+                conflict_resolutions: vec![SyncConflictFieldChoice {
+                    field: "status".to_string(),
+                    choice: SyncConflictChoiceMode::KeepLocal,
+                    manual_value: None,
+                }],
+            },
+        )
+        .unwrap();
+        let after_keep = repo::get_entity(&harness.db, "ent_dve_1").unwrap();
+        assert_eq!(after_keep.entity.status, RiskStatus::Normal);
+        assert_eq!(
+            entity_revision(harness.db.conn(), "ent_dve_1").unwrap(),
+            "rev_2"
+        );
+
+        // 模拟本地已发生新修改，再用旧锚点 sync_conflict_detail(local_version=1) 构造的过期提案必被拒。
+        harness
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO staging_proposals (id, source, actor, target_entity_id, \
+                 expected_target_revision, action, payload_json, diff_summary_json, status, created_at) \
+                 VALUES ('stage_stale_sc', 'sync_conflict', 'system', 'ent_dve_1', 'rev_2', 'archive', \
+                 ?1, ?2, 'pending', 100);",
+                params![
+                    serde_json::to_string(&StagingPayload {
+                        entity_items: vec![StagingEntityItem {
+                            item_id: "item_stale".to_string(),
+                            action: StagingAction::Archive,
+                            target_entity_id: Some("ent_dve_1".to_string()),
+                            expected_target_revision: Some("rev_2".to_string()),
+                            entity_type: EntityType::PlatformAccount,
+                            display_name: Some("KeepOrArchive".to_string()),
+                            region_code: None,
+                            group_ids: Vec::new(),
+                            status: Some(RiskStatus::Archived),
+                            tags: Vec::new(),
+                            attributes: None,
+                            field_patches: Vec::new(),
+                            cold_blob_refs: Vec::new(),
+                        }],
+                        edge_items: Vec::new(),
+                        note: None,
+                    }).unwrap(),
+                    serde_json::to_string(&StagingDiffSummary {
+                        total_items: 1,
+                        entity_creates: None,
+                        entity_updates: None,
+                        entity_merges: None,
+                        entity_archives: Some(1),
+                        edge_changes: None,
+                        changed_fields: vec!["status".to_string()],
+                        cold_blob_pointer_count: Some(0),
+                        summary_text: Some("过期删改冲突".to_string()),
+                        warnings: Vec::new(),
+                        sync_conflict: Some(crate::ipc::SyncConflictDetail {
+                            entity_id: "ent_dve_1".to_string(),
+                            display_name: "KeepOrArchive".to_string(),
+                            remote_device_id: "devR".to_string(),
+                            remote_device_name: "Remote".to_string(),
+                            remote_updated_at: 20,
+                            base_version: 0,
+                            local_version: 1,
+                            conflict_kind: SyncConflictKind::DeleteVsEdit,
+                            field_diffs: vec![crate::ipc::SyncConflictFieldDiff {
+                                field: "status".to_string(),
+                                local_value: Some("normal".to_string()),
+                                remote_value: Some("archived".to_string()),
+                                sensitive: false,
+                                local_secret_ref: None,
+                                remote_secret_ref: None,
+                                local_cold_blob_ref: None,
+                                remote_cold_blob_ref: None,
+                            }],
+                        }),
+                    }).unwrap(),
+                ],
+            )
+            .unwrap();
+
+        let err = resolve_staging_proposal_with_pwd_hmac(
+            &harness.db,
+            &harness.cold,
+            None,
+            &ResolveStagingRequest {
+                proposal_id: "stage_stale_sc".to_string(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_2".to_string()),
+                resolved_by: None,
+                note: None,
+                conflict_resolutions: vec![SyncConflictFieldChoice {
+                    field: "status".to_string(),
+                    choice: SyncConflictChoiceMode::UseRemote,
+                    manual_value: None,
+                }],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
+        let untouched = repo::get_entity(&harness.db, "ent_dve_1").unwrap();
+        assert_eq!(untouched.entity.status, RiskStatus::Normal);
+        assert_eq!(
+            entity_revision(harness.db.conn(), "ent_dve_1").unwrap(),
+            "rev_2"
+        );
+
+        // 当版本锚点对齐时，UseRemote 正常将 DeleteVsEdit 归档合库。
+        let p_valid = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::SyncConflict,
+                actor: EntityActor::System,
+                target_entity_id: Some("ent_dve_1".to_string()),
+                expected_target_revision: Some("rev_2".to_string()),
+                action: StagingAction::Archive,
+                payload: StagingPayload {
+                    entity_items: vec![StagingEntityItem {
+                        item_id: "item_adopt_archive".to_string(),
+                        action: StagingAction::Archive,
+                        target_entity_id: Some("ent_dve_1".to_string()),
+                        expected_target_revision: Some("rev_2".to_string()),
+                        entity_type: EntityType::PlatformAccount,
+                        display_name: Some("KeepOrArchive".to_string()),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: Some(RiskStatus::Archived),
+                        tags: Vec::new(),
+                        attributes: None,
+                        field_patches: Vec::new(),
+                        cold_blob_refs: Vec::new(),
+                    }],
+                    edge_items: Vec::new(),
+                    note: None,
+                },
+                diff_summary: Some(StagingDiffSummary {
+                    total_items: 1,
+                    entity_creates: None,
+                    entity_updates: None,
+                    entity_merges: None,
+                    entity_archives: Some(1),
+                    edge_changes: None,
+                    changed_fields: vec!["status".to_string()],
+                    cold_blob_pointer_count: Some(0),
+                    summary_text: Some("采纳远端归档".to_string()),
+                    warnings: Vec::new(),
+                    sync_conflict: Some(crate::ipc::SyncConflictDetail {
+                        entity_id: "ent_dve_1".to_string(),
+                        display_name: "KeepOrArchive".to_string(),
+                        remote_device_id: "devR".to_string(),
+                        remote_device_name: "Remote".to_string(),
+                        remote_updated_at: 20,
+                        base_version: 0,
+                        local_version: 2,
+                        conflict_kind: SyncConflictKind::DeleteVsEdit,
+                        field_diffs: vec![crate::ipc::SyncConflictFieldDiff {
+                            field: "status".to_string(),
+                            local_value: Some("normal".to_string()),
+                            remote_value: Some("archived".to_string()),
+                            sensitive: false,
+                            local_secret_ref: None,
+                            remote_secret_ref: None,
+                            local_cold_blob_ref: None,
+                            remote_cold_blob_ref: None,
+                        }],
+                    }),
+                }),
+            },
+        )
+        .unwrap();
+        resolve_staging_proposal_with_pwd_hmac(
+            &harness.db,
+            &harness.cold,
+            None,
+            &ResolveStagingRequest {
+                proposal_id: p_valid.id,
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_2".to_string()),
+                resolved_by: None,
+                note: None,
+                conflict_resolutions: vec![SyncConflictFieldChoice {
+                    field: "status".to_string(),
+                    choice: SyncConflictChoiceMode::UseRemote,
+                    manual_value: None,
+                }],
+            },
+        )
+        .unwrap();
+        let archived = repo::get_entity(&harness.db, "ent_dve_1").unwrap();
+        assert_eq!(archived.entity.status, RiskStatus::Archived);
+        assert_eq!(
+            entity_revision(harness.db.conn(), "ent_dve_1").unwrap(),
+            "rev_3"
+        );
     }
 }

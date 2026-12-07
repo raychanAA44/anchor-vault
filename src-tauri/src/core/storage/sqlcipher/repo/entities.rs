@@ -698,6 +698,32 @@ pub(super) fn check_and_record_password_fingerprint(
     Ok(())
 }
 
+/// 冲突裁决/状态迁移后同步刷新单个实体的 `entity_current` 密码指纹；
+/// 允许用户显式保留冲突或手动填入的密码，不因跨实体同密码而阻断裁决。
+pub(crate) fn refresh_entity_current_password_fingerprints(
+    conn: &Connection,
+    cold: &ColdStore,
+    entity: &Entity,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<()> {
+    conn.execute(
+        "DELETE FROM password_fingerprints WHERE entity_id = ?1 AND source_kind = 'entity_current';",
+        params![entity.id],
+    )
+    .map_err(|err| RepoError::Db(DbError::Exec(err.to_string())))?;
+    for reference in entity_current_password_refs(entity) {
+        let hmac_hex = password_hmac_of_ref(cold, reference, pwd_key)?;
+        upsert_password_fingerprint(
+            conn,
+            &entity.id,
+            "entity_current",
+            &reference.cold_blob_id,
+            &hmac_hex,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn password_hmac_collision(
     db: &SqlCipherDb,
     hmac_hex: &str,

@@ -78,6 +78,7 @@ pub fn vault_check_passphrase_strength(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn vault_forge_master_key(
+    app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: ForgeMasterKeyRequest,
 ) -> Result<ForgeMasterKeyResponse, IpcError> {
@@ -114,6 +115,7 @@ pub async fn vault_forge_master_key(
     let argon2_params = prepared.envelope().argon2_params;
     let recovery_phrase_words = prepared.recovery_phrase_words().to_vec();
     state.install_unlocked(epoch_before, prepared)?;
+    VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(ForgeMasterKeyResponse {
         forged: true,
         envelope_version,
@@ -157,6 +159,7 @@ pub async fn vault_rotate_master_key(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn vault_unlock_with_recovery(
+    app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: VaultUnlockWithRecoveryRequest,
 ) -> Result<UnlockVaultResult, IpcError> {
@@ -172,6 +175,7 @@ pub async fn vault_unlock_with_recovery(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    VaultRuntime::spawn_background_cold_gc(app.clone(), state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,
         envelope_status: EnvelopeStatus::Unlocked,
@@ -183,6 +187,7 @@ pub async fn vault_unlock_with_recovery(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn vault_unlock(
+    app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: UnlockVaultRequest,
 ) -> Result<UnlockVaultResult, IpcError> {
@@ -199,6 +204,7 @@ pub async fn vault_unlock(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,
         envelope_status: EnvelopeStatus::Unlocked,
