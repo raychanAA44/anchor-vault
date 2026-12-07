@@ -106,6 +106,7 @@ pub mod import_batches;
 mod mail;
 mod shred_whitelist;
 pub mod snapshots;
+pub mod sync_peers;
 
 pub use self::drafts_usage::*;
 pub use self::edges_groups::*;
