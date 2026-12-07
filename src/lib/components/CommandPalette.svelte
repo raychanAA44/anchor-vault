@@ -1,20 +1,30 @@
 <!-- Anchor Vault v4.4 · 本地秒搜 / 命令面板（S6）
      规格书 CH-09/CH-13：纯本地索引，0 网络请求；⌘K / Ctrl+K 全局呼出。
+     资产行一步私拷：仅拉取 EntityDetail 元数据中的 SecretRef 指针，
+     绝不解封、绝不在面板 DOM 中渲染任何密码或 TOTP 明文。
 -->
 <script lang="ts">
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { appState, showToast, showNotice } from "../stores/appState.svelte";
-  import { hasTauriRuntime, lockVault, reset as resetVaultStore } from "../stores/vaultStore.svelte";
-  import type { EntitySummary, Page } from "../types";
+  import { appState, showToast } from "../stores/appState.svelte";
+  import { hasTauriRuntime, lockVault, reset as resetVaultStore, revealSecret, privateCopy } from "../stores/vaultStore.svelte";
+  import { openImportWizard } from "../stores/navigationStore.svelte";
+  import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
   import { t } from "../i18n";
   import { isMac, modCombo } from "../platform";
+
+  interface AssetMeta {
+    mainRef?: SecretRef;
+    mainField?: string;
+    hasTotp: boolean;
+  }
 
   interface Item {
     id: string;
     group: "nav" | "asset" | "action";
     label: string;
     hint: string;
+    assetId?: string;
     action: () => void;
   }
 
@@ -28,6 +38,8 @@
   let searching = $state(false);
   let searchError = $state<string | null>(null);
   let searchSeq = 0;
+  // 资产元数据缓存：仅存 SecretRef 指针与 TOTP 存在位，绝不存明文。
+  let metaCache = $state<Record<string, AssetMeta>>({});
 
   const navItems = $derived<Item[]>([
     { id: "nav-ov", group: "nav", label: t("nav_ov"), hint: modCombo("1"), action: () => { appState.page = "overview"; } },
@@ -44,11 +56,73 @@
       group: "asset",
       label: e.display_name,
       hint: meta,
+      assetId: e.id,
       action: () => {
         appState.focusVaultId = e.id;
         appState.page = "vault";
       },
     };
+  }
+
+  // 主密料指针优先级（兼容顶层与 attrs 嵌套、兼容 mail_channel 内嵌凭据）。
+  const SECRET_PRIORITY = [
+    "password_ref",
+    "pan_ref",
+    "full_uri_ref",
+    "root_credential_ref",
+    "private_key_ref",
+    "credential_ref",
+    "value_ref",
+    "proxy_password_ref",
+    "proxy_full_uri_ref",
+  ] as const;
+
+  function scopesOf(detail: EntityDetail): Array<Record<string, unknown>> {
+    const scopes: Array<Record<string, unknown>> = [];
+    const ent = (detail?.entity ?? {}) as unknown as Record<string, unknown>;
+    const attrs = (ent["attributes"] ?? {}) as Record<string, unknown>;
+    if (attrs && typeof attrs === "object") scopes.push(attrs);
+    scopes.push(ent);
+    const mc = attrs["mail_channel"] as Record<string, unknown> | undefined;
+    if (mc && typeof mc === "object") scopes.push(mc);
+    return scopes;
+  }
+
+  function pickMainRef(detail: EntityDetail): { ref?: SecretRef; field?: string } {
+    for (const scope of scopesOf(detail)) {
+      for (const f of SECRET_PRIORITY) {
+        const v = scope[f] as { cold_blob_id?: string } | undefined;
+        if (v && typeof v.cold_blob_id === "string" && v.cold_blob_id.length > 0) {
+          return { ref: v as SecretRef, field: f };
+        }
+      }
+    }
+    return {};
+  }
+
+  function pickTotpRef(detail: EntityDetail): SecretRef | undefined {
+    for (const scope of scopesOf(detail)) {
+      const v = scope["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
+      if (v && typeof v.cold_blob_id === "string" && v.cold_blob_id.length > 0) {
+        return v as SecretRef;
+      }
+    }
+    return undefined;
+  }
+
+  // 异步非阻塞拉取命中项 EntityDetail 元数据（seq 守卫 + 锁屏守卫），仅存指针。
+  async function prefetchAssetMeta(assetId: string, seq: number): Promise<void> {
+    if (appState.locked || !hasTauriRuntime()) return;
+    if (metaCache[assetId]) return;
+    try {
+      const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: assetId });
+      if (seq !== searchSeq || appState.locked) return;
+      const { ref, field } = pickMainRef(detail);
+      const totp = pickTotpRef(detail);
+      metaCache[assetId] = { mainRef: ref, mainField: field, hasTotp: Boolean(totp?.cold_blob_id) };
+    } catch {
+      // 元数据不可用时不阻断检索，仅私拷按钮誠实提示。
+    }
   }
 
   /** 直查 vault_list_entities（不写入 vaultStore.entities 主列表，零副作用）。 */
@@ -74,6 +148,9 @@
       if (seq !== searchSeq) return;
       entityItems = (page.items ?? []).map(toAssetItem);
       entityTotal = page.total ?? entityItems.length;
+      for (const it of entityItems) {
+        if (it.assetId) void prefetchAssetMeta(it.assetId, seq);
+      }
     } catch (raw) {
       if (seq !== searchSeq) return;
       entityItems = [];
@@ -101,25 +178,8 @@
       action: () => { appState.consoleOpen = true; appState.consoleTab = "tools"; },
     },
     {
-      id: "ac-boot", group: "action", label: t("settings_replay_boot"), hint: "S6",
-      action: () => { appState.coldStartOpen = true; },
-    },
-    {
-      id: "ac-empty", group: "action", label: t("settings_empty_toggle"), hint: appState.demoEmpty ? "ON" : "OFF",
-      action: () => {
-        appState.demoEmpty = !appState.demoEmpty;
-        showToast(appState.demoEmpty ? t("settings_empty_toggle") : t("nav_ov"));
-      },
-    },
-    {
-      id: "ac-error", group: "action", label: t("settings_error_demo"), hint: "S6",
-      action: () => showNotice({
-        tone: "error",
-        title: t("err_channel_title"),
-        message: t("err_channel_msg"),
-        retry: true,
-        switchProxy: true,
-      }),
+      id: "ac-import", group: "action", label: t("palette_import"), hint: "CSV",
+      action: () => { openImportWizard(); },
     },
     {
       id: "ac-lock", group: "action", label: t("k_lock"), hint: modCombo("L"),
@@ -157,6 +217,7 @@
     selected = 0;
     searchSeq += 1; // 作废在途检索响应，避免关闭后回填
     entityItems = [];
+    metaCache = {};
     entityTotal = 0;
     searching = false;
   }
@@ -164,6 +225,118 @@
   function run(item: Item) {
     close();
     item.action();
+  }
+
+  // Web Crypto 离线 TOTP（复用 ViewOverview 推导：Base32 解码 + HMAC-SHA1 动态截断）。
+  function b32Decode(s: string): Uint8Array {
+    const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const clean = s.trim().replace(/=+$/, "").toUpperCase().replace(/[^A-Z2-7]/g, "");
+    let bits = 0; let val = 0; const out: number[] = [];
+    for (const ch of clean) {
+      val = (val << 5) | alpha.indexOf(ch);
+      bits += 5;
+      if (bits >= 8) { out.push((val >>> (bits - 8)) & 0xff); bits -= 8; }
+    }
+    return new Uint8Array(out);
+  }
+
+  async function deriveTotp(base32Secret: string, atMs: number): Promise<string> {
+    const keyBytes = b32Decode(base32Secret);
+    if (keyBytes.length === 0) throw new Error("empty secret");
+    const counter = Math.floor(atMs / 1000 / 30);
+    const msg = new Uint8Array(8);
+    let c = counter;
+    for (let i = 7; i >= 0; i -= 1) { msg[i] = c & 0xff; c = Math.floor(c / 256); }
+    const subtle = (window.crypto as unknown as { subtle: SubtleCrypto }).subtle;
+    const key = await subtle.importKey("raw", keyBytes as unknown as BufferSource, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+    const sig = new Uint8Array(await subtle.sign("HMAC", key, msg as unknown as BufferSource));
+    const off = sig[sig.length - 1] & 0x0f;
+    const bin = ((sig[off] & 0x7f) << 24) | (sig[off + 1] << 16) | (sig[off + 2] << 8) | sig[off + 3];
+    return String(bin % 1000000).padStart(6, "0");
+  }
+
+  function highlightedAsset(): Item | null {
+    const item = results[selected];
+    if (item && item.group === "asset" && item.assetId) return item;
+    return null;
+  }
+
+  async function copyAssetSecret(item: Item): Promise<void> {
+    if (appState.mask) {
+      showToast(t("mask_blocked"));
+      return;
+    }
+    if (!item.assetId) return;
+    let meta: AssetMeta | undefined = metaCache[item.assetId];
+    if (!meta && hasTauriRuntime()) {
+      try {
+        const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: item.assetId });
+        if (appState.locked) return;
+        const { ref, field } = pickMainRef(detail);
+        const totp = pickTotpRef(detail);
+        meta = { mainRef: ref, mainField: field, hasTotp: Boolean(totp?.cold_blob_id) };
+        metaCache[item.assetId] = meta;
+      } catch {
+        meta = undefined;
+      }
+    }
+    const ref = meta?.mainRef;
+    if (!ref?.cold_blob_id) {
+      showToast(t("palette_no_secret"));
+      return;
+    }
+    try {
+      const res = await privateCopy(
+        {
+          cold_blob_id: ref.cold_blob_id,
+          target_entity_id: item.assetId,
+          target_field: meta?.mainField ?? "password",
+          action: "private_copy",
+          kind: "private_copy",
+          context: "vault",
+        },
+        t("copied"),
+      );
+      if (res) close();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
+  }
+
+  async function copyAssetTotp(item: Item): Promise<void> {
+    if (appState.mask) {
+      showToast(t("mask_blocked"));
+      return;
+    }
+    if (!item.assetId) return;
+    try {
+      const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: item.assetId });
+      if (appState.locked) return;
+      const totpRef = pickTotpRef(detail);
+      if (!totpRef?.cold_blob_id) {
+        showToast(t("palette_no_totp"));
+        return;
+      }
+      const r = await revealSecret({ cold_blob_id: totpRef.cold_blob_id, target_entity_id: item.assetId, target_field: "totp" });
+      let code = await deriveTotp(r.plaintext, Date.now());
+      await privateCopy(
+        {
+          text: code,
+          target_entity_id: item.assetId,
+          target_field: "totp",
+          action: "totp_copy",
+          kind: "totp_copy",
+          context: "vault",
+        },
+        t("copied"),
+      );
+      code = "";
+      close();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   function onInputKey(e: KeyboardEvent) {
@@ -180,6 +353,16 @@
     } else if (e.key === "Escape") {
       e.preventDefault();
       close();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key === "c" || e.key === "C")) {
+      // 高亮资产行一步私拷：输入框有选中文本时让位给文本复制。
+      const selStart = inputEl?.selectionStart ?? 0;
+      const selEnd = inputEl?.selectionEnd ?? 0;
+      if (selStart !== selEnd) return;
+      const item = highlightedAsset();
+      if (!item) return;
+      e.preventDefault();
+      if (e.shiftKey) void copyAssetTotp(item);
+      else void copyAssetSecret(item);
     }
   }
 
@@ -201,6 +384,7 @@
     if (appState.locked) {
       query = "";
       entityItems = [];
+      metaCache = {};
       entityTotal = 0;
       searchError = null;
       searching = false;
@@ -231,12 +415,13 @@
 
 {#if appState.paletteOpen}
   <button class="cp-backdrop" aria-label={t("palette_hint")} onclick={close}></button>
-  <div class="cp-panel" role="dialog" aria-modal="true" aria-label={t("palette_title")} tabindex="-1">
+  <div class="cp-panel" role="dialog" aria-modal="true" aria-label={t("palette_title")}>
     <div class="cp-search">
-      <span class="cp-mark f-mono" aria-hidden="true">›</span>
+      <span class="cp-mark f-mono">/</span>
       <input
         bind:this={inputEl}
-        class="cp-input"
+        class="cp-input f-mono"
+        type="text"
         bind:value={query}
         oninput={onQuery}
         onkeydown={onInputKey}
@@ -264,18 +449,56 @@
           <div class="cp-group-title f-mono">{group.label}</div>
           {#each group.items as item (item.id)}
             {@const idx = indexOfItem(item.id)}
-            <button
-              class="cp-item"
-              class:on={idx === selected}
-              role="option"
-              aria-selected={idx === selected}
-              onclick={() => run(item)}
-              onpointerenter={() => { selected = idx; }}
-            >
-              <span class={`cp-kind ${item.group}`}>{item.group === "nav" ? "VIEW" : item.group === "asset" ? "ASSET" : "ACT"}</span>
-              <span class="cp-label">{item.label}</span>
-              <span class="cp-hint f-mono">{item.hint}</span>
-            </button>
+            {#if item.group === "asset" && item.assetId}
+              {@const meta = metaCache[item.assetId]}
+              <div
+                class="cp-item-row"
+                class:on={idx === selected}
+                role="option"
+                tabindex="-1"
+                aria-selected={idx === selected}
+                onpointerenter={() => { selected = idx; }}
+              >
+                <button
+                  class="cp-item cp-main"
+                  onclick={() => run(item)}
+                  aria-label={item.label}
+                >
+                  <span class="cp-kind asset">ASSET</span>
+                  <span class="cp-label">{item.label}</span>
+                  <span class="cp-hint f-mono">{item.hint}</span>
+                </button>
+                <span class="cp-side">
+                  <button
+                    class="cp-side-btn"
+                    title={t("palette_copy_pwd")}
+                    aria-label={t("palette_copy_pwd")}
+                    onclick={(e) => { e.stopPropagation(); void copyAssetSecret(item); }}
+                  >{t("palette_copy_pwd")}</button>
+                  {#if meta?.hasTotp}
+                    <button
+                      class="cp-side-btn"
+                      title="TOTP"
+                      aria-label="TOTP"
+                      onclick={(e) => { e.stopPropagation(); void copyAssetTotp(item); }}
+                    >TOTP</button>
+                  {/if}
+                </span>
+              </div>
+            {:else}
+              <button
+                class="cp-item"
+                class:on={idx === selected}
+                role="option"
+                aria-selected={idx === selected}
+                onclick={() => run(item)}
+                onpointerenter={() => { selected = idx; }}
+              >
+                <span class={`cp-kind ${item.group}`}>{item.group === "nav" ? "VIEW" : item.group === "asset" ? "ASSET" : "ACT"}</span>
+                <span class="cp-label">{item.label}</span>
+                <span class="cp-hint f-mono">{item.hint}</span>
+              </button>
+            {/if}
           {/each}
         {/each}
       {/if}
@@ -311,35 +534,48 @@
   }
   .cp-input::placeholder { color: var(--t-4); }
   .cp-kbd {
-    font-size: 9px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 1px 4px; border-radius: 2px;
+    font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
+    padding: 1px 4px; border-radius: 2px; line-height: 1.45;
   }
 
   .cp-results { overflow-y: auto; padding: 5px 0 8px; }
   .cp-group-title {
-    font-size: 8.5px; letter-spacing: 0.14em; color: var(--gold);
-    padding: 7px 14px 3px;
+    font-size: 11.5px; letter-spacing: 0.14em; color: var(--gold);
+    padding: 7px 14px 3px; line-height: 1.45;
   }
   .cp-item {
     width: 100%; display: flex; align-items: center; gap: 9px;
     border: none; border-left: 2px solid transparent; background: transparent;
-    padding: 5px 14px; cursor: pointer; text-align: left;
+    padding: 5px 14px; cursor: pointer; text-align: left; min-height: 32px;
   }
   .cp-item.on { background: var(--act); border-left-color: var(--gold); }
+  .cp-item-row {
+    display: flex; align-items: center; gap: 6px;
+    border-left: 2px solid transparent; padding-right: 8px; min-height: 32px;
+  }
+  .cp-item-row.on { background: var(--act); border-left-color: var(--gold); }
+  .cp-main { flex: 1; min-width: 0; padding-right: 6px; }
+  .cp-side { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .cp-side-btn {
+    border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-2);
+    font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45;
+    padding: 2px 6px; min-height: 24px; cursor: pointer; white-space: nowrap;
+  }
+  .cp-side-btn:hover { border-color: var(--gold); color: var(--gold); background: var(--act); }
   .cp-kind {
-    font-family: var(--font-mono); font-size: 8px; letter-spacing: 0.06em;
-    width: 38px; flex-shrink: 0; color: var(--t-4);
+    font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.06em; line-height: 1.45;
+    width: 44px; flex-shrink: 0; color: var(--t-4);
   }
   .cp-kind.nav { color: var(--gold); }
   .cp-kind.asset { color: var(--ok); }
   .cp-kind.action { color: var(--warn); }
-  .cp-label { font-size: 12px; color: var(--t-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .cp-item.on .cp-label { color: var(--t-1); }
-  .cp-hint { font-size: 11px; color: var(--t-3); flex-shrink: 0; line-height: 1.45; }
+  .cp-label { font-size: 12.5px; color: var(--t-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cp-item.on .cp-label, .cp-item-row.on .cp-label { color: var(--t-1); }
+  .cp-hint { font-size: 11.5px; color: var(--t-3); flex-shrink: 0; line-height: 1.45; }
   .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-3); }
-  .cp-empty-meta { margin-left: 8px; font-size: 11px; color: var(--t-3); letter-spacing: 0.04em; line-height: 1.45; }
+  .cp-empty-meta { margin-left: 8px; font-size: 11.5px; color: var(--t-3); letter-spacing: 0.04em; line-height: 1.45; }
   .cp-foot {
     padding: 6px 14px; border-top: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 11px; color: var(--t-3); line-height: 1.45;
+    font-size: 11.5px; color: var(--t-3); line-height: 1.45;
   }
 </style>

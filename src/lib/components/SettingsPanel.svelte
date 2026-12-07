@@ -2,7 +2,8 @@
      P1A-FE-WIRE：02 安全状态接真实 vaultStore.securityStatus，预览态显式 warn，桌面态如实渲染。
 -->
 <script lang="ts">
-  import { appState, setTheme, showToast, showNotice } from "../stores/appState.svelte";
+  import { tick, untrack } from "svelte";
+  import { appState, setTheme, showToast } from "../stores/appState.svelte";
 import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
@@ -15,6 +16,16 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     exportPortableArchive,
     getEnvelopeInfo,
     getSecurityPrefs,
+    getSyncConfig,
+    updateSyncConfig,
+    listSyncPeers,
+    trustSyncPeer,
+    exportSyncDelta,
+    scanAndApplySync,
+    pickFile,
+    saveFile,
+    pickFolder,
+    revealInFolder,
     hasTauriRuntime,
     listMailChannels,
     listPasswordPatterns,
@@ -41,9 +52,8 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     upsertPasswordPattern,
     vaultStore,
   } from "../stores/vaultStore.svelte";
-  import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
+  import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SyncConfigDto, SyncPeerDto, SyncScanApplyResponse, SyncDeltaExportResponse, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
   import { t } from "../i18n";
-  import { untrack } from "svelte";
 
   function close() {
     clearRotationInputs();
@@ -54,34 +64,6 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   function toggleMask() {
     appState.mask = !appState.mask;
     document.body.classList.toggle("masked", appState.mask);
-  }
-
-  function replayBoot() {
-    closeDrawer(true);
-    appState.coldStartOpen = true;
-  }
-
-  function demoEmpty() {
-    appState.demoEmpty = !appState.demoEmpty;
-    closeDrawer(true);
-    showToast(appState.demoEmpty ? t("settings_empty_toggle") : t("nav_ov"));
-  }
-
-  function demoError() {
-    closeDrawer(true);
-    showNotice({
-      tone: "error",
-      title: t("err_channel_title"),
-      message: t("err_channel_msg"),
-      retry: true,
-      switchProxy: true,
-    });
-  }
-
-  function demoFieldError() {
-    appState.demoFieldError = true;
-    closeDrawer(true);
-    showToast(t("err_field_demo"));
   }
 
   function openKeymap() {
@@ -99,6 +81,198 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     appState.locked = true;
     closeDrawer(false);
     showToast(t("lock_locked_toast"));
+  }
+
+  // ── 3B-FE-UX-ROUTE-A · 顶部 4 等高分段 Tab（0px 抖动 / 1px 发丝线） ──
+  type SettingsTab = "general" | "security" | "backup" | "network";
+  let activeTab = $state<SettingsTab>("general");
+
+  function tabForSection(sec: string | null | undefined): SettingsTab | null {
+    if (!sec) return null;
+    if (sec === "05" || sec === "06" || sec === "07") return "network";
+    if (sec === "08" || sec === "09" || sec === "10" || sec === "sync") return "backup";
+    if (sec === "02" || sec === "security") return "security";
+    if (sec === "01" || sec === "04" || sec === "general") return "general";
+    return null;
+  }
+
+  // ── 3B · 本地多端同步状态（全部走 vaultStore 真实 IPC） ──
+  let syncLoading = $state(false);
+  let syncError = $state<string | null>(null);
+  let syncDeviceName = $state("");
+  let syncSaving = $state(false);
+  let syncExportBusy = $state(false);
+  let syncScanBusy = $state(false);
+  let syncExportResult = $state<SyncDeltaExportResponse | null>(null);
+  let syncScanResult = $state<SyncScanApplyResponse | null>(null);
+
+  async function refreshSync(): Promise<void> {
+    if (!hasTauriRuntime()) {
+      syncError = null;
+      return;
+    }
+    if (syncLoading) return;
+    syncLoading = true;
+    syncError = null;
+    try {
+      const cfg = await getSyncConfig();
+      if (cfg) syncDeviceName = cfg.device_name ?? "";
+      await listSyncPeers();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "同步状态加载失败" : "Sync status failed");
+    } finally {
+      syncLoading = false;
+    }
+  }
+
+  async function toggleSyncEnabled(): Promise<void> {
+    const cfg = vaultStore.syncConfig;
+    if (!hasTauriRuntime() || !cfg || syncSaving) return;
+    syncSaving = true;
+    syncError = null;
+    try {
+      await updateSyncConfig({ enabled: !cfg.enabled });
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "保存失败" : "Save failed");
+    } finally {
+      syncSaving = false;
+    }
+  }
+
+  async function toggleSyncExcludeMail(): Promise<void> {
+    const cfg = vaultStore.syncConfig;
+    if (!hasTauriRuntime() || !cfg || syncSaving) return;
+    syncSaving = true;
+    syncError = null;
+    try {
+      await updateSyncConfig({ exclude_mail_messages: !cfg.exclude_mail_messages });
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "保存失败" : "Save failed");
+    } finally {
+      syncSaving = false;
+    }
+  }
+
+  async function saveSyncDeviceName(): Promise<void> {
+    if (!hasTauriRuntime() || syncSaving) return;
+    const name = syncDeviceName.trim();
+    if (!name) {
+      syncError = appState.lang === "zh" ? "请输入本机设备名" : "Enter device name";
+      return;
+    }
+    syncSaving = true;
+    syncError = null;
+    try {
+      await updateSyncConfig({ device_name: name });
+      showToast(t("sync_saved"));
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "保存失败" : "Save failed");
+    } finally {
+      syncSaving = false;
+    }
+  }
+
+  async function doExportSyncDelta(): Promise<void> {
+    if (!hasTauriRuntime() || syncExportBusy) return;
+    syncExportBusy = true;
+    syncError = null;
+    try {
+      syncExportResult = await exportSyncDelta();
+      showToast(t("sync_exported"));
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "导出失败" : "Export failed");
+    } finally {
+      syncExportBusy = false;
+    }
+  }
+
+  async function doScanApplySync(): Promise<void> {
+    if (!hasTauriRuntime() || syncScanBusy) return;
+    syncScanBusy = true;
+    syncError = null;
+    try {
+      syncScanResult = await scanAndApplySync();
+      showToast(t("sync_scanned"));
+    } catch (raw) {
+      const err = raw as { message?: string };
+      syncError = err.message ?? (appState.lang === "zh" ? "合并失败" : "Merge failed");
+    } finally {
+      syncScanBusy = false;
+    }
+  }
+
+  // ── 3B · 原生路径选择（全部走 vault 原生对话框 IPC，取消不报错） ──
+  async function browseSaveAvBackup(target: "export" | "restore" | "capsule" | "portable"): Promise<void> {
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    try {
+      if (target === "export" || target === "restore") {
+        const res = target === "export"
+          ? await saveFile({ title: t("native_save_backup"), filters: [{ name: "Anchor Vault Backup", extensions: ["avbackup"] }], default_file_name: "vault.avbackup", default_extension: "avbackup" })
+          : await pickFile({ title: t("native_pick_backup"), filters: [{ name: "Anchor Vault Backup", extensions: ["avbackup"] }] });
+        if (res.cancelled || !res.path) return;
+        if (target === "export") avExpPath = res.path;
+        else avResPath = res.path;
+      } else if (target === "capsule") {
+        const res = await saveFile({ title: t("native_save_capsule"), filters: [{ name: "Offline Capsule", extensions: ["html"] }], default_file_name: "offline.html", default_extension: "html" });
+        if (res.cancelled || !res.path) return;
+        capPath = res.path;
+      } else {
+        const res = await saveFile({ title: t("native_save_export"), filters: [{ name: "Vault export", extensions: ["json", "csv", "zip"] }] });
+        if (res.cancelled || !res.path) return;
+        paPath = res.path;
+      }
+    } catch {
+      // 取消或原生对话框不可用时保持手填值，不报错阻断。
+    }
+  }
+
+  async function browsePickFolder(target: "sync" | "whitelist"): Promise<void> {
+    if (!hasTauriRuntime()) {
+      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      return;
+    }
+    try {
+      const res = await pickFolder({ title: t("native_pick_folder") });
+      if (res.cancelled || !res.path) return;
+      if (target === "sync") {
+        try {
+          syncError = null;
+          await updateSyncConfig({ sync_folder_path: res.path });
+          showToast(t("sync_saved"));
+        } catch (raw) {
+          const err = raw as { message?: string };
+          syncError = err.message ?? (appState.lang === "zh" ? "同步目录保存失败" : "Failed to save sync folder");
+        }
+      } else {
+        whitelistPath = res.path;
+      }
+    } catch {
+      // 取消时保留手填值。
+    }
+  }
+
+  async function revealPath(path: string): Promise<void> {
+    const p = path.trim();
+    if (!p || !hasTauriRuntime()) return;
+    try {
+      await revealInFolder({ path: p });
+    } catch {
+      // 打开失败不阻断，保留路径供手查。
+    }
+  }
+
+  function shortFp(fp: string): string {
+    const s = fp.trim();
+    if (s.length <= 20) return s || "—";
+    return `${s.slice(0, 12)}…${s.slice(-6)}`;
   }
 
   // 抽屉打开即刷新真实安全状态 + 安全偏好 + 通道列表；预览态由 store 短路为空并标记 preview。
@@ -123,6 +297,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       void getEnvelopeInfo().catch(() => null);
       void listSnapshots().catch(() => null);
       void loadPatterns();
+      void refreshSync().catch(() => {});
     });
   });
 
@@ -138,7 +313,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     }
   });
 
-  // 同步历史：打开时自动定位滚动高亮目标代理行或 05/07 分节。
+  // 外部跳转精确直达：先切 Tab 再 scroll，确保目标 DOM 已挂载。
   let pulseProxyId = $state<string | null>(null);
   let pulseSection = $state<string | null>(null);
   $effect(() => {
@@ -152,12 +327,21 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     }
     pulseProxyId = pid;
     pulseSection = secFocus;
+    const want = pid ? "network" as SettingsTab : tabForSection(secFocus);
+    if (want && want !== activeTab) activeTab = want;
     if (!pid && !secFocus) return;
     const sel = pid ? '[data-proxy-id="' + pid + '"]' : '[data-section="' + (secFocus ?? "") + '"]';
-    queueMicrotask(() => {
+    void tick().then(() => {
       const el = document.querySelector(sel);
       if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest" });
     });
+  });
+
+  // 切到备份 Tab 时按需拉取同步配置与对端列表（桌面端真实 IPC）。
+  $effect(() => {
+    if (navigationStore.activeDrawer !== "settings") return;
+    if (activeTab !== "backup") return;
+    void refreshSync().catch(() => {});
   });
 
   function shredReceiptInvalid(status: string, recoverableValid?: boolean): boolean {
@@ -1173,8 +1357,16 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       </span>
     </header>
 
+    <nav class="st-tabs" aria-label={t("settings_title")}>
+      <button class="st-tab" class:on={activeTab === "general"} onclick={() => { activeTab = "general"; }}>{t("settings_tab_general")}</button>
+      <button class="st-tab" class:on={activeTab === "security"} onclick={() => { activeTab = "security"; }}>{t("settings_tab_security")}</button>
+      <button class="st-tab" class:on={activeTab === "backup"} onclick={() => { activeTab = "backup"; }}>{t("settings_tab_backup")}</button>
+      <button class="st-tab" class:on={activeTab === "network"} onclick={() => { activeTab = "network"; }}>{t("settings_tab_network")}</button>
+    </nav>
+
     <div class="st-body">
-      <section class="st-section">
+      {#if activeTab === "general"}
+      <section class="st-section" data-section="01">
         <div class="st-sec-title">01 · {t("settings_appearance")}</div>
         <div class="st-row">
           <span class="st-label">{t("settings_theme")}</span>
@@ -1196,9 +1388,14 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
             {appState.mask ? t("mask_on") : t("mask_off")}
           </button>
         </div>
+        <div class="st-row">
+          <span class="st-label">{t("settings_keymap")}</span>
+          <button class="btn btn-xs" onclick={openKeymap}>Keymap</button>
+        </div>
       </section>
-
-      <section class="st-section">
+      {/if}
+      {#if activeTab === "security"}
+      <section class="st-section" data-section="02">
         <div class="st-sec-title">02 · {t("settings_security")}</div>
         <div class="st-status-row">
           <span class={cipherDot}></span>
@@ -1241,28 +1438,32 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {#if isPreview}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "预览模式·偏好不可调" : "Preview · prefs read-only"}</div>
         {/if}
-        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "主权信封与换钥" : "Sovereign envelope"}</div>
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "主权密钥保护" : "Sovereign key protection"}</div>
         <div class="st-status-row">
           <span class={vaultStore.envelopeInfo ? "dot-ok" : "dot-warn"}></span>
-          <span>{appState.lang === "zh" ? "信封版本" : "Envelope version"}</span>
-          <b class="f-mono">{vaultStore.envelopeInfo ? `v${vaultStore.envelopeInfo.format_version} · 代次 #${vaultStore.envelopeInfo.generation}` : (appState.lang === "zh" ? "未加载" : "Not loaded")}</b>
+          <span>{t("sec_key_status")}</span>
+          <b class="f-mono">{vaultStore.envelopeInfo ? (vaultStore.envelopeInfo.has_pending_rekey ? t("sec_key_pending") : (vaultStore.envelopeInfo.has_recovery_slot ? t("sec_key_ready") : t("sec_key_v1"))) : (appState.lang === "zh" ? "未加载" : "Not loaded")}</b>
         </div>
         <div class="st-status-row">
           <span class={vaultStore.envelopeInfo?.has_recovery_slot ? "dot-ok" : "dot-warn"}></span>
-          <span>{appState.lang === "zh" ? "恢复槽" : "Recovery slot"}</span>
-          <b class="f-mono">{vaultStore.envelopeInfo ? (vaultStore.envelopeInfo.has_recovery_slot ? (appState.lang === "zh" ? "已启用 24 词" : "24 words ready") : (appState.lang === "zh" ? "未启用" : "Missing")) : "—"}</b>
+          <span>{appState.lang === "zh" ? "24 词恢复保护" : "24-word recovery"}</span>
+          <b class="f-mono">{vaultStore.envelopeInfo ? (vaultStore.envelopeInfo.has_recovery_slot ? (appState.lang === "zh" ? "已就绪" : "Ready") : (appState.lang === "zh" ? "未启用" : "Missing")) : "—"}</b>
         </div>
         {#if vaultStore.envelopeInfo?.has_pending_rekey}
           <div class="st-warn f-mono" role="status">
-            <span>{appState.lang === "zh" ? "存在未完成的换钥请求，请尽快完成两阶段轮换" : "Pending rekey exists · finish two-phase rotation soon"}</span>
+            <span>{t("sec_key_pending_hint")}</span>
           </div>
         {/if}
+        <details class="st-details">
+          <summary class="st-summary">{t("tech_details")}</summary>
+          <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "信封版本" : "Envelope"}: {vaultStore.envelopeInfo ? `v${vaultStore.envelopeInfo.format_version} · 代次 #${vaultStore.envelopeInfo.generation}` : "—"}</div>
+          <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "Argon2id 参数" : "Argon2 params"}: {vaultStore.envelopeInfo?.argon2_params ? `${vaultStore.envelopeInfo.argon2_params.memory_kib} KiB · t=${vaultStore.envelopeInfo.argon2_params.iterations} · p=${vaultStore.envelopeInfo.argon2_params.parallelism}` : "—"}</div>
+        </details>
         <div class="st-status-row">
           <span class="dot-warn"></span>
           <span>{appState.lang === "zh" ? "Windows Hello / 生物识别" : "Windows Hello"}</span>
-          <b class="f-mono">{appState.lang === "zh" ? "已禁用（零 DPAPI 杀毒红线）" : "Disabled (Zero-DPAPI veto)"}</b>
+          <b class="f-mono">{t("disabled_no_dpapi")}</b>
         </div>
-        <div class="st-hint f-mono">{appState.lang === "zh" ? "Argon2id 参数" : "Argon2 params"}: {vaultStore.envelopeInfo?.argon2_params ? `${vaultStore.envelopeInfo.argon2_params.memory_kib} KiB · t=${vaultStore.envelopeInfo.argon2_params.iterations} · p=${vaultStore.envelopeInfo.argon2_params.parallelism}` : "—"}</div>
         <button class="st-lab-row" onclick={() => { rotationOpen = !rotationOpen; rotationError = null; }} aria-expanded={rotationOpen}>
           <span>{appState.lang === "zh" ? "两阶段防变砖主口令轮换" : "Two-phase master key rotation"}</span>
           <span class="lab-go f-mono">{rotationOpen ? "—" : "+"}</span>
@@ -1320,7 +1521,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
               {/if}
               <label class="st-check">
                 <input type="checkbox" bind:checked={rotPreSnapshot} />
-                <span>{appState.lang === "zh" ? "轮换前强制创建 PreRekey 快照" : "Create PreRekey snapshot before rotation"}</span>
+                <span>{t("prerekey_snapshot")}</span>
               </label>
               <div class="st-actions">
                 <button class="btn btn-xs" onclick={() => void prepareChallenge()} disabled={rotPreparing}>{appState.lang === "zh" ? "重新生成" : "Regenerate"}</button>
@@ -1336,35 +1537,12 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           </div>
         {/if}
         <div class="st-actions">
-          <button class="btn btn-xs" onclick={replayBoot}>{t("settings_replay_boot")}</button>
           <button class="btn btn-xs" onclick={lockVault}>{t("settings_lock")}</button>
         </div>
       </section>
-
-      <section class="st-section">
-        <div class="st-sec-title">03 · {t("settings_state_lab")}</div>
-        <details class="st-details">
-          <summary class="st-summary">{appState.lang === "zh" ? "进阶参数 / 实验开关" : "Advanced / Lab switches"}</summary>
-          <button class="st-lab-row" onclick={demoEmpty}>
-            <span>{t("settings_empty_toggle")}</span>
-            <span class="lab-switch" class:on={appState.demoEmpty}>{appState.demoEmpty ? "ON" : "OFF"}</span>
-          </button>
-          <button class="st-lab-row" onclick={demoError}>
-            <span>{t("settings_error_demo")}</span>
-            <span class="lab-go f-mono">ERR</span>
-          </button>
-          <button class="st-lab-row" onclick={demoFieldError}>
-            <span>{t("settings_field_error_demo")}</span>
-            <span class="lab-go f-mono">FIELD</span>
-          </button>
-          <button class="st-lab-row" onclick={openKeymap}>
-            <span>{t("settings_keymap")}</span>
-            <span class="lab-go f-mono">Keymap</span>
-          </button>
-        </details>
-      </section>
-
-      <section class="st-section st-about">
+      {/if}
+      {#if activeTab === "general"}
+      <section class="st-section st-about" data-section="04">
         <div class="st-sec-title">04 · {t("settings_about")}</div>
         <div class="about-brand">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1375,6 +1553,8 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         </div>
         <p>{t("settings_about_body")}</p>
       </section>
+      {/if}
+      {#if activeTab === "network"}
       <section class="st-section" data-section="05" class:diff-pulse={pulseSection === "05"}>
         <div class="st-sec-title">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
         {#if navigationStore.returnStack.length > 0}
@@ -1437,7 +1617,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         </div>
       </section>
 
-      <section class="st-section">
+      <section class="st-section" data-section="06" class:diff-pulse={pulseSection === "06"}>
         <div class="st-sec-title">06 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
         <div class="st-status-row">
           <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
@@ -1510,7 +1690,10 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
-          <input class="st-input f-mono" type="text" bind:this={whitelistPathEl} bind:value={whitelistPath} placeholder="C:\Users\..." autocomplete="off" spellcheck={false} />
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" bind:this={whitelistPathEl} bind:value={whitelistPath} placeholder="C:\Users\..." autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void browsePickFolder("whitelist")}>{t("native_pick_folder")}</button>
+          </div>
         </label>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "标签（可选）" : "Label (optional)"}</span>
@@ -1610,13 +1793,16 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           {/each}
         {/if}
       </section>
+      {/if}
+      {#if activeTab === "backup"}
       <section class="st-section" data-section="08">
-        <div class="st-sec-title">08 · {appState.lang === "zh" ? "30 步快照与冷块 GC" : "Snapshots & cold GC"}</div>
+        <div class="st-sec-title">08 · {t("backup_snapshots")}</div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "保留" : "Retained"}</span>
           <b class="f-mono">{vaultStore.snapshots.length} / {vaultStore.snapshotsMaxRetained}</b>
         </div>
+        <div class="st-hint f-mono">{t("backup_auto_note")}</div>
         {#if !hasTauriRuntime()}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "预览模式·非持久化 · 展示只读示例" : "Preview · non-persistent · read-only sample"}</div>
         {/if}
@@ -1666,28 +1852,17 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {#if rollbackResult}
           <div class="st-hint f-mono">{appState.lang === "zh" ? `已恢复代次 ${rollbackResult.restored_generation} · 安全快照 ${rollbackResult.safety_pre_snapshot_id ?? "—"}` : `Restored generation ${rollbackResult.restored_generation} · safety ${rollbackResult.safety_pre_snapshot_id ?? "—"}`}</div>
         {/if}
-        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "24 小时孤儿冷块 GC" : "24h orphan cold GC"}</div>
-        <div class="st-actions">
-          <button class="btn btn-xs" onclick={() => void doColdGc()} disabled={gcBusy}>{gcBusy ? (appState.lang === "zh" ? "执行中" : "Running") : (appState.lang === "zh" ? "执行 24h 孤儿冷块 GC" : "Run 24h cold GC")}</button>
-        </div>
-        {#if gcError}
-          <div class="st-err f-mono" role="alert">{gcError}</div>
-        {/if}
-        {#if vaultStore.lastGcResult}
-          <div class="st-snap-meta f-mono">scanned {vaultStore.lastGcResult.scanned_blobs} · kept_root {vaultStore.lastGcResult.kept_by_root_set} · grace_24h {vaultStore.lastGcResult.kept_by_grace_24h} · deleted {vaultStore.lastGcResult.deleted_blobs} · {fmtBytes(vaultStore.lastGcResult.reclaimed_bytes)}</div>
-          {#if vaultStore.lastGcResult.aborted_reason}
-            <div class="st-warn f-mono" role="alert">
-              <span>{appState.lang === "zh" ? `未删任何冷块：${vaultStore.lastGcResult.aborted_reason}` : `No blobs deleted: ${vaultStore.lastGcResult.aborted_reason}`}</span>
-            </div>
-          {/if}
-        {/if}
       </section>
       <section class="st-section" data-section="09">
-        <div class="st-sec-title">09 · {appState.lang === "zh" ? "便携灾备与防锁定导出" : "Portable backup & export"}</div>
+        <div class="st-sec-title">09 · {t("backup_avbackup")}</div>
         <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "导出" : "Export"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
-          <input class="st-input f-mono" type="text" bind:value={avExpPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" bind:value={avExpPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("export")}>{t("native_save_backup")}</button>
+            <button class="btn btn-xs" onclick={() => void revealPath(avExpPath)} disabled={!avExpPath.trim()}>{t("native_open_folder")}</button>
+          </div>
         </label>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
@@ -1704,12 +1879,19 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <div class="st-err f-mono" role="alert">{avExpError}</div>
         {/if}
         {#if avExpResult}
-          <div class="st-snap-meta f-mono">gen #{avExpResult.generation} · {avExpResult.blob_count} blobs · {fmtBytes(avExpResult.total_bytes)} · {avExpResult.cipher_integrity_ok ? "integrity ok" : "integrity error"}</div>
+          <div class="st-snap-meta f-mono">{t("backup_av_ok")}</div>
+          <details class="st-details">
+            <summary class="st-summary">{t("tech_details")}</summary>
+            <div class="st-snap-meta f-mono">gen #{avExpResult.generation} · {avExpResult.blob_count} blobs · {fmtBytes(avExpResult.total_bytes)} · {avExpResult.cipher_integrity_ok ? "integrity ok" : "integrity error"}</div>
+          </details>
         {/if}
         <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "复活" : "Restore"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "备份路径" : "Backup path"}</span>
-          <input class="st-input f-mono" type="text" bind:value={avResPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" bind:value={avResPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("restore")}>{t("native_pick_backup")}</button>
+          </div>
         </label>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "凭证方式" : "Credential"}</span>
@@ -1740,50 +1922,14 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <div class="st-err f-mono" role="alert">{avResError}</div>
         {/if}
         {#if avResDevice !== null || avResCount !== null}
-          <div class="st-snap-meta f-mono">recast {avResDevice ?? "—"} · {avResCount ?? 0} blobs</div>
-        {/if}
-        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "防锁定导出" : "Anti-lock export"}</div>
-        <label class="st-field">
-          <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
-          <input class="st-input f-mono" type="text" bind:value={paPath} placeholder="D:\\exports\\vault.json" autocomplete="off" spellcheck={false} />
-        </label>
-        <div class="st-row">
-          <span class="st-label">{appState.lang === "zh" ? "格式" : "Format"}</span>
-          <div class="seg" role="group" aria-label="format">
-            <button class="seg-b" class:on={paFormat === "json_bundle"} onclick={() => { paFormat = "json_bundle"; }}>json</button>
-            <button class="seg-b" class:on={paFormat === "csv_table"} onclick={() => { paFormat = "csv_table"; }}>csv</button>
-            <button class="seg-b" class:on={paFormat === "zip_archive"} onclick={() => { paFormat = "zip_archive"; }}>zip</button>
-          </div>
-        </div>
-        <label class="st-field">
-          <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
-          <input class="st-input f-mono" type="password" bind:value={paPass} autocomplete="current-password" />
-        </label>
-        <label class="st-check">
-          <input type="checkbox" bind:checked={paIncludeSecrets} />
-          <span>{appState.lang === "zh" ? "包含明文秘密（高风险）" : "Include secrets (high risk)"}</span>
-        </label>
-        {#if paIncludeSecrets}
-          <div class="st-warn f-mono" role="alert">
-            <span>{appState.lang === "zh" ? "警告：明文秘密将写入导出文件，请存放在离线介质并及时粉碎" : "Warning: secrets will be written in plaintext · keep offline and shred after use"}</span>
-          </div>
-        {/if}
-        <label class="st-check">
-          <input type="checkbox" bind:checked={paIncludeArchived} />
-          <span>{appState.lang === "zh" ? "包含已归档" : "Include archived"}</span>
-        </label>
-        <div class="st-actions">
-          <button class="btn btn-xs btn-gold" onclick={() => void doExportPortable()} disabled={paBusy}>{paBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : (appState.lang === "zh" ? "导出便携包" : "Export package")}</button>
-        </div>
-        {#if paError}
-          <div class="st-err f-mono" role="alert">{paError}</div>
-        {/if}
-        {#if paResult}
-          <div class="st-snap-meta f-mono">{paResult.entity_count} entities · {paResult.edge_count} edges · secrets {paResult.secret_fields_exported} · {fmtBytes(paResult.size_bytes)} · {paResult.sha256}</div>
+          <details class="st-details">
+            <summary class="st-summary">{t("tech_details")}</summary>
+            <div class="st-snap-meta f-mono">recast {avResDevice ?? "—"} · {avResCount ?? 0} blobs</div>
+          </details>
         {/if}
       </section>
       <section class="st-section" data-section="10">
-        <div class="st-sec-title">10 · {appState.lang === "zh" ? "离线 HTML 胶囊（小于 300KB）" : "Offline capsule (<300KB)"}</div>
+        <div class="st-sec-title">10 · {t("backup_capsule")}</div>
         <div class="st-redline" role="note">
           <span>{appState.lang === "zh" ? "红线：邮件正文/附件、邮件 OTP、SSH 私钥与浏览器 storageState 永久禁出" : "Red line: mail body/attachments, OTP, SSH private keys, and storageState are permanently blocked"}</span>
         </div>
@@ -1797,7 +1943,11 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         </label>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
-          <input class="st-input f-mono" type="text" bind:value={capPath} placeholder="D:\\capsule\\offline.html" autocomplete="off" spellcheck={false} />
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" bind:value={capPath} placeholder="D:\\capsule\\offline.html" autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("capsule")}>{t("native_save_capsule")}</button>
+            <button class="btn btn-xs" onclick={() => void revealPath(capPath)} disabled={!capPath.trim()}>{t("native_open_folder")}</button>
+          </div>
         </label>
         <label class="st-check">
           <input type="checkbox" bind:checked={capTotp} />
@@ -1815,15 +1965,167 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <div class="st-err f-mono" role="alert">{capError}</div>
         {/if}
         {#if capResult}
+          <div class="st-snap-meta f-mono">{t("capsule_size_ok", { n: capResult.entity_count })}</div>
           {#if capResult.size_bytes === 0}
-            <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {appState.lang === "zh" ? "体积待实际生成时测算（上限 300 KB / 解压明文上限 1 MiB）" : "Size measured on generate (limit 300 KB / 1 MiB plaintext)"} · {capResult.csp_script_sha256}</div>
+            <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "体积待实际生成时测算（上限 300 KB / 解压明文上限 1 MiB）" : "Size measured on generate (limit 300 KB / 1 MiB plaintext)"}</div>
           {:else}
-            <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {fmtBytes(capResult.size_bytes)} · {capResult.under_300kb_budget ? (appState.lang === "zh" ? "under 300KB（已达标）" : "under 300KB") : (appState.lang === "zh" ? "over 300KB（超限）" : "over 300KB")} · {capResult.csp_script_sha256}</div>
+            <div class="st-snap-meta f-mono">{fmtBytes(capResult.size_bytes)} · {capResult.under_300kb_budget ? t("capsule_budget_ok") : t("capsule_budget_over")}</div>
           {/if}
-          <div class="st-snap-meta f-mono">fields: {(capResult.allowed_fields_applied ?? []).join(", ") || "—"}</div>
-          <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
+          <details class="st-details">
+            <summary class="st-summary">{t("tech_details")}</summary>
+            <div class="st-snap-meta f-mono">csp {capResult.csp_script_sha256}</div>
+            <div class="st-snap-meta f-mono">fields: {(capResult.allowed_fields_applied ?? []).join(", ") || "—"}</div>
+            <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
+          </details>
         {/if}
       </section>
+      <section class="st-section" data-section="sync">
+        <div class="st-sec-title">SYNC · {t("sync_title")}</div>
+        {#if syncLoading}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
+        {/if}
+        {#if syncError}
+          <div class="st-err f-mono" role="alert">{syncError}</div>
+        {/if}
+        <div class="st-row">
+          <span class="st-label">{t("sync_enable")}</span>
+          <button class="st-toggle" class:on={vaultStore.syncConfig?.enabled === true} onclick={() => void toggleSyncEnabled()} disabled={!hasTauriRuntime() || syncSaving} aria-pressed={vaultStore.syncConfig?.enabled === true}>
+            {vaultStore.syncConfig?.enabled ? "ON" : "OFF"}
+          </button>
+        </div>
+        <label class="st-field">
+          <span>{t("sync_folder")}</span>
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" value={vaultStore.syncConfig?.sync_folder_path ?? ""} placeholder={appState.lang === "zh" ? "尚未选择同步目录" : "No sync folder selected"} readonly autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void browsePickFolder("sync")}>{t("native_pick_folder")}</button>
+            <button class="btn btn-xs" onclick={() => void revealPath(vaultStore.syncConfig?.sync_folder_path ?? "")} disabled={!vaultStore.syncConfig?.sync_folder_path}>{t("native_open_folder")}</button>
+          </div>
+        </label>
+        <label class="st-check">
+          <input type="checkbox" checked={vaultStore.syncConfig?.exclude_mail_messages ?? true} onchange={() => void toggleSyncExcludeMail()} disabled={!hasTauriRuntime() || syncSaving} />
+          <span>{t("sync_exclude_mail")}</span>
+        </label>
+        <label class="st-field">
+          <span>{t("sync_device_name")}</span>
+          <div class="st-path-row">
+            <input class="st-input f-mono" type="text" bind:value={syncDeviceName} placeholder={vaultStore.syncConfig?.device_name ?? ""} autocomplete="off" spellcheck={false} />
+            <button class="btn btn-xs" onclick={() => void saveSyncDeviceName()} disabled={syncSaving}>{t("sync_save_name")}</button>
+          </div>
+        </label>
+        <details class="st-details">
+          <summary class="st-summary">{t("sync_local_fp")}</summary>
+          <div class="st-snap-meta f-mono st-trunc" title={vaultStore.syncConfig?.device_public_key_b64 ?? ""}>{vaultStore.syncConfig?.device_public_key_b64 ?? "—"}</div>
+        </details>
+        <div class="st-sub-title f-mono">{t("sync_peers")}</div>
+        {#if vaultStore.syncPeers.length === 0}
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无对端设备" : "No peer devices"}</div>
+        {:else}
+          {#each vaultStore.syncPeers as peer (peer.device_id)}
+            <div class="st-snap-item">
+              <div class="st-snap-head">
+                <span class="f-mono st-trunc" title={peer.device_id}>{peer.device_name}</span>
+                <span class="st-snap-meta f-mono" title={peer.public_key_b64}>{shortFp(peer.public_key_b64)}</span>
+              </div>
+              <div class="st-snap-meta f-mono">seq {peer.last_verified_seq} · pending {peer.pending_count} · {peer.trusted ? t("sync_trusted") : t("sync_untrusted")}</div>
+              {#if peer.fork_quarantined}
+                <div class="st-warn f-mono" role="alert"><span>{t("sync_fork_alert")}</span></div>
+                <div class="st-actions">
+                  <button class="btn btn-xs btn-gold" onclick={() => void trustSyncPeer({ device_id: peer.device_id, trusted: peer.trusted, clear_fork_quarantine: true }).catch(() => {})}>{t("sync_clear_fork")}</button>
+                </div>
+              {/if}
+              <div class="st-actions">
+                <button class="btn btn-xs" onclick={() => void trustSyncPeer({ device_id: peer.device_id, trusted: !peer.trusted }).catch(() => {})}>{peer.trusted ? t("sync_untrust") : t("sync_trust")}</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        <div class="st-actions">
+          <button class="btn btn-xs" onclick={() => void refreshSync()} disabled={syncLoading}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
+          <button class="btn btn-xs btn-gold" onclick={() => void doExportSyncDelta()} disabled={syncExportBusy}>{syncExportBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : t("sync_export")}</button>
+          <button class="btn btn-xs btn-gold" onclick={() => void doScanApplySync()} disabled={syncScanBusy}>{syncScanBusy ? (appState.lang === "zh" ? "合并中" : "Merging") : t("sync_scan")}</button>
+        </div>
+        {#if syncExportResult}
+          <div class="st-snap-meta f-mono">exported seq {syncExportResult.exported_seq} · {syncExportResult.op_count} ops · {syncExportResult.blob_count} blobs</div>
+        {/if}
+        {#if syncScanResult}
+          <div class="st-snap-meta f-mono">applied {syncScanResult.applied_deltas} deltas · {syncScanResult.applied_ops} ops · conflicts {syncScanResult.conflicts_staged}</div>
+          {#if syncScanResult.conflicts_staged > 0}
+            <div class="st-warn f-mono" role="alert"><span>{t("sync_conflicts_hint", { n: syncScanResult.conflicts_staged })}</span></div>
+          {/if}
+        {/if}
+      </section>
+      <section class="st-section" data-section="adv">
+        <details class="st-details">
+          <summary class="st-summary">{t("adv_title")}</summary>
+          <div class="st-sub-title f-mono">{t("adv_plain")}</div>
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
+            <div class="st-path-row">
+              <input class="st-input f-mono" type="text" bind:value={paPath} placeholder="D:\\exports\\vault.json" autocomplete="off" spellcheck={false} />
+              <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("portable")}>{t("native_save_export")}</button>
+              <button class="btn btn-xs" onclick={() => void revealPath(paPath)} disabled={!paPath.trim()}>{t("native_open_folder")}</button>
+            </div>
+          </label>
+          <div class="st-row">
+            <span class="st-label">{appState.lang === "zh" ? "格式" : "Format"}</span>
+            <div class="seg" role="group" aria-label="format">
+              <button class="seg-b" class:on={paFormat === "json_bundle"} onclick={() => { paFormat = "json_bundle"; }}>json</button>
+              <button class="seg-b" class:on={paFormat === "csv_table"} onclick={() => { paFormat = "csv_table"; }}>csv</button>
+              <button class="seg-b" class:on={paFormat === "zip_archive"} onclick={() => { paFormat = "zip_archive"; }}>zip</button>
+            </div>
+          </div>
+          <label class="st-field">
+            <span>{appState.lang === "zh" ? "主口令" : "Master passphrase"}</span>
+            <input class="st-input f-mono" type="password" bind:value={paPass} autocomplete="current-password" />
+          </label>
+          <label class="st-check">
+            <input type="checkbox" bind:checked={paIncludeSecrets} />
+            <span>{appState.lang === "zh" ? "包含明文秘密（高风险）" : "Include secrets (high risk)"}</span>
+          </label>
+          {#if paIncludeSecrets}
+            <div class="st-warn f-mono" role="alert">
+              <span>{t("adv_plain_warn")}</span>
+            </div>
+          {/if}
+          <label class="st-check">
+            <input type="checkbox" bind:checked={paIncludeArchived} />
+            <span>{appState.lang === "zh" ? "包含已归档" : "Include archived"}</span>
+          </label>
+          <div class="st-actions">
+            <button class="btn btn-xs btn-gold" onclick={() => void doExportPortable()} disabled={paBusy}>{paBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : (appState.lang === "zh" ? "导出便携包" : "Export package")}</button>
+          </div>
+          {#if paError}
+            <div class="st-err f-mono" role="alert">{paError}</div>
+          {/if}
+          {#if paResult}
+            <div class="st-snap-meta f-mono">{paResult.entity_count} entities · {paResult.edge_count} edges · secrets {paResult.secret_fields_exported} · {fmtBytes(paResult.size_bytes)}</div>
+            <details class="st-details">
+              <summary class="st-summary">{t("tech_details")}</summary>
+              <div class="st-snap-meta f-mono">{paResult.sha256}</div>
+            </details>
+          {/if}
+          <div class="st-sub-title f-mono">{t("adv_gc")}</div>
+          <div class="st-hint f-mono">{t("adv_gc_note")}</div>
+          <div class="st-actions">
+            <button class="btn btn-xs" onclick={() => void doColdGc()} disabled={gcBusy}>{gcBusy ? (appState.lang === "zh" ? "执行中" : "Running") : t("adv_gc_run")}</button>
+          </div>
+          {#if gcError}
+            <div class="st-err f-mono" role="alert">{gcError}</div>
+          {/if}
+          {#if vaultStore.lastGcResult}
+            <details class="st-details">
+              <summary class="st-summary">{t("tech_details")}</summary>
+              <div class="st-snap-meta f-mono">scanned {vaultStore.lastGcResult.scanned_blobs} · kept_root {vaultStore.lastGcResult.kept_by_root_set} · grace_24h {vaultStore.lastGcResult.kept_by_grace_24h} · deleted {vaultStore.lastGcResult.deleted_blobs} · {fmtBytes(vaultStore.lastGcResult.reclaimed_bytes)}</div>
+            </details>
+            {#if vaultStore.lastGcResult.aborted_reason}
+              <div class="st-warn f-mono" role="alert">
+                <span>{appState.lang === "zh" ? `未删任何冷块：${vaultStore.lastGcResult.aborted_reason}` : `No blobs deleted: ${vaultStore.lastGcResult.aborted_reason}`}</span>
+              </div>
+            {/if}
+          {/if}
+        </details>
+      </section>
+      {/if}
     </div>
   </div>
 {/if}
@@ -1834,9 +2136,10 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     background: var(--drawer-scrim); z-index: var(--z-drawer);
   }
   .settings-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 28px; width: 380px; max-width: 92vw;
+    position: fixed; top: 44px; right: 0; bottom: 28px; width: 420px; max-width: 92vw;
     background: var(--bg-1); border-left: 1px solid var(--l-1);
     display: flex; flex-direction: column; z-index: var(--z-drawer);
+    overflow-x: hidden;
   }
   .st-head {
     height: 40px; display: flex; align-items: center; justify-content: space-between;
@@ -1845,6 +2148,16 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   .st-head strong { font-size: 13px; color: var(--t-1); }
   .st-head-actions { display: flex; align-items: center; gap: 6px; }
   .st-sub { font-size: 11.5px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
+  .st-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--l-1); flex: none; background: var(--bg-1); }
+  .st-tab {
+    flex: 1; border: none; border-bottom: 1px solid transparent; background: transparent;
+    color: var(--t-3); font-size: 11.5px; line-height: 1.45; padding: 7px 4px; cursor: pointer;
+    min-height: 32px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .st-tab:hover { color: var(--t-1); background: var(--hov); }
+  .st-tab.on { color: var(--gold); border-bottom-color: var(--gold); background: var(--act); }
+  .st-path-row { display: flex; gap: 6px; align-items: center; }
+  .st-path-row .st-input { flex: 1; min-width: 0; }
   .st-body { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
   .st-section { display: flex; flex-direction: column; gap: 6px; }
   .st-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.02em; }
