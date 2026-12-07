@@ -79,6 +79,7 @@ mod security;
 // 与 `crate::core::staging` 同名会遮蔽核心模块，文件仍保持 `commands/staging.rs`。
 #[path = "staging.rs"]
 mod staging_commands;
+mod sync;
 mod vault;
 
 pub use backup::*;
@@ -87,6 +88,7 @@ pub use mail::*;
 pub use p2b_tools::*;
 pub use security::*;
 pub use staging_commands::*;
+pub use sync::*;
 pub use vault::*;
 
 // 显式固化 `otp_copy_receipt` 的 pub(crate) 重导出契约；glob 已带入同名项，

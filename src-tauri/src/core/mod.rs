@@ -23,6 +23,7 @@ pub mod shred_scanner;
 pub mod ssh_workshop;
 pub mod staging;
 pub mod storage;
+pub mod sync;
 
 #[cfg(test)]
 mod contract_tests;
