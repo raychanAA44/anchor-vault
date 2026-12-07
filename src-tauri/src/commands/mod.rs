@@ -73,6 +73,7 @@ use crate::{local_engine, ollama, password_pattern};
 
 mod backup;
 mod dialog;
+mod import;
 mod mail;
 mod p2b_tools;
 mod security;
@@ -83,6 +84,7 @@ mod vault;
 
 pub use backup::*;
 pub use dialog::*;
+pub use import::*;
 pub use mail::*;
 pub use p2b_tools::*;
 pub use security::*;
