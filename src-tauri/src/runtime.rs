@@ -30,6 +30,7 @@ use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope::{
     self, EnvelopeError, VaultEnvelope, VaultProcessLock, ENVELOPE_FILE,
 };
+#[cfg(any(debug_assertions, test))]
 use crate::core::storage::keys::VaultKeys;
 use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};

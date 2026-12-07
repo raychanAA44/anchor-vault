@@ -25,6 +25,7 @@ pub mod ssh_workshop;
 pub mod staging;
 pub mod storage;
 pub mod sync;
+pub mod totp;
 
 #[cfg(test)]
 mod contract_tests;

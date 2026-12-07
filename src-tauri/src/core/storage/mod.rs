@@ -8,6 +8,7 @@
 
 pub mod cold;
 pub mod envelope;
+#[cfg(any(debug_assertions, test))]
 pub mod keys;
 pub mod sqlcipher;
 

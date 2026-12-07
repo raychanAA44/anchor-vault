@@ -81,6 +81,35 @@ pub struct RollbackBatchOutcome {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EdgePostSnapshot {
+    id: String,
+    from_entity_id: String,
+    to_entity_id: String,
+    relation: String,
+    metadata_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PostVersionsV2 {
+    #[serde(default)]
+    entities: BTreeMap<String, i64>,
+    #[serde(default)]
+    edges: Vec<EdgePostSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PostVersionsPayload {
+    Legacy(BTreeMap<String, i64>),
+    V2(PostVersionsV2),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PreImages {
     #[serde(default)]
@@ -256,10 +285,21 @@ pub fn commit_import_batch(
         post_versions.insert(entity.id.clone(), version);
     }
 
+    let mut edge_snapshots = Vec::with_capacity(plan.created_edges.len());
+    for edge in &plan.created_edges {
+        let snapshot = load_edge_post_snapshot(&tx, &edge.id)?.ok_or_else(|| {
+            RepoError::Storage(format!("新建边写入后缺失: {}", edge.id))
+        })?;
+        edge_snapshots.push(snapshot);
+    }
+
     let pre_images_json = serde_json::to_string(&pre_images)
         .map_err(|err| RepoError::Storage(format!("序列化导入前快照失败: {err}")))?;
-    let post_versions_json = serde_json::to_string(&post_versions)
-        .map_err(|err| RepoError::Storage(format!("序列化导入后版本失败: {err}")))?;
+    let post_versions_json = serde_json::to_string(&PostVersionsPayload::V2(PostVersionsV2 {
+        entities: post_versions,
+        edges: edge_snapshots,
+    }))
+    .map_err(|err| RepoError::Storage(format!("序列化导入后版本失败: {err}")))?;
     tx.execute(
         "INSERT INTO import_batches \
          (id, source_format, created_at, status, summary_json, pre_images_json, post_versions_json) \
@@ -412,8 +452,22 @@ pub fn rollback_import_batch(
 
     let pre_images: PreImages = serde_json::from_str(&batch.pre_images_json)
         .map_err(|err| RepoError::Storage(format!("导入前快照损坏: {err}")))?;
-    let post_versions: BTreeMap<String, i64> = serde_json::from_str(&batch.post_versions_json)
-        .map_err(|err| RepoError::Storage(format!("导入后版本快照损坏: {err}")))?;
+    let (post_versions, edge_snapshots): (
+        BTreeMap<String, i64>,
+        Option<BTreeMap<String, EdgePostSnapshot>>,
+    ) = match serde_json::from_str::<PostVersionsPayload>(&batch.post_versions_json)
+        .map_err(|err| RepoError::Storage(format!("导入后版本快照损坏: {err}")))?
+    {
+        PostVersionsPayload::Legacy(entities) => (entities, None),
+        PostVersionsPayload::V2(v2) => {
+            let map = v2
+                .edges
+                .into_iter()
+                .map(|edge| (edge.id.clone(), edge))
+                .collect();
+            (v2.entities, Some(map))
+        }
+    };
     let created_edge_ids = pre_images
         .created_edges
         .iter()
@@ -422,13 +476,30 @@ pub fn rollback_import_batch(
 
     let tx = begin(db)?;
 
-    // 1) 先清理本批次新建的边，避免后续删除实体触发外键级联误伤。
+    // 1) 仅删除仍与导入后快照完全一致的新建边；已被改绑/修改的边保留为受保护外部依赖。
+    let mut reverted_edge_ids = BTreeSet::new();
+    let mut preserved_modified_edges = 0u64;
     for edge_id in &created_edge_ids {
-        tx.execute(
-            "DELETE FROM edges WHERE id = ?1;",
-            rusqlite::params![edge_id],
-        )
-        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+        let Some(current_edge) = load_edge_post_snapshot(&tx, edge_id)? else {
+            reverted_edge_ids.insert(edge_id.clone());
+            continue;
+        };
+        let matches_snapshot = match &edge_snapshots {
+            Some(snapshots) => snapshots
+                .get(edge_id)
+                .is_some_and(|expected| edge_matches_snapshot(&current_edge, expected)),
+            None => true,
+        };
+        if matches_snapshot {
+            tx.execute(
+                "DELETE FROM edges WHERE id = ?1;",
+                rusqlite::params![edge_id],
+            )
+            .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+            reverted_edge_ids.insert(edge_id.clone());
+        } else {
+            preserved_modified_edges += 1;
+        }
     }
 
     let mut outcome = RollbackBatchOutcome {
@@ -511,7 +582,7 @@ pub fn rollback_import_batch(
             outcome.skipped_modified_after_import += 1;
             continue;
         }
-        if has_external_dependents(&tx, &created.entity_id, &created_edge_ids)? {
+        if has_external_dependents(&tx, &created.entity_id, &reverted_edge_ids)? {
             outcome.skipped_has_dependents += 1;
             continue;
         }
@@ -564,7 +635,10 @@ pub fn rollback_import_batch(
         }
     }
 
-    if outcome.skipped_modified_after_import > 0 || outcome.skipped_has_dependents > 0 {
+    if outcome.skipped_modified_after_import > 0
+        || outcome.skipped_has_dependents > 0
+        || preserved_modified_edges > 0
+    {
         outcome.status = BATCH_STATUS_PARTIAL.to_string();
     }
     tx.execute(
@@ -578,10 +652,46 @@ pub fn rollback_import_batch(
     Ok(outcome)
 }
 
+fn load_edge_post_snapshot(
+    conn: &rusqlite::Connection,
+    edge_id: &str,
+) -> RepoResult<Option<EdgePostSnapshot>> {
+    conn.query_row(
+        "SELECT id, from_entity_id, to_entity_id, relation, metadata_json, group_id, version \
+         FROM edges WHERE id = ?1;",
+        rusqlite::params![edge_id],
+        |row| {
+            Ok(EdgePostSnapshot {
+                id: row.get(0)?,
+                from_entity_id: row.get(1)?,
+                to_entity_id: row.get(2)?,
+                relation: row.get(3)?,
+                metadata_json: row.get(4)?,
+                group_id: row.get(5)?,
+                version: Some(row.get(6)?),
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(err.to_string())))
+}
+
+fn edge_matches_snapshot(current: &EdgePostSnapshot, expected: &EdgePostSnapshot) -> bool {
+    current.id == expected.id
+        && current.from_entity_id == expected.from_entity_id
+        && current.to_entity_id == expected.to_entity_id
+        && current.relation == expected.relation
+        && current.metadata_json == expected.metadata_json
+        && current.group_id == expected.group_id
+        && expected
+            .version
+            .is_none_or(|ver| current.version == Some(ver))
+}
+
 fn has_external_dependents(
     conn: &rusqlite::Connection,
     entity_id: &str,
-    created_edges: &BTreeSet<String>,
+    reverted_edges: &BTreeSet<String>,
 ) -> RepoResult<bool> {
     let mut stmt = conn
         .prepare("SELECT id FROM edges WHERE from_entity_id = ?1 OR to_entity_id = ?1;")
@@ -593,7 +703,7 @@ fn has_external_dependents(
         let edge_id = row.map_err(|err| {
             crate::core::storage::sqlcipher::DbError::Query(err.to_string())
         })?;
-        if !created_edges.contains(&edge_id) {
+        if !reverted_edges.contains(&edge_id) {
             return Ok(true);
         }
     }
@@ -699,5 +809,168 @@ mod tests {
         assert!(!json.contains("null"));
         let reparsed: PreImages = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed.updated.len(), 1);
+    }
+
+    #[test]
+    fn post_versions_payload_accepts_legacy_and_v2_formats() {
+        let legacy: PostVersionsPayload =
+            serde_json::from_str(r#"{"ent_a":1,"ent_b":2}"#).unwrap();
+        assert!(matches!(legacy, PostVersionsPayload::Legacy(_)));
+
+        let empty_legacy: PostVersionsPayload = serde_json::from_str("{}").unwrap();
+        assert!(matches!(empty_legacy, PostVersionsPayload::Legacy(_)));
+
+        let v2_json = serde_json::to_string(&PostVersionsPayload::V2(PostVersionsV2 {
+            entities: BTreeMap::from([("ent_a".to_string(), 1)]),
+            edges: vec![EdgePostSnapshot {
+                id: "edge_1".to_string(),
+                from_entity_id: "ent_a".to_string(),
+                to_entity_id: "ent_b".to_string(),
+                relation: "uses".to_string(),
+                metadata_json: "{}".to_string(),
+                group_id: None,
+                version: Some(1),
+            }],
+        }))
+        .unwrap();
+        assert!(!v2_json.contains("null"));
+        let parsed: PostVersionsPayload = serde_json::from_str(&v2_json).unwrap();
+        assert!(matches!(parsed, PostVersionsPayload::V2(_)));
+    }
+
+    fn build_identity(id: &str, name: &str, now_ms: i64) -> Entity {
+        Entity::new(
+            id,
+            name,
+            EntityAttributes::Identity(IdentityAttributes {
+                chinese_name: None,
+                first_name: Some(name.to_string()),
+                last_name: None,
+                subject_type: SubjectType::NaturalPerson,
+                date_of_birth: None,
+                incorporation_date: None,
+                nationality: None,
+                primary_address_id: None,
+                documents: Vec::new(),
+                notes: None,
+            }),
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn rollback_preserves_rebound_edge_and_protects_dependent_endpoint() {
+        let harness = ImportHarness::new("rollback-rebound-edge");
+        let external = seed_entity(&harness, "ExternalAnchor");
+
+        let from_ent = build_identity("ent_imp_from", "ImpFrom", 1_000);
+        let old_to_ent = build_identity("ent_imp_to", "ImpOldTo", 1_000);
+        let edge = crate::core::entities::Edge {
+            id: "edge_imp_1".to_string(),
+            from_entity_id: from_ent.id.clone(),
+            to_entity_id: old_to_ent.id.clone(),
+            relation: crate::core::entities::EdgeRelation::Uses,
+            group_id: None,
+            first_seen_at: Some(1_000),
+            last_seen_at: Some(1_000),
+            metadata: None,
+            risk_propagation: Vec::new(),
+            created_at: 1_000,
+        };
+        let plan = ImportBatchWritePlan {
+            batch_id: "imp_rebind_1".to_string(),
+            source_format: "csv".to_string(),
+            now_ms: 1_000,
+            undo_deadline_ms: 61_000,
+            summary_json: r#"{"created_count":2,"updated_count":0,"skipped_count":0,"failed_count":0,"failed_rows":[]}"#.to_string(),
+            groups: Vec::new(),
+            created_entities: vec![from_ent.clone(), old_to_ent.clone()],
+            updated_entities: Vec::new(),
+            created_edges: vec![edge],
+        };
+        commit_import_batch(&harness.db, &harness.cold, &harness.pwd, &plan).unwrap();
+
+        // 用户在图谱上改绑该边到外部实体 `external`，并变更关系类型。
+        let rebound = crate::core::storage::sqlcipher::repo::rebind_edge(
+            &harness.db,
+            &crate::ipc::RebindEdgeRequest {
+                edge_id: "edge_imp_1".to_string(),
+                new_from_entity_id: None,
+                new_to_entity_id: Some(external.id.clone()),
+                new_relation: Some(crate::core::entities::EdgeRelation::BoundTo),
+                group_id: None,
+                note: Some("user graph rebind".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(rebound.edge.to_entity_id, external.id);
+
+        let outcome =
+            rollback_import_batch(&harness.db, &harness.cold, "imp_rebind_1", 2_000).unwrap();
+        assert_eq!(outcome.status, BATCH_STATUS_PARTIAL);
+        assert_eq!(outcome.skipped_has_dependents, 1);
+        assert_eq!(outcome.reverted_created, 1);
+
+        // 改绑后的边完整保留（未被误删）。
+        let persisted_edge = load_edge_post_snapshot(harness.db.conn(), "edge_imp_1")
+            .unwrap()
+            .expect("改绑后的边必须完整保留");
+        assert_eq!(persisted_edge.from_entity_id, from_ent.id);
+        assert_eq!(persisted_edge.to_entity_id, external.id);
+        assert_eq!(persisted_edge.relation, "bound_to");
+
+        // 受改绑边依赖的端点不得被误删；未受依赖的旧端点正常回滚删除。
+        assert!(
+            load_entity_by_id(harness.db.conn(), &from_ent.id)
+                .unwrap()
+                .is_some(),
+            "受改绑边依赖的端点必须保留"
+        );
+        assert!(
+            load_entity_by_id(harness.db.conn(), &old_to_ent.id)
+                .unwrap()
+                .is_none(),
+            "已解绑的导入新建端点应正常回滚"
+        );
+    }
+
+    #[test]
+    fn rollback_deletes_unmodified_created_edge_and_entities_cleanly() {
+        let harness = ImportHarness::new("rollback-untouched-edge");
+        let from_ent = build_identity("ent_imp_u1", "ImpU1", 1_000);
+        let to_ent = build_identity("ent_imp_u2", "ImpU2", 1_000);
+        let edge = crate::core::entities::Edge {
+            id: "edge_imp_u1".to_string(),
+            from_entity_id: from_ent.id.clone(),
+            to_entity_id: to_ent.id.clone(),
+            relation: crate::core::entities::EdgeRelation::Uses,
+            group_id: None,
+            first_seen_at: Some(1_000),
+            last_seen_at: Some(1_000),
+            metadata: None,
+            risk_propagation: Vec::new(),
+            created_at: 1_000,
+        };
+        let plan = ImportBatchWritePlan {
+            batch_id: "imp_clean_1".to_string(),
+            source_format: "csv".to_string(),
+            now_ms: 1_000,
+            undo_deadline_ms: 61_000,
+            summary_json: r#"{"created_count":2,"updated_count":0,"skipped_count":0,"failed_count":0,"failed_rows":[]}"#.to_string(),
+            groups: Vec::new(),
+            created_entities: vec![from_ent.clone(), to_ent.clone()],
+            updated_entities: Vec::new(),
+            created_edges: vec![edge],
+        };
+        commit_import_batch(&harness.db, &harness.cold, &harness.pwd, &plan).unwrap();
+
+        let outcome =
+            rollback_import_batch(&harness.db, &harness.cold, "imp_clean_1", 2_000).unwrap();
+        assert_eq!(outcome.status, BATCH_STATUS_ROLLED_BACK);
+        assert_eq!(outcome.reverted_created, 2);
+        assert_eq!(outcome.skipped_has_dependents, 0);
+        assert!(load_edge_post_snapshot(harness.db.conn(), "edge_imp_u1")
+            .unwrap()
+            .is_none());
     }
 }

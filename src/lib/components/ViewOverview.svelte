@@ -196,20 +196,24 @@
   async function copyTotp(accountId: string, label: string) {
     if (appState.mask) { showToast(t("mask_blocked")); return; }
     try {
-      if (totpAccountId !== accountId || !totpCode) await loadTotpFor(accountId);
-      if (!totpCode || totpAccountId !== accountId) { showToast(appState.lang === "zh" ? "该账号无 TOTP" : "No TOTP for this account"); return; }
-      let freshAt = 0; // 与 fresh 同步的取码时刻（0 = 未重新派生，不改周期标记）
-      const fresh = await (async () => {
-        const d = await getEntity(accountId);
-        const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
-        const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
-        if (!ref?.cold_blob_id) return totpCode;
-        const r = await revealSecret({ cold_blob_id: ref.cold_blob_id, target_entity_id: accountId, target_field: "totp" });
-        freshAt = Date.now();
-        return await deriveTotp(r.plaintext, freshAt);
-      })();
-      const res = await privateCopy({ text: fresh, target_entity_id: accountId, target_field: "totp", action: "totp_copy", kind: "totp_copy", context: "overview" }, `${t("copied")}: ${label}`);
-      if (res) { totpCode = fresh; if (freshAt > 0) totpStep = Math.floor(freshAt / 1000 / 30); }
+      const d = await getEntity(accountId);
+      const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+      const ref = attrs?.["totp_secret_ref"] as { cold_blob_id?: string } | undefined;
+      if (!ref?.cold_blob_id) { showToast(appState.lang === "zh" ? "该账号无 TOTP" : "No TOTP for this account"); return; }
+      const res = await privateCopy(
+        {
+          cold_blob_id: ref.cold_blob_id,
+          target_entity_id: accountId,
+          target_field: "attributes.totp_secret_ref",
+          action: "totp_copy",
+          kind: "totp_copy",
+          context: "overview",
+        },
+        `${t("copied")}: ${label}`,
+      );
+      if (res && totpAccountId === accountId) {
+        void loadTotpFor(accountId);
+      }
     } catch { showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed"); }
   }
 

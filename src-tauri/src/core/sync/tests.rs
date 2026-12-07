@@ -890,3 +890,65 @@ fn path_traversal_bad_names_and_vault_dir_are_rejected() {
     }
     let _ = Zeroizing::new(0u8);
 }
+
+#[test]
+fn unc_device_and_remote_drive_paths_are_rejected_before_fs_access() {
+    let dev = SyncDeviceHarness::new("unc-guard", "devA");
+
+    for bad_unc in [
+        r"\\server\share\vault",
+        "//server/share/vault",
+        r"\\?\UNC\server\share\vault",
+        r"\\?\unc\server\share\vault",
+        r"\\.\C:\vault",
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\vault",
+    ] {
+        let err = super::resolve_sync_root(bad_unc, &dev.vault_dir, true).unwrap_err();
+        assert!(
+            err.message.contains("UNC") || err.message.contains("设备") || err.message.contains("本机磁盘"),
+            "unexpected error for {bad_unc}: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("不可访问") && !err.message.contains("不存在"),
+            "must reject {bad_unc} before touching filesystem, got: {}",
+            err.message
+        );
+
+        let reparse_err = super::reject_reparse_chain(Path::new(bad_unc)).unwrap_err();
+        assert!(
+            !reparse_err.message.contains("不可访问") && !reparse_err.message.contains("不存在"),
+            "reject_reparse_chain must reject {bad_unc} before touching filesystem, got: {}",
+            reparse_err.message
+        );
+
+        assert!(update_config(
+            &dev.env(1_000),
+            UpdateSyncConfigRequest {
+                sync_folder_path: Some(bad_unc.to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    // `fs::canonicalize` 返回的本机 verbatim 盘符路径 `\\?\X:\...` 仍被正确识别为盘符根。
+    assert_eq!(
+        super::extract_windows_drive_root(r"\\?\C:\Users\demo\sync").as_deref(),
+        Some("C:\\")
+    );
+    assert_eq!(
+        super::extract_windows_drive_root("z:/mapped/sync").as_deref(),
+        Some("Z:\\")
+    );
+
+    // 盘符类型纯函数判定：DRIVE_REMOTE(4) / UNKNOWN(0) / NO_ROOT_DIR(1) 拒；DRIVE_FIXED(3) 放行。
+    assert!(super::validate_drive_type(super::DRIVE_FIXED, "C:\\").is_ok());
+    assert!(super::validate_drive_type(super::DRIVE_REMOVABLE, "E:\\").is_ok());
+    assert!(super::validate_drive_type(super::DRIVE_RAMDISK, "R:\\").is_ok());
+    let remote_err = super::validate_drive_type(super::DRIVE_REMOTE, "Z:\\").unwrap_err();
+    assert!(remote_err.message.contains("本机磁盘"));
+    assert!(super::validate_drive_type(super::DRIVE_UNKNOWN, "Z:\\").is_err());
+    assert!(super::validate_drive_type(super::DRIVE_NO_ROOT_DIR, "Z:\\").is_err());
+    assert!(super::validate_drive_type(super::DRIVE_CDROM, "D:\\").is_err());
+}

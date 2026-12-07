@@ -37,8 +37,129 @@ pub(crate) fn metadata_is_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+pub(crate) const DRIVE_UNKNOWN: u32 = 0;
+pub(crate) const DRIVE_NO_ROOT_DIR: u32 = 1;
+pub(crate) const DRIVE_REMOVABLE: u32 = 2;
+pub(crate) const DRIVE_FIXED: u32 = 3;
+pub(crate) const DRIVE_REMOTE: u32 = 4;
+pub(crate) const DRIVE_CDROM: u32 = 5;
+pub(crate) const DRIVE_RAMDISK: u32 = 6;
+
+#[cfg(windows)]
+mod win32_drive {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+
+    pub(super) fn query_drive_type(root: &str) -> u32 {
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` 是以 NUL 结尾的有效 UTF-16 盘符根字符串，仅在同步调用期内借用。
+        unsafe { GetDriveTypeW(wide.as_ptr()) }
+    }
+}
+
+/// 纯字符串拦截 UNC 共享路径与 Windows 设备命名空间路径，绝不触碰任何文件系统/SMB 探测。
+pub(crate) fn reject_unc_or_device_prefix(raw: &str) -> Result<(), IpcError> {
+    if raw.starts_with("//") || raw.starts_with(r"\/") || raw.starts_with(r"/\") {
+        return Err(IpcError::invalid_argument(
+            "同步目录禁止使用 UNC 网络共享路径，必须位于本机磁盘（由 Syncthing/NAS/iCloud 客户端负责本机同步）",
+        ));
+    }
+    let slash_norm = raw.replace('/', "\\");
+    let lower = slash_norm.to_ascii_lowercase();
+    if lower == r"\\?\unc" || lower.starts_with(r"\\?\unc\") {
+        return Err(IpcError::invalid_argument(
+            "同步目录禁止使用 UNC 网络共享路径，必须位于本机磁盘（由 Syncthing/NAS/iCloud 客户端负责本机同步）",
+        ));
+    }
+    if lower == r"\\." || lower.starts_with(r"\\.\") {
+        return Err(IpcError::invalid_argument(
+            "同步目录禁止使用 Windows 设备命名空间路径（\\\\.\\），必须位于本机磁盘",
+        ));
+    }
+    if lower == r"\\?" || lower.starts_with(r"\\?\") {
+        // 仅允许 `fs::canonicalize` 返回的本机盘符 verbatim 路径 `\\?\X:\...`。
+        let bytes = raw.as_bytes();
+        let valid_local_verbatim = bytes.len() >= 7
+            && raw.starts_with(r"\\?\")
+            && bytes[4].is_ascii_alphabetic()
+            && bytes[5] == b':'
+            && bytes[6] == b'\\';
+        if !valid_local_verbatim {
+            return Err(IpcError::invalid_argument(
+                "同步目录禁止使用非本机盘符的设备/UNC 路径，必须位于本机磁盘",
+            ));
+        }
+        return Ok(());
+    }
+    if slash_norm.starts_with(r"\\") {
+        return Err(IpcError::invalid_argument(
+            "同步目录禁止使用 UNC 网络共享路径，必须位于本机磁盘（由 Syncthing/NAS/iCloud 客户端负责本机同步）",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_windows_drive_root(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if raw.starts_with(r"\\?\")
+        && bytes.len() >= 7
+        && bytes[4].is_ascii_alphabetic()
+        && bytes[5] == b':'
+        && bytes[6] == b'\\'
+    {
+        return Some(format!("{}:\\", (bytes[4] as char).to_ascii_uppercase()));
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()));
+    }
+    None
+}
+
+pub(crate) fn validate_drive_type(drive_type: u32, root: &str) -> Result<(), IpcError> {
+    match drive_type {
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK => Ok(()),
+        DRIVE_REMOTE => Err(IpcError::invalid_argument(format!(
+            "同步目录必须位于本机磁盘，禁止使用远程网络映射盘 ({root})；请改用本机目录，由 Syncthing/NAS/iCloud 客户端负责本机同步"
+        ))),
+        DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR => Err(IpcError::invalid_argument(format!(
+            "同步目录盘符不可用或非本机磁盘 ({root}, drive_type={drive_type})；同步目录必须位于本机磁盘，由 Syncthing/NAS/iCloud 客户端负责本机同步"
+        ))),
+        DRIVE_CDROM => Err(IpcError::invalid_argument(format!(
+            "同步目录不支持只读光驱 ({root})；同步目录必须位于可写本机磁盘"
+        ))),
+        other => Err(IpcError::invalid_argument(format!(
+            "同步目录盘符类型不受支持 ({root}, drive_type={other})；同步目录必须位于本机磁盘"
+        ))),
+    }
+}
+
+fn reject_nonlocal_sync_path(raw: &str, require_drive_root: bool) -> Result<(), IpcError> {
+    reject_unc_or_device_prefix(raw)?;
+    #[cfg(windows)]
+    {
+        if let Some(drive_root) = extract_windows_drive_root(raw) {
+            let drive_type = win32_drive::query_drive_type(&drive_root);
+            validate_drive_type(drive_type, &drive_root)?;
+        } else if require_drive_root {
+            return Err(IpcError::invalid_argument(
+                "同步目录必须位于本机磁盘，禁止使用远程共享或非盘符绝对路径",
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = require_drive_root;
+    Ok(())
+}
+
 /// 逐级拒绝路径自身及其所有祖先中的符号链接 / junction / mount point。
 pub(crate) fn reject_reparse_chain(path: &Path) -> Result<(), IpcError> {
+    reject_nonlocal_sync_path(&path.to_string_lossy(), path.is_absolute())?;
     for ancestor in path.ancestors() {
         let metadata = fs::symlink_metadata(ancestor).map_err(|err| {
             IpcError::invalid_argument(format!(
@@ -202,10 +323,12 @@ pub(crate) fn resolve_sync_root(
     if trimmed.contains('\0') {
         return Err(IpcError::invalid_argument("同步目录不得包含 NUL"));
     }
+    reject_unc_or_device_prefix(trimmed)?;
     let candidate = Path::new(trimmed);
     if !candidate.is_absolute() {
         return Err(IpcError::invalid_argument("同步目录必须是绝对路径"));
     }
+    reject_nonlocal_sync_path(trimmed, true)?;
     for component in candidate.components() {
         if matches!(component, Component::ParentDir | Component::CurDir) {
             return Err(IpcError::invalid_argument(

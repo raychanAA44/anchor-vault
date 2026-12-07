@@ -7,7 +7,7 @@
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast } from "../stores/appState.svelte";
-  import { hasTauriRuntime, lockVault, reset as resetVaultStore, revealSecret, privateCopy } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy } from "../stores/vaultStore.svelte";
   import { openImportWizard } from "../stores/navigationStore.svelte";
   import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
   import { t } from "../i18n";
@@ -227,34 +227,6 @@
     item.action();
   }
 
-  // Web Crypto 离线 TOTP（复用 ViewOverview 推导：Base32 解码 + HMAC-SHA1 动态截断）。
-  function b32Decode(s: string): Uint8Array {
-    const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    const clean = s.trim().replace(/=+$/, "").toUpperCase().replace(/[^A-Z2-7]/g, "");
-    let bits = 0; let val = 0; const out: number[] = [];
-    for (const ch of clean) {
-      val = (val << 5) | alpha.indexOf(ch);
-      bits += 5;
-      if (bits >= 8) { out.push((val >>> (bits - 8)) & 0xff); bits -= 8; }
-    }
-    return new Uint8Array(out);
-  }
-
-  async function deriveTotp(base32Secret: string, atMs: number): Promise<string> {
-    const keyBytes = b32Decode(base32Secret);
-    if (keyBytes.length === 0) throw new Error("empty secret");
-    const counter = Math.floor(atMs / 1000 / 30);
-    const msg = new Uint8Array(8);
-    let c = counter;
-    for (let i = 7; i >= 0; i -= 1) { msg[i] = c & 0xff; c = Math.floor(c / 256); }
-    const subtle = (window.crypto as unknown as { subtle: SubtleCrypto }).subtle;
-    const key = await subtle.importKey("raw", keyBytes as unknown as BufferSource, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
-    const sig = new Uint8Array(await subtle.sign("HMAC", key, msg as unknown as BufferSource));
-    const off = sig[sig.length - 1] & 0x0f;
-    const bin = ((sig[off] & 0x7f) << 24) | (sig[off + 1] << 16) | (sig[off + 2] << 8) | sig[off + 3];
-    return String(bin % 1000000).padStart(6, "0");
-  }
-
   function highlightedAsset(): Item | null {
     const item = results[selected];
     if (item && item.group === "asset" && item.assetId) return item;
@@ -318,21 +290,18 @@
         showToast(t("palette_no_totp"));
         return;
       }
-      const r = await revealSecret({ cold_blob_id: totpRef.cold_blob_id, target_entity_id: item.assetId, target_field: "totp" });
-      let code = await deriveTotp(r.plaintext, Date.now());
-      await privateCopy(
+      const res = await privateCopy(
         {
-          text: code,
+          cold_blob_id: totpRef.cold_blob_id,
           target_entity_id: item.assetId,
-          target_field: "totp",
+          target_field: "attributes.totp_secret_ref",
           action: "totp_copy",
           kind: "totp_copy",
           context: "vault",
         },
         t("copied"),
       );
-      code = "";
-      close();
+      if (res) close();
     } catch (raw) {
       const err = raw as { message?: string };
       showToast(err.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));

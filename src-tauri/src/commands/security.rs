@@ -295,6 +295,21 @@ pub async fn vault_rotate_passphrase(
     })
 }
 
+fn salted_copy_receipt(
+    domain: &str,
+    cold_blob_id: &str,
+    scope_id: &str,
+    session_epoch: u64,
+) -> Result<String, IpcError> {
+    let salt = crypto::random_bytes::<16>()
+        .map_err(|err| IpcError::storage(format!("生成隐私复制回执盐失败: {err}")))?;
+    let material = format!(
+        "{domain}:{}:{cold_blob_id}:{scope_id}:{session_epoch}",
+        crypto::hex_encode(&salt)
+    );
+    Ok(crypto::sha256_hex(material.as_bytes()))
+}
+
 /// OTP 私拷回执：随机盐 + 会话代次 + 冷块/邮件标识的不可逆摘要。
 /// 绝不把 6 位验证码的无盐 SHA-256 回传给前端。
 pub(crate) fn otp_copy_receipt(
@@ -302,20 +317,35 @@ pub(crate) fn otp_copy_receipt(
     message_id: &str,
     session_epoch: u64,
 ) -> Result<String, IpcError> {
-    let salt = crypto::random_bytes::<16>()
-        .map_err(|err| IpcError::storage(format!("生成 OTP 回执盐失败: {err}")))?;
-    let material = format!(
-        "anchor-vault:otp-copy-receipt:v1:{}:{cold_blob_id}:{message_id}:{session_epoch}",
-        crypto::hex_encode(&salt)
-    );
-    Ok(crypto::sha256_hex(material.as_bytes()))
+    salted_copy_receipt("anchor-vault:otp-copy-receipt:v1", cold_blob_id, message_id, session_epoch)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_private_copy(
-    state: State<'_, VaultRuntime>,
+/// TOTP 私拷回执：随机盐 + 会话代次 + 冷块/实体标识的不可逆摘要。
+/// 绝不回传种子明文或 6 位验证码的无盐 SHA-256。
+pub(crate) fn totp_copy_receipt(
+    cold_blob_id: &str,
+    entity_id: &str,
+    session_epoch: u64,
+) -> Result<String, IpcError> {
+    salted_copy_receipt("anchor-vault:totp-copy-receipt:v1", cold_blob_id, entity_id, session_epoch)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0)
+}
+
+fn execute_private_copy<F>(
+    state: &VaultRuntime,
     mut request: PrivateCopyRequest,
-) -> Result<PrivateCopyResponse, IpcError> {
+    unix_secs: u64,
+    write_clipboard: F,
+) -> Result<PrivateCopyResponse, IpcError>
+where
+    F: FnOnce(&str, u64) -> Result<String, IpcError>,
+{
     let ttl_secs = match request.ttl_secs {
         Some(ttl) if crate::runtime::CLIPBOARD_TTL_SECS_CHOICES.contains(&ttl) => ttl,
         Some(_) => {
@@ -330,7 +360,11 @@ pub fn vault_private_copy(
     let target_field = request.target_field.clone();
     let cold_blob_id = request.cold_blob_id.clone();
     let action = request.action.unwrap_or(UsageAction::PrivateCopy);
-    let kind = request.kind.unwrap_or(UsageKind::PrivateCopy);
+    let kind = match (request.kind, action) {
+        (Some(kind), _) => kind,
+        (None, UsageAction::TotpCopy) => UsageKind::TotpCopy,
+        (None, _) => UsageKind::PrivateCopy,
+    };
     let context = request.context.unwrap_or(UsageContext::Vault);
     if kind == UsageKind::OtpCopy && cold_blob_id.is_none() {
         return Err(IpcError::new(
@@ -338,9 +372,91 @@ pub fn vault_private_copy(
             "OTP 私拷仅允许已验证的 OTP 冷块，禁止直接传入明文",
         ));
     }
+    if kind == UsageKind::TotpCopy {
+        if request.text.is_some() {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "TOTP 私拷禁止前端传入明文，必须由 Rust 侧通过冷块实时派生",
+            ));
+        }
+        if cold_blob_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+            || target_entity_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::Forbidden,
+                "TOTP 私拷必须同时提供 cold_blob_id 与 target_entity_id",
+            ));
+        }
+    }
 
     let (sha256, usage_event_id) = state.with_session(|session| {
         state.ensure_session_epoch(expected_epoch)?;
+
+        // Phase 3B P3B-FIX (B3)：TOTP 种子全程留驻 Rust 内存 Zeroizing 解封并实时派生 6 位码。
+        if kind == UsageKind::TotpCopy {
+            let blob_id = cold_blob_id.as_deref().ok_or_else(|| {
+                IpcError::new(IpcErrorCode::Forbidden, "TOTP 私拷缺少 cold_blob_id")
+            })?;
+            let entity_id = target_entity_id.as_deref().ok_or_else(|| {
+                IpcError::new(IpcErrorCode::Forbidden, "TOTP 私拷缺少 target_entity_id")
+            })?;
+            if repo::cold_blob_is_mail_otp(&session.db, blob_id)? {
+                return Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "邮件 OTP 冷块禁止用于 TOTP 种子派生，请走 OTP 专用通道",
+                ));
+            }
+            let now = crate::mail::parser::now_millis();
+            repo::authorize_generic_mail_blob(&session.db, blob_id, Some(entity_id), now)?;
+
+            let detail = repo::get_entity(&session.db, entity_id).map_err(IpcError::from)?;
+            let active_totp_ref = match &detail.entity.attributes {
+                EntityAttributes::PlatformAccount(account) => account.totp_secret_ref.as_ref(),
+                EntityAttributes::Email(email) => email.totp_secret_ref.as_ref(),
+                _ => None,
+            };
+            let Some(totp_ref) = active_totp_ref else {
+                return Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "目标实体当前未绑定活跃 TOTP 种子",
+                ));
+            };
+            if totp_ref.kind != SecretKind::TotpSecret || totp_ref.cold_blob_id != blob_id {
+                return Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "请求冷块不是目标实体当前活跃的 totp_secret_ref，禁止派生 TOTP",
+                ));
+            }
+
+            let seed_bytes = Zeroizing::new(session.cold.get(blob_id).map_err(IpcError::storage)?);
+            let seed_text = std::str::from_utf8(&seed_bytes)
+                .map_err(|_| IpcError::invalid_argument("TOTP 冷块内容不是合法 UTF-8 明文"))?;
+            let code = crate::core::totp::derive_totp_sha1_6(seed_text, unix_secs)?;
+
+            let record = RecordUsageEventRequest {
+                action: Some(UsageAction::TotpCopy),
+                kind: Some(UsageKind::TotpCopy),
+                target_entity_id: entity_id.to_string(),
+                target_field: Some(
+                    target_field.unwrap_or_else(|| "attributes.totp_secret_ref".to_string()),
+                ),
+                platform_id: None,
+                group_id: None,
+                context,
+                occurred_at: None,
+                session_id: None,
+                detail: Some(format!("totp_copy ttl={ttl_secs}s step={}", unix_secs / 30)),
+            };
+            let event = repo::record_usage_event(&session.db, &record).map_err(IpcError::from)?;
+            state.ensure_session_epoch(expected_epoch)?;
+            let _internal_sha256 = write_clipboard(code.as_str(), ttl_secs)?;
+            let receipt = totp_copy_receipt(blob_id, entity_id, expected_epoch)?;
+            return Ok((receipt, Some(event.id)));
+        }
 
         // Phase 2A：OTP 冷块专用复制通道（禁止明文 reveal，仅允许未过期复制）。
         if let Some(blob_id) = cold_blob_id.as_deref() {
@@ -377,8 +493,7 @@ pub fn vault_private_copy(
                 state.ensure_session_epoch(expected_epoch)?;
                 // 内部定时器仍以明文哈希做清空比对；返回给前端的回执必须与
                 // 6 位验证码的无盐 SHA-256 无关，避免 JS 侧离线爆破。
-                let _internal_sha256 = clipboard::copy_private(otp.plaintext.as_str(), ttl_secs)
-                    .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
+                let _internal_sha256 = write_clipboard(otp.plaintext.as_str(), ttl_secs)?;
                 let receipt = otp_copy_receipt(blob_id, &otp.message_id, expected_epoch)?;
                 return Ok((receipt, Some(event.id)));
             }
@@ -433,8 +548,7 @@ pub fn vault_private_copy(
         };
 
         state.ensure_session_epoch(expected_epoch)?;
-        let sha256 = clipboard::copy_private(plaintext.as_str(), ttl_secs)
-            .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))?;
+        let sha256 = write_clipboard(plaintext.as_str(), ttl_secs)?;
         Ok((sha256, usage_event_id))
     })?;
 
@@ -443,6 +557,17 @@ pub fn vault_private_copy(
         sha256,
         ttl_secs,
         usage_event_id,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_private_copy(
+    state: State<'_, VaultRuntime>,
+    request: PrivateCopyRequest,
+) -> Result<PrivateCopyResponse, IpcError> {
+    execute_private_copy(state.inner(), request, now_unix_secs(), |text, ttl| {
+        clipboard::copy_private(text, ttl)
+            .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))
     })
 }
 
@@ -631,6 +756,220 @@ mod tests {
         assert!(loaded
             .open_master_keys_with_passphrase(PASS.as_bytes())
             .is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// B3：TOTP 私拷必须拒明文/拒非归属冷块，并在 Rust 侧解封种子直算 6 位码且回执不含明文/无盐哈希。
+    #[test]
+    fn totp_private_copy_derives_in_rust_rejects_plaintext_and_foreign_blobs() {
+        use crate::core::entities::{
+            PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, ServiceType,
+        };
+        use crate::core::storage::keys::VaultKeys;
+        use crate::ipc::UpsertEntityRequest;
+
+        let dir = test_dir("totp-copy");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+        let (acc_id, totp_blob_id, pwd_blob_id, other_totp_blob_id) = runtime
+            .with_session(|session| {
+                let totp_blob = session
+                    .cold
+                    .put(b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", None)
+                    .unwrap();
+                let pwd_blob = session.cold.put(b"MySuperPassword!", None).unwrap();
+                let other_totp_blob = session.cold.put(b"JBSWY3DPEHPK3PXP", None).unwrap();
+
+                let acc = repo::upsert_entity(
+                    &session.db,
+                    &session.cold,
+                    &UpsertEntityRequest {
+                        id: None,
+                        display_name: "GitHub Ops".to_string(),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: Some(RiskStatus::Normal),
+                        tags: Vec::new(),
+                        attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                            platform_name: "GitHub".to_string(),
+                            service_type: ServiceType::DevOps,
+                            login_url: None,
+                            login_method: None,
+                            primary_email_id: None,
+                            handle: Some("ops@example.com".to_string()),
+                            password_ref: Some(SecretRef {
+                                kind: SecretKind::Password,
+                                cold_blob_id: pwd_blob.blob_id.clone(),
+                                hint: None,
+                            }),
+                            password_hint: None,
+                            totp_secret_ref: Some(SecretRef {
+                                kind: SecretKind::TotpSecret,
+                                cold_blob_id: totp_blob.blob_id.clone(),
+                                hint: None,
+                            }),
+                            backup_codes_ref: None,
+                            security_questions: Vec::new(),
+                            registration_identity_id: None,
+                            registration_address_snapshot: None,
+                            registration_postal_code: None,
+                            registration_ip_snapshot_id: None,
+                            registered_at: None,
+                            container_id: None,
+                            status: Some(PlatformAccountStatus::Active),
+                            subscription: None,
+                            session_state_ref: None,
+                            cookie_ttl_summary: None,
+                            notes: None,
+                        }),
+                        change_source: None,
+                        note: None,
+                    },
+                )
+                .unwrap();
+
+                let _other = repo::upsert_entity(
+                    &session.db,
+                    &session.cold,
+                    &UpsertEntityRequest {
+                        id: None,
+                        display_name: "Other Ops".to_string(),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: Some(RiskStatus::Normal),
+                        tags: Vec::new(),
+                        attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                            platform_name: "Other".to_string(),
+                            service_type: ServiceType::DevOps,
+                            login_url: None,
+                            login_method: None,
+                            primary_email_id: None,
+                            handle: Some("other@example.com".to_string()),
+                            password_ref: None,
+                            password_hint: None,
+                            totp_secret_ref: Some(SecretRef {
+                                kind: SecretKind::TotpSecret,
+                                cold_blob_id: other_totp_blob.blob_id.clone(),
+                                hint: None,
+                            }),
+                            backup_codes_ref: None,
+                            security_questions: Vec::new(),
+                            registration_identity_id: None,
+                            registration_address_snapshot: None,
+                            registration_postal_code: None,
+                            registration_ip_snapshot_id: None,
+                            registered_at: None,
+                            container_id: None,
+                            status: Some(PlatformAccountStatus::Active),
+                            subscription: None,
+                            session_state_ref: None,
+                            cookie_ttl_summary: None,
+                            notes: None,
+                        }),
+                        change_source: None,
+                        note: None,
+                    },
+                )
+                .unwrap();
+
+                Ok((acc.id, totp_blob.blob_id, pwd_blob.blob_id, other_totp_blob.blob_id))
+            })
+            .unwrap();
+
+        // 1) 拒收前端传入明文 text。
+        let plaintext_err = execute_private_copy(
+            &runtime,
+            PrivateCopyRequest {
+                text: Some("287082".to_string()),
+                cold_blob_id: Some(totp_blob_id.clone()),
+                target_entity_id: Some(acc_id.clone()),
+                target_field: Some("attributes.totp_secret_ref".to_string()),
+                action: Some(UsageAction::TotpCopy),
+                kind: Some(UsageKind::TotpCopy),
+                context: Some(UsageContext::Vault),
+                ttl_secs: Some(30),
+            },
+            59,
+            |_, _| panic!("must not touch clipboard on rejected plaintext"),
+        )
+        .unwrap_err();
+        assert_eq!(plaintext_err.code, IpcErrorCode::Forbidden);
+
+        // 2) 拒缺 target_entity_id 或缺 cold_blob_id。
+        let missing_entity_err = execute_private_copy(
+            &runtime,
+            PrivateCopyRequest {
+                text: None,
+                cold_blob_id: Some(totp_blob_id.clone()),
+                target_entity_id: None,
+                target_field: None,
+                action: Some(UsageAction::TotpCopy),
+                kind: Some(UsageKind::TotpCopy),
+                context: Some(UsageContext::Vault),
+                ttl_secs: Some(30),
+            },
+            59,
+            |_, _| panic!("must not touch clipboard"),
+        )
+        .unwrap_err();
+        assert_eq!(missing_entity_err.code, IpcErrorCode::Forbidden);
+
+        // 3) 拒非归属冷块（同实体的密码冷块、或另一实体的 TOTP 冷块）。
+        for wrong_blob in [&pwd_blob_id, &other_totp_blob_id] {
+            let err = execute_private_copy(
+                &runtime,
+                PrivateCopyRequest {
+                    text: None,
+                    cold_blob_id: Some(wrong_blob.clone()),
+                    target_entity_id: Some(acc_id.clone()),
+                    target_field: Some("attributes.totp_secret_ref".to_string()),
+                    action: Some(UsageAction::TotpCopy),
+                    kind: Some(UsageKind::TotpCopy),
+                    context: Some(UsageContext::Vault),
+                    ttl_secs: Some(30),
+                },
+                59,
+                |_, _| panic!("must not touch clipboard on non-owned blob"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+        }
+
+        // 4) 合法调用：仅将 6 位验证码写入剪贴板，返回加盐不可逆回执（非明文、非无盐哈希）。
+        let mut copied_value: Option<String> = None;
+        let res = execute_private_copy(
+            &runtime,
+            PrivateCopyRequest {
+                text: None,
+                cold_blob_id: Some(totp_blob_id.clone()),
+                target_entity_id: Some(acc_id.clone()),
+                target_field: Some("attributes.totp_secret_ref".to_string()),
+                action: Some(UsageAction::TotpCopy),
+                kind: Some(UsageKind::TotpCopy),
+                context: Some(UsageContext::Vault),
+                ttl_secs: Some(30),
+            },
+            59,
+            |text, ttl| {
+                assert_eq!(ttl, 30);
+                copied_value = Some(text.to_string());
+                Ok(crypto::sha256_hex(text.as_bytes()))
+            },
+        )
+        .unwrap();
+
+        assert!(res.copied);
+        assert!(res.usage_event_id.is_some());
+        assert_eq!(copied_value.as_deref(), Some("287082"));
+        assert!(!res.sha256.contains("287082"));
+        assert!(!res.sha256.contains("GEZDGNBV"));
+        assert_ne!(res.sha256, crypto::sha256_hex(b"287082"));
+        assert_ne!(
+            res.sha256,
+            crypto::sha256_hex(b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
