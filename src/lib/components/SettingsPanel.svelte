@@ -328,7 +328,9 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     pulseProxyId = pid;
     pulseSection = secFocus;
     const want = pid ? "network" as SettingsTab : tabForSection(secFocus);
-    if (want && want !== activeTab) activeTab = want;
+    untrack(() => {
+      if (want && want !== activeTab) activeTab = want;
+    });
     if (!pid && !secFocus) return;
     const sel = pid ? '[data-proxy-id="' + pid + '"]' : '[data-section="' + (secFocus ?? "") + '"]';
     void tick().then(() => {
@@ -337,11 +339,19 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     });
   });
 
-  // 切到备份 Tab 时按需拉取同步配置与对端列表（桌面端真实 IPC）。
+  // 切到备份 Tab 时边沿触发拉取同步配置与对端列表，禁止跟踪 syncLoading 造成循环。
+  let wasBackupTab = false;
   $effect(() => {
-    if (navigationStore.activeDrawer !== "settings") return;
-    if (activeTab !== "backup") return;
-    void refreshSync().catch(() => {});
+    const onBackup = navigationStore.activeDrawer === "settings" && activeTab === "backup";
+    if (!onBackup) {
+      wasBackupTab = false;
+      return;
+    }
+    if (wasBackupTab) return;
+    wasBackupTab = true;
+    untrack(() => {
+      void refreshSync().catch(() => {});
+    });
   });
 
   function shredReceiptInvalid(status: string, recoverableValid?: boolean): boolean {

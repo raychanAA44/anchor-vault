@@ -7,7 +7,7 @@
      - OTP 全链路零明文：仅消费 getActiveMailOtp 的 masked_code / sender / TTL
 -->
 <script lang="ts">
-  import { onMount, onDestroy, tick } from "svelte";
+  import { onMount, onDestroy, tick, untrack } from "svelte";
   import { appState, showToast, type Page } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -763,26 +763,30 @@
     const seq = navigationStore.focusSyncConflictSeq;
     const eid = navigationStore.focusSyncConflictEntityId;
     if (seq > 0 && eid) {
-      appState.consoleTab = "mcp";
-      appState.consoleOpen = true;
-      void (async () => {
-        await reloadStaging();
-        await tick();
-        const el = document.querySelector(`[data-sync-conflict="${CSS.escape(eid)}"]`);
-        if (el instanceof HTMLElement) {
-          el.scrollIntoView({ block: "nearest" });
-          const pid = proposals.find((x) => x.diff_summary?.sync_conflict?.entity_id === eid)?.id ?? null;
-          flashProposalId = pid;
-          window.setTimeout(() => { flashProposalId = null; }, 1600);
-        }
-        clearFocusSyncConflict();
-      })();
+      untrack(() => {
+        appState.consoleTab = "mcp";
+        appState.consoleOpen = true;
+        void (async () => {
+          await reloadStaging();
+          await tick();
+          const el = document.querySelector(`[data-sync-conflict="${CSS.escape(eid)}"]`);
+          if (el instanceof HTMLElement) {
+            el.scrollIntoView({ block: "nearest" });
+            const pid = proposals.find((x) => x.diff_summary?.sync_conflict?.entity_id === eid)?.id ?? null;
+            flashProposalId = pid;
+            window.setTimeout(() => { flashProposalId = null; }, 1600);
+          }
+          clearFocusSyncConflict();
+        })();
+      });
     }
   });
 
   $effect(() => {
     if (appState.consoleTab === "mcp" && appState.consoleOpen) {
-      void reloadStaging();
+      untrack(() => {
+        void reloadStaging();
+      });
     }
   });
   onMount(() => {

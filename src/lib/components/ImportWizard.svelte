@@ -3,7 +3,7 @@
      敏感列样例值强制掩码；文件路径/映射等中间态仅驻留组件内存，绝不落盘。
 -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     navigationStore,
@@ -363,20 +363,33 @@
     }
   }
 
-  // 抽屉开启时：注册 Esc 栈、刷新历史与分组；关闭/卸载时清理倒计时。
+  // Esc 栈生命周期绑定组件挂载，避免 $effect 读写 escStack 触发自激环。
+  onMount(() => {
+    return registerEscHandler("import-wizard", () => {
+      if (appState.locked || navigationStore.activeDrawer !== "import_wizard") return false;
+      clearUndoTimer();
+      closeDrawer(true);
+      return true;
+    });
+  });
+
+  // 抽屉开启时按边沿触发刷新历史与分组；关闭时清理倒计时。
+  let wasWizardOpen = false;
   $effect(() => {
-    if (!appState.locked && navigationStore.activeDrawer === "import_wizard") {
-      const off = registerEscHandler("import-wizard", () => {
-        clearUndoTimer();
-        closeDrawer(true);
-      });
+    const open = !appState.locked && navigationStore.activeDrawer === "import_wizard";
+    if (!open) {
+      if (wasWizardOpen) {
+        wasWizardOpen = false;
+        untrack(() => clearUndoTimer());
+      }
+      return;
+    }
+    if (wasWizardOpen) return;
+    wasWizardOpen = true;
+    untrack(() => {
       void listImportBatches().catch(() => {});
       void listGroups().catch(() => {});
-      return () => {
-        off();
-        clearUndoTimer();
-      };
-    }
+    });
   });
 
   onDestroy(() => {

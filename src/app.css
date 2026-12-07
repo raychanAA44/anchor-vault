@@ -117,7 +117,7 @@ html[data-theme="light"] {
   --gold-ink: #FAF7F1;
   --ivory: #3E3931;
   --err:   #A32828;
-  --warn:  #8A5306;
+  --warn:  #754403;
   --ok:    #146B40;
   --pocket-bg:      #DFD8C8;
   --pocket-edge:    rgba(140, 102, 32, 0.35);
@@ -238,7 +238,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
   border-radius: 2px; border: 1px solid var(--l-2); background: var(--bg-2);
   color: var(--t-2); font-family: var(--font-serif); font-size: 12px;
-  cursor: pointer; transition: all 0.13s; white-space: nowrap;
+  cursor: pointer; transition: border-color 0.13s; white-space: nowrap;
 }
 .btn:hover   { border-color: var(--l-g); color: var(--gold); background: var(--act); }
 .btn-gold    { background: var(--gold); border-color: var(--gold); color: var(--gold-ink, #12100C); font-weight: 600; }
@@ -249,7 +249,7 @@ body.masked #top { border-bottom-color: var(--gold); }
 .lnk {
   border: none; background: transparent; color: var(--t-3);
   font-family: var(--font-serif); font-size: 12px; padding: 3px 8px;
-  border-radius: 2px; cursor: pointer; transition: all 0.13s;
+  border-radius: 2px; cursor: pointer; transition: border-color 0.13s;
 }
 .lnk:hover { color: var(--t-1); background: var(--hov); }
 
@@ -268,7 +268,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
   font-family: var(--font-serif); font-size: 11.5px; line-height: 1.45;
   height: 22px; padding: 0 7px; border-radius: 2px;
-  cursor: pointer; transition: all 0.13s; white-space: nowrap; user-select: none;
+  cursor: pointer; transition: border-color 0.13s; white-space: nowrap; user-select: none;
 }
 .cp:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
 .cp.ok    { border-color: var(--ok); color: var(--ok); }
@@ -279,7 +279,7 @@ body.masked #top { border-bottom-color: var(--gold); }
 .seg-b {
   border: none; background: transparent; color: var(--t-3);
   font-family: var(--font-serif); font-size: 11.5px;
-  padding: 2px 9px; border-radius: 2px; cursor: pointer; transition: all 0.13s;
+  padding: 2px 9px; border-radius: 2px; cursor: pointer; transition: border-color 0.13s;
   display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
 }
 .seg-b:hover { color: var(--t-1); }
