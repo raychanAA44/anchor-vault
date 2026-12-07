@@ -349,6 +349,30 @@ pub fn collect_live_cold_blob_ids(db: &SqlCipherDb) -> Result<HashSet<String>, S
         collect_columns(db, spec.table, spec.columns, spec.direct_ids, &mut roots)?;
     }
 
+    // 同步设备 Ed25519 私钥冷块指针存于 `_meta`，必须纳入 GC 根集保护。
+    if table_exists(db, "_meta")? {
+        let sync_key_blob: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT value FROM _meta WHERE key = 'sync_ed25519_key_blob_id';",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("读取 _meta.sync_ed25519_key_blob_id 失败: {err}"))?;
+        if let Some(blob_id) = sync_key_blob {
+            let trimmed = blob_id.trim();
+            if !trimmed.is_empty() {
+                if !is_lower_hex_64(trimmed) {
+                    return Err(format!(
+                        "_meta.sync_ed25519_key_blob_id 含非法冷块 ID: {trimmed}"
+                    ));
+                }
+                roots.insert(trimmed.to_string());
+            }
+        }
+    }
+
     Ok(roots)
 }
 

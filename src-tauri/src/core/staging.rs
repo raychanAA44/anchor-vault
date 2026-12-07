@@ -563,10 +563,19 @@ pub fn create_staging_proposal(
     cold: &ColdStore,
     request: &CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
+    insert_proposal_in_tx(db.conn(), cold, request)
+}
+
+#[allow(dead_code)]
+pub(crate) fn insert_proposal_in_tx(
+    conn: &Connection,
+    cold: &ColdStore,
+    request: &CreateStagingProposalRequest,
+) -> Result<StagingProposal, IpcError> {
     validate_payload(&request.payload)?;
     validate_payload_cold_refs(cold, &request.payload)?;
     let mut payload = request.payload.clone();
-    capture_edge_revisions(db.conn(), &mut payload)?;
+    capture_edge_revisions(conn, &mut payload)?;
     let expected_target_revision = request
         .expected_target_revision
         .as_deref()
@@ -588,11 +597,11 @@ pub fn create_staging_proposal(
     }
     if let Some(target) = &request.target_entity_id {
         validate_id(target, "target_entity_id")?;
-        if load_entity(db.conn(), target)?.is_none() {
+        if load_entity(conn, target)?.is_none() {
             return Err(IpcError::not_found(format!("目标实体不存在: {target}")));
         }
         if let Some(expected) = &expected_target_revision {
-            if entity_revision(db.conn(), target)? != *expected {
+            if entity_revision(conn, target)? != *expected {
                 return Err(IpcError::conflict(
                     "目标实体版本与 expected_target_revision 不一致",
                 ));
@@ -615,7 +624,7 @@ pub fn create_staging_proposal(
     let id = new_id("stage")?;
     let created_at = now_millis();
     insert_proposal_row(
-        db.conn(),
+        conn,
         request,
         &payload,
         &diff_summary,
@@ -624,7 +633,7 @@ pub fn create_staging_proposal(
         created_at,
     )?;
 
-    load_proposal(db.conn(), &id)?
+    load_proposal(conn, &id)?
         .ok_or_else(|| IpcError::storage("暂存提案写入后回读失败"))
 }
 

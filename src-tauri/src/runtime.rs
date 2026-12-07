@@ -2167,6 +2167,72 @@ impl VaultRuntime {
             .ok_or_else(|| IpcError::crypto_locked("金库已锁定，请先解锁"))
     }
 
+    /// 供 Phase 3B 增量同步派生 `HKDF_DOMAIN_SYNC` 密钥与解析金库稳定 ID；
+    /// 必须仅在持有 `with_session` 时调用以保持 `state -> session_secrets` 锁序。
+    #[allow(dead_code)]
+    pub fn derive_sync_context(
+        &self,
+        db: &SqlCipherDb,
+    ) -> Result<(Zeroizing<[u8; KEY_LEN]>, String), IpcError> {
+        let secrets = self.session_key_snapshot()?;
+        let sync_key = secrets
+            .master_keys()
+            .derive_sync_key(&secrets.hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("派生同步密钥失败: {err}")))?;
+        let env_vault_id = secrets
+            .envelope
+            .as_ref()
+            .and_then(|env| env.vault_id.clone())
+            .filter(|id| !id.trim().is_empty());
+        let db_vault_id = db
+            .query_optional_text("SELECT value FROM _meta WHERE key = 'vault_id';")
+            .map_err(|err| IpcError::storage(format!("读取 _meta.vault_id 失败: {err}")))?
+            .filter(|id| !id.trim().is_empty());
+        let vault_id = match (env_vault_id, db_vault_id) {
+            (Some(id), _) => {
+                db.conn()
+                    .execute(
+                        "INSERT OR IGNORE INTO _meta (key, value) VALUES ('vault_id', ?1);",
+                        [id.as_str()],
+                    )
+                    .map_err(|err| IpcError::storage(format!("持久化 _meta.vault_id 失败: {err}")))?;
+                id
+            }
+            (None, Some(id)) => id,
+            (None, None) => {
+                let mut bytes = crypto::random_bytes::<16>()
+                    .map_err(|err| IpcError::storage(format!("生成 vault_id 失败: {err}")))?;
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                let hex = crypto::hex_encode(&bytes);
+                let generated = format!(
+                    "{}-{}-{}-{}-{}",
+                    &hex[0..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..32]
+                );
+                db.conn()
+                    .execute(
+                        "INSERT INTO _meta (key, value) VALUES ('vault_id', ?1) \
+                         ON CONFLICT(key) DO NOTHING;",
+                        [generated.as_str()],
+                    )
+                    .map_err(|err| IpcError::storage(format!("写入 _meta.vault_id 失败: {err}")))?;
+                db.query_optional_text("SELECT value FROM _meta WHERE key = 'vault_id';")
+                    .map_err(|err| IpcError::storage(format!("回读 _meta.vault_id 失败: {err}")))?
+                    .unwrap_or(generated)
+            }
+        };
+        Ok((sync_key, vault_id))
+    }
+
+    #[allow(dead_code)]
+    pub fn validate_export_output_path(&self, output: &str) -> Result<PathBuf, IpcError> {
+        Self::validated_export_path(self.data_dir(), output)
+    }
+
     fn rotation_answers_match(
         challenge: &RotationChallengeState,
         answers: &RecoveryPhraseChallenge,
