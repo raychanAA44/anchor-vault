@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::core::backup::snapshot;
 use crate::core::crypto::{self, VaultMasterKeys, KEY_LEN, SALT_LEN};
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope::{self, VaultEnvelope};
@@ -79,6 +80,19 @@ fn manifest_aad(manifest: &AvBackupManifest) -> Vec<u8> {
     .into_bytes()
 }
 
+struct TempExportGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempExportGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn staging_dir(data_dir: &Path, label: &str) -> Result<PathBuf, String> {
     let seq = STAGING_SEQ.fetch_add(1, Ordering::SeqCst);
     let dir = data_dir.join(format!(".avb-{label}-{}-{seq}", std::process::id()));
@@ -91,34 +105,82 @@ fn staging_dir(data_dir: &Path, label: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn replace_file_atomic(source: &Path, dest: &Path) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("创建目标目录 {} 失败: {err}", parent.display()))?;
-    }
-    let previous = dest.with_file_name(format!(
-        ".{}.prev",
-        dest.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "avbackup".to_string())
-    ));
-    let _ = fs::remove_file(&previous);
-    let had_previous = dest.exists();
-    if had_previous {
-        fs::rename(dest, &previous)
-            .map_err(|err| format!("暂存旧目标文件失败: {err}"))?;
-    }
-    match fs::rename(source, dest) {
-        Ok(()) => {
-            let _ = fs::remove_file(&previous);
-            Ok(())
+#[cfg(test)]
+static TEST_STAGING_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn note_test_staging_write() {
+    #[cfg(test)]
+    TEST_STAGING_WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn test_staging_write_count() -> u64 {
+    TEST_STAGING_WRITE_COUNT.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_staging_write_count() {
+    TEST_STAGING_WRITE_COUNT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn _assert_test_staging_hooks_used() {
+    let _ = test_staging_write_count();
+    reset_test_staging_write_count();
+}
+
+/// 恢复两阶段换库的崩溃注入点（生产恒不启用；仅 `cfg(test)`）。
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AvbackupFaultPoint {
+    BeforePendingWrite,
+    AfterPendingWrite,
+    AfterDbReplaceBeforeEnvelopeWrite,
+    AfterEnvelopeBeforePendingDelete,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AVBACKUP_FAULT: std::cell::Cell<Option<AvbackupFaultPoint>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_LAST_BLOB_PUBLISH_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_avbackup_fault(point: Option<AvbackupFaultPoint>) {
+    TEST_AVBACKUP_FAULT.with(|flag| flag.set(point));
+}
+
+#[cfg(test)]
+fn take_test_avbackup_fault(point: AvbackupFaultPoint) -> bool {
+    TEST_AVBACKUP_FAULT.with(|flag| {
+        if flag.get() == Some(point) {
+            flag.set(None);
+            true
+        } else {
+            false
         }
-        Err(err) => {
-            if had_previous {
-                let _ = fs::rename(&previous, dest);
-            }
-            Err(format!("原子替换 {} 失败: {err}", dest.display()))
-        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_last_blob_publish_failure(fail: bool) {
+    TEST_LAST_BLOB_PUBLISH_FAILURE.with(|flag| flag.set(fail));
+}
+
+#[cfg(test)]
+fn take_test_last_blob_publish_failure() -> bool {
+    TEST_LAST_BLOB_PUBLISH_FAILURE.with(|flag| flag.replace(false))
+}
+
+#[cfg(test)]
+fn inject_avbackup_fault(point: AvbackupFaultPoint) -> Result<(), String> {
+    if take_test_avbackup_fault(point) {
+        Err(format!("故障注入：{point:?}"))
+    } else {
+        Ok(())
     }
 }
 
@@ -200,8 +262,8 @@ pub fn export_avbackup(
         .collect();
     referenced.sort();
     for blob_id in &referenced {
-        cold.stat(blob_id)
-            .map_err(|err| format!("导出备份失败：引用冷块 {blob_id} 缺失（{err}）"))?;
+        cold.verify_blob_integrity(blob_id)
+            .map_err(|err| format!("导出备份失败：引用冷块 {blob_id} 验真失败（{err}）"))?;
     }
 
     let backup_key = keys
@@ -214,6 +276,15 @@ pub fn export_avbackup(
         SqlCipherDb::verify_encrypted_sqlite_file(&exported_db, &backup_key[..])
             .map_err(|err| format!("导出库验密失败: {err}"))?;
         let db_sha256 = sha256_file(&exported_db)?;
+        let db_size = fs::metadata(&exported_db)
+            .map_err(|err| format!("读取导出库大小失败: {err}"))?
+            .len();
+        if db_size > AVBACKUP_SINGLE_ENTRY_LIMIT {
+            return Err(format!(
+                "导出数据库 {db_size} 字节超过单文件上限 {AVBACKUP_SINGLE_ENTRY_LIMIT}"
+            ));
+        }
+        let mut total_size = db_size;
 
         let envelope_bytes = serde_json::to_vec(source_envelope)
             .map_err(|err| format!("序列化信封失败: {err}"))?;
@@ -222,12 +293,36 @@ pub fn export_avbackup(
         if include_cold_blobs {
             for blob_id in &referenced {
                 let source = cold.path_for(blob_id);
+                let blob_size = fs::metadata(&source)
+                    .map_err(|err| format!("读取冷块 {} 大小失败: {err}", source.display()))?
+                    .len();
+                if blob_size > AVBACKUP_SINGLE_ENTRY_LIMIT {
+                    return Err(format!(
+                        "冷块 {blob_id} 大小 {blob_size} 超过单文件上限 {AVBACKUP_SINGLE_ENTRY_LIMIT}"
+                    ));
+                }
+                total_size = total_size
+                    .checked_add(blob_size)
+                    .ok_or_else(|| "备份总大小溢出".to_string())?;
+                if total_size > AVBACKUP_TOTAL_LIMIT {
+                    return Err(format!(
+                        "备份总大小超过上限 {AVBACKUP_TOTAL_LIMIT} 字节"
+                    ));
+                }
                 let sha256 = sha256_file(&source)?;
                 blob_entries.push(AvBackupBlobEntry {
                     blob_id: blob_id.clone(),
                     sha256,
                 });
             }
+        }
+        total_size = total_size
+            .checked_add(envelope_bytes.len() as u64)
+            .ok_or_else(|| "备份总大小溢出".to_string())?;
+        if total_size > AVBACKUP_TOTAL_LIMIT {
+            return Err(format!(
+                "备份总大小超过上限 {AVBACKUP_TOTAL_LIMIT} 字节"
+            ));
         }
 
         let manifest = AvBackupManifest {
@@ -256,6 +351,10 @@ pub fn export_avbackup(
                 .unwrap_or_else(|| "avbackup".to_string()),
             std::process::id()
         ));
+        let mut tmp_guard = TempExportGuard {
+            path: tmp_zip.clone(),
+            armed: true,
+        };
         {
             let file = fs::File::create(&tmp_zip)
                 .map_err(|err| format!("创建临时备份包失败: {err}"))?;
@@ -296,8 +395,8 @@ pub fn export_avbackup(
         let total_bytes = fs::metadata(&tmp_zip)
             .map_err(|err| format!("读取备份包大小失败: {err}"))?
             .len();
-        replace_file_atomic(&tmp_zip, output_path)?;
-        Ok(ExportAvBackupOutcome {
+        envelope::replace_file_atomic_synced(&tmp_zip, output_path)?;
+        tmp_guard.armed = false;        Ok(ExportAvBackupOutcome {
             output_path: output_path.to_string_lossy().into_owned(),
             generation,
             schema_version,
@@ -503,13 +602,14 @@ pub fn restore_avbackup(
             return Err("备份数据库 SHA-256 与清单不一致".to_string());
         }
 
+        // A-B14：任何写盘之前先在内存拒绝明文 SQLite 与坏冷块。
+        if db_bytes.starts_with(b"SQLite format 3\0") {
+            return Err("备份数据库为明文 SQLite 头部，拒绝恢复".to_string());
+        }
         let staged_db = staging.join("restore.db");
-        fs::write(&staged_db, &db_bytes)
-            .map_err(|err| format!("写入暂存数据库失败: {err}"))?;
-        SqlCipherDb::verify_encrypted_sqlite_file(&staged_db, &backup_key[..])
-            .map_err(|err| format!("备份数据库验密失败: {err}"))?;
 
-        // 冷块：先校验文件 SHA-256，再用冷块密钥解封验证明文寻址。
+        // 冷块：先校验文件 SHA-256，再用冷块密钥**在内存中**完成 AEAD 解封 +
+        // 内容寻址验证，全部通过后才允许写盘。
         let staged_cold_dir = staging.join("cold");
         fs::create_dir_all(&staged_cold_dir)
             .map_err(|err| format!("创建暂存冷块目录失败: {err}"))?;
@@ -521,26 +621,43 @@ pub fn restore_avbackup(
         };
         let probe_store = ColdStore::new(&staging, cold_key)
             .map_err(|err| format!("初始化暂存冷块存储失败: {err}"))?;
+        let mut verified_blob_sha: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut verified_blob_bytes: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
         for blob in &manifest.blobs {
             let name = format!("{AVBACKUP_BLOBS_PREFIX}{}.blob", blob.blob_id);
             let bytes = extracted
                 .remove(&name)
                 .ok_or_else(|| format!("备份包声明冷块 {name} 缺失"))?;
-            if crypto::sha256_hex(&bytes) != blob.sha256 {
+            let actual_sha = crypto::sha256_hex(&bytes);
+            if actual_sha != blob.sha256 {
                 return Err(format!("冷块 {} 文件 SHA-256 不匹配", blob.blob_id));
             }
-            let dest = staged_cold_dir.join(format!("{}.blob", blob.blob_id));
-            fs::write(&dest, &bytes)
-                .map_err(|err| format!("写入暂存冷块失败: {err}"))?;
             probe_store
-                .get(&blob.blob_id)
+                .verify_ciphertext_bytes(&blob.blob_id, &bytes)
                 .map_err(|err| format!("冷块 {} 解封校验失败: {err}", blob.blob_id))?;
+            verified_blob_sha.insert(blob.blob_id.clone(), actual_sha);
+            verified_blob_bytes.insert(blob.blob_id.clone(), bytes);
         }
         if !extracted.is_empty() {
             return Err(format!(
                 "备份包含 {} 个未声明条目，已拒绝恢复",
                 extracted.len()
             ));
+        }
+
+        // 全部内存验证通过后才允许写盘。
+        note_test_staging_write();
+        fs::write(&staged_db, &db_bytes)
+            .map_err(|err| format!("写入暂存数据库失败: {err}"))?;
+        SqlCipherDb::verify_encrypted_sqlite_file(&staged_db, &backup_key[..])
+            .map_err(|err| format!("备份数据库验密失败: {err}"))?;
+        for (blob_id, bytes) in &verified_blob_bytes {
+            let dest = staged_cold_dir.join(format!("{blob_id}.blob"));
+            note_test_staging_write();
+            fs::write(&dest, bytes)
+                .map_err(|err| format!("写入暂存冷块失败: {err}"))?;
         }
 
         // 用备份密钥打开后重加密为主信封 db_key。
@@ -561,6 +678,23 @@ pub fn restore_avbackup(
             let schema_version = schema_version(&reopened)?;
             let new_device_id = generate_uuid_v4()?;
             recast_device_id(&reopened, &new_device_id)?;
+            // A-B13：清理未随备份迁移的历史快照记录，并以磁盘已验真快照重建目录表。
+            if let Some(vault_id) = source_envelope.vault_id.as_deref() {
+                let backup_key = keys
+                    .derive_backup_key(&hkdf_salt)
+                    .map_err(|err| format!("派生快照验签密钥失败: {err}"))?;
+                snapshot::resync_snapshot_records(
+                    &reopened,
+                    target_data_dir,
+                    &backup_key,
+                    vault_id,
+                    snapshot::DEFAULT_MAX_RETAINED,
+                )?;
+            } else {
+                reopened
+                    .execute_batch("DELETE FROM snapshot_records;")
+                    .map_err(|err| format!("清理历史快照记录失败: {err}"))?;
+            }
             // 复制前必须把 WAL 完全落回主文件，否则 device_id 重铸会丢失。
             reopened
                 .checkpoint_truncate_quiesced()
@@ -568,59 +702,169 @@ pub fn restore_avbackup(
             (schema_version, new_device_id)
         };
 
-        // 原子替换目标文件。
+        // A-B6：替换目标库之前，从已验密暂存库收集全部实际引用冷块并逐一核验。
+        // 缺任一引用块或同哈希异密文冲突，必须在触碰目标 vault.db / vault.envelope /
+        // 目标 cold/ 之前立即中止。
+        let target_cold_dir = target_data_dir.join("cold");
+        {
+            let refs_db = SqlCipherDb::open_existing_no_create(&staged_db, &keys.db_key[..])
+                .map_err(|err| format!("打开暂存库收集冷块引用失败: {err}"))?;
+            let live_refs = repo::snapshots::collect_live_cold_blob_ids(&refs_db)?;
+            drop(refs_db);
+            let mut target_store: Option<ColdStore> = None;
+            for blob_id in &live_refs {
+                match verified_blob_sha.get(blob_id) {
+                    Some(expected_sha) => {
+                        let dest = target_cold_dir.join(format!("{blob_id}.blob"));
+                        if dest.exists() && &sha256_file(&dest)? != expected_sha {
+                            return Err(format!(
+                                "目标冷块 {blob_id} 与备份同哈希但密文不一致，拒绝恢复"
+                            ));
+                        }
+                    }
+                    None => {
+                        if !target_cold_dir.is_dir() {
+                            return Err(format!(
+                                "备份缺少引用冷块 {blob_id}，目标冷块目录亦不存在，拒绝恢复"
+                            ));
+                        }
+                        if target_store.is_none() {
+                            target_store = Some(
+                                ColdStore::new(target_data_dir, cold_key)
+                                    .map_err(|err| format!("初始化目标冷块校验失败: {err}"))?,
+                            );
+                        }
+                        target_store
+                            .as_ref()
+                            .expect("target store initialized")
+                            .verify_blob_integrity(blob_id)
+                            .map_err(|err| {
+                                format!("目标冷块 {blob_id} 缺失或验真失败，拒绝恢复: {err}")
+                            })?;
+                    }
+                }
+            }
+        }
+
+        // 换库前严禁盲删带未落盘事务的 `-wal` / `-shm`。
         fs::create_dir_all(target_data_dir)
             .map_err(|err| format!("创建目标目录失败: {err}"))?;
         for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{}", db_path.display(), suffix));
+            let sidecar = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+            if let Ok(metadata) = fs::metadata(&sidecar) {
+                if metadata.len() > 0 {
+                    return Err(format!(
+                        "目标库存在未排空的 WAL 旁路文件 {}，请先正常解锁并关闭后再恢复",
+                        sidecar.display()
+                    ));
+                }
+            }
+        }
+
+        // 1) 先持久发布全部新冷块（两阶段：超级块优先于引用表/库替换）。
+        fs::create_dir_all(&target_cold_dir)
+            .map_err(|err| format!("创建目标冷块目录失败: {err}"))?;
+        // A-B6：先完成全部同哈希冲突取证，再发布任何新块；任何冲突必须在
+        // 触动目标 `vault.db` / `vault.envelope` / 既有冷块前失败。
+        let mut blob_order: Vec<(&String, &String)> = verified_blob_sha.iter().collect();
+        blob_order.sort_by(|left, right| left.0.cmp(right.0));
+        let mut to_publish: Vec<(&String, &String, PathBuf)> = Vec::new();
+        for (blob_id, expected_sha) in blob_order {
+            let dest = target_cold_dir.join(format!("{blob_id}.blob"));
+            if dest.exists() {
+                if &sha256_file(&dest)? != expected_sha {
+                    return Err(format!("目标冷块 {blob_id} 已存在但内容与备份不一致"));
+                }
+                continue;
+            }
+            to_publish.push((blob_id, expected_sha, dest));
+        }
+        #[cfg(test)]
+        let publish_total = to_publish.len();
+        #[cfg(test)]
+        let mut publish_index = 0usize;
+        for (blob_id, _expected_sha, dest) in to_publish {
+            #[cfg(test)]
+            {
+                publish_index += 1;
+                if publish_index == publish_total && take_test_last_blob_publish_failure() {
+                    return Err("故障注入：末块发布失败".to_string());
+                }
+            }
+            let source = staged_cold_dir.join(format!("{blob_id}.blob"));
+            let tmp = target_cold_dir.join(format!(".{blob_id}.restore"));
+            fs::copy(&source, &tmp).map_err(|err| format!("复制冷块失败: {err}"))?;
+            {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&tmp)
+                    .map_err(|err| format!("打开暂存冷块失败: {err}"))?;
+                file.sync_all()
+                    .map_err(|err| format!("刷盘暂存冷块失败: {err}"))?;
+            }
+            if let Err(err) = envelope::replace_file_atomic_synced(&tmp, &dest) {
+                // 替换失败时暂存文件可能仍残留，必须清理，避免冷块目录脏化。
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+
+        // 2) 两阶段换库：先 `.pending` 信封（同步落盘），再原子替换 vault.db。
+        let envelope_path = target_data_dir.join(envelope::ENVELOPE_FILE);
+        #[cfg(test)]
+        {
+            inject_avbackup_fault(AvbackupFaultPoint::BeforePendingWrite)?;
+        }
+        envelope::write_atomic_synced(
+            &envelope::pending_envelope_path(target_data_dir),
+            &envelope_bytes,
+        )
+        .map_err(|err| format!("写入暂存信封失败: {err}"))?;
+        #[cfg(test)]
+        {
+            inject_avbackup_fault(AvbackupFaultPoint::AfterPendingWrite)?;
         }
         let staged_target = target_data_dir.join(".vault.db.restore");
         fs::copy(&staged_db, &staged_target)
             .map_err(|err| format!("复制暂存数据库到目标失败: {err}"))?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&staged_target)
-            .map_err(|err| format!("打开目标数据库失败: {err}"))?;
-        file.sync_all()
-            .map_err(|err| format!("刷盘目标数据库失败: {err}"))?;
+        {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staged_target)
+                .map_err(|err| format!("打开目标数据库失败: {err}"))?;
+            file.sync_all()
+                .map_err(|err| format!("刷盘目标数据库失败: {err}"))?;
+        }
         SqlCipherDb::verify_encrypted_sqlite_file(&staged_target, &keys.db_key[..])
             .map_err(|err| format!("目标数据库落盘后验密失败: {err}"))?;
-        replace_file_atomic(&staged_target, &db_path)?;
-
+        envelope::replace_file_atomic_synced(&staged_target, &db_path)
+            .map_err(|err| format!("原子换库失败: {err}"))?;
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        #[cfg(test)]
         {
-            let envelope_path = target_data_dir.join(envelope::ENVELOPE_FILE);
-            let envelope_tmp = target_data_dir.join(".vault.envelope.restore");
-            fs::write(&envelope_tmp, &envelope_bytes)
-                .map_err(|err| format!("写入暂存信封失败: {err}"))?;
-            replace_file_atomic(&envelope_tmp, &envelope_path)?;
-            let _ = fs::remove_file(target_data_dir.join(envelope::ENVELOPE_PENDING_FILE));
-            let backup_path = envelope::envelope_backup_path(target_data_dir);
-            let _ = fs::remove_file(&backup_path);
-            envelope::write_atomic_synced(&backup_path, &envelope_bytes)
-                .map_err(|err| format!("写入备份信封失败: {err}"))?;
+            inject_avbackup_fault(AvbackupFaultPoint::AfterDbReplaceBeforeEnvelopeWrite)?;
         }
 
-        let cold_dir = target_data_dir.join("cold");
-        fs::create_dir_all(&cold_dir)
-            .map_err(|err| format!("创建目标冷块目录失败: {err}"))?;
-        for blob in &manifest.blobs {
-            let dest = cold_dir.join(format!("{}.blob", blob.blob_id));
-            if dest.exists() {
-                if sha256_file(&dest)? != blob.sha256 {
-                    return Err(format!(
-                        "目标冷块 {} 已存在但内容与备份不一致",
-                        blob.blob_id
-                    ));
-                }
-                continue;
-            }
-            let source = staged_cold_dir.join(format!("{}.blob", blob.blob_id));
-            let tmp = cold_dir.join(format!(".{}.restore", blob.blob_id));
-            fs::copy(&source, &tmp)
-                .map_err(|err| format!("复制冷块失败: {err}"))?;
-            replace_file_atomic(&tmp, &dest)?;
+        // 3) 原子提交主信封与 `.bak`（旧口令材料先零覆写销毁）。
+        envelope::write_atomic_synced(&envelope_path, &envelope_bytes)
+            .map_err(|err| format!("写入主信封失败: {err}"))?;
+        envelope::destroy_backup_locked(&envelope_path)
+            .map_err(|err| format!("销毁旧备份信封失败: {err}"))?;
+        envelope::write_atomic_synced(
+            &envelope::envelope_backup_path(target_data_dir),
+            &envelope_bytes,
+        )
+        .map_err(|err| format!("写入备份信封失败: {err}"))?;
+        #[cfg(test)]
+        {
+            inject_avbackup_fault(AvbackupFaultPoint::AfterEnvelopeBeforePendingDelete)?;
         }
+        VaultEnvelope::remove_pending_synced(target_data_dir)
+            .map_err(|err| format!("清理暂存信封失败: {err}"))?;
 
         return Ok(RestoreAvBackupOutcome {
             generation: source_envelope.generation,

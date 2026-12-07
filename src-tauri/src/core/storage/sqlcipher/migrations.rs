@@ -48,17 +48,38 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 pub fn apply_all(db: &mut SqlCipherDb) -> Result<i64, DbError> {
+    apply_all_with_0006_hook(db, |_| Ok(()))
+}
+
+/// 与 [`apply_all`] 等价，但在 v6 迁移事务内、`0006_phase3.sql` 已建表并写入
+/// `schema_version = 6` 之后、`COMMIT;` 之前调用 `on_v6_before_commit`。
+///
+/// 钩子返回 `Err` 时整个 v6 事务 `ROLLBACK`，磁盘保持迁移前版本；调用方据此
+/// 清理尚未登记的快照目录，确保不会留下“未登记快照目录”。
+pub fn apply_all_with_0006_hook<F>(
+    db: &mut SqlCipherDb,
+    on_v6_before_commit: F,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
     let mut version = apply_migrations(db, MIGRATIONS)?;
     if version < 5 {
         version = apply_v5_migration(db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST)?;
     }
     if version < 6 {
-        version = apply_migration_0006(db, MIGRATION_0006_PHASE3)?;
+        version = apply_migration_0006(db, MIGRATION_0006_PHASE3, on_v6_before_commit)?;
     }
     Ok(version)
 }
 
 fn restore_and_verify_foreign_keys(db: &mut SqlCipherDb) -> Result<(), DbError> {
+    if take_test_migration_fault(MigrationFaultPoint::RestoreForeignKeys) {
+        invalidate_connection(db);
+        return Err(DbError::Migration(
+            "注入：PRAGMA foreign_keys = ON 恢复失败".to_string(),
+        ));
+    }
     let result = (|| -> Result<(), DbError> {
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         let enabled = db.query_i64("PRAGMA foreign_keys;")?;
@@ -70,15 +91,27 @@ fn restore_and_verify_foreign_keys(db: &mut SqlCipherDb) -> Result<(), DbError> 
         Ok(())
     })();
     if let Err(err) = result {
-        // 恢复失败时立即替换并关闭原加密连接，杜绝外键关闭状态继续被业务写入。
-        if let Ok(dummy) = rusqlite::Connection::open_in_memory() {
-            let _ = dummy.execute_batch("PRAGMA query_only = ON;");
-            let old = std::mem::replace(&mut db.conn, dummy);
-            let _ = old.close();
-        }
+        invalidate_connection(db);
         return Err(err);
     }
     Ok(())
+}
+
+/// 强制使原连接失效：优先替换为 `query_only` 内存连接；若替换失败则显式
+/// 标记 `poisoned`，所有后续入口一律拒绝使用，绝不让调用方继续在
+/// `foreign_keys = OFF` 的连接上写入。
+fn invalidate_connection(db: &mut SqlCipherDb) {
+    match rusqlite::Connection::open_in_memory() {
+        Ok(dummy) => {
+            let _ = dummy.execute_batch("PRAGMA query_only = ON;");
+            let old = std::mem::replace(&mut db.conn, dummy);
+            let _ = old.close();
+            db.mark_poisoned();
+        }
+        Err(_) => {
+            db.mark_poisoned();
+        }
+    }
 }
 
 fn check_foreign_keys_zero(db: &SqlCipherDb, label: &str) -> Result<(), DbError> {
@@ -164,38 +197,110 @@ where
     F: FnOnce(&mut SqlCipherDb) -> Result<i64, DbError>,
 {
     // SQLite 规定 PRAGMA foreign_keys 仅可在事务外生效；必须在 BEGIN IMMEDIATE 前关闭。
-    db.execute_batch("PRAGMA foreign_keys = OFF;")
-        .map_err(|err| DbError::Migration(format!("{label} 迁移前关闭 foreign_keys 失败: {err}")))?;
-    let fk_state = db.query_i64("PRAGMA foreign_keys;")?;
-    if fk_state != 0 {
+    if let Err(err) = db.execute_batch("PRAGMA foreign_keys = OFF;") {
         let _ = restore_and_verify_foreign_keys(db);
         return Err(DbError::Migration(format!(
-            "{label} 迁移前 PRAGMA foreign_keys = OFF 未生效（实际 {fk_state}）"
+            "{label} 迁移前关闭 foreign_keys 失败: {err}"
         )));
     }
 
-    if let Err(err) = begin_immediate_with_retry(db) {
-        let _ = restore_and_verify_foreign_keys(db);
-        return Err(err);
-    }
+    // 统一守卫：OFF 之后任何早退/错误（含首次读回失败、BEGIN、中间 SQL、
+    // COMMIT 失败）都必须先恢复并验证 foreign_keys = ON。
+    let outcome = (|| -> Result<i64, DbError> {
+        if take_test_migration_fault(MigrationFaultPoint::ReadbackForeignKeys) {
+            return Err(DbError::Migration(
+                "注入：PRAGMA foreign_keys 读回失败".to_string(),
+            ));
+        }
+        let fk_state = db.query_i64("PRAGMA foreign_keys;")?;
+        if fk_state != 0 {
+            return Err(DbError::Migration(format!(
+                "{label} 迁移前 PRAGMA foreign_keys = OFF 未生效（实际 {fk_state}）"
+            )));
+        }
+        if take_test_migration_fault(MigrationFaultPoint::BeginImmediate) {
+            return Err(DbError::Migration("注入：BEGIN IMMEDIATE 失败".to_string()));
+        }
+        begin_immediate_with_retry(db)?;
 
-    let outcome = op(db);
-    let committed = match outcome {
-        Ok(version) => match db.execute_batch("COMMIT;") {
-            Ok(()) => Ok(version),
+        let body = (|| -> Result<i64, DbError> {
+            if take_test_migration_fault(MigrationFaultPoint::Body) {
+                return Err(DbError::Migration("注入：迁移中间 SQL 失败".to_string()));
+            }
+            op(db)
+        })();
+        match body {
+            Ok(version) => {
+                if take_test_migration_fault(MigrationFaultPoint::Commit) {
+                    let _ = db.execute_batch("ROLLBACK;");
+                    return Err(DbError::Migration("注入：COMMIT 失败".to_string()));
+                }
+                match db.execute_batch("COMMIT;") {
+                    Ok(()) => Ok(version),
+                    Err(err) => {
+                        let _ = db.execute_batch("ROLLBACK;");
+                        Err(err)
+                    }
+                }
+            }
             Err(err) => {
                 let _ = db.execute_batch("ROLLBACK;");
                 Err(err)
             }
-        },
-        Err(err) => {
-            let _ = db.execute_batch("ROLLBACK;");
-            Err(err)
         }
-    };
+    })();
 
-    restore_and_verify_foreign_keys(db)?;
-    committed
+    match restore_and_verify_foreign_keys(db) {
+        Ok(()) => outcome,
+        Err(restore_err) => Err(restore_err),
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MigrationFaultPoint {
+    ReadbackForeignKeys,
+    BeginImmediate,
+    Body,
+    Commit,
+    RestoreForeignKeys,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MIGRATION_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_migration_fault(fault: Option<MigrationFaultPoint>) {
+    let value = match fault {
+        None => 0,
+        Some(MigrationFaultPoint::ReadbackForeignKeys) => 1,
+        Some(MigrationFaultPoint::BeginImmediate) => 2,
+        Some(MigrationFaultPoint::Body) => 3,
+        Some(MigrationFaultPoint::Commit) => 4,
+        Some(MigrationFaultPoint::RestoreForeignKeys) => 5,
+    };
+    TEST_MIGRATION_FAULT.with(|slot| slot.set(value));
+}
+
+fn take_test_migration_fault(point: MigrationFaultPoint) -> bool {
+    #[cfg(test)]
+    {
+        let expected = match point {
+            MigrationFaultPoint::ReadbackForeignKeys => 1,
+            MigrationFaultPoint::BeginImmediate => 2,
+            MigrationFaultPoint::Body => 3,
+            MigrationFaultPoint::Commit => 4,
+            MigrationFaultPoint::RestoreForeignKeys => 5,
+        };
+        return TEST_MIGRATION_FAULT.with(|slot| slot.get()) == expected;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = point;
+        false
+    }
 }
 
 fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError> {
@@ -266,7 +371,14 @@ fn apply_v5_migration(db: &mut SqlCipherDb, v5_sql: &str) -> Result<i64, DbError
     })
 }
 
-fn apply_migration_0006(db: &mut SqlCipherDb, v6_sql: &str) -> Result<i64, DbError> {
+fn apply_migration_0006<F>(
+    db: &mut SqlCipherDb,
+    v6_sql: &str,
+    on_v6_before_commit: F,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
     const PROPOSALS_SNAPSHOT_SQL: &str = "SELECT id, source, actor, target_entity_id, \
         expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
         resolved_at, resolved_by FROM staging_proposals ORDER BY id ASC;";
@@ -327,6 +439,10 @@ fn apply_migration_0006(db: &mut SqlCipherDb, v6_sql: &str) -> Result<i64, DbErr
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
         )
         .map_err(|err| DbError::Migration(format!("写入迁移 v6 版本失败: {err}")))?;
+
+        // B-B2：`snapshot_records` 已由 0006 建表且版本号已写为 6；记录写入必须
+        // 与 v6 DDL 同事务提交，钩子失败则整事务回滚，磁盘保持 v5。
+        on_v6_before_commit(db)?;
 
         Ok(6)
     })
@@ -1227,7 +1343,7 @@ mod tests {
         let faulty_sql = format!(
             "{MIGRATION_0006_PHASE3}\nINSERT INTO import_batches (id, source_format, created_at, status) VALUES ('bad_batch', 'csv', 1, 'bogus_status');"
         );
-        let err = apply_migration_0006(&mut db, &faulty_sql).unwrap_err();
+        let err = apply_migration_0006(&mut db, &faulty_sql, |_| Ok(())).unwrap_err();
         assert!(matches!(err, DbError::Migration(_)));
         assert_eq!(
             db.query_i64("PRAGMA foreign_keys;").unwrap(),
@@ -1258,6 +1374,48 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_keys_guard_restores_on_every_fault_path() {
+        let dir = temp_dir("fk-guard");
+        let path = dir.join("vault.db");
+        let key = [77u8; KEY_LEN];
+
+        for (fault, label) in [
+            (MigrationFaultPoint::ReadbackForeignKeys, "readback"),
+            (MigrationFaultPoint::BeginImmediate, "begin"),
+            (MigrationFaultPoint::Body, "body"),
+            (MigrationFaultPoint::Commit, "commit"),
+        ] {
+            let mut db = SqlCipherDb::open(&path, &key).unwrap();
+            db.initialize().unwrap();
+            set_migration_fault(Some(fault));
+            let result = with_fk_off_immediate_tx(&mut db, label, |_| Ok(11));
+            set_migration_fault(None);
+            assert!(result.is_err(), "{label} 注入必须返回错误");
+            assert_eq!(
+                db.query_i64("PRAGMA foreign_keys;").unwrap(),
+                1,
+                "{label} 退出后必须恢复 PRAGMA foreign_keys = ON"
+            );
+            assert!(!db.is_poisoned());
+            drop(db);
+            let _ = fs::remove_file(&path);
+        }
+
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        db.initialize().unwrap();
+        set_migration_fault(Some(MigrationFaultPoint::RestoreForeignKeys));
+        let result = with_fk_off_immediate_tx(&mut db, "restore", |_| Ok(12));
+        set_migration_fault(None);
+        assert!(result.is_err());
+        assert!(
+            db.is_poisoned(),
+            "恢复外键失败且替换连接后必须显式标记不可继续使用"
+        );
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

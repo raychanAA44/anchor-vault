@@ -177,9 +177,11 @@
       return;
     }
     if (!hasTauriRuntime()) {
-      errorMsg = null;
-      appState.locked = false;
-      showToast(t("lock_unlocked_toast"));
+      errorMsg =
+        appState.lang === "zh"
+          ? "预览模式：未连接真实加密内核，未执行实际解封"
+          : "Preview mode: encryption kernel disconnected; recovery not executed";
+      showToast(errorMsg);
       return;
     }
     if (recovering) return;
@@ -188,6 +190,7 @@
     try {
       const req: { recovery_phrase: string; new_passphrase?: string } =
         np ? { recovery_phrase: phrase, new_passphrase: np } : { recovery_phrase: phrase };
+      const startEpoch = vaultStore.sessionEpoch;
       const res = await unlockWithRecovery(req);
       if (!res.unlocked) {
         errorMsg = res.message ?? (appState.lang === "zh" ? "恢复失败" : "Recovery failed");
@@ -197,7 +200,24 @@
       clearCooldown();
       cooldownSecs = 0;
       errorMsg = null;
-      await bootstrap().catch(() => undefined);
+      try {
+        await bootstrap();
+      } catch (raw) {
+        const err = raw as { message?: string };
+        appState.locked = true;
+        errorMsg =
+          vaultStore.error?.message ??
+          err.message ??
+          (appState.lang === "zh" ? "会话状态加载失败或已重新锁定，请重试" : "Session bootstrap failed or re-locked, please retry");
+        return;
+      }
+      if (vaultStore.sessionEpoch !== startEpoch || vaultStore.error !== null || !vaultStore.initialized) {
+        appState.locked = true;
+        errorMsg =
+          vaultStore.error?.message ??
+          (appState.lang === "zh" ? "会话状态加载失败或已重新锁定，请重试" : "Session bootstrap failed or re-locked, please retry");
+        return;
+      }
       await getEnvelopeInfo().catch(() => null);
       appState.locked = false;
       showToast(t("lock_unlocked_toast"));
@@ -232,8 +252,11 @@
       return;
     }
     if (!hasTauriRuntime()) {
-      errorMsg = null;
-      showToast(appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent");
+      errorMsg =
+        appState.lang === "zh"
+          ? "预览模式：未连接真实加密内核，未执行实际复活"
+          : "Preview mode: encryption kernel disconnected; restore not executed";
+      showToast(errorMsg);
       return;
     }
     if (restoring) return;
@@ -249,7 +272,25 @@
       errorMsg = null;
       const probe = await probeEnvelope().catch(() => null);
       if (probe && !probe.locked) {
-        await bootstrap().catch(() => undefined);
+        const startEpoch = vaultStore.sessionEpoch;
+        try {
+          await bootstrap();
+        } catch (raw) {
+          const err = raw as { message?: string };
+          appState.locked = true;
+          errorMsg =
+            vaultStore.error?.message ??
+            err.message ??
+            (appState.lang === "zh" ? "会话状态加载失败或已重新锁定，请重试" : "Session bootstrap failed or re-locked, please retry");
+          return;
+        }
+        if (vaultStore.sessionEpoch !== startEpoch || vaultStore.error !== null || !vaultStore.initialized) {
+          appState.locked = true;
+          errorMsg =
+            vaultStore.error?.message ??
+            (appState.lang === "zh" ? "会话状态加载失败或已重新锁定，请重试" : "Session bootstrap failed or re-locked, please retry");
+          return;
+        }
         await getEnvelopeInfo().catch(() => null);
         appState.locked = false;
         showToast(t("lock_unlocked_toast"));

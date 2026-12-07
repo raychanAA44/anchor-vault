@@ -63,6 +63,7 @@
   let cooldownSecs = $state(0);
   let showWords = $state(true);
   let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+  let step3CountdownDone = $state(false);
 
   function clearStep3Cooldown(): void {
     if (cooldownTimer) {
@@ -72,12 +73,15 @@
   }
 
   function startStep3Cooldown(): void {
+    if (step3CountdownDone) return;
+    if (cooldownTimer) return;
     clearStep3Cooldown();
     cooldownSecs = 10;
     cooldownTimer = setInterval(() => {
       if (cooldownSecs > 0) cooldownSecs -= 1;
       if (cooldownSecs <= 0) {
         cooldownSecs = 0;
+        step3CountdownDone = true;
         clearStep3Cooldown();
       }
     }, 1000);
@@ -199,14 +203,13 @@
   // 进入 Step 3 且持有真实 24 词时启动 10s 不可跳过倒计时；离开 Step 3 即清理。
   $effect(() => {
     if (step === 3 && forgedWords.length === 24) {
-      if (cooldownSecs <= 0 && !cooldownTimer) {
+      if (!step3CountdownDone && cooldownSecs === 0 && !cooldownTimer) {
         startStep3Cooldown();
       }
     } else if (step !== 3) {
       clearStep3Cooldown();
-      if (step < 3) {
-        cooldownSecs = 0;
-      }
+      cooldownSecs = 0;
+      step3CountdownDone = false;
     }
   });
 
@@ -277,6 +280,7 @@
           pickQuizPositions();
           showWords = true;
           recoveryAck = false;
+          step3CountdownDone = false;
         }
         master = "";
         confirm = "";
@@ -285,7 +289,7 @@
         await probeEnvelope().catch(() => null);
         await refreshSecurityStatus().catch(() => null);
         step += 1;
-        if (forgedWords.length === 24) startStep3Cooldown();
+        if (forgedWords.length === 24 && !step3CountdownDone) startStep3Cooldown();
       } catch (raw) {
         const err = raw as { message?: string };
         forgeError = err.message ?? (appState.lang === "zh" ? "铸造失败" : "Forge failed");
@@ -315,6 +319,7 @@
     if (step === 3) {
       clearStep3Cooldown();
       cooldownSecs = 0;
+      step3CountdownDone = false;
     }
     if (step > 1) step -= 1;
   }
@@ -347,6 +352,7 @@
     }
     clearStep3Cooldown();
     cooldownSecs = 0;
+    step3CountdownDone = false;
     wipeAllSecrets();
     recoveryAck = false;
     trustAck = false;
@@ -369,6 +375,7 @@
   function closePreview() {
     clearStep3Cooldown();
     cooldownSecs = 0;
+    step3CountdownDone = false;
     wipeAllSecrets();
     recoveryAck = false;
     trustAck = false;

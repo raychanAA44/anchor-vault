@@ -37,6 +37,8 @@ pub enum DbError {
 
 pub struct SqlCipherDb {
     conn: Connection,
+    /// 外键恢复失败且无法安全替换连接时置位：所有入口拒绝继续使用。
+    poisoned: bool,
 }
 
 impl std::fmt::Debug for SqlCipherDb {
@@ -63,7 +65,10 @@ impl SqlCipherDb {
             .map_err(|err| DbError::Open(format!("设置 busy_timeout 失败: {err}")))?;
         set_key(&conn, key)?;
 
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            poisoned: false,
+        };
         db.verify_key()?;
         db.apply_pragmas()?;
         Ok(db)
@@ -93,7 +98,10 @@ impl SqlCipherDb {
             .map_err(|err| DbError::Open(format!("设置 busy_timeout 失败: {err}")))?;
         set_key(&conn, db_key)?;
 
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            poisoned: false,
+        };
         db.verify_key()?;
         let version = db.cipher_version()?;
         if version.trim().is_empty() {
@@ -203,7 +211,20 @@ impl SqlCipherDb {
 
     /// 打开后执行全部待应用迁移，返回最终 `_meta.schema_version`。
     pub fn initialize(&mut self) -> Result<i64, DbError> {
-        apply_all(self)
+        migrations::apply_all_with_0006_hook(self, |_| Ok(()))
+    }
+
+    /// 与 [`Self::initialize`] 等价，但在 v6 迁移事务内、`0006_phase3.sql`
+    /// 建表并写入 `schema_version = 6` 之后、`COMMIT;` 之前调用
+    /// `on_v6_before_commit`。钩子失败时整事务回滚，磁盘保持迁移前版本。
+    pub fn initialize_with_0006_hook<F>(
+        &mut self,
+        on_v6_before_commit: F,
+    ) -> Result<i64, DbError>
+    where
+        F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+    {
+        migrations::apply_all_with_0006_hook(self, on_v6_before_commit)
     }
 
     pub fn cipher_version(&self) -> Result<String, DbError> {
@@ -220,16 +241,40 @@ impl SqlCipherDb {
 
     /// 供同 crate 的仓储层在显式事务中执行参数化 SQL；业务命令层不得直接持有连接。
     pub(crate) fn conn(&self) -> &Connection {
+        if self.poisoned {
+            panic!("SQLCipher 连接已失效（外键恢复失败），拒绝任何继续使用");
+        }
         &self.conn
     }
 
+    pub(crate) fn mark_poisoned(&mut self) {
+        self.poisoned = true;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    #[inline]
+    fn ensure_not_poisoned(&self) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::Migration(
+                "SQLCipher 连接已失效（PRAGMA foreign_keys 恢复失败），拒绝继续使用".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
+        self.ensure_not_poisoned()?;
         self.conn
             .execute_batch(sql)
             .map_err(|err| DbError::Exec(err.to_string()))
     }
 
     pub fn query_i64(&self, sql: &str) -> Result<i64, DbError> {
+        self.ensure_not_poisoned()?;
         self.conn
             .query_row(sql, [], |row| row.get::<_, i64>(0))
             .map_err(|err| DbError::Query(err.to_string()))
@@ -243,6 +288,7 @@ impl SqlCipherDb {
     }
 
     pub fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DbError> {
+        self.ensure_not_poisoned()?;
         self.conn
             .query_row(sql, [], |row| row.get::<_, String>(0))
             .optional()

@@ -1815,7 +1815,11 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <div class="st-err f-mono" role="alert">{capError}</div>
         {/if}
         {#if capResult}
-          <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {fmtBytes(capResult.size_bytes)} · {capResult.under_300kb_budget ? "under 300KB" : "over 300KB"} · {capResult.csp_script_sha256}</div>
+          {#if capResult.size_bytes === 0}
+            <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {appState.lang === "zh" ? "体积待实际生成时测算（上限 300 KB / 解压明文上限 1 MiB）" : "Size measured on generate (limit 300 KB / 1 MiB plaintext)"} · {capResult.csp_script_sha256}</div>
+          {:else}
+            <div class="st-snap-meta f-mono">{capResult.entity_count} entities · totp {capResult.totp_included ? "yes" : "no"} · {fmtBytes(capResult.size_bytes)} · {capResult.under_300kb_budget ? (appState.lang === "zh" ? "under 300KB（已达标）" : "under 300KB") : (appState.lang === "zh" ? "over 300KB（超限）" : "over 300KB")} · {capResult.csp_script_sha256}</div>
+          {/if}
           <div class="st-snap-meta f-mono">fields: {(capResult.allowed_fields_applied ?? []).join(", ") || "—"}</div>
           <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
         {/if}

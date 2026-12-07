@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::DeflateDecoder;
@@ -34,8 +34,52 @@ pub const CAPSULE_SCRYPT_N: u32 = 32_768;
 pub const CAPSULE_SCRYPT_R: u8 = 8;
 pub const CAPSULE_SCRYPT_P: u8 = 1;
 pub const CAPSULE_BUDGET_BYTES: usize = 300_000;
+/// 与前端胶囊 JS `MAX_UNCOMPRESSED_BYTES` 精确一致（1 MiB）。
+pub const CAPSULE_MAX_UNCOMPRESSED_BYTES: usize = 1_048_576;
 
 static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicWriteFault {
+    Write,
+    Flush,
+    Replace,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ATOMIC_WRITE_FAULT: std::cell::Cell<Option<AtomicWriteFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_atomic_write_fault(fault: Option<AtomicWriteFault>) {
+    TEST_ATOMIC_WRITE_FAULT.with(|flag| flag.set(fault));
+}
+
+#[cfg(test)]
+fn take_atomic_write_fault(fault: AtomicWriteFault) -> bool {
+    TEST_ATOMIC_WRITE_FAULT.with(|flag| {
+        if flag.get() == Some(fault) {
+            flag.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LAST_CAPSULE_PLAINTEXT_LEN: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_capsule_plaintext_len() -> usize {
+    TEST_LAST_CAPSULE_PLAINTEXT_LEN.with(std::cell::Cell::get)
+}
 
 #[derive(Debug, Clone)]
 pub struct PortableExportOutcome {
@@ -68,6 +112,19 @@ pub struct CapsulePayloadMeta {
     pub totp_included: bool,
 }
 
+struct TempExportGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempExportGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -79,42 +136,223 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export".to_string());
     let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut guard = TempExportGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     {
         let mut file = fs::File::create(&tmp)
             .map_err(|err| format!("创建临时导出文件失败: {err}"))?;
+        #[cfg(test)]
+        {
+            if take_atomic_write_fault(AtomicWriteFault::Write) {
+                return Err("故障注入：写入临时导出文件失败".to_string());
+            }
+        }
         file.write_all(bytes)
             .map_err(|err| format!("写入临时导出文件失败: {err}"))?;
+        #[cfg(test)]
+        {
+            if take_atomic_write_fault(AtomicWriteFault::Flush) {
+                return Err("故障注入：刷盘临时导出文件失败".to_string());
+            }
+        }
         file.sync_all()
             .map_err(|err| format!("刷盘临时导出文件失败: {err}"))?;
     }
-    let previous = path.with_file_name(format!(".{file_name}.prev"));
-    let _ = fs::remove_file(&previous);
-    let had_previous = path.exists();
-    if had_previous {
-        fs::rename(path, &previous)
-            .map_err(|err| format!("暂存旧导出文件失败: {err}"))?;
-    }
-    match fs::rename(&tmp, path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&previous);
-            Ok(())
-        }
-        Err(err) => {
-            if had_previous {
-                let _ = fs::rename(&previous, path);
-            }
-            let _ = fs::remove_file(&tmp);
-            Err(format!("原子替换导出文件失败: {err}"))
+    #[cfg(test)]
+    {
+        if take_atomic_write_fault(AtomicWriteFault::Replace) {
+            return Err("故障注入：原子替换导出文件失败".to_string());
         }
     }
+    crate::core::storage::envelope::replace_file_atomic_synced(&tmp, path)
+        .map_err(|err| format!("原子替换导出文件失败: {err}"))?;
+    guard.armed = false;
+    Ok(())
 }
 
 fn neutralize_csv_cell(cell: &str) -> String {
-    match cell.chars().next() {
-        Some(first) if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') => {
-            format!("'{cell}")
+    let dangerous = |ch: char| {
+        matches!(
+            ch,
+            '=' | '+' | '-' | '@' | '\t' | '\r' | '\n' | '＝' | '＋' | '－' | '＠'
+        )
+    };
+    let raw_first = cell.chars().next();
+    let effective_first = cell
+        .trim_start_matches(char::is_whitespace)
+        .chars()
+        .next();
+    if raw_first.map(dangerous).unwrap_or(false)
+        || effective_first.map(dangerous).unwrap_or(false)
+    {
+        format!("'{cell}")
+    } else {
+        cell.to_string()
+    }
+}
+
+/// 判断键是否为冷块指针（B-B7：全部成员统一清洗）。
+fn is_blob_pointer_key(key: &str) -> bool {
+    key.ends_with("_ref")
+        || key.ends_with("_refs")
+        || key.ends_with("_blob")
+        || matches!(key, "blob_id" | "cold_blob_id" | "cold_ref" | "secret_ref")
+}
+
+fn collect_blob_ids(value: &Value, out: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if matches!(key.as_str(), "blob_id" | "cold_blob_id") {
+                    if let Value::String(text) = child {
+                        out.insert(text.clone());
+                    }
+                }
+                collect_blob_ids(child, out);
+            }
         }
-        _ => cell.to_string(),
+        Value::Array(items) => {
+            for item in items {
+                collect_blob_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn restricted_attribute_key(key: &str, include_totp: bool) -> bool {
+    if key == "totp_secret_ref" {
+        return !include_totp;
+    }
+    if key.starts_with("cookie") && (key.ends_with("_ref") || key.ends_with("_refs")) {
+        return true;
+    }
+    matches!(
+        key,
+        "private_key_ref"
+            | "ssh_private_key_ref"
+            | "session_state_ref"
+            | "storage_state_ref"
+            | "backup_codes_ref"
+            | "iam_credential_refs"
+            | "mfa_recovery_refs"
+    )
+}
+
+fn collect_json_blob_ids(
+    db: &SqlCipherDb,
+    table: &str,
+    column: &str,
+    out: &mut HashSet<String>,
+) -> Result<(), String> {
+    let sql = format!("SELECT {column} FROM {table};");
+    let mut stmt = db
+        .conn()
+        .prepare(&sql)
+        .map_err(|err| format!("准备 {table}.{column} 受限冷块扫描失败: {err}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| format!("执行 {table}.{column} 受限冷块扫描失败: {err}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("遍历 {table}.{column} 受限冷块扫描失败: {err}"))?
+    {
+        let raw: Option<String> = row
+            .get(0)
+            .map_err(|err| format!("读取 {table}.{column} 失败: {err}"))?;
+        let Some(text) = raw else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("{table}.{column} JSON 解析失败: {err}"))?;
+        collect_blob_ids(&value, out);
+    }
+    Ok(())
+}
+
+/// B-B5：从全库构建受限冷块 ID 黑名单（邮件/OTP/私钥/会话态/TOTP 等）。
+fn collect_restricted_cold_blob_ids(
+    db: &SqlCipherDb,
+    include_totp: bool,
+) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    for column in [
+        "verification_code_ref_json",
+        "raw_eml_ref_json",
+        "body_text_ref_json",
+        "sanitized_html_ref_json",
+        "attachments_json",
+    ] {
+        collect_json_blob_ids(db, "mail_messages", column, &mut out)?;
+    }
+    collect_json_blob_ids(db, "mail_channels", "credential_ref_json", &mut out)?;
+
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT id, attributes_json FROM entities;")
+        .map_err(|err| format!("准备实体受限冷块扫描失败: {err}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| format!("执行实体受限冷块扫描失败: {err}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("遍历实体受限冷块扫描失败: {err}"))?
+    {
+        let raw: String = row
+            .get(1)
+            .map_err(|err| format!("读取 entities.attributes_json 失败: {err}"))?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("实体属性 JSON 解析失败: {err}"))?;
+        if let Value::Object(map) = &value {
+            for (key, child) in map {
+                if restricted_attribute_key(key, include_totp) {
+                    collect_blob_ids(child, &mut out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// B-B5：任何无法确认安全的冷块一律视为受限（fail-closed）。
+fn capsule_ref_forbidden(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    restricted: &HashSet<String>,
+    blob_id: &str,
+) -> bool {
+    if restricted.contains(blob_id) {
+        return true;
+    }
+    if repo::cold_blob_is_mail_otp(db, blob_id).unwrap_or(true) {
+        return true;
+    }
+    match repo::mail_blob_guard(db, blob_id) {
+        Ok(Some(_)) | Err(_) => return true,
+        Ok(None) => {}
+    }
+    match cold.open_salted_otp_value(blob_id) {
+        Ok(Some(_)) | Err(_) => return true,
+        Ok(None) => {}
+    }
+    cold.stat(blob_id).is_err()
+}
+
+fn bump_restricted_count(key: &str, counts: &mut CapsuleExcludedSensitiveCounts) {
+    if key == "ssh_private_key_ref" || key == "private_key_ref" {
+        counts.ssh_private_keys += 1;
+    } else if key == "session_state_ref"
+        || key == "storage_state_ref"
+        || key.starts_with("cookie")
+    {
+        counts.session_states += 1;
+    } else if key == "totp_secret_ref" {
+        counts.totp_seeds_omitted += 1;
+    } else {
+        counts.other_restricted_blobs += 1;
     }
 }
 
@@ -207,9 +445,11 @@ fn extract_subtitle(row: &EntityRow) -> Option<String> {
 }
 
 fn collect_capsule_fields_and_totp(
+    db: &SqlCipherDb,
     row: &EntityRow,
     include_totp: bool,
     allowed_keys: Option<&HashSet<String>>,
+    restricted: &HashSet<String>,
     cold: &ColdStore,
     preview_only: bool,
     counts: &mut CapsuleExcludedSensitiveCounts,
@@ -231,6 +471,10 @@ fn collect_capsule_fields_and_totp(
                 .unwrap_or(true);
             if include_totp && allow_totp {
                 if let Some(blob_id) = extract_blob_id(value) {
+                    if capsule_ref_forbidden(db, cold, restricted, blob_id) {
+                        counts.totp_seeds_omitted += 1;
+                        continue;
+                    }
                     if preview_only {
                         if cold.stat(blob_id).is_ok() {
                             totp_secret = Some(String::new());
@@ -265,20 +509,14 @@ fn collect_capsule_fields_and_totp(
         let is_ref = key.ends_with("_ref") || key.ends_with("_refs") || key.ends_with("_blob");
         if is_ref {
             let blob_refs = count_blob_refs(value).max(1) as u64;
-            match key.as_str() {
-                "private_key_ref" => {
-                    counts.ssh_private_keys += blob_refs;
-                    continue;
+            // B-B5：任何未放行的 `*_ref` 必须在分支出口前统一按 key 归类计数，
+            // 确保 `ssh_private_key_ref` / `storage_state_ref` / `cookie*_ref` /
+            // `backup_codes_ref` 不会因字段名未命中白名单而漏计。
+            if !is_capsule_secret_ref_exportable(key) {
+                for _ in 0..blob_refs {
+                    bump_restricted_count(key, counts);
                 }
-                "session_state_ref" => {
-                    counts.session_states += blob_refs;
-                    continue;
-                }
-                _ if !is_capsule_secret_ref_exportable(key) => {
-                    counts.other_restricted_blobs += blob_refs;
-                    continue;
-                }
-                _ => {}
+                continue;
             }
 
             let allowed = allowed_keys
@@ -288,10 +526,18 @@ fn collect_capsule_fields_and_totp(
                 })
                 .unwrap_or(true);
             if !allowed {
-                counts.other_restricted_blobs += blob_refs;
+                for _ in 0..blob_refs {
+                    bump_restricted_count(key, counts);
+                }
                 continue;
             }
             if let Some(blob_id) = extract_blob_id(value) {
+                if capsule_ref_forbidden(db, cold, restricted, blob_id) {
+                    for _ in 0..blob_refs {
+                        bump_restricted_count(key, counts);
+                    }
+                    continue;
+                }
                 if preview_only {
                     fields.push(json!({
                         "label": field_label_for(key),
@@ -666,7 +912,7 @@ fn strip_secret_refs(value: &mut Value) {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                if key.ends_with("_ref") || key.ends_with("_refs") || key.ends_with("_blob") {
+                if is_blob_pointer_key(&key) {
                     map.remove(&key);
                 } else if let Some(child) = map.get_mut(&key) {
                     strip_secret_refs(child);
@@ -676,6 +922,11 @@ fn strip_secret_refs(value: &mut Value) {
         Value::Array(items) => {
             for item in items {
                 strip_secret_refs(item);
+            }
+        }
+        Value::String(text) => {
+            if text.contains("cold://") || text.contains("cold_blob_id=") {
+                *text = "[redacted-cold-pointer]".to_string();
             }
         }
         _ => {}
@@ -751,7 +1002,15 @@ pub fn export_portable_archive(
 ) -> Result<PortableExportOutcome, String> {
     let rows = load_entities(db, group_ids, include_archived)?;
     let entity_ids: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let edges = load_edges(db, &entity_ids)?;
+    let mut edges = load_edges(db, &entity_ids)?;
+    if !include_secrets {
+        for edge in &mut edges {
+            if let Some(metadata) = edge.get_mut("metadata") {
+                strip_secret_refs(metadata);
+            }
+            strip_secret_refs(edge);
+        }
+    }
 
     let mut secret_count = 0u64;
     let mut entities = Vec::with_capacity(rows.len());
@@ -1014,6 +1273,7 @@ pub fn export_offline_capsule(
     let rows = load_entities(db, group_ids, false)?;
     let groups_by_entity = load_entity_group_names(db)?;
     let allowed_keys = normalized_allowed_keys(allowed_fields_preview);
+    let restricted = collect_restricted_cold_blob_ids(db, include_totp_seeds)?;
     let (mail_messages, mail_otp_codes) = capsule_excluded_counts(db, group_ids)?;
     let mut excluded = CapsuleExcludedSensitiveCounts {
         mail_messages,
@@ -1026,9 +1286,11 @@ pub fn export_offline_capsule(
     for row in &rows {
         let mut entity_counts = CapsuleExcludedSensitiveCounts::default();
         let (fields, totp) = collect_capsule_fields_and_totp(
+            db,
             row,
             include_totp_seeds,
             allowed_keys.as_ref(),
+            &restricted,
             cold,
             preview_only,
             &mut entity_counts,
@@ -1072,7 +1334,7 @@ pub fn export_offline_capsule(
             excluded,
             csp_script_sha256,
             allowed_fields_applied: allowed_fields_preview.to_vec(),
-            under_300kb_budget: true,
+            under_300kb_budget: false,
         });
     }
 
@@ -1086,6 +1348,14 @@ pub fn export_offline_capsule(
     let plaintext_bytes = Zeroizing::new(
         serde_json::to_vec(&plaintext).map_err(|err| format!("序列化胶囊明文失败: {err}"))?,
     );
+    #[cfg(test)]
+    TEST_LAST_CAPSULE_PLAINTEXT_LEN.with(|len| len.set(plaintext_bytes.len()));
+    if plaintext_bytes.len() > CAPSULE_MAX_UNCOMPRESSED_BYTES {
+        return Err(format!(
+            "胶囊明文 {} 字节超过 1 MiB 上限，拒绝导出",
+            plaintext_bytes.len()
+        ));
+    }
 
     let salt = crypto::random_bytes::<SALT_LEN>()
         .map_err(|err| format!("胶囊盐随机源不可用: {err}"))?;
@@ -1507,5 +1777,420 @@ mod tests {
         .unwrap_err();
         assert!(err_otp.contains("禁止导出"));
         assert!(!blocked_out.exists());
+    }
+
+    #[test]
+    fn csv_neutralization_handles_leading_whitespace_newlines_and_fullwidth() {
+        for dangerous in [
+            "=1+1",
+            "+1",
+            "-1",
+            "@cmd",
+            "\t=1+1",
+            "\r=1+1",
+            "\n=1+1",
+            " \u{00A0}=1+1",
+            "\u{3000}\u{3000}＝1+1",
+            "＋1",
+            "－1",
+            "＠cmd",
+        ] {
+            assert!(
+                neutralize_csv_cell(dangerous).starts_with('\''),
+                "危险单元格必须前置单引号: {dangerous:?}"
+            );
+        }
+        assert_eq!(neutralize_csv_cell("safe value"), "safe value");
+        assert_eq!(neutralize_csv_cell("   safe"), "   safe");
+    }
+
+    #[test]
+    fn strip_secret_refs_removes_legacy_and_structured_pointers() {
+        let mut value = json!({
+            "blob_id": "a".repeat(64),
+            "cold_blob_id": "b".repeat(64),
+            "nested": {
+                "private_key_ref": {"cold_blob_id": "c".repeat(64)},
+                "list": [{"name": "x", "storage_state_ref": "cold://d"}],
+                "legacy_blob": "e".repeat(64),
+                "note": "see cold://f for details",
+                "keep": "ok",
+            }
+        });
+        strip_secret_refs(&mut value);
+        let text = serde_json::to_string(&value).unwrap();
+        assert!(!text.contains("\"blob_id\""));
+        assert!(!text.contains("\"cold_blob_id\""));
+        assert!(!text.contains("private_key_ref"));
+        assert!(!text.contains("storage_state_ref"));
+        assert!(!text.contains("legacy_blob"));
+        assert!(!text.contains("cold://"));
+        assert!(text.contains("redacted-cold-pointer"));
+        assert!(text.contains("\"keep\":\"ok\""));
+    }
+
+    #[test]
+    fn capsule_rejects_plaintext_over_one_mib_before_writing() {
+        let (guard, db, cold) = setup_store("over-1mib");
+        let big = "x".repeat(1_100_000);
+        insert_test_entity(
+            &db,
+            "ent_big_capsule",
+            "email",
+            "Big Capsule",
+            &format!("{{\"kind\":\"email\",\"address\":\"big@example.com\",\"notes\":\"{big}\"}}"),
+        );
+        let out = guard.0.join("over-1mib.html");
+        let err = export_offline_capsule(
+            &db,
+            &cold,
+            &out,
+            "capsule-pass",
+            false,
+            &[],
+            &[],
+            false,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.contains("1 MiB"), "unexpected error: {err}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn portable_edges_metadata_is_stripped_without_secrets() {
+        let (guard, db, cold) = setup_store("edge-metadata");
+        insert_test_entity(
+            &db,
+            "ent_from",
+            "email",
+            "From",
+            "{\"kind\":\"email\",\"address\":\"from@example.com\"}",
+        );
+        insert_test_entity(
+            &db,
+            "ent_to",
+            "platform_account",
+            "To",
+            "{\"kind\":\"platform_account\",\"platform_name\":\"Cloud\"}",
+        );
+        db.conn()
+            .execute(
+                "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, metadata_json, created_at) \
+                 VALUES ('edge_meta', 'ent_from', 'ent_to', 'registered_with', ?1, 1);",
+                rusqlite::params![json!({
+                    "cold_blob_id": "c".repeat(64),
+                    "private_key_ref": {"blob_id": "d".repeat(64)},
+                    "note": "cold://e",
+                    "safe": 1
+                })
+                .to_string()],
+            )
+            .unwrap();
+
+        let out = guard.0.join("edges.json");
+        export_portable_archive(
+            &db,
+            &cold,
+            &out,
+            PortableArchiveFormat::JsonBundle,
+            false,
+            true,
+            &[],
+            1,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("cold_blob_id"));
+        assert!(!text.contains("private_key_ref"));
+        assert!(!text.contains("\"blob_id\""));
+        assert!(!text.contains("cold://"));
+        assert!(text.contains("redacted-cold-pointer"));
+    }
+
+    fn capsule_payload_from_html(html: &str) -> String {
+        let marker = "type=\"application/json\">";
+        let start = html.find(marker).unwrap() + marker.len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        html[start..end].to_string()
+    }
+
+    fn pseudo_random_text(len: usize) -> String {
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(ALPHABET[(state as usize) % ALPHABET.len()] as char);
+        }
+        out
+    }
+
+    /// B-B5/B-B6：5 类受限块即使被允许字段别名引用也绝不出现在胶囊中，
+    /// 且 excluded 计数按 key 精确归类。
+    #[test]
+    fn capsule_excludes_all_five_restricted_blob_categories_aliased_in_allowed_fields() {
+        let (guard, db, cold) = setup_store("capsule-five-restricted");
+        let body = cold.put(b"SYNTH_MAIL_BODY_MARKER", None).unwrap().blob_id;
+        let otp = cold.put(b"SYNTH_MAIL_OTP_MARKER", None).unwrap().blob_id;
+        let ssh = cold.put(b"SYNTH_SSH_KEY_MARKER", None).unwrap().blob_id;
+        let storage = cold
+            .put(b"SYNTH_STORAGE_STATE_MARKER", None)
+            .unwrap()
+            .blob_id;
+        let totp = cold.put(b"SYNTH_TOTP_SEED_MARKER", None).unwrap().blob_id;
+
+        insert_test_entity(
+            &db,
+            "ent_mailbox",
+            "email",
+            "Mailbox",
+            "{\"kind\":\"email\",\"address\":\"mailbox@example.com\"}",
+        );
+        db.conn()
+            .execute(
+                "INSERT INTO mail_messages (id, mailbox_entity_id, remote_uid, subject, received_at, event_class, verification_code_ref_json, body_text_ref_json, link_status, created_at) \
+                 VALUES ('msg_five', 'ent_mailbox', 'uid-five', 'Code', 1, 'verification_code', ?1, ?2, 'linked', 1);",
+                rusqlite::params![
+                    json!({"cold_blob_id": otp}).to_string(),
+                    json!({"cold_blob_id": body}).to_string(),
+                ],
+            )
+            .unwrap();
+        insert_test_entity(
+            &db,
+            "ent_alias_body",
+            "email",
+            "Alias Body",
+            &json!({
+                "kind": "email",
+                "address": "alias-body@example.com",
+                "password_ref": {"cold_blob_id": body}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_alias_otp",
+            "email",
+            "Alias OTP",
+            &json!({
+                "kind": "email",
+                "address": "alias-otp@example.com",
+                "username_ref": {"cold_blob_id": otp}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_ssh",
+            "ssh_key",
+            "SSH",
+            &json!({
+                "kind": "ssh_key",
+                "algorithm": "ed25519",
+                "public_key": "ssh-ed25519 AAAA",
+                "fingerprint": "SHA256:five",
+                "ssh_private_key_ref": {"cold_blob_id": ssh},
+                "password_ref": {"cold_blob_id": ssh}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_storage",
+            "platform_account",
+            "Storage",
+            &json!({
+                "kind": "platform_account",
+                "platform_name": "Storage",
+                "storage_state_ref": {"cold_blob_id": storage},
+                "username_ref": {"cold_blob_id": storage}
+            })
+            .to_string(),
+        );
+        insert_test_entity(
+            &db,
+            "ent_totp",
+            "email",
+            "TOTP",
+            &json!({
+                "kind": "email",
+                "address": "totp@example.com",
+                "totp_secret_ref": {"cold_blob_id": totp},
+                "password_ref": {"cold_blob_id": totp}
+            })
+            .to_string(),
+        );
+
+        let out = guard.0.join("five-restricted.html");
+        let outcome = export_offline_capsule(
+            &db,
+            &cold,
+            &out,
+            "capsule-five-pass",
+            false,
+            &["password_ref".to_string(), "username_ref".to_string()],
+            &[],
+            false,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(outcome.excluded.mail_messages, 1);
+        assert_eq!(outcome.excluded.mail_otp_codes, 1);
+        assert_eq!(outcome.excluded.ssh_private_keys, 1);
+        assert_eq!(outcome.excluded.session_states, 1);
+        assert_eq!(outcome.excluded.totp_seeds_omitted, 1);
+        assert_eq!(
+            outcome.excluded.other_restricted_blobs, 5,
+            "5 个别名引用必须逐一计入 other_restricted_blobs"
+        );
+
+        let html = fs::read_to_string(&out).unwrap();
+        let payload = capsule_payload_from_html(&html);
+        let plain = open_capsule_payload(&payload, "capsule-five-pass").unwrap();
+        let plain_text = String::from_utf8(plain).unwrap();
+        for marker in [
+            "SYNTH_MAIL_BODY_MARKER",
+            "SYNTH_MAIL_OTP_MARKER",
+            "SYNTH_SSH_KEY_MARKER",
+            "SYNTH_STORAGE_STATE_MARKER",
+            "SYNTH_TOTP_SEED_MARKER",
+        ] {
+            assert!(
+                !plain_text.contains(marker),
+                "受限块标记泄漏到胶囊载荷: {marker}"
+            );
+        }
+        for blob_id in [&body, &otp, &ssh, &storage, &totp] {
+            assert!(!plain_text.contains(blob_id), "胶囊不得包含冷块 ID");
+        }
+    }
+
+    /// B-B6：明文 1 MiB 精确边界、300KB HTML 硬上限与 preview_only 语义。
+    #[test]
+    fn capsule_enforces_exact_one_mib_boundary_300kb_html_cap_and_preview_flag() {
+        let (guard, db, cold) = setup_store("capsule-boundary");
+        insert_test_entity(
+            &db,
+            "ent_boundary",
+            "email",
+            "Boundary",
+            &json!({
+                "kind": "email",
+                "address": "boundary@example.com",
+                "notes": ""
+            })
+            .to_string(),
+        );
+        let run = |notes: &str, preview_only: bool, name: &str| {
+            db.conn()
+                .execute(
+                    "UPDATE entities SET attributes_json = ?1 WHERE id = 'ent_boundary';",
+                    rusqlite::params![json!({
+                        "kind": "email",
+                        "address": "boundary@example.com",
+                        "notes": notes
+                    })
+                    .to_string()],
+                )
+                .unwrap();
+            export_offline_capsule(
+                &db,
+                &cold,
+                &guard.0.join(name),
+                "capsule-boundary-pass",
+                false,
+                &[],
+                &[],
+                preview_only,
+                1_700_000_000_000,
+            )
+        };
+
+        let target = CAPSULE_MAX_UNCOMPRESSED_BYTES as i64;
+        let mut notes_len = 1_000_000usize;
+        let mut actual_len = 0usize;
+        for _ in 0..12 {
+            let _ = run(&"A".repeat(notes_len), false, "probe.html");
+            actual_len = last_capsule_plaintext_len();
+            if actual_len as i64 == target {
+                break;
+            }
+            let delta = target - actual_len as i64;
+            notes_len = ((notes_len as i64) + delta).max(1) as usize;
+        }
+        assert_eq!(
+            actual_len as i64, target,
+            "必须精确命中 1_048_576 B 明文边界"
+        );
+        let exact = run(&"A".repeat(notes_len), false, "exact.html").unwrap();
+        assert!(exact.size_bytes > 0);
+        assert!(exact.under_300kb_budget);
+        assert!(guard.0.join("exact.html").is_file());
+
+        let over_notes = "A".repeat(notes_len + 1);
+        let over = run(&over_notes, false, "over.html").unwrap_err();
+        assert!(over.contains("1 MiB"), "unexpected error: {over}");
+        assert!(!guard.0.join("over.html").exists());
+
+        let incompressible = pseudo_random_text(400_000);
+        let too_big_html = run(&incompressible, false, "incompressible.html").unwrap_err();
+        assert!(
+            too_big_html.contains("300000"),
+            "unexpected error: {too_big_html}"
+        );
+        assert!(!guard.0.join("incompressible.html").exists());
+
+        let preview_notes = "A".repeat(1024);
+        let preview = run(&preview_notes, true, "preview.html").unwrap();
+        assert_eq!(preview.size_bytes, 0);
+        assert!(!preview.under_300kb_budget);
+        assert!(!guard.0.join("preview.html").exists());
+    }
+
+    /// B-B9：`atomic_write` 写入/刷盘/替换任一失败都必须零 `.tmp` 残留且目标不变。
+    #[test]
+    fn atomic_write_leaves_no_tmp_files_and_preserves_target_on_all_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-atomic-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("capsule.html");
+        fs::write(&target, b"original-capsule-bytes").unwrap();
+        for fault in [
+            AtomicWriteFault::Write,
+            AtomicWriteFault::Flush,
+            AtomicWriteFault::Replace,
+        ] {
+            set_atomic_write_fault(Some(fault));
+            let error = atomic_write(&target, b"replacement-bytes").unwrap_err();
+            assert!(error.contains("故障注入"), "unexpected error: {error}");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"original-capsule-bytes",
+                "故障 {fault:?} 不得改动已有目标"
+            );
+            let tmp_files: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(
+                tmp_files.is_empty(),
+                "故障 {fault:?} 残留临时文件: {tmp_files:?}"
+            );
+        }
+        atomic_write(&target, b"replacement-bytes").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"replacement-bytes");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

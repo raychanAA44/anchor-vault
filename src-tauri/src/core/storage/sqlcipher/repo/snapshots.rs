@@ -117,9 +117,55 @@ fn meta_schema_version(db: &SqlCipherDb) -> Result<i64, String> {
         )
         .optional()
         .map_err(|err| format!("读取 _meta.schema_version 失败: {err}"))?;
-    Ok(value
-        .and_then(|text| text.trim().parse::<i64>().ok())
-        .unwrap_or(0))
+    match value {
+        None => Ok(0),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|err| format!("_meta.schema_version 非法: {err}")),
+    }
+}
+
+/// A-B12：`sync_pending_queue.referenced_blob_hashes_json` 的每个字符串元素
+/// 必须严格是 64 位小写 hex；任何非法元素直接 `Err`，禁止静默丢弃。
+fn collect_strict_hash_array(
+    db: &SqlCipherDb,
+    table: &str,
+    column: &str,
+    out: &mut HashSet<String>,
+) -> Result<(), String> {
+    let sql = format!("SELECT {column} FROM {table};");
+    let mut stmt = db
+        .conn()
+        .prepare(&sql)
+        .map_err(|err| format!("准备 {table} 根集查询失败: {err}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| format!("执行 {table} 根集查询失败: {err}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| format!("遍历 {table} 根集失败: {err}"))?
+    {
+        let raw: Option<String> = row
+            .get(0)
+            .map_err(|err| format!("读取 {table}.{column} 失败: {err}"))?;
+        let Some(text) = raw else { continue };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| format!("{table}.{column} JSON 解析失败: {err}"))?;
+        let Value::Array(items) = value else {
+            return Err(format!("{table}.{column} 必须是 JSON 数组"));
+        };
+        for item in items {
+            let Value::String(hash) = item else {
+                return Err(format!("{table}.{column} 含非字符串元素"));
+            };
+            if !is_lower_hex_64(&hash) {
+                return Err(format!("{table}.{column} 含非法冷块哈希: {hash}"));
+            }
+            out.insert(hash);
+        }
+    }
+    Ok(())
 }
 
 fn collect_columns(
@@ -294,6 +340,10 @@ pub fn collect_live_cold_blob_ids(db: &SqlCipherDb) -> Result<HashSet<String>, S
                 false,
                 &mut roots,
             )?;
+            continue;
+        }
+        if spec.table == "sync_pending_queue" {
+            collect_strict_hash_array(db, spec.table, spec.columns[0], &mut roots)?;
             continue;
         }
         collect_columns(db, spec.table, spec.columns, spec.direct_ids, &mut roots)?;

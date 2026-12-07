@@ -2111,7 +2111,7 @@ pub fn mnemonic_24_to_entropy(words: &[&str]) -> Result<Zeroizing<[u8; ENTROPY_L
 
     let mut indexes = Zeroizing::new(Vec::with_capacity(WORD_COUNT));
     for (position, raw) in words.iter().enumerate() {
-        let normalized = raw.trim().to_ascii_lowercase();
+        let normalized = Zeroizing::new(raw.trim().to_ascii_lowercase());
         let index = ENGLISH_WORDLIST
             .binary_search(&normalized.as_str())
             .map_err(|_| Bip39Error::UnknownWord { index: position + 1 })?;
@@ -2145,8 +2145,10 @@ pub fn mnemonic_phrase_to_entropy(phrase: &str) -> Result<Zeroizing<[u8; ENTROPY
 }
 
 pub fn generate_mnemonic_24() -> Result<Zeroizing<Vec<String>>, Bip39Error> {
-    let entropy = crypto::random_bytes::<ENTROPY_LEN>()
-        .map_err(|err| Bip39Error::RandomUnavailable(err.to_string()))?;
+    let entropy = Zeroizing::new(
+        crypto::random_bytes::<ENTROPY_LEN>()
+            .map_err(|err| Bip39Error::RandomUnavailable(err.to_string()))?,
+    );
     Ok(entropy_to_mnemonic_24(&entropy))
 }
 
@@ -2198,6 +2200,28 @@ mod tests {
             crypto::sha256_hex(joined.as_bytes()),
             "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
         );
+    }
+
+    #[test]
+    fn decode_early_exit_is_zeroizing_safe_and_rejects_bad_words() {
+        let words = generate_mnemonic_24().unwrap();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let entropy = mnemonic_24_to_entropy(&refs).unwrap();
+        let roundtrip = entropy_to_mnemonic_24(&entropy);
+        assert_eq!(roundtrip.as_slice(), words.as_slice());
+
+        let mut bad = refs.clone();
+        bad[0] = "not-a-bip39-word";
+        assert!(matches!(
+            mnemonic_24_to_entropy(&bad),
+            Err(Bip39Error::UnknownWord { index: 1 })
+        ));
+        let mut wrong_count = refs.clone();
+        wrong_count.pop();
+        assert!(matches!(
+            mnemonic_24_to_entropy(&wrong_count),
+            Err(Bip39Error::InvalidWordCount { .. })
+        ));
     }
 
     #[test]

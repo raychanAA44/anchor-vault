@@ -28,6 +28,7 @@ pub struct ColdStore {
     dir: PathBuf,
     key: [u8; KEY_LEN],
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    publish_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     gc_mutex: Arc<Mutex<()>>,
 }
 
@@ -95,8 +96,22 @@ impl ColdStore {
             dir,
             key,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            publish_locks: Arc::new(Mutex::new(HashMap::new())),
             gc_mutex: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// 同哈希发布协调锁：保证同进程内并发写入者/复用者严格串行，
+    /// 复用者必须等待原创建者完成 `sync_all + hard_link + sync_directory`。
+    fn publish_lock_for(&self, blob_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .publish_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(blob_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// 标记某冷块正在写入/读取；与 GC 的最终根集复核配合防止误删活块。
@@ -115,6 +130,30 @@ impl ColdStore {
     }
 
     pub fn put(&self, plaintext: &[u8], mime: Option<&str>) -> Result<ColdBlobRef, String> {
+        self.put_inner(plaintext, mime, false)
+            .map(|(blob_ref, _lease)| blob_ref)
+    }
+
+    /// A-B7：发布后把 `InFlightColdGuard` 租约交还调用方，持有到事务提交，
+    /// 使 GC 的终检/删前复核无法把刚发布但尚未写入引用表的活块误删。
+    pub fn put_leased(
+        &self,
+        plaintext: &[u8],
+        mime: Option<&str>,
+    ) -> Result<(ColdBlobRef, InFlightColdGuard), String> {
+        self.put_inner(plaintext, mime, true)
+            .map(|(blob_ref, lease)| {
+                let lease = lease.expect("put_inner with lease=true always returns a guard");
+                (blob_ref, lease)
+            })
+    }
+
+    fn put_inner(
+        &self,
+        plaintext: &[u8],
+        mime: Option<&str>,
+        lease: bool,
+    ) -> Result<(ColdBlobRef, Option<InFlightColdGuard>), String> {
         if plaintext.len() > MAX_COLD_PLAINTEXT {
             return Err(format!(
                 "冷块超过 {} 字节上限（实际 {} 字节）",
@@ -125,16 +164,24 @@ impl ColdStore {
         let blob_id = crypto::sha256_hex(plaintext);
         let path = self.path_for(&blob_id);
         let created_at = now_millis();
-        let _in_flight = self.track_in_flight(&blob_id)?;
+        let in_flight = self.track_in_flight(&blob_id)?;
+        let publish_lock = self.publish_lock_for(&blob_id);
+        let _publish_guard = publish_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if path.is_file() {
             self.verify_existing_blob(&blob_id)?;
-            return Ok(ColdBlobRef {
-                blob_id,
-                byte_len: plaintext.len() as u64,
-                mime: mime.map(str::to_string),
-                created_at,
-            });
+            self.refresh_mtime(&path)?;
+            return Ok((
+                ColdBlobRef {
+                    blob_id,
+                    byte_len: plaintext.len() as u64,
+                    mime: mime.map(str::to_string),
+                    created_at,
+                },
+                if lease { Some(in_flight) } else { None },
+            ));
         }
 
         let compressed = Zeroizing::new(
@@ -155,14 +202,30 @@ impl ColdStore {
 
         match self.write_atomic(&path, &out)? {
             ColdPublish::Created => {}
-            ColdPublish::AlreadyPresent => self.verify_existing_blob(&blob_id)?,
+            ColdPublish::AlreadyPresent => {
+                self.verify_existing_blob(&blob_id)?;
+                self.refresh_mtime(&path)?;
+            }
         }
-        Ok(ColdBlobRef {
-            blob_id,
-            byte_len: plaintext.len() as u64,
-            mime: mime.map(str::to_string),
-            created_at,
-        })
+        Ok((
+            ColdBlobRef {
+                blob_id,
+                byte_len: plaintext.len() as u64,
+                mime: mime.map(str::to_string),
+                created_at,
+            },
+            if lease { Some(in_flight) } else { None },
+        ))
+    }
+
+    /// A-B7：同哈希复用必须刷新 `mtime`，避免刚被复用的活块落入 GC 宽限期外。
+    fn refresh_mtime(&self, path: &Path) -> Result<(), String> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|err| format!("打开冷块 {} 刷新 mtime 失败: {err}", path.display()))?;
+        file.set_modified(std::time::SystemTime::now())
+            .map_err(|err| format!("刷新冷块 {} mtime 失败: {err}", path.display()))
     }
 
     fn verify_existing_blob(&self, blob_id: &str) -> Result<(), String> {
@@ -334,6 +397,33 @@ impl ColdStore {
         let path = self.path_for(blob_id);
         let bytes =
             fs::read(&path).map_err(|err| format!("读取冷块 {} 失败: {err}", path.display()))?;
+        self.open_ciphertext_bytes(blob_id, &bytes)
+    }
+
+    /// B-B3：严格验真冷块（拒绝目录/symlink/截断/坏 AEAD/解压长度不符/哈希不符）。
+    pub fn verify_blob_integrity(&self, blob_id: &str) -> Result<(), String> {
+        validate_blob_id(blob_id)?;
+        let path = self.path_for(blob_id);
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|err| format!("读取冷块元信息 {} 失败: {err}", path.display()))?;
+        if !metadata.file_type().is_file() {
+            return Err(format!(
+                "冷块 {} 不是普通文件（拒绝目录/symlink）",
+                path.display()
+            ));
+        }
+        let bytes =
+            fs::read(&path).map_err(|err| format!("读取冷块 {} 失败: {err}", path.display()))?;
+        self.open_ciphertext_bytes(blob_id, &bytes).map(|_| ())
+    }
+
+    /// A-B14：在内存中完成 AEAD + 解压 + 内容哈希验证（绝不先落盘）。
+    pub fn verify_ciphertext_bytes(&self, blob_id: &str, bytes: &[u8]) -> Result<(), String> {
+        validate_blob_id(blob_id)?;
+        self.open_ciphertext_bytes(blob_id, bytes).map(|_| ())
+    }
+
+    fn open_ciphertext_bytes(&self, blob_id: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
         if bytes.len() < HEADER_LEN + crypto::NONCE_LEN + crypto::TAG_LEN {
             return Err("冷块头部损坏".to_string());
         }
@@ -419,7 +509,12 @@ impl ColdStore {
         match fs::hard_link(&tmp, path) {
             Ok(()) => {
                 let _ = fs::remove_file(&tmp);
-                sync_directory_best_effort(&self.dir);
+                // A-B5：目录项持久化失败必须撤销本次发布并向上返回 Err，
+                // 绝不允许调用方在未持久化的引用上继续提交。
+                if let Err(err) = self.sync_directory() {
+                    let _ = fs::remove_file(path);
+                    return Err(err);
+                }
                 Ok(ColdPublish::Created)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -453,33 +548,60 @@ impl ColdStore {
         };
         let in_flight = self.in_flight_snapshot();
 
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return stats;
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                stats.aborted_reason = Some(format!("枚举冷块目录失败: {err}"));
+                return stats;
+            }
         };
         let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    stats.aborted_reason = Some(format!("读取冷块目录项失败: {err}"));
+                    return stats;
+                }
+            };
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let Some(blob_id) = standard_blob_id(&file_name) else {
                 continue;
             };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    stats.aborted_reason =
+                        Some(format!("读取冷块目录项 {file_name} 类型失败: {err}"));
+                    return stats;
+                }
             };
             if !file_type.is_file() {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else {
-                continue;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    stats.aborted_reason =
+                        Some(format!("读取冷块 {file_name} 元信息失败: {err}"));
+                    return stats;
+                }
             };
             stats.scanned_blobs += 1;
-            let Some(mtime_ms) = metadata_millis(&metadata) else {
-                continue;
+            let mtime_ms = match metadata_millis(&metadata) {
+                Some(mtime_ms) => mtime_ms,
+                None => {
+                    stats.aborted_reason =
+                        Some(format!("读取冷块 {file_name} mtime 失败（fail-closed）"));
+                    return stats;
+                }
             };
             if roots.contains(blob_id) || in_flight.contains_key(blob_id) {
                 stats.kept_by_root_set += 1;
                 continue;
             }
-            if mtime_ms as i128 + grace_ms as i128 > now_ms as i128 {
+            // 恰好 24h（`mtime + grace == now`）仍属宽限期，必须保留。
+            if mtime_ms as i128 + grace_ms as i128 >= now_ms as i128 {
                 stats.kept_by_grace_24h += 1;
                 continue;
             }
@@ -502,18 +624,84 @@ impl ColdStore {
             }
         };
         let final_in_flight = self.in_flight_snapshot();
+        // A-B7：终检屏障（仅测试）位于 final_roots 复核之后、逐个获取发布锁删除之前，
+        // 供竞态单测在此唤醒并发 `put_leased` 写方。
+        #[cfg(test)]
+        test_gc_gate_wait();
         for (blob_id, path, byte_len) in candidates {
             if final_roots.contains(&blob_id) || final_in_flight.contains_key(&blob_id) {
                 stats.kept_by_root_set += 1;
                 continue;
             }
-            if let Ok(metadata) = fs::metadata(&path) {
-                if let Some(current_mtime) = metadata_millis(&metadata) {
-                    if current_mtime as i128 + grace_ms as i128 > now_ms as i128 {
-                        stats.kept_by_grace_24h += 1;
-                        continue;
-                    }
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    stats.aborted_reason = Some(format!(
+                        "终检读取冷块 {} 元信息失败（fail-closed）: {err}",
+                        path.display()
+                    ));
+                    return stats;
                 }
+            };
+            let current_mtime = match metadata_millis(&metadata) {
+                Some(current_mtime) => current_mtime,
+                None => {
+                    stats.aborted_reason = Some(format!(
+                        "终检读取冷块 {} mtime 失败（fail-closed）",
+                        path.display()
+                    ));
+                    return stats;
+                }
+            };
+            if current_mtime as i128 + grace_ms as i128 >= now_ms as i128 {
+                stats.kept_by_grace_24h += 1;
+                continue;
+            }
+
+            // 删前最终复核：发布锁内重查活块租约、根集与最新 mtime，任一不可用
+            // 都 fail-closed 中止，绝不在终检竞态窗口误删活块。
+            let publish_lock = self.publish_lock_for(&blob_id);
+            let _publish_guard = publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.in_flight_snapshot().contains_key(&blob_id) {
+                stats.kept_by_root_set += 1;
+                continue;
+            }
+            let current_roots = match root_collector() {
+                Ok(roots) => roots,
+                Err(reason) => {
+                    stats.aborted_reason = Some(reason);
+                    return stats;
+                }
+            };
+            if current_roots.contains(&blob_id) {
+                stats.kept_by_root_set += 1;
+                continue;
+            }
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    stats.aborted_reason = Some(format!(
+                        "删前重查冷块 {} 元信息失败（fail-closed）: {err}",
+                        path.display()
+                    ));
+                    return stats;
+                }
+            };
+            let current_mtime = match metadata_millis(&metadata) {
+                Some(current_mtime) => current_mtime,
+                None => {
+                    stats.aborted_reason = Some(format!(
+                        "删前重查冷块 {} mtime 失败（fail-closed）",
+                        path.display()
+                    ));
+                    return stats;
+                }
+            };
+            if current_mtime as i128 + grace_ms as i128 >= now_ms as i128 {
+                stats.kept_by_grace_24h += 1;
+                continue;
             }
             match fs::remove_file(&path) {
                 Ok(()) => {
@@ -535,6 +723,123 @@ impl ColdStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn sync_directory(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if TEST_COLD_PERSIST_FAILURE_TLS.with(|flag| flag.get()) {
+            return Err("注入冷块目录持久化失败".to_string());
+        }
+        sync_directory_strict(&self.dir)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COLD_PERSIST_FAILURE_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_cold_persist_failure(fail: bool) {
+    TEST_COLD_PERSIST_FAILURE_TLS.with(|flag| flag.set(fail));
+}
+
+/// A-B7：GC 终检屏障（仅测试），让并发写方在 `final_roots` 复核之后、
+/// 逐个获取发布锁删除之前精确插入。
+#[cfg(test)]
+pub(crate) struct GcTestGate {
+    state: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl GcTestGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait_until_arrived(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.0 {
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn wait_until_released(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        self.cv.notify_all();
+        while !state.1 {
+            state = self
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct GcTestGateHandle(Arc<GcTestGate>);
+
+#[cfg(test)]
+impl GcTestGateHandle {
+    pub(crate) fn gate(&self) -> &GcTestGate {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for GcTestGateHandle {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = TEST_GC_GATE.lock() {
+            *slot = None;
+        }
+        // 唤醒任何仍在等待的 GC 线程，避免测试失败时悬挂。
+        self.0.release();
+    }
+}
+
+#[cfg(test)]
+static TEST_GC_GATE: Mutex<Option<Arc<GcTestGate>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn install_test_gc_gate() -> GcTestGateHandle {
+    let gate = Arc::new(GcTestGate::new());
+    *TEST_GC_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&gate));
+    GcTestGateHandle(gate)
+}
+
+#[cfg(test)]
+fn test_gc_gate_wait() {
+    let gate = TEST_GC_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(gate) = gate {
+        gate.wait_until_released();
     }
 }
 
@@ -561,8 +866,23 @@ fn metadata_millis(metadata: &fs::Metadata) -> Option<i64> {
         .map(|duration| duration.as_millis() as i64)
 }
 
-fn sync_directory_best_effort(dir: &Path) {
-    let _ = fs::File::open(dir).and_then(|directory| directory.sync_all());
+/// A-B5：目录项持久化严格检查；任何平台失败都必须向上返回 `Err`。
+fn sync_directory_strict(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|err| format!("冷块目录 {} 持久同步失败: {err}", dir.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        crate::core::storage::envelope::verify_directory_available_pub(dir)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 fn validate_blob_id(blob_id: &str) -> Result<(), String> {
@@ -586,6 +906,9 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `TEST_GC_GATE` 是进程级单例；两个使用屏障的测试必须串行，避免互相覆盖。
+    static GC_GATE_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -711,6 +1034,69 @@ mod tests {
     }
 
     #[test]
+    fn verify_blob_integrity_and_ciphertext_bytes_reject_corruption() {
+        let dir = temp_dir("verify-integrity");
+        let store = ColdStore::new(&dir, [17u8; KEY_LEN]).unwrap();
+        let blob = store.put(b"integrity secret", None).unwrap();
+        store.verify_blob_integrity(&blob.blob_id).unwrap();
+        assert!(store
+            .verify_ciphertext_bytes(&blob.blob_id, b"not-a-cold-ciphertext")
+            .is_err());
+
+        let path = store.path_for(&blob.blob_id);
+        let mut raw = fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x7f;
+        assert!(store
+            .verify_ciphertext_bytes(&blob.blob_id, &raw)
+            .is_err(), "头完整但密文损坏必须被真验密拒绝");
+        fs::write(&path, &raw).unwrap();
+        assert!(store.verify_blob_integrity(&blob.blob_id).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_persistence_failure_revokes_link_and_blocks_reuse() {
+        let dir = temp_dir("publish-failure");
+        let store = ColdStore::new(&dir, [19u8; KEY_LEN]).unwrap();
+        set_test_cold_persist_failure(true);
+        let failed = store.put(b"uncommitted cold payload", None);
+        set_test_cold_persist_failure(false);
+        assert!(failed.is_err());
+        assert!(
+            fs::read_dir(&store.dir)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".blob"))
+                .count()
+                == 0,
+            "目录项持久化失败必须撤销已发布硬链接"
+        );
+        let ok = store.put(b"uncommitted cold payload", None).unwrap();
+        store.verify_blob_integrity(&ok.blob_id).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_keeps_exact_grace_boundary_and_deletes_after() {
+        let dir = temp_dir("gc-boundary");
+        let store = ColdStore::new(&dir, [21u8; KEY_LEN]).unwrap();
+        let blob = store.put(b"grace boundary payload", None).unwrap();
+        let path = store.path_for(&blob.blob_id);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        let kept = store.run_orphan_gc(|| Ok(HashSet::new()), 0, 1_000_000);
+        assert_eq!(kept.deleted_blobs, 0);
+        assert_eq!(kept.kept_by_grace_24h, 1);
+        assert!(path.exists(), "恰好 24h 边界必须继续宽限保留");
+        let deleted = store.run_orphan_gc(|| Ok(HashSet::new()), 0, 1_000_001);
+        assert_eq!(deleted.deleted_blobs, 1);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn corrupt_existing_blob_is_never_silently_reused() {
         let dir = temp_dir("corrupt-existing");
         let store = ColdStore::new(&dir, [10u8; KEY_LEN]).unwrap();
@@ -804,6 +1190,114 @@ mod tests {
         assert_eq!(stats.deleted_blobs, 0);
         assert!(store.dir.join("README.txt").exists());
         assert!(store.dir.join("short.blob").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A-B7：终检后、删前与并发 `put_leased` 复用的两种先后顺序都必须保证
+    /// 写方提交后块 100% 可读。
+    #[test]
+    fn gc_final_check_race_with_concurrent_put_reuser_preserves_readable_blob() {
+        let _serial = GC_GATE_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+        let payload = b"gc race reused payload";
+
+        // 顺序 1：写方先完成 put_leased，再放行 GC 终检删除。
+        let dir = temp_dir("gc-race-writer-first");
+        let store = ColdStore::new(&dir, [21u8; KEY_LEN]).unwrap();
+        let first = store.put(payload, None).unwrap();
+        let path = store.path_for(&first.blob_id);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        drop(file);
+        let base_ms = metadata_millis(&fs::metadata(&path).unwrap()).unwrap();
+        let roots = Arc::new(Mutex::new(HashSet::new()));
+        let gate = install_test_gc_gate();
+        let roots_for_gc = Arc::clone(&roots);
+        let stats = std::thread::scope(|scope| {
+            let gc = scope.spawn(|| {
+                store.run_orphan_gc(
+                    || {
+                        Ok(roots_for_gc
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone())
+                    },
+                    GRACE_MS,
+                    base_ms + GRACE_MS as i64 + 1,
+                )
+            });
+            gate.gate().wait_until_arrived();
+            let (reused, lease) = store.put_leased(payload, None).unwrap();
+            roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(reused.blob_id.clone());
+            drop(lease);
+            gate.gate().release();
+            gc.join().unwrap()
+        });
+        assert_eq!(stats.deleted_blobs, 0, "根集复用块绝不能被删除");
+        assert_eq!(store.get(&first.blob_id).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 顺序 2：GC 先删除孤儿块，写方随后 put_leased 必须重新发布且可读。
+        let dir = temp_dir("gc-race-gc-first");
+        let store = ColdStore::new(&dir, [22u8; KEY_LEN]).unwrap();
+        let first = store.put(payload, None).unwrap();
+        let path = store.path_for(&first.blob_id);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        drop(file);
+        let base_ms = metadata_millis(&fs::metadata(&path).unwrap()).unwrap();
+        let stats = store.run_orphan_gc(
+            || Ok(HashSet::new()),
+            GRACE_MS,
+            base_ms + GRACE_MS as i64 + 1,
+        );
+        assert_eq!(stats.deleted_blobs, 1);
+        assert!(!path.exists());
+        let (reused, lease) = store.put_leased(payload, None).unwrap();
+        drop(lease);
+        assert_eq!(store.get(&reused.blob_id).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A-B7：终检阶段元数据不可用必须 fail-closed（0 删除 + 明确中止原因）。
+    #[test]
+    fn gc_aborts_fail_closed_when_metadata_or_mtime_unavailable() {
+        let _serial = GC_GATE_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_dir("gc-metadata-gone");
+        let store = ColdStore::new(&dir, [23u8; KEY_LEN]).unwrap();
+        let blob = store.put(b"orphan disappearing candidate", None).unwrap();
+        let path = store.path_for(&blob.blob_id);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        drop(file);
+        let base_ms = metadata_millis(&fs::metadata(&path).unwrap()).unwrap();
+        let gate = install_test_gc_gate();
+        let path_for_gc = path.clone();
+        let stats = std::thread::scope(|scope| {
+            let gc = scope.spawn(|| {
+                store.run_orphan_gc(|| Ok(HashSet::new()), 0, base_ms + 1)
+            });
+            gate.gate().wait_until_arrived();
+            fs::remove_file(&path_for_gc).unwrap();
+            gate.gate().release();
+            gc.join().unwrap()
+        });
+        assert_eq!(stats.deleted_blobs, 0);
+        assert!(
+            stats.aborted_reason.is_some(),
+            "元数据不可用必须 fail-closed 并给出中止原因"
+        );
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -218,11 +218,40 @@ pub fn vault_lock(
     Ok(result)
 }
 
+/// A-B8：旧 `vault_rotate_passphrase` 入口的只读 v2 前置门。
+///
+/// 必须在任何口令校验、失败计数、`.pending` / `.bak` 写入之前调用；只读取
+/// `vault.envelope`，绝不改动磁盘。
+pub(crate) fn preflight_rotate_passphrase_v2_guard(
+    state: &VaultRuntime,
+) -> Result<(), IpcError> {
+    let envelope_path = envelope::envelope_path(state.data_dir());
+    let io_lock = state.envelope_io_lock();
+    let _guard = io_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let version = envelope::with_path_lock(&envelope_path, || {
+        envelope::VaultEnvelope::load_optional_with_recovery_locked(&envelope_path)
+    })
+    .map_err(|err| IpcError::storage(err.to_string()))?;
+    if let Some(current) = version {
+        if current.version == envelope::ENVELOPE_VERSION_V2 {
+            return Err(IpcError::invalid_argument(
+                "当前为 v2 双槽信封：请使用两阶段 vault_rotate_master_key 完成换钥与 24 词确认，旧 vault_rotate_passphrase 入口已禁用",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn vault_rotate_passphrase(
     state: State<'_, VaultRuntime>,
     request: RotatePassphraseRequest,
 ) -> Result<RotatePassphraseResponse, IpcError> {
+    // A-B8：v2 双槽信封必须走两阶段 `vault_rotate_master_key`；旧入口在
+    // 任何口令校验/失败计数/文件改动之前直接拒绝。
+    preflight_rotate_passphrase_v2_guard(state.inner())?;
     if state.is_locked() {
         return Err(IpcError::crypto_locked("口令轮换要求金库处于已解锁状态"));
     }
@@ -520,4 +549,82 @@ pub fn vault_address_fingerprint(
         normalized,
         fingerprint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use crate::core::crypto::{VaultMasterKeys, KEY_LEN, SALT_LEN};
+    use crate::core::storage::envelope::VaultEnvelope;
+    use crate::ipc::{Argon2Params, IpcErrorCode};
+    use crate::runtime::VaultRuntime;
+
+    const PASS: &str = "Security Preflight Pass 9!";
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-security-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A-B8：v2 前置门必须只读拒绝，且反复调用不得累计失败计数或改动任何信封文件。
+    #[test]
+    fn v2_rotate_passphrase_preflight_rejects_without_counting_or_mutating_files() {
+        let dir = test_dir("v2-preflight");
+        let master = VaultMasterKeys::from_parts([0x21u8; KEY_LEN], [0x22u8; KEY_LEN]);
+        let hkdf_salt = [0x23u8; SALT_LEN];
+        let words = crate::core::bip39::generate_mnemonic_24().unwrap();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let envelope = VaultEnvelope::forge_v2_with_test_params(
+            PASS.as_bytes(),
+            Some(&refs),
+            Argon2Params {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            &master,
+            &hkdf_salt,
+            1,
+            Some("2f1a6c3e-9d4b-4e2a-8c1d-6b3f5a7c9e02".to_string()),
+        )
+        .unwrap();
+        let primary = envelope::envelope_path(&dir);
+        envelope.save_atomic(&primary).unwrap();
+        fs::copy(&primary, envelope::envelope_backup_path(&dir)).unwrap();
+        envelope.save_pending_synced(&dir).unwrap();
+
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let files = [
+            primary.clone(),
+            envelope::envelope_backup_path(&dir),
+            envelope::pending_envelope_path(&dir),
+        ];
+        let before: Vec<Vec<u8>> = files.iter().map(|path| fs::read(path).unwrap()).collect();
+        for _ in 0..5 {
+            let error = preflight_rotate_passphrase_v2_guard(&runtime).unwrap_err();
+            assert_eq!(error.code, IpcErrorCode::InvalidArgument);
+        }
+        let after: Vec<Vec<u8>> = files.iter().map(|path| fs::read(path).unwrap()).collect();
+        assert_eq!(before, after, "前置检查绝不允许改动信封/.bak/.pending");
+        let loaded = VaultEnvelope::load(&primary).unwrap();
+        assert_eq!(loaded.failed_attempts, 0, "前置检查不得累计失败次数");
+        assert!(loaded
+            .open_master_keys_with_passphrase(PASS.as_bytes())
+            .is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
