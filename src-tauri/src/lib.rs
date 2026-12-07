@@ -360,6 +360,10 @@ pub fn run() {
             commands_ch02::vault_run_cold_gc,
             commands_ch02::vault_export_portable_archive,
             commands_ch02::vault_export_offline_capsule,
+            commands_ch02::vault_pick_file,
+            commands_ch02::vault_save_file,
+            commands_ch02::vault_pick_folder,
+            commands_ch02::vault_reveal_in_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

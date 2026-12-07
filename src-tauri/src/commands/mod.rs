@@ -71,19 +71,21 @@ use crate::mail::{bridge, ingest};
 use crate::runtime::{OAuthPendingEntry, VaultRuntime, VaultSession};
 use crate::{local_engine, ollama, password_pattern};
 
+mod backup;
+mod dialog;
 mod mail;
 mod p2b_tools;
 mod security;
-mod backup;
 // 与 `crate::core::staging` 同名会遮蔽核心模块，文件仍保持 `commands/staging.rs`。
 #[path = "staging.rs"]
 mod staging_commands;
 mod vault;
 
+pub use backup::*;
+pub use dialog::*;
 pub use mail::*;
 pub use p2b_tools::*;
 pub use security::*;
-pub use backup::*;
 pub use staging_commands::*;
 pub use vault::*;
 

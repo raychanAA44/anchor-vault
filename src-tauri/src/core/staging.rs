@@ -496,6 +496,7 @@ fn generate_diff_summary(payload: &StagingPayload) -> StagingDiffSummary {
             payload.edge_items.len()
         )),
         warnings: Vec::new(),
+        sync_conflict: None,
     }
 }
 
@@ -2525,6 +2526,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -2551,6 +2553,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -2594,6 +2597,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: None,
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap_err();
@@ -2609,6 +2613,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: None,
                 note: Some("not acceptable".to_string()),
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -2661,6 +2666,7 @@ mod tests {
                 expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap_err();
@@ -2743,6 +2749,7 @@ mod tests {
                 expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -2825,6 +2832,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: None,
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -2900,6 +2908,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: None,
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3005,6 +3014,7 @@ mod tests {
                 expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: Some("first batch".to_string()),
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3103,6 +3113,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("human:tester".to_string()),
                 note: Some("second batch".to_string()),
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3183,6 +3194,7 @@ mod tests {
                 expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: None,
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap_err();
@@ -3198,6 +3210,7 @@ mod tests {
                 expected_target_revision: Some("rev_1".to_string()),
                 resolved_by: Some("human:tester".to_string()),
                 note: Some("stale proposal rejected".to_string()),
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3333,6 +3346,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: None,
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap_err();
@@ -3452,6 +3466,7 @@ mod tests {
                     expected_target_revision: None,
                     resolved_by: None,
                     note: None,
+                    conflict_resolutions: Vec::new(),
                 },
             )
             .unwrap();
@@ -3544,6 +3559,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3613,6 +3629,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3654,6 +3671,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();
@@ -3703,6 +3721,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap_err();
@@ -3806,6 +3825,7 @@ mod tests {
                 expected_target_revision: None,
                 resolved_by: Some("human:tester".to_string()),
                 note: None,
+                conflict_resolutions: Vec::new(),
             },
         )
         .unwrap();

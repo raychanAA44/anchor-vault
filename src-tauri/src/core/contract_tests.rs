@@ -75,6 +75,19 @@ use crate::ipc::{
     UpsertEntityRequest, UpsertMailChannelRequest, UpsertPasswordPatternRequest, UsageEventQuery,
     VaultEnvelopeInfo, VaultEnvelopeProbeResponse, VaultRotateMasterKeyRequest,
     VaultRotateMasterKeyResponse, VaultSecurityStatus, VaultUnlockWithRecoveryRequest,
+    ExportFailedImportCsvRequest, ExportFailedImportCsvResponse, FileDialogFilter,
+    ImportBatchStatus, ImportBatchSummaryDto, ImportClusterItem, ImportClusterKind,
+    ImportClusterSummary, ImportColumnMapping, ImportCommitRequest, ImportCommitResponse,
+    ImportConflictPolicy, ImportEntityBreakdown, ImportErrorCode, ImportPreviewRequest,
+    ImportPreviewResponse, ImportPreviewRow, ImportProbeRequest, ImportProbeResponse,
+    ImportRollbackBatchRequest, ImportRollbackBatchResponse, ImportRowFailure, ImportSampleRow,
+    ImportSourceFormat, ImportTargetField, ListImportBatchesResponse, ListSyncPeersResponse,
+    PickFileRequest, PickFolderRequest, PickPathResponse, RevealInFolderRequest,
+    RevealInFolderResponse, SaveFileRequest, SyncConfigDto, SyncConflictChoiceMode,
+    SyncConflictDetail, SyncConflictEntityIdsResponse, SyncConflictFieldChoice,
+    SyncConflictFieldDiff, SyncConflictKind, SyncDeltaExportResponse, SyncPeerDto,
+    SyncScanApplyResponse, TrustSyncPeerRequest, UpdateSyncConfigRequest,
+    WriteImportTemplateRequest, WriteImportTemplateResponse,
     BRIDGE_FRAME_VERSION, BRIDGE_MAX_FRAME_BYTES, MAIL_BRIDGE_BIN_STEM,
 };
 
@@ -989,6 +1002,7 @@ fn staging_proposals_match_schema() {
             cold_blob_pointer_count: Some(1),
             summary_text: Some("Update Acme login URL + password cold pointer + edge".to_string()),
             warnings: vec![],
+            sync_conflict: None,
         },
         status: StagingStatus::Pending,
         created_at: ts,
@@ -1022,6 +1036,7 @@ fn staging_proposals_match_schema() {
         expected_target_revision: Some("rev_1760000000000".to_string()),
         resolved_by: Some("human:primary".to_string()),
         note: Some("partial approve entity first".to_string()),
+        conflict_resolutions: Vec::new(),
     };
     assert_roundtrip(&resolve_req);
     assert_def_valid(
@@ -2691,6 +2706,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
                 cold_blob_pointer_count: Some(1),
                 summary_text: Some("scan".to_string()),
                 warnings: Vec::new(),
+                sync_conflict: None,
             },
             status: StagingStatus::Pending,
             created_at: ts,
@@ -2824,6 +2840,7 @@ fn p2c_contract_freeze_and_v5_backward_compatibility() {
                 cold_blob_pointer_count: Some(1),
                 summary_text: Some("cookie update".to_string()),
                 warnings: Vec::new(),
+                sync_conflict: None,
             },
             status: StagingStatus::Approved,
             created_at: ts,
@@ -3074,6 +3091,7 @@ fn p3a_contract_freeze_and_0006_schema_parity() {
             cold_blob_pointer_count: Some(0),
             summary_text: Some("sync conflict".to_string()),
             warnings: Vec::new(),
+            sync_conflict: None,
         },
         status: StagingStatus::Pending,
         created_at: ts,
@@ -3370,4 +3388,412 @@ fn prepare_rotation_challenge_response_roundtrip_and_deny_unknown_fields() {
         serde_json::from_value::<PrepareRotationChallengeResponse>(value).is_err(),
         "deny_unknown_fields 必须拒绝未知字段"
     );
+}
+
+#[test]
+fn p3b_contract_freeze_and_0006_schema_parity() {
+    use std::collections::BTreeMap;
+
+    const SQL_0006: &str = include_str!("storage/migrations/0006_phase3.sql");
+    for needle in [
+        "import_batches",
+        "source_format",
+        "summary_json",
+        "pre_images_json",
+        "post_versions_json",
+        "rolled_back_at",
+        "sync_peers",
+        "device_id",
+        "device_name",
+        "public_key_b64",
+        "trusted",
+        "last_verified_seq",
+        "last_verified_hash",
+        "fork_quarantined",
+        "sync_pending_queue",
+        "missing_reason",
+        "referenced_blob_hashes_json",
+        "'sync_conflict'",
+    ] {
+        assert!(SQL_0006.contains(needle), "0006_phase3.sql 缺少 {needle}");
+    }
+
+    let ts = 1_760_000_000_000i64;
+
+    // 1. Native OS Dialog 4 commands DTOs
+    let pick_file = PickFileRequest {
+        title: Some("选择导入文件".to_string()),
+        default_dir: Some("D:\\imports".to_string()),
+        filters: vec![FileDialogFilter {
+            name: "Imports".to_string(),
+            extensions: vec!["csv".to_string(), "1pux".to_string(), "json".to_string()],
+        }],
+    };
+    assert_roundtrip(&pick_file);
+    let save_file = SaveFileRequest {
+        title: Some("导出备份".to_string()),
+        default_dir: None,
+        default_file_name: Some("vault.avbackup".to_string()),
+        default_extension: Some("avbackup".to_string()),
+        filters: vec![FileDialogFilter {
+            name: "Anchor Backup".to_string(),
+            extensions: vec!["avbackup".to_string()],
+        }],
+    };
+    assert_roundtrip(&save_file);
+    assert_roundtrip(&PickFolderRequest {
+        title: Some("选择同步目录".to_string()),
+        default_dir: None,
+    });
+    assert_roundtrip(&PickPathResponse {
+        path: Some("D:\\sync\\vault".to_string()),
+        cancelled: false,
+    });
+    assert_roundtrip(&RevealInFolderRequest {
+        path: "D:\\exports\\failed.csv".to_string(),
+    });
+    assert_roundtrip(&RevealInFolderResponse {
+        revealed: true,
+        canonical_path: "D:\\exports\\failed.csv".to_string(),
+    });
+
+    // 2. Import Wizard 7 commands DTOs
+    let mappings = vec![
+        ImportColumnMapping {
+            source_column: "email".to_string(),
+            target_field: ImportTargetField::Email,
+        },
+        ImportColumnMapping {
+            source_column: "password".to_string(),
+            target_field: ImportTargetField::Password,
+        },
+    ];
+    let mut sample_cells = BTreeMap::new();
+    sample_cells.insert("email".to_string(), "alice@example.com".to_string());
+    sample_cells.insert("password".to_string(), "••••••••".to_string());
+
+    assert_roundtrip(&ImportProbeRequest {
+        file_path: "D:\\imports\\sample.1pux".to_string(),
+        format_hint: Some(ImportSourceFormat::Onepassword1pux),
+    });
+    assert_roundtrip(&ImportProbeResponse {
+        detected_format: ImportSourceFormat::Onepassword1pux,
+        columns: vec!["email".to_string(), "password".to_string()],
+        suggested_mappings: mappings.clone(),
+        sample_rows: vec![ImportSampleRow {
+            row_number: 1,
+            cells: sample_cells.clone(),
+        }],
+        total_rows: 10,
+        warnings: vec![],
+    });
+    assert_roundtrip(&ImportPreviewRequest {
+        file_path: "D:\\imports\\sample.csv".to_string(),
+        format: ImportSourceFormat::Csv,
+        column_mappings: mappings.clone(),
+        default_group_id: Some("grp_primary".to_string()),
+    });
+    let failure = ImportRowFailure {
+        row_number: 3,
+        field_name: "card_number".to_string(),
+        error_code: ImportErrorCode::InvalidCardNumber,
+        message: "卡号不足 4 位".to_string(),
+        suggestion: "请补充完整卡号或 4 位尾号".to_string(),
+        masked_row_preview: sample_cells.clone(),
+    };
+    assert_roundtrip(&ImportPreviewResponse {
+        total_rows: 10,
+        valid_rows: 9,
+        invalid_rows: 1,
+        entity_breakdown: ImportEntityBreakdown {
+            accounts: 6,
+            cards: 1,
+            addresses: 1,
+            identities: 1,
+            groups_to_create: 1,
+        },
+        clusters: ImportClusterSummary {
+            exact_duplicate_count: 1,
+            same_account_diff_password_count: 1,
+            same_address_diff_person_count: 1,
+            items: vec![ImportClusterItem {
+                cluster_id: "clu_01".to_string(),
+                kind: ImportClusterKind::SameAddressDiffPerson,
+                suggested_policy: ImportConflictPolicy::CreateSeparate,
+                high_risk: true,
+                summary: "同地址不同主体".to_string(),
+                existing_entity_id: Some("ent_addr_01".to_string()),
+                existing_display_name: Some("US Delaware".to_string()),
+                row_numbers: vec![4],
+            }],
+        },
+        preview_items: vec![ImportPreviewRow {
+            row_number: 1,
+            entity_type: EntityType::PlatformAccount,
+            display_name: "Acme".to_string(),
+            masked_summary: "alice@example.com · ••••••••".to_string(),
+            group_name: Some("Primary".to_string()),
+            splits_address: false,
+            splits_card: false,
+            splits_identity: false,
+            cluster_id: None,
+            cluster_kind: None,
+            will_create_count: 1,
+            will_update_count: 0,
+        }],
+        validation_errors: vec![failure.clone()],
+    });
+    let mut cluster_policies = BTreeMap::new();
+    cluster_policies.insert("clu_01".to_string(), ImportConflictPolicy::KeepNewPushHistory);
+    let mut row_overrides = BTreeMap::new();
+    row_overrides.insert("2".to_string(), ImportConflictPolicy::Skip);
+    assert_roundtrip(&ImportCommitRequest {
+        file_path: "D:\\imports\\sample.csv".to_string(),
+        format: ImportSourceFormat::ChromeCsv,
+        column_mappings: mappings,
+        default_group_id: None,
+        cluster_policies,
+        row_overrides,
+        excluded_row_numbers: vec![9],
+    });
+    assert_roundtrip(&ImportCommitResponse {
+        batch_id: "imp_01".to_string(),
+        created_count: 7,
+        updated_count: 1,
+        skipped_count: 1,
+        failed_count: 1,
+        failed_rows: vec![failure.clone()],
+        undo_deadline_ms: ts + 60_000,
+        mutation_receipt: None,
+    });
+    assert_roundtrip(&ListImportBatchesResponse {
+        batches: vec![ImportBatchSummaryDto {
+            id: "imp_01".to_string(),
+            source_format: ImportSourceFormat::BitwardenJson,
+            status: ImportBatchStatus::Committed,
+            created_count: 7,
+            updated_count: 1,
+            skipped_count: 1,
+            failed_count: 1,
+            created_at: ts,
+            rolled_back_at: None,
+            can_rollback: true,
+        }],
+    });
+    assert_roundtrip(&ImportRollbackBatchRequest {
+        batch_id: "imp_01".to_string(),
+    });
+    assert_roundtrip(&ImportRollbackBatchResponse {
+        batch_id: "imp_01".to_string(),
+        status: ImportBatchStatus::PartialRollback,
+        reverted_created: 5,
+        reverted_updated: 1,
+        skipped_modified_after_import: 1,
+        skipped_has_dependents: 1,
+        already_rolled_back: false,
+        mutation_receipt: None,
+    });
+    assert_roundtrip(&ExportFailedImportCsvRequest {
+        batch_id: Some("imp_01".to_string()),
+        failed_rows: vec![failure],
+        output_path: "D:\\exports\\failed.csv".to_string(),
+    });
+    assert_roundtrip(&ExportFailedImportCsvResponse {
+        output_path: "D:\\exports\\failed.csv".to_string(),
+        row_count: 1,
+        size_bytes: 128,
+    });
+    assert_roundtrip(&WriteImportTemplateRequest {
+        output_path: "D:\\exports\\template.csv".to_string(),
+    });
+    assert_roundtrip(&WriteImportTemplateResponse {
+        output_path: "D:\\exports\\template.csv".to_string(),
+        size_bytes: 256,
+    });
+
+    // 3. Sync 7 commands DTOs + exclude_mail_messages default true
+    let sync_cfg: SyncConfigDto = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "sync_folder_path": "D:\\Syncthing\\AnchorVault",
+        "device_id": "dev_a",
+        "device_name": "Workstation-A",
+        "device_public_key_b64": "AAAA",
+        "last_export_seq": 3
+    }))
+    .unwrap();
+    assert!(sync_cfg.exclude_mail_messages, "默认 exclude_mail_messages 必须为 true");
+    assert_roundtrip(&sync_cfg);
+    assert_roundtrip(&UpdateSyncConfigRequest {
+        enabled: Some(true),
+        sync_folder_path: Some("D:\\Syncthing\\AnchorVault".to_string()),
+        clear_sync_folder: false,
+        device_name: Some("Workstation-A".to_string()),
+        exclude_mail_messages: Some(true),
+    });
+    assert_roundtrip(&ListSyncPeersResponse {
+        peers: vec![SyncPeerDto {
+            device_id: "dev_b".to_string(),
+            device_name: "Laptop-B".to_string(),
+            public_key_b64: "BBBB".to_string(),
+            trusted: true,
+            last_verified_seq: 4,
+            last_verified_hash: Some("c".repeat(64)),
+            fork_quarantined: false,
+            pending_count: 0,
+            updated_at: ts,
+        }],
+    });
+    assert_roundtrip(&TrustSyncPeerRequest {
+        device_id: "dev_b".to_string(),
+        trusted: true,
+        clear_fork_quarantine: Some(false),
+    });
+    assert_roundtrip(&SyncDeltaExportResponse {
+        exported_seq: 4,
+        delta_file_name: Some("dev_a_00000004.avdelta".to_string()),
+        delta_hash: Some("d".repeat(64)),
+        op_count: 2,
+        blob_count: 1,
+        skipped_no_changes: false,
+    });
+    assert_roundtrip(&SyncScanApplyResponse {
+        applied_deltas: 1,
+        applied_ops: 2,
+        conflicts_staged: 1,
+        pending_out_of_order: 0,
+        pending_missing_blobs: 0,
+        fork_quarantined_peers: 0,
+        duplicates_ignored: 1,
+        untrusted_peers_discovered: 0,
+        mutation_receipt: None,
+    });
+    assert_roundtrip(&SyncConflictEntityIdsResponse {
+        entity_ids: vec!["ent_platform_01".to_string()],
+    });
+
+    // 4. SyncConflictDetail + ResolveStagingRequest.conflict_resolutions Schema & Debug 脱敏校验
+    let conflict_proposal = StagingProposal {
+        id: "stg_sync_diff_01".to_string(),
+        source: StagingSource::SyncConflict,
+        actor: Actor::System,
+        target_entity_id: Some("ent_platform_01".to_string()),
+        expected_target_revision: Some("rev_2".to_string()),
+        action: StagingAction::Update,
+        payload: StagingPayload {
+            entity_items: vec![StagingEntityItem {
+                item_id: "item_sync_diff_01".to_string(),
+                action: StagingAction::Update,
+                target_entity_id: Some("ent_platform_01".to_string()),
+                expected_target_revision: Some("rev_2".to_string()),
+                entity_type: EntityType::PlatformAccount,
+                display_name: Some("Acme Remote".to_string()),
+                region_code: None,
+                group_ids: Vec::new(),
+                status: None,
+                tags: Vec::new(),
+                attributes: None,
+                field_patches: Vec::new(),
+                cold_blob_refs: Vec::new(),
+            }],
+            edge_items: Vec::new(),
+            note: Some("concurrent edit from Laptop-B".to_string()),
+        },
+        diff_summary: StagingDiffSummary {
+            total_items: 1,
+            entity_creates: None,
+            entity_updates: Some(1),
+            entity_merges: None,
+            entity_archives: None,
+            edge_changes: None,
+            changed_fields: vec!["display_name".to_string(), "attributes.password_ref".to_string()],
+            cold_blob_pointer_count: Some(1),
+            summary_text: Some("sync conflict on ent_platform_01".to_string()),
+            warnings: Vec::new(),
+            sync_conflict: Some(SyncConflictDetail {
+                entity_id: "ent_platform_01".to_string(),
+                display_name: "Acme Local".to_string(),
+                remote_device_id: "dev_b".to_string(),
+                remote_device_name: "Laptop-B".to_string(),
+                remote_updated_at: ts,
+                base_version: 1,
+                local_version: 2,
+                conflict_kind: SyncConflictKind::FieldEdit,
+                field_diffs: vec![
+                    SyncConflictFieldDiff {
+                        field: "display_name".to_string(),
+                        local_value: Some("Acme Local".to_string()),
+                        remote_value: Some("Acme Remote".to_string()),
+                        sensitive: false,
+                        local_secret_ref: None,
+                        remote_secret_ref: None,
+                        local_cold_blob_ref: None,
+                        remote_cold_blob_ref: None,
+                    },
+                    SyncConflictFieldDiff {
+                        field: "attributes.password_ref".to_string(),
+                        local_value: Some("••••••".to_string()),
+                        remote_value: Some("••••••".to_string()),
+                        sensitive: true,
+                        local_secret_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: "a".repeat(64),
+                            hint: Some("A••••9".to_string()),
+                        }),
+                        remote_secret_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: "b".repeat(64),
+                            hint: Some("B••••8".to_string()),
+                        }),
+                        local_cold_blob_ref: None,
+                        remote_cold_blob_ref: None,
+                    },
+                ],
+            }),
+        },
+        status: StagingStatus::Pending,
+        created_at: ts,
+        resolved_at: None,
+        resolved_by: None,
+    };
+    assert_roundtrip(&conflict_proposal);
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "StagingProposal",
+        &serde_json::to_value(&conflict_proposal).unwrap(),
+    );
+
+    let resolve_conflict_req = ResolveStagingRequest {
+        proposal_id: "stg_sync_diff_01".to_string(),
+        action: ResolveStagingAction::Approve,
+        selection: None,
+        expected_target_revision: Some("rev_2".to_string()),
+        resolved_by: Some("human".to_string()),
+        note: None,
+        conflict_resolutions: vec![
+            SyncConflictFieldChoice {
+                field: "display_name".to_string(),
+                choice: SyncConflictChoiceMode::ManualValue,
+                manual_value: Some("super-secret-manual-override".to_string()),
+            },
+            SyncConflictFieldChoice {
+                field: "attributes.password_ref".to_string(),
+                choice: SyncConflictChoiceMode::KeepLocal,
+                manual_value: None,
+            },
+        ],
+    };
+    assert_roundtrip(&resolve_conflict_req);
+    assert!(!format!("{resolve_conflict_req:?}").contains("super-secret-manual-override"));
+    assert_def_valid(
+        "staging_proposals.schema.json",
+        "ResolveStagingRequest",
+        &serde_json::to_value(&resolve_conflict_req).unwrap(),
+    );
+
+    // deny_unknown_fields 校验
+    let mut bad = serde_json::to_value(&pick_file).unwrap();
+    bad.as_object_mut()
+        .unwrap()
+        .insert("extra".to_string(), Value::Bool(true));
+    assert!(serde_json::from_value::<PickFileRequest>(bad).is_err());
 }

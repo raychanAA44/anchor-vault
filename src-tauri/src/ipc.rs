@@ -884,6 +884,8 @@ pub struct StagingDiffSummary {
     pub summary_text: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_conflict: Option<SyncConflictDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -949,6 +951,8 @@ pub struct ResolveStagingRequest {
     pub resolved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_resolutions: Vec<SyncConflictFieldChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3330,4 +3334,568 @@ pub struct ExportOfflineCapsuleResponse {
     #[serde(default)]
     pub allowed_fields_applied: Vec<String>,
     pub under_300kb_budget: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3B · 原生系统文件/目录对话框 + 5 步导入向导 + 零外连 .avdelta 增量同步与冲突 Diff
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConflictKind {
+    FieldEdit,
+    DeleteVsEdit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConflictFieldDiff {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_value: Option<String>,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_secret_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_secret_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_cold_blob_ref: Option<ColdBlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_cold_blob_ref: Option<ColdBlobRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConflictDetail {
+    pub entity_id: String,
+    pub display_name: String,
+    pub remote_device_id: String,
+    pub remote_device_name: String,
+    pub remote_updated_at: i64,
+    pub base_version: u64,
+    pub local_version: u64,
+    pub conflict_kind: SyncConflictKind,
+    #[serde(default)]
+    pub field_diffs: Vec<SyncConflictFieldDiff>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConflictChoiceMode {
+    KeepLocal,
+    UseRemote,
+    ManualValue,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConflictFieldChoice {
+    pub field: String,
+    #[zeroize(skip)]
+    pub choice: SyncConflictChoiceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_value: Option<String>,
+}
+
+impl std::fmt::Debug for SyncConflictFieldChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConflictFieldChoice")
+            .field("field", &self.field)
+            .field("choice", &self.choice)
+            .field(
+                "manual_value",
+                &self.manual_value.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDialogFilter {
+    pub name: String,
+    #[serde(default)]
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickFileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dir: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<FileDialogFilter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveFileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_extension: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<FileDialogFilter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickFolderRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickPathResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevealInFolderRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevealInFolderResponse {
+    pub revealed: bool,
+    pub canonical_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSourceFormat {
+    Csv,
+    #[serde(rename = "onepassword_1pux")]
+    Onepassword1pux,
+    BitwardenJson,
+    ChromeCsv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportTargetField {
+    Ignore,
+    EntityType,
+    DisplayName,
+    PlatformName,
+    LoginUrl,
+    Username,
+    Email,
+    Password,
+    TotpSecret,
+    Notes,
+    GroupName,
+    CardBrand,
+    CardNumber,
+    CardLast4,
+    CardExpiry,
+    CardCvv,
+    HolderName,
+    AddressCountry,
+    AddressRegion,
+    AddressCity,
+    AddressLine1,
+    AddressLine2,
+    AddressPostalCode,
+    IdentityName,
+    IdentityFirstName,
+    IdentityLastName,
+    IdentityDob,
+    IdentityNationality,
+    PhoneNumber,
+    StatusHint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportColumnMapping {
+    pub source_column: String,
+    pub target_field: ImportTargetField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSampleRow {
+    pub row_number: u64,
+    #[serde(default)]
+    pub cells: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProbeRequest {
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<ImportSourceFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProbeResponse {
+    pub detected_format: ImportSourceFormat,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub suggested_mappings: Vec<ImportColumnMapping>,
+    #[serde(default)]
+    pub sample_rows: Vec<ImportSampleRow>,
+    pub total_rows: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPreviewRequest {
+    pub file_path: String,
+    pub format: ImportSourceFormat,
+    #[serde(default)]
+    pub column_mappings: Vec<ImportColumnMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportEntityBreakdown {
+    pub accounts: u64,
+    pub cards: u64,
+    pub addresses: u64,
+    pub identities: u64,
+    pub groups_to_create: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportClusterKind {
+    ExactDuplicate,
+    SameAccountDiffPassword,
+    SameAddressDiffPerson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportConflictPolicy {
+    Skip,
+    KeepNewPushHistory,
+    CreateSeparate,
+    Overwrite,
+    Merge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportClusterItem {
+    pub cluster_id: String,
+    pub kind: ImportClusterKind,
+    pub suggested_policy: ImportConflictPolicy,
+    pub high_risk: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_display_name: Option<String>,
+    #[serde(default)]
+    pub row_numbers: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportClusterSummary {
+    pub exact_duplicate_count: u64,
+    pub same_account_diff_password_count: u64,
+    pub same_address_diff_person_count: u64,
+    #[serde(default)]
+    pub items: Vec<ImportClusterItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPreviewRow {
+    pub row_number: u64,
+    pub entity_type: EntityType,
+    pub display_name: String,
+    pub masked_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    pub splits_address: bool,
+    pub splits_card: bool,
+    pub splits_identity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_kind: Option<ImportClusterKind>,
+    pub will_create_count: u32,
+    pub will_update_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportErrorCode {
+    MissingRequiredField,
+    InvalidCardNumber,
+    InvalidExpiry,
+    InvalidEmail,
+    InvalidAddress,
+    UnsupportedRecord,
+    ConflictRejected,
+    ValidationFailed,
+    StorageError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRowFailure {
+    pub row_number: u64,
+    pub field_name: String,
+    pub error_code: ImportErrorCode,
+    pub message: String,
+    pub suggestion: String,
+    #[serde(default)]
+    pub masked_row_preview: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPreviewResponse {
+    pub total_rows: u64,
+    pub valid_rows: u64,
+    pub invalid_rows: u64,
+    pub entity_breakdown: ImportEntityBreakdown,
+    pub clusters: ImportClusterSummary,
+    #[serde(default)]
+    pub preview_items: Vec<ImportPreviewRow>,
+    #[serde(default)]
+    pub validation_errors: Vec<ImportRowFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportCommitRequest {
+    pub file_path: String,
+    pub format: ImportSourceFormat,
+    #[serde(default)]
+    pub column_mappings: Vec<ImportColumnMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_group_id: Option<String>,
+    #[serde(default)]
+    pub cluster_policies: BTreeMap<String, ImportConflictPolicy>,
+    #[serde(default)]
+    pub row_overrides: BTreeMap<String, ImportConflictPolicy>,
+    #[serde(default)]
+    pub excluded_row_numbers: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportCommitResponse {
+    pub batch_id: String,
+    pub created_count: u64,
+    pub updated_count: u64,
+    pub skipped_count: u64,
+    pub failed_count: u64,
+    #[serde(default)]
+    pub failed_rows: Vec<ImportRowFailure>,
+    pub undo_deadline_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_receipt: Option<MutationReceipt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportBatchStatus {
+    Committed,
+    RolledBack,
+    PartialRollback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBatchSummaryDto {
+    pub id: String,
+    pub source_format: ImportSourceFormat,
+    pub status: ImportBatchStatus,
+    pub created_count: u64,
+    pub updated_count: u64,
+    pub skipped_count: u64,
+    pub failed_count: u64,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back_at: Option<i64>,
+    pub can_rollback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListImportBatchesResponse {
+    #[serde(default)]
+    pub batches: Vec<ImportBatchSummaryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRollbackBatchRequest {
+    pub batch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRollbackBatchResponse {
+    pub batch_id: String,
+    pub status: ImportBatchStatus,
+    pub reverted_created: u64,
+    pub reverted_updated: u64,
+    pub skipped_modified_after_import: u64,
+    pub skipped_has_dependents: u64,
+    pub already_rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_receipt: Option<MutationReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportFailedImportCsvRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub failed_rows: Vec<ImportRowFailure>,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportFailedImportCsvResponse {
+    pub output_path: String,
+    pub row_count: u64,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteImportTemplateRequest {
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteImportTemplateResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+}
+
+fn default_exclude_mail_messages() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConfigDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folder_path: Option<String>,
+    pub device_id: String,
+    pub device_name: String,
+    pub device_public_key_b64: String,
+    #[serde(default = "default_exclude_mail_messages")]
+    pub exclude_mail_messages: bool,
+    pub last_export_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSyncConfigRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_folder_path: Option<String>,
+    #[serde(default)]
+    pub clear_sync_folder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_mail_messages: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPeerDto {
+    pub device_id: String,
+    pub device_name: String,
+    pub public_key_b64: String,
+    pub trusted: bool,
+    pub last_verified_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_hash: Option<String>,
+    pub fork_quarantined: bool,
+    pub pending_count: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSyncPeersResponse {
+    #[serde(default)]
+    pub peers: Vec<SyncPeerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustSyncPeerRequest {
+    pub device_id: String,
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_fork_quarantine: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDeltaExportResponse {
+    pub exported_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_hash: Option<String>,
+    pub op_count: u64,
+    pub blob_count: u64,
+    pub skipped_no_changes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncScanApplyResponse {
+    pub applied_deltas: u64,
+    pub applied_ops: u64,
+    pub conflicts_staged: u64,
+    pub pending_out_of_order: u64,
+    pub pending_missing_blobs: u64,
+    pub fork_quarantined_peers: u64,
+    pub duplicates_ignored: u64,
+    pub untrusted_peers_discovered: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_receipt: Option<MutationReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncConflictEntityIdsResponse {
+    #[serde(default)]
+    pub entity_ids: Vec<String>,
 }

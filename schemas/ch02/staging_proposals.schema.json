@@ -313,7 +313,70 @@
         "warnings": {
           "type": "array",
           "items": { "type": "string", "maxLength": 256 }
+        },
+        "sync_conflict": { "$ref": "#/$defs/SyncConflictDetail" }
+      }
+    },
+    "SyncConflictKind": {
+      "type": "string",
+      "enum": ["field_edit", "delete_vs_edit"]
+    },
+    "SyncConflictFieldDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "sensitive"],
+      "properties": {
+        "field": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "local_value": { "type": "string", "maxLength": 2048 },
+        "remote_value": { "type": "string", "maxLength": 2048 },
+        "sensitive": { "type": "boolean" },
+        "local_secret_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "remote_secret_ref": { "$ref": "common.schema.json#/$defs/SecretRef" },
+        "local_cold_blob_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" },
+        "remote_cold_blob_ref": { "$ref": "common.schema.json#/$defs/ColdBlobRef" }
+      }
+    },
+    "SyncConflictDetail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entity_id",
+        "display_name",
+        "remote_device_id",
+        "remote_device_name",
+        "remote_updated_at",
+        "base_version",
+        "local_version",
+        "conflict_kind",
+        "field_diffs"
+      ],
+      "properties": {
+        "entity_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "remote_device_id": { "$ref": "common.schema.json#/$defs/EntityId" },
+        "remote_device_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "remote_updated_at": { "$ref": "common.schema.json#/$defs/TimestampMs" },
+        "base_version": { "type": "integer", "minimum": 0 },
+        "local_version": { "type": "integer", "minimum": 1 },
+        "conflict_kind": { "$ref": "#/$defs/SyncConflictKind" },
+        "field_diffs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SyncConflictFieldDiff" }
         }
+      }
+    },
+    "SyncConflictChoiceMode": {
+      "type": "string",
+      "enum": ["keep_local", "use_remote", "manual_value"]
+    },
+    "SyncConflictFieldChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "choice"],
+      "properties": {
+        "field": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "choice": { "$ref": "#/$defs/SyncConflictChoiceMode" },
+        "manual_value": { "type": "string", "maxLength": 4096 }
       }
     },
     "StagingSelection": {
@@ -346,7 +409,11 @@
         "selection": { "$ref": "#/$defs/StagingSelection" },
         "expected_target_revision": { "type": "string", "minLength": 1, "maxLength": 128 },
         "resolved_by": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "note": { "type": "string", "maxLength": 512 }
+        "note": { "type": "string", "maxLength": 512 },
+        "conflict_resolutions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SyncConflictFieldChoice" }
+        }
       }
     },
     "MutationDomain": {

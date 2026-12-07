@@ -1341,6 +1341,7 @@ export interface StagingDiffSummary {
   cold_blob_pointer_count?: number;
   summary_text?: string;
   warnings?: string[];
+  sync_conflict?: SyncConflictDetail;
 }
 
 export interface StagingProposal {
@@ -1381,6 +1382,7 @@ export interface ResolveStagingRequest {
   expected_target_revision?: string;
   resolved_by?: string;
   note?: string;
+  conflict_resolutions?: SyncConflictFieldChoice[];
 }
 
 export interface ResolveStagingResponse {
@@ -2639,4 +2641,374 @@ export interface PrepareRotationChallengeResponse {
   min_display_secs: number;
   expires_at_ms: number;
   recovery_phrase_words: string[];
+}
+
+// ---- Phase 3B · 原生系统文件/目录对话框 + 5 步导入向导 + .avdelta 增量同步与冲突 Diff ----
+
+export type SyncConflictKind = "field_edit" | "delete_vs_edit";
+
+export interface SyncConflictFieldDiff {
+  field: string;
+  local_value?: string;
+  remote_value?: string;
+  sensitive: boolean;
+  local_secret_ref?: SecretRef;
+  remote_secret_ref?: SecretRef;
+  local_cold_blob_ref?: ColdBlobRef;
+  remote_cold_blob_ref?: ColdBlobRef;
+}
+
+export interface SyncConflictDetail {
+  entity_id: string;
+  display_name: string;
+  remote_device_id: string;
+  remote_device_name: string;
+  remote_updated_at: number;
+  base_version: number;
+  local_version: number;
+  conflict_kind: SyncConflictKind;
+  field_diffs: SyncConflictFieldDiff[];
+}
+
+export type SyncConflictChoiceMode = "keep_local" | "use_remote" | "manual_value";
+
+export interface SyncConflictFieldChoice {
+  field: string;
+  choice: SyncConflictChoiceMode;
+  manual_value?: string;
+}
+
+export interface FileDialogFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface PickFileRequest {
+  title?: string;
+  default_dir?: string;
+  filters?: FileDialogFilter[];
+}
+
+export interface SaveFileRequest {
+  title?: string;
+  default_dir?: string;
+  default_file_name?: string;
+  default_extension?: string;
+  filters?: FileDialogFilter[];
+}
+
+export interface PickFolderRequest {
+  title?: string;
+  default_dir?: string;
+}
+
+export interface PickPathResponse {
+  path?: string;
+  cancelled: boolean;
+}
+
+export interface RevealInFolderRequest {
+  path: string;
+}
+
+export interface RevealInFolderResponse {
+  revealed: boolean;
+  canonical_path: string;
+}
+
+export type ImportSourceFormat =
+  "csv" |
+  "onepassword_1pux" |
+  "bitwarden_json" |
+  "chrome_csv";
+
+export type ImportTargetField =
+  "ignore" |
+  "entity_type" |
+  "display_name" |
+  "platform_name" |
+  "login_url" |
+  "username" |
+  "email" |
+  "password" |
+  "totp_secret" |
+  "notes" |
+  "group_name" |
+  "card_brand" |
+  "card_number" |
+  "card_last4" |
+  "card_expiry" |
+  "card_cvv" |
+  "holder_name" |
+  "address_country" |
+  "address_region" |
+  "address_city" |
+  "address_line1" |
+  "address_line2" |
+  "address_postal_code" |
+  "identity_name" |
+  "identity_first_name" |
+  "identity_last_name" |
+  "identity_dob" |
+  "identity_nationality" |
+  "phone_number" |
+  "status_hint";
+
+export interface ImportColumnMapping {
+  source_column: string;
+  target_field: ImportTargetField;
+}
+
+export interface ImportSampleRow {
+  row_number: number;
+  cells: Record<string, string>;
+}
+
+export interface ImportProbeRequest {
+  file_path: string;
+  format_hint?: ImportSourceFormat;
+}
+
+export interface ImportProbeResponse {
+  detected_format: ImportSourceFormat;
+  columns: string[];
+  suggested_mappings: ImportColumnMapping[];
+  sample_rows: ImportSampleRow[];
+  total_rows: number;
+  warnings: string[];
+}
+
+export interface ImportPreviewRequest {
+  file_path: string;
+  format: ImportSourceFormat;
+  column_mappings: ImportColumnMapping[];
+  default_group_id?: string;
+}
+
+export interface ImportEntityBreakdown {
+  accounts: number;
+  cards: number;
+  addresses: number;
+  identities: number;
+  groups_to_create: number;
+}
+
+export type ImportClusterKind =
+  "exact_duplicate" |
+  "same_account_diff_password" |
+  "same_address_diff_person";
+
+export type ImportConflictPolicy =
+  "skip" |
+  "keep_new_push_history" |
+  "create_separate" |
+  "overwrite" |
+  "merge";
+
+export interface ImportClusterItem {
+  cluster_id: string;
+  kind: ImportClusterKind;
+  suggested_policy: ImportConflictPolicy;
+  high_risk: boolean;
+  summary: string;
+  existing_entity_id?: string;
+  existing_display_name?: string;
+  row_numbers: number[];
+}
+
+export interface ImportClusterSummary {
+  exact_duplicate_count: number;
+  same_account_diff_password_count: number;
+  same_address_diff_person_count: number;
+  items: ImportClusterItem[];
+}
+
+export interface ImportPreviewRow {
+  row_number: number;
+  entity_type: EntityType;
+  display_name: string;
+  masked_summary: string;
+  group_name?: string;
+  splits_address: boolean;
+  splits_card: boolean;
+  splits_identity: boolean;
+  cluster_id?: string;
+  cluster_kind?: ImportClusterKind;
+  will_create_count: number;
+  will_update_count: number;
+}
+
+export type ImportErrorCode =
+  "missing_required_field" |
+  "invalid_card_number" |
+  "invalid_expiry" |
+  "invalid_email" |
+  "invalid_address" |
+  "unsupported_record" |
+  "conflict_rejected" |
+  "validation_failed" |
+  "storage_error";
+
+export interface ImportRowFailure {
+  row_number: number;
+  field_name: string;
+  error_code: ImportErrorCode;
+  message: string;
+  suggestion: string;
+  masked_row_preview: Record<string, string>;
+}
+
+export interface ImportPreviewResponse {
+  total_rows: number;
+  valid_rows: number;
+  invalid_rows: number;
+  entity_breakdown: ImportEntityBreakdown;
+  clusters: ImportClusterSummary;
+  preview_items: ImportPreviewRow[];
+  validation_errors: ImportRowFailure[];
+}
+
+export interface ImportCommitRequest {
+  file_path: string;
+  format: ImportSourceFormat;
+  column_mappings: ImportColumnMapping[];
+  default_group_id?: string;
+  cluster_policies: Record<string, ImportConflictPolicy>;
+  row_overrides: Record<string, ImportConflictPolicy>;
+  excluded_row_numbers: number[];
+}
+
+export interface ImportCommitResponse {
+  batch_id: string;
+  created_count: number;
+  updated_count: number;
+  skipped_count: number;
+  failed_count: number;
+  failed_rows: ImportRowFailure[];
+  undo_deadline_ms: number;
+  mutation_receipt?: MutationReceipt;
+}
+
+export type ImportBatchStatus =
+  "committed" |
+  "rolled_back" |
+  "partial_rollback";
+
+export interface ImportBatchSummaryDto {
+  id: string;
+  source_format: ImportSourceFormat;
+  status: ImportBatchStatus;
+  created_count: number;
+  updated_count: number;
+  skipped_count: number;
+  failed_count: number;
+  created_at: number;
+  rolled_back_at?: number;
+  can_rollback: boolean;
+}
+
+export interface ListImportBatchesResponse {
+  batches: ImportBatchSummaryDto[];
+}
+
+export interface ImportRollbackBatchRequest {
+  batch_id: string;
+}
+
+export interface ImportRollbackBatchResponse {
+  batch_id: string;
+  status: ImportBatchStatus;
+  reverted_created: number;
+  reverted_updated: number;
+  skipped_modified_after_import: number;
+  skipped_has_dependents: number;
+  already_rolled_back: boolean;
+  mutation_receipt?: MutationReceipt;
+}
+
+export interface ExportFailedImportCsvRequest {
+  batch_id?: string;
+  failed_rows?: ImportRowFailure[];
+  output_path: string;
+}
+
+export interface ExportFailedImportCsvResponse {
+  output_path: string;
+  row_count: number;
+  size_bytes: number;
+}
+
+export interface WriteImportTemplateRequest {
+  output_path: string;
+}
+
+export interface WriteImportTemplateResponse {
+  output_path: string;
+  size_bytes: number;
+}
+
+export interface SyncConfigDto {
+  enabled: boolean;
+  sync_folder_path?: string;
+  device_id: string;
+  device_name: string;
+  device_public_key_b64: string;
+  exclude_mail_messages: boolean;
+  last_export_seq: number;
+  last_sync_at_ms?: number;
+}
+
+export interface UpdateSyncConfigRequest {
+  enabled?: boolean;
+  sync_folder_path?: string;
+  clear_sync_folder?: boolean;
+  device_name?: string;
+  exclude_mail_messages?: boolean;
+}
+
+export interface SyncPeerDto {
+  device_id: string;
+  device_name: string;
+  public_key_b64: string;
+  trusted: boolean;
+  last_verified_seq: number;
+  last_verified_hash?: string;
+  fork_quarantined: boolean;
+  pending_count: number;
+  updated_at: number;
+}
+
+export interface ListSyncPeersResponse {
+  peers: SyncPeerDto[];
+}
+
+export interface TrustSyncPeerRequest {
+  device_id: string;
+  trusted: boolean;
+  clear_fork_quarantine?: boolean;
+}
+
+export interface SyncDeltaExportResponse {
+  exported_seq: number;
+  delta_file_name?: string;
+  delta_hash?: string;
+  op_count: number;
+  blob_count: number;
+  skipped_no_changes: boolean;
+}
+
+export interface SyncScanApplyResponse {
+  applied_deltas: number;
+  applied_ops: number;
+  conflicts_staged: number;
+  pending_out_of_order: number;
+  pending_missing_blobs: number;
+  fork_quarantined_peers: number;
+  duplicates_ignored: number;
+  untrusted_peers_discovered: number;
+  mutation_receipt?: MutationReceipt;
+}
+
+export interface SyncConflictEntityIdsResponse {
+  entity_ids: string[];
 }

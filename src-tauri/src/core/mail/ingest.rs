@@ -1457,6 +1457,7 @@ fn proposal_for_domain(
                     candidate.message_id, candidate.detected_domain
                 )),
                 warnings: Vec::new(),
+                sync_conflict: None,
             }),
         },
     )
