@@ -1,0 +1,760 @@
+<!-- Anchor Vault v4.4 · Phase 3B 导入向导抽屉（CH-10.1）
+     右单抽屉互斥槽（import_wizard）· 5 步向导 + 导入历史与回滚。
+     敏感列样例值强制掩码；文件路径/映射等中间态仅驻留组件内存，绝不落盘。
+-->
+<script lang="ts">
+  import { onDestroy } from "svelte";
+  import { appState, showToast } from "../stores/appState.svelte";
+  import {
+    navigationStore,
+    closeDrawer,
+    registerEscHandler,
+  } from "../stores/navigationStore.svelte";
+  import {
+    vaultStore,
+    hasTauriRuntime,
+    pickFile,
+    saveFile,
+    revealInFolder,
+    importProbeFile,
+    importPreview,
+    importCommit,
+    listImportBatches,
+    rollbackImportBatch,
+    exportFailedImportCsv,
+    writeImportTemplate,
+    listGroups,
+  } from "../stores/vaultStore.svelte";
+  import type {
+    ImportClusterKind,
+    ImportColumnMapping,
+    ImportCommitResponse,
+    ImportConflictPolicy,
+    ImportPreviewResponse,
+    ImportProbeResponse,
+    ImportRollbackBatchResponse,
+    ImportSourceFormat,
+    ImportTargetField,
+  } from "../types";
+
+  const zh = $derived(appState.lang === "zh");
+  const isPreview = $derived(!hasTauriRuntime());
+
+  const FORMATS: ImportSourceFormat[] = ["csv", "onepassword_1pux", "bitwarden_json", "chrome_csv"];
+
+  const TARGET_FIELDS: ImportTargetField[] = [
+    "ignore", "entity_type", "display_name", "platform_name", "login_url",
+    "username", "email", "password", "totp_secret", "notes", "group_name",
+    "card_brand", "card_number", "card_last4", "card_expiry", "card_cvv",
+    "holder_name", "address_country", "address_region", "address_city",
+    "address_line1", "address_line2", "address_postal_code", "identity_name",
+    "identity_first_name", "identity_last_name", "identity_dob",
+    "identity_nationality", "phone_number", "status_hint",
+  ];
+
+  const SENSITIVE_FIELDS: ImportTargetField[] = ["password", "totp_secret", "card_number", "card_cvv"];
+
+  const POLICY_LABEL: Record<ImportConflictPolicy, string> = {
+    skip: "跳过 / Skip",
+    keep_new_push_history: "留新并压栈历史 / Keep new",
+    create_separate: "独立新建 / Create separate",
+    overwrite: "覆盖 / Overwrite",
+    merge: "合并 / Merge",
+  };
+
+  const KIND_META: Record<ImportClusterKind, { zh: string; en: string }> = {
+    exact_duplicate: { zh: "完全重复 · 建议跳过", en: "Exact duplicate · suggest skip" },
+    same_account_diff_password: { zh: "同账号异密码 · 建议留新并压栈历史", en: "Same account diff password · suggest keep new" },
+    same_address_diff_person: { zh: "同地址异主体 · 高危防串用", en: "Same address diff person · high risk" },
+  };
+
+  const KIND_QUICK: Record<ImportClusterKind, ImportConflictPolicy[]> = {
+    exact_duplicate: ["skip"],
+    same_account_diff_password: ["keep_new_push_history", "skip"],
+    same_address_diff_person: ["create_separate", "skip"],
+  };
+
+  function formatLabel(f: ImportSourceFormat): string {
+    if (f === "csv") return zh ? "通用 CSV" : "Generic CSV";
+    if (f === "onepassword_1pux") return "1Password (.1pux)";
+    if (f === "bitwarden_json") return "Bitwarden (.json)";
+    return "Chrome (.csv)";
+  }
+
+  function pickFilters(f: ImportSourceFormat): { name: string; extensions: string[] }[] {
+    if (f === "onepassword_1pux") return [{ name: "1Password", extensions: ["1pux"] }];
+    if (f === "bitwarden_json") return [{ name: "JSON", extensions: ["json"] }];
+    return [{ name: "CSV", extensions: ["csv"] }];
+  }
+
+  let view = $state<"wizard" | "history">("wizard");
+  let step = $state(1);
+  let format = $state<ImportSourceFormat>("csv");
+  let filePath = $state("");
+  let mappings = $state<ImportColumnMapping[]>([]);
+  let probeRes = $state<ImportProbeResponse | null>(null);
+  let preview = $state<ImportPreviewResponse | null>(null);
+  let clusterPolicies = $state<Record<string, ImportConflictPolicy>>({});
+  let rowOverrides = $state<Record<string, ImportConflictPolicy>>({});
+  let excluded = $state<number[]>([]);
+  let defaultGroupId = $state("");
+  let commitRes = $state<ImportCommitResponse | null>(null);
+  let undoResult = $state<ImportRollbackBatchResponse | null>(null);
+  let historyRollback = $state<{ batchId: string; res: ImportRollbackBatchResponse } | null>(null);
+  let templatePath = $state<string | null>(null);
+  let failedExportPath = $state<string | null>(null);
+  let expandedClusters = $state<string[]>([]);
+  let busy = $state("");
+  let stepError = $state<string | null>(null);
+  let undoSecs = $state(0);
+  let undoTimer: ReturnType<typeof setInterval> | null = null;
+
+  const allIgnored = $derived(mappings.length > 0 && mappings.every((m) => m.target_field === "ignore"));
+  const clusterGroups = $derived(
+    (["exact_duplicate", "same_account_diff_password", "same_address_diff_person"] as ImportClusterKind[])
+      .map((kind) => ({ kind, items: (preview?.clusters.items ?? []).filter((c) => c.kind === kind) }))
+      .filter((g) => g.items.length > 0),
+  );
+  const includedCount = $derived(
+    (preview?.preview_items ?? []).filter((r) => !excluded.includes(r.row_number)).length,
+  );
+
+  function errMsg(raw: unknown): string {
+    if (raw && typeof raw === "object") {
+      const rec = raw as { message?: unknown; code?: unknown };
+      if (typeof rec.message === "string" && rec.message.trim() !== "") {
+        return typeof rec.code === "string" && rec.code !== "" ? `${rec.message} · ${rec.code}` : rec.message;
+      }
+    }
+    if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+    return zh ? "操作失败" : "Operation failed";
+  }
+
+  function maskIfSensitive(field: ImportTargetField, value: string): string {
+    return SENSITIVE_FIELDS.includes(field) ? "••••••••" : value;
+  }
+
+  function mappingOf(column: string): ImportTargetField {
+    return mappings.find((m) => m.source_column === column)?.target_field ?? "ignore";
+  }
+
+  function clearUndoTimer(): void {
+    if (undoTimer !== null) {
+      clearInterval(undoTimer);
+      undoTimer = null;
+    }
+  }
+
+  function startUndoCountdown(deadlineMs: number): void {
+    clearUndoTimer();
+    const rawSecs = deadlineMs > 1e12
+      ? Math.ceil((deadlineMs - Date.now()) / 1000)
+      : Math.round(deadlineMs / 1000);
+    undoSecs = deadlineMs > 0 ? Math.max(0, rawSecs) : 60;
+    if (undoSecs <= 0) return;
+    undoTimer = setInterval(() => {
+      undoSecs -= 1;
+      if (undoSecs <= 0) {
+        clearUndoTimer();
+        undoSecs = 0;
+      }
+    }, 1000);
+  }
+
+  async function refreshHistory(): Promise<void> {
+    busy = "history";
+    stepError = null;
+    try {
+      await listImportBatches();
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function pickImportFile(): Promise<void> {
+    stepError = null;
+    try {
+      const res = await pickFile({ title: zh ? "选择导入文件" : "Pick import file", filters: pickFilters(format) });
+      if (!res.cancelled && res.path) filePath = res.path;
+    } catch (raw) {
+      stepError = errMsg(raw);
+    }
+  }
+
+  async function downloadTemplate(): Promise<void> {
+    busy = "template";
+    stepError = null;
+    try {
+      const save = await saveFile({
+        title: zh ? "保存导入模板" : "Save import template",
+        default_file_name: "anchor_vault_template.csv",
+        default_extension: "csv",
+        filters: [{ name: "CSV", extensions: ["csv"] }],
+      });
+      if (save.cancelled || !save.path) return;
+      const res = await writeImportTemplate({ output_path: save.path });
+      templatePath = res.output_path;
+      showToast(`${zh ? "模板已写入" : "Template written"} · ${res.output_path}`);
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function probeNext(): Promise<void> {
+    const path = filePath.trim();
+    if (path === "") {
+      stepError = zh ? "请先填写导入文件路径" : "Enter the import file path first";
+      return;
+    }
+    busy = "probe";
+    stepError = null;
+    try {
+      const res = await importProbeFile({ file_path: path, format_hint: format });
+      probeRes = res;
+      mappings = res.suggested_mappings.map((m) => ({ ...m }));
+      preview = null;
+      commitRes = null;
+      undoResult = null;
+      step = 2;
+    } catch (raw) {
+      stepError = `${zh ? "文件识别失败，请核对格式" : "Probe failed, check the format"} · ${errMsg(raw)}`;
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function previewNext(): Promise<void> {
+    const path = filePath.trim();
+    if (path === "" || mappings.length === 0) return;
+    busy = "preview";
+    stepError = null;
+    try {
+      const res = await importPreview({
+        file_path: path,
+        format,
+        column_mappings: mappings,
+        default_group_id: defaultGroupId || undefined,
+      });
+      preview = res;
+      const init: Record<string, ImportConflictPolicy> = {};
+      for (const c of res.clusters.items) init[c.cluster_id] = c.suggested_policy;
+      clusterPolicies = init;
+      rowOverrides = {};
+      excluded = [];
+      commitRes = null;
+      undoResult = null;
+      step = 3;
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  function setKindPolicy(kind: ImportClusterKind, policy: ImportConflictPolicy): void {
+    const next: Record<string, ImportConflictPolicy> = { ...clusterPolicies };
+    for (const c of preview?.clusters.items ?? []) {
+      if (c.kind === kind) next[c.cluster_id] = policy;
+    }
+    clusterPolicies = next;
+  }
+
+  function toggleCluster(id: string): void {
+    expandedClusters = expandedClusters.includes(id)
+      ? expandedClusters.filter((x) => x !== id)
+      : [...expandedClusters, id];
+  }
+
+  function toggleExclude(rowNumber: number): void {
+    excluded = excluded.includes(rowNumber)
+      ? excluded.filter((x) => x !== rowNumber)
+      : [...excluded, rowNumber];
+  }
+
+  async function commitNow(): Promise<void> {
+    const path = filePath.trim();
+    if (path === "" || !preview) return;
+    busy = "commit";
+    stepError = null;
+    try {
+      const res = await importCommit({
+        file_path: path,
+        format,
+        column_mappings: mappings,
+        default_group_id: defaultGroupId || undefined,
+        cluster_policies: clusterPolicies,
+        row_overrides: rowOverrides,
+        excluded_row_numbers: [...excluded],
+      });
+      commitRes = res;
+      undoResult = null;
+      failedExportPath = null;
+      step = 5;
+      startUndoCountdown(res.undo_deadline_ms);
+      showToast(`${zh ? "导入完成" : "Import done"} · +${res.created_count + res.updated_count} / skip ${res.skipped_count} / fail ${res.failed_count}`);
+      void listImportBatches().catch(() => {});
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function undoCommit(): Promise<void> {
+    if (!commitRes) return;
+    busy = "rollback";
+    stepError = null;
+    try {
+      const res = await rollbackImportBatch({ batch_id: commitRes.batch_id });
+      undoResult = res;
+      clearUndoTimer();
+      undoSecs = 0;
+      showToast(zh ? "已撤销本次导入" : "Import reverted");
+      void listImportBatches().catch(() => {});
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function rollbackBatch(batchId: string): Promise<void> {
+    busy = `rollback:${batchId}`;
+    stepError = null;
+    try {
+      const res = await rollbackImportBatch({ batch_id: batchId });
+      historyRollback = { batchId, res };
+      showToast(zh ? "已回滚该批次" : "Batch rolled back");
+      await listImportBatches();
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function exportFailed(): Promise<void> {
+    if (!commitRes || commitRes.failed_rows.length === 0) return;
+    busy = "export";
+    stepError = null;
+    try {
+      const save = await saveFile({
+        title: zh ? "导出失败行 CSV" : "Export failed rows CSV",
+        default_file_name: `import_failed_${commitRes.batch_id}.csv`,
+        default_extension: "csv",
+        filters: [{ name: "CSV", extensions: ["csv"] }],
+      });
+      if (save.cancelled || !save.path) return;
+      const res = await exportFailedImportCsv({
+        batch_id: commitRes.batch_id,
+        failed_rows: commitRes.failed_rows,
+        output_path: save.path,
+      });
+      failedExportPath = res.output_path;
+      showToast(`${zh ? "失败行已导出" : "Failed rows exported"} · ${res.row_count}`);
+    } catch (raw) {
+      stepError = errMsg(raw);
+    } finally {
+      busy = "";
+    }
+  }
+
+  // 抽屉开启时：注册 Esc 栈、刷新历史与分组；关闭/卸载时清理倒计时。
+  $effect(() => {
+    if (!appState.locked && navigationStore.activeDrawer === "import_wizard") {
+      const off = registerEscHandler("import-wizard", () => {
+        clearUndoTimer();
+        closeDrawer(true);
+      });
+      void listImportBatches().catch(() => {});
+      void listGroups().catch(() => {});
+      return () => {
+        off();
+        clearUndoTimer();
+      };
+    }
+  });
+
+  onDestroy(() => {
+    clearUndoTimer();
+  });
+</script>
+
+{#if !appState.locked && navigationStore.activeDrawer === "import_wizard"}
+  <div class="drawer-scrim" onclick={() => closeDrawer(true)} aria-hidden="true"></div>
+  <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
+  <aside class="drawer import-drawer" role="dialog" aria-modal="false" aria-label={zh ? "导入向导" : "Import wizard"}>
+    <header class="iw-head">
+      <div class="iw-title">
+        <strong>{zh ? "导入向导" : "Import wizard"}</strong>
+        <span class="f-mono iw-sub">{zh ? "5 步导入 · 本地解析" : "5-step import · local parse"}</span>
+      </div>
+      <span class="iw-head-actions">
+        <div class="seg" role="tablist" aria-label={zh ? "导入视图" : "Import views"}>
+          <button class="seg-b" class:on={view === "wizard"} role="tab" aria-selected={view === "wizard"} onclick={() => { view = "wizard"; }}>{zh ? "新建导入" : "New import"}</button>
+          <button class="seg-b" class:on={view === "history"} role="tab" aria-selected={view === "history"} onclick={() => { view = "history"; void refreshHistory(); }}>{zh ? "导入历史与回滚" : "History and rollback"}</button>
+        </div>
+        <button class="lnk btn-xs" onclick={() => closeDrawer(true)} aria-label={zh ? "关闭" : "Close"}>{zh ? "收起" : "Collapse"}</button>
+      </span>
+    </header>
+
+    {#if isPreview}
+      <div class="iw-note">{zh ? "预览模式 · 未连接 Tauri 内核，操作不会落库" : "Preview mode · Tauri backend unavailable, nothing persists"}</div>
+    {/if}
+
+    {#if view === "history"}
+      <div class="iw-body">
+        <div class="iw-row">
+          <span class="f-mono iw-count">{zh ? `共 ${vaultStore.importBatches.length} 批次` : `${vaultStore.importBatches.length} batches`}</span>
+          <button class="btn btn-xs" disabled={busy === "history"} onclick={() => { void refreshHistory(); }}>{zh ? "刷新" : "Refresh"}</button>
+        </div>
+        {#if stepError}
+          <div class="iw-err" role="alert">{stepError}</div>
+        {/if}
+        {#if vaultStore.importBatches.length === 0}
+          <div class="iw-empty">{zh ? "暂无导入批次" : "No import batches yet"}</div>
+        {:else}
+          {#each vaultStore.importBatches as b (b.id)}
+            <div class="iw-batch">
+              <div class="iw-batch-head">
+                <span class="f-mono iw-mono">{b.source_format}</span>
+                <span class="tag {b.status === "committed" ? "tag-ok" : "tag-w"}">{b.status}</span>
+                {#if b.can_rollback}
+                  <button class="btn btn-xs btn-gold" disabled={busy === `rollback:${b.id}`} onclick={() => { void rollbackBatch(b.id); }}>{zh ? "整批回滚" : "Roll back batch"}</button>
+                {/if}
+              </div>
+              <div class="f-mono iw-batch-stat">
+                {zh ? `创建 ${b.created_count} · 更新 ${b.updated_count} · 跳过 ${b.skipped_count} · 失败 ${b.failed_count}` : `created ${b.created_count} · updated ${b.updated_count} · skipped ${b.skipped_count} · failed ${b.failed_count}`}
+              </div>
+              <div class="f-mono iw-batch-time">{new Date(b.created_at > 1e12 ? b.created_at : b.created_at * 1000).toLocaleString()}</div>
+              {#if historyRollback && historyRollback.batchId === b.id}
+                <div class="iw-rollback-res">
+                  {zh
+                    ? `已撤销新建 ${historyRollback.res.reverted_created} · 已撤销更新 ${historyRollback.res.reverted_updated} · 导入后被改跳过 ${historyRollback.res.skipped_modified_after_import} · 有依赖跳过 ${historyRollback.res.skipped_has_dependents}${historyRollback.res.already_rolled_back ? " · 已回滚过" : ""}`
+                    : `reverted created ${historyRollback.res.reverted_created} · reverted updated ${historyRollback.res.reverted_updated} · modified-after-import skipped ${historyRollback.res.skipped_modified_after_import} · dependents skipped ${historyRollback.res.skipped_has_dependents}${historyRollback.res.already_rolled_back ? " · already rolled back" : ""}`}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
+    {:else}
+      <ol class="iw-steps" aria-label={zh ? "导入步骤" : "Import steps"}>
+        {#each [1, 2, 3, 4, 5] as n (n)}
+          <li>
+            <button class="iw-step" class:on={step === n} class:done={step > n} disabled={n > step} onclick={() => { if (n < step) step = n; }} aria-current={step === n ? "step" : undefined}>
+              <span class="f-mono">{n}</span>
+              <span>{n === 1 ? (zh ? "来源" : "Source") : n === 2 ? (zh ? "映射" : "Mapping") : n === 3 ? (zh ? "去重" : "Dedup") : n === 4 ? (zh ? "预检" : "Dry run") : (zh ? "结果" : "Result")}</span>
+            </button>
+          </li>
+        {/each}
+      </ol>
+
+      <div class="iw-body">
+        {#if stepError}
+          <div class="iw-err" role="alert">{stepError}</div>
+        {/if}
+
+        {#if step === 1}
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "来源格式" : "Source format"}</div>
+            <div class="seg iw-formats" role="group" aria-label={zh ? "来源格式" : "Source format"}>
+              {#each FORMATS as f (f)}
+                <button class="seg-b" class:on={format === f} onclick={() => { format = f; }}>{formatLabel(f)}</button>
+              {/each}
+            </div>
+          </section>
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "导入文件" : "Import file"}</div>
+            <div class="iw-row">
+              <input class="btn btn-xs iw-path" placeholder={zh ? "粘贴或选择文件路径" : "Paste or pick a file path"} bind:value={filePath} aria-label={zh ? "导入文件路径" : "Import file path"} />
+              <button class="btn btn-xs" onclick={() => { void pickImportFile(); }}>{zh ? "选择导入文件" : "Pick file"}</button>
+            </div>
+            <div class="iw-hint">{zh ? "支持扩展名：CSV（.csv）、1Password（.1pux）、Bitwarden（.json）、Chrome（.csv）；也支持手填路径，取消选择时静默忽略。" : "Supported: CSV (.csv), 1Password (.1pux), Bitwarden (.json), Chrome (.csv). Manual paths allowed; cancelling is silently ignored."}</div>
+          </section>
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "标准模板" : "Standard template"}</div>
+            <div class="iw-row">
+              <button class="btn btn-xs" disabled={busy === "template"} onclick={() => { void downloadTemplate(); }}>{zh ? "下载标准模板" : "Download template"}</button>
+              {#if templatePath}
+                <span class="f-mono iw-path-label">{templatePath}</span>
+                <button class="btn btn-xs" onclick={() => { void revealInFolder({ path: templatePath ?? "" }); }}>{zh ? "打开所在文件夹" : "Reveal in folder"}</button>
+              {/if}
+            </div>
+            <div class="iw-hint">{zh ? "CSV 样例列名：display_name, username, email, password, login_url, group_name，敏感列将自动掩码。" : "Sample CSV columns: display_name, username, email, password, login_url, group_name. Sensitive columns are masked."}</div>
+          </section>
+          <div class="iw-foot">
+            <button class="btn btn-xs btn-gold" disabled={busy === "probe" || filePath.trim() === ""} onclick={() => { void probeNext(); }}>{busy === "probe" ? (zh ? "探测中" : "Probing") : (zh ? "下一步：探测字段" : "Next: probe fields")}</button>
+          </div>
+        {:else if step === 2}
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "字段映射" : "Field mapping"} <span class="f-mono iw-count">{zh ? `共 ${probeRes?.total_rows ?? 0} 行` : `${probeRes?.total_rows ?? 0} rows`}</span></div>
+            {#if (probeRes?.warnings ?? []).length > 0}
+              <div class="iw-hint">{(probeRes?.warnings ?? []).join(" / ")}</div>
+            {/if}
+            {#each mappings as m, i (m.source_column)}
+              <div class="iw-map-row">
+                <span class="f-mono iw-col">{m.source_column}</span>
+                <select class="btn btn-xs iw-select" value={m.target_field} aria-label={zh ? `目标字段：${m.source_column}` : `Target field for ${m.source_column}`} onchange={(e) => { mappings[i] = { source_column: mappings[i].source_column, target_field: e.currentTarget.value as ImportTargetField }; }}>
+                  {#each TARGET_FIELDS as f (f)}
+                    <option value={f}>{f === "ignore" ? (zh ? "ignore · 忽略该列" : "ignore · skip column") : f}</option>
+                  {/each}
+                </select>
+                <span class="f-mono iw-sample">{maskIfSensitive(m.target_field, (probeRes?.sample_rows[0]?.cells ?? {})[m.source_column] ?? "—")}</span>
+                {#if m.target_field === "ignore"}
+                  <span class="tag tag-r">{zh ? "未匹配" : "unmapped"}</span>
+                {/if}
+              </div>
+            {/each}
+            {#if allIgnored}
+              <div class="iw-err" role="alert">{zh ? "全部列均为忽略：请对照模板列名（display_name / username / email / password / login_url / group_name）重新映射。" : "All columns ignored: remap against template columns (display_name / username / email / password / login_url / group_name)."}</div>
+            {/if}
+          </section>
+          <div class="iw-foot">
+            <button class="btn btn-xs" onclick={() => { step = 1; }}>{zh ? "上一步" : "Back"}</button>
+            <button class="btn btn-xs btn-gold" disabled={busy === "preview" || allIgnored} onclick={() => { void previewNext(); }}>{busy === "preview" ? (zh ? "预检中" : "Previewing") : (zh ? "下一步：去重与预检" : "Next: dedup and preview")}</button>
+          </div>
+        {:else if step === 3}
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "去重与冲突预检" : "Dedup and conflict preview"}</div>
+            <div class="f-mono iw-count">
+              {zh
+                ? `完全重复 ${preview?.clusters.exact_duplicate_count ?? 0} · 同账号异密码 ${preview?.clusters.same_account_diff_password_count ?? 0} · 同地址异主体 ${preview?.clusters.same_address_diff_person_count ?? 0}`
+                : `exact ${preview?.clusters.exact_duplicate_count ?? 0} · same-account ${preview?.clusters.same_account_diff_password_count ?? 0} · same-address ${preview?.clusters.same_address_diff_person_count ?? 0}`}
+            </div>
+            {#if (preview?.validation_errors ?? []).length > 0}
+              <div class="iw-err" role="alert">{zh ? `校对错误 ${preview?.validation_errors.length ?? 0} 行，详见第 4 步失败行表。` : `${preview?.validation_errors.length ?? 0} validation errors, see step 4.`}</div>
+            {/if}
+            {#each clusterGroups as g (g.kind)}
+              <div class="iw-cluster">
+                <div class="iw-cluster-head">
+                  <span class={g.kind === "same_address_diff_person" ? "tag tag-r" : "tag tag-w"}>{g.kind === "same_address_diff_person" ? (zh ? "高危" : "high risk") : (zh ? "注意" : "notice")}</span>
+                  <strong>{zh ? KIND_META[g.kind].zh : KIND_META[g.kind].en}</strong>
+                  <span class="f-mono iw-count">{g.items.length}</span>
+                </div>
+                <div class="iw-row">
+                  <span class="iw-label">{zh ? "一键批量策略" : "Bulk policy"}</span>
+                  {#each KIND_QUICK[g.kind] as p (p)}
+                    <button class="btn btn-xs" onclick={() => setKindPolicy(g.kind, p)}>{POLICY_LABEL[p]}</button>
+                  {/each}
+                </div>
+                {#each g.items as c (c.cluster_id)}
+                  <div class="iw-cluster-item">
+                    <button class="lnk btn-xs iw-toggle" onclick={() => toggleCluster(c.cluster_id)} aria-expanded={expandedClusters.includes(c.cluster_id)}>
+                      {expandedClusters.includes(c.cluster_id) ? (zh ? "收起行明细" : "Hide rows") : (zh ? "展开行明细" : "Show rows")}
+                    </button>
+                    <span class="iw-summary">{c.summary}</span>
+                    {#if c.existing_display_name}<span class="f-mono iw-count">{c.existing_display_name}</span>{/if}
+                    <select class="btn btn-xs iw-select" value={clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `聚类策略：${c.cluster_id}` : `Cluster policy: ${c.cluster_id}`} onchange={(e) => { clusterPolicies = { ...clusterPolicies, [c.cluster_id]: e.currentTarget.value as ImportConflictPolicy }; }}>
+                      {#each Object.keys(POLICY_LABEL) as p (p)}
+                        <option value={p}>{POLICY_LABEL[p as ImportConflictPolicy]}</option>
+                      {/each}
+                    </select>
+                    {#if expandedClusters.includes(c.cluster_id)}
+                      <div class="iw-rows">
+                        {#each c.row_numbers as rn (rn)}
+                          <div class="iw-row">
+                            <span class="f-mono iw-count">{zh ? `行 ${rn}` : `row ${rn}`}</span>
+                            <select class="btn btn-xs iw-select" value={rowOverrides[String(rn)] ?? clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `行 ${rn} 覆盖策略` : `Row ${rn} override`} onchange={(e) => { rowOverrides = { ...rowOverrides, [String(rn)]: e.currentTarget.value as ImportConflictPolicy }; }}>
+                              {#each Object.keys(POLICY_LABEL) as p (p)}
+                                <option value={p}>{POLICY_LABEL[p as ImportConflictPolicy]}</option>
+                              {/each}
+                            </select>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/each}
+          </section>
+          <div class="iw-foot">
+            <button class="btn btn-xs" onclick={() => { step = 2; }}>{zh ? "上一步" : "Back"}</button>
+            <button class="btn btn-xs btn-gold" onclick={() => { step = 4; }}>{zh ? "下一步：预览与试运行" : "Next: preview and dry run"}</button>
+          </div>
+        {:else if step === 4}
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "实体分布" : "Entity breakdown"}</div>
+            <div class="f-mono iw-count">
+              {zh
+                ? `账号 ${preview?.entity_breakdown.accounts ?? 0} · 卡片 ${preview?.entity_breakdown.cards ?? 0} · 地址 ${preview?.entity_breakdown.addresses ?? 0} · 主体 ${preview?.entity_breakdown.identities ?? 0} · 预计新建分组 ${preview?.entity_breakdown.groups_to_create ?? 0}`
+                : `accounts ${preview?.entity_breakdown.accounts ?? 0} · cards ${preview?.entity_breakdown.cards ?? 0} · addresses ${preview?.entity_breakdown.addresses ?? 0} · identities ${preview?.entity_breakdown.identities ?? 0} · groups to create ${preview?.entity_breakdown.groups_to_create ?? 0}`}
+            </div>
+            <div class="iw-row">
+              <span class="iw-label">{zh ? "默认目标分组" : "Default group"}</span>
+              <select class="btn btn-xs iw-select" bind:value={defaultGroupId} aria-label={zh ? "默认目标分组" : "Default target group"}>
+                <option value="">{zh ? "不指定" : "Unspecified"}</option>
+                {#each vaultStore.groups as g (g.id)}
+                  <option value={g.id}>{g.name}</option>
+                {/each}
+              </select>
+            </div>
+          </section>
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "预览行（勾选排除）" : "Preview rows (check to exclude)"} <span class="f-mono iw-count">{zh ? `纳入 ${includedCount} / 共 ${preview?.preview_items.length ?? 0}` : `${includedCount} in / ${preview?.preview_items.length ?? 0} total`}</span></div>
+            {#each preview?.preview_items ?? [] as row (row.row_number)}
+              <label class="iw-preview-row">
+                <input type="checkbox" checked={excluded.includes(row.row_number)} onchange={() => toggleExclude(row.row_number)} aria-label={zh ? `排除行 ${row.row_number}` : `Exclude row ${row.row_number}`} />
+                <span class="f-mono iw-count">{row.row_number}</span>
+                <span class="iw-preview-main">
+                  <span>{row.display_name}</span>
+                  <span class="f-mono iw-count">{row.entity_type} · {row.masked_summary}</span>
+                </span>
+                {#if row.cluster_kind}
+                  <span class={row.cluster_kind === "same_address_diff_person" ? "tag tag-r" : "tag tag-w"}>{row.cluster_kind}</span>
+                {/if}
+                {#if row.splits_address || row.splits_card || row.splits_identity}
+                  <span class="tag">{zh ? "拆分" : "split"}</span>
+                {/if}
+                <span class="f-mono iw-count">+{row.will_create_count}/~{row.will_update_count}</span>
+              </label>
+            {/each}
+          </section>
+          <div class="iw-foot">
+            <button class="btn btn-xs" onclick={() => { step = 3; }}>{zh ? "上一步" : "Back"}</button>
+            <button class="btn btn-xs btn-gold" disabled={busy === "commit"} onclick={() => { void commitNow(); }}>{busy === "commit" ? (zh ? "导入中" : "Importing") : (zh ? "确认导入" : "Confirm import")}</button>
+          </div>
+        {:else}
+          <section class="iw-sec">
+            <div class="iw-sec-title">{zh ? "执行结果" : "Result"}</div>
+            <div class="f-mono iw-count">
+              {zh
+                ? `成功 ${ (commitRes?.created_count ?? 0) + (commitRes?.updated_count ?? 0) }（创建 ${commitRes?.created_count ?? 0} · 更新 ${commitRes?.updated_count ?? 0}） · 跳过 ${commitRes?.skipped_count ?? 0} · 失败 ${commitRes?.failed_count ?? 0}`
+                : `ok ${(commitRes?.created_count ?? 0) + (commitRes?.updated_count ?? 0)} (created ${commitRes?.created_count ?? 0} · updated ${commitRes?.updated_count ?? 0}) · skipped ${commitRes?.skipped_count ?? 0} · failed ${commitRes?.failed_count ?? 0}`}
+            </div>
+            {#if undoSecs > 0 && !undoResult}
+              <div class="iw-undo" role="status">
+                <span>{zh ? `一键撤销本次导入（剩余 ${undoSecs}s）` : `Undo this import (${undoSecs}s left)`}</span>
+                <button class="btn btn-xs btn-gold" disabled={busy === "rollback"} onclick={() => { void undoCommit(); }}>{zh ? "撤销导入" : "Undo import"}</button>
+              </div>
+            {:else if !undoResult}
+              <div class="iw-hint">{zh ? "撤销窗口已过，仍可在「导入历史与回滚」中随时回滚。" : "Undo window passed; you can still roll back under History and rollback."}</div>
+            {/if}
+            {#if undoResult}
+              <div class="iw-rollback-res">
+                {zh
+                  ? `已撤销新建 ${undoResult.reverted_created} · 已撤销更新 ${undoResult.reverted_updated} · 导入后被改跳过 ${undoResult.skipped_modified_after_import} · 有依赖跳过 ${undoResult.skipped_has_dependents}${undoResult.already_rolled_back ? " · 已回滚过" : ""}`
+                  : `reverted created ${undoResult.reverted_created} · reverted updated ${undoResult.reverted_updated} · modified-after-import skipped ${undoResult.skipped_modified_after_import} · dependents skipped ${undoResult.skipped_has_dependents}${undoResult.already_rolled_back ? " · already rolled back" : ""}`}
+              </div>
+            {/if}
+          </section>
+          {#if (commitRes?.failed_rows ?? []).length > 0}
+            <section class="iw-sec">
+              <div class="iw-sec-title">{zh ? "失败行（已脱敏）" : "Failed rows (masked)"}</div>
+              {#each commitRes?.failed_rows ?? [] as f (f.row_number)}
+                <div class="iw-fail">
+                  <span class="f-mono iw-count">{zh ? `行 ${f.row_number}` : `row ${f.row_number}`}</span>
+                  <span class="f-mono iw-count">{f.field_name} · {f.error_code}</span>
+                  <span>{f.message}</span>
+                  <span class="iw-hint">{f.suggestion}</span>
+                </div>
+              {/each}
+              <div class="iw-row">
+                <button class="btn btn-xs" disabled={busy === "export"} onclick={() => { void exportFailed(); }}>{zh ? "导出失败行 CSV" : "Export failed rows CSV"}</button>
+                {#if failedExportPath}
+                  <button class="btn btn-xs" onclick={() => { void revealInFolder({ path: failedExportPath ?? "" }); }}>{zh ? "打开所在文件夹" : "Reveal in folder"}</button>
+                {/if}
+              </div>
+            </section>
+          {/if}
+          <div class="iw-foot">
+            <button class="btn btn-xs" onclick={() => { view = "history"; void refreshHistory(); }}>{zh ? "查看导入历史" : "View history"}</button>
+            <button class="btn btn-xs" onclick={() => closeDrawer(true)}>{zh ? "完成" : "Done"}</button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </aside>
+{/if}
+
+<style>
+  .drawer-scrim {
+    position: fixed; top: 44px; left: 0; right: 0; bottom: 28px;
+    background: var(--drawer-scrim); z-index: var(--z-drawer);
+  }
+  .import-drawer {
+    position: fixed; top: 44px; right: 0; bottom: 28px; width: min(680px, 92vw);
+    background: var(--bg-1); border-left: 1px solid var(--l-1);
+    display: flex; flex-direction: column; z-index: var(--z-drawer);
+    overflow-x: hidden;
+  }
+  .iw-head {
+    min-height: 40px; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--l-1); flex: none; flex-wrap: wrap;
+  }
+  .iw-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .iw-title strong { font-size: 13px; color: var(--t-1); }
+  .iw-sub { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+  .iw-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .iw-note {
+    padding: 5px 12px; border-bottom: 1px solid var(--l-1);
+    font-size: 11.5px; line-height: 1.45; color: var(--t-3); background: var(--bg-0);
+  }
+  .iw-steps {
+    display: flex; gap: 4px; list-style: none; margin: 0; padding: 8px 12px;
+    border-bottom: 1px solid var(--l-1); flex: none; overflow-x: auto;
+  }
+  .iw-step {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+    border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
+    color: var(--t-4); font-size: 11.5px; line-height: 1.45; cursor: pointer; white-space: nowrap;
+  }
+  .iw-step:disabled { cursor: default; }
+  .iw-step.on { color: var(--gold); border-color: var(--l-g); background: var(--act); font-weight: 600; }
+  .iw-step.done { color: var(--t-2); }
+  .iw-body { overflow-y: auto; overflow-x: hidden; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .iw-sec { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+  .iw-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
+  .iw-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .iw-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
+  .iw-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.55; overflow-wrap: anywhere; }
+  .iw-count { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+  .iw-mono { font-size: 11.5px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
+  .iw-err {
+    border: 1px solid var(--err); border-radius: 2px; padding: 6px 9px;
+    font-size: 12px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere;
+  }
+  .iw-empty { font-size: 12.5px; color: var(--t-4); line-height: 1.45; padding: 12px 0; }
+  .iw-path { flex: 1; min-width: 140px; }
+  .iw-path-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .iw-formats { flex-wrap: wrap; }
+  .iw-map-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 5px 0; border-bottom: 1px solid var(--l-1); min-width: 0;
+  }
+  .iw-col { font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-width: 90px; overflow-wrap: anywhere; }
+  .iw-select { max-width: 100%; }
+  .iw-sample { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
+  .iw-cluster { border-top: 1px solid var(--l-1); padding-top: 8px; display: flex; flex-direction: column; gap: 7px; }
+  .iw-cluster-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--t-1); line-height: 1.45; }
+  .iw-cluster-item {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 0; border-top: 1px solid var(--l-1); min-width: 0;
+  }
+  .iw-toggle { flex-shrink: 0; }
+  .iw-summary { font-size: 12px; color: var(--t-2); line-height: 1.45; flex: 1; min-width: 120px; overflow-wrap: anywhere; }
+  .iw-rows { display: flex; flex-direction: column; gap: 4px; flex-basis: 100%; padding-left: 8px; }
+  .iw-preview-row {
+    display: flex; align-items: center; gap: 7px; padding: 5px 0;
+    border-bottom: 1px solid var(--l-1); cursor: pointer; min-width: 0;
+  }
+  .iw-preview-main { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; font-size: 12.5px; color: var(--t-1); line-height: 1.45; overflow-wrap: anywhere; }
+  .iw-batch { border-top: 1px solid var(--l-1); padding: 8px 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .iw-batch-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .iw-batch-stat { font-size: 11.5px; color: var(--t-3); line-height: 1.45; overflow-wrap: anywhere; }
+  .iw-batch-time { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+  .iw-rollback-res { font-size: 11.5px; color: var(--t-2); line-height: 1.55; overflow-wrap: anywhere; }
+  .iw-undo {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    border: 1px solid var(--l-g); border-radius: 2px; background: var(--act);
+    padding: 7px 9px; font-size: 12.5px; color: var(--t-1); line-height: 1.45;
+  }
+  .iw-fail { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-top: 1px solid var(--l-1); font-size: 12px; color: var(--t-2); line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
+  .iw-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; padding-top: 4px; }
+  .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
+</style>

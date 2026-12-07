@@ -28,6 +28,7 @@
     runConsoleCommand,
     applyConsoleInjection,
     undoConsoleInjection,
+    refreshSyncConflictEntityIds,
   } from "../stores/vaultStore.svelte";
   import {
     startConsoleRun,
@@ -36,7 +37,7 @@
     setActiveConsoleRun,
     clearConsoleStreamStore,
   } from "../stores/consoleStreamStore.svelte";
-  import { openTarget } from "../stores/navigationStore.svelte";
+  import { navigationStore, openTarget, clearFocusSyncConflict } from "../stores/navigationStore.svelte";
   import type {
     ConsoleDegradeTier,
     ConsoleDiffItem,
@@ -49,6 +50,10 @@
     ResolveStagingResponse,
     StagingEdgeItem,
     StagingEntityItem,
+    StagingProposal,
+    SyncConflictChoiceMode,
+    SyncConflictDetail,
+    SyncConflictFieldChoice,
   } from "../types";
   import { t } from "../i18n";
 
@@ -670,6 +675,110 @@
       stagingError = errText(raw);
     }
   }
+
+  // ---- P3B-FE-A · 同步冲突左右并排 Diff 审单（CH-10.2） ----
+  // 每提案每字段的三选一裁决与手工合并值；错误/完成态按提案 id 存放。
+  let conflictChoice = $state<Record<string, Record<string, SyncConflictChoiceMode>>>({});
+  let conflictManual = $state<Record<string, Record<string, string>>>({});
+  let conflictBusy = $state<Record<string, boolean>>({});
+  let conflictError = $state<Record<string, string | null>>({});
+  let conflictDone = $state<Record<string, string | null>>({});
+  let flashProposalId = $state<string | null>(null);
+
+  function syncDetailOf(p: StagingProposal): SyncConflictDetail | null {
+    return p.diff_summary?.sync_conflict ?? null;
+  }
+
+  function choiceOf(pid: string, field: string): SyncConflictChoiceMode {
+    return conflictChoice[pid]?.[field] ?? "keep_local";
+  }
+
+  function setChoice(pid: string, field: string, mode: SyncConflictChoiceMode): void {
+    conflictChoice[pid] = { ...(conflictChoice[pid] ?? {}), [field]: mode };
+  }
+
+  function setManual(pid: string, field: string, value: string): void {
+    conflictManual[pid] = { ...(conflictManual[pid] ?? {}), [field]: value };
+  }
+
+  function conflictTs(raw: number): string {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    return new Date(ms).toLocaleString();
+  }
+
+  function conflictErrText(raw: unknown): string {
+    if (raw && typeof raw === "object" && "message" in raw) {
+      const m = (raw as { message?: unknown }).message;
+      if (typeof m === "string" && m.trim() !== "") return m;
+    }
+    if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+    return appState.lang === "zh" ? "未知错误" : "Unknown error";
+  }
+
+  async function resolveSyncConflict(p: StagingProposal): Promise<void> {
+    const detail = syncDetailOf(p);
+    if (!detail) return;
+    const choices: SyncConflictFieldChoice[] = detail.field_diffs.map((d) => {
+      const c = choiceOf(p.id, d.field);
+      if (c === "manual_value") {
+        return { field: d.field, choice: c, manual_value: conflictManual[p.id]?.[d.field] ?? "" };
+      }
+      return { field: d.field, choice: c };
+    });
+    conflictBusy[p.id] = true;
+    conflictError[p.id] = null;
+    conflictDone[p.id] = null;
+    try {
+      const res = await resolveStagingProposal({
+        proposal_id: p.id,
+        action: "approve",
+        expected_target_revision: p.expected_target_revision,
+        conflict_resolutions: choices,
+      });
+      await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
+      conflictDone[p.id] = appState.lang === "zh"
+        ? `已按选择合并并入库 · 剩余 ${res.remaining_items}`
+        : `Merged and applied · remaining ${res.remaining_items}`;
+      showToast(appState.lang === "zh" ? "同步冲突已裁决入库" : "Sync conflict resolved");
+      await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection(), refreshSyncConflictEntityIds()]);
+      await reloadStaging();
+    } catch (raw) {
+      const code = raw && typeof raw === "object" && "code" in raw ? String((raw as { code?: unknown }).code ?? "") : "";
+      if (code === "conflict" || code === "version_conflict") {
+        conflictError[p.id] = appState.lang === "zh"
+          ? "冲突版本已过期（目标已被并发修改），已刷新待审队列，请重新核对"
+          : "Conflict revision expired (target changed concurrently); queue refreshed, please re-check";
+        await reloadStaging();
+        await refreshSyncConflictEntityIds().catch(() => undefined);
+      } else {
+        showToast(`${appState.lang === "zh" ? "合并入库失败" : "Merge failed"} · ${conflictErrText(raw)}`);
+      }
+    } finally {
+      conflictBusy[p.id] = false;
+    }
+  }
+
+  // 资产库角标跳入：一次性锚点，切控制台到 mcp、高亮并滚动到对应审单卡后清理。
+  $effect(() => {
+    const seq = navigationStore.focusSyncConflictSeq;
+    const eid = navigationStore.focusSyncConflictEntityId;
+    if (seq > 0 && eid) {
+      appState.consoleTab = "mcp";
+      appState.consoleOpen = true;
+      void (async () => {
+        await reloadStaging();
+        await tick();
+        const el = document.querySelector(`[data-sync-conflict="${CSS.escape(eid)}"]`);
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ block: "nearest" });
+          const pid = proposals.find((x) => x.diff_summary?.sync_conflict?.entity_id === eid)?.id ?? null;
+          flashProposalId = pid;
+          window.setTimeout(() => { flashProposalId = null; }, 1600);
+        }
+        clearFocusSyncConflict();
+      })();
+    }
+  });
 
   $effect(() => {
     if (appState.consoleTab === "mcp" && appState.consoleOpen) {
@@ -1299,7 +1408,7 @@
             <div class="mp-empty f-mono">{t("mcp_no_pending")} · {t("mcp_none_left")}</div>
           {:else}
             {#each proposals.filter((x) => x.status === "pending") as p (p.id)}
-              <article class="proposal">
+              <article class="proposal" data-proposal-id={p.id} data-sync-conflict={p.diff_summary.sync_conflict?.entity_id ?? ""}>
                 <div class="prop-head">
                   <span class="prop-source f-mono">{p.source} · {p.actor} · {p.action} · {p.id}</span>
                   <span class="tag tag-w">{p.status}</span>
@@ -1347,10 +1456,71 @@
                     {/each}
                   </div>
                 {/if}
+                {#if p.source === "sync_conflict" && p.diff_summary.sync_conflict}
+                  {@const scDetail = p.diff_summary.sync_conflict}
+                  <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={appState.lang === "zh" ? "同步冲突审单" : "Sync conflict review"}>
+                    <div class="sc-head">
+                      <span class="tag tag-w">[同步冲突]</span>
+                      <strong class="sc-name">{scDetail.display_name}</strong>
+                      <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (appState.lang === "zh" ? "删改并发冲突" : "delete vs edit") : (appState.lang === "zh" ? "同字段并发修改" : "concurrent field edit")}</span>
+                    </div>
+                    <div class="f-mono sc-meta">
+                      {scDetail.remote_device_name} · {conflictTs(scDetail.remote_updated_at)} · base v{scDetail.base_version} vs local v{scDetail.local_version}
+                    </div>
+                    {#each scDetail.field_diffs as d (d.field)}
+                      {@const cur = choiceOf(p.id, d.field)}
+                      <div class="sc-field">
+                        <div class="f-mono sc-field-name">{d.field}{d.sensitive ? (appState.lang === "zh" ? " · 敏感已脱敏" : " · sensitive masked") : ""}</div>
+                        <div class="sc-cols">
+                          <div class="sc-col">
+                            <span class="sc-col-title">{appState.lang === "zh" ? "本机当前版本" : "Local version"}</span>
+                            <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.local_value ?? "—")}</span>
+                          </div>
+                          <div class="sc-col">
+                            <span class="sc-col-title">{appState.lang === "zh" ? "对端设备版本" : "Remote version"}</span>
+                            <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.remote_value ?? "—")}</span>
+                          </div>
+                        </div>
+                        <div class="sc-choices" role="radiogroup" aria-label={d.field}>
+                          <label class="sc-choice">
+                            <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "keep_local"} onchange={() => setChoice(p.id, d.field, "keep_local")} />
+                            <span>{appState.lang === "zh" ? "保留本机" : "Keep local"}</span>
+                          </label>
+                          <label class="sc-choice">
+                            <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "use_remote"} onchange={() => setChoice(p.id, d.field, "use_remote")} />
+                            <span>{appState.lang === "zh" ? "采用对端" : "Use remote"}</span>
+                          </label>
+                          <label class="sc-choice">
+                            <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "manual_value"} onchange={() => setChoice(p.id, d.field, "manual_value")} />
+                            <span>{appState.lang === "zh" ? "手工合并" : "Manual merge"}</span>
+                          </label>
+                        </div>
+                        {#if cur === "manual_value"}
+                          <input class="sc-input" type={d.sensitive ? "password" : "text"} value={conflictManual[p.id]?.[d.field] ?? ""} oninput={(e) => setManual(p.id, d.field, e.currentTarget.value)} placeholder={appState.lang === "zh" ? "输入合并后的值" : "Enter merged value"} aria-label={appState.lang === "zh" ? `手工合并值：${d.field}` : `Manual value for ${d.field}`} />
+                        {/if}
+                      </div>
+                    {/each}
+                    {#if conflictError[p.id]}
+                      <div class="sc-err" role="alert">{conflictError[p.id]}</div>
+                    {/if}
+                    {#if conflictDone[p.id]}
+                      <div class="sc-ok" role="status">{conflictDone[p.id]}</div>
+                    {/if}
+                    <div class="sc-actions">
+                      <button class="btn btn-xs btn-gold" disabled={conflictBusy[p.id]} onclick={() => { void resolveSyncConflict(p); }}>
+                        {conflictBusy[p.id] ? (appState.lang === "zh" ? "入库中" : "Applying") : (appState.lang === "zh" ? "按选择合并并入库" : "Merge and apply")}
+                      </button>
+                    </div>
+                  </section>
+                {/if}
                 <div class="prop-actions">
+                  {#if p.source === "sync_conflict" && p.diff_summary.sync_conflict}
+                    <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
+                  {:else}
                   <button class="btn btn-xs btn-gold" onclick={() => { void approveProposal(p.id); }}>{t("mcp_approve")}</button>
                   <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{appState.lang === "zh" ? "按勾选批准" : "Approve selected"}</button>
                   <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
+                  {/if}
                   {#if scannerApprovedIds.includes(p.id)}
                     <button
                       class="btn btn-xs"
@@ -1735,6 +1905,39 @@
   .ma-res.bad { color: var(--err); }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
+
+  /* P3B-FE-A · 左右并排同步冲突 Diff 审单卡 */
+  .sc-card {
+    border: 1px solid var(--l-g); border-radius: 2px; background: var(--bg-0);
+    padding: 8px 10px; margin-top: 6px;
+    display: flex; flex-direction: column; gap: 7px; min-width: 0;
+  }
+  .sc-card.sc-flash { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
+  .sc-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .sc-name { font-size: 13px; font-weight: 600; color: var(--t-1); overflow-wrap: anywhere; }
+  .sc-kind { font-size: 11.5px; color: var(--warn); line-height: 1.45; }
+  .sc-meta { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
+  .sc-field { border-top: 1px solid var(--l-1); padding-top: 7px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .sc-field-name { font-size: 12px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
+  .sc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; min-width: 0; }
+  .sc-col {
+    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-1);
+    padding: 5px 7px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  }
+  .sc-col-title { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
+  .sc-val { font-size: 12px; color: var(--t-1); line-height: 1.5; overflow-wrap: anywhere; }
+  .sc-choices { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sc-choice { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
+  .sc-choice input { accent-color: var(--gold); }
+  .sc-input {
+    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-1);
+    color: var(--t-1); font-size: 12px; line-height: 1.45; padding: 4px 8px; width: 100%;
+  }
+  .sc-input:focus { outline: 1px solid var(--gold); outline-offset: -1px; }
+  .sc-err { font-size: 12px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere; }
+  .sc-ok { font-size: 12px; line-height: 1.5; color: var(--ok); overflow-wrap: anywhere; }
+  .sc-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sc-card .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
   .scanner-direct { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--l-1); }
   .scanner-direct-tip { font-size: 11.5px; line-height: 1.35; color: var(--warn); }
   .mp-title { display: block; font-size: 11.5px; font-weight: 600; color: var(--t-1); }

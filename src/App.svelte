@@ -23,6 +23,7 @@
   import KeymapOverlay   from "./lib/components/KeymapOverlay.svelte";
   import CommandPalette  from "./lib/components/CommandPalette.svelte";
   import SettingsPanel   from "./lib/components/SettingsPanel.svelte";
+  import ImportWizard    from "./lib/components/ImportWizard.svelte";
   import ColdStart       from "./lib/components/ColdStart.svelte";
   import LockScreen      from "./lib/components/LockScreen.svelte";
 
@@ -57,6 +58,12 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
   let isMac = false;
+
+  // P3B-FE-A · 导入向导双向桥接：抽屉态与 appState 镜像互锁（Esc 退栈走统一栈）。
+  $effect(() => {
+    const open = navigationStore.activeDrawer === "import_wizard";
+    if (appState.importWizardOpen !== open) appState.importWizardOpen = open;
+  });
   let lastHeartbeat = 0;
 
   /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层。 */
@@ -591,6 +598,7 @@
 
   <!-- S6 浮层 -->
   <SettingsPanel />
+  <ImportWizard />
   <CommandPalette />
   <KeymapOverlay />
   <ColdStart />

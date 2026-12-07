@@ -7,6 +7,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
+  import { openImportWizard } from "../stores/navigationStore.svelte";
   import {
     bootstrap,
     checkPassphraseStrength,
@@ -366,10 +367,10 @@
     void finish();
     appState.page = "vault";
   }
-  function importVault() {
+  async function importVault() {
     appState.demoEmpty = false;
-    void finish();
-    showToast(t("empty_ov_import"));
+    await finish();
+    openImportWizard();
   }
 
   function closePreview() {
