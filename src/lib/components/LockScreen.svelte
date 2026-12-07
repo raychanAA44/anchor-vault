@@ -9,6 +9,7 @@
     bootstrap,
     getEnvelopeInfo,
     hasTauriRuntime,
+    pickFile,
     probeEnvelope,
     restoreAvBackup,
     unlockVault,
@@ -229,6 +230,21 @@
     }
   }
 
+  async function pickBackupFile(): Promise<void> {
+    if (!hasTauriRuntime()) {
+      errorMsg = appState.lang === "zh" ? "预览模式·请选择真实桌面环境" : "Preview mode · desktop required";
+      return;
+    }
+    try {
+      const res = await pickFile({ title: t("native_pick_backup"), filters: [{ name: "Anchor Vault Backup", extensions: ["avbackup"] }] });
+      if (res.cancelled || !res.path) return;
+      backupPath = res.path;
+      errorMsg = null;
+    } catch {
+      // 取消时保留手填值，不报错。
+    }
+  }
+
   async function restoreFromBackup(): Promise<void> {
     const path = backupPath.trim();
     const credPass = avPassphrase;
@@ -415,6 +431,7 @@
             <span>{appState.lang === "zh" ? ".avbackup 文件路径" : ".avbackup file path"}</span>
             <div class="lock-input-wrap" style="margin-top:0;">
               <input class="lock-input f-mono" type="text" bind:value={backupPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+              <button class="lock-btn" onclick={() => void pickBackupFile()}>{t("native_pick_backup")}</button>
             </div>
           </label>
           <div class="lock-field">
