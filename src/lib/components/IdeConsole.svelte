@@ -1,9 +1,9 @@
 <!-- Anchor Vault v4.4 · 底部 IDE 控制台（S5）
      规格书 CH-01 §1.2 & CH-04 §4.2：
      - 可拖拽高度 120px ~ 60vh，默认 196px，双击复位
-     - 三标签严格分层：指令台（动态推理）/ 本地工具（0 LLM）/ 外部协议（MCP 审批）
-     - 指令台显式 7 态 FSM + 发丝步骤流 + 成品视口 + 24px 透明脱敏气闸
-     - 指令台走 vault_run_console_command（真实 diff 注入 / ⌘Z 撤销）；本地工具 0 LLM
+     - 三标签严格分层：数字助手（动态推理）/ 本地工具（0 LLM）/ 外部协议（MCP 审批）
+     - 数字助手显式 7 态 FSM + 发丝步骤流 + 成品视口 + 24px 透明脱敏气闸
+     - 数字助手走 vault_run_console_command（真实 diff 注入 / ⌘Z 撤销）；本地工具 0 LLM
      - OTP 全链路零明文：仅消费 getActiveMailOtp 的 masked_code / sender / TTL
 -->
 <script lang="ts">
@@ -99,9 +99,22 @@
     { key: "mcp", label: () => t("tab_mcp"), shortcut: "3" },
   ];
 
-  // ---- 指令台状态 ----
+  // ---- 数字助手状态 ----
   let cmdInput = $state("");
   let smState = $state<Fsm>("IDLE");
+  const fsmLabel = $derived.by(() => {
+    const labels: Record<Fsm, { zh: string; en: string }> = {
+      IDLE: { zh: "待命", en: "Ready" },
+      INTENT_PARSE: { zh: "理解意图", en: "Parsing intent" },
+      AIRGAP_GATE: { zh: "脱敏校验", en: "Redaction check" },
+      TOOL_EXEC: { zh: "本地执行", en: "Running" },
+      SYNTHESIS: { zh: "整理结果", en: "Composing" },
+      ARTIFACT_READY: { zh: "待确认", en: "Ready for review" },
+      ARTIFACT_PREVIEW: { zh: "变更预览", en: "Previewing" },
+      UNDO: { zh: "已撤销", en: "Undone" },
+    };
+    return appState.lang === "zh" ? labels[smState].zh : labels[smState].en;
+  });
   let trace = $state<TraceLine[]>([]);
   let traceCollapsed = $state(false);
   let artifact = $state<Artifact | null>(null);
@@ -140,7 +153,7 @@
         ];
       case "register":
         return [
-          { key: "re_ip", cmd: zh ? "/ip 检测出口 IP 健康度" : "/ip Check exit IP" },
+          { key: "re_ip", cmd: zh ? "/ip 检测注册 IP 健康度" : "/ip Check registration IP" },
           { key: "re_risk", cmd: zh ? "/risk 预检关联风险" : "/risk Preflight risk" },
           { key: "re_otp", cmd: t("q_otp") },
         ];
@@ -250,7 +263,7 @@
     await tick();
     if (!alive()) return;
 
-    // 真实指令台：route_mode / 目标平台 / 分组 / 当前槽位均来自注册台镜像 registerFormState。
+    // 真实数字助手：route_mode / 目标平台 / 分组 / 当前槽位均来自注册台镜像 registerFormState。
     const toolStart = performance.now();
     smState = "TOOL_EXEC";
     let res: ConsoleRunResponse | null = null;
@@ -271,14 +284,14 @@
     if (!res) {
       pushTrace({
         no: "03", code: "ERROR",
-        label: appState.lang === "zh" ? "指令台执行失败" : "Console run failed",
+        label: appState.lang === "zh" ? "数字助手执行失败" : "Assistant run failed",
         detail: failure, ms: fmtMs(toolElapsed), state: "done",
       });
       appendConsoleChunk(streamRunId, { kind: "stderr", text: failure || "no console response" });
       finishConsoleRun(streamRunId, "failed", failure || "no console response");
       running = false;
       smState = "IDLE";
-      showToast(failure || (appState.lang === "zh" ? "指令台无响应" : "No console response"));
+      showToast(failure || (appState.lang === "zh" ? "数字助手无响应" : "No assistant response"));
       return;
     }
     degradeTier = res.degrade_tier;
@@ -297,7 +310,7 @@
     const diffNote = diffs.length > 0 ? ` · ${diffs.length} diffs` : "";
     pushTrace({
       no: "03", code: "TOOLS",
-      label: appState.lang === "zh" ? "指令台执行" : "Console run",
+      label: appState.lang === "zh" ? "数字助手执行" : "Assistant run",
       detail: `${res.action} · ${res.degrade_tier} · redacted ${res.redacted_count}${diffNote}`,
       ms: fmtMs(toolElapsed), state: "active",
     });
@@ -580,13 +593,10 @@
   }
 
   function degradeLabel(tier: ConsoleDegradeTier): string {
-    return tier === "local_rules"
-      ? "LOCAL_RULES"
-      : tier === "template_fallback"
-        ? "TEMPLATE_FALLBACK"
-        : tier === "hitl_guided"
-          ? "HITL_GUIDED"
-          : "REFUSED";
+    if (tier === "local_rules") return appState.lang === "zh" ? "本机规则模式" : "Local Rules";
+    if (tier === "template_fallback") return appState.lang === "zh" ? "模板兜底" : "Template fallback";
+    if (tier === "hitl_guided") return appState.lang === "zh" ? "人工确认" : "Human review";
+    return appState.lang === "zh" ? "已拒绝" : "Refused";
   }
 
   /** 500ms Ollama 探活单次化：已有结果或探活中不重复请求；超时由 Rust 受控执行。 */
@@ -603,8 +613,7 @@
   }
 
   // ---- MCP ----
-  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-  const pipePath = isWindows ? "\\\\.\\pipe\\anchor-vault" : "/tmp/anchor-vault.sock";
+  const bridgeLabel = $derived(appState.lang === "zh" ? "本地安全桥接通道（默认隔离）" : "Local isolated bridge channel");
 
   const proposals = $derived(vaultStore.stagingProposals);
   let selectedEntityItems = $state<Record<string, string[]>>({});
@@ -1094,7 +1103,7 @@
     }
   });
 
-  // 指令台打开即单次 Ollama 探活（已有结果 / 探活中不重复请求）。
+  // 数字助手打开即单次 Ollama 探活（已有结果 / 探活中不重复请求）。
   $effect(() => {
     if (appState.consoleOpen && appState.consoleTab === "cmd") void ensureOllamaProbe();
   });
@@ -1170,16 +1179,14 @@
         {@const probe = vaultStore.ollamaProbe}
         <span class="probe-badge f-mono" class:off={probe.status === "offline"}>
           {#if probe.status === "online"}
-            {appState.lang === "zh" ? "OLLAMA 在线" : "OLLAMA ONLINE"}
+            {appState.lang === "zh" ? "本机模型" : "Local model"}
           {:else}
-            LOCAL_RULES
+            {appState.lang === "zh" ? "本机规则引擎" : "Local rules"}
           {/if}
-          · {probe.endpoint}
-          {#if probe.status === "offline"}{appState.lang === "zh" ? " 离线" : " OFFLINE"}{/if}
           ({Math.round(probe.latency_ms)}ms)
         </span>
       {/if}
-      <span class="ide-status f-mono">{smState}</span>
+      <span class="ide-status f-mono">{fsmLabel}</span>
       <button
         class="lnk btn-xs"
         onclick={() => { appState.consoleOpen = false; }}
@@ -1216,7 +1223,7 @@
             <button class="prompt-run" onclick={() => execCmd()} disabled={!cmdInput.trim()} aria-label={t("cmd_run")}>
               {t("cmd_run")}
             </button>
-            <span class="sm-pill f-mono" class:busy={running}>{smState}</span>
+            <span class="sm-pill f-mono" class:busy={running}>{fsmLabel}</span>
           </div>
 
           <div class="trace-pane" aria-live="polite" aria-label={t("cmd_quick")}>
@@ -1281,7 +1288,7 @@
         <div class="cmd-right">
           {#if artifact}
             <div class="artifact-head">
-              <span class="art-title f-mono">{artifact.action.toUpperCase()} · {vaultStore.consoleInjection.active ? "PREVIEW" : "READY"}</span>
+              <span class="art-title f-mono">{vaultStore.consoleInjection.active ? (appState.lang === "zh" ? "变更预览 · 待确认" : "Change preview · pending") : (appState.lang === "zh" ? "变更方案 · 待确认" : "Proposal · pending")}</span>
               <span class="tier-badge f-mono"
                 class:warn={artifact.degradeTier === "template_fallback" || artifact.degradeTier === "hitl_guided"}
                 class:err={artifact.degradeTier === "refused"}>{degradeLabel(artifact.degradeTier)}</span>
@@ -1409,7 +1416,7 @@
           <div class="mcp-sec-title f-mono">{t("mcp_pipe")}</div>
           <div class="pipe-box">
             <span class="dot-warn"></span>
-            <span class="pipe-path f-mono">{pipePath}</span>
+            <span class="pipe-path f-mono">{bridgeLabel}</span>
             <span class="tag tag-w">{appState.lang === "zh" ? "本地隔离模式" : "Local isolation"}</span>
           </div>
           <div class="mcp-note">{appState.lang === "zh" ? "外部协议监听默认关闭，仅处理本机同步冲突与导入审单。" : "External listener is off by default; local review queue only."}</div>
@@ -1424,7 +1431,7 @@
           <div class="mcp-audit f-mono">
             <div class="ma-row">
               <span class="ma-actor">{appState.lang === "zh" ? "本地待审队列" : "local queue"}</span>
-              <span class="ma-res">{vaultStore.stagingTotal} pending · loaded {proposals.length}</span>
+              <span class="ma-res">{appState.lang === "zh" ? `待审 ${vaultStore.stagingTotal} · 已载入 ${proposals.length}` : `${vaultStore.stagingTotal} pending · ${proposals.length} loaded`}</span>
             </div>
             {#if stagingError}
               <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
@@ -1438,7 +1445,7 @@
               <span class="mp-title">{t("mcp_proposals")}</span>
               <span class="mp-sub">{t("mcp_write_gate")}</span>
               <span class="mp-sub f-mono">
-                loaded {proposals.length} / total {vaultStore.stagingTotal}
+                {appState.lang === "zh" ? `已载入 ${proposals.length} / 共 ${vaultStore.stagingTotal}` : `loaded ${proposals.length} / total ${vaultStore.stagingTotal}`}
               </span>
             </div>
             {#if proposals.filter((x) => x.status === "pending").length > 0}
@@ -1511,7 +1518,7 @@
                   {@const scDetail = p.diff_summary.sync_conflict}
                   <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={appState.lang === "zh" ? "同步冲突审单" : "Sync conflict review"}>
                     <div class="sc-head">
-                      <span class="tag tag-w">[同步冲突]</span>
+                      <span class="tag tag-w">{appState.lang === "zh" ? "[同步冲突]" : "[Sync Conflict]"}</span>
                       <strong class="sc-name">{scDetail.display_name}</strong>
                       <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (appState.lang === "zh" ? "删改并发冲突" : "delete vs edit") : (appState.lang === "zh" ? "同字段并发修改" : "concurrent field edit")}</span>
                     </div>
@@ -1648,7 +1655,7 @@
     overflow: hidden; background: var(--bg-1);
   }
 
-  /* ---- 指令台 ---- */
+  /* ---- 数字助手 ---- */
   .cmd-pane {
     flex: 1; min-height: 0;
     display: grid; grid-template-columns: 0.94fr 1.06fr;

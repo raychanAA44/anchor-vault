@@ -231,27 +231,53 @@
     }
     return [
       {
-        label: "SQLCipher",
-        value: `${s.hot_store} · WAL ${s.sqlcipher_wal ? "on" : "off"} · ${s.cipher_integrity ? "integrity ok" : "integrity unchecked"} · schema v${s.schema_version ?? "—"}`,
+        label: t("cold_trust_db"),
+        value: zh
+          ? `预写日志 ${s.sqlcipher_wal ? "已启用" : "未启用"} · 完整性${s.cipher_integrity ? "已验证" : "待检查"} · 结构版本 v${s.schema_version ?? "—"}`
+          : `WAL ${s.sqlcipher_wal ? "on" : "off"} · integrity ${s.cipher_integrity ? "verified" : "pending"} · schema v${s.schema_version ?? "—"}`,
         tone: s.sqlcipher_wal ? "ok" : "warn",
       },
       {
-        label: zh ? "开发/锁定态" : "Dev / locked",
-        value: `dev_mode=${s.dev_mode} · locked=${s.locked}`,
+        label: zh ? "运行模式" : "Run mode",
+        value: zh
+          ? `${s.dev_mode ? "开发模式" : "正式模式"} · ${s.locked ? "已锁定" : "已解锁"}`
+          : `${s.dev_mode ? "Development" : "Production"} · ${s.locked ? "Locked" : "Unlocked"}`,
         tone: !s.dev_mode && !s.locked ? "ok" : "warn",
       },
       {
-        label: "OUTBOUND",
-        value: `${s.outbound_connections} · ${s.csp_connect_src}`,
+        label: t("cold_trust_conn"),
+        value: zh
+          ? `${s.outbound_connections} 个连接 · 策略 ${s.csp_connect_src}`
+          : `${s.outbound_connections} connections · policy ${s.csp_connect_src}`,
         tone: s.outbound_connections === 0 ? "ok" : "err",
       },
       {
-        label: zh ? "主口令信封" : "Key envelope",
-        value: `v${s.envelope_version ?? "—"} · ${s.envelope_status} · Argon2id ${s.argon2_params ? `${Math.round(s.argon2_params.memory_kib / 1024)}MiB · t=${s.argon2_params.iterations} · p=${s.argon2_params.parallelism}` : "—"}`,
+        label: t("cold_trust_key"),
+        value: `v${s.envelope_version ?? "—"} · ${envelopeStatusLabel(s.envelope_status, zh)} · ${argonParamsLabel(s, zh)}`,
         tone: s.envelope_status === "unlocked" ? "ok" : "warn",
       },
     ];
   });
+
+  /** 信封状态 → 用户可读标签（无技术黑话断言） */
+  function envelopeStatusLabel(status: string, zh: boolean): string {
+    if (status === "unlocked") return zh ? "已解锁" : "Unlocked";
+    if (status === "locked") return zh ? "已锁定" : "Locked";
+    if (status === "dev_migration_needed") return zh ? "待迁移" : "Migration pending";
+    if (status === "integrity_unchecked") return zh ? "待校验" : "Unchecked";
+    if (status === "uninitialized") return zh ? "未铸造" : "Not forged";
+    return status;
+  }
+
+  /** Argon2 参数 → 用户可读标签（保留真实数值） */
+  function argonParamsLabel(s: NonNullable<typeof vaultStore.securityStatus>, zh: boolean): string {
+    const p = s.argon2_params;
+    if (!p) return "—";
+    const mib = Math.round(p.memory_kib / 1024);
+    return zh
+      ? `密钥派生保护 · 内存 ${mib}MiB · 迭代 ${p.iterations} · 并发 ${p.parallelism}`
+      : `key derivation · memory ${mib}MiB · t=${p.iterations} · p=${p.parallelism}`;
+  }
 
   // ── 导航 ──────────────────────────────────────────────────
   async function next() {
@@ -421,7 +447,7 @@
     {#if isDevMigration}
       <div class="cs-migrate f-mono" role="status">
         <span class="dot-warn"></span>
-        {appState.lang === "zh" ? "接管现有开发库 · vault.master 将迁移至 vault.envelope 并粉碎原文件" : "Migrate Dev Vault · vault.master will move into vault.envelope and the legacy file will be shredded"}
+        {appState.lang === "zh" ? "接管现有开发库 · 旧口令文件将迁移至加密信封并粉碎原文件" : "Migrate dev vault · legacy passphrase file moves into the encrypted envelope and the original is shredded"}
       </div>
     {/if}
 
@@ -474,7 +500,7 @@
           <p class="cs-lead">{t("cold_lang_desc")}</p>
           <div class="lang-grid">
             <button class="lang-card" class:on={chosenLang === "zh"} onclick={() => pickLang("zh")}>
-              <b>中文 · zh-CN</b><small>总览 / 资产库 / 注册台 / 邮箱中枢 / 关联图谱</small>
+              <b>{appState.lang === "zh" ? "中文 · zh-CN" : "Chinese (zh-CN)"}</b><small>{appState.lang === "zh" ? "总览 / 资产库 / 注册台 / 邮箱中枢 / 关联图谱" : "Overview / Vault / Registration / Mail Hub / Relation Graph"}</small>
             </button>
             <button class="lang-card" class:on={chosenLang === "en"} onclick={() => pickLang("en")}>
               <b>English · en-US</b><small>Overview / Vault / Registration / Mail Hub / Graph</small>
@@ -624,7 +650,7 @@
             <p class="cs-lead">{appState.lang === "zh" ? "当前为预览或已铸造重放：无新的 24 词需备份，确认后可继续。" : "Preview or already-forged replay: no new 24 words to back up · confirm to continue."}</p>
             <div class="countdown-card ready">
               <div class="countdown-head">
-                <span class="f-mono">PREVIEW · VAULT.ENVELOPE</span>
+                <span class="f-mono">{appState.lang === "zh" ? "预览 · 演示数据" : "PREVIEW · DEMO DATA"}</span>
                 <b>{appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</b>
               </div>
               <p>{appState.lang === "zh" ? "预览或已铸造重放不展示真实助记词，不做伪验证；桌面端真实铸造将一次性展示 24 词并强制 10 秒抄写与 3 词抽检。" : "Preview or replay shows no real words and performs no mock check; a real desktop forge shows 24 words once with a 10s copy window and 3-word spot check."}</p>
@@ -644,7 +670,7 @@
             <div class="trust-zero f-mono">{vaultStore.securityStatus ? String(vaultStore.securityStatus.outbound_connections) : "—"}</div>
             <div class="trust-zero-copy">
               <b>{t("cold_trust_conn")}</b>
-              <span class="f-mono">OUTBOUND · CONNECTIONS = {vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}</span>
+              <span class="f-mono">{appState.lang === "zh" ? `外部连接数 = ${vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}` : `External connections = ${vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}`}</span>
             </div>
           </div>
 
@@ -666,8 +692,8 @@
                   <path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3Z" stroke="currentColor" stroke-width="1.7"/>
                 </svg>
               </span>
-              <span class="f-mono">LOCAL · EGRESS = {vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}</span>
-              <span>password / PAN / CVV / OTP hard-blocked</span>
+              <span class="f-mono">{appState.lang === "zh" ? `本地 · 外部连接 = ${vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}` : `LOCAL · EXTERNAL = ${vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}`}</span>
+              <span>{appState.lang === "zh" ? "密码 / 卡号 / 安全码 / 验证码禁止外传" : "Passwords / card numbers / CVV / OTP never leave this device"}</span>
             </div>
           </div>
 
@@ -747,10 +773,10 @@
             <h3>{t("cold_ledger_4_title")}</h3>
             <p>{t("cold_ledger_4_p")}</p>
             <div class="lg-rows f-mono">
-              <div><span>NETSTAT</span><b class="ok">0 ESTABLISHED</b></div>
-              <div><span>VAULT.DB</span><b>created</b></div>
-              <div><span>ARGON2ID</span><b>forged</b></div>
-              <div><span>OLLAMA</span><b>disabled</b></div>
+              <div><span>{appState.lang === "zh" ? "外部连接" : "EXTERNAL"}</span><b class="ok">{vaultStore.securityStatus ? vaultStore.securityStatus.outbound_connections : "—"}</b></div>
+              <div><span>{appState.lang === "zh" ? "本地加密数据库" : "LOCAL VAULT DB"}</span><b>{appState.lang === "zh" ? (vaultStore.securityStatus?.sqlcipher_wal ? "已就绪" : "待检查") : (vaultStore.securityStatus?.sqlcipher_wal ? "ready" : "pending")}</b></div>
+              <div><span>{appState.lang === "zh" ? "密钥派生保护" : "KEY DERIVATION"}</span><b>{appState.lang === "zh" ? "已铸造" : "forged"}</b></div>
+              <div><span>{appState.lang === "zh" ? "本地模型" : "LOCAL MODEL"}</span><b>{appState.lang === "zh" ? "已禁用" : "disabled"}</b></div>
             </div>
           {:else}
             <h3>{t("cold_ledger_5_title")}</h3>

@@ -2,9 +2,9 @@
      P1A-FE-WIRE：02 安全状态接真实 vaultStore.securityStatus，预览态显式 warn，桌面态如实渲染。
 -->
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { appState, setTheme, showToast } from "../stores/appState.svelte";
-import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigationStore.svelte";
+import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
     backfillPasswordHmac,
@@ -60,6 +60,25 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     clearPhase3ASecrets();
     closeDrawer(true);
   }
+
+  // 统一 Esc 栈 + 捕获阶段兜底：设置抽屉打开时优先清理敏感输入并关闭。
+  onMount(() => {
+    const unregister = registerEscHandler("settings-drawer", () => {
+      if (navigationStore.activeDrawer !== "settings") return false;
+      close();
+      return true;
+    });
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || appState.locked) return;
+      if (navigationStore.activeDrawer !== "settings") return;
+      close();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      unregister();
+      window.removeEventListener("keydown", onKey, true);
+    };
+  });
 
   function toggleMask() {
     appState.mask = !appState.mask;
@@ -1302,7 +1321,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     try {
       const res = await backfillPasswordHmac();
       showToast(appState.lang === "zh"
-        ? "已扫描 " + res.scanned_blobs + " 个冷块 · 新增指纹 " + res.inserted_fingerprints + " 条"
+        ? "已扫描 " + res.scanned_blobs + " 条密文记录 · 新增指纹 " + res.inserted_fingerprints + " 条"
         : "Scanned " + res.scanned_blobs + " blobs · inserted " + res.inserted_fingerprints);
     } catch (raw) {
       const err = raw as { message?: string };
@@ -1344,7 +1363,9 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   const outboundLabel = $derived.by(() => {
     if (isPreview) return appState.lang === "zh" ? "预览模式·不出网" : "Preview · offline";
     if (!sec) return appState.lang === "zh" ? "未检查" : "Unchecked";
-    return `OUTBOUND = ${sec.outbound_connections} · ${sec.csp_connect_src || "connect-src 'none'"}`;
+    return appState.lang === "zh"
+      ? `外部连接 ${sec.outbound_connections} · 默认离线隔离`
+      : `External connections: ${sec.outbound_connections} · Offline by default`;
   });
   const sqlcipherLabel = $derived.by(() => {
     if (isPreview) return appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent";
@@ -1354,7 +1375,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
 </script>
 
 {#if navigationStore.activeDrawer === "settings"}
-  <div class="drawer-scrim" onclick={() => closeDrawer(true)} aria-hidden="true"></div>
+  <div class="drawer-scrim" onclick={() => close()} aria-hidden="true"></div>
   <div class="settings-drawer" role="dialog" aria-modal="false" aria-label={t("settings_title")}>
     <header class="st-head">
       <div>
@@ -1390,7 +1411,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <div class="st-row">
           <span class="st-label">{t("settings_lang")}</span>
           <div class="seg">
-            <button class="seg-b" class:on={appState.lang === "zh"} onclick={() => { appState.lang = "zh"; }}>中文</button>
+            <button class="seg-b" class:on={appState.lang === "zh"} onclick={() => { appState.lang = "zh"; }}>{appState.lang === "zh" ? "中文" : "Chinese"}</button>
             <button class="seg-b" class:on={appState.lang === "en"} onclick={() => { appState.lang = "en"; }}>EN</button>
           </div>
         </div>
@@ -1583,7 +1604,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
-          <b class="f-mono">{appState.lang === "zh" ? "强制锁定 · 仅 127.0.0.1 Proton Bridge 免代理" : "Enforced · 127.0.0.1 Proton Bridge only"}</b>
+          <b class="f-mono">{appState.lang === "zh" ? "强制锁定 · 仅本机 Proton Bridge 免代理" : "Enforced · Local Proton Bridge only"}</b>
         </div>
         <div class="st-hint">{appState.lang === "zh" ? "非本地 IMAP 统一经独立代理出站；仅本机 Proton Bridge 例外" : "Non-local IMAP always routes via bound proxy; local Proton Bridge exempt"}</div>
         <div class="st-row">
@@ -1626,7 +1647,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           {/each}
         {/if}
         <div class="st-warn f-mono">
-          <span>{appState.lang === "zh" ? "默认关闭。仅当您确认该代理服务端已硬拦截私网/回环(127.0.0.1/::1)/链路本地(169.254.0.0/16)出口时才可开启，否则邮件远图与自定义 Cloudflare Worker 将被拒绝。" : "Disabled by default. Enable ONLY after verifying the proxy server blocks private, loopback, and link-local (169.254.0.0/16) egress; otherwise remote images and custom Cloudflare Workers stay blocked."}</span>
+          <span>{appState.lang === "zh" ? "默认关闭。仅当您确认该代理服务端已拦截私网与本地回环出口时才可开启，否则邮件远图与域名代收将保持拦截。" : "Disabled by default. Enable only after verifying the proxy blocks private and local loopback egress; otherwise remote images and catch-all workers stay blocked."}</span>
         </div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
@@ -1765,7 +1786,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           </div>
           {#if stageSuccess}
             <div class="st-actions">
-              <button class="btn btn-xs" onclick={gotoConsoleMcp}>{appState.lang === "zh" ? "去指令台审核" : "Review in console"}</button>
+              <button class="btn btn-xs" onclick={gotoConsoleMcp}>{appState.lang === "zh" ? "去数字助手审核" : "Review in Assistant"}</button>
             </div>
           {/if}
         {/if}
@@ -1813,7 +1834,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       </section>
       {/if}
       {#if activeTab === "backup"}
-      <section class="st-section" data-section="08">
+      <section class="st-section" data-section="08" class:diff-pulse={pulseSection === "08"}>
         <div class="st-sec-title">01 · {t("backup_snapshots")}</div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
@@ -1888,7 +1909,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         </label>
         <label class="st-check">
           <input type="checkbox" bind:checked={avExpIncludeCold} />
-          <span>{appState.lang === "zh" ? "包含冷块" : "Include cold blobs"}</span>
+          <span>{appState.lang === "zh" ? "包含加密附件与密文" : "Include encrypted attachments & ciphertext"}</span>
         </label>
         <div class="st-actions">
           <button class="btn btn-xs btn-gold" onclick={() => void doExportAv()} disabled={avExpBusy}>{avExpBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : (appState.lang === "zh" ? "导出 .avbackup" : "Export .avbackup")}</button>
@@ -2137,7 +2158,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
             </details>
             {#if vaultStore.lastGcResult.aborted_reason}
               <div class="st-warn f-mono" role="alert">
-                <span>{appState.lang === "zh" ? `未删任何冷块：${vaultStore.lastGcResult.aborted_reason}` : `No blobs deleted: ${vaultStore.lastGcResult.aborted_reason}`}</span>
+                <span>{appState.lang === "zh" ? `未清理任何加密条目：${vaultStore.lastGcResult.aborted_reason}` : `No encrypted entries deleted: ${vaultStore.lastGcResult.aborted_reason}`}</span>
               </div>
             {/if}
           {/if}
@@ -2150,13 +2171,13 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
 
 <style>
   .drawer-scrim {
-    position: fixed; top: 44px; left: 0; right: 0; bottom: 28px;
-    background: var(--drawer-scrim); z-index: var(--z-drawer);
+    position: fixed; inset: 0;
+    background: rgba(0, 0, 0, 0.55); z-index: 160;
   }
   .settings-drawer {
     position: fixed; top: 44px; right: 0; bottom: 28px; width: 420px; max-width: 92vw;
     background: var(--bg-1); border-left: 1px solid var(--l-1);
-    display: flex; flex-direction: column; z-index: var(--z-drawer);
+    display: flex; flex-direction: column; z-index: 161;
     overflow-x: hidden;
   }
   .st-head {

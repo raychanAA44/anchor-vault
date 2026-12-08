@@ -2,20 +2,20 @@ export interface PlatformPreset {
   name: string;
   loginUrl: string;
   serviceType: string;
-  hint: string;
+  hint: { zh: string; en: string };
 }
 
 export const PLATFORM_PRESETS: PlatformPreset[] = [
-  { name: "GitHub", loginUrl: "https://github.com/login", serviceType: "dev_ops", hint: "代码托管" },
-  { name: "AWS", loginUrl: "https://console.aws.amazon.com", serviceType: "cloud_servers", hint: "云主机" },
-  { name: "Oracle Cloud", loginUrl: "https://cloud.oracle.com", serviceType: "cloud_servers", hint: "云主机" },
-  { name: "Cloudflare", loginUrl: "https://dash.cloudflare.com/login", serviceType: "network_proxies", hint: "网络" },
-  { name: "Stripe", loginUrl: "https://dashboard.stripe.com/login", serviceType: "finance_payments", hint: "支付" },
-  { name: "OpenAI", loginUrl: "https://platform.openai.com/login", serviceType: "ai_compute", hint: "模型" },
-  { name: "Google Cloud", loginUrl: "https://console.cloud.google.com", serviceType: "cloud_servers", hint: "云主机" },
-  { name: "Vercel", loginUrl: "https://vercel.com/login", serviceType: "dev_ops", hint: "部署" },
-  { name: "Apple", loginUrl: "https://appleid.apple.com/sign-in", serviceType: "subscriptions", hint: "订阅" },
-  { name: "X", loginUrl: "https://x.com/i/flow/login", serviceType: "social_custom", hint: "社交" },
+  { name: "GitHub", loginUrl: "https://github.com/login", serviceType: "dev_ops", hint: { zh: "代码托管", en: "Code hosting" } },
+  { name: "AWS", loginUrl: "https://console.aws.amazon.com", serviceType: "cloud_servers", hint: { zh: "云主机", en: "Cloud" } },
+  { name: "Oracle Cloud", loginUrl: "https://cloud.oracle.com", serviceType: "cloud_servers", hint: { zh: "云主机", en: "Cloud" } },
+  { name: "Cloudflare", loginUrl: "https://dash.cloudflare.com/login", serviceType: "network_proxies", hint: { zh: "网络", en: "Network" } },
+  { name: "Stripe", loginUrl: "https://dashboard.stripe.com/login", serviceType: "finance_payments", hint: { zh: "支付", en: "Payments" } },
+  { name: "OpenAI", loginUrl: "https://platform.openai.com/login", serviceType: "ai_compute", hint: { zh: "模型", en: "Models" } },
+  { name: "Google Cloud", loginUrl: "https://console.cloud.google.com", serviceType: "cloud_servers", hint: { zh: "云主机", en: "Cloud" } },
+  { name: "Vercel", loginUrl: "https://vercel.com/login", serviceType: "dev_ops", hint: { zh: "部署", en: "Deploy" } },
+  { name: "Apple", loginUrl: "https://appleid.apple.com/sign-in", serviceType: "subscriptions", hint: { zh: "订阅", en: "Subscription" } },
+  { name: "X", loginUrl: "https://x.com/i/flow/login", serviceType: "social_custom", hint: { zh: "社交", en: "Social" } },
 ];
 
 export function matchPreset(name: string): PlatformPreset | null {

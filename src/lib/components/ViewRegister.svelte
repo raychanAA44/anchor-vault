@@ -21,7 +21,7 @@
     listRegistrationDrafts,
     clearConsoleInjection,
   } from "../stores/vaultStore.svelte";
-  import { navigationStore, openTarget, requestVaultCreate } from "../stores/navigationStore.svelte";
+  import { navigationStore, openTarget, registerEscHandler, requestVaultCreate } from "../stores/navigationStore.svelte";
   import type { Checklist, EntityDetail, EntitySummary, MailOtpBannerDto, RegistrationDraft } from "../types";
   import { PLATFORM_PRESETS, matchPreset, suggestedArchiveName } from "../register/presets";
   import { generateHabitPassword, generatePhrasePassword, generateRandomPassword, digitsOnly } from "../register/password";
@@ -52,7 +52,8 @@
   let platformTouchedLogin = $state(false);
   let platformTouchedName = $state(false);
   let groupId = $state("");
-  let archiveName = $state("GitHub 主账号");
+  let archiveName = $state(suggestedArchiveName("GitHub", appState.lang));
+  let archiveNameTouched = $state(false);
   let loginUrl = $state("https://github.com/login");
   let handle = $state("");
   let authMode = $state<AuthMode>("password");
@@ -120,7 +121,7 @@
   function slotLabel(kind: SlotKind): string {
     if (kind === "email") return zh ? "注册邮箱" : "Email";
     if (kind === "phone") return zh ? "验证手机" : "Phone";
-    if (kind === "proxy") return zh ? "出口 IP" : "Egress IP";
+    if (kind === "proxy") return zh ? "注册 IP" : "Registration IP";
     if (kind === "id") return zh ? "主体身份" : "Identity";
     if (kind === "card") return zh ? "支付银行卡" : "Card";
     return zh ? "账单地址" : "Billing addr";
@@ -408,7 +409,10 @@
     const f = editingField;
     const v = editValue.trim();
     if (!f) return;
-    if (f === "archive") archiveName = v || archiveName;
+    if (f === "archive") {
+      archiveName = v || archiveName;
+      archiveNameTouched = true;
+    }
     else if (f === "loginUrl") loginUrl = v;
     else if (f === "handle") handle = v;
     else if (f === "receiptTotp") receiptTotp = v;
@@ -584,6 +588,7 @@
   function continueDraft(d: RegistrationDraft): void {
     platform = d.target_platform_name || platform;
     archiveName = d.title || archiveName;
+    archiveNameTouched = true;
     const c = d.checklist;
     if (c) {
       checked = {
@@ -795,6 +800,15 @@
     return otp.expires_at > Date.now();
   }
 
+  // 语言热切换：仅在归档名称仍为默认建议值时同步，避免覆盖用户已编辑内容。
+  let archiveNameLang = appState.lang;
+  $effect(() => {
+    const lang = appState.lang;
+    if (lang === archiveNameLang) return;
+    archiveNameLang = lang;
+    if (!archiveNameTouched) archiveName = suggestedArchiveName(platform, lang);
+  });
+
   onMount(() => {
     listGroups().catch(() => undefined);
     listEntities({}).catch(() => undefined);
@@ -803,16 +817,44 @@
       void refreshOtp();
     }, 5000);
     void refreshOtp();
+    const unregisterEsc = registerEscHandler("register-view", () => {
+      if (appState.locked) return false;
+      if (showConfirm) {
+        closeConfirm();
+        return true;
+      }
+      if (openPop) {
+        openPop = null;
+        return true;
+      }
+      if (showDrafts) {
+        showDrafts = false;
+        return true;
+      }
+      return false;
+    });
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        if (showConfirm) closeConfirm();
-        else if (openPop) openPop = null;
-        else if (showDrafts) showDrafts = false;
+      if (ev.key !== "Escape" || appState.locked) return;
+      if (showConfirm) closeConfirm();
+      else if (openPop) openPop = null;
+      else if (showDrafts) showDrafts = false;
+    };
+    window.addEventListener("keydown", onKey, true);
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      if (showDrafts && !target.closest(".draft-pop") && !target.closest(".drafts-trigger")) {
+        showDrafts = false;
+      }
+      if (openPop && !target.closest(".pop-box") && !target.closest(`[data-slot="${openPop}"]`)) {
+        openPop = null;
       }
     };
-    window.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onPointerDown);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      unregisterEsc();
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPointerDown);
       if (otpTimer !== null) clearInterval(otpTimer);
       clearConfirmTimer();
     };
@@ -837,6 +879,7 @@
       if (hit) {
         loginUrl = h.loginUrl ?? hit.loginUrl;
         archiveName = suggestedArchiveName(np, appState.lang);
+        archiveNameTouched = true;
       } else if (h.loginUrl) {
         loginUrl = h.loginUrl;
       }
@@ -946,7 +989,7 @@
         />
         <datalist id="reg-presets">
           {#each PLATFORM_PRESETS as p}
-            <option value={p.name}>{p.hint}</option>
+            <option value={p.name}>{appState.lang === "zh" ? p.hint.zh : p.hint.en}</option>
           {/each}
         </datalist>
       </label>
@@ -966,7 +1009,7 @@
       </label>
     </div>
     <div class="top-right">
-      <button class="btn btn-line" onclick={() => { showDrafts = !showDrafts; void loadDrafts(); }}>
+      <button class="btn btn-line drafts-trigger" onclick={() => { showDrafts = !showDrafts; void loadDrafts(); }}>
         {zh ? "草稿" : "Drafts"} ({drafts.length})
       </button>
       <button class="btn btn-line" onclick={() => void refreshOtp()}>{zh ? "刷新验证码" : "Refresh OTP"}</button>
@@ -994,7 +1037,7 @@
 
   {#if vaultStore.consoleInjection?.active}
     <div class="inject-bar" role="status">
-      <span>{zh ? `指令台注入 ${vaultStore.consoleInjection.diffs.length} 项差异（被动呈现，不自动覆写）` : `Console injection: ${vaultStore.consoleInjection.diffs.length} diffs`}</span>
+      <span>{zh ? `数字助手预填 ${vaultStore.consoleInjection.diffs.length} 项差异（被动呈现，不自动覆写）` : `Assistant prefill: ${vaultStore.consoleInjection.diffs.length} diffs (shown for review, not auto-applied)`}</span>
       <button class="mini" onclick={() => clearConsoleInjection()}>{zh ? "知晓并关闭" : "Dismiss"}</button>
     </div>
   {/if}
@@ -1014,7 +1057,7 @@
         {@const cur = slots[kind]}
         {@const badge = riskBadge(cur)}
         {@const err = tempError(kind)}
-        <div class="block" class:unchecked={!checked[kind]}>
+        <div class="block" data-slot={kind} class:unchecked={!checked[kind]}>
           <div class="blk-head">
             <label class="blk-title">
               <input
@@ -1278,9 +1321,9 @@
 
         {#if checked.proxy}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "出口 IP" : "Egress IP"}</span>
+            <span class="sh-k">{zh ? "注册 IP" : "Registration IP"}</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(proxyLabel())}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.proxy ? tempProxyEnd || tempProxyLabel : displayOf(slots.proxy), zh ? "出口 IP" : "Egress IP")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.proxy ? tempProxyEnd || tempProxyLabel : displayOf(slots.proxy), zh ? "注册 IP" : "Registration IP")}>{zh ? "复制" : "Copy"}</button></span>
           </div>
         {/if}
 
@@ -1568,7 +1611,7 @@
   .ok-box { color: var(--t-1); }
   .preview-note { color: var(--t-3); font-size: 11.5px; }
   .sheet-foot { min-height: 48px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--l-1); background: var(--bg-1); position: sticky; bottom: 0; }
-  .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 100; }
+  .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 160; }
   .modal { width: 420px; max-width: calc(100vw - 48px); background: var(--bg-2); border: 1px solid var(--l-1); border-radius: 6px; padding: 14px; }
   .modal-title { font-size: 14px; margin-bottom: 8px; }
   .modal-rows { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; margin-bottom: 12px; }

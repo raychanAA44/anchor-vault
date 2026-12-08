@@ -603,13 +603,13 @@
               <button
                 class="cp"
                 onclick={() => copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`)}
-                aria-label={`${t("masked_copy")} · ${a.display_name} 密码`}
+                aria-label={`${t("masked_copy")} · ${a.display_name} ${appState.lang === "zh" ? "密码" : "password"}`}
               >{t("copy_pwd")}</button>
               <button
                 class="cp"
                 onclick={() => void copyTotp(a.id, "TOTP")}
                 aria-label={`TOTP ${t("masked_copy")} · ${a.display_name}`}
-                title="RFC6238 离线 TOTP · 一键隐私复制"
+                title={appState.lang === "zh" ? "RFC6238 离线 TOTP · 一键隐私复制" : "RFC6238 offline TOTP · private copy"}
               >TOTP</button>
             </div>
           </div>
@@ -618,12 +618,12 @@
     </section>
 
     <!-- 右翼：多主体拟态层叠卡包 -->
-    <section class="wallet-wing" aria-label="拟态卡包">
+    <section class="wallet-wing" aria-label={appState.lang === "zh" ? "拟态卡包" : "Mimetic card wallet"}>
 
       <!-- 拟态次级工具栏：Owner 切换 + 按住显露 -->
       <div class="sub-bar">
         <!-- Owner 分段切换 -->
-        <div class="seg" role="tablist" aria-label="持卡主体筛选">
+        <div class="seg" role="tablist" aria-label={appState.lang === "zh" ? "持卡主体筛选" : "Cardholder filter"}>
           <button
             class="seg-b"
             class:on={activeOwner === "all"}
@@ -675,7 +675,7 @@
       <div class="wallet-stage">
 
         <!-- 左：层叠实体卡 + 卡袋前唇（支持悬停抽卡与 3D 原地翻面） -->
-        <div class="pocket-zone" aria-label="实体卡堆叠">
+        <div class="pocket-zone" aria-label={appState.lang === "zh" ? "实体卡堆叠" : "Physical card stack"}>
           <div class="card-stack" style="height:{Math.max(152, 132 + Math.max(0, stack.length - 1) * 24)}px;">
             {#each stack as c, idx (c.id)}
               {@const isFront = activeCard !== null && c.id === activeCard.id}
@@ -750,11 +750,11 @@
         </div>
 
         <!-- 右：速拷区 -->
-        <div class="card-ins" aria-label="卡片字段速拷">
+        <div class="card-ins" aria-label={appState.lang === "zh" ? "卡片字段速拷" : "Card field quick copy"}>
           <div class="card-ins-title mask-target">
             {activeCard ? `${appState.mask ? "••••••" : activeCard.display_name}` : "—"}
           </div>
-          <div class="copy-grid" role="group" aria-label="4-slot sequential copy: 1 PAN 2 EXP 3 CVV 4 ZIP">
+          <div class="copy-grid" role="group" aria-label={appState.lang === "zh" ? "四槽顺序速拷：1 卡号 2 有效期 3 安全码 4 邮编" : "4-slot sequential copy: 1 PAN 2 EXP 3 CVV 4 ZIP"}>
             {#each copyFields as field (field.key)}
               <button
                 class="cm-btn"
@@ -780,7 +780,7 @@
   </div>
 
   <!-- 下半：三联行为遥测带 -->
-  <section class="telemetry" aria-label="行为遥测带">
+  <section class="telemetry" aria-label={appState.lang === "zh" ? "行为遥测带" : "Behavior telemetry"}>
 
     <!-- 1. 60 日取用脉冲标尺 -->
     <div class="t-cell">

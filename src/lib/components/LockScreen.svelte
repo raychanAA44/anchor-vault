@@ -19,6 +19,8 @@
   } from "../stores/vaultStore.svelte";
 
   let password = $state("");
+  let passFocused = $state(false);
+  const streamActive = $derived(passFocused || password.length > 0);
   let inputEl = $state<HTMLInputElement | null>(null);
   let unlocking = $state(false);
   let errorMsg = $state<string | null>(null);
@@ -114,6 +116,7 @@
       return;
     }
     if (!hasTauriRuntime()) {
+      appState.unlockAnimSeq += 1;
       appState.locked = false;
       errorMsg = null;
       failedAttempts = 0;
@@ -134,6 +137,7 @@
       cooldownSecs = 0;
       errorMsg = null;
       await bootstrap();
+      appState.unlockAnimSeq += 1;
       appState.locked = false;
       showToast(t("lock_unlocked_toast"));
     } catch (raw) {
@@ -221,6 +225,7 @@
         return;
       }
       await getEnvelopeInfo().catch(() => null);
+      appState.unlockAnimSeq += 1;
       appState.locked = false;
       showToast(t("lock_unlocked_toast"));
     } catch (raw) {
@@ -309,14 +314,15 @@
           return;
         }
         await getEnvelopeInfo().catch(() => null);
+        appState.unlockAnimSeq += 1;
         appState.locked = false;
         showToast(t("lock_unlocked_toast"));
       } else {
         mode = "passphrase";
         showToast(
           appState.lang === "zh"
-            ? `已复活 ${res.restored_blob_count} 个冷块 · 设备已重铸 ${res.recast_device_id ?? "—"} · 请输入主口令解锁`
-            : `Restored ${res.restored_blob_count} blobs · recast ${res.recast_device_id ?? "—"} · enter passphrase`,
+            ? `已复活 ${res.restored_blob_count} 个加密记录 · 设备已重铸 ${res.recast_device_id ?? "—"} · 请输入主口令解锁`
+            : `Restored ${res.restored_blob_count} encrypted records · recast ${res.recast_device_id ?? "—"} · enter passphrase`,
         );
         failedAttempts = 0;
       }
@@ -330,7 +336,43 @@
 </script>
 
 {#if appState.locked}
-  <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t("lock_title")} out:fly={{ y: -16, duration: 240 }}>
+  <div class="lock-screen" class:stream-active={streamActive} role="dialog" aria-modal="true" aria-label={t("lock_title")} out:fly={{ y: -16, duration: 240 }}>
+    <!-- 左翼：无背景极细矢量代码流（上行） -->
+    <div class="lock-stream lock-stream-left" aria-hidden="true">
+      <div class="lock-stream-track">
+        {#each [0, 1] as dup (dup)}
+          <div class="lock-stream-half">
+            <svg width="52" height="340" viewBox="0 0 52 340" fill="none">
+              <path d="M26 0v340" stroke="var(--l-g)" stroke-width="1" />
+              <path d="M10 0v340M42 0v340" stroke="var(--l-1)" stroke-width="1" />
+              <path d="M10 40h9M33 40h9M10 120h9M33 120h9M10 200h9M33 200h9M10 280h9M33 280h9" stroke="var(--l-g)" stroke-width="1" />
+              <circle cx="26" cy="80" r="2" stroke="var(--l-g)" stroke-width="1" />
+              <circle cx="26" cy="240" r="2" stroke="var(--l-1)" stroke-width="1" />
+              <path d="M20 158h12M20 162h12" stroke="var(--l-1)" stroke-width="1" />
+            </svg>
+            <div class="lock-stream-hex"><span>a3 9f</span><span>5d e2</span><span>07 b4</span><span>c8 11</span><span>f0 6a</span><span>3b 9d</span></div>
+          </div>
+        {/each}
+      </div>
+    </div>
+    <!-- 右翼：无背景极细矢量代码流（下行） -->
+    <div class="lock-stream lock-stream-right" aria-hidden="true">
+      <div class="lock-stream-track">
+        {#each [0, 1] as dup (dup)}
+          <div class="lock-stream-half">
+            <svg width="52" height="340" viewBox="0 0 52 340" fill="none">
+              <path d="M26 0v340" stroke="var(--l-g)" stroke-width="1" />
+              <path d="M10 0v340M42 0v340" stroke="var(--l-1)" stroke-width="1" />
+              <path d="M10 80h9M33 80h9M10 160h9M33 160h9M10 240h9M33 240h9M10 300h9M33 300h9" stroke="var(--l-g)" stroke-width="1" />
+              <circle cx="26" cy="120" r="2" stroke="var(--l-1)" stroke-width="1" />
+              <circle cx="26" cy="280" r="2" stroke="var(--l-g)" stroke-width="1" />
+              <path d="M20 38h12M20 42h12" stroke="var(--l-1)" stroke-width="1" />
+            </svg>
+            <div class="lock-stream-hex"><span>77 c1</span><span>e4 08</span><span>9b 52</span><span>2f ad</span><span>60 d3</span><span>14 7e</span></div>
+          </div>
+        {/each}
+      </div>
+    </div>
     <div class="lock-plate">
       <div class="lock-brand">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -386,6 +428,8 @@
               bind:value={password}
               placeholder={t("lock_placeholder")}
               autocomplete="current-password"
+              onfocus={() => { passFocused = true; }}
+              onblur={() => { passFocused = false; }}
               onkeydown={(e) => { if (e.key === "Enter") void unlock(); }}
             />
             <button class="lock-btn" onclick={() => void unlock()} disabled={unlocking || cooldownSecs > 0}>
