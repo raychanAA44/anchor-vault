@@ -70,3 +70,23 @@
     - `Release 零告警`（`runtime.rs:33` + `core/storage/mod.rs`）：门控 `VaultKeys` / `storage::keys` 仅编译于 `debug_assertions/test`，`--tests` 与 `--release` 双零告警。
     - **复验实证**：`cargo check --manifest-path src-tauri/Cargo.toml --tests` 与 `--release` 均 0 错 0 警；`mail-bridge` `46 passed; 0 failed; 0 ignored`；`anchor-vault --lib` **`391 passed; 0 failed; 1 ignored`**；`svelte-check` `0 errors and 0 warnings`、`pnpm run build` 过（`159 modules`）；Release 双产物（`anchor-vault.exe` `27,657,216 B` / `mail-bridge.exe` `2,402,816 B`）`load_or_create_dev=0` / `vault.master=0` / `CryptProtectData=0` / `CryptUnprotectData=0`；`cargo tree -p anchor-vault -i openssl-sys` 仅经 `libsqlite3-sys -> rusqlite`（`NET_BLOCKED_DEPS=0`）；`CommandPalette.svelte` 零 `revealSecret`、`src/` 违规扫描 `0` 命中、`PY_COUNT=0`、`SECRET_OR_DB_COUNT=0`；双主题 CDP（`cdp_verify_p3b.mjs`，36 视图快照 + `CommandPalette` 实点 `TOTP` 校验零 `vault_reveal_secret` 调用）`allP3bPassed=true`、`p3bCommandPalettePass=true`、`externalNetworkCount=0`、`consoleErrorCount=0`。**停机待 `oc-sol6.2` 复审签收 Phase 3B。**
 - [ ] **Phase 4（受限双向 MCP Server）**：待 Phase 3B 经 `oc-sol6.2` 终审签收后启动（暂未开始）。
+
+---
+
+## 三、v0.7 重构状态与异地协作留痕（2026-12-08）
+
+- **当前基线**：`master` 已含 v0.6 收口（`ab55c96`）、WO1/WO2 资产库与注册台深化（`d6177bf`）、v0.7 SSOT 归档（`07fe725`：`docs/01_VISUAL_AND_UX_SPEC_V07.md`、`docs/02_REBUILD_PLAN_V07.md`）与 v0.7 Phase 0 地基（`5ab3df8`，`cargo test --lib` 391 passed / `svelte-check` 0 err / 0 warn）。
+- **基准 Tag**：`v0.7-phase0-pre-gemini`（异地切换或回滚锚点）。
+- **当前暂停点（UX 重设计外派中）**：Phase 0 截图验收暴露 7 项 UX 缺陷，已暂停本地前端返工并将前端包交由 Gemini 重构 UX，回传后按原 CH-02 / Tauri IPC 契约接线：
+  1. 开机小窗动效缺失且锁屏铺满全屏黑底 → 改为小窗（约 `480×560`）流光入场 + 贴边代码流，解锁后平滑扩为大窗（需补 `core:window:allow-set-size` / `allow-center`）。
+  2. 资产详情头部与下方行重复展示名称/类型/地区/分组。
+  3. 资产库顶栏 `更多 ▾` 下拉菜单堆积且遮挡 `+ 新建资产`。
+  4. 资产中栏状态绿点位置错位（如 `Profile Alpha`）。
+  5. 设置 `常规` Tab 与顶栏/底栏重复配置（主题、语言、隐私遮蔽、快捷键）。
+  6. 设置备份快照区块说明冗余且裸露开发文件名（`snap_1 auto · #1 · v6 · auto_1.avsnap`）。
+  7. 导入向导 5 步过繁且裸露 CSV 字段名 → 收敛为 2 步自动识别。
+- **异地操作防冲突规约**：
+  - 每次异地开工前先 `git fetch origin && git checkout master && git pull --ff-only origin master`。
+  - 所有新改动（含 Gemini UX 回传接线）在独立分支（如 `feat/gemini-ux-wire`）开发，通过 `svelte-check`、`pnpm run build`、`cargo test --lib` 后再合入 `master`。
+  - 打包产物（`*.zip` / `*.pdf` / 截图目录 / `*.avbackup` / `*.avsnap`）已由 `.gitignore` 屏蔽，禁止强行 `git add -f`。
+

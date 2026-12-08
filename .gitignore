@@ -44,3 +44,17 @@ build/
 src-tauri/target/
 target/
 *.log
+
+# --- 本地备份、审计包、截图与临时导出产物（零大二进制入仓） ---
+*.avbackup
+*.avsnap
+*.avdelta
+anchor_vault_*.zip
+anchor_vault_*.pdf
+anchor_vault_*_audit_pack/
+anchor_vault_*_shots/
+docs/anchor_vault_*_audit_pack/
+docs/anchor_vault_*_audit_pack.zip
+docs/问题截图/
+docs/问题截图.zip
+
