@@ -2,11 +2,11 @@
      视觉权威源：mm4.4..html Graph 段 · 规格书 CH-03 §3.5
 
      - Retina Canvas 2D 渲染（devicePixelRatio 适配）
-     - 自实现 Velocity Verlet 力导向 + 分组引力井 + 分层拓扑
+     - 自实现 Velocity Verlet 力导向 + 按分组聚拢 + 分层拓扑
      - 四类透视滤镜：全部脉络 / 风险传导 / 隐性关联 / 跨组冲突
      - 450ms 布局平滑变形 · 三阶语义变焦 · 四叉树命中
      - 悬停 200ms 定向光流 · 逐跳涟漪 · 指针中心缩放 · 惯性平移
-     - Alt+单击钉死 / Shift+拖拽换绑（须先在 Inspector 选定具体边与端点）/ 双击直达资产库
+     - Alt+单击锁定位置 / Shift+拖拽改绑（须先在 Inspector 选定具体边与端点）/ 双击直达资产库
      - >1500 节点 WebGL 降级为渐进增强目标（本阶段不实现）
 -->
 <script lang="ts">
@@ -1084,14 +1084,14 @@
           selectedId = hit.id;
           inspectorOpen = true;
           showToast(appState.lang === "zh"
-            ? "换绑需显式选定：请在 Inspector 关联边点击「改起点 / 改终点」"
+            ? "拖拽改绑需先选定：请在关系明细中选择关联边与要改绑的一端"
             : "Pick an edge and endpoint in the inspector first");
           return;
         }
         const pendingEndNodeId = pendingRebindEnd === "from" ? pending.source : pending.target;
         if (pendingEndNodeId !== hit.id) {
           showToast(appState.lang === "zh"
-            ? "待换绑端点不属于该节点，请在 Inspector 重新选择"
+            ? "待改绑端点不属于该节点，请在关系明细中重新选择"
             : "Pending endpoint does not belong to this node");
           return;
         }
@@ -1165,7 +1165,7 @@
       if (!to || !pending || !end) {
         if (to) {
           showToast(appState.lang === "zh"
-            ? "未选具体边与端点，换绑已取消"
+            ? "未选具体边与端点，改绑已取消"
             : "No edge/endpoint selected, rebind cancelled");
         }
         return;
@@ -1174,7 +1174,7 @@
       const keeperId = end === "from" ? pending.source : pending.target;
       if (keeperId !== from.id) {
         showToast(appState.lang === "zh"
-          ? "拖拽起点与待换绑端点不匹配，已取消"
+          ? "拖拽起点与待改绑端点不匹配，已取消"
           : "Drag origin does not match the pending endpoint");
         return;
       }
@@ -1199,11 +1199,13 @@
           clearPendingRebind();
           await loadProjection();
           const targetLabel = nodes.find((n) => n.id === to)?.label ?? to;
-          appState.consoleDraft = `为 ${from.label} 与 ${targetLabel} 建立隐性关联复核`;
+          appState.consoleDraft = appState.lang === "zh"
+            ? `为 ${from.label} 与 ${targetLabel} 建立隐性关联复核`
+            : `Review implicit link between ${from.label} and ${targetLabel}`;
           appState.consoleDraftSeq++;
           showToast(t("gr_rewire_done"));
         } catch {
-          showToast(appState.lang === "zh" ? "换绑落库失败" : "Rebind failed");
+          showToast(appState.lang === "zh" ? "改绑失败" : "Rebind failed");
         }
       }
       return;
@@ -1563,13 +1565,13 @@
                 class:on={pendingFrom}
                 aria-pressed={pendingFrom}
                 onclick={() => setPendingRebind(e.id, "from")}
-              >{appState.lang === "zh" ? "改起点" : "Source"}</button>
+              >{appState.lang === "zh" ? "改绑起点" : "Rebind source"}</button>
               <button
                 class="ir-btn"
                 class:on={pendingTo}
                 aria-pressed={pendingTo}
                 onclick={() => setPendingRebind(e.id, "to")}
-              >{appState.lang === "zh" ? "改终点" : "Target"}</button>
+              >{appState.lang === "zh" ? "改绑终点" : "Rebind target"}</button>
             </div>
           </div>
         {/each}
@@ -1577,13 +1579,13 @@
           <div class="insp-rebind-hint">
             <span class="irh-main f-mono">
               {appState.lang === "zh"
-                ? `待换绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${pendingRebindEdge.relation}`
-                : `Pending · ${pendingRebindEnd === "from" ? "source" : "target"} · ${pendingRebindEdge.relation}`}
+                ? `待改绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${pendingRebindEdge.relation}`
+                : `Pending rebind · ${pendingRebindEnd === "from" ? "source" : "target"} · ${pendingRebindEdge.relation}`}
             </span>
             <span class="irh-sub">
               {appState.lang === "zh"
-                ? `Shift+从「${pendingRebindEndNodeLabel}」拖到新节点完成换绑`
-                : `Shift+drag from "${pendingRebindEndNodeLabel}" onto the new endpoint`}
+                ? `Shift+从「${pendingRebindEndNodeLabel}」拖到新节点完成改绑`
+                : `Shift+drag from "${pendingRebindEndNodeLabel}" onto the new endpoint to rebind`}
             </span>
             <button class="ir-btn" onclick={clearPendingRebind}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
           </div>

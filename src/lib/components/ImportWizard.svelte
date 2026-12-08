@@ -533,7 +533,7 @@
               <input class="btn btn-xs iw-path" placeholder={zh ? "粘贴或选择文件路径" : "Paste or pick a file path"} bind:value={filePath} aria-label={zh ? "导入文件路径" : "Import file path"} />
               <button class="btn btn-xs" onclick={() => { void pickImportFile(); }}>{zh ? "选择导入文件" : "Pick file"}</button>
             </div>
-            <div class="iw-hint">{zh ? "支持扩展名：CSV（.csv）、1Password（.1pux）、Bitwarden（.json）、Chrome（.csv）；也支持手填路径，取消选择时静默忽略。" : "Supported: CSV (.csv), 1Password (.1pux), Bitwarden (.json), Chrome (.csv). Manual paths allowed; cancelling is silently ignored."}</div>
+            <div class="iw-hint">{zh ? "支持 CSV（.csv）、1Password（.1pux）、Bitwarden（.json）、Chrome（.csv）文件，也可直接粘贴路径。" : "Supports CSV (.csv), 1Password (.1pux), Bitwarden (.json), and Chrome (.csv) files, or paste a file path directly."}</div>
           </section>
           <section class="iw-sec">
             <div class="iw-sec-title">{zh ? "标准模板" : "Standard template"}</div>
@@ -736,13 +736,13 @@
 
 <style>
   .drawer-scrim {
-    position: fixed; top: 44px; left: 0; right: 0; bottom: 28px;
-    background: var(--drawer-scrim); z-index: var(--z-drawer);
+    position: fixed; inset: 0;
+    background: rgba(0, 0, 0, 0.55); z-index: 160;
   }
   .import-drawer {
     position: fixed; top: 44px; right: 0; bottom: 28px; width: min(680px, 92vw);
     background: var(--bg-1); border-left: 1px solid var(--l-1);
-    display: flex; flex-direction: column; z-index: var(--z-drawer);
+    display: flex; flex-direction: column; z-index: 161;
     overflow-x: hidden;
   }
   .iw-head {
