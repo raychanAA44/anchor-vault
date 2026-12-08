@@ -554,8 +554,8 @@
                   {:else if et === "proxy_node"}
                     <button
                       class="cp-side-btn"
-                      onclick={(e) => { e.stopPropagation(); void copyPlainField(item, appState.lang === "zh" ? "已复制出口" : "Exit copied"); }}
-                    >{appState.lang === "zh" ? "复制出口" : "Copy exit"}</button>
+                      onclick={(e) => { e.stopPropagation(); void copyPlainField(item, appState.lang === "zh" ? "已复制注册 IP" : "Registration IP copied"); }}
+                    >{appState.lang === "zh" ? "复制注册 IP" : "Copy IP"}</button>
                     <button
                       class="cp-side-btn"
                       onclick={(e) => { e.stopPropagation(); inspectProxyHealth(item); }}
@@ -603,7 +603,7 @@
 <style>
   .cp-backdrop {
     position: fixed; inset: 0; z-index: 190;
-    border: none; background: rgba(6, 5, 4, 0.58); cursor: default;
+    border: none; background: var(--drawer-scrim); cursor: default;
   }
   .cp-panel {
     position: fixed; z-index: 191; left: 50%; top: 12vh; transform: translateX(-50%);

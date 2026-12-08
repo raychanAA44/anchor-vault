@@ -99,7 +99,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 28px 32px;
+    padding: 2.15rem 2.46rem;
     background: var(--bg-0);
     overflow-y: auto;
   }
@@ -110,7 +110,7 @@
     flex-direction: column;
     align-items: center;
     text-align: center;
-    gap: 14px;
+    gap: 1.08rem;
   }
 
   .es-emblem {
@@ -124,7 +124,7 @@
 
   .es-title {
     font-family: var(--font-serif);
-    font-size: 20px;
+    font-size: 1.54rem;
     font-weight: 600;
     color: var(--t-1);
     letter-spacing: 0.04em;
@@ -132,17 +132,17 @@
 
   .es-desc {
     max-width: 540px;
-    font-size: 12.5px;
+    font-size: 0.96rem;
     color: var(--t-3);
     line-height: 1.65;
   }
 
   .es-steps {
     width: 100%;
-    margin-top: 14px;
+    margin-top: 1.08rem;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
+    gap: 1.08rem;
   }
 
   .es-step-card {
@@ -150,8 +150,8 @@
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    gap: 8px;
-    padding: 16px 18px;
+    gap: 0.62rem;
+    padding: 1.23rem 1.38rem;
     background: var(--bg-1);
     border: 1px solid var(--l-1);
     border-radius: 3px;
@@ -177,13 +177,13 @@
   }
 
   .es-step-num {
-    font-size: 12px;
+    font-size: 0.925rem;
     color: var(--gold);
     letter-spacing: 0.08em;
   }
 
   .es-step-arrow {
-    font-size: 12px;
+    font-size: 0.925rem;
     color: var(--t-4);
     transition: transform 160ms var(--ease-vault), color 160ms var(--ease-vault);
   }
@@ -195,23 +195,23 @@
 
   .es-step-title {
     font-family: var(--font-serif);
-    font-size: 14px;
+    font-size: 1.08rem;
     font-weight: 600;
     color: var(--t-1);
   }
 
   .es-step-sub {
-    font-size: 12px;
+    font-size: 0.925rem;
     color: var(--t-3);
     line-height: 1.55;
   }
 
   .es-step-mini-actions {
     margin-top: auto;
-    padding-top: 6px;
+    padding-top: 0.46rem;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 0.62rem;
   }
 
   @media (max-width: 820px) {

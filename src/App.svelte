@@ -17,6 +17,7 @@
   import ViewGraph    from "./lib/components/ViewGraph.svelte";
   import Toast        from "./lib/components/Toast.svelte";
   import EmptyState   from "./lib/components/EmptyState.svelte";
+  import VaultIcon    from "./lib/components/VaultIcon.svelte";
 
   // ---- S6 浮层 ----
   import NoticeBar       from "./lib/components/NoticeBar.svelte";
@@ -36,7 +37,7 @@
     returnToOrigin,
     handleTopmostEsc,
   } from "./lib/stores/navigationStore.svelte";
-  import { t } from "./lib/i18n";
+  import { entityTypeLabel, t } from "./lib/i18n";
   import {
     applyMutationReceipt,
     bootstrap,
@@ -58,6 +59,21 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
   let isMac = false;
+
+  // v0.7 Phase 0 · 开机徽标：非阻塞暗金呼吸（~360ms，380ms 自清；减弱动效直接跳过）
+  let showBootSplash = $state(true);
+
+  /** 全局禁用原生右键：仅 input / textarea / 可编辑区保留原生菜单 */
+  function handleContextMenu(e: MouseEvent): void {
+    const el = e.target as Element | null;
+    if (el && typeof el.closest === "function" && el.closest('input, textarea, [contenteditable="true"]')) return;
+    e.preventDefault();
+  }
+
+  // 同步 <html data-lang>：字体系统按语言切换 Inter 首选
+  $effect(() => {
+    document.documentElement.setAttribute("data-lang", appState.lang);
+  });
 
   // P3B-FE-A · 导入向导双向桥接：抽屉态与 appState 镜像互锁（Esc 退栈走统一栈）。
   $effect(() => {
@@ -141,6 +157,11 @@
 
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      showBootSplash = false;
+    } else {
+      window.setTimeout(() => { showBootSplash = false; }, 380);
+    }
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
       appState.locked = false;
@@ -521,14 +542,20 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} onpointerdown={noteActivity} onwheel={noteActivity} onpaste={handleGlobalPaste} />
+<svelte:window onkeydown={handleKeydown} onpointerdown={noteActivity} onwheel={noteActivity} onpaste={handleGlobalPaste} oncontextmenu={handleContextMenu} />
 
 <!-- 四段骨架: 44px / 1fr / auto / 28px -->
 <div
   id="app"
   data-theme={appState.theme}
   class:masked={appState.mask}
+  class:av-unlock-anim={appState.unlockAnimSeq > 0}
 >
+  {#if showBootSplash}
+    <div class="av-boot-splash" aria-hidden="true">
+      <VaultIcon name="vault" size={44} strokeWidth={1.5} />
+    </div>
+  {/if}
   <!-- 进度脉冲条 / 顶沿 1.5px 暗金流光 -->
   <div id="pulse-line" class:active={vaultStore.pasteCompiling} class:sweep={pulseSweep}></div>
   {#if copyBarActive}
@@ -599,7 +626,7 @@
       >
         <option value="new">{appState.lang === "zh" ? "新建提案（新资产）" : "New proposal (new asset)"}{pr.suggested_display_name ? ` · ${pr.suggested_display_name}` : ""}</option>
         {#each pasteCandidates as ent (ent.id)}
-          <option value={ent.id}>{ent.display_name} · {ent.entity_type} · {shortEntityId(ent.id)}</option>
+          <option value={ent.id}>{ent.display_name} · {entityTypeLabel(ent.entity_type)} · {shortEntityId(ent.id)}</option>
         {/each}
       </select>
       {#if pasteError}

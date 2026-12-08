@@ -35,7 +35,6 @@
         { label: t("k_tab"), mac: ["⌘", "⇧", "1…3"], win: ["Ctrl", "Shift", "1…3"] },
         { label: t("cmd_run"), mac: ["Enter"], win: ["Enter"] },
         { label: t("k_undo"), mac: ["⌘", "Z"], win: ["Ctrl", "Z"] },
-        { label: t("k_escape"), mac: ["Esc"], win: ["Esc"] },
       ],
     },
     {
