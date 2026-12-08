@@ -1,70 +1,39 @@
-<!-- Anchor Vault v4.4 · 注册台视图（S3）
-     布局/交互参照：注册区.html（v4.3）
-     视觉 Token 参照：mm4.4..html（v4.4，含 --ivory / --pocket-* 变量）
-     规格书：CH-03 §3.3
-     P1A-FE-WIRE：全量接真实 vaultStore，0 假数据；OTP 初始 null，无命中隐藏。
-
-     布局：左右二分（1.04fr / 1fr）
-       左翼：6 类常驻可勾选资产底座 + 风险三梯队选择器 + IP 健康体检仪表 + 联N透视徽标
-       右翼：预填清单 + 密码策略切换 + OTP 被动展示条 + 3秒关联边核对摘要 + 确认入库
--->
+<!-- Anchor Vault v4.4 注册台：真实装配 + 零抖动速拷闭环 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
-    clearPasteCompile,
     hasTauriRuntime,
     vaultStore,
     listEntities,
     listGroups,
-    listIpSnapshots,
     getEntity,
-    preflightScore,
     saveRegistrationDraft,
     commitRegistration,
+    upsertEntity,
     upsertEdge,
     sealSecret,
     refreshOverview,
     refreshGraphProjection,
-    getActiveMailOtp,
-    setActiveMailOtp,
     privateCopy,
-    listPasswordPatterns,
-    generatePatternPassword,
-    checkPasswordCollision,
-    registerSnapshot,
+    getActiveMailOtp,
+    listRegistrationDrafts,
     clearConsoleInjection,
   } from "../stores/vaultStore.svelte";
-  import { entityTypeLabel, t } from "../i18n";
   import { navigationStore, openTarget, requestVaultCreate } from "../stores/navigationStore.svelte";
-  import type { CheckPasswordCollisionResponse, ConsoleDiffItem, MailOtpBannerDto } from "../types";
-  import type {
-    Checklist,
-    ChecklistSlot,
-    DraftField,
-    EntitySummary,
-    PreflightCandidateScore,
-    RegistrationDraft,
-    RiskSeverityTier,
-    TempAsset,
-  } from "../types";
+  import type { Checklist, EntityDetail, EntitySummary, MailOtpBannerDto, RegistrationDraft } from "../types";
+  import { PLATFORM_PRESETS, matchPreset, suggestedArchiveName } from "../register/presets";
+  import { generateHabitPassword, generatePhrasePassword, generateRandomPassword, digitsOnly } from "../register/password";
+  import { tempSlotError } from "../register/validate";
 
   type SlotKind = "email" | "phone" | "proxy" | "id" | "card" | "addr";
   type AuthMode = "password" | "google" | "github" | "passkey";
-  type PwdMode = "manual" | "pattern" | "phrase" | "random";
-  interface RegisterSnapshot {
-    platform: string;
-    groupId: string;
-    slots: Record<SlotKind, string>;
-    checked: Record<SlotKind, boolean>;
-    authMode: AuthMode;
-    pwdMode: PwdMode;
-  }
-  interface DiffPulse { old_value: string; new_value: string }
-  interface TempDraft { temp_id: string; label: string; payload: string; created_at: number }
+  type PwdMode = "habit" | "phrase" | "random";
+  type FormPreset = "basic" | "full";
+  type SourceTag = "manual" | "rule" | "assistant";
+
   const SLOT_KINDS: SlotKind[] = ["email", "phone", "proxy", "id", "card", "addr"];
-  const SLOT_ASSET_TYPE: Record<SlotKind, TempAsset["asset_type"]> = {
+  const SLOT_ASSET: Record<SlotKind, string> = {
     email: "email",
     phone: "phone",
     proxy: "ip_container",
@@ -72,1004 +41,111 @@
     card: "card",
     addr: "billing_address",
   };
-  function emptyTempDraft(): TempDraft {
-    return { temp_id: "", label: "", payload: "", created_at: 0 };
-  }
 
-  // ---- 注册台 UI 状态 ----
-  let platform = $state("Oracle Cloud");
-  let regGroup = $state("");
-  let source = $state<"manual"|"rule"|"ai">("manual");
+  const zh = $derived(appState.lang !== "en");
+  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
+  const entities = $derived<EntitySummary[]>(vaultStore.entities ?? []);
+  const groups = $derived(vaultStore.groups ?? []);
+
+  let platform = $state("GitHub");
+  let platformTouchedLogin = $state(false);
+  let platformTouchedName = $state(false);
+  let groupId = $state("");
+  let archiveName = $state("GitHub 主账号");
+  let loginUrl = $state("https://github.com/login");
+  let handle = $state("");
   let authMode = $state<AuthMode>("password");
-  let pwdMode = $state<PwdMode>("pattern");
+  let oauthAccountId = $state("");
+  let pwdMode = $state<PwdMode>("habit");
+  let password = $state(generateHabitPassword("GitHub"));
+  let peekPwd = $state(false);
+  let peekCvv = $state(false);
 
-  // 6 类勾选状态（永不隐藏任何块）
-  let checked = $state({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
+  let slots = $state<Record<SlotKind, string>>({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
+  let checked = $state<Record<SlotKind, boolean>>({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
+  let formPreset = $state<FormPreset>("full");
+  let source = $state<SourceTag>("manual");
+  let tempOn = $state<Record<SlotKind, boolean>>({ email: false, phone: false, proxy: false, id: false, card: false, addr: false });
+  let billMode = $state<"card" | "separate">("card");
 
-  // ---- [基础注册 | 完整档案] 双态预设：由 6 槽勾选双向派生，勾选变化即时反映，0px 抖动 ----
-  const isFullPreset = $derived(SLOT_KINDS.every((k) => checked[k]));
-  const isBasicPreset = $derived(checked.email && checked.phone && checked.proxy && !checked.id && !checked.card && !checked.addr);
+  let tempEmail = $state("");
+  let tempPhoneCc = $state("+86");
+  let tempPhoneNum = $state("");
+  let tempProxyLabel = $state("");
+  let tempProxyEnd = $state("");
+  let tempFirst = $state("");
+  let tempLast = $state("");
+  let tempCardLabel = $state("");
+  let tempCardNum = $state("");
+  let tempCardExp = $state("");
+  let tempAddrLine1 = $state("");
+  let tempAddrCity = $state("");
+  let tempAddrZip = $state("");
 
-  // 6 类当前选中槽位（真实 entity id，无则 ""）
-  let slots = $state({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
-
-  // 账单地址联动：默认随卡账单锁定
-  let addrLockedToCard = $state(true);
-
-  // 展开选择器
-  let expandedSlot = $state<string|null>(null);
-
-  // 被动 OTP 条：零明文 MailOtpBannerDto，按 slots.email 过滤，无命中隐藏渲染
-  let passiveOtp = $state<MailOtpBannerDto | null>(null);
-  let otpNow = $state(Date.now());
-  let otpTimer: ReturnType<typeof setInterval> | null = null;
-  let otpUnlisten: UnlistenFn | null = null;
-  let slotRiskTimer: ReturnType<typeof setTimeout> | null = null;
-
-  // 确认入库摘要弹出 + 真实 3 秒倒计时（关闭 / 完成 / 卸载即清，重复开启不堆叠）
-  let showConfirm = $state(false);
-  let confirmCountdown = $state(0);
+  let openPop = $state<SlotKind | null>(null);
+  let popQuery = $state("");
+  let showDrafts = $state(false);
+  let drafts = $state<RegistrationDraft[]>([]);
+  let ruleMissing = $state<SlotKind[]>([]);
+  let commitError = $state<string[] | null>(null);
+  let committedId = $state<string | null>(null);
   let committing = $state(false);
+  let showConfirm = $state(false);
+  let confirmCount = $state(0);
   let confirmTimer: ReturnType<typeof setInterval> | null = null;
 
-  // [临时] 勾选与归档语义
-  let tempMarks = $state({ email: false, phone: false, proxy: false, id: false, card: false, addr: false });
-  let archiveTemp = $state(true);
+  let receiptTotp = $state("");
+  let receiptAccount = $state("");
+  let receiptNotes = $state("");
 
-  // [临时] 真实草稿 TempAsset：专属 temp_id，绝不冒用既有实体 slots[kind]
-  let tempSeq = 0;
-  let tempDrafts = $state<Record<SlotKind, TempDraft>>({
-    email: emptyTempDraft(),
-    phone: emptyTempDraft(),
-    proxy: emptyTempDraft(),
-    id: emptyTempDraft(),
-    card: emptyTempDraft(),
-    addr: emptyTempDraft(),
-  });
+  let editingField = $state<string | null>(null);
+  let editValue = $state("");
+  let otp = $state<MailOtpBannerDto | null>(null);
+  let otpTimer: ReturnType<typeof setInterval> | null = null;
 
-  // 密码策略：manual 真实输入；phrase / random 由 CSPRNG 生成；pattern 走真实公式 IPC
-  let manualPassword = $state("");
-  let phrasePassword = $state("");
-  let randomPassword = $state("");
-  let patternPassword = $state("");
-  let patternLength = $state(0);
-  let patternClasses = $state(0);
-  let patternRerolls = $state(0);
-  let patternError = $state<string | null>(null);
-  let patternLoading = $state(false);
-  let patternsError = $state<string | null>(null);
-  let patternsLoaded = $state(false);
-  let patternsLoading = $state(false);
-  let selectedPatternId = $state<string | undefined>(undefined);
-  let patternSeq = 0;
-  const patterns = $derived(vaultStore.passwordPatterns);
+  let hydrated = $state<Record<string, EntityDetail>>({});
+  let lastHandoffSeq = $state(0);
+  let lastPasteSeq = $state(0);
+  let lastInjectSeq = $state(0);
+  let seqCounter = $state(0);
 
-  // 抗撞库：任一新口令先撤销旧确认；碰撞未处理时禁止密封 / 入库
-  let collision = $state<CheckPasswordCollisionResponse | null>(null);
-  let collisionAcked = $state(false);
-  let collisionError = $state<string | null>(null);
-  let collisionSeq = 0;
-
-  // 指令台注入：1500ms diff 脉冲 + 可逆快照
-  let pulseKeys = $state<Record<string, DiffPulse>>({});
-  let pulseTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastInjectionSeq = -1;
-  let lastRestoreSnapshot: RegisterSnapshot | null = null;
-  let commitError = $state<string[] | null>(null);
-
-  // P2B Batch 2 · 全局粘贴预填（单调 seq 守卫，防 $effect 自环）
-  let lastPasteSeq = 0;
-  function matchEmailEntityId(addr: string | null | undefined): string {
-    const needle = (addr ?? "").trim().toLowerCase();
-    if (!needle) return "";
-    const pool = untrack(() => emails);
-    const exact = pool.find((e) => e.display_name.trim().toLowerCase() === needle);
-    if (exact) return exact.id;
-    const hit = pool.find(
-      (e) => e.display_name.toLowerCase().includes(needle) || needle.includes(e.display_name.toLowerCase()),
-    );
-    return hit?.id ?? "";
-  }
-  function applyPlatformWithPulse(next: string): void {
-    const cur = untrack(() => platform);
-    const value = next.trim().slice(0, 120);
-    if (!value || value === cur) return;
-    untrack(() => {
-      pulseKeys = { ...pulseKeys, platform: { old_value: cur, new_value: value } };
-    });
-    platform = value;
-    if (pulseTimer) clearTimeout(pulseTimer);
-    pulseTimer = setTimeout(() => {
-      pulseKeys = {};
-      pulseTimer = null;
-    }, 1500);
-  }
-  function applyEmailMatch(addr: string | null | undefined, source: string): void {
-    const id = matchEmailEntityId(addr);
-    if (!id) return;
-    const cur = untrack(() => slots.email);
-    if (cur === id) return;
-    untrack(() => {
-      pulseKeys = { ...pulseKeys, email: { old_value: cur || "—", new_value: addr?.trim() ?? id } };
-    });
-    slots.email = id;
-    checked.email = true;
-    tempMarks.email = false;
-    if (pulseTimer) clearTimeout(pulseTimer);
-    pulseTimer = setTimeout(() => {
-      pulseKeys = {};
-      pulseTimer = null;
-    }, 1500);
-    void source;
-  }
-  $effect(() => {
-    const pre = vaultStore.pastePrefill;
-    if (!pre || pre.seq === lastPasteSeq) return;
-    lastPasteSeq = pre.seq;
-    const nextPlatform = (pre.targetPlatformName?.trim() || pre.host?.trim() || pre.account?.trim() || "").slice(0, 120);
-    if (nextPlatform) applyPlatformWithPulse(nextPlatform);
-    const hint = vaultStore.pasteCompileResult?.prefill;
-    if (hint) {
-      prefillMeta = {
-        host: hint.host ?? hint.domain,
-        port: hint.port,
-        username: hint.username,
-        account: hint.account_identifier ?? hint.email_address,
-        domain: hint.domain,
-        loginUrl: hint.login_url,
-        otpHint: hint.otp_hint,
-        serviceType: hint.service_type,
-      };
-      applyPlatformWithPulse(hint.platform_name ?? "");
-      applyEmailMatch(hint.email_address ?? hint.account_identifier, "paste");
-    } else {
-      prefillMeta = null;
-    }
-  });
-  // 跨页交接：邮箱 OTP 一键到注册台（按 seq 单调防自环）
-  $effect(() => {
-    const h = navigationStore.registerHandoff;
-    if (!h || h.seq === lastHandoffSeq) return;
-    lastHandoffSeq = h.seq;
-    const nextPlatform = (h.targetPlatformName?.trim() || h.host?.trim() || h.domain?.trim() || "").slice(0, 120);
-    if (nextPlatform) applyPlatformWithPulse(nextPlatform);
-    if (h.email) applyEmailMatch(h.email, "handoff");
-    handoffMeta = {
-      host: h.host,
-      domain: h.domain,
-      loginUrl: h.loginUrl,
-      account: h.account,
-      serviceType: h.serviceType,
-    };
-  });
-
-  function clearPasteSummary(): void {
-    vaultStore.pastePrefill = null;
-    prefillMeta = null;
-    handoffMeta = null;
-    pasteExpanded = false;
-    clearPasteCompile();
-  }
-
-  function formatTtlSecs(secs?: number): string {
-    if (typeof secs !== "number" || !Number.isFinite(secs)) return "—";
-    const d = new Date(secs * 1000);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${dd}`;
-  }
-
-  // 原子分段速拷：选中身份 / 账单地址经 getEntity 水合后渲染 [名][姓] / [街道][城市][州][邮编]
-  let identityDetail = $state<{ first_name?: string; last_name?: string } | null>(null);
-  let addressDetail = $state<{ line1?: string; city?: string; admin_area?: string; postal_code?: string } | null>(null);
-  let microCopied = $state<string | null>(null);
-  let microTimer: ReturnType<typeof setTimeout> | null = null;
-  $effect(() => {
-    const id = slots.id;
-    if (!id || tempMarks.id) { identityDetail = null; return; }
-    let cancelled = false;
-    void getEntity(id).then((d) => {
-      if (cancelled) return;
-      const a = d?.entity.attributes;
-      if (a && a.kind === "identity") identityDetail = { first_name: a.first_name, last_name: a.last_name };
-      else identityDetail = null;
-    });
-    return () => { cancelled = true; };
-  });
-  $effect(() => {
-    const id = slots.addr;
-    if (!id || tempMarks.addr) { addressDetail = null; return; }
-    let cancelled = false;
-    void getEntity(id).then((d) => {
-      if (cancelled) return;
-      const a = d?.entity.attributes;
-      if (a && a.kind === "address") addressDetail = { line1: a.line1, city: a.city, admin_area: a.admin_area, postal_code: a.postal_code };
-      else addressDetail = null;
-    });
-    return () => { cancelled = true; };
-  });
-  async function copyMicro(text: string, key: string) {
-    if (appState.mask) { showToast(t("mask_blocked")); return; }
-    if (!text) return;
-    await privateCopy({ text, target_entity_id: slots.addr || undefined, target_field: key, action: "address_copy", context: "registration" }, `${t("copied")} · ${key}`);
-    microCopied = key;
-    if (microTimer) clearTimeout(microTimer);
-    microTimer = setTimeout(() => { microCopied = null; }, 1200);
-  }
-
-  async function copyPassiveOtp() {
-    if (appState.mask || !passiveOtp) return;
-    await privateCopy(
-      {
-        cold_blob_id: passiveOtp.cold_blob_id,
-        target_entity_id: passiveOtp.mailbox_entity_id,
-        target_field: "verification_code",
-        action: "totp_copy",
-        kind: "otp_copy",
-        context: "registration",
-      },
-      appState.lang === "zh" ? "OTP 已复制" : "OTP copied",
-    );
-  }
-
-  const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
-  const entities: EntitySummary[] = $derived(vaultStore.entities);
-  const groups = $derived(vaultStore.groups);
-  const preflight = $derived(vaultStore.preflight);
-  let ipSnaps = $state<Array<{ id: string; exact_ip: string; cidr: string; country_code: string; risk_score: number }>>([]);
-
-  function byType(type: string): EntitySummary[] {
-    return entities.filter((e) => e.entity_type === type);
-  }
-  const emails = $derived(byType("email"));
-  const phones = $derived(byType("phone"));
-  const containers = $derived(byType("browser_container"));
-  const proxies = $derived(byType("proxy_node"));
-  const identities = $derived(byType("identity"));
-  const cards = $derived(byType("card"));
-  const addresses = $derived(byType("address"));
-
-  // 03 出口槽：隔离浏览器容器与独立出口代理节点拆清
-  let containerId = $state("");
-  let committedEntityId: string | null = $state(null);
-  let pasteExpanded = $state(false);
-  let lastHandoffSeq = 0;
-  let handoffMeta = $state<{
-    host?: string;
-    domain?: string;
-    loginUrl?: string;
-    account?: string;
-    serviceType?: string;
-    otpHint?: string;
-  } | null>(null);
-  let prefillMeta = $state<{
-    host?: string;
-    port?: number;
-    username?: string;
-    account?: string;
-    domain?: string;
-    loginUrl?: string;
-    otpHint?: string;
-    serviceType?: string;
-  } | null>(null);
-
-  function labelOf(id: string): string {
-    const found = entities.find((e) => e.id === id)?.display_name;
-    if (found) return found;
-    if (!id) return "—";
-    return id.startsWith("ent_") ? "—" : id;
-  }
-  function linkedOf(id: string): number {
-    if (!id) return 0;
-    const e = entities.find((x) => x.id === id);
-    const g = e?.group_ids?.[0];
-    if (!g) return 0;
-    return entities.filter((x) => x.group_ids?.includes(g)).length;
-  }
-  function riskOf(id: string): number {
-    return entities.find((x) => x.id === id)?.risk_weight_max ?? 0;
-  }
-
-  // 默认选中每类首个
-  $effect(() => {
-    if (!slots.email && emails[0]) slots.email = emails[0].id;
-    if (!slots.phone && phones[0]) slots.phone = phones[0].id;
-    if (!containerId && containers[0]) containerId = containers[0].id;
-    if (!slots.proxy && proxies[0]) slots.proxy = proxies[0].id;
-    if (!slots.id && identities[0]) slots.id = identities[0].id;
-    if (!slots.card && cards[0]) slots.card = cards[0].id;
-    if (!slots.addr && addresses[0]) slots.addr = addresses[0].id;
-  });
-
-  // 随卡账单 SSOT：选卡且启用随卡账单时自动定位卡的 billing_address_id
-  $effect(() => {
-    if (!addrLockedToCard || !slots.card || !hasTauriRuntime()) return;
-    let cancelled = false;
-    void getEntity(slots.card).then((d) => {
-      if (cancelled) return;
-      const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
-      const bid = typeof attrs?.["billing_address_id"] === "string" ? String(attrs["billing_address_id"]) : "";
-      if (bid && entities.some((e) => e.id === bid)) {
-        slots.addr = bid;
-      }
-    });
-    return () => { cancelled = true; };
-  });
-
-  // 风险分 / 三梯队 / IP 快照：真实 IPC
-  async function refreshRisk() {
-    if (!hasTauriRuntime()) return;
-    const ids = SLOT_KINDS
-      .filter((kind) => checked[kind] && !tempMarks[kind])
-      .map((kind) => (kind === "proxy" ? containerId : slots[kind]))
-      .filter((id): id is string => Boolean(id));
-    if (checked.proxy && !tempMarks.proxy && slots.proxy && !ids.includes(slots.proxy)) {
-      ids.push(slots.proxy);
-    }
-    try {
-      await preflightScore({
-        target_platform_name: platform,
-        group_id: regGroup || undefined,
-        candidate_entity_ids: ids,
-      });
-    } catch { /* 保持空态 */ }
-    try {
-      const pg = await listIpSnapshots({});
-      ipSnaps = (pg.items ?? []).map((s) => ({ id: s.id, exact_ip: s.exact_ip, cidr: s.cidr, country_code: s.country_code, risk_score: s.risk_score }));
-    } catch { /* 保持空态 */ }
-  }
-
-  async function refreshPassiveOtp() {
-    passiveOtp = null;
-    if (!hasTauriRuntime() || !slots.email) return;
-    try {
-      const otp = await getActiveMailOtp(slots.email);
-      if (!otp) return;
-      if (otp.mailbox_entity_id !== slots.email) return;
-      if (otp.expires_at <= Date.now()) return;
-      passiveOtp = otp;
-    } catch { passiveOtp = null; }
-  }
-
-  onMount(() => {
-    void loadPatterns();
-    if (!hasTauriRuntime()) return;
-    void listGroups().catch(() => {});
-    void listEntities({}).catch(() => {});
-    void refreshPassiveOtp();
-    void refreshRisk();
-    void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
-      const otp = event.payload;
-      if (!otp || typeof otp.session_epoch !== "number") return;
-      if (appState.locked) return;
-      if (otp.mailbox_entity_id !== slots.email) return;
-      if (typeof otp.expires_at === "number" && otp.expires_at <= Date.now()) {
-        if (passiveOtp?.message_id === otp.message_id) passiveOtp = null;
-        return;
-      }
-      if (!setActiveMailOtp(otp)) return;
-      passiveOtp = otp;
-    })
-      .then((fn) => {
-        otpUnlisten = fn;
-      })
-      .catch(() => {});
-    otpTimer = setInterval(() => {
-      otpNow = Date.now();
-      if (passiveOtp && passiveOtp.expires_at <= otpNow) passiveOtp = null;
-    }, 1000);
-    return () => {
-      otpUnlisten?.();
-      otpUnlisten = null;
-      if (otpTimer) clearInterval(otpTimer);
-      otpTimer = null;
-    };
-  });
-
-  onDestroy(() => {
-    if (otpTimer) clearInterval(otpTimer);
-    if (slotRiskTimer) clearTimeout(slotRiskTimer);
-    if (pulseTimer) clearTimeout(pulseTimer);
-    // 卸载即失效所有在途生成 / 校验，并擦除组件内存中的口令明文。
-    patternSeq += 1;
-    collisionSeq += 1;
-    patternPassword = "";
-    manualPassword = "";
-    phrasePassword = "";
-    randomPassword = "";
-    collision = null;
-    vaultStore.pastePrefill = null;
-    clearConsoleInjection();
-  });
-
-  // ---- 注册台实时镜像（非敏感：平台 / 分组 / 槽位 / 勾选 / 认证策略） ----
-  $effect(() => {
-    registerSnapshot({
-      platform,
-      groupId: regGroup,
-      slots: { ...slots },
-      checked: { ...checked },
-      authMode,
-      pwdMode,
-    });
-  });
-
-  // ---- 指令台注入：按 slot_key 应用 diff，1500ms 脉冲，撤销时逐字还原 ----
-  function captureSnapshot(): RegisterSnapshot {
-    return {
-      platform,
-      groupId: regGroup,
-      slots: { ...slots },
-      checked: { ...checked },
-      authMode,
-      pwdMode,
-    };
-  }
-
-  function mergeSnapshot(
-    partial: {
-      platform: string;
-      groupId: string;
-      slots: Record<string, string>;
-      checked: Record<string, boolean>;
-      authMode: string;
-      pwdMode: string;
-    } | null,
-    base: RegisterSnapshot,
-  ): RegisterSnapshot {
-    const mergedSlots: Record<SlotKind, string> = { ...base.slots };
-    const mergedChecked: Record<SlotKind, boolean> = { ...base.checked };
-    for (const kind of SLOT_KINDS) {
-      const slotValue = partial?.slots?.[kind];
-      if (typeof slotValue === "string") mergedSlots[kind] = slotValue;
-      const checkedValue = partial?.checked?.[kind];
-      if (typeof checkedValue === "boolean") mergedChecked[kind] = checkedValue;
-    }
-    return {
-      platform: partial?.platform || base.platform,
-      groupId: partial?.groupId ?? base.groupId,
-      slots: mergedSlots,
-      checked: mergedChecked,
-      authMode: (partial?.authMode as AuthMode) || base.authMode,
-      pwdMode: (partial?.pwdMode as PwdMode) || base.pwdMode,
-    };
-  }
-
-  function restoreSnapshot(snapshot: RegisterSnapshot) {
-    platform = snapshot.platform;
-    regGroup = snapshot.groupId;
-    slots = { ...snapshot.slots };
-    checked = { ...snapshot.checked };
-    authMode = snapshot.authMode;
-    pwdMode = snapshot.pwdMode;
-  }
-
-  function applyDiffs(diffs: ConsoleDiffItem[]) {
-    for (const diff of diffs) {
-      if (diff.slot_key === "platform") {
-        platform = diff.new_value;
-      } else if (diff.slot_key === "group" || diff.slot_key === "group_id") {
-        regGroup = diff.new_value;
-      } else if (SLOT_KINDS.includes(diff.slot_key as SlotKind)) {
-        slots[diff.slot_key as SlotKind] = diff.new_entity_id || diff.new_value;
-      }
-    }
-  }
-
-  function startDiffPulse(diffs: ConsoleDiffItem[]) {
-    const next: Record<string, DiffPulse> = {};
-    for (const diff of diffs) {
-      next[diff.slot_key] = { old_value: diff.old_value, new_value: diff.new_value };
-    }
-    pulseKeys = next;
-    if (pulseTimer) clearTimeout(pulseTimer);
-    pulseTimer = setTimeout(() => {
-      pulseKeys = {};
-      pulseTimer = null;
-    }, 1500);
-  }
-
-  function clearDiffPulse() {
-    if (pulseTimer) clearTimeout(pulseTimer);
-    pulseTimer = null;
-    pulseKeys = {};
-  }
-
-  $effect(() => {
-    const injection = vaultStore.consoleInjection;
-    if (injection.seq === lastInjectionSeq) return;
-    lastInjectionSeq = injection.seq;
-    if (injection.active) {
-      const live = captureSnapshot();
-      lastRestoreSnapshot = mergeSnapshot(injection.prevSnapshot, live);
-      applyDiffs(injection.diffs);
-      startDiffPulse(injection.diffs);
-      return;
-    }
-    if (lastRestoreSnapshot || injection.prevSnapshot) {
-      restoreSnapshot(mergeSnapshot(injection.prevSnapshot, lastRestoreSnapshot ?? captureSnapshot()));
-      lastRestoreSnapshot = null;
-      clearDiffPulse();
-      clearConsoleInjection();
-      lastInjectionSeq = 0;
-    }
-  });
-
-  // 槽位切换消抖 120ms：避免快速切换反复重建 RiskWorld / 刷 IPC
-  $effect(() => {
-    void slots.email; void slots.phone; void slots.proxy; void containerId;
-    void slots.id; void slots.card; void slots.addr;
-    void checked.email; void checked.phone; void checked.proxy;
-    void checked.id; void checked.card; void checked.addr;
-    void tempMarks.email; void tempMarks.phone; void tempMarks.proxy;
-    void tempMarks.id; void tempMarks.card; void tempMarks.addr;
-    void platform; void regGroup;
-    if (slotRiskTimer) clearTimeout(slotRiskTimer);
-    slotRiskTimer = setTimeout(() => {
-      void refreshRisk();
-    }, 120);
-    return () => {
-      if (slotRiskTimer) clearTimeout(slotRiskTimer);
-    };
-  });
-
-  // 邮箱槽位变更即刷新被动 OTP（零明文横幅，按 slots.email 过滤）
-  $effect(() => {
-    const mailId = slots.email;
-    if (!mailId) {
-      passiveOtp = null;
-      return;
-    }
-    void refreshPassiveOtp();
-  });
-
-  // ---- 密码生成（CSPRNG，本地内存，不写盘、不外连） ----
-  const PWD_LOWER = "abcdefghijkmnopqrstuvwxyz";
-  const PWD_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-  const PWD_DIGITS = "23456789";
-  const PWD_SYMBOLS = "!@#$%^&*()-_=+[]{}:,.?";
-  const PWD_ALL = PWD_LOWER + PWD_UPPER + PWD_DIGITS + PWD_SYMBOLS;
-  const PHRASE_WORDS = [
-    "amber", "anchor", "basalt", "birch", "cedar", "cobalt", "coral", "delta",
-    "ember", "falcon", "garnet", "harbor", "ivory", "juniper", "kestrel", "linen",
-    "maple", "nimbus", "onyx", "pepper", "quartz", "raven", "saffron", "topaz",
-    "umber", "velvet", "willow", "zephyr",
-  ];
-
-  function randInt(max: number): number {
-    if (max <= 1) return 0;
-    const buf = new Uint32Array(1);
-    const limit = Math.floor(0x100000000 / max) * max;
-    let value = 0;
-    do {
-      crypto.getRandomValues(buf);
-      value = buf[0];
-    } while (value >= limit);
-    return value % max;
-  }
-
-  function requireCsprng() {
-    if (typeof globalThis.crypto?.getRandomValues !== "function") {
-      throw new Error(appState.lang === "zh" ? "当前环境缺少 CSPRNG，拒绝生成弱密码" : "CSPRNG unavailable; refusing weak password");
-    }
-  }
-
-  function genRandomPassword(len = 20): string {
-    requireCsprng();
-    const size = Math.max(12, len);
-    const chars: string[] = [
-      PWD_LOWER.charAt(randInt(PWD_LOWER.length)),
-      PWD_UPPER.charAt(randInt(PWD_UPPER.length)),
-      PWD_DIGITS.charAt(randInt(PWD_DIGITS.length)),
-      PWD_SYMBOLS.charAt(randInt(PWD_SYMBOLS.length)),
-    ];
-    while (chars.length < size) chars.push(PWD_ALL.charAt(randInt(PWD_ALL.length)));
-    for (let i = chars.length - 1; i > 0; i -= 1) {
-      const j = randInt(i + 1);
-      const tmp = chars[i];
-      chars[i] = chars[j];
-      chars[j] = tmp;
-    }
-    return chars.join("");
-  }
-
-  function genPhrasePassword(): string {
-    requireCsprng();
-    const count = 4 + randInt(2);
-    const parts: string[] = [];
-    for (let i = 0; i < count; i += 1) {
-      parts.push(PHRASE_WORDS[randInt(PHRASE_WORDS.length)] ?? "amber");
-    }
-    return `${parts.join("-")}-${1000 + randInt(9000)}`;
-  }
-
-  function charClassCount(value: string): number {
-    let count = 0;
-    if (/[a-z]/.test(value)) count += 1;
-    if (/[A-Z]/.test(value)) count += 1;
-    if (/\d/.test(value)) count += 1;
-    if (/[^A-Za-z0-9]/.test(value)) count += 1;
-    return count;
-  }
-
-  const password = $derived(
-    pwdMode === "manual"
-      ? manualPassword
-      : pwdMode === "pattern"
-        ? patternPassword
-        : pwdMode === "phrase"
-          ? phrasePassword
-          : randomPassword,
-  );
-  const pwdLength = $derived(pwdMode === "pattern" && patternLength > 0 ? patternLength : password.length);
-  const pwdClasses = $derived(pwdMode === "pattern" && patternClasses > 0 ? patternClasses : charClassCount(password));
-  const collisionBlocked = $derived(authMode === "password" && collision?.collides === true && !collisionAcked);
-  const patternBlocked = $derived(authMode === "password" && pwdMode === "pattern" && !patternPassword);
-
-  function resetCollisionState() {
-    collisionSeq += 1;
-    collision = null;
-    collisionAcked = false;
-    collisionError = null;
-  }
-
-  async function checkCollisionNow(candidate: string) {
-    if (!candidate || authMode !== "password") return;
-    const seq = collisionSeq + 1;
-    collisionSeq = seq;
-    collisionError = null;
-    try {
-      const result = await checkPasswordCollision({ candidate_password: candidate });
-      if (seq !== collisionSeq || authMode !== "password") return;
-      collision = result;
-      collisionAcked = false;
-    } catch (raw) {
-      if (seq !== collisionSeq || authMode !== "password") return;
-      collisionError = errorReasons(raw).join(" · ");
-    }
-  }
-
-  async function loadPatterns() {
-    if (patternsLoading || patternsLoaded) return;
-    patternsLoading = true;
-    try {
-      await listPasswordPatterns();
-      patternsLoaded = true;
-    } catch (raw) {
-      patternsError = errorReasons(raw).join(" · ");
-      patternsLoaded = true;
-    } finally {
-      patternsLoading = false;
-    }
-  }
+  const emails = $derived(entities.filter((e) => e.entity_type === "email"));
+  const phones = $derived(entities.filter((e) => e.entity_type === "phone"));
+  const proxies = $derived(entities.filter((e) => e.entity_type === "proxy_node"));
+  const identities = $derived(entities.filter((e) => e.entity_type === "identity"));
+  const cards = $derived(entities.filter((e) => e.entity_type === "card"));
+  const addresses = $derived(entities.filter((e) => e.entity_type === "address"));
+  const oauthPool = $derived(entities.filter((e) => e.entity_type === "email" || e.entity_type === "platform_account"));
 
   function slotLabel(kind: SlotKind): string {
-    if (kind === "email") return t("slot_email");
-    if (kind === "phone") return t("slot_phone");
-    if (kind === "proxy") return t("slot_proxy");
-    if (kind === "id") return t("slot_entity");
-    if (kind === "card") return t("slot_card");
-    return t("slot_addr");
+    if (kind === "email") return zh ? "注册邮箱" : "Email";
+    if (kind === "phone") return zh ? "验证手机" : "Phone";
+    if (kind === "proxy") return zh ? "出口 IP" : "Egress IP";
+    if (kind === "id") return zh ? "主体身份" : "Identity";
+    if (kind === "card") return zh ? "支付银行卡" : "Card";
+    return zh ? "账单地址" : "Billing addr";
   }
 
-  function buildDefaultHabitPassword(site: string): string {
-    const clean = (site || "Vault").replace(/[^A-Za-z0-9]/g, "");
-    const tag = (clean.slice(0, 4) || "Site").replace(/^./, (c) => c.toUpperCase());
-    const year = new Date().getFullYear();
-    const buf = new Uint32Array(2);
-    crypto.getRandomValues(buf);
-    const digits = String(buf[0] % 10000).padStart(4, "0");
-    const syms = "!@#$%*";
-    const sym = syms[buf[1] % syms.length];
-    return `Anchor_${tag}#${year}${sym}${digits}`;
+  function displayOf(id: string): string {
+    if (!id) return "—";
+    const hit = entities.find((e) => e.id === id);
+    if (hit && hit.display_name) return hit.display_name;
+    return "—";
   }
 
-  let revealRegPassword = $state(false);
-  let ruleMissingSlots = $state<SlotKind[]>([]);
+  function riskOf(id: string): { score: number; banned: boolean } {
+    if (!id) return { score: 0, banned: false };
+    const hit = entities.find((e) => e.id === id);
+    if (!hit) return { score: 0, banned: false };
+    const banned = hit.status === "banned" || hit.status === "risk_hold";
+    return { score: hit.risk_weight_max ?? 0, banned };
+  }
 
-  function tempFieldError(kind: SlotKind): string | null {
-    if (!checked[kind] || !tempMarks[kind]) return null;
-    const val = (tempDrafts[kind]?.payload ?? "").trim();
-    const lbl = (tempDrafts[kind]?.label ?? "").trim();
-    if (!lbl && !val) return appState.lang === "zh" ? "请填写临时资产内容" : "Enter temp asset value";
-    if (!val) return null;
-    if (kind === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)) {
-      return appState.lang === "zh" ? "邮箱格式无效（需包含 @ 与域名）" : "Invalid email format";
-    }
-    if (kind === "phone" && !/^\+?[\d\s\-()]{6,20}$/.test(val)) {
-      return appState.lang === "zh" ? "手机号格式无效（仅支持数字及区号符号）" : "Invalid phone format";
-    }
-    if (kind === "proxy" && !/^([a-zA-Z0-9.-]+|\d{1,3}(\.\d{1,3}){3})(:\d{1,5})?$/.test(val.replace(/^(socks5h?|https?):\/\//i, ""))) {
-      return appState.lang === "zh" ? "代理 / IP 格式无效（例：198.51.100.1:1080）" : "Invalid proxy/IP format";
-    }
-    if (kind === "card") {
-      const digits = val.replace(/[\s-]/g, "");
-      if (!/^\d{13,19}$/.test(digits)) {
-        return appState.lang === "zh" ? "银行卡号需为 13–19 位数字" : "Card number must be 13-19 digits";
-      }
-    }
+  function riskBadge(id: string): { text: string; cls: string } | null {
+    const r = riskOf(id);
+    if (r.banned || r.score >= 3) return { text: `${zh ? "风险" : "Risk"} ${r.score}`, cls: "risk-err" };
+    if (r.score >= 1) return { text: `${zh ? "风险" : "Risk"} ${r.score}`, cls: "risk-warn" };
     return null;
-  }
-
-  const hasTempValidationError = $derived(
-    SLOT_KINDS.some((k) => Boolean(tempFieldError(k))),
-  );
-
-  function goSupplementSlot(kind: SlotKind): void {
-    const map: Record<SlotKind, "email" | "phone" | "proxy_node" | "identity" | "card" | "address"> = {
-      email: "email",
-      phone: "phone",
-      proxy: "proxy_node",
-      id: "identity",
-      card: "card",
-      addr: "address",
-    };
-    requestVaultCreate(map[kind]);
-  }
-
-  async function generatePattern(site = platform, patternId = selectedPatternId) {
-    if (authMode !== "password" || pwdMode !== "pattern") return;
-    const seq = patternSeq + 1;
-    patternSeq = seq;
-    patternLoading = true;
-    patternError = null;
-    patternPassword = "";
-    patternLength = 0;
-    patternClasses = 0;
-    patternRerolls = 0;
-    resetCollisionState();
-    const applyFallback = () => {
-      const fb = buildDefaultHabitPassword(site);
-      patternPassword = fb;
-      patternLength = fb.length;
-      patternClasses = 4;
-      patternRerolls = 0;
-      patternError = null;
-    };
-    try {
-      const result = await generatePatternPassword({
-        pattern_id: patternId || undefined,
-        site_name: site,
-        seal_to_cold: false,
-      });
-      if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
-      if (!result || !result.generated_password) {
-        applyFallback();
-        return;
-      }
-      const generated = result.generated_password;
-      patternPassword = generated;
-      patternLength = result.length;
-      patternClasses = result.char_classes;
-      patternRerolls = result.collision_rerolls;
-      void checkCollisionNow(generated);
-    } catch {
-      if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
-      applyFallback();
-    } finally {
-      if (seq === patternSeq) patternLoading = false;
-    }
-  }
-
-  function regenPassword() {
-    if (pwdMode === "pattern") {
-      void generatePattern();
-      return;
-    }
-    try {
-      resetCollisionState();
-      if (pwdMode === "random") {
-        randomPassword = genRandomPassword(20);
-        void checkCollisionNow(randomPassword);
-      } else if (pwdMode === "phrase") {
-        phrasePassword = genPhrasePassword();
-        void checkCollisionNow(phrasePassword);
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  function openPatternSettings() {
-    appState.settingsOpen = true;
-  }
-
-  $effect(() => {
-    if (authMode !== "password") return;
-    if (pwdMode === "random" && !randomPassword) regenPassword();
-    if (pwdMode === "phrase" && !phrasePassword) regenPassword();
-  });
-
-  // 习惯公式加载：挂载 / 进入 pattern 时补齐；Store 已有列表则不重复 IPC。
-  $effect(() => {
-    if (authMode === "password" && pwdMode === "pattern") void loadPatterns();
-  });
-
-  // Store 列表变化时自动选默认公式；仅当当前选择失效时写回，防环。
-  $effect(() => {
-    const list = patterns;
-    if (list.length === 0) {
-      if (selectedPatternId !== undefined) selectedPatternId = undefined;
-      return;
-    }
-    if (!selectedPatternId || !list.some((pattern) => pattern.id === selectedPatternId)) {
-      selectedPatternId = (list.find((pattern) => pattern.is_default) ?? list[0]).id;
-    }
-  });
-
-  // 初次进入 / 平台变更 / 公式切换：真实生成（seal_to_cold=false，绝不提前落冷块）。
-  $effect(() => {
-    void patterns;
-    if (authMode !== "password" || pwdMode !== "pattern" || !patternsLoaded) return;
-    const site = platform;
-    const patternId = selectedPatternId;
-    // 站点 / 公式切换后立即失效旧口令与在途结果，避免 220ms 消抖窗口内误用上一站点密码。
-    patternSeq += 1;
-    patternLoading = false;
-    patternPassword = "";
-    patternError = null;
-    patternRerolls = 0;
-    const timer = setTimeout(() => {
-      void generatePattern(site, patternId);
-    }, 220);
-    return () => clearTimeout(timer);
-  });
-
-  // 手动输入：300ms 消抖后碰撞校验；任一字符变化立即撤销旧确认。
-  $effect(() => {
-    if (authMode !== "password" || pwdMode !== "manual") return;
-    const candidate = manualPassword;
-    resetCollisionState();
-    if (!candidate) return;
-    const timer = setTimeout(() => {
-      void checkCollisionNow(candidate);
-    }, 300);
-    return () => clearTimeout(timer);
-  });
-
-  // 切换策略 / 认证方式：旧口令的碰撞结论立即作废。
-  $effect(() => {
-    void authMode;
-    void pwdMode;
-    resetCollisionState();
-  });
-
-  function pwdModeLabel(): string {
-    if (pwdMode === "pattern") return t("pwd_habit");
-    if (pwdMode === "phrase") return t("pwd_phrase");
-    if (pwdMode === "random") return t("pwd_rand");
-    return appState.lang === "zh" ? "手动输入" : "Manual";
-  }
-
-  // ---- 隐私遮蔽辅助 ----
-  function masked(v: string): string { return appState.mask ? "••••••" : v; }
-
-  // ---- 风险颜色 ----
-  function riskColor(risk: number): string {
-    if (risk <= 10) return "ok";
-    if (risk <= 20) return "warn";
-    return "err";
-  }
-  function riskTag(risk: number): string {
-    if (risk <= 10) return "tag-ok";
-    if (risk <= 20) return "tag-w";
-    return "tag-r";
-  }
-  function linkBadgeClass(linked: number, risk: number): string {
-    if (risk > 20) return "lin-badge err";
-    if (risk > 10) return "lin-badge warn";
-    return "lin-badge";
-  }
-  function scoreTier(score: number): RiskSeverityTier {
-    if (score <= 10) return "ok";
-    if (score <= 20) return "warn";
-    return "err";
-  }
-  function tierTag(tier: RiskSeverityTier): string {
-    if (tier === "ok") return "tag-ok";
-    if (tier === "warn") return "tag-w";
-    return "tag-r";
-  }
-  function candidateOf(id: string): PreflightCandidateScore | undefined {
-    if (!id) return undefined;
-    return preflight?.candidates?.find((candidate) => candidate.entity_id === id);
-  }
-  function slotRisk(kind: SlotKind): { score: number; tier: RiskSeverityTier; linked: number; conflict: boolean; reasons: string[] } {
-    const id = kind === "proxy" ? containerId : slots[kind];
-    const candidate = candidateOf(id);
-    if (candidate) {
-      return {
-        score: candidate.score,
-        tier: candidate.tier,
-        linked: candidate.linked_count,
-        conflict: candidate.cross_group_conflict,
-        reasons: candidate.reasons ?? [],
-      };
-    }
-    const score = riskOf(id);
-    return { score, tier: scoreTier(score), linked: linkedOf(id), conflict: false, reasons: [] };
-  }
-  function proxyNodeRisk(): { score: number; tier: RiskSeverityTier; linked: number; conflict: boolean; reasons: string[] } {
-    const candidate = candidateOf(slots.proxy);
-    if (candidate) {
-      return {
-        score: candidate.score,
-        tier: candidate.tier,
-        linked: candidate.linked_count,
-        conflict: candidate.cross_group_conflict,
-        reasons: candidate.reasons ?? [],
-      };
-    }
-    const score = riskOf(slots.proxy);
-    return { score, tier: scoreTier(score), linked: linkedOf(slots.proxy), conflict: false, reasons: [] };
-  }
-
-  // ---- 预设切换（写 checked；读侧由 isFullPreset / isBasicPreset 派生回显） ----
-  function applyPreset(full: boolean) {
-    if (full) {
-      checked = { email: true, phone: true, proxy: true, id: true, card: true, addr: true };
-    } else {
-      checked = { email: true, phone: true, proxy: true, id: false, card: false, addr: false };
-    }
-    source = "manual";
-  }
-
-  // ---- [手动 | 规则 | 助手] 三源切换：切到规则自动跑 preflight 并按槽位选最低风险候选，缺项诚实提示并给 [去补录] ----
-  async function applySource(next: "manual" | "rule" | "ai") {
-    source = next;
-    ruleMissingSlots = [];
-    if (next === "manual") return;
-    await refreshRisk();
-    if (next === "rule") {
-      const cands = vaultStore.preflight?.candidates ?? [];
-      const pickBest = (pool: EntitySummary[], current: string): string => {
-        let best: { id: string; score: number } | null = null;
-        for (const item of pool) {
-          const c = cands.find((x) => x.entity_id === item.id);
-          const s = c ? c.score : riskOf(item.id);
-          if (!best || s < best.score) best = { id: item.id, score: s };
-        }
-        return best && best.id !== current ? best.id : current;
-      };
-      const missing: SlotKind[] = [];
-      let matchedCount = 0;
-      for (const kind of SLOT_KINDS) {
-        if (!checked[kind] || tempMarks[kind]) continue;
-        if (kind === "proxy") {
-          if (proxies.length === 0 && containers.length === 0) {
-            missing.push("proxy");
-            continue;
-          }
-          containerId = pickBest(containers, containerId);
-          slots.proxy = pickBest(proxies, slots.proxy);
-          matchedCount += 1;
-          continue;
-        }
-        const pool = slotList(kind);
-        if (pool.length === 0) {
-          missing.push(kind);
-          continue;
-        }
-        slots[kind] = pickBest(pool, slots[kind]);
-        matchedCount += 1;
-      }
-      ruleMissingSlots = missing;
-      if (missing.length > 0) {
-        const names = missing.map((k) => slotLabel(k)).join("、");
-        showToast(
-          appState.lang === "zh"
-            ? `缺少可用底座：${names}`
-            : `Missing base assets: ${names}`,
-        );
-      } else if (matchedCount > 0) {
-        showToast(appState.lang === "zh" ? "已按规则匹配各槽最低风险资产" : "Lowest-risk candidates matched");
-      }
-    } else {
-      appState.consoleOpen = true;
-      appState.consoleTab = "cmd";
-      showToast(appState.lang === "zh" ? "已在底部指令台开启注册助手" : "Opened assistant in console");
-    }
   }
 
   function slotList(kind: SlotKind): EntitySummary[] {
@@ -1081,1137 +157,1341 @@
     return addresses;
   }
 
-  function slotSummary(kind: SlotKind): string {
-    if (!checked[kind]) return appState.lang === "zh" ? "未勾选" : "unchecked";
-    if (tempMarks[kind]) {
-      const draft = tempDrafts[kind];
-      return `[${appState.lang === "zh" ? "临时" : "temp"}] ${masked(draft.label || draft.temp_id || "—")}`;
+  function filteredSlotList(kind: SlotKind): EntitySummary[] {
+    const q = popQuery.trim().toLowerCase();
+    const list = slotList(kind);
+    if (!q) return list;
+    return list.filter((e) => (e.display_name ?? "").toLowerCase().includes(q) || e.id.toLowerCase().includes(q));
+  }
+
+  function maskedText(v: string): string {
+    if (!v) return "—";
+    return appState.mask ? "••••••••••••" : v;
+  }
+
+  function tempPayload(kind: SlotKind): string {
+    if (kind === "email") return tempEmail.trim();
+    if (kind === "phone") return `${tempPhoneCc.trim()} ${tempPhoneNum.trim()}`.trim();
+    if (kind === "proxy") return tempProxyEnd.trim() || tempProxyLabel.trim();
+    if (kind === "id") return `${tempFirst.trim()} ${tempLast.trim()}`.trim();
+    if (kind === "card") return tempCardNum.trim();
+    return `${tempAddrLine1.trim()} ${tempAddrCity.trim()} ${tempAddrZip.trim()}`.trim();
+  }
+
+  function tempError(kind: SlotKind): string | null {
+    if (!checked[kind] || !tempOn[kind]) return null;
+    const payload = tempPayload(kind);
+    if (!payload) return zh ? "请填写临时资产内容" : "Enter temp asset value";
+    if (kind === "phone") {
+      const d = digitsOnly(`${tempPhoneCc}${tempPhoneNum}`);
+      if (d.length < 4 || d.length > 20) return zh ? "手机号格式无效（需 4–20 位数字）" : "Invalid phone (4-20 digits)";
+      return null;
+    }
+    if (kind === "id") {
+      if (!tempFirst.trim() && !tempLast.trim()) return zh ? "请填写英文名（First / Last 至少一项）" : "Enter First or Last name";
+      return null;
+    }
+    if (kind === "card") {
+      const d = digitsOnly(tempCardNum);
+      if (d.length < 13 || d.length > 19) return zh ? "银行卡号需为 13–19 位数字" : "Card number must be 13-19 digits";
+      if (tempCardExp.trim()) {
+        const m = tempCardExp.trim().match(/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/);
+        if (!m) return zh ? "有效期格式无效（例：08/28）" : "Invalid expiry (e.g. 08/28)";
+      }
+      return null;
+    }
+    if (kind === "addr") {
+      if (!tempAddrLine1.trim() || !tempAddrCity.trim() || !tempAddrZip.trim())
+        return zh ? "街道 / 城市 / 邮编均需填写" : "Line1, city and ZIP are required";
+      return null;
     }
     if (kind === "proxy") {
-      const c = containerId ? labelOf(containerId) : "—";
-      const p = slots.proxy ? labelOf(slots.proxy) : "—";
-      return `${masked(c)} + ${masked(p)}`;
+      if (tempProxyEnd.trim()) return tempSlotError(kind, tempProxyEnd.trim(), appState.lang);
+      return null;
     }
-    return masked(labelOf(slots[kind]));
+    return tempSlotError(kind, payload, appState.lang);
   }
 
-  // ---- [临时] 真实草稿 TempAsset ----
-  function ensureTempDraft(kind: SlotKind): TempDraft {
-    const draft = tempDrafts[kind];
-    if (!draft.temp_id) {
-      draft.temp_id = `tmp_${kind}_${Date.now()}_${++tempSeq}`;
-      draft.created_at = Date.now();
-    }
-    return draft;
+  const hasTempError = $derived(SLOT_KINDS.some((k) => tempError(k) !== null));
+
+  function detailOf(id: string): EntityDetail | undefined {
+    if (!id) return undefined;
+    return untrack(() => hydrated[id]);
   }
 
-  function toggleTemp(kind: SlotKind) {
-    tempMarks[kind] = !tempMarks[kind];
+  function phoneDigits(): string {
+    if (!checked.phone) return "";
+    if (tempOn.phone) return digitsOnly(`${tempPhoneCc}${tempPhoneNum}`);
+    const d = detailOf(slots.phone);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    const raw = String(attrs?.number_digits ?? attrs?.number_formatted ?? "");
+    if (raw) return digitsOnly(raw);
+    return digitsOnly(displayOf(slots.phone));
+  }
+
+  function identityFirst(): string {
+    if (!checked.id) return "";
+    if (tempOn.id) return tempFirst.trim();
+    const d = detailOf(slots.id);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    return String(attrs?.first_name ?? "");
+  }
+
+  function identityLast(): string {
+    if (!checked.id) return "";
+    if (tempOn.id) return tempLast.trim();
+    const d = detailOf(slots.id);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    return String(attrs?.last_name ?? "");
+  }
+
+  function identityDob(): string {
+    if (!checked.id) return "";
+    const d = detailOf(slots.id);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    return String(attrs?.date_of_birth ?? "");
+  }
+
+  function cardLast4(): string {
+    if (!checked.card) return "";
+    if (tempOn.card) return digitsOnly(tempCardNum).slice(-4);
+    const d = detailOf(slots.card);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    const last4 = String(attrs?.last4 ?? "");
+    if (last4) return last4;
+    return digitsOnly(displayOf(slots.card)).slice(-4);
+  }
+
+  function cardExpiry(): string {
+    if (!checked.card) return "";
+    if (tempOn.card) return tempCardExp.trim();
+    const d = detailOf(slots.card);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    const mm = attrs?.expiry_month as number | undefined;
+    const yy = attrs?.expiry_year as number | undefined;
+    if (typeof mm === "number" && typeof yy === "number") {
+      const ys = String(yy).slice(-2);
+      return `${String(mm).padStart(2, "0")}/${ys}`;
+    }
+    return "";
+  }
+
+  function addrField(key: "line1" | "city" | "postal_code"): string {
+    if (!checked.addr) return "";
+    if (tempOn.addr) {
+      if (key === "line1") return tempAddrLine1.trim();
+      if (key === "city") return tempAddrCity.trim();
+      return tempAddrZip.trim();
+    }
+    const activeId = billMode === "card" && slots.card && !tempOn.card ? linkedBillAddr() : slots.addr;
+    const d = activeId ? detailOf(activeId) : undefined;
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    return String(attrs?.[key] ?? "");
+  }
+
+  function linkedBillAddr(): string {
+    const d = detailOf(slots.card);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    const v = String(attrs?.billing_address_id ?? "");
+    return v || slots.addr;
+  }
+
+  function proxyLabel(): string {
+    if (!checked.proxy) return "";
+    if (tempOn.proxy) return (tempProxyLabel.trim() || tempProxyEnd.trim() || "—");
+    return displayOf(slots.proxy);
+  }
+
+  async function copyPlain(text: string, label: string): Promise<void> {
+    const body = (text ?? "").trim();
+    if (!body || body === "—") {
+      showToast(zh ? `${label}为空，无法复制` : `${label} is empty`);
+      return;
+    }
+    try {
+      if (hasTauriRuntime()) {
+        await privateCopy({ text: body, kind: "copy", context: "registration" }, label);
+      } else if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(body);
+      }
+      showToast(`${label}${zh ? "已复制" : " copied"}`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function copyEntityField(entityId: string, field: string, label: string, fallback: string): Promise<void> {
+    if (hasTauriRuntime() && entityId) {
+      try {
+        await privateCopy({ target_entity_id: entityId, target_field: field, kind: "copy", context: "registration" }, label);
+        showToast(`${label}${zh ? "已复制" : " copied"}`);
+        return;
+      } catch {
+        /* fall through to plaintext fallback */
+      }
+    }
+    await copyPlain(fallback, label);
+  }
+
+  function startEdit(field: string, current: string): void {
+    editingField = field;
+    editValue = current === "—" ? "" : current;
+  }
+
+  function cancelEdit(): void {
+    editingField = null;
+    editValue = "";
+  }
+
+  function commitEdit(): void {
+    const f = editingField;
+    const v = editValue.trim();
+    if (!f) return;
+    if (f === "archive") archiveName = v || archiveName;
+    else if (f === "loginUrl") loginUrl = v;
+    else if (f === "handle") handle = v;
+    else if (f === "receiptTotp") receiptTotp = v;
+    else if (f === "receiptAccount") receiptAccount = v;
+    else if (f === "receiptNotes") receiptNotes = v;
+    editingField = null;
+    editValue = "";
+  }
+
+  function pickSlot(kind: SlotKind, id: string): void {
+    slots[kind] = id;
+    tempOn[kind] = false;
     source = "manual";
-    if (tempMarks[kind]) ensureTempDraft(kind);
+    openPop = null;
+    popQuery = "";
   }
 
-  function tempPayloadHint(kind: SlotKind): string {
-    const zh = appState.lang === "zh";
-    if (kind === "email") return zh ? "值（含 @，如 alias@mail.com）" : "Value (e.g. alias@mail.com)";
-    if (kind === "phone") return zh ? "号码（4–20 位数字）" : "Number (4–20 digits)";
-    if (kind === "proxy") return zh ? "容器标识" : "Container handle";
-    if (kind === "id") return zh ? "身份名" : "Identity name";
-    if (kind === "card") return zh ? "卡尾号（严格 4 位数字）" : "Card last 4 (4 digits)";
-    return zh ? "地址（国家 城市 街道 邮编）" : "Address (country city street postal)";
-  }
-
-  function buildTempAssets(): { assets: TempAsset[]; error: string | null } {
-    const assets: TempAsset[] = [];
-    for (const kind of SLOT_KINDS) {
-      if (!checked[kind] || !tempMarks[kind]) continue;
-      const draft = ensureTempDraft(kind);
-      const label = draft.label.trim();
-      const payload = draft.payload.trim();
-      if (!label || !payload) {
-        const zh = appState.lang === "zh";
-        return {
-          assets: [],
-          error: zh ? `[临时] ${kind} 需填写标签与值` : `[temp] ${kind} needs label and value`,
-        };
-      }
-      if (kind === "card" && !/^\d{4}$/.test(payload)) {
-        const zh = appState.lang === "zh";
-        return {
-          assets: [],
-          error: zh
-            ? `[临时] card 仅允许卡尾号（严格 4 位数字），已拦截完整卡号或非 4 位输入`
-            : `[temp] card only allows last 4 (exactly 4 digits), full card number blocked`,
-        };
-      }
-      assets.push({
-        temp_id: draft.temp_id,
-        asset_type: SLOT_ASSET_TYPE[kind],
-        label,
-        payload_masked: payload,
-        created_at: draft.created_at || Date.now(),
-      });
+  function applyPresetPick(name: string): void {
+    platform = name;
+    const hit = matchPreset(name);
+    if (hit) {
+      if (!platformTouchedLogin) loginUrl = hit.loginUrl;
+      if (!platformTouchedName) archiveName = suggestedArchiveName(name, appState.lang);
+      if (!password || password.startsWith("Anchor_")) password = generateHabitPassword(name);
     }
-    return { assets, error: null };
   }
 
-  function currentSource(): "manual" | "rule" | "assistant" {
-    return source === "manual" ? "manual" : source === "rule" ? "rule" : "assistant";
+  function applyBasic(): void {
+    formPreset = "basic";
+    checked = { email: true, phone: true, proxy: true, id: false, card: false, addr: false };
+  }
+
+  function applyFull(): void {
+    formPreset = "full";
+    checked = { email: true, phone: true, proxy: true, id: true, card: true, addr: true };
+  }
+
+  function applyRule(): void {
+    source = "rule";
+    const missing: SlotKind[] = [];
+    const next = { ...slots };
+    for (const k of SLOT_KINDS) {
+      if (!checked[k] || tempOn[k]) continue;
+      const list = slotList(k);
+      if (list.length === 0) {
+        missing.push(k);
+        continue;
+      }
+      let best = list[0];
+      for (const c of list) {
+        if ((c.risk_weight_max ?? 99) < (best.risk_weight_max ?? 99)) best = c;
+      }
+      next[k] = best.id;
+    }
+    slots = next;
+    ruleMissing = missing;
+    if (missing.length > 0) {
+      showToast(zh ? `规则匹配缺少底座：${missing.map((k) => slotLabel(k)).join("、")}` : `Missing base assets: ${missing.join(", ")}`);
+    } else {
+      showToast(zh ? "已按规则选出最低风险候选" : "Lowest-risk candidates selected");
+    }
+  }
+
+  function applyAssistant(): void {
+    source = "assistant";
+    const missing: SlotKind[] = [];
+    const next = { ...slots };
+    for (const k of SLOT_KINDS) {
+      if (!checked[k] || tempOn[k]) continue;
+      const list = slotList(k);
+      if (list.length === 0) {
+        missing.push(k);
+        continue;
+      }
+      let best = list[0];
+      for (const c of list) {
+        if ((c.updated_at ?? 0) > (best.updated_at ?? 0)) best = c;
+      }
+      next[k] = best.id;
+    }
+    slots = next;
+    ruleMissing = missing;
+    if (missing.length > 0) {
+      showToast(zh ? `助手匹配缺少底座：${missing.map((k) => slotLabel(k)).join("、")}` : `Assistant missing: ${missing.join(", ")}`);
+    } else {
+      showToast(zh ? "助手已按最近更新选出候选" : "Assistant candidates selected");
+    }
+  }
+
+  function goSupplement(kind: SlotKind): void {
+    if (kind === "email") requestVaultCreate("email");
+    else if (kind === "phone") requestVaultCreate("phone");
+    else if (kind === "proxy") requestVaultCreate("proxy_node");
+    else if (kind === "id") requestVaultCreate("identity");
+    else if (kind === "card") requestVaultCreate("card");
+    else requestVaultCreate("address");
   }
 
   function buildChecklist(): Checklist {
-    const slot = (kind: SlotKind): ChecklistSlot => {
-      const isTemp = checked[kind] && tempMarks[kind];
-      if (kind === "proxy") {
-        return {
-          checked: checked[kind],
-          asset_id: checked[kind] && !isTemp && containerId ? containerId : undefined,
-          is_temporary: isTemp,
-        };
-      }
-      return {
-        checked: checked[kind],
-        asset_id: checked[kind] && !isTemp && slots[kind] ? slots[kind] : undefined,
-        is_temporary: isTemp,
-        source: kind === "email" ? currentSource() : undefined,
-      };
-    };
+    const one = (kind: SlotKind, asset: string) => ({
+      checked: checked[kind],
+      asset_id: tempOn[kind] ? undefined : slots[kind] || undefined,
+      is_temporary: tempOn[kind] ? true : undefined,
+      source,
+    });
     return {
-      email: slot("email"),
-      phone: slot("phone"),
-      ip_container: slot("proxy"),
-      identity: slot("id"),
-      card: slot("card"),
-      billing_address: slot("addr"),
+      email: one("email", SLOT_ASSET.email),
+      phone: one("phone", SLOT_ASSET.phone),
+      ip_container: one("proxy", SLOT_ASSET.proxy),
+      identity: one("id", SLOT_ASSET.id),
+      card: one("card", SLOT_ASSET.card),
+      billing_address: one("addr", SLOT_ASSET.addr),
     };
   }
 
-  function errorReasons(raw: unknown): string[] {
-    if (raw && typeof raw === "object") {
-      const err = raw as { code?: unknown; message?: unknown; detail?: unknown };
-      const code = typeof err.code === "string" ? err.code : "";
-      const message = typeof err.message === "string" ? err.message : "";
-      const detail = typeof err.detail === "string" ? err.detail : "";
-      const lines: string[] = [];
-      if (message) lines.push(code ? `[${code}] ${message}` : message);
-      else if (code) lines.push(`[${code}]`);
-      if (detail.trim()) lines.push(detail);
-      if (lines.length) return lines;
+  function buildTempAssets(): Array<{ temp_id: string; asset_type: string; label: string; payload_masked?: string; created_at: number }> {
+    seqCounter += 1;
+    const now = Date.now();
+    const out: Array<{ temp_id: string; asset_type: string; label: string; payload_masked?: string; created_at: number }> = [];
+    for (const k of SLOT_KINDS) {
+      if (!checked[k] || !tempOn[k]) continue;
+      const err = tempError(k);
+      if (err) throw new Error(err);
+      const payload = tempPayload(k);
+      if (!payload) throw new Error(zh ? "请填写临时资产内容" : "Enter temp asset value");
+      const label = `${zh ? "临时" : "Temp"}${slotLabel(k)}`;
+      out.push({
+        temp_id: `draft-${k}-${now}-${seqCounter}`,
+        asset_type: SLOT_ASSET[k],
+        label,
+        payload_masked: payload.slice(0, 120),
+        created_at: now,
+      });
     }
-    if (raw instanceof Error) return [raw.message];
-    return [String(raw)];
+    return out;
   }
 
-  async function sealPasswordField(): Promise<DraftField | null> {
+  async function sealPasswordField(): Promise<{ key: string; value_masked?: string; value_ref?: unknown; source: SourceTag } | null> {
     if (authMode !== "password") return null;
-    if (collision?.collides && !collisionAcked) {
-      throw new Error(
-        appState.lang === "zh"
-          ? "密码碰撞未处理：请重新生成或显式确认风险后再密封"
-          : "Unresolved password collision: regenerate or explicitly acknowledge before sealing",
-      );
-    }
-    const plaintext = password;
-    if (!plaintext) {
-      if (pwdMode === "pattern") {
-        throw new Error(
-          appState.lang === "zh"
-            ? "习惯公式尚未生成可用口令，请修正公式或改用其他策略"
-            : "Pattern has not produced a usable password; fix the pattern or switch strategy",
-        );
-      }
-      return null;
-    }
-    const pwRef = await sealSecret({ kind: "password", plaintext, hint: `${platform} login` });
-    return { key: "password", value_masked: "••••••", value_ref: pwRef, source: currentSource() };
+    const text = password.trim();
+    if (!text) return null;
+    const ref = await sealSecret({ kind: "password", plaintext: text, hint: `${platform} login` });
+    return { key: "password", value_masked: "••••••", value_ref: ref, source };
   }
 
   async function persistDraft(): Promise<RegistrationDraft> {
-    const temp = buildTempAssets();
-    if (temp.error) throw new Error(temp.error);
-    const fields: DraftField[] = [];
-    const pwField = await sealPasswordField();
-    if (pwField) fields.push(pwField);
+    const tempAssets = buildTempAssets();
+    const pw = await sealPasswordField();
+    const fields = pw ? [{ key: pw.key, value_masked: pw.value_masked, value_ref: pw.value_ref as never, source: pw.source }] : [];
     return saveRegistrationDraft({
-      title: platform,
-      target_platform_name: platform,
+      title: archiveName.trim() || platform.trim() || (zh ? "未命名注册" : "Untitled"),
+      target_platform_name: platform.trim(),
       checklist: buildChecklist(),
-      form_mode: isFullPreset ? "full" : "basic",
+      form_mode: formPreset === "full" ? "full" : "basic",
       fields,
-      temp_assets: temp.assets,
+      temp_assets: tempAssets as never,
     });
   }
 
-  async function saveDraft(): Promise<RegistrationDraft | null> {
+  async function loadDrafts(): Promise<void> {
     if (!hasTauriRuntime()) {
-      showToast(appState.lang === "zh" ? "预览模式·草稿不持久化" : "Preview · draft not persisted");
-      return null;
+      drafts = [];
+      return;
     }
     try {
-      const draft = await persistDraft();
-      showToast(appState.lang === "zh" ? "草稿已保存" : "Draft saved");
-      return draft;
-    } catch (raw) {
-      showToast(errorReasons(raw).join(" · "));
-      return null;
+      const page = await listRegistrationDrafts({});
+      drafts = (page.items ?? []).filter((d) => d.status === "draft" || d.status === "ready").slice(0, 20);
+    } catch {
+      drafts = [];
     }
   }
 
-  // ---- 3 秒确认倒计时：真实每秒递减，关闭 / 完成 / 卸载必须清零，防重复开启堆叠 ----
-  function clearConfirmTimer() {
+  function continueDraft(d: RegistrationDraft): void {
+    platform = d.target_platform_name || platform;
+    archiveName = d.title || archiveName;
+    const c = d.checklist;
+    if (c) {
+      checked = {
+        email: Boolean(c.email?.checked),
+        phone: Boolean(c.phone?.checked),
+        proxy: Boolean(c.ip_container?.checked),
+        id: Boolean(c.identity?.checked),
+        card: Boolean(c.card?.checked),
+        addr: Boolean(c.billing_address?.checked),
+      };
+      slots = {
+        email: c.email?.is_temporary ? "" : (c.email?.asset_id ?? ""),
+        phone: c.phone?.is_temporary ? "" : (c.phone?.asset_id ?? ""),
+        proxy: c.ip_container?.is_temporary ? "" : (c.ip_container?.asset_id ?? ""),
+        id: c.identity?.is_temporary ? "" : (c.identity?.asset_id ?? ""),
+        card: c.card?.is_temporary ? "" : (c.card?.asset_id ?? ""),
+        addr: c.billing_address?.is_temporary ? "" : (c.billing_address?.asset_id ?? ""),
+      };
+      tempOn = {
+        email: Boolean(c.email?.is_temporary),
+        phone: Boolean(c.phone?.is_temporary),
+        proxy: Boolean(c.ip_container?.is_temporary),
+        id: Boolean(c.identity?.is_temporary),
+        card: Boolean(c.card?.is_temporary),
+        addr: Boolean(c.billing_address?.is_temporary),
+      };
+    }
+    formPreset = d.form_mode === "basic" ? "basic" : "full";
+    showDrafts = false;
+    showToast(zh ? `已载入草稿：${d.title}` : `Draft loaded: ${d.title}`);
+  }
+
+  async function discardDraft(d: RegistrationDraft): Promise<void> {
+    if (!hasTauriRuntime()) {
+      drafts = drafts.filter((x) => x.id !== d.id);
+      return;
+    }
+    try {
+      await saveRegistrationDraft({
+        id: d.id,
+        title: d.title,
+        target_platform_name: d.target_platform_name,
+        checklist: d.checklist,
+        form_mode: d.form_mode,
+        status: "discarded",
+      });
+      await loadDrafts();
+      showToast(zh ? "草稿已丢弃" : "Draft discarded");
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function authLabel(): string {
+    if (authMode === "google") return "Google";
+    if (authMode === "github") return "GitHub";
+    if (authMode === "passkey") return "Passkey";
+    return zh ? "账密" : "Password";
+  }
+
+  function clearConfirmTimer(): void {
     if (confirmTimer !== null) {
       clearInterval(confirmTimer);
       confirmTimer = null;
     }
   }
-  function stopConfirmCountdown() {
-    clearConfirmTimer();
-    confirmCountdown = 0;
-  }
-  function openConfirm() {
-    if (showConfirm || collisionBlocked || patternBlocked) return;
-    clearConfirmTimer();
+
+  function openConfirm(): void {
+    if (showConfirm || committing || hasTempError) return;
+    if (!platform.trim()) {
+      showToast(zh ? "请先填写目标平台" : "Enter target platform first");
+      return;
+    }
+    commitError = null;
     showConfirm = true;
-    confirmCountdown = 3;
+    confirmCount = 3;
+    clearConfirmTimer();
     confirmTimer = setInterval(() => {
-      if (confirmCountdown <= 1) {
-        confirmCountdown = 0;
+      if (confirmCount <= 1) {
+        confirmCount = 0;
         clearConfirmTimer();
         return;
       }
-      confirmCountdown -= 1;
+      confirmCount -= 1;
     }, 1000);
   }
-  function closeConfirm() {
-    showConfirm = false;
-    stopConfirmCountdown();
-  }
-  onDestroy(stopConfirmCountdown);
 
-  // ---- 确认入库（密码先经 sealSecret 封入冷块，仅掩码 + SecretRef 落草稿） ----
-  async function commitReg() {
+  function closeConfirm(): void {
+    showConfirm = false;
+    confirmCount = 0;
+    clearConfirmTimer();
+  }
+
+  async function commitReg(): Promise<void> {
     if (committing) return;
     committing = true;
     commitError = null;
     try {
       if (!hasTauriRuntime()) {
-        showToast(appState.lang === "zh" ? "预览模式·不持久化" : "Preview · not persisted");
+        showToast(zh ? "预览模式·不持久化" : "Preview mode: not persisted");
         return;
       }
+      const tempErr = SLOT_KINDS.map((k) => tempError(k)).find((e) => e !== null);
+      if (tempErr) throw new Error(tempErr);
       const draft = await persistDraft();
-      const savedIds = new Set((draft.temp_assets ?? []).map((asset) => asset.temp_id));
-      const tempIds = SLOT_KINDS
-        .filter((kind) => checked[kind] && tempMarks[kind])
-        .map((kind) => tempDrafts[kind].temp_id)
-        .filter((id): id is string => Boolean(id));
-      const missing = tempIds.filter((id) => !savedIds.has(id));
-      if (missing.length > 0) {
-        throw new Error(
-          appState.lang === "zh"
-            ? `临时资产未随草稿保存：${missing.join(", ")}`
-            : `Temp assets not persisted: ${missing.join(", ")}`,
-        );
-      }
+      const savedIds = new Set((draft.temp_assets ?? []).map((a) => a.temp_id));
+      const promoteIds = buildTempAssets()
+        .map((a) => a.temp_id)
+        .filter((id) => savedIds.has(id));
       const res = await commitRegistration({
         draft_id: draft.id,
-        promote_temp_asset_ids: tempIds,
-        archive_remaining_temp_assets: archiveTemp,
-        group_id: regGroup || undefined,
+        promote_temp_asset_ids: promoteIds.length > 0 ? promoteIds : undefined,
+        archive_remaining_temp_assets: true,
+        group_id: groupId || undefined,
         note: `${source} / ${authMode} / ${pwdMode}`,
       });
-      committedEntityId = res.platform_entity?.id ?? null;
-      if (committedEntityId && checked.proxy && !tempMarks.proxy && slots.proxy) {
+      const platformEntity = res.platform_entity;
+      if (!platformEntity?.id) throw new Error(zh ? "后端未返回平台实体" : "Backend returned no platform entity");
+
+      let totpRef: unknown = undefined;
+      if (receiptTotp.trim()) {
+        totpRef = await sealSecret({ kind: "totp_secret", plaintext: receiptTotp.trim(), hint: `${platform} totp` });
+      }
+      let pwRef: unknown = undefined;
+      if (authMode === "password" && password.trim()) {
         try {
-          await upsertEdge({
-            from_entity_id: committedEntityId,
-            to_entity_id: slots.proxy,
-            relation: "uses",
-            group_id: regGroup || undefined,
-          });
+          pwRef = await sealSecret({ kind: "password", plaintext: password.trim(), hint: `${platform} login` });
         } catch {
-          /* 代理使用边持久化失败不阻塞入库主流程 */
+          pwRef = undefined;
         }
       }
-      showToast(`${platform} → ${appState.lang === "zh" ? "已入库" : "Committed"}`);
-      await listEntities({}).catch(() => {});
-      await refreshOverview().catch(() => {});
-      await refreshGraphProjection().catch(() => {});
+      const noteParts: string[] = [];
+      if (receiptAccount.trim()) noteParts.push(`Account ID: ${receiptAccount.trim()}`);
+      if (receiptNotes.trim()) noteParts.push(receiptNotes.trim());
+      const prev = (platformEntity.attributes ?? {}) as unknown as Record<string, unknown>;
+      const loginMethod = authMode === "google" ? "google" : authMode === "github" ? "github" : authMode === "passkey" ? "passkey" : "password";
+      const mergedAttributes = {
+        ...(prev as object),
+        kind: "platform_account",
+        platform_name: platform.trim(),
+        login_url: loginUrl.trim() || undefined,
+        login_method: loginMethod,
+        handle: handle.trim() || undefined,
+        primary_email_id: checked.email && !tempOn.email && slots.email ? slots.email : undefined,
+        password_ref: (pwRef as never) ?? (prev.password_ref as never) ?? undefined,
+        totp_secret_ref: (totpRef as never) ?? (prev.totp_secret_ref as never) ?? undefined,
+        notes: noteParts.length > 0 ? noteParts.join(" ｜ ") : (prev.notes as string | undefined),
+      };
+      await upsertEntity({
+        id: platformEntity.id,
+        display_name: archiveName.trim() || platform.trim(),
+        group_ids: groupId ? [groupId] : (platformEntity.group_ids as string[] | undefined),
+        attributes: mergedAttributes as never,
+        note: `register: ${platform.trim()} / ${authLabel()}`,
+      });
+      if ((authMode === "google" || authMode === "github") && oauthAccountId) {
+        try {
+          await upsertEdge({
+            from_entity_id: platformEntity.id,
+            to_entity_id: oauthAccountId,
+            relation: "bound_to",
+            group_id: groupId || undefined,
+          });
+        } catch {
+          /* oauth 关联边失败不阻塞主流程 */
+        }
+      }
+      if (checked.proxy && !tempOn.proxy && slots.proxy) {
+        try {
+          await upsertEdge({
+            from_entity_id: platformEntity.id,
+            to_entity_id: slots.proxy,
+            relation: "uses",
+            group_id: groupId || undefined,
+          });
+        } catch {
+          /* 代理使用边失败不阻塞主流程 */
+        }
+      }
+      committedId = platformEntity.id;
+      showToast(`${platform.trim()}${zh ? "已入库，资产库可见完整字段" : " committed"}`);
+      await listEntities({}).catch(() => undefined);
+      await refreshOverview().catch(() => undefined);
+      await refreshGraphProjection().catch(() => undefined);
     } catch (raw) {
-      commitError = errorReasons(raw);
-      showToast(`${appState.lang === "zh" ? "入库失败" : "Commit failed"} · ${commitError.join(" · ")}`);
+      const msg = raw instanceof Error ? raw.message : String(raw);
+      commitError = [msg];
+      showToast(`${zh ? "入库失败" : "Commit failed"} · ${msg}`);
     } finally {
       committing = false;
       closeConfirm();
     }
   }
 
-  const tier = $derived(preflight?.overall_tier ?? null);
-  const tierScore = $derived(preflight?.overall_score ?? null);
+  async function refreshOtp(): Promise<void> {
+    if (!hasTauriRuntime() || !slots.email || tempOn.email) {
+      otp = null;
+      return;
+    }
+    try {
+      otp = await getActiveMailOtp(slots.email);
+    } catch {
+      otp = null;
+    }
+  }
+
+  function otpValid(): boolean {
+    if (!otp || !slots.email || tempOn.email) return false;
+    if (otp.mailbox_entity_id !== slots.email) return false;
+    return otp.expires_at > Date.now();
+  }
+
+  onMount(() => {
+    listGroups().catch(() => undefined);
+    listEntities({}).catch(() => undefined);
+    loadDrafts().catch(() => undefined);
+    otpTimer = setInterval(() => {
+      void refreshOtp();
+    }, 5000);
+    void refreshOtp();
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        if (showConfirm) closeConfirm();
+        else if (openPop) openPop = null;
+        else if (showDrafts) showDrafts = false;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (otpTimer !== null) clearInterval(otpTimer);
+      clearConfirmTimer();
+    };
+  });
+
+  onDestroy(() => {
+    clearConfirmTimer();
+    if (otpTimer !== null) clearInterval(otpTimer);
+  });
+
+  $effect(() => {
+    const h = navigationStore.registerHandoff;
+    const seq = h?.seq ?? 0;
+    if (!h || seq === 0 || seq === untrack(() => lastHandoffSeq)) return;
+    untrack(() => {
+      lastHandoffSeq = seq;
+    });
+    const np = (h.targetPlatformName ?? h.host ?? h.account ?? "").trim();
+    if (np) {
+      platform = np.slice(0, 80);
+      const hit = matchPreset(np);
+      if (hit) {
+        loginUrl = h.loginUrl ?? hit.loginUrl;
+        archiveName = suggestedArchiveName(np, appState.lang);
+      } else if (h.loginUrl) {
+        loginUrl = h.loginUrl;
+      }
+    } else if (h.loginUrl) {
+      loginUrl = h.loginUrl;
+    }
+    if (h.email) {
+      const needle = h.email.trim().toLowerCase();
+      const list = untrack(() => emails);
+      const found = list.find((e) => (e.display_name ?? "").toLowerCase().includes(needle));
+      if (found) {
+        slots.email = found.id;
+        checked.email = true;
+        tempOn.email = false;
+      }
+    }
+    if (h.account) handle = h.account.slice(0, 120);
+  });
+
+  $effect(() => {
+    const pre = vaultStore.pastePrefill;
+    const seq = pre?.seq ?? 0;
+    if (!pre || seq === 0 || seq === untrack(() => lastPasteSeq)) return;
+    untrack(() => {
+      lastPasteSeq = seq;
+    });
+    const np = (pre.targetPlatformName ?? pre.host ?? pre.account ?? "").trim();
+    if (np) applyPresetPick(np.slice(0, 80));
+  });
+
+  $effect(() => {
+    const inj = vaultStore.consoleInjection;
+    const seq = inj?.seq ?? 0;
+    if (!inj || seq === 0 || seq === untrack(() => lastInjectSeq)) return;
+    untrack(() => {
+      lastInjectSeq = seq;
+    });
+  });
+
+  $effect(() => {
+    const key = [slots.email, slots.phone, slots.proxy, slots.id, slots.card, slots.addr].join("|");
+    if (!key || key === "|||||") return;
+    const ids = untrack(() => ({ ...slots }));
+    const cache = untrack(() => ({ ...hydrated }));
+    const missing = Object.values(ids).filter((id) => id && !cache[id]);
+    if (missing.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const id of missing.slice(0, 6)) {
+        try {
+          const d = await getEntity(id);
+          if (cancelled) return;
+          if (d) {
+            hydrated = { ...untrack(() => hydrated), [id]: d };
+          }
+        } catch {
+          /* 单实体水合失败不阻塞 */
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    void slots.email;
+    void refreshOtp();
+  });
 </script>
 
-<div class="reg">
-  <div class="sub-bar">
-    <strong class="sub-title">{t("nav_re")}</strong>
-    <span class="sub-hint">{appState.lang === "zh" ? "六槽位 · 真实资产" : "Six slots · live assets"}</span>
-    {#if isPreview}
-      <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
-    {/if}
-    <span style="flex:1;"></span>
-    <button class="btn btn-xs" onclick={() => { void saveDraft(); }}>{appState.lang === "zh" ? "保存草稿" : "Save draft"}</button>
-    <button class="btn btn-xs" onclick={() => { void refreshPassiveOtp(); }}>{appState.lang === "zh" ? "刷新 OTP" : "Refresh OTP"}</button>
-  </div>
-
-  <div class="reg-split">
-    <!-- 左翼：6 槽位 -->
-    <section class="compose-pane">
-      <div class="sync-bar" role="group" aria-label={`${t("reg_basic")} / ${t("reg_full")}`}>
-        <button class="seg-b" class:on={isBasicPreset} onclick={() => applyPreset(false)} aria-pressed={isBasicPreset}>{t("reg_basic")}</button>
-        <button class="seg-b" class:on={isFullPreset} onclick={() => applyPreset(true)} aria-pressed={isFullPreset}>{t("reg_full")}</button>
-        {#if tier}
-          <span class={tierTag(tier)}>{tier} · {tierScore}</span>
-        {/if}
-      </div>
-      {#if preflight?.blocked_reasons?.length}
-        <div class="cand-why err" title={preflight.blocked_reasons.join("；")}>
-          {preflight.blocked_reasons.join(" · ")}
-        </div>
-      {/if}
-
-      {#if ruleMissingSlots.length > 0}
-        <div class="rule-missing-bar" role="status">
-          <span class="c-warn">
-            {appState.lang === "zh"
-              ? `规则匹配缺少底座：${ruleMissingSlots.map((k) => slotLabel(k)).join("、")}`
-              : `Missing base assets: ${ruleMissingSlots.map((k) => slotLabel(k)).join(", ")}`}
-          </span>
-          <button class="btn btn-xs btn-gold" onclick={() => goSupplementSlot(ruleMissingSlots[0])}>
-            {appState.lang === "zh" ? "去补录" : "Add now"}
-          </button>
-        </div>
-      {/if}
-
-      {#each SLOT_KINDS as kind}
-        {@const list = slotList(kind)}
-        {@const cur = slots[kind]}
-        {@const info = slotRisk(kind)}
-        {@const diff = pulseKeys[kind]}
-        {@const tempErr = tempFieldError(kind)}
-        <div class="block" class:unchecked={!checked[kind]} class:diff-pulse={Boolean(diff)}>
-          <div class="blk-head">
-            <label class="blk-title">
-              <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; source = "manual"; }} />
-              <b>{slotLabel(kind)}</b>
-            </label>
-            {#if diff}
-              <span class="diff-badge f-mono" title={`${diff.old_value} -> ${diff.new_value}`}>
-                {diff.old_value} -&gt; {diff.new_value}
-              </span>
-            {/if}
-            {#if !tempMarks[kind]}
-              {#if kind === "proxy"}
-                {@const nodeInfo = proxyNodeRisk()}
-                {#if containerId && info.linked > 0}
-                  <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
-                {/if}
-                {#if info.conflict || nodeInfo.conflict}
-                  <span class="tag-r" title={(info.reasons.join(" · ") + " " + nodeInfo.reasons.join(" · ")).trim()}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
-                {:else if slots.proxy && nodeInfo.score > 0}
-                  <span class={tierTag(nodeInfo.tier)}>{appState.lang === "zh" ? "风险" : "Risk"} {nodeInfo.score}</span>
-                {/if}
-              {:else if cur}
-                {#if info.linked > 0}
-                  <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
-                {/if}
-                {#if info.conflict}
-                  <span class="tag-r" title={info.reasons.join(" · ")}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
-                {:else if info.score > 0}
-                  <span class={tierTag(info.tier)}>{appState.lang === "zh" ? "风险" : "Risk"} {info.score}</span>
-                {/if}
-              {/if}
-            {/if}
-            <span style="flex:1;"></span>
-            {#if kind === "addr" && checked.card}
-              <button class="cp" onclick={() => { addrLockedToCard = !addrLockedToCard; source = "manual"; }} title={appState.lang === "zh" ? "切换随卡账单或独立地址" : "Toggle card billing vs custom address"}>
-                {addrLockedToCard ? t("card_bill") : t("custom_addr")}
-              </button>
-            {/if}
-            <label class="temp-check" title={appState.lang === "zh" ? "临时录入" : "Temporary entry"}>
-              <input type="checkbox" checked={tempMarks[kind]} onchange={() => toggleTemp(kind)} />
-              {appState.lang === "zh" ? "临时" : "Temp"}
-            </label>
-            {#if !tempMarks[kind]}
-              {#if kind === "proxy"}
-                <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
-                  {slots.proxy ? masked(labelOf(slots.proxy)) : (containerId ? masked(labelOf(containerId)) : (appState.lang === "zh" ? "选择出口…" : "Pick exit…"))}
-                </button>
-              {:else}
-                <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
-                  {cur ? masked(labelOf(cur)) : (appState.lang === "zh" ? "选择资产…" : "Select…")}
-                </button>
-              {/if}
-            {/if}
-          </div>
-          {#if info.reasons.length > 0 && !tempMarks[kind]}
-            <div class="cand-why" title={info.reasons.join("；")}>{info.reasons.join(" · ")}</div>
-          {/if}
-          {#if tempMarks[kind]}
-            <div class="temp-editor">
-              <label class="temp-field">
-                <span class="temp-field-lbl">{appState.lang === "zh" ? "名称标签" : "Label"}</span>
-                <input class="temp-input" bind:value={tempDrafts[kind].label}
-                  placeholder={appState.lang === "zh" ? `例如：新${slotLabel(kind)}` : `e.g. Temp ${slotLabel(kind)}`} />
-              </label>
-              <label class="temp-field">
-                <span class="temp-field-lbl">{appState.lang === "zh" ? "内容值" : "Value"}</span>
-                <input class="temp-input" class:temp-invalid={Boolean(tempErr)} bind:value={tempDrafts[kind].payload}
-                  placeholder={tempPayloadHint(kind)} />
-              </label>
-            </div>
-            {#if tempErr}
-              <div class="cand-why err" role="alert">{tempErr}</div>
-            {/if}
-            {#if !checked[kind]}
-              <div class="cand-why c-warn">{appState.lang === "zh" ? "勾选左侧方块后临时资产才随草稿提交" : "Check the slot to persist this temp asset"}</div>
-            {/if}
-          {:else if expandedSlot === kind}
-            {#if kind === "proxy"}
-              <div class="proxy-split" role="group" aria-label={appState.lang === "zh" ? "浏览器容器" : "Browser container"}>
-                <span class="proxy-lbl">{appState.lang === "zh" ? "浏览器容器" : "Browser container"}</span>
-                <div class="blk-pills">
-                  {#each containers as item (item.id)}
-                    {@const cand = candidateOf(item.id)}
-                    <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
-                      onclick={() => { containerId = item.id; expandedSlot = null; source = "manual"; }}>
-                      <span>{masked(item.display_name)}</span>
-                      <span class="f-mono" style="color:var(--t-4);font-size:12px;">
-                        {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
-                      </span>
-                    </button>
-                  {/each}
-                  {#if containers.length === 0}
-                    <span class="c-warn">{appState.lang === "zh" ? "暂无浏览器容器" : "No browser containers"}</span>
-                  {/if}
-                </div>
-              </div>
-              <div class="proxy-split" role="group" aria-label={appState.lang === "zh" ? "代理节点" : "Proxy node"}>
-                <span class="proxy-lbl">{appState.lang === "zh" ? "代理节点" : "Proxy node"}</span>
-                <div class="blk-pills">
-                  {#each proxies as item (item.id)}
-                    {@const cand = candidateOf(item.id)}
-                    <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
-                      onclick={() => { slots.proxy = item.id; expandedSlot = null; source = "manual"; }}>
-                      <span>{masked(item.display_name)}</span>
-                      <span class="f-mono" style="color:var(--t-4);font-size:12px;">
-                        {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
-                      </span>
-                    </button>
-                  {/each}
-                  {#if proxies.length === 0}
-                    <span class="c-warn">{appState.lang === "zh" ? "暂无出口代理节点" : "No proxy nodes"}</span>
-                  {/if}
-                </div>
-              </div>
-            {:else}
-              <div class="blk-pills">
-                {#each list as item (item.id)}
-                  {@const cand = candidateOf(item.id)}
-                  <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
-                    onclick={() => { slots[kind] = item.id; expandedSlot = null; source = "manual"; }}>
-                    <span>{masked(item.display_name)}</span>
-                    <span class="f-mono" style="color:var(--t-4);font-size:12px;">
-                      {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
-                    </span>
-                  </button>
-                {/each}
-                {#if list.length === 0}
-                  <span class="c-warn">{appState.lang === "zh" ? `暂无${slotLabel(kind)}` : `No ${slotLabel(kind)}`}</span>
-                  <button class="btn btn-xs" onclick={() => goSupplementSlot(kind)}>{appState.lang === "zh" ? "去补录" : "Add"}</button>
-                {/if}
-              </div>
-            {/if}
-          {/if}
-        </div>
-      {/each}
-
-      <!-- IP 快照体检 -->
-      <div class="ip-meter" aria-label="IP 健康体检结果">
-        <div class="blk-head">
-          <b>{appState.lang === "zh" ? "IP 快照体检" : "IP snapshots"}</b>
-          <span class="f-mono" style="font-size:12px;line-height:1.45;color:var(--t-4);">{ipSnaps.length}</span>
-        </div>
-        {#each ipSnaps.slice(0, 3) as snap (snap.id)}
-          <div class="ip-row">
-            <span class="f-mono">{snap.exact_ip}</span>
-            <span class="f-mono" style="color:var(--t-4);">{snap.cidr} · {snap.country_code} · {snap.risk_score}</span>
-          </div>
+<div class="reg" data-testid="register-workbench">
+  <!-- 次级顶栏 40px -->
+  <div class="reg-top">
+    <div class="top-left">
+      <label class="top-item">
+        <span class="top-k">{zh ? "目标平台" : "Platform"}</span>
+        <input
+          class="top-input"
+          list="reg-presets"
+          value={platform}
+          placeholder={zh ? "输入或选择平台" : "Type or pick"}
+          oninput={(e) => {
+            platform = e.currentTarget.value.slice(0, 80);
+          }}
+          onchange={(e) => applyPresetPick(e.currentTarget.value)}
+        />
+        <datalist id="reg-presets">
+          {#each PLATFORM_PRESETS as p}
+            <option value={p.name}>{p.hint}</option>
+          {/each}
+        </datalist>
+      </label>
+      <div class="preset-chips">
+        {#each PLATFORM_PRESETS.slice(0, 6) as p}
+          <button class="chip" class:on={platform === p.name} onclick={() => applyPresetPick(p.name)} title={p.loginUrl}>{p.name}</button>
         {/each}
-        {#if ipSnaps.length === 0}
-          <span class="c-warn">{appState.lang === "zh" ? "暂无 IP 快照" : "No IP snapshots"}</span>
-        {/if}
       </div>
-
-      {#if checked.card && addrLockedToCard}
-        <div class="addr-locked">{appState.lang === "zh" ? "账单地址随卡账单锁定（可在「账单地址」槽位右侧切换）" : "Billing locked to card (toggle beside Billing Address slot)"}</div>
-      {/if}
-    </section>
-
-    <!-- 右翼：预填清单 + 确认 -->
-    <section class="sheet-pane">
-      {#if vaultStore.pastePrefill || handoffMeta || prefillMeta || (slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow) || committedEntityId || commitError}
-        {@const pre = vaultStore.pastePrefill}
-        {@const ttl = pre?.cookieTtl}
-        {@const expiringSoon = ttl && typeof ttl.soonest_expires_at_secs === "number" ? ttl.soonest_expires_at_secs * 1000 - Date.now() < 7 * 86400000 : false}
-        {@const ttlBad = ttl ? ttl.expired_count > 0 || expiringSoon : false}
-        {@const hasOtp = Boolean(slots.email && passiveOtp && passiveOtp.mailbox_entity_id === slots.email && passiveOtp.expires_at > otpNow)}
-        {@const otpTtl = hasOtp && passiveOtp ? Math.max(0, Math.ceil((passiveOtp.expires_at - otpNow) / 1000)) : 0}
-        <div class="status-strip" role="status">
-          <button class="status-main" onclick={() => { pasteExpanded = !pasteExpanded; }} aria-expanded={pasteExpanded} title={pre?.summary ?? ""}>
-            <span class="tag tag-g f-mono">{pre?.format ?? (handoffMeta ? "handoff" : "ready")}</span>
-            <span class="status-summary">{pre?.summary ?? (handoffMeta ? `${handoffMeta.host ?? handoffMeta.domain ?? handoffMeta.account ?? ""}` : (appState.lang === "zh" ? "就绪·无粘贴摘要" : "Ready · no paste"))}</span>
-            {#if hasOtp}
-              <span class="f-mono status-otp">OTP {otpTtl}s</span>
-            {/if}
-            {#if committedEntityId}
-              <span class="status-ok">{appState.lang === "zh" ? "已入库" : "Committed"}</span>
-            {/if}
-            {#if commitError}
-              <span class="c-err">{appState.lang === "zh" ? "提交被拒绝" : "Rejected"}</span>
-            {/if}
-            <span class="fold-state">{pasteExpanded ? (appState.lang === "zh" ? "收起" : "Fold") : (appState.lang === "zh" ? "展开" : "Expand")}</span>
-          </button>
-          {#if pasteExpanded}
-            <div class="status-detail">
-              {#if pre}
-                <div class="paste-strip-fields f-mono">
-                  {#each pre.fields as f (f.key)}
-                    <span class="paste-field">{f.key}: {f.masked_value}</span>
-                  {/each}
-                </div>
-                {#if ttl}
-                  <div class="pwd-alert" class:ttl-warn={ttlBad} role="alert">
-                    <span class="f-mono">
-                      {appState.lang === "zh" ? "Cookie TTL" : "Cookie TTL"} · total {ttl.total_cookies} · valid {ttl.valid_persistent_count} · session {ttl.session_only_count} · expired {ttl.expired_count} · soonest {formatTtlSecs(ttl.soonest_expires_at_secs)}
-                    </span>
-                    {#if ttl.domains.length > 0}
-                      <span class="f-mono paste-domains">{ttl.domains.join(", ")}</span>
-                    {/if}
-                  </div>
-                {/if}
-              {/if}
-              {#if prefillMeta && (prefillMeta.host || prefillMeta.port || prefillMeta.username || prefillMeta.account || prefillMeta.domain || prefillMeta.loginUrl || prefillMeta.otpHint)}
-                <div class="paste-strip-fields f-mono">
-                  {#if prefillMeta.host}<span class="paste-field">host: {prefillMeta.host}</span>{/if}
-                  {#if prefillMeta.port}<span class="paste-field">port: {prefillMeta.port}</span>{/if}
-                  {#if prefillMeta.username}<span class="paste-field">user: {prefillMeta.username}</span>{/if}
-                  {#if prefillMeta.account}<span class="paste-field">account: {prefillMeta.account}</span>{/if}
-                  {#if prefillMeta.domain}<span class="paste-field">domain: {prefillMeta.domain}</span>{/if}
-                  {#if prefillMeta.loginUrl}<span class="paste-field">login: {prefillMeta.loginUrl}</span>{/if}
-                  {#if prefillMeta.otpHint}<span class="paste-field">otp: {prefillMeta.otpHint}</span>{/if}
-                </div>
-              {/if}
-              {#if handoffMeta && (handoffMeta.host || handoffMeta.domain || handoffMeta.loginUrl || handoffMeta.account)}
-                <div class="paste-strip-fields f-mono">
-                  {#if handoffMeta.host}<span class="paste-field">host: {handoffMeta.host}</span>{/if}
-                  {#if handoffMeta.domain}<span class="paste-field">domain: {handoffMeta.domain}</span>{/if}
-                  {#if handoffMeta.account}<span class="paste-field">account: {handoffMeta.account}</span>{/if}
-                  {#if handoffMeta.loginUrl}<span class="paste-field">login: {handoffMeta.loginUrl}</span>{/if}
-                </div>
-              {/if}
-              {#if hasOtp && passiveOtp}
-                <div class="status-row">
-                  <span class="f-mono" style="font-size:15px;letter-spacing:0.12em;">{passiveOtp.masked_code || "••••••"}</span>
-                  <span class="status-sub">({passiveOtp.from_address}) · <span class="f-mono">{otpTtl}s</span></span>
-                  <button class="cp" onclick={() => void copyPassiveOtp()}>{t("otp_copy_now")}</button>
-                </div>
-              {/if}
-              {#if committedEntityId}
-                <div class="status-row">
-                  <span class="status-ok">{appState.lang === "zh" ? "已入库" : "Committed"} · {committedEntityId.slice(0, 12)}</span>
-                  <button class="cp" onclick={() => openTarget({ view: "vault", entityId: committedEntityId })}>{appState.lang === "zh" ? "查看新资产" : "View asset"}</button>
-                  <button class="cp" onclick={() => openTarget({ view: "graph", entityId: committedEntityId })}>{appState.lang === "zh" ? "在图谱定位" : "Locate in graph"}</button>
-                </div>
-              {/if}
-              {#if commitError}
-                <div class="status-row">
-                  <span class="c-err">{commitError.join(" · ")}</span>
-                </div>
-              {/if}
-              <div class="status-row">
-                <button class="btn btn-xs" onclick={clearPasteSummary}>{appState.lang === "zh" ? "清除粘贴摘要" : "Clear paste summary"}</button>
-              </div>
-            </div>
-          {/if}
-        </div>
-      {/if}
-      <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.platform)}>
-        <span>{t("reg_plat")}</span>
-        <span class="sh-acts">
-          {#if pulseKeys.platform}
-            <span class="diff-badge f-mono" title={`${pulseKeys.platform.old_value} -> ${pulseKeys.platform.new_value}`}>
-              {pulseKeys.platform.old_value} -&gt; {pulseKeys.platform.new_value}
-            </span>
-          {/if}
-          <input class="plat-input" bind:value={platform} />
-        </span>
-      </div>
-      <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.group)}>
-        <span>{t("reg_grp")}</span>
-        <span class="sh-acts">
-        {#if pulseKeys.group}
-          <span class="diff-badge f-mono" title={`${pulseKeys.group.old_value} -> ${pulseKeys.group.new_value}`}>
-            {pulseKeys.group.old_value} -&gt; {pulseKeys.group.new_value}
-          </span>
-        {/if}
-        <select class="sh-select" bind:value={regGroup}>
-          <option value="">{appState.lang === "zh" ? "默认分组" : "Default"}</option>
-          {#each groups as g (g.id)}
+      <label class="top-item">
+        <span class="top-k">{zh ? "归属分组" : "Group"}</span>
+        <select class="top-input top-select" value={groupId} onchange={(e) => (groupId = e.currentTarget.value)}>
+          <option value="">{zh ? "未分组" : "Ungrouped"}</option>
+          {#each groups as g}
             <option value={g.id}>{g.name}</option>
           {/each}
         </select>
-        </span>
-        <span>{t("reg_source")}</span>
-        <span class="sh-acts">
-        <div class="seg seg-sm" role="tablist" aria-label={t("reg_source")}>
-          <button class="seg-b" class:on={source === "manual"} role="tab" aria-selected={source === "manual"} onclick={() => { void applySource("manual"); }}>{t("src_manual")}</button>
-          <button class="seg-b" class:on={source === "rule"} role="tab" aria-selected={source === "rule"} onclick={() => { void applySource("rule"); }}>{t("src_rule")}</button>
-          <button class="seg-b" class:on={source === "ai"} role="tab" aria-selected={source === "ai"} onclick={() => { void applySource("ai"); }}>{t("src_ai")}</button>
+      </label>
+    </div>
+    <div class="top-right">
+      <button class="btn btn-line" onclick={() => { showDrafts = !showDrafts; void loadDrafts(); }}>
+        {zh ? "草稿" : "Drafts"} ({drafts.length})
+      </button>
+      <button class="btn btn-line" onclick={() => void refreshOtp()}>{zh ? "刷新验证码" : "Refresh OTP"}</button>
+    </div>
+    {#if showDrafts}
+      <div class="draft-pop" role="dialog" aria-label={zh ? "草稿列表" : "Drafts"}>
+        <div class="draft-head">
+          <span>{zh ? "草稿列表" : "Drafts"}</span>
+          <button class="mini" onclick={() => (showDrafts = false)}>{zh ? "关闭" : "Close"}</button>
         </div>
-        </span>
-      </div>
-      <div class="sh-group">
-        <span>{appState.lang === "zh" ? "认证方式" : "Auth"}</span>
-        <span class="sh-acts">
-        <select class="sh-select" bind:value={authMode}>
-          <option value="password">{t("auth_pwd")}</option>
-          <option value="google">Google</option>
-          <option value="github">GitHub</option>
-          <option value="passkey">Passkey</option>
-        </select>
-        {#if authMode === "password"}
-          <select class="sh-select" bind:value={pwdMode}>
-            <option value="pattern">{t("pwd_habit")}</option>
-            <option value="phrase">{t("pwd_phrase")}</option>
-            <option value="random">{t("pwd_rand")}</option>
-            <option value="manual">{appState.lang === "zh" ? "手动输入" : "Manual"}</option>
-          </select>
-          {#if pwdMode === "pattern" && patterns.length > 0}
-            <select
-              class="sh-select pwd-pattern-select"
-              value={selectedPatternId ?? ""}
-              onchange={(event) => {
-                const value = (event.currentTarget as HTMLSelectElement).value;
-                selectedPatternId = value || undefined;
-                source = "manual";
-              }}
-              aria-label={t("pwd_habit")}
-            >
-              {#each patterns as pattern (pattern.id)}
-                <option value={pattern.id}>{pattern.name}</option>
-              {/each}
-            </select>
-          {/if}
-        {/if}
-        </span>
-        {#if authMode === "password" && pwdMode !== "manual"}
-          <span class="f-mono mask-target">{password ? (revealRegPassword && !appState.mask ? password : "••••••••••••") : "—"}</span>
-          <button
-            class="cp"
-            onmousedown={() => { revealRegPassword = true; }}
-            onmouseup={() => { revealRegPassword = false; }}
-            onmouseleave={() => { revealRegPassword = false; }}
-            disabled={!password}
-          >{t("hold_reveal")}</button>
-          <button
-            class="cp"
-            onclick={() => { if (password) void privateCopy({ text: password, target_field: "password", action: "password_copy", context: "registration" }, t("copied")); }}
-            disabled={!password}
-          >{t("masked_copy")}</button>
-          <button class="cp" onclick={regenPassword} disabled={pwdMode === "pattern" && patternLoading}>
-            {patternLoading
-              ? appState.lang === "zh" ? "生成中" : "Generating"
-              : appState.lang === "zh" ? "换一个" : "Regen"}
-          </button>
+        {#if drafts.length === 0}
+          <div class="draft-empty">{zh ? "暂无草稿" : "No drafts"}</div>
+        {:else}
+          {#each drafts as d}
+            <div class="draft-row">
+              <span class="draft-title">{d.title}</span>
+              <button class="mini" onclick={() => continueDraft(d)}>{zh ? "继续填表" : "Continue"}</button>
+              <button class="mini danger" onclick={() => void discardDraft(d)}>{zh ? "丢弃" : "Discard"}</button>
+            </div>
+          {/each}
         {/if}
       </div>
-      {#if authMode === "password" && pwdMode === "pattern" && (patternLoading || patternPassword)}
-        <div class="pwd-status" role="status" aria-live="polite">
-          {#if patternLoading}
-            <span class="f-mono">{appState.lang === "zh" ? "正在生成口令…" : "Generating…"}</span>
-          {:else if patternPassword}
-            <span class="pwd-badge f-mono">
-              {appState.lang === "zh"
-                ? `${pwdLength} 位 · ${pwdClasses} 类字符`
-                : `${pwdLength} chars · ${pwdClasses} classes`}
-            </span>
-            {#if patternRerolls > 0}
-              <span class="pwd-badge f-mono">
-                {appState.lang === "zh" ? `已避撞 ${patternRerolls} 次` : `Rerolls ${patternRerolls}`}
+    {/if}
+  </div>
+
+  {#if vaultStore.consoleInjection?.active}
+    <div class="inject-bar" role="status">
+      <span>{zh ? `指令台注入 ${vaultStore.consoleInjection.diffs.length} 项差异（被动呈现，不自动覆写）` : `Console injection: ${vaultStore.consoleInjection.diffs.length} diffs`}</span>
+      <button class="mini" onclick={() => clearConsoleInjection()}>{zh ? "知晓并关闭" : "Dismiss"}</button>
+    </div>
+  {/if}
+
+  {#if ruleMissing.length > 0}
+    <div class="missing-bar" role="alert">
+      <span class="c-warn">{zh ? `规则匹配缺少底座：${ruleMissing.map((k) => slotLabel(k)).join("、")}` : `Missing base assets: ${ruleMissing.map((k) => slotLabel(k)).join(", ")}`}</span>
+      <button class="btn btn-xs btn-gold" onclick={() => goSupplement(ruleMissing[0])}>{zh ? "去补录" : "Add now"}</button>
+    </div>
+  {/if}
+
+  <div class="reg-main">
+    <!-- 左翼 1.04fr -->
+    <section class="reg-left" aria-label={zh ? "资产装配" : "Assets"}>
+      {#each SLOT_KINDS as kind}
+        {@const list = slotList(kind)}
+        {@const cur = slots[kind]}
+        {@const badge = riskBadge(cur)}
+        {@const err = tempError(kind)}
+        <div class="block" class:unchecked={!checked[kind]}>
+          <div class="blk-head">
+            <label class="blk-title">
+              <input
+                type="checkbox"
+                checked={checked[kind]}
+                onchange={() => {
+                  checked[kind] = !checked[kind];
+                  source = "manual";
+                }}
+              />
+              <b>{slotLabel(kind)}</b>
+            </label>
+            {#if badge}
+              <span class={badge.cls}>{badge.text}</span>
+            {/if}
+            {#if kind === "addr"}
+              <span class="bill-toggle" role="group" aria-label={zh ? "账单模式" : "Billing mode"}>
+                <button class:on={billMode === "card"} onclick={() => (billMode = "card")}>{zh ? "随卡账单" : "On-card"}</button>
+                <button class:on={billMode === "separate"} onclick={() => (billMode = "separate")}>{zh ? "独立地址" : "Separate"}</button>
               </span>
             {/if}
-          {/if}
-        </div>
-      {/if}
-      {#if authMode === "password" && pwdMode === "manual"}
-        <div class="sh-group">
-          <span>password</span>
-          <span class="sh-acts">
-            <input class="pwd-input" type={appState.mask ? "password" : "text"} bind:value={manualPassword}
-              placeholder={appState.lang === "zh" ? "输入真实密码（不落明文）" : "Enter password (never stored plaintext)"} />
-          </span>
-        </div>
-      {/if}
-
-      {#if authMode === "password" && collision?.collides}
-        <div class="pwd-alert" role="alert">
-          <span class="c-err pwd-status-msg">
-            {appState.lang === "zh"
-              ? `密码碰撞：命中 ${collision.matched_entity_ids?.length ?? 0} 条既有指纹。`
-              : `Password collision: ${collision.matched_entity_ids?.length ?? 0} existing fingerprint(s).`}
-          </span>
-          <span style="flex:1;"></span>
-          {#if pwdMode !== "manual"}
-            <button class="btn btn-xs" onclick={regenPassword}>
-              {appState.lang === "zh" ? "重新生成" : "Regenerate"}
-            </button>
-          {:else}
-            <span class="c-warn pwd-status-msg">{appState.lang === "zh" ? "请修改手动密码" : "Change the manual password"}</span>
-          {/if}
-          {#if !collisionAcked}
-            <button class="btn btn-xs" onclick={() => { collisionAcked = true; }}>
-              {appState.lang === "zh" ? "已知悉，仍要使用" : "Acknowledge and use"}
-            </button>
-          {:else}
-            <span class="c-warn f-mono">{appState.lang === "zh" ? "已确认碰撞风险" : "Collision acknowledged"}</span>
-          {/if}
-        </div>
-      {:else if authMode === "password" && collisionError}
-        <div class="pwd-alert" role="alert">
-          <span class="c-err pwd-status-msg">
-            {appState.lang === "zh" ? "碰撞检查失败：" : "Collision check failed: "}{collisionError}
-          </span>
-        </div>
-      {/if}
-
-      {#if identityDetail && (identityDetail.first_name || identityDetail.last_name) && !tempMarks.id}
-        <div class="micro-row" role="group" aria-label={labelOf(slots.id)}>
-          <span class="micro-k f-mono">{appState.mask ? "••••••" : labelOf(slots.id)}</span>
-          {#if identityDetail.first_name}
-            <button class="micro-cp" onclick={() => copyMicro(identityDetail?.first_name ?? "", "first")} aria-label={`${t("atom_first")} · ${t("va_copy")}`}>
-              {#if microCopied === "first"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_first")}</span>
-              {/if}
-            </button>
-          {/if}
-          {#if identityDetail.last_name}
-            <button class="micro-cp" onclick={() => copyMicro(identityDetail?.last_name ?? "", "last")} aria-label={`${t("atom_last")} · ${t("va_copy")}`}>
-              {#if microCopied === "last"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_last")}</span>
-              {/if}
-            </button>
-          {/if}
-        </div>
-      {/if}
-      {#if addressDetail && (addressDetail.line1 || addressDetail.city || addressDetail.admin_area || addressDetail.postal_code) && !tempMarks.addr}
-        <div class="micro-row" role="group" aria-label={labelOf(slots.addr)}>
-          <span class="micro-k f-mono">{appState.mask ? "••••••" : labelOf(slots.addr)}</span>
-          {#if addressDetail.line1}
-            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.line1 ?? "", "street")} aria-label={`${t("atom_street")} · ${t("va_copy")}`}>
-              {#if microCopied === "street"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_street")}</span>
-              {/if}
-            </button>
-          {/if}
-          {#if addressDetail.city}
-            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.city ?? "", "city")} aria-label={`${t("atom_city")} · ${t("va_copy")}`}>
-              {#if microCopied === "city"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_city")}</span>
-              {/if}
-            </button>
-          {/if}
-          {#if addressDetail.admin_area}
-            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.admin_area ?? "", "state")} aria-label={`${t("atom_state")} · ${t("va_copy")}`}>
-              {#if microCopied === "state"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_state")}</span>
-              {/if}
-            </button>
-          {/if}
-          {#if addressDetail.postal_code}
-            <button class="micro-cp" onclick={() => copyMicro(addressDetail?.postal_code ?? "", "zip")} aria-label={`${t("atom_zip")} · ${t("va_copy")}`}>
-              {#if microCopied === "zip"}
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              {:else}
-                <span>{t("atom_zip")}</span>
-              {/if}
-            </button>
-          {/if}
-        </div>
-      {/if}
-
-      <div class="cs-body">
-        <div class="cs-head"><span>{appState.lang === "zh" ? "入库核对清单" : "Pre-commit checklist"}</span></div>
-        {#each SLOT_KINDS as kind}
-          <div class="cs-row">
-            <span class="cs-k">{slotLabel(kind)}</span>
-            <span class={tempFieldError(kind) ? "c-err" : checked[kind] ? "" : "c-warn"}>{tempFieldError(kind) ?? slotSummary(kind)}</span>
+            <label class="temp-switch">
+              <input
+                type="checkbox"
+                checked={tempOn[kind]}
+                onchange={() => {
+                  tempOn[kind] = !tempOn[kind];
+                  source = "manual";
+                }}
+              />
+              <span>{zh ? "临时填写" : "Temp"}</span>
+            </label>
           </div>
-        {/each}
-        <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono mask-target">{authMode === "password" ? (password ? "••••••••••••" : "—") : "—"}</span></div>
-        {#if preflight?.blocked_reasons?.length}
-          <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "阻断项" : "Blocked"}</span><span class="c-err">{preflight.blocked_reasons.join(" · ")}</span></div>
-        {/if}
-        <label class="cs-row" style="cursor:pointer;">
-          <input type="checkbox" checked={archiveTemp} onchange={() => { archiveTemp = !archiveTemp; }} />
-          <span class="cs-k">{appState.lang === "zh" ? "归档其余临时资产" : "Archive remaining temp assets"}</span>
-        </label>
-      </div>
 
-      <div class="cs-actions">
-        {#if collisionBlocked || patternBlocked || hasTempValidationError}
-          <span class="c-err pwd-status-msg" style="flex:1;">
-            {hasTempValidationError
-              ? appState.lang === "zh" ? "请先修正临时资产格式错误后再入库" : "Fix temp asset format errors before commit"
-              : collisionBlocked
-                ? appState.lang === "zh" ? "密码碰撞未处理，已阻止入库" : "Resolve the password collision before commit"
-                : appState.lang === "zh" ? "口令尚未生成，请稍候" : "Password not ready"}
-          </span>
-        {/if}
-        <button
-          class="btn btn-xs btn-gold"
-          onclick={openConfirm}
-          disabled={collisionBlocked || patternBlocked || hasTempValidationError}
-        >{t("commit_reg")}</button>
-      </div>
-
-      {#if showConfirm}
-        <div class="confirm-summary" role="dialog" aria-label={t("cf_title")}>
-          <div class="cs-head">
-            <span>{t("cf_title")}</span>
-            <span class="cd f-mono" role="timer">{hasTempValidationError ? (appState.lang === "zh" ? "待修正" : "Fix errors") : confirmCountdown > 0 ? `${confirmCountdown}s` : appState.lang === "zh" ? "就绪" : "Ready"}</span>
-          </div>
-          <div class="cs-row"><span class="cs-k">{t("reg_plat")}</span><b>{platform}</b></div>
-          <div class="cs-row"><span class="cs-k">{t("reg_grp")}</span><b>{groups.find((g) => g.id === regGroup)?.name ?? (appState.lang === "zh" ? "默认分组" : "Default")}</b></div>
-          <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "风控评级" : "Risk"}</span><b>{tier === "err" ? (appState.lang === "zh" ? "高危" : "High") : tier === "warn" ? (appState.lang === "zh" ? "注意" : "Warn") : (appState.lang === "zh" ? "合规" : "OK")}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
-          {#each SLOT_KINDS.filter((k) => checked[k]) as kind (kind)}
-            <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "关联" : "Link"}</span><span><b>{platform}</b> ↔ {slotSummary(kind)}</span></div>
-          {/each}
-          <div class="cs-row"><span class="cs-k">{t("cf_temp")}</span><span>{archiveTemp ? t("cf_archive") : t("cf_promote")}</span></div>
-          <div class="cs-row"><span class="cs-k">{t("cf_billing")}</span><span>{checked.card && addrLockedToCard ? t("card_bill") : t("custom_addr")}</span></div>
-          <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono">{authMode === "password" ? masked(password) : "—"}</span></div>
-          <div class="cs-actions">
-            <button
-              class="btn btn-xs btn-gold"
-              disabled={confirmCountdown > 0 || committing || collisionBlocked || patternBlocked}
-              onclick={() => { void commitReg(); }}
-            >
-              {#if confirmCountdown > 0}
-                {t("commit_reg")} · {confirmCountdown}s
-              {:else if committing}
-                {appState.lang === "zh" ? "入库中" : "Committing"}
-              {:else}
-                {t("commit_reg")}
-              {/if}
-            </button>
-            <button class="btn btn-xs" onclick={closeConfirm} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
-          </div>
-        </div>
-      {/if}
-
-      {#if commitError}
-        <div class="confirm-summary" role="alertdialog" aria-label={appState.lang === "zh" ? "提交被拒绝原因" : "Commit rejection reasons"}>
-          <div class="cs-head"><span>{appState.lang === "zh" ? "提交被拒绝" : "Commit rejected"}</span></div>
-          <div class="cs-body">
-            {#each commitError as reason}
-              <div class="cs-row"><span class="cs-k">reason</span><span class="c-err">{reason}</span></div>
-            {/each}
-            {#if preflight?.blocked_reasons?.length}
-              {#each preflight.blocked_reasons as reason}
-                <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "拦截" : "gate"}</span><span class="c-err">{reason}</span></div>
+          {#if !tempOn[kind]}
+            <div class="pill-row">
+              {#each list.slice(0, 3) as item}
+                <button class="pill" class:on={cur === item.id} onclick={() => pickSlot(kind, item.id)} title={item.display_name}>
+                  {item.display_name}
+                </button>
               {/each}
+              <button
+                class="pill all"
+                onclick={() => {
+                  openPop = openPop === kind ? null : kind;
+                  popQuery = "";
+                }}
+              >
+                {zh ? `全部 ${list.length}` : `All ${list.length}`}
+              </button>
+            </div>
+            {#if openPop === kind}
+              <div class="pop-box" role="dialog" aria-label={zh ? "搜索资产" : "Search assets"}>
+                <input
+                  class="pop-search"
+                  value={popQuery}
+                  placeholder={zh ? "关键字检索…" : "Search…"}
+                  oninput={(e) => (popQuery = e.currentTarget.value)}
+                />
+                <div class="pop-list">
+                  {#each filteredSlotList(kind).slice(0, 30) as item}
+                    <button class="pop-row" class:on={cur === item.id} onclick={() => pickSlot(kind, item.id)}>
+                      <span class="pop-name">{item.display_name}</span>
+                      <span class="pop-risk">{item.risk_weight_max ?? 0}</span>
+                    </button>
+                  {:else}
+                    <div class="pop-empty">{zh ? "无匹配资产" : "No match"}</div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+            <div class="slot-current">{zh ? "当前：" : "Current: "}{maskedText(displayOf(cur))}</div>
+          {:else}
+            <div class="temp-form">
+              {#if kind === "email"}
+                <label class="tf"><span>{zh ? "邮箱地址" : "Email"}</span><input value={tempEmail} placeholder="alias@mail.com" oninput={(e) => (tempEmail = e.currentTarget.value)} /></label>
+              {:else if kind === "phone"}
+                <label class="tf"><span>{zh ? "区号" : "Code"}</span><input value={tempPhoneCc} placeholder="+86" oninput={(e) => (tempPhoneCc = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "手机号码" : "Number"}</span><input value={tempPhoneNum} inputmode="numeric" placeholder="13800001111" oninput={(e) => (tempPhoneNum = e.currentTarget.value)} /></label>
+              {:else if kind === "proxy"}
+                <label class="tf"><span>{zh ? "节点名称" : "Node"}</span><input value={tempProxyLabel} placeholder={zh ? "如 香港家宽01" : "e.g. hk-home-01"} oninput={(e) => (tempProxyLabel = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "IP / 端口" : "IP / Port"}</span><input value={tempProxyEnd} placeholder="198.51.100.1:1080" oninput={(e) => (tempProxyEnd = e.currentTarget.value)} /></label>
+              {:else if kind === "id"}
+                <label class="tf"><span>First</span><input value={tempFirst} placeholder="Ada" oninput={(e) => (tempFirst = e.currentTarget.value)} /></label>
+                <label class="tf"><span>Last</span><input value={tempLast} placeholder="Lovelace" oninput={(e) => (tempLast = e.currentTarget.value)} /></label>
+              {:else if kind === "card"}
+                <label class="tf"><span>{zh ? "卡名称" : "Label"}</span><input value={tempCardLabel} placeholder={zh ? "如 招行万事达" : "e.g. CMB MC"} oninput={(e) => (tempCardLabel = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "卡号" : "Number"}</span><input value={tempCardNum} inputmode="numeric" placeholder="6225888812345678" oninput={(e) => (tempCardNum = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "有效期" : "Expiry"}</span><input value={tempCardExp} placeholder="08/28" oninput={(e) => (tempCardExp = e.currentTarget.value)} /></label>
+              {:else}
+                <label class="tf"><span>{zh ? "街道" : "Line1"}</span><input value={tempAddrLine1} placeholder={zh ? "街道门牌" : "Street"} oninput={(e) => (tempAddrLine1 = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "城市" : "City"}</span><input value={tempAddrCity} placeholder={zh ? "城市" : "City"} oninput={(e) => (tempAddrCity = e.currentTarget.value)} /></label>
+                <label class="tf"><span>ZIP</span><input value={tempAddrZip} placeholder="100001" oninput={(e) => (tempAddrZip = e.currentTarget.value)} /></label>
+              {/if}
+              {#if err}
+                <div class="temp-err" role="alert">{err}</div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/each}
+    </section>
+
+    <!-- 右翼 1fr -->
+    <section class="reg-right" aria-label={zh ? "预填速拷单" : "Copy sheet"}>
+      <div class="sheet-head">
+        <div class="seg" role="group" aria-label={zh ? "勾选预设" : "Preset"}>
+          <button class:on={formPreset === "basic"} onclick={applyBasic}>{zh ? "基础注册" : "Basic"}</button>
+          <button class:on={formPreset === "full"} onclick={applyFull}>{zh ? "完整档案" : "Full"}</button>
+        </div>
+        <div class="seg" role="group" aria-label={zh ? "来源" : "Source"}>
+          <button class:on={source === "manual"} onclick={() => (source = "manual")}>{zh ? "手动" : "Manual"}</button>
+          <button class:on={source === "rule"} onclick={applyRule}>{zh ? "规则" : "Rule"}</button>
+          <button class:on={source === "assistant"} onclick={applyAssistant}>{zh ? "助手" : "Assist"}</button>
+        </div>
+      </div>
+
+      <div class="sheet-rows">
+        <div class="sh-row">
+          <span class="sh-k">{zh ? "认证方式" : "Auth"}</span>
+          <div class="sh-cell">
+            <div class="seg small">
+              <button class:on={authMode === "password"} onclick={() => (authMode = "password")}>{zh ? "账密" : "Pwd"}</button>
+              <button class:on={authMode === "google"} onclick={() => (authMode = "google")}>Google</button>
+              <button class:on={authMode === "github"} onclick={() => (authMode = "github")}>GitHub</button>
+              <button class:on={authMode === "passkey"} onclick={() => (authMode = "passkey")}>Passkey</button>
+            </div>
+          </div>
+          <span class="sh-act"></span>
+        </div>
+
+        {#if authMode === "google" || authMode === "github"}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "关联主账号" : "Main acct"}</span>
+            <div class="sh-cell">
+              <select class="sh-select" value={oauthAccountId} onchange={(e) => (oauthAccountId = e.currentTarget.value)}>
+                <option value="">{zh ? "请选择库内主账号" : "Pick account"}</option>
+                {#each oauthPool as o}
+                  <option value={o.id}>{o.display_name}</option>
+                {/each}
+              </select>
+            </div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(displayOf(oauthAccountId), zh ? "主账号" : "Account")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+        {/if}
+
+        <div class="sh-row">
+          <span class="sh-k">{zh ? "归档名称" : "Archive"}</span>
+          <div class="sh-cell">
+            {#if editingField === "archive"}
+              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+            {:else}
+              <span class="sh-val">{maskedText(archiveName)}</span>
             {/if}
           </div>
-          <div class="cs-actions">
-            <button class="btn btn-xs" onclick={() => { commitError = null; }}>{appState.lang === "zh" ? "关闭" : "Close"}</button>
+          <span class="sh-act">
+            {#if editingField === "archive"}
+              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
+            {:else}
+              <button class="cp" onclick={() => startEdit("archive", archiveName)} aria-label={zh ? "编辑" : "Edit"}>
+                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
+              </button>
+              <button class="cp" onclick={() => copyPlain(archiveName, zh ? "归档名称" : "Archive")}>{zh ? "复制" : "Copy"}</button>
+            {/if}
+          </span>
+        </div>
+
+        <div class="sh-row">
+          <span class="sh-k">{zh ? "登录地址" : "Login URL"}</span>
+          <div class="sh-cell">
+            {#if editingField === "loginUrl"}
+              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+            {:else}
+              <span class="sh-val f-mono">{maskedText(loginUrl)}</span>
+            {/if}
           </div>
+          <span class="sh-act">
+            {#if editingField === "loginUrl"}
+              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
+            {:else}
+              <button class="cp" onclick={() => { platformTouchedLogin = true; startEdit("loginUrl", loginUrl); }} aria-label={zh ? "编辑" : "Edit"}>
+                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
+              </button>
+              <button class="cp" onclick={() => copyPlain(loginUrl, zh ? "登录地址" : "Login URL")}>{zh ? "复制" : "Copy"}</button>
+            {/if}
+          </span>
+        </div>
+
+        <div class="sh-row">
+          <span class="sh-k">{zh ? "用户名" : "Handle"}</span>
+          <div class="sh-cell">
+            {#if editingField === "handle"}
+              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+            {:else}
+              <span class="sh-val">{maskedText(handle || "—")}</span>
+            {/if}
+          </div>
+          <span class="sh-act">
+            {#if editingField === "handle"}
+              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
+            {:else}
+              <button class="cp" onclick={() => startEdit("handle", handle)} aria-label={zh ? "编辑" : "Edit"}>
+                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
+              </button>
+              <button class="cp" onclick={() => copyPlain(handle, zh ? "用户名" : "Handle")}>{zh ? "复制" : "Copy"}</button>
+            {/if}
+          </span>
+        </div>
+
+        {#if checked.email}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "注册邮箱" : "Email"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(tempOn.email ? tempEmail : displayOf(slots.email))}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.email ? tempEmail : displayOf(slots.email), zh ? "注册邮箱" : "Email")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+        {/if}
+
+        {#if authMode === "password"}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "登录密码" : "Password"}</span>
+            <div class="sh-cell">
+              <span class="sh-val f-mono">{peekPwd ? password : "••••••••••••"}</span>
+              <span class="pwd-seg seg small">
+                <button class:on={pwdMode === "habit"} onclick={() => { pwdMode = "habit"; password = generateHabitPassword(platform); }}>{zh ? "习惯公式" : "Habit"}</button>
+                <button class:on={pwdMode === "phrase"} onclick={() => { pwdMode = "phrase"; password = generatePhrasePassword(); }}>{zh ? "易记词组" : "Phrase"}</button>
+                <button class:on={pwdMode === "random"} onclick={() => { pwdMode = "random"; password = generateRandomPassword(16); }}>{zh ? "随机强密" : "Random"}</button>
+              </span>
+            </div>
+            <span class="sh-act">
+              <button
+                class="cp"
+                onpointerdown={() => (peekPwd = true)}
+                onpointerup={() => (peekPwd = false)}
+                onpointerleave={() => (peekPwd = false)}
+              >
+                {zh ? "按住显露" : "Hold"}
+              </button>
+              <button class="cp" onclick={() => copyPlain(password, zh ? "登录密码" : "Password")}>{zh ? "隐私复制" : "Copy"}</button>
+              <button
+                class="cp"
+                onclick={() => {
+                  password = pwdMode === "phrase" ? generatePhrasePassword() : pwdMode === "random" ? generateRandomPassword(16) : generateHabitPassword(platform);
+                }}
+              >
+                {zh ? "换一个" : "New"}
+              </button>
+            </span>
+          </div>
+        {/if}
+
+        {#if checked.phone}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "验证手机" : "Phone"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(tempOn.phone ? `${tempPhoneCc} ${tempPhoneNum}`.trim() : displayOf(slots.phone))}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(phoneDigits(), zh ? "验证手机" : "Phone")}>{zh ? "纯数字复制" : "Digits"}</button></span>
+          </div>
+        {/if}
+
+        {#if checked.proxy}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "出口 IP" : "Egress IP"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(proxyLabel())}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.proxy ? tempProxyEnd || tempProxyLabel : displayOf(slots.proxy), zh ? "出口 IP" : "Egress IP")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+        {/if}
+
+        {#if checked.id}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "英文姓名" : "Name"}</span>
+            <div class="sh-cell"><span class="sh-val">{maskedText(`${identityFirst()} ${identityLast()}`.trim() || "—")}</span></div>
+            <span class="sh-act">
+              <button class="cp" onclick={() => copyPlain(identityFirst(), "First")}>{zh ? "复制 First" : "Copy First"}</button>
+              <button class="cp" onclick={() => copyPlain(identityLast(), "Last")}>{zh ? "复制 Last" : "Copy Last"}</button>
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "出生日期" : "DOB"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(identityDob() || "—")}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(identityDob(), zh ? "出生日期" : "DOB")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+        {/if}
+
+        {#if checked.card}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "卡号" : "PAN"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{appState.mask || !peekCvv ? (cardLast4() ? `•••• •••• •••• ${cardLast4()}` : "—") : (tempOn.card ? tempCardNum : `•••• ${cardLast4()}`)}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "pan_ref", zh ? "卡号" : "PAN", tempOn.card ? digitsOnly(tempCardNum) : cardLast4())}>{zh ? "纯数字复制" : "Digits"}</button></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "有效期" : "Expiry"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(cardExpiry() || "—")}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "expiry_month", zh ? "有效期" : "Expiry", cardExpiry())}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">CVV</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{peekCvv ? (zh ? "已封存" : "Sealed") : "•••"}</span></div>
+            <span class="sh-act">
+              <button
+                class="cp"
+                onpointerdown={() => (peekCvv = true)}
+                onpointerup={() => (peekCvv = false)}
+                onpointerleave={() => (peekCvv = false)}
+              >
+                {zh ? "按住显露" : "Hold"}
+              </button>
+              <button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "cvv_ref", "CVV", "")}>{zh ? "复制" : "Copy"}</button>
+            </span>
+          </div>
+        {/if}
+
+        {#if checked.addr}
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "街道" : "Line1"}</span>
+            <div class="sh-cell"><span class="sh-val">{maskedText(addrField("line1") || "—")}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("line1"), zh ? "街道" : "Line1")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "城市" : "City"}</span>
+            <div class="sh-cell"><span class="sh-val">{maskedText(addrField("city") || "—")}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("city"), zh ? "城市" : "City")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">ZIP</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(addrField("postal_code") || "—")}</span></div>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("postal_code"), "ZIP")}>{zh ? "复制" : "Copy"}</button></span>
+          </div>
+        {/if}
+      </div>
+
+      {#if otpValid()}
+        <div class="otp-strip" role="status">
+          <span class="otp-k">{zh ? "邮箱验证码" : "OTP"}</span>
+          <span class="otp-v f-mono">{otp?.masked_code ?? ""}</span>
+          <button class="cp" onclick={() => copyPlain(otp?.masked_code ?? "", zh ? "验证码" : "OTP")}>{zh ? "复制" : "Copy"}</button>
         </div>
       {/if}
+
+      <details class="receipt">
+        <summary>{zh ? "注册回执（2FA 密钥 / Account ID / 备注）" : "Receipt (2FA / Account ID / notes)"}</summary>
+        <div class="rc-grid">
+          <div class="sh-row">
+            <span class="sh-k">2FA</span>
+            <div class="sh-cell">
+              {#if editingField === "receiptTotp"}
+                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+              {:else}
+                <span class="sh-val f-mono">{receiptTotp ? "••••••" : "—"}</span>
+              {/if}
+            </div>
+            <span class="sh-act">
+              {#if editingField === "receiptTotp"}
+                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              {:else}
+                <button class="cp" onclick={() => startEdit("receiptTotp", receiptTotp)}>{receiptTotp ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
+              {/if}
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">Account ID</span>
+            <div class="sh-cell">
+              {#if editingField === "receiptAccount"}
+                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+              {:else}
+                <span class="sh-val f-mono">{maskedText(receiptAccount || "—")}</span>
+              {/if}
+            </div>
+            <span class="sh-act">
+              {#if editingField === "receiptAccount"}
+                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              {:else}
+                <button class="cp" onclick={() => startEdit("receiptAccount", receiptAccount)}>{receiptAccount ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
+                {#if receiptAccount}
+                  <button class="cp" onclick={() => copyPlain(receiptAccount, "Account ID")}>{zh ? "复制" : "Copy"}</button>
+                {/if}
+              {/if}
+            </span>
+          </div>
+          <div class="sh-row">
+            <span class="sh-k">{zh ? "备注" : "Notes"}</span>
+            <div class="sh-cell">
+              {#if editingField === "receiptNotes"}
+                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
+              {:else}
+                <span class="sh-val">{maskedText(receiptNotes || "—")}</span>
+              {/if}
+            </div>
+            <span class="sh-act">
+              {#if editingField === "receiptNotes"}
+                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
+              {:else}
+                <button class="cp" onclick={() => startEdit("receiptNotes", receiptNotes)}>{receiptNotes ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
+              {/if}
+            </span>
+          </div>
+        </div>
+      </details>
+
+      {#if commitError}
+        <div class="err-box" role="alert">
+          {#each commitError as reason}
+            <div>{reason}</div>
+          {/each}
+          <button class="mini" onclick={() => (commitError = null)}>{zh ? "关闭" : "Close"}</button>
+        </div>
+      {/if}
+
+      {#if committedId}
+        <div class="ok-box" role="status">
+          <span>{zh ? "已入库，资产库可见完整字段与关联边" : "Committed with full fields and edges"}</span>
+          <button class="mini" onclick={() => openTarget({ view: "vault", entityId: committedId ?? undefined })}>{zh ? "直达资产库" : "Open vault"}</button>
+        </div>
+      {/if}
+
+      {#if isPreview}
+        <div class="preview-note">{zh ? "预览模式·操作不持久化" : "Preview mode: no persistence"}</div>
+      {/if}
+
+      <div class="sheet-foot">
+        <button
+          class="btn btn-line"
+          disabled={committing}
+          onclick={() => {
+            void (async () => {
+              try {
+                const d = await persistDraft();
+                await loadDrafts();
+                showToast(zh ? `草稿已保存：${d.title}` : `Draft saved: ${d.title}`);
+              } catch (e) {
+                showToast(e instanceof Error ? e.message : String(e));
+              }
+            })();
+          }}
+        >
+          {zh ? "存为草稿" : "Save draft"}
+        </button>
+        <button class="btn btn-gold" disabled={committing || hasTempError} onclick={openConfirm}>
+          {hasTempError ? (zh ? "先修正临时填写" : "Fix temp first") : zh ? "确认入库" : "Commit"}
+        </button>
+      </div>
     </section>
   </div>
+
+  {#if showConfirm}
+    <div class="overlay" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) closeConfirm(); }}>
+      <div class="modal" role="dialog" aria-modal="true" aria-label={zh ? "入库核对" : "Review"}>
+        <div class="modal-title">{zh ? "入库核对" : "Review commit"}</div>
+        <div class="modal-rows">
+          <div><span>{zh ? "账号" : "Account"}：</span><b>{archiveName}</b></div>
+          <div><span>{zh ? "登录地址" : "URL"}：</span><span class="f-mono">{loginUrl || "—"}</span></div>
+          <div><span>{zh ? "认证" : "Auth"}：</span><b>{authLabel()}</b></div>
+          <div><span>{zh ? "关联边" : "Edges"}：</span><span>{(authMode === "google" || authMode === "github") && oauthAccountId ? (zh ? "绑定主账号" : "bound main") : "—"}{checked.proxy && slots.proxy ? (zh ? " · 使用出口IP" : " · uses IP") : ""}</span></div>
+        </div>
+        <div class="modal-foot">
+          <span class="cd f-mono">{confirmCount > 0 ? `${confirmCount}s` : zh ? "就绪" : "Ready"}</span>
+          <button class="btn btn-line" onclick={closeConfirm}>Esc</button>
+          <button class="btn btn-gold" disabled={confirmCount > 0 || committing} onclick={() => void commitReg()}>
+            {committing ? (zh ? "写入中…" : "Writing…") : zh ? "确认写入" : "Confirm"}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
-/* ---- 次级工具栏内元素 ---- */
-.sub-title  { font-size: 12px; font-weight: 600; color: var(--t-1); }
-.plat-input {
-  width: 140px; height: var(--h-cell);
-  padding: 0 8px; font-size: 12px; font-family: var(--font-serif);
-  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
-  color: var(--t-1); outline: none;
-}
-.plat-input:focus { border-color: var(--t-3); }
-.plat-input.invalid { border-color: var(--err); }
-.pwd-input {
-  width: 220px; height: var(--h-cell);
-  padding: 0 8px; font-size: 12px; font-family: var(--font-mono);
-  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
-  color: var(--t-1); outline: none;
-}
-.pwd-input:focus { border-color: var(--t-3); }
-
-.field-err-pop {
-  position: absolute; left: 92px; top: 37px; z-index: 8;
-  padding: 3px 8px; background: var(--bg-1);
-  border: 1px solid var(--err); border-left-width: 2px;
-  font-size: 12px; color: var(--err); white-space: nowrap;
-}
-
-/* ---- 注册台主体布局 ---- */
-.reg-split {
-  display: grid; grid-template-columns: 1.04fr 1fr;
-  flex: 1; min-height: 0; overflow: hidden;
-}
-
-/* ---- 左翼：常驻资产底座 ---- */
-.compose-pane {
-  display: flex; flex-direction: column;
-  min-height: 0; overflow-y: auto;
-  padding: 10px 22px 14px;
-  border-right: 1px solid var(--l-1);
-}
-
-.sync-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 5px 10px; margin-bottom: 6px;
-  border-bottom: 1px solid var(--l-1);
-  background: transparent; font-size: 12px; color: var(--t-3);
-}
-
-/* 紧凑分段（源切换）：行高 24px，零抖动 */
-.seg-sm { padding: 1px; flex-shrink: 0; }
-.seg-sm .seg-b { padding: 1px 8px; font-size: 12px; line-height: 1.45; }
-
-/* 原子分段速拷行：32px 行内 24px 按钮，1px 暗金聚焦环 */
-.micro-row {
-  display: flex; align-items: center; gap: 6px;
-  height: var(--h-row); border-bottom: 1px solid var(--l-1);
-  font-size: 12px; overflow: hidden;
-}
-.micro-k { font-size: 12px; line-height: 1.45; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; flex-shrink: 0; }
-.micro-cp {
-  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-  height: 24px; min-width: 52px; padding: 0 8px; flex-shrink: 0;
-  border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
-  color: var(--t-3); font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-  cursor: pointer; white-space: nowrap;
-}
-.micro-cp:hover { color: var(--t-1); border-color: var(--l-1); background: var(--hov); }
-.micro-cp:focus-visible { outline: 1px solid var(--t-3); outline-offset: -1px; }
-
-/* 资产块：永不隐藏；未勾选以实色底板 + 结构发丝线降权，绝不以透明度压低对比度 */
-.block {
-  position: relative; padding: 8px 0 9px 10px; margin-left: -10px;
-  border-bottom: 1px solid var(--l-1);
-  transition: background 0.2s, box-shadow 0.2s;
-}
-.block.unchecked {
-  background: var(--bg-1);
-  box-shadow: inset 2px 0 0 var(--l-1);
-}
-.block.unchecked:hover {
-  background: var(--hov);
-  box-shadow: inset 2px 0 0 var(--l-1);
-}
-.block.unchecked .blk-title { color: var(--t-4); }
-
-.blk-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  margin-bottom: 5px;
-}
-.blk-title {
-  font-size: 12px; font-weight: 600; color: var(--t-2);
-  letter-spacing: 0.03em;
-  display: flex; align-items: center; gap: 7px;
-  cursor: pointer; user-select: none;
-}
-.blk-title input[type="checkbox"] { accent-color: var(--gold); cursor: pointer; }
-
-.blk-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding-left: 20px; }
-.pill-dashed { border-style: dashed; color: var(--t-4); }
-
-/* [临时] 真实草稿输入（行内控件 24px，行高 32px 不抖动） */
-.temp-editor { display: flex; gap: 6px; padding: 4px 0 2px 20px; }
-.temp-input {
-  flex: 1; min-width: 0; height: var(--h-cell);
-  padding: 0 8px; font-size: 12px; font-family: var(--font-mono);
-  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
-  color: var(--t-1); outline: none;
-}
-.temp-input:focus { border-color: var(--t-3); }
-.temp-id { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-4); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
-.cand-why { padding: 3px 0 1px 20px; font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cand-why.err { color: var(--err); }
-
-/* 联N徽标 */
-.lin-badge {
-  display: inline-flex; align-items: center; gap: 3px;
-  height: 20px; padding: 0 6px; border-radius: 2px;
-  border: 1px solid var(--l-1); background: transparent;
-  font-family: var(--font-mono); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4);
-  cursor: pointer;
-}
-.lin-badge:hover { border-color: var(--l-1); color: var(--t-1); }
-.lin-badge.warn  { border-color: rgba(221,160,59,0.45); color: var(--warn); }
-.lin-badge.err   { border-color: rgba(212,91,91,0.45);  color: var(--err); }
-
-/* IP 健康体检仪表 */
-.ip-meter {
-  margin-top: 6px; padding: 5px 9px; padding-left: 20px;
-  background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
-  display: flex; gap: 14px; font-size: 12px; flex-wrap: wrap;
-}
-.c-ok   { color: var(--ok); }
-.c-warn { color: var(--warn); }
-.c-err  { color: var(--err); }
-
-.addr-locked { font-size: 12px; color: var(--t-3); padding-left: 20px; margin-top: 4px; }
-.rule-missing-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 6px 10px; margin-bottom: 6px;
-  border: 1px solid var(--l-g); background: var(--act); border-radius: 2px;
-  font-size: 12px;
-}
-.temp-field { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
-.temp-field-lbl { font-size: 11.5px; color: var(--t-3); }
-.temp-invalid { border-color: var(--err) !important; }
-
-/* ---- 右翼：预填注册单 ---- */
-.sheet-pane {
-  display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
-  padding: 10px 20px; background: var(--bg-1);
-}
-.sheet-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding-bottom: 8px; border-bottom: 1px solid var(--l-1); flex-shrink: 0;
-}
-.sheet-list { flex: 1; overflow-y: auto; }
-
-.sh-group {
-  font-size: 12px; line-height: 1.45; color: var(--t-3);
-  min-height: 32px; padding: 3px 2px; border-bottom: 1px solid var(--l-1);
-  display: flex; justify-content: space-between; align-items: center; gap: 8px;
-}
-
-/* sh-row 已在 app.css 定义，此处仅补充 sh-acts */
-.sh-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
-.sh-acts .sh-select { width: 92px; flex: 0 0 auto; font-size: 12px; }
-
-/* OTP 被动条（已并入统一状态沿，此处保留兼容不再单独渲染） */
-.otp-hint {
-  margin-top: 6px; padding: 5px 10px;
-  border: 1px solid var(--l-1); background: transparent;
-  border-radius: 2px; display: flex; align-items: center; justify-content: space-between;
-  font-size: 12px; flex-shrink: 0;
-}
-
-/* 确认入库核对摘要（内联非弹窗） */
-.confirm-summary {
-  margin-top: 8px; border: 1px solid var(--l-1); border-radius: 2px;
-  background: var(--bg-0); flex-shrink: 0; overflow: hidden;
-}
-.cs-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 10px; font-size: 12px; font-weight: 600; color: var(--t-1);
-  border-bottom: 1px solid var(--l-1); background: transparent;
-  line-height: 1.45;
-}
-.cd { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
-.cs-body { padding: 4px 0; }
-.cs-row {
-  display: grid; grid-template-columns: 60px 1fr; gap: 8px; align-items: center;
-  padding: 4px 10px; border-bottom: 1px solid var(--l-1);
-  font-size: 12px; color: var(--t-2);
-}
-.cs-k { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); }
-.cs-actions {
-  display: flex; justify-content: flex-end; gap: 6px;
-  padding: 6px 10px; border-top: 1px solid var(--l-1);
-}
-/* 倒计时宽度锁定：秒数递减时按钮不抽动相邻控件（0px 抖动） */
-.cs-actions .btn-gold { min-width: 108px; justify-content: center; }
-/* 禁用态：实色底 + 实色文字，不用 opacity / 半透明压低对比度 */
-.cs-actions .btn:disabled,
-.cs-actions .btn:disabled:hover {
-  background: var(--bg-2); border-color: var(--l-1); color: var(--t-3);
-  filter: none; cursor: not-allowed;
-}
-
-/* ---- 习惯公式 / 碰撞 / 指令注入 diff（0px 抖动：仅 inset 阴影与背景） ---- */
-.sh-acts .pwd-pattern-select { width: 118px; }
-.pwd-status {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 4px 2px; border-bottom: 1px solid var(--l-1);
-  font-size: 12px; line-height: 1.45;
-}
-.pwd-status-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pwd-status-fix { color: var(--t-4); font-size: 12px; line-height: 1.45; }
-.pwd-badge {
-  display: inline-flex; align-items: center; height: 20px; padding: 0 6px;
-  border: 1px solid var(--l-1); border-radius: 2px;
-  color: var(--t-4); font-size: 12px; line-height: 1.45;
-  font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.pwd-alert {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  padding: 4px 8px; border-left: 2px solid var(--err); background: var(--bg-1);
-  font-size: 12px; line-height: 1.45;
-}
-.ttl-warn { border-left-color: var(--warn); }
-.paste-strip {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 8px; border-bottom: 1px solid var(--l-1);
-  background: transparent;
-}
-.paste-strip-head { display: flex; align-items: center; gap: 8px; }
-.paste-strip-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--t-2); }
-.paste-strip-fields { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; line-height: 1.45; color: var(--t-3); }
-.paste-field { white-space: nowrap; }
-.paste-domains { word-break: break-all; }
-.status-strip {
-  display: flex; flex-direction: column;
-  border-bottom: 1px solid var(--l-1);
-  background: transparent;
-}
-.status-main {
-  display: flex; align-items: center; gap: 8px;
-  width: 100%; min-height: 32px; padding: 4px 2px;
-  background: transparent; border: none; cursor: pointer;
-  color: var(--t-2); font-size: 12px; text-align: left;
-}
-.status-summary { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-2); }
-.status-otp { color: var(--t-2); }
-.status-ok { color: var(--t-2); }
-.status-sub { color: var(--t-3); font-size: 12px; }
-.status-detail { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 8px; }
-.status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.proxy-split { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 2px 20px; }
-.proxy-lbl { font-family: var(--font-mono); font-size: 12px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.08em; }
-.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
-.block.diff-pulse, .sh-group.diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
-.diff-badge {
-  display: inline-flex; align-items: center;
-  font-family: var(--font-mono); font-variant-numeric: tabular-nums;
-  font-size: 12px; line-height: 1.45; color: var(--t-2);
-  border: 1px solid var(--l-1); border-radius: 2px;
-  padding: 1px 5px; white-space: nowrap;
-  max-width: 150px; overflow: hidden; text-overflow: ellipsis;
-}
+  .reg { display: flex; flex-direction: column; height: 100%; min-height: 0; font-size: 12.5px; color: var(--t-1); background: var(--bg-1); }
+  .f-mono { font-family: var(--font-mono, "JetBrains Mono", monospace); font-variant-numeric: tabular-nums; }
+  .reg-top { height: 40px; min-height: 40px; display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-1); position: relative; }
+  .top-left { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+  .top-item { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+  .top-k { color: var(--t-3); font-size: 12px; white-space: nowrap; }
+  .top-input { height: 24px; min-width: 170px; max-width: 230px; background: var(--bg-in); border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-1); font-size: 12.5px; padding: 0 8px; }
+  .top-select { min-width: 130px; }
+  .preset-chips { display: flex; align-items: center; gap: 4px; overflow: hidden; }
+  .chip { height: 24px; padding: 0 8px; font-size: 11.5px; background: transparent; border: 1px solid var(--l-1); border-radius: 20px; color: var(--t-2); cursor: pointer; white-space: nowrap; }
+  .chip.on { border-color: var(--gold); color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
+  .top-right { display: flex; align-items: center; gap: 8px; }
+  .btn { height: 24px; padding: 0 10px; font-size: 12px; border-radius: 3px; cursor: pointer; border: 1px solid var(--l-1); background: var(--bg-2); color: var(--t-1); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn-line { background: transparent; }
+  .btn-gold { border-color: var(--gold); color: var(--gold); background: transparent; }
+  .btn-xs { height: 22px; font-size: 11.5px; }
+  .mini { height: 22px; padding: 0 8px; font-size: 11.5px; background: transparent; border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-2); cursor: pointer; }
+  .mini.danger { color: var(--err); border-color: var(--err); }
+  .draft-pop { position: absolute; top: 42px; right: 12px; width: 340px; max-height: 320px; overflow: auto; background: var(--bg-2); border: 1px solid var(--l-1); border-radius: 4px; z-index: 40; padding: 8px; }
+  .draft-head { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; margin-bottom: 6px; }
+  .draft-row { display: flex; align-items: center; gap: 6px; padding: 5px 0; border-top: 1px solid var(--l-1); }
+  .draft-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+  .draft-empty { color: var(--t-3); font-size: 12px; padding: 8px 2px; }
+  .inject-bar, .missing-bar { display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 4px 12px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
+  .missing-bar { background: var(--bg-2); }
+  .c-warn { color: var(--warn); }
+  .reg-main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.04fr 1fr; gap: 0; }
+  .reg-left { border-right: 1px solid var(--l-1); overflow: auto; padding: 10px 12px 20px; display: flex; flex-direction: column; gap: 8px; }
+  .block { border: 1px solid var(--l-1); border-radius: 4px; background: var(--bg-1); padding: 8px 10px; }
+  .block.unchecked { opacity: 0.55; }
+  .blk-head { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+  .blk-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+  .blk-title input { width: 14px; height: 14px; accent-color: var(--gold); }
+  .risk-err { font-size: 11.5px; color: var(--err); border: 1px solid var(--err); border-radius: 2px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
+  .risk-warn { font-size: 11.5px; color: var(--warn); border: 1px solid var(--warn); border-radius: 2px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
+  .bill-toggle { display: inline-flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; margin-left: 2px; }
+  .bill-toggle button { height: 22px; padding: 0 8px; font-size: 11.5px; background: transparent; border: 0; color: var(--t-3); cursor: pointer; }
+  .bill-toggle button.on { color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
+  .temp-switch { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--t-2); }
+  .temp-switch input { width: 13px; height: 13px; accent-color: var(--gold); }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .pill { min-height: 24px; padding: 2px 10px; font-size: 12px; border: 1px solid var(--l-1); border-radius: 20px; background: var(--bg-2); color: var(--t-1); cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill.on { border-color: var(--gold); color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
+  .pill.all { border-style: dashed; color: var(--t-2); }
+  .pop-box { margin-top: 6px; border: 1px solid var(--l-1); border-radius: 4px; background: var(--bg-in); padding: 6px; }
+  .pop-search { width: 100%; height: 24px; background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-1); font-size: 12px; padding: 0 8px; }
+  .pop-list { max-height: 170px; overflow: auto; margin-top: 6px; display: flex; flex-direction: column; }
+  .pop-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; padding: 3px 8px; background: transparent; border: 0; border-top: 1px solid var(--l-1); color: var(--t-1); font-size: 12px; cursor: pointer; text-align: left; }
+  .pop-row.on { box-shadow: inset 2px 0 0 var(--gold); }
+  .pop-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pop-risk { font-family: var(--font-mono, "JetBrains Mono", monospace); font-size: 11.5px; color: var(--t-3); }
+  .pop-empty { padding: 8px; font-size: 12px; color: var(--t-3); }
+  .slot-current { margin-top: 6px; font-size: 11.5px; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .temp-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .tf { display: grid; grid-template-columns: 86px 1fr; align-items: center; gap: 8px; font-size: 12px; }
+  .tf span { color: var(--t-3); font-size: 11.5px; }
+  .tf input { height: 24px; background: var(--bg-in); border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-1); font-size: 12.5px; padding: 0 8px; width: 100%; }
+  .temp-err { color: var(--err); font-size: 11.5px; line-height: 1.45; }
+  .reg-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .sheet-head { height: 40px; min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--l-1); }
+  .seg { display: inline-flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
+  .seg button { height: 24px; padding: 0 10px; font-size: 12px; background: transparent; border: 0; color: var(--t-3); cursor: pointer; white-space: nowrap; }
+  .seg button.on { color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
+  .seg.small button { height: 22px; font-size: 11.5px; padding: 0 7px; }
+  .sheet-rows { flex: 1; overflow: auto; padding: 6px 12px; }
+  .sh-row { display: grid; grid-template-columns: 92px 1fr auto; align-items: center; gap: 8px; height: 32px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
+  .sh-k { font-size: 12px; color: var(--t-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sh-cell { display: flex; align-items: center; gap: 8px; min-width: 0; height: 32px; }
+  .sh-val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--t-1); }
+  .sh-input, .sh-select { height: 24px; width: 100%; background: var(--bg-in); border: 1px solid var(--gold); border-radius: 3px; color: var(--t-1); font-size: 12.5px; padding: 0 8px; }
+  .sh-act { display: flex; align-items: center; gap: 4px; }
+  .cp { height: 22px; padding: 0 7px; font-size: 11.5px; background: transparent; border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-2); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .pwd-seg { flex-shrink: 0; }
+  .otp-strip { display: flex; align-items: center; gap: 8px; min-height: 32px; margin: 6px 12px 0; padding: 4px 10px; border: 1px solid var(--l-1); border-radius: 4px; font-size: 12px; }
+  .otp-k { color: var(--t-3); font-size: 11.5px; }
+  .otp-v { font-size: 13px; letter-spacing: 0.08em; }
+  .receipt { margin: 8px 12px 0; border: 1px solid var(--l-1); border-radius: 4px; }
+  .receipt summary { height: 32px; display: flex; align-items: center; padding: 0 10px; font-size: 12.5px; cursor: pointer; }
+  .rc-grid { padding: 2px 10px 8px; }
+  .err-box, .ok-box, .preview-note { margin: 8px 12px 0; border: 1px solid var(--l-1); border-radius: 4px; padding: 6px 10px; font-size: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .err-box { color: var(--err); border-color: var(--err); }
+  .ok-box { color: var(--t-1); }
+  .preview-note { color: var(--t-3); font-size: 11.5px; }
+  .sheet-foot { min-height: 48px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--l-1); background: var(--bg-1); position: sticky; bottom: 0; }
+  .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 100; }
+  .modal { width: 420px; max-width: calc(100vw - 48px); background: var(--bg-2); border: 1px solid var(--l-1); border-radius: 6px; padding: 14px; }
+  .modal-title { font-size: 14px; margin-bottom: 8px; }
+  .modal-rows { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; margin-bottom: 12px; }
+  .modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .cd { margin-right: auto; font-size: 12.5px; color: var(--t-2); }
 </style>
