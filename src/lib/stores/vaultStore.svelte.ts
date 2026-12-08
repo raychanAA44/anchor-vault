@@ -238,7 +238,7 @@ function toIpcError(err: unknown): IpcError {
     if (typeof e.code === "string" && (valid as string[]).includes(e.code)) {
       return {
         code: e.code as IpcErrorCode,
-        message: typeof e.message === "string" ? e.message : "IPC 调用失败",
+        message: typeof e.message === "string" ? e.message : (appState.lang === "zh" ? "IPC 调用失败" : "IPC call failed"),
         ...(typeof e.detail === "string" ? { detail: e.detail } : {}),
       };
     }
@@ -248,13 +248,13 @@ function toIpcError(err: unknown): IpcError {
   }
   if (typeof err === "string") return { code: "internal", message: err };
   if (err instanceof Error) return { code: "internal", message: err.message };
-  return { code: "internal", message: "未知 IPC 错误" };
+  return { code: "internal", message: appState.lang === "zh" ? "未知 IPC 错误" : "Unknown IPC error" };
 }
 
 function previewRejected(): IpcError {
   return {
     code: "not_implemented",
-    message: "预览模式·非持久化：请在桌面端 Tauri 内运行以读写真实保险库",
+    message: appState.lang === "zh" ? "预览模式·非持久化：请在桌面端 Tauri 内运行以读写真实保险库" : "Preview mode · non-persistent: run inside desktop Tauri to read and write the real vault",
   };
 }
 
@@ -1107,10 +1107,14 @@ class VaultStoreState {
       return {
         tool: request.tool,
         latency_ms: 0,
-        summary: `预览模式·非持久化：本地工具 ${request.tool} 未执行，未创建任何待审变更`,
+        summary: appState.lang === "zh"
+          ? `预览模式·非持久化：本地工具 ${request.tool} 未执行，未创建任何待审变更`
+          : `Preview mode · non-persistent: local tool ${request.tool} did not run; no proposals created`,
         findings: [],
         created_proposal_ids: [],
-        raw_lines: ["Preview Mode · local tool not executed", "未连接 SQLCipher 真相库，未生成待审提案"],
+        raw_lines: appState.lang === "zh"
+          ? ["预览模式 · 本地工具未执行", "未连接本地加密库，未生成待审提案"]
+          : ["Preview Mode · local tool not executed", "Local encrypted vault is not connected; no proposals created"],
       };
     }
     return withLoading(async () => {
@@ -1120,7 +1124,7 @@ class VaultStoreState {
         return {
           tool: request.tool,
           latency_ms: 0,
-          summary: "会话已重置，本地工具结果已丢弃",
+          summary: appState.lang === "zh" ? "会话已重置，本地工具结果已丢弃" : "Session reset; local tool results discarded",
           findings: [],
           created_proposal_ids: [],
           raw_lines: [],
@@ -1139,7 +1143,7 @@ class VaultStoreState {
         endpoint: "127.0.0.1:11434",
         latency_ms: 0,
         fallback_mode: "local_rules",
-        message: "Preview Mode · 未连接本地 Ollama，指令台保持本地规则降级",
+        message: appState.lang === "zh" ? "预览模式 · 未连接本机模型，数字助手保持本地规则降级" : "Preview Mode · local model unavailable; Assistant stays on local rules",
       };
       vaultStore.ollamaProbe = preview;
       return preview;
@@ -1153,7 +1157,7 @@ class VaultStoreState {
           endpoint: "127.0.0.1:11434",
           latency_ms: 0,
           fallback_mode: "local_rules",
-          message: "会话已重置，探活结果已丢弃",
+          message: appState.lang === "zh" ? "会话已重置，探活结果已丢弃" : "Session reset; probe results discarded",
         };
       }
       vaultStore.ollamaProbe = probe;
@@ -1173,12 +1177,20 @@ class VaultStoreState {
           ollama_status: "offline",
           redacted_count: 0,
           airgap_payload_preview: "(preview)",
-          trace_steps: [
-            "Preview Mode · 本地规则识别注册预填意图，未调用 Ollama",
-            "Preview Mode · 生成非持久化示例 diff，未写入注册台",
-            "Preview Mode · 注入需人工确认，不落盘、不创建待审变更",
-          ],
-          summary: "预览模式·非持久化：注册预填意图已识别，以下 diff 仅供演示，未写入任何数据",
+          trace_steps: appState.lang === "zh"
+            ? [
+                "预览模式 · 本地规则识别注册预填意图，未调用本机模型",
+                "预览模式 · 生成非持久化示例差异，未写入注册台",
+                "预览模式 · 注入需人工确认，不落盘、不创建待审变更",
+              ]
+            : [
+                "Preview Mode · local rules detected a registration prefill intent; no local model called",
+                "Preview Mode · generated a non-persistent sample diff; nothing written to Register",
+                "Preview Mode · injection needs human confirmation; nothing persisted or staged",
+              ],
+          summary: appState.lang === "zh"
+            ? "预览模式·非持久化：注册预填意图已识别，以下差异仅供演示，未写入任何数据"
+            : "Preview mode · non-persistent: registration prefill intent detected; the diff below is a demo and nothing was written",
           diffs: [
             { slot_key: "email", label: "Email", old_value: "", new_value: "preview@example.com" },
           ],
@@ -1192,8 +1204,8 @@ class VaultStoreState {
         ollama_status: "offline",
         redacted_count: 0,
         airgap_payload_preview: "(preview)",
-        trace_steps: ["Preview Mode · 未匹配注册预填意图，指令台未执行"],
-        summary: "预览模式·非持久化：未匹配注册预填意图，未产生可注入 diff",
+        trace_steps: [appState.lang === "zh" ? "预览模式 · 未匹配注册预填意图，数字助手未执行" : "Preview Mode · no registration prefill intent matched; Assistant did not run"],
+        summary: appState.lang === "zh" ? "预览模式·非持久化：未匹配注册预填意图，未产生可注入差异" : "Preview mode · non-persistent: no registration prefill intent matched; no injectable diff produced",
         diffs: [],
         can_inject: false,
       };
@@ -1210,7 +1222,7 @@ class VaultStoreState {
           redacted_count: 0,
           airgap_payload_preview: "(preview)",
           trace_steps: [],
-          summary: "会话已重置，指令台结果已丢弃",
+          summary: appState.lang === "zh" ? "会话已重置，数字助手结果已丢弃" : "Session reset; Assistant results discarded",
           diffs: [],
           can_inject: false,
         };

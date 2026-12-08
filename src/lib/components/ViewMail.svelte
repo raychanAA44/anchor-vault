@@ -32,11 +32,12 @@
     fetchMailRemoteImages,
     listProxyNodeDetails,
   } from "../stores/vaultStore.svelte";
-  import { t } from "../i18n";
+  import { t, entityStatusLabel } from "../i18n";
   import {
     navigationStore,
     openDrawer,
     closeDrawer,
+    registerEscHandler,
     setMailChannelDraft,
     openTarget,
     returnToOrigin,
@@ -969,6 +970,24 @@
   }
 
   onMount(() => {
+    const unregister = registerEscHandler("mail-channel-drawer", () => {
+      if (!drawerOpen || drawerBusy || oauthBusy) return false;
+      closeDrawerReset();
+      return true;
+    });
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || appState.locked) return;
+      if (!drawerOpen || drawerBusy || oauthBusy) return;
+      closeDrawerReset();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      unregister();
+      window.removeEventListener("keydown", onKey, true);
+    };
+  });
+
+  onMount(() => {
     if (!hasTauriRuntime()) return;
     void listEntities({}).catch(() => {});
     void refreshProxyDetails();
@@ -1421,7 +1440,7 @@
           {#each boundAccounts as acc (acc.entity_id)}
             <div class="acc-row">
               <span class="acc-name">{acc.display_name}</span>
-              <span class="tag">{acc.status}</span>
+              <span class="tag">{entityStatusLabel(acc.status)}</span>
               <span style="flex:1;"></span>
               <button class="cp" onclick={() => jumpVault(acc.entity_id)}>{t("mail_jump_vault")}</button>
             </div>
@@ -1473,7 +1492,7 @@
               onclick={() => { drawerProto = "proton_bridge"; }}
             >
               <strong>{t("mail_proto_bridge")}</strong>
-              <span class="hint">127.0.0.1</span>
+              <span class="hint">{appState.lang === "zh" ? "本机客户端桥接" : "Local desktop bridge"}</span>
             </button>
             <button
               class="proto"
@@ -1538,7 +1557,7 @@
               <div class="f-lbl">{appState.lang === "zh" ? "Client Secret（可选，仅本次使用）" : "Client secret (optional, single use)"}</div>
               <input class="f-in" type="password" bind:value={drawerClientSecret} autocomplete="new-password" placeholder="—" />
               <div class="f-lbl">Redirect URI（{appState.lang === "zh" ? "可选" : "optional"}）</div>
-              <input class="f-in" bind:value={drawerRedirectUri} autocomplete="off" placeholder="http://127.0.0.1/callback" />
+              <input class="f-in" bind:value={drawerRedirectUri} autocomplete="off" placeholder="http://localhost/callback" />
               <div class="st-row">
                 <span class="st-label">{appState.lang === "zh" ? "启用本机回调监听" : "Enable local callback listener"}</span>
                 <button class="st-toggle" class:on={drawerUseLoopback} onclick={() => { drawerUseLoopback = !drawerUseLoopback; }} aria-pressed={drawerUseLoopback}>
@@ -1569,10 +1588,10 @@
               <div class="auth-preview f-mono">{oauthAuthorizeUrl}</div>
               <div class="st-hint f-mono">{appState.lang === "zh" ? "在与代理一致的隔离浏览器中打开，登录后复制完整回调 URL" : "Open in an isolated browser matching the proxy, then paste the full callback URL"}{oauthLoopbackListening ? (appState.lang === "zh" ? " · 本地监听中，收到后自动填充" : " · loopback listening") : ""}</div>
               <div class="f-lbl">{appState.lang === "zh" ? "回调 URL" : "Callback URL"}</div>
-              <input class="f-in" bind:value={oauthCallbackUrl} autocomplete="off" placeholder="https://... / http://127.0.0.1/..." />
+              <input class="f-in" bind:value={oauthCallbackUrl} autocomplete="off" placeholder="https://..." />
             {:else}
               <div class="f-lbl">{appState.lang === "zh" ? "回调 URL" : "Callback URL"}</div>
-              <input class="f-in" bind:value={oauthCallbackUrl} autocomplete="off" placeholder="https://... / http://127.0.0.1/..." />
+              <input class="f-in" bind:value={oauthCallbackUrl} autocomplete="off" placeholder="https://..." />
             {/if}
             {#if oauthError}
               <div class="warn-t" role="alert">{oauthError}</div>
@@ -1627,7 +1646,7 @@
             </div>
             <div class="f-lbl">{t("mail_user")}</div>
             <input class="f-in" bind:value={drawerUser} autocomplete="off" />
-            <div class="f-lbl">{appState.lang === "zh" ? "应用专用密码（仅写入加密冷块）" : "App password (sealed)"}</div>
+            <div class="f-lbl">{appState.lang === "zh" ? "应用专用密码（本地加密保存）" : "App password (encrypted locally)"}</div>
             <input class="f-in" type="password" bind:value={drawerSecret} autocomplete="new-password" />
             <div class="f-lbl">{t("mail_proxy")}</div>
             <select class="f-in" bind:value={drawerProxy}>
@@ -1788,10 +1807,11 @@
   .acc-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 4px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
   .acc-name { color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
 
-  .drawer-bg { position: fixed; inset: 0; z-index: var(--z-drawer); background: var(--drawer-scrim); display: flex; justify-content: flex-end; }
+  .drawer-bg { position: fixed; inset: 0; z-index: 160; background: rgba(0, 0, 0, 0.55); display: flex; justify-content: flex-end; }
   .drawer {
     width: 360px; max-width: 92vw; height: 100%; background: var(--bg-1);
     border-left: 1px solid var(--l-2); display: flex; flex-direction: column; min-height: 0;
+    position: relative; z-index: 161;
   }
   .drawer-head {
     height: 40px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
