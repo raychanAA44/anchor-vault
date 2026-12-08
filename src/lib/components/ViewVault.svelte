@@ -4,8 +4,10 @@
 -->
 <script lang="ts">
   import { onMount, onDestroy, untrack } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
+    hasTauriRuntime,
     vaultStore,
     listEntities,
     listGroups,
@@ -49,7 +51,7 @@
   } from "../vault/validators";
   import { totpNow } from "../vault/totp";
   import { buildHaystack, matchesQuery } from "../vault/searchIndex";
-  import type { EntityType, RiskStatus, SecretRef, ServerEntry, FieldHistoryEntry } from "../types";
+  import type { EntityDetail, EntityType, RiskStatus, SecretRef, ServerEntry, FieldHistoryEntry } from "../types";
 
   type TopCat = "all" | "account" | "core" | "network";
 
@@ -83,7 +85,6 @@
   let totpPlain = $state<string | null>(null);
   let totpCode = $state("");
   let totpLeft = $state(0);
-  let totpTimer: ReturnType<typeof setInterval> | null = null;
 
   let historyList = $state<FieldHistoryEntry[]>([]);
   let historyLoading = $state(false);
@@ -111,7 +112,7 @@
     tags: "",
     notes: "",
     platformName: "",
-    serviceType: "web",
+    serviceType: "social_custom",
     loginUrl: "",
     loginMethod: "password",
     handle: "",
@@ -127,7 +128,7 @@
     pan: "",
     expiry: "",
     cvv: "",
-    brand: "unknown",
+    brand: "other",
     currency: "",
     holderId: "",
     billingId: "",
@@ -272,6 +273,62 @@
   });
   const heatRegs = $derived.by(() => Array.from(new Set(entities.map((e) => e.region_code ?? "—"))).slice(0, 6));
 
+  const SEARCH_EXTRA_KEYS = ["handle", "account_identifier", "account_id", "address", "recovery_email", "last4", "number_digits", "postal_code", "line1", "city", "host", "notes", "label", "platform_name", "first_name", "last_name"];
+  const VALID_SERVICE_TYPES = ["cloud_servers", "ai_compute", "finance_payments", "dev_ops", "subscriptions", "network_proxies", "social_custom"];
+  const VALID_CARD_BRANDS = ["visa", "mastercard", "amex", "unionpay", "jcb", "discover", "other"];
+  const VALID_DOCUMENT_TYPES = ["passport", "drivers_license", "residence_card", "brp", "ein", "national_id", "other"];
+
+  function collectExtraParts(a: Record<string, unknown>): string {
+    const parts: string[] = [];
+    for (const k of SEARCH_EXTRA_KEYS) {
+      const v = a[k];
+      if (typeof v === "string" && v.trim()) parts.push(v.trim());
+    }
+    return parts.join(" ").slice(0, 500);
+  }
+
+  function normalizeServiceType(v: unknown): string {
+    const s = typeof v === "string" ? v.trim() : "";
+    return VALID_SERVICE_TYPES.includes(s) ? s : "social_custom";
+  }
+
+  function normalizeBrand(v: unknown): string {
+    const s = typeof v === "string" ? v.trim() : "";
+    return VALID_CARD_BRANDS.includes(s) ? s : "other";
+  }
+
+  let hydrateSeq = 0;
+
+  function hydrateSearchExtras(): void {
+    if (!hasTauriRuntime()) return;
+    hydrateSeq += 1;
+    const runId = hydrateSeq;
+    void (async () => {
+      const items = (vaultStore.entities ?? []).slice(0, 200);
+      for (let i = 0; i < items.length; i += 8) {
+        if (runId !== hydrateSeq) return;
+        const batch = items.slice(i, i + 8).filter((e) => !searchExtra[e.id]);
+        if (batch.length === 0) continue;
+        const results = await Promise.all(
+          batch.map((e) => invoke<EntityDetail>("vault_get_entity", { entity_id: e.id }).catch(() => null)),
+        );
+        if (runId !== hydrateSeq) return;
+        let changed = false;
+        const next = { ...untrack(() => searchExtra) };
+        for (const d of results) {
+          if (!d) continue;
+          const a = d.entity.attributes as unknown as Record<string, unknown>;
+          const parts = collectExtraParts(a);
+          if (parts) {
+            next[d.entity.id] = parts;
+            changed = true;
+          }
+        }
+        if (changed) searchExtra = next;
+      }
+    })();
+  }
+
   async function reload(): Promise<void> {
     try {
       await Promise.all([listEntities({}), listGroups()]);
@@ -284,6 +341,7 @@
         await listMailChannels();
       } catch { /* 忽略 */ }
     }
+    hydrateSearchExtras();
   }
 
   async function selectEntity(id: string): Promise<void> {
@@ -366,6 +424,7 @@
     }
     try {
       const attrs = { ...(ent.attributes as unknown as Record<string, unknown>) };
+      delete attrs["mail_channel"];
       if (field === "display_name" || field === "region_code" || field === "notes") {
         if (field === "display_name") {
           if (!val) {
@@ -421,10 +480,10 @@
   function resetForm(): void {
     form = {
       displayName: "", region: "", tags: "", notes: "",
-      platformName: "", serviceType: "web", loginUrl: "", loginMethod: "password", handle: "", password: "", totp: "",
+      platformName: "", serviceType: "social_custom", loginUrl: "", loginMethod: "password", handle: "", password: "", totp: "",
       primaryEmailId: "", regIdentityId: "",
       consoleUrl: "", accountId: "", tenancyId: "", rootCred: "",
-      label: "", pan: "", expiry: "", cvv: "", brand: "unknown", currency: "", holderId: "", billingId: "",
+      label: "", pan: "", expiry: "", cvv: "", brand: "other", currency: "", holderId: "", billingId: "",
       emailAddr: "", recoveryEmail: "", emailMethod: "password", ownerId: "",
       firstName: "", lastName: "", companyName: "", dob: "", docLast4: "",
       line1: "", line2: "", city: "", adminArea: "", postal: "", country: "", countryCode: "",
@@ -478,7 +537,7 @@
     form.notes = s("notes");
     if (ty === "platform_account") {
       form.platformName = s("platform_name") || ent.display_name;
-      form.serviceType = s("service_type") || "web";
+      form.serviceType = normalizeServiceType(s("service_type"));
       form.loginUrl = s("login_url");
       form.loginMethod = s("login_method") || "password";
       form.handle = s("handle");
@@ -490,14 +549,14 @@
       form.tenancyId = s("tenancy_id");
     } else if (ty === "card") {
       form.label = s("label");
-      form.brand = s("brand") || "unknown";
+      form.brand = normalizeBrand(s("brand"));
       form.currency = s("currency");
       form.holderId = s("holder_identity_id");
       form.billingId = s("billing_address_id");
       const m = a["expiry_month"];
       const y = a["expiry_year"];
       if (typeof m === "number" && typeof y === "number") {
-        form.expiry = String(m).padStart(2, "0") + "/" + String(y).padStart(2, "0");
+        form.expiry = String(m).padStart(2, "0") + "/" + String(y).slice(-2).padStart(2, "0");
       }
     } else if (ty === "email") {
       form.emailAddr = s("address");
@@ -594,11 +653,46 @@
     if (drawerType === "ssh_key") {
       if (!form.displayName.trim()) errs.displayName = zh ? "请填写名称" : "Name required";
       if (drawerMode === "create" && !form.sshPub.trim()) errs.sshPub = zh ? "请填写公钥" : "Public key required";
+      else if (drawerMode === "create" && !form.sshFp.trim() && !isPlausibleOpenSsh(form.sshPub)) {
+        errs.sshFp = zh ? "请填写指纹或粘贴标准公钥" : "Fingerprint or valid OpenSSH public key required";
+      }
     }
     const re = regionError(form.region, langKey);
     if (re) errs.region = re;
     formErrors = errs;
     return Object.keys(errs).length === 0;
+  }
+
+  function isPlausibleOpenSsh(pubKey: string): boolean {
+    const parts = (pubKey ?? "").trim().split(/\s+/);
+    if (parts.length < 2) return false;
+    const b64 = parts[1].trim();
+    if (b64.length < 8 || !/^[A-Za-z0-9+/=_-]+$/.test(b64)) return false;
+    try {
+      const normalized = b64.replace(/-/g, "+").replace(/_/g, "/");
+      atob(normalized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function computeSshFingerprint(pubKey: string): Promise<string> {
+    const parts = (pubKey ?? "").trim().split(/\s+/);
+    if (parts.length < 2) throw new Error("invalid public key");
+    const b64 = parts[1].trim();
+    const normalized = b64.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(normalized);
+    const raw = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) raw[i] = binary.charCodeAt(i);
+    // Uint8Array<ArrayBuffer> vs ArrayBufferLike mismatch: copy into a fresh ArrayBuffer for TS DOM lib.
+    const buf = new ArrayBuffer(raw.length);
+    new Uint8Array(buf).set(raw);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", buf);
+    const bytes = new Uint8Array(digest);
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return "SHA256:" + btoa(s).replace(/=+$/, "");
   }
 
   async function sealIfFilled(text: string, kind: SecretRef["kind"], orig?: SecretRef | undefined): Promise<SecretRef | undefined> {
@@ -635,16 +729,24 @@
   }
 
   async function buildAttributes(): Promise<Record<string, unknown> | null> {
-    const a: Record<string, unknown> = {};
+    const a: Record<string, unknown> = drawerMode === "edit" ? { ...editOrigAttrs } : {};
+    delete a["mail_channel"];
+    const setOrDel = (key: string, raw: string): void => {
+      const v = (raw ?? "").trim();
+      if (v) a[key] = v;
+      else if (drawerMode === "edit") delete a[key];
+    };
     if (drawerType === "platform_account") {
       a["platform_name"] = form.platformName.trim() || form.displayName.trim();
-      a["service_type"] = form.serviceType.trim() || "web";
-      if (form.loginUrl.trim()) a["login_url"] = form.loginUrl.trim();
+      a["service_type"] = normalizeServiceType(form.serviceType);
+      setOrDel("login_url", form.loginUrl);
       a["login_method"] = form.loginMethod;
-      if (form.handle.trim()) a["handle"] = form.handle.trim();
-      if (form.primaryEmailId) a["primary_email_id"] = form.primaryEmailId;
-      if (form.regIdentityId) a["registration_identity_id"] = form.regIdentityId;
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("handle", form.handle);
+      if (form.primaryEmailId.trim()) a["primary_email_id"] = form.primaryEmailId.trim();
+      else if (drawerMode === "edit") delete a["primary_email_id"];
+      if (form.regIdentityId.trim()) a["registration_identity_id"] = form.regIdentityId.trim();
+      else if (drawerMode === "edit") delete a["registration_identity_id"];
+      setOrDel("notes", form.notes);
       const pwdRef = await sealIfFilled(form.password, "password", editOrigAttrs["password_ref"] as SecretRef | undefined);
       if (pwdRef) a["password_ref"] = pwdRef;
       const totpRef = await sealIfFilled(form.totp, "totp_secret", editOrigAttrs["totp_secret_ref"] as SecretRef | undefined);
@@ -655,10 +757,9 @@
         return null;
       }
       a["console_url"] = form.consoleUrl.trim();
-      if (form.accountId.trim()) a["account_id"] = form.accountId.trim();
-      if (form.tenancyId.trim()) a["tenancyId"] = form.tenancyId.trim();
-      if (form.tenancyId.trim()) a["tenancy_id"] = form.tenancyId.trim();
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("account_id", form.accountId);
+      setOrDel("tenancy_id", form.tenancyId);
+      setOrDel("notes", form.notes);
       const rootRef = await sealIfFilled(form.rootCred, "password", editOrigAttrs["root_credential_ref"] as SecretRef | undefined);
       if (rootRef) a["root_credential_ref"] = rootRef;
       if (drawerMode === "edit") {
@@ -680,11 +781,14 @@
         }
       } else {
         a["last4"] = (editOrigAttrs["last4"] as string) ?? "";
+        if (editOrigAttrs["pan_ref"]) a["pan_ref"] = editOrigAttrs["pan_ref"];
       }
       a["label"] = form.label.trim() || form.displayName.trim();
-      a["brand"] = form.brand || "unknown";
+      a["brand"] = normalizeBrand(form.brand);
       if (form.currency.trim()) a["currency"] = form.currency.trim().toUpperCase();
-      if (form.holderId) a["holder_identity_id"] = form.holderId;
+      else if (drawerMode === "edit") delete a["currency"];
+      if (form.holderId.trim()) a["holder_identity_id"] = form.holderId.trim();
+      else if (drawerMode === "edit") delete a["holder_identity_id"];
       const exp = parseExpiry(form.expiry.trim());
       if (exp) {
         a["expiry_month"] = exp.month;
@@ -696,63 +800,89 @@
       const cvvRef = await sealIfFilled(form.cvv, "cvv", editOrigAttrs["cvv_ref"] as SecretRef | undefined);
       if (cvvRef) a["cvv_ref"] = cvvRef;
       else if (drawerMode === "edit" && editOrigAttrs["cvv_ref"]) a["cvv_ref"] = editOrigAttrs["cvv_ref"];
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("notes", form.notes);
       a["_needBilling"] = true;
     } else if (drawerType === "email") {
       a["address"] = form.emailAddr.trim();
-      if (form.recoveryEmail.trim()) a["recovery_email"] = form.recoveryEmail.trim();
+      setOrDel("recovery_email", form.recoveryEmail);
       a["login_method"] = form.emailMethod || "password";
-      if (form.ownerId) a["owner_identity_id"] = form.ownerId;
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      if (form.ownerId.trim()) a["owner_identity_id"] = form.ownerId.trim();
+      else if (drawerMode === "edit") delete a["owner_identity_id"];
+      setOrDel("notes", form.notes);
     } else if (drawerType === "identity") {
-      if (form.firstName.trim()) a["first_name"] = form.firstName.trim();
-      if (form.lastName.trim()) a["last_name"] = form.lastName.trim();
-      if (form.companyName.trim()) a["chinese_name"] = form.companyName.trim();
-      a["subject_type"] = "person";
-      if (form.dob.trim()) a["date_of_birth"] = form.dob.trim();
-      if (form.docLast4.trim()) a["documents"] = [{ last4: form.docLast4.trim().slice(-4) }];
-      else if (drawerMode === "edit" && editOrigAttrs["documents"]) a["documents"] = editOrigAttrs["documents"];
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("first_name", form.firstName);
+      setOrDel("last_name", form.lastName);
+      setOrDel("chinese_name", form.companyName);
+      a["subject_type"] = "natural_person";
+      setOrDel("date_of_birth", form.dob);
+      if (form.docLast4.trim()) {
+        const origDocs = editOrigAttrs["documents"];
+        const docsArr = Array.isArray(origDocs) ? (origDocs as Array<Record<string, unknown>>) : [];
+        const d0 = docsArr.length > 0 ? docsArr[0] : undefined;
+        const origDocType = typeof d0?.["document_type"] === "string" ? (d0["document_type"] as string) : "";
+        const nextD0: Record<string, unknown> = { ...(d0 ?? {}), document_type: origDocType || "other", last4: form.docLast4.trim().slice(-4) };
+        a["documents"] = [nextD0, ...docsArr.slice(1)];
+      } else if (drawerMode === "edit") {
+        if (editOrigAttrs["documents"] !== undefined) a["documents"] = editOrigAttrs["documents"];
+        else delete a["documents"];
+      }
+      setOrDel("notes", form.notes);
     } else if (drawerType === "address") {
       a["line1"] = form.line1.trim();
-      if (form.line2.trim()) a["line2"] = form.line2.trim();
-      if (form.city.trim()) a["city"] = form.city.trim();
-      if (form.adminArea.trim()) a["admin_area"] = form.adminArea.trim();
+      setOrDel("line2", form.line2);
+      setOrDel("city", form.city);
+      setOrDel("admin_area", form.adminArea);
       a["postal_code"] = form.postal.trim();
       a["country_code"] = form.country.trim().toUpperCase() || "US";
-      if (form.label.trim()) a["label"] = form.label.trim();
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("label", form.label);
+      setOrDel("notes", form.notes);
     } else if (drawerType === "phone") {
       a["country_code"] = form.countryCode.trim() || "+86";
       a["number_digits"] = digitsOnly(form.phoneNumber);
-      if (form.carrier.trim()) a["carrier"] = form.carrier.trim();
+      setOrDel("carrier", form.carrier);
       a["line_type"] = form.lineType || "unknown";
-      if (form.ownerId) a["owner_identity_id"] = form.ownerId;
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      if (form.ownerId.trim()) a["owner_identity_id"] = form.ownerId.trim();
+      else if (drawerMode === "edit") delete a["owner_identity_id"];
+      setOrDel("notes", form.notes);
     } else if (drawerType === "proxy_node") {
       a["name"] = form.displayName.trim();
-      if (form.proxyHost.trim()) a["host"] = form.proxyHost.trim();
+      setOrDel("host", form.proxyHost);
       if (form.proxyPort.trim()) a["port"] = Number(form.proxyPort.trim());
+      else if (drawerMode === "edit") delete a["port"];
       a["protocol"] = form.proxyProto || "socks5";
-      if (form.proxyPostal.trim()) a["target_postal_code"] = form.proxyPostal.trim();
+      setOrDel("target_postal_code", form.proxyPostal);
       if (form.region.trim()) a["region_code"] = form.region.trim().toUpperCase();
-      a["notes"] = form.proxyNotes.trim() || form.notes.trim() || "";
+      else if (drawerMode === "edit") delete a["region_code"];
+      {
+        const combined = form.proxyNotes.trim() || form.notes.trim();
+        if (combined) a["notes"] = combined;
+        else if (drawerMode === "edit") delete a["notes"];
+      }
     } else if (drawerType === "ssh_key") {
       a["algorithm"] = form.sshAlgo || "ed25519";
       if (form.sshPub.trim()) a["public_key"] = form.sshPub.trim();
       else if (drawerMode === "edit" && editOrigAttrs["public_key"]) a["public_key"] = editOrigAttrs["public_key"];
       if (form.sshFp.trim()) a["fingerprint"] = form.sshFp.trim();
       else if (drawerMode === "edit" && editOrigAttrs["fingerprint"]) a["fingerprint"] = editOrigAttrs["fingerprint"];
-      if (form.sshComment.trim()) a["comment"] = form.sshComment.trim();
+      else if (drawerMode === "edit") delete a["fingerprint"];
+      if (!a["fingerprint"] && typeof a["public_key"] === "string" && (a["public_key"] as string).trim()) {
+        try {
+          a["fingerprint"] = await computeSshFingerprint(a["public_key"] as string);
+        } catch {
+          /* keep missing: validateDrawer blocks create, backend reports edit */
+        }
+      }
+      setOrDel("comment", form.sshComment);
       const pkRef = await sealIfFilled(form.sshPriv, "private_key", editOrigAttrs["private_key_ref"] as SecretRef | undefined);
       if (pkRef) a["private_key_ref"] = pkRef;
       else if (drawerMode === "edit" && editOrigAttrs["private_key_ref"]) a["private_key_ref"] = editOrigAttrs["private_key_ref"];
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      if (form.notes.trim() && !a["comment"]) a["comment"] = form.notes.trim();
+      delete a["notes"];
     } else {
       a["label"] = form.containerLabel.trim() || form.displayName.trim();
       a["container_kind"] = form.containerKind || "other";
-      if (form.profileHint.trim()) a["profile_hint"] = form.profileHint.trim();
-      if (form.notes.trim()) a["notes"] = form.notes.trim();
+      setOrDel("profile_hint", form.profileHint);
+      setOrDel("notes", form.notes);
     }
     return a;
   }
@@ -801,7 +931,7 @@
         }
       }
       if (drawerType === "email" && drawerMode === "edit") {
-        (attrs as Record<string, unknown>)["mail_channel"] = undefined;
+        delete (attrs as Record<string, unknown>)["mail_channel"];
       }
       const payloadAttrs = { kind: drawerType, ...attrs } as unknown as never;
       if (drawerMode === "create") {
@@ -1050,24 +1180,18 @@
     };
   });
   $effect(() => {
-    if (totpTimer) clearInterval(totpTimer);
-    totpTimer = null;
-    if (!totpPlain) return;
+    const plain = totpPlain;
+    if (!plain) return;
     const tick = (): void => {
-      untrack(() => {
-        const r = totpNow(totpPlain as string, Date.now(), 30, 6);
-        if (r) {
-          totpCode = r.code;
-          totpLeft = r.remaining;
-        }
-      });
+      const r = totpNow(plain, Date.now(), 30, 6);
+      if (r) {
+        totpCode = r.code;
+        totpLeft = r.remaining;
+      }
     };
     tick();
-    totpTimer = setInterval(tick, 1000);
-    return () => {
-      if (totpTimer) clearInterval(totpTimer);
-      totpTimer = null;
-    };
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
   });
   $effect(() => {
     const d = detail;
@@ -1081,15 +1205,9 @@
       });
     }
     const a2 = d.entity.attributes as unknown as Record<string, unknown>;
-    const parts: string[] = [];
-    for (const k of ["handle", "address", "number_digits", "postal_code", "notes", "label", "platform_name", "account_id"]) {
-      const v = a2[k];
-      if (typeof v === "string" && v.trim()) parts.push(v.trim());
-    }
-    const last4v = a2["last4"];
-    if (typeof last4v === "string" && last4v) parts.push(last4v);
+    const parts = collectExtraParts(a2);
     untrack(() => {
-      searchExtra = { ...searchExtra, [eid]: parts.join(" ").slice(0, 500) };
+      searchExtra = { ...searchExtra, [eid]: parts };
     });
   });
   $effect(() => {
@@ -1120,11 +1238,10 @@
     return () => {
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("mousedown", onDoc);
-      if (totpTimer) clearInterval(totpTimer);
     };
   });
   onDestroy(() => {
-    if (totpTimer) clearInterval(totpTimer);
+    hydrateSeq += 1;
     revealed = {};
   });
 
@@ -1461,7 +1578,7 @@
               <button class="cp" title={zh ? "纯数字复制" : "Digits"} onclick={() => { void copySecretBlob(panRef.cold_blob_id, ent.id, "pan", "pan", "card_pan_copy"); }}>复制</button>{/if}
             </span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "持卡人" : "Holder"}</span><span class="sh-cell">{#if attrs["holder_identity_id"]}<button class="link" onclick={() => jumpEntity(String(attrs["holder_identity_id"]))}>{entityName(String(attrs["holder_identity_id"]))}</button>{:else}—{/if}</span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "有效期" : "Expiry"}</span><span class="sh-cell"><span class="f-mono">{typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "").padStart(2, "0")}` : "—"}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "")}` : "", "expiry", ent.id); }}>复制</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "有效期" : "Expiry"}</span><span class="sh-cell"><span class="f-mono">{typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "").slice(-2).padStart(2, "0")}` : "—"}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "")}` : "", "expiry", ent.id); }}>复制</button></span></div>
             <div class="sh-row"><span class="sh-k">CVV</span><span class="sh-cell"><span class="f-mono">{revealed[cvvKey] ?? (cvvRef ? "···" : "—")}</span>
               {#if cvvRef}<button class="cp hold" title={zh ? "按住显露" : "Hold"} onpointerdown={() => { void revealToKey(cvvRef.cold_blob_id, cvvKey, ent.id, "cvv"); }} onpointerup={() => hideKey(cvvKey)} onpointerleave={() => hideKey(cvvKey)}>{zh ? "按住显露" : "Hold"}</button>
               <button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copySecretBlob(cvvRef.cold_blob_id, ent.id, "cvv", "cvv", "cvv_copy"); }}>复制</button>{/if}
@@ -1601,6 +1718,7 @@
 
         {#if drawerType === "platform_account"}
           <label class="f-row"><span class="f-lbl">{zh ? "平台名" : "Platform"}</span><input class="f-in" placeholder="GitHub" bind:value={form.platformName} /></label>
+          <label class="f-row"><span class="f-lbl">{zh ? "服务类型" : "Service"}</span><select class="f-in f-mono" bind:value={form.serviceType}><option value="cloud_servers">cloud_servers</option><option value="ai_compute">ai_compute</option><option value="finance_payments">finance_payments</option><option value="dev_ops">dev_ops</option><option value="subscriptions">subscriptions</option><option value="network_proxies">network_proxies</option><option value="social_custom">social_custom</option></select></label>
           <label class="f-row"><span class="f-lbl">{zh ? "登录网址" : "URL"}</span><input class="f-in f-mono" placeholder="https://…" bind:value={form.loginUrl} /></label>
           <div class="f-grid">
             <label class="f-row"><span class="f-lbl">{zh ? "认证方式" : "Auth"}</span><select class="f-in" bind:value={form.loginMethod}><option value="password">{zh ? "账密" : "Password"}</option><option value="google">Google</option><option value="github">GitHub</option><option value="passkey">Passkey</option></select></label>
@@ -1623,7 +1741,7 @@
         {:else if drawerType === "card"}
           <div class="f-grid">
             <label class="f-row"><span class="f-lbl">{zh ? "发卡行 / 卡名" : "Label"}</span><input class="f-in" bind:value={form.label} /></label>
-            <label class="f-row"><span class="f-lbl">{zh ? "品牌" : "Brand"}</span><select class="f-in" bind:value={form.brand}><option value="unknown">—</option><option value="visa">Visa</option><option value="mastercard">Mastercard</option><option value="amex">Amex</option><option value="unionpay">UnionPay</option></select></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "品牌" : "Brand"}</span><select class="f-in" bind:value={form.brand}><option value="other">—</option><option value="visa">Visa</option><option value="mastercard">Mastercard</option><option value="amex">Amex</option><option value="unionpay">UnionPay</option><option value="jcb">JCB</option><option value="discover">Discover</option></select></label>
           </div>
           <label class="f-row"><span class="f-lbl">{zh ? "卡号（必填，12~19 位）" : "PAN"}</span><input class="f-in f-mono" inputmode="numeric" placeholder="6225 …" bind:value={form.pan} /></label>
           {#if formErrors.pan}<div class="f-err">{formErrors.pan}</div>{/if}
@@ -1698,6 +1816,7 @@
           <label class="f-row"><span class="f-lbl">{zh ? "公钥" : "Public"}</span><textarea class="dr-area f-mono" rows={3} placeholder="ssh-ed25519 AAAA…" bind:value={form.sshPub}></textarea></label>
           {#if formErrors.sshPub}<div class="f-err">{formErrors.sshPub}</div>{/if}
           <label class="f-row"><span class="f-lbl">{zh ? "指纹" : "Fingerprint"}</span><input class="f-in f-mono" placeholder="SHA256:…" bind:value={form.sshFp} /></label>
+          {#if formErrors.sshFp}<div class="f-err">{formErrors.sshFp}</div>{/if}
           <label class="f-row"><span class="f-lbl">{zh ? "私钥（留空保留）" : "Private"}</span><input class="f-in f-mono" type="password" autocomplete="new-password" placeholder="·······" bind:value={form.sshPriv} /></label>
         {:else}
           <label class="f-row"><span class="f-lbl">{zh ? "容器名" : "Label"}</span><input class="f-in" bind:value={form.containerLabel} /></label>

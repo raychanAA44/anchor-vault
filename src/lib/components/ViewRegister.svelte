@@ -1,13 +1,13 @@
 <!-- Anchor Vault v4.4 注册台：真实装配 + 零抖动速拷闭环 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
     vaultStore,
     listEntities,
     listGroups,
-    getEntity,
     saveRegistrationDraft,
     commitRegistration,
     upsertEntity,
@@ -16,6 +16,7 @@
     refreshOverview,
     refreshGraphProjection,
     privateCopy,
+    revealSecret,
     getActiveMailOtp,
     listRegistrationDrafts,
     clearConsoleInjection,
@@ -59,7 +60,6 @@
   let pwdMode = $state<PwdMode>("habit");
   let password = $state(generateHabitPassword("GitHub"));
   let peekPwd = $state(false);
-  let peekCvv = $state(false);
 
   let slots = $state<Record<SlotKind, string>>({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
   let checked = $state<Record<SlotKind, boolean>>({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
@@ -216,7 +216,7 @@
 
   function detailOf(id: string): EntityDetail | undefined {
     if (!id) return undefined;
-    return untrack(() => hydrated[id]);
+    return hydrated[id];
   }
 
   function phoneDigits(): string {
@@ -302,6 +302,19 @@
     return displayOf(slots.proxy);
   }
 
+  function edgeSummary(): string {
+    const parts: string[] = [];
+    for (const k of SLOT_KINDS) {
+      if (!checked[k]) continue;
+      const name = tempOn[k] ? `${tempPayload(k)} (${zh ? "临时" : "temp"})` : displayOf(slots[k]) || slots[k].slice(0, 8);
+      parts.push(`${slotLabel(k)}·${name || "—"}`);
+    }
+    if ((authMode === "google" || authMode === "github") && oauthAccountId) {
+      parts.push(`${authLabel()}·${displayOf(oauthAccountId) || oauthAccountId.slice(0, 8)}`);
+    }
+    return parts.length > 0 ? parts.join(" ｜ ") : "—";
+  }
+
   async function copyPlain(text: string, label: string): Promise<void> {
     const body = (text ?? "").trim();
     if (!body || body === "—") {
@@ -323,14 +336,62 @@
   async function copyEntityField(entityId: string, field: string, label: string, fallback: string): Promise<void> {
     if (hasTauriRuntime() && entityId) {
       try {
-        await privateCopy({ target_entity_id: entityId, target_field: field, kind: "copy", context: "registration" }, label);
-        showToast(`${label}${zh ? "已复制" : " copied"}`);
-        return;
+        if (field === "pan_ref" || field === "cvv_ref") {
+          const d = detailOf(entityId);
+          const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+          const ref = attrs?.[field] as { cold_blob_id?: string } | undefined;
+          const blobId = typeof ref?.cold_blob_id === "string" ? ref.cold_blob_id : "";
+          if (blobId) {
+            await privateCopy(
+              {
+                cold_blob_id: blobId,
+                target_entity_id: entityId,
+                target_field: field === "pan_ref" ? "pan" : "cvv",
+                action: field === "pan_ref" ? "card_pan_copy" : "cvv_copy",
+                context: "registration",
+              },
+              label,
+            );
+            showToast(`${label}${zh ? "已复制" : " copied"}`);
+            return;
+          }
+          /* 无冷块指针时走明文兜底 */
+        } else {
+          await privateCopy({ target_entity_id: entityId, target_field: field, kind: "copy", context: "registration" }, label);
+          showToast(`${label}${zh ? "已复制" : " copied"}`);
+          return;
+        }
       } catch {
         /* fall through to plaintext fallback */
       }
     }
     await copyPlain(fallback, label);
+  }
+
+  let revealedCvv = $state("");
+  let cvvRevealSeq = 0;
+
+  async function holdCvvReveal(): Promise<void> {
+    cvvRevealSeq += 1;
+    const seq = cvvRevealSeq;
+    if (appState.mask || tempOn.card || !slots.card) return;
+    const d = detailOf(slots.card);
+    const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
+    const ref = attrs?.cvv_ref as { cold_blob_id?: string } | undefined;
+    const blobId = typeof ref?.cold_blob_id === "string" ? ref.cold_blob_id : "";
+    if (!blobId || !hasTauriRuntime()) return;
+    try {
+      const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: slots.card, target_field: "cvv" });
+      if (seq !== cvvRevealSeq) return;
+      revealedCvv = r.plaintext;
+    } catch {
+      if (seq === cvvRevealSeq) revealedCvv = "";
+    }
+  }
+
+  function clearCvvReveal(): void {
+    cvvRevealSeq += 1;
+    revealedCvv = "";
   }
 
   function startEdit(field: string, current: string): void {
@@ -478,7 +539,7 @@
         temp_id: `draft-${k}-${now}-${seqCounter}`,
         asset_type: SLOT_ASSET[k],
         label,
-        payload_masked: payload.slice(0, 120),
+        payload_masked: k === "card" ? digitsOnly(tempCardNum).slice(-4) : payload.slice(0, 120),
         created_at: now,
       });
     }
@@ -628,10 +689,7 @@
       const tempErr = SLOT_KINDS.map((k) => tempError(k)).find((e) => e !== null);
       if (tempErr) throw new Error(tempErr);
       const draft = await persistDraft();
-      const savedIds = new Set((draft.temp_assets ?? []).map((a) => a.temp_id));
-      const promoteIds = buildTempAssets()
-        .map((a) => a.temp_id)
-        .filter((id) => savedIds.has(id));
+      const promoteIds = (draft.temp_assets ?? []).map((a) => a.temp_id).filter(Boolean);
       const res = await commitRegistration({
         draft_id: draft.id,
         promote_temp_asset_ids: promoteIds.length > 0 ? promoteIds : undefined,
@@ -642,12 +700,14 @@
       const platformEntity = res.platform_entity;
       if (!platformEntity?.id) throw new Error(zh ? "后端未返回平台实体" : "Backend returned no platform entity");
 
+      const prev = (platformEntity.attributes ?? {}) as unknown as Record<string, unknown>;
       let totpRef: unknown = undefined;
       if (receiptTotp.trim()) {
         totpRef = await sealSecret({ kind: "totp_secret", plaintext: receiptTotp.trim(), hint: `${platform} totp` });
       }
+      const prevPwRef = prev.password_ref as never;
       let pwRef: unknown = undefined;
-      if (authMode === "password" && password.trim()) {
+      if (!prevPwRef && authMode === "password" && password.trim()) {
         try {
           pwRef = await sealSecret({ kind: "password", plaintext: password.trim(), hint: `${platform} login` });
         } catch {
@@ -657,17 +717,17 @@
       const noteParts: string[] = [];
       if (receiptAccount.trim()) noteParts.push(`Account ID: ${receiptAccount.trim()}`);
       if (receiptNotes.trim()) noteParts.push(receiptNotes.trim());
-      const prev = (platformEntity.attributes ?? {}) as unknown as Record<string, unknown>;
       const loginMethod = authMode === "google" ? "google" : authMode === "github" ? "github" : authMode === "passkey" ? "passkey" : "password";
       const mergedAttributes = {
         ...(prev as object),
         kind: "platform_account",
         platform_name: platform.trim(),
+        service_type: matchPreset(platform)?.serviceType ?? (prev.service_type as string) ?? "social_custom",
         login_url: loginUrl.trim() || undefined,
         login_method: loginMethod,
         handle: handle.trim() || undefined,
-        primary_email_id: checked.email && !tempOn.email && slots.email ? slots.email : undefined,
-        password_ref: (pwRef as never) ?? (prev.password_ref as never) ?? undefined,
+        primary_email_id: (checked.email && !tempOn.email && slots.email ? slots.email : undefined) ?? (prev.primary_email_id as string | undefined),
+        password_ref: (prev.password_ref as never) ?? (pwRef as never) ?? undefined,
         totp_secret_ref: (totpRef as never) ?? (prev.totp_secret_ref as never) ?? undefined,
         notes: noteParts.length > 0 ? noteParts.join(" ｜ ") : (prev.notes as string | undefined),
       };
@@ -817,20 +877,32 @@
   });
 
   $effect(() => {
-    const key = [slots.email, slots.phone, slots.proxy, slots.id, slots.card, slots.addr].join("|");
-    if (!key || key === "|||||") return;
+    const key = [slots.email, slots.phone, slots.proxy, slots.id, slots.card, slots.addr, billMode].join("|");
+    if (!key || key === "||||||") return;
     const ids = untrack(() => ({ ...slots }));
     const cache = untrack(() => ({ ...hydrated }));
     const missing = Object.values(ids).filter((id) => id && !cache[id]);
     if (missing.length === 0) return;
     let cancelled = false;
     void (async () => {
+      if (!hasTauriRuntime()) return;
       for (const id of missing.slice(0, 6)) {
         try {
-          const d = await getEntity(id);
+          const d = await invoke<EntityDetail>("vault_get_entity", { entity_id: id });
           if (cancelled) return;
           if (d) {
             hydrated = { ...untrack(() => hydrated), [id]: d };
+            const attrs = d.entity.attributes as unknown as Record<string, unknown> | undefined;
+            const billId = typeof attrs?.billing_address_id === "string" ? (attrs.billing_address_id as string) : "";
+            if (billId && !untrack(() => hydrated[billId])) {
+              try {
+                const bd = await invoke<EntityDetail>("vault_get_entity", { entity_id: billId });
+                if (cancelled) return;
+                if (bd) hydrated = { ...untrack(() => hydrated), [billId]: bd };
+              } catch {
+                /* 账单水合失败不阻塞 */
+              }
+            }
           }
         } catch {
           /* 单实体水合失败不阻塞 */
@@ -840,6 +912,14 @@
     return () => {
       cancelled = true;
     };
+  });
+
+  $effect(() => {
+    void slots.card;
+    untrack(() => {
+      cvvRevealSeq += 1;
+      revealedCvv = "";
+    });
   });
 
   $effect(() => {
@@ -1223,23 +1303,23 @@
         {#if checked.card}
           <div class="sh-row">
             <span class="sh-k">{zh ? "卡号" : "PAN"}</span>
-            <div class="sh-cell"><span class="sh-val f-mono">{appState.mask || !peekCvv ? (cardLast4() ? `•••• •••• •••• ${cardLast4()}` : "—") : (tempOn.card ? tempCardNum : `•••• ${cardLast4()}`)}</span></div>
+            <div class="sh-cell"><span class="sh-val f-mono">{appState.mask || !revealedCvv ? (cardLast4() ? `•••• •••• •••• ${cardLast4()}` : "—") : (tempOn.card ? tempCardNum : `•••• ${cardLast4()}`)}</span></div>
             <span class="sh-act"><button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "pan_ref", zh ? "卡号" : "PAN", tempOn.card ? digitsOnly(tempCardNum) : cardLast4())}>{zh ? "纯数字复制" : "Digits"}</button></span>
           </div>
           <div class="sh-row">
             <span class="sh-k">{zh ? "有效期" : "Expiry"}</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(cardExpiry() || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "expiry_month", zh ? "有效期" : "Expiry", cardExpiry())}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act"><button class="cp" onclick={() => copyPlain(cardExpiry(), zh ? "有效期" : "Expiry")}>{zh ? "复制" : "Copy"}</button></span>
           </div>
           <div class="sh-row">
             <span class="sh-k">CVV</span>
-            <div class="sh-cell"><span class="sh-val f-mono">{peekCvv ? (zh ? "已封存" : "Sealed") : "•••"}</span></div>
+            <div class="sh-cell"><span class="sh-val f-mono">{revealedCvv || "•••"}</span></div>
             <span class="sh-act">
               <button
                 class="cp"
-                onpointerdown={() => (peekCvv = true)}
-                onpointerup={() => (peekCvv = false)}
-                onpointerleave={() => (peekCvv = false)}
+                onpointerdown={() => { void holdCvvReveal(); }}
+                onpointerup={() => clearCvvReveal()}
+                onpointerleave={() => clearCvvReveal()}
               >
                 {zh ? "按住显露" : "Hold"}
               </button>
@@ -1388,7 +1468,7 @@
           <div><span>{zh ? "账号" : "Account"}：</span><b>{archiveName}</b></div>
           <div><span>{zh ? "登录地址" : "URL"}：</span><span class="f-mono">{loginUrl || "—"}</span></div>
           <div><span>{zh ? "认证" : "Auth"}：</span><b>{authLabel()}</b></div>
-          <div><span>{zh ? "关联边" : "Edges"}：</span><span>{(authMode === "google" || authMode === "github") && oauthAccountId ? (zh ? "绑定主账号" : "bound main") : "—"}{checked.proxy && slots.proxy ? (zh ? " · 使用出口IP" : " · uses IP") : ""}</span></div>
+          <div><span>{zh ? "关联边" : "Edges"}：</span><span>{edgeSummary()}</span></div>
         </div>
         <div class="modal-foot">
           <span class="cd f-mono">{confirmCount > 0 ? `${confirmCount}s` : zh ? "就绪" : "Ready"}</span>

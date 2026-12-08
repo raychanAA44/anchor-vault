@@ -59,14 +59,18 @@ export function cardError(input: string, lang: string): string {
 }
 
 export function parseExpiry(input: string): { month: number; year: number } | null {
-  const m = (input ?? "").trim().match(/^(0[1-9]|1[0-2])\/(\d{2})$/);
+  const m = (input ?? "").trim().match(/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/);
   if (!m) return null;
-  return { month: Number(m[1]), year: Number(m[2]) };
+  const month = Number(m[1]);
+  let year = Number(m[2]);
+  if (m[2].length === 2) year += 2000;
+  if (year < 2000 || year > 2100) return null;
+  return { month, year };
 }
 
 export function expiryError(input: string, lang: string): string {
   if (!input.trim()) return "";
-  if (!parseExpiry(input.trim())) return lang === "zh" ? "有效期格式应为 MM/YY，如 08/27" : "Use MM/YY";
+  if (!parseExpiry(input.trim())) return lang === "zh" ? "有效期格式应为 MM/YY 或 MM/YYYY，如 08/27" : "Use MM/YY or MM/YYYY";
   return "";
 }
 
