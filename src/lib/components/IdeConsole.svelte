@@ -55,7 +55,7 @@
     SyncConflictDetail,
     SyncConflictFieldChoice,
   } from "../types";
-  import { t } from "../i18n";
+  import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
 
   type Tab = "cmd" | "tools" | "mcp";
   type Fsm =
@@ -122,12 +122,58 @@
   let diffPulseActive = $state(false);
   let diffPulseTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const quickCommands = $derived([
-    { key: "q_risk", cmd: t("q_risk") },
-    { key: "q_ip", cmd: t("q_ip") },
-    { key: "q_orphan", cmd: t("q_orphan") },
-    { key: "q_otp", cmd: t("q_otp") },
-  ]);
+  // P1-02 · 页面上下文联动快捷工具芯片：随当前一级视图自动切换
+  const quickCommands = $derived.by(() => {
+    const zh = appState.lang === "zh";
+    switch (appState.page) {
+      case "overview":
+        return [
+          { key: "ov_audit", cmd: zh ? "/audit 安全体检" : "/audit Security check" },
+          { key: "ov_hist", cmd: zh ? "/history 历史寻迹" : "/history Trace history" },
+          { key: "ov_risk", cmd: t("q_risk") },
+        ];
+      case "vault":
+        return [
+          { key: "va_audit", cmd: zh ? "/audit 去重与孤立检查" : "/audit Dedup & health" },
+          { key: "va_hist", cmd: zh ? "/history 检索历史凭据" : "/history Credential history" },
+          { key: "va_orphan", cmd: t("q_orphan") },
+        ];
+      case "register":
+        return [
+          { key: "re_ip", cmd: zh ? "/ip 检测出口 IP 健康度" : "/ip Check exit IP" },
+          { key: "re_risk", cmd: zh ? "/risk 预检关联风险" : "/risk Preflight risk" },
+          { key: "re_otp", cmd: t("q_otp") },
+        ];
+      case "mail":
+        return [
+          { key: "ma_scan", cmd: zh ? "/mail-scan 发现未纳管账号" : "/mail-scan Unmanaged accounts" },
+          { key: "ma_otp", cmd: t("q_otp") },
+          { key: "ma_audit", cmd: zh ? "/audit 邮箱隔离体检" : "/audit Mail isolation check" },
+        ];
+      case "graph":
+        return [
+          { key: "gr_risk", cmd: zh ? "/risk 定位风险传导链" : "/risk Propagation trace" },
+          { key: "gr_audit", cmd: zh ? "/audit 透视隐性关联" : "/audit Implicit links" },
+          { key: "gr_orphan", cmd: t("q_orphan") },
+        ];
+    }
+  });
+
+  // 切页自动清理上一页残留的输出，避免串页污染（P1-02）
+  let _lastConsolePage = appState.page;
+  $effect(() => {
+    const p = appState.page;
+    if (p !== _lastConsolePage) {
+      _lastConsolePage = p;
+      untrack(() => {
+        if (!running) {
+          artifact = null;
+          trace = [];
+          smState = "IDLE";
+        }
+      });
+    }
+  });
 
   const fsmStates: Fsm[] = [
     "IDLE", "INTENT_PARSE", "AIRGAP_GATE", "TOOL_EXEC",
@@ -153,8 +199,9 @@
     trace = [...trace.map((x) => ({ ...x, state: x.state === "active" ? "done" as const : x.state })), line];
   }
 
-  function fmtMs(ms: number): string {
-    return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
+  function fmtMs(ms: number | undefined): string {
+    const n = typeof ms === "number" && Number.isFinite(ms) ? ms : 0;
+    return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${n.toFixed(1)}ms`;
   }
 
   async function execCmd(raw?: string) {
@@ -609,28 +656,40 @@
     selectedEdgeItems[id] = [];
   }
 
-  /** 子项真实差异：字段补丁 / 冷块指针 / 元数据变更摘要（小字 mono 逐条展示）。 */
+  function proposalSourceLabel(src: string): string {
+    const zh = appState.lang === "zh";
+    if (src === "sync_conflict") return zh ? "多端同步冲突" : "Sync conflict";
+    if (src === "mcp") return zh ? "外部助手提案" : "Assistant proposal";
+    if (src === "import") return zh ? "批量导入提案" : "Import proposal";
+    if (src === "mail_discovery") return zh ? "邮件漏录发现" : "Mail discovery";
+    return src;
+  }
+
+  function proposalActionLabel(act: string): string {
+    const zh = appState.lang === "zh";
+    if (act === "create") return zh ? "新增" : "Create";
+    if (act === "update") return zh ? "更新" : "Update";
+    if (act === "delete") return zh ? "移除" : "Delete";
+    return act;
+  }
+
+  /** 子项真实差异：字段补丁 / 冷块指针 / 元数据变更摘要（业务化可读标签）。 */
   function entityDiffLines(it: StagingEntityItem): string[] {
-    const out: string[] = [`type=${it.entity_type}`];
-    if (it.action !== "create") out.push(`target=${it.target_entity_id ?? "—"}`);
-    if (it.display_name) out.push(`display_name=${it.display_name}`);
-    if (it.region_code) out.push(`region_code=${it.region_code}`);
-    if (it.status) out.push(`status=${it.status}`);
-    if (it.group_ids && it.group_ids.length > 0) out.push(`groups=${it.group_ids.join(",")}`);
-    if (it.tags && it.tags.length > 0) out.push(`tags=${it.tags.join(",")}`);
-    if (it.attributes) {
-      const keys = Object.keys(it.attributes as unknown as Record<string, unknown>);
-      if (keys.length > 0) out.push(`attributes=${keys.join(",")}`);
-    }
+    const zh = appState.lang === "zh";
+    const out: string[] = [`${zh ? "类型" : "Type"}: ${entityTypeLabel(it.entity_type)}`];
+    if (it.display_name) out.push(`${zh ? "名称" : "Name"}: ${it.display_name}`);
+    if (it.region_code) out.push(`${zh ? "地区" : "Region"}: ${it.region_code}`);
+    if (it.status) out.push(`${zh ? "状态" : "Status"}: ${entityStatusLabel(it.status)}`);
+    if (it.tags && it.tags.length > 0) out.push(`${zh ? "标签" : "Tags"}: ${it.tags.join(", ")}`);
     for (const fp of it.field_patches ?? []) {
-      const val = fp.op === "set" && fp.value !== undefined ? `=${String(fp.value)}` : "";
+      const val = fp.op === "set" && fp.value !== undefined ? ` = ${String(fp.value)}` : "";
       out.push(`${fp.field_path} ${fp.op}${val}`);
     }
     for (const cb of it.cold_blob_refs ?? []) {
       const ref = cb.cold_blob_ref
-        ? `blob:${cb.cold_blob_ref.blob_id} · ${cb.cold_blob_ref.byte_len}B`
+        ? `${zh ? "加密附件" : "Blob"} · ${cb.cold_blob_ref.byte_len}B`
         : cb.secret_ref
-          ? `secret:${cb.secret_ref.cold_blob_id}`
+          ? (zh ? "加密密文字段" : "Encrypted secret")
           : "—";
       out.push(`${cb.pointer_field} -> ${ref}`);
     }
@@ -1269,14 +1328,6 @@
             </div>
           {:else}
             <div class="artifact-empty">
-              <div class="fsm-rail f-mono" aria-label="FSM">
-                {#each fsmStates as st, i (st)}
-                  <span class="fsm-step" class:on={smState === st} class:passed={fsmStates.indexOf(smState) > i}>
-                    <i>{String(i + 1).padStart(2, "0")}</i>
-                    {st}
-                  </span>
-                {/each}
-              </div>
               <div class="ae-title">{t("cmd_artifact_title")}</div>
               <p>{t("cmd_artifact_note")}</p>
             </div>
@@ -1331,11 +1382,10 @@
               {#each res.findings as f, i (f.dimension + f.title + i)}
                 <div class="finding" class:ok={f.severity === "ok"} class:warn={f.severity === "warn"} class:err={f.severity === "err"}>
                   <i class="f-dot"></i>
-                  <span class="f-dim f-mono">{f.dimension}</span>
                   <span class="f-title">{f.title}</span>
                   <span class="f-detail">{f.detail}</span>
                   {#if f.entity_id || f.jump_page}
-                    <button class="f-jump f-mono" onclick={() => jumpToFinding(f)}>{appState.lang === "zh" ? "定位" : "Locate"}</button>
+                    <button class="f-jump" onclick={() => jumpToFinding(f)}>{appState.lang === "zh" ? "定位" : "Locate"}</button>
                   {/if}
                 </div>
               {/each}
@@ -1360,13 +1410,13 @@
           <div class="pipe-box">
             <span class="dot-warn"></span>
             <span class="pipe-path f-mono">{pipePath}</span>
-            <span class="tag tag-w">{appState.lang === "zh" ? "未启用 · Phase 4 接入" : "Disabled · Phase 4"}</span>
+            <span class="tag tag-w">{appState.lang === "zh" ? "本地隔离模式" : "Local isolation"}</span>
           </div>
-          <div class="mcp-note">{appState.lang === "zh" ? "外部 MCP Server 未接入：无监听套接字、无外部客户端。" : "External MCP server not wired: no listening socket, no external client."}</div>
+          <div class="mcp-note">{appState.lang === "zh" ? "外部协议监听默认关闭，仅处理本机同步冲突与导入审单。" : "External listener is off by default; local review queue only."}</div>
           <div class="mcp-note">{t("mcp_pending_hint")}</div>
 
-          <div class="mcp-sec-title f-mono">{t("mcp_clients")}</div>
-          <div class="mcp-note">{appState.lang === "zh" ? "Phase 4 外部服务端未启用 · 仅本地待审队列在线" : "Phase 4 external server not enabled · local queue only"}</div>
+          <div class="mcp-sec-title">{t("mcp_clients")}</div>
+          <div class="mcp-note">{appState.lang === "zh" ? "当前无外部客户端接入 · 仅本地待审队列在线" : "No external clients connected · local review queue active"}</div>
 
           <div class="mcp-note">{t("mcp_handle_note")}</div>
 
@@ -1414,16 +1464,13 @@
             {#each proposals.filter((x) => x.status === "pending") as p (p.id)}
               <article class="proposal" data-proposal-id={p.id} data-sync-conflict={p.diff_summary.sync_conflict?.entity_id ?? ""}>
                 <div class="prop-head">
-                  <span class="prop-source f-mono">{p.source} · {p.actor} · {p.action} · {p.id}</span>
-                  <span class="tag tag-w">{p.status}</span>
+                  <span class="prop-source">{proposalSourceLabel(p.source)} · {proposalActionLabel(p.action)}</span>
+                  <span class="tag tag-w">{appState.lang === "zh" ? "待审批" : "Pending"}</span>
                 </div>
-                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} items`}</div>
-                <p class="prop-desc">
-                  {#if p.target_entity_id}<span class="f-mono">{p.target_entity_id}</span>{/if}
-                  {#if p.diff_summary.warnings?.length}
-                    <span> · {p.diff_summary.warnings.join(" / ")}</span>
-                  {/if}
-                </p>
+                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${appState.lang === "zh" ? "项变更" : "items"}`}</div>
+                {#if p.diff_summary.warnings?.length}
+                  <p class="prop-desc">{p.diff_summary.warnings.join(" / ")}</p>
+                {/if}
                 {#if (p.payload.entity_items ?? []).length > 0}
                   <div class="prop-items">
                     {#each p.payload.entity_items ?? [] as it (it.item_id)}
@@ -1432,7 +1479,7 @@
                           <input type="checkbox"
                             checked={(selectedEntityItems[p.id] ?? []).includes(it.item_id)}
                             onchange={() => toggleItem(selectedEntityItems, p.id, it.item_id)} />
-                          <span class="f-mono">{it.action}</span>
+                          <span class="f-mono">{proposalActionLabel(it.action)}</span>
                           <span>{it.display_name ?? it.target_entity_id ?? it.item_id}</span>
                         </label>
                         {#each entityDiffLines(it) as line}
@@ -1772,15 +1819,6 @@
     flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 8px;
     padding: 8px 0; min-height: 0;
   }
-  .fsm-rail { display: flex; flex-wrap: wrap; gap: 4px 10px; }
-  .fsm-step {
-    display: inline-flex; align-items: center; gap: 4px;
-    font-size: 11.5px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.02em;
-  }
-  .fsm-step i { font-style: normal; color: var(--t-4); }
-  .fsm-step.on { color: var(--gold); }
-  .fsm-step.on i { color: var(--gold); }
-  .fsm-step.passed { color: var(--t-3); }
   .ae-title { font-size: 11.5px; font-weight: 600; color: var(--t-2); margin-top: 2px; }
   .artifact-empty p { font-size: 11.5px; color: var(--t-4); line-height: 1.5; max-width: 460px; }
 
@@ -1850,7 +1888,7 @@
   .tool-run { margin-left: auto; font-size: 11.5px; color: var(--t-4); flex-shrink: 0; }
   .tool-row.on .tool-run { color: var(--gold); }
 
-  .tool-result { min-height: 0; overflow-y: auto; padding: 9px 14px; display: flex; flex-direction: column; }
+  .tool-result { min-height: 0; overflow-y: auto; padding: 9px 14px 20px; display: flex; flex-direction: column; }
   .tr-loading { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-4); padding: 6px 0; }
   .tl-bar { width: 42px; height: 1.5px; background: var(--gold); opacity: 0.7; }
   .tool-res-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
@@ -1858,25 +1896,27 @@
   .tr-summary { display: block; font-size: 11.5px; color: var(--t-2); margin-top: 2px; }
   .finding-list { display: flex; flex-direction: column; padding: 4px 0; border-bottom: 1px solid var(--l-1); }
   .finding {
-    display: flex; align-items: baseline; gap: 8px;
-    padding: 3px 0 3px 6px; border-left: 2px solid var(--t-4);
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 4px 5px 8px; border-left: 2px solid var(--t-4);
+    border-bottom: 1px solid var(--l-1);
+    min-width: 0;
   }
+  .finding:last-child { border-bottom: none; }
   .finding.ok { border-left-color: var(--ok); }
   .finding.warn { border-left-color: var(--warn); }
   .finding.err { border-left-color: var(--err); }
-  .f-dot { width: 5px; height: 5px; flex-shrink: 0; border-radius: 50%; background: var(--t-4); }
+  .f-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--t-4); }
   .finding.ok .f-dot { background: var(--ok); }
   .finding.warn .f-dot { background: var(--warn); }
   .finding.err .f-dot { background: var(--err); }
-  .f-dim { width: 108px; flex-shrink: 0; font-size: 11.5px; color: var(--t-4); letter-spacing: 0.03em; }
-  .f-title { font-size: 11.5px; font-weight: 500; color: var(--t-2); }
+  .f-title { flex-shrink: 0; font-size: 12px; font-weight: 500; color: var(--t-2); white-space: nowrap; }
   .finding.ok .f-title { color: var(--ok); }
   .finding.warn .f-title { color: var(--warn); }
   .finding.err .f-title { color: var(--err); }
-  .f-detail { flex: 1; min-width: 0; font-size: 11.5px; color: var(--t-3); line-height: 1.4; }
+  .f-detail { flex: 1; min-width: 0; font-size: 12px; color: var(--t-3); line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .f-jump {
     flex-shrink: 0; border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-size: 11.5px; line-height: 1.35; padding: 0 5px; cursor: pointer; border-radius: 2px;
+    font-size: 11.5px; line-height: 1.35; padding: 2px 7px; cursor: pointer; border-radius: 2px;
   }
   .f-jump:hover { box-shadow: inset 2px 0 0 var(--gold); }
   .raw-block {
@@ -1893,7 +1933,7 @@
     min-height: 0; overflow-y: auto; border-right: 1px solid var(--l-1);
     background: var(--bg-in); padding: 8px 12px;
   }
-  .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px; }
+  .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 20px; }
   .mcp-sec-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
   .mcp-sec-title:first-child { margin-top: 0; }
   .pipe-box {

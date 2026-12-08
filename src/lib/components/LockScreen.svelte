@@ -3,6 +3,7 @@
 -->
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
+  import { fly } from "svelte/transition";
   import { appState, showToast } from "../stores/appState.svelte";
   import { t } from "../i18n";
   import {
@@ -329,20 +330,20 @@
 </script>
 
 {#if appState.locked}
-  <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t("lock_title")}>
+  <div class="lock-screen" role="dialog" aria-modal="true" aria-label={t("lock_title")} out:fly={{ y: -16, duration: 240 }}>
     <div class="lock-plate">
       <div class="lock-brand">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
-          <circle cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.3"/>
+          <path class="av-emblem-path" d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.4"/>
+          <circle class="av-emblem-path" cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.2"/>
         </svg>
         <span>Anchor Vault</span>
       </div>
 
       <div class="lock-icon" aria-hidden="true">
         <svg width="30" height="34" viewBox="0 0 30 34" fill="none">
-          <rect x="3" y="14" width="24" height="17" rx="1.5" stroke="var(--gold)" stroke-width="1.4"/>
-          <path d="M8 14V10a7 7 0 0 1 14 0v4" stroke="var(--gold)" stroke-width="1.4"/>
+          <rect class="av-emblem-path" x="3" y="14" width="24" height="17" rx="1.5" stroke="var(--gold)" stroke-width="1.2"/>
+          <path class="av-emblem-path" d="M8 14V10a7 7 0 0 1 14 0v4" stroke="var(--gold)" stroke-width="1.2"/>
           <circle cx="15" cy="22" r="2" stroke="var(--t-2)" stroke-width="1.2"/>
           <path d="M15 24v3" stroke="var(--t-2)" stroke-width="1.2"/>
         </svg>
@@ -430,7 +431,7 @@
           <label class="lock-field">
             <span>{appState.lang === "zh" ? ".avbackup 文件路径" : ".avbackup file path"}</span>
             <div class="lock-input-wrap" style="margin-top:0;">
-              <input class="lock-input f-mono" type="text" bind:value={backupPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+              <input class="lock-input f-mono" type="text" bind:value={backupPath} placeholder="D:\backups\vault.avbackup" autocomplete="off" spellcheck={false} />
               <button class="lock-btn" onclick={() => void pickBackupFile()}>{t("native_pick_backup")}</button>
             </div>
           </label>

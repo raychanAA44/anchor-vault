@@ -6,7 +6,7 @@
      P1A-FE-WIRE：全量接真实 vaultStore，0 假数据；空库诚实空态。
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
@@ -18,8 +18,9 @@
     recordUsageEvent,
     privateCopy,
   } from "../stores/vaultStore.svelte";
-  import { t } from "../i18n";
-  import { openTarget } from "../stores/navigationStore.svelte";
+  import { entityTypeLabel, t } from "../i18n";
+  import { openTarget, requestVaultCreate } from "../stores/navigationStore.svelte";
+  import EmptyState from "./EmptyState.svelte";
   import type { OverviewConflictItem } from "../types";
 
   // ---- 本地 UI 状态 ----
@@ -43,6 +44,22 @@
   let copiedSlot = $state<string | null>(null);
   let ledgerIdx = $state(0);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let flipTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const groupNameMap = $derived.by(() => {
+    const m = new Map<string, string>();
+    for (const g of vaultStore.groups ?? []) m.set(g.id, g.name);
+    return m;
+  });
+
+  function groupLabelFor(ids: string[] | undefined): string {
+    if (!ids || ids.length === 0) return appState.lang === "zh" ? "默认组" : "Default";
+    return ids.map((id) => groupNameMap.get(id) ?? (appState.lang === "zh" ? "隔离组" : "Group")).join(" / ");
+  }
+
+  function openAddCard(): void {
+    requestVaultCreate("card");
+  }
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const entities = $derived(vaultStore.entities);
@@ -247,26 +264,35 @@
     else if (e.key === "4") { e.preventDefault(); void copyCardField("zip", t("c_zip")); }
   }
 
-  // 持卡主体水合：仅在 Tauri 下按需 getEntity，entities 清空即重置
+  // 持卡主体水合：仅在 Tauri 下按需 getEntity，使用 untrack 严防 cardHolder 读写自激死循环
   $effect(() => {
     const list = entities.filter((e) => e.entity_type === "card");
+    const masked = appState.mask;
     if (list.length === 0) {
-      if (Object.keys(cardHolder).length > 0) cardHolder = {};
+      untrack(() => {
+        if (Object.keys(cardHolder).length > 0) cardHolder = {};
+      });
       return;
     }
-    if (!hasTauriRuntime() || appState.mask) return;
+    if (!hasTauriRuntime() || masked) return;
+    const missing = untrack(() => list.filter((c) => cardHolder[c.id] === undefined));
+    if (missing.length === 0) return;
     let cancelled = false;
     void (async () => {
-      for (const c of list) {
+      const patch: Record<string, string> = {};
+      for (const c of missing) {
         if (cancelled) return;
-        if (cardHolder[c.id] !== undefined) continue;
         try {
           const d = await getEntity(c.id);
           if (cancelled) return;
           const attrs = d?.entity.attributes as unknown as Record<string, unknown> | undefined;
-          const hid = typeof attrs?.["holder_identity_id"] === "string" ? String(attrs["holder_identity_id"]) : "";
-          cardHolder = { ...cardHolder, [c.id]: hid || undefined };
-        } catch { /* 保持未知，不过滤 */ }
+          patch[c.id] = typeof attrs?.["holder_identity_id"] === "string" ? String(attrs["holder_identity_id"]) : "";
+        } catch {
+          patch[c.id] = "";
+        }
+      }
+      if (!cancelled && Object.keys(patch).length > 0) {
+        cardHolder = { ...untrack(() => cardHolder), ...patch };
       }
     })();
     return () => { cancelled = true; };
@@ -316,6 +342,7 @@
   });
   onDestroy(() => {
     if (copyTimer) clearTimeout(copyTimer);
+    if (flipTimer) clearTimeout(flipTimer);
     totpReqSeq += 1; // 作废在途取码，防止卸载后回填
     totpCode = null; totpStep = null; totpAccountId = null;
   });
@@ -397,12 +424,19 @@
   function startReveal() {
     if (appState.mask || !activeCard) return;
     revealing = true;
+    if (flipTimer) clearTimeout(flipTimer);
+    flipTimer = setTimeout(() => { endReveal(); }, 5000);
     void loadCardSecrets(activeCard.id);
   }
   function endReveal() {
+    if (flipTimer) { clearTimeout(flipTimer); flipTimer = null; }
     revealing = false;
     revealedPan = null;
     revealedCvv = null;
+  }
+  function toggleRevealFlip() {
+    if (revealing) endReveal();
+    else startReveal();
   }
 
   const copyFields = $derived.by(() => {
@@ -447,15 +481,10 @@
 </script>
 
 <!-- 总览二段式容器 -->
-<div class="ov">
+<div class="ov av-stagger-enter">
   {#if !isPreview && entities.length === 0}
-    <div class="ov-empty" role="status">
-      <strong>{appState.lang === "zh" ? "暂无资产 · 从注册台开始" : "No assets yet · start at Register"}</strong>
-      <span>{appState.lang === "zh" ? "当前库为空，前往注册台新建第一条资产，或去资产库查看。" : "Library is empty. Create your first asset at Register or visit Vault."}</span>
-      <div class="ov-empty-actions">
-        <button class="btn btn-xs" onclick={() => { appState.page = "register"; }}>{appState.lang === "zh" ? "前往注册台" : "Go Register"}</button>
-        <button class="btn btn-xs" onclick={() => { appState.page = "vault"; }}>{appState.lang === "zh" ? "前往资产库" : "Go Vault"}</button>
-      </div>
+    <div class="ov-empty-host">
+      <EmptyState view="overview" />
     </div>
   {:else}
   <!-- 上半：左翼清单 + 右翼拟态卡包 -->
@@ -503,7 +532,7 @@
               <span class="alert-main">
                 <span class="alert-label">{appState.mask ? "••••••" : alert.display_name}</span>
                 <span class="alert-meta f-mono">
-                  <span>{alert.entity_type}</span>
+                  <span>{entityTypeLabel(alert.entity_type)}</span>
                   <span style={alert.expired_count > 0 ? "color:var(--err);" : "color:var(--t-3);"}>{appState.lang === "zh" ? "到期" : "Exp"} {alert.expired_count}</span>
                   <span style={alert.expiring_soon_count > 0 ? "color:var(--warn);" : "color:var(--t-3);"}>{appState.lang === "zh" ? "临期" : "Soon"} {alert.expiring_soon_count}</span>
                   <span style="color:var(--t-3);">{appState.lang === "zh" ? "会话" : "Sess"} {alert.session_only_count}</span>
@@ -525,7 +554,7 @@
         {#each accounts as a, idx (a.id)}
           {@const uses = useCounts.get(a.id) ?? 0}
           <div
-            class="l-row"
+            class="l-row row-hover-host"
             class:hit={activeCard !== null && a.id === activeCard.id}
             class:cursor={ledgerIdx === idx}
             role="option"
@@ -541,18 +570,18 @@
             <!-- L3 主名 + 语义形状（非颜色冗余） -->
             <div class="l-info">
               <div class="l-name">
-                <span>{appState.mask ? "••••••" : a.display_name}</span>
+                <span class="mask-target">{appState.mask ? "••••••" : a.display_name}</span>
                 {#if a.region_code}<span class="l-region f-mono">{a.region_code}</span>{/if}
                 {#if a.status === "banned"}
                   <span class="stat-ico" title={t("risk_banned")} aria-label={t("risk_banned")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 4 L21 20 H3 Z" fill="var(--err)" stroke="var(--err)" stroke-width="1.25" stroke-linejoin="round" /><line x1="12" y1="10" x2="12" y2="14" stroke="var(--bg-0)" stroke-width="1.6" stroke-linecap="round" /><circle cx="12" cy="17" r="1" fill="var(--bg-0)" /></svg></span>
                 {:else if a.status === "expiring" || a.status === "appealing" || a.status === "risk_hold"}
                   <span class="stat-ico" title={t("risk_dormant")} aria-label={t("risk_dormant")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="6.5" y="6.5" width="11" height="11" transform="rotate(45 12 12)" fill="none" stroke="var(--warn)" stroke-width="1.25" stroke-dasharray="3 2" /></svg></span>
                 {:else}
-                  <span class="stat-ico" title={t("risk_ok")} aria-label={t("risk_ok")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></span>
+                  <span class="dot-ok" title={t("risk_ok")} aria-label={t("risk_ok")}></span>
                 {/if}
               </div>
-              <!-- L5 频次 / 地区：12px mono tabular-nums -->
-              <div class="l-sub f-mono">{a.entity_type} · {(a.group_ids ?? []).join(", ") || "—"} · {uses}x</div>
+              <!-- L5 业务类型 / 归属分组 / 频次 -->
+              <div class="l-sub">{entityTypeLabel(a.entity_type)} · {groupLabelFor(a.group_ids)} · <span class="f-mono">{uses}x</span></div>
               <!-- P1B-FIX: 跨周期补拉期间保留固定行高，以中性占位替换过期码（0px 抖动，绝不留过期码） -->
               {#if totpAccountId === a.id}
                 <div class="l-totp f-mono"><span aria-label="TOTP">{appState.mask ? "••••••" : (totpCode ?? "······")}</span><span class="l-totp-left">{totpLeft}s</span></div>
@@ -569,8 +598,8 @@
             </span>
             <span class="l-uses f-mono">{uses}x</span>
 
-            <!-- 速拷按钮 -->
-            <div class="l-actions">
+            <!-- 速拷按钮（常态静默，行悬停/聚焦渐显） -->
+            <div class="l-actions row-actions-reveal">
               <button
                 class="cp"
                 onclick={() => copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`)}
@@ -613,62 +642,94 @@
           {/each}
         </div>
 
-        <!-- 按住显露 -->
-        <button
-          class="cp gold"
-          onmousedown={startReveal}
-          onmouseup={endReveal}
-          onmouseleave={endReveal}
-          ontouchstart={startReveal}
-          ontouchend={endReveal}
-          aria-label={t("hold_reveal")}
-        >{t("hold_reveal")}</button>
+        <!-- 按住/点击显露（仅在存在卡片时显示，触发 3D 原地翻面） -->
+        {#if cards.length > 0}
+          <button
+            class="cp gold"
+            onclick={toggleRevealFlip}
+            onmousedown={startReveal}
+            onmouseup={endReveal}
+            onmouseleave={endReveal}
+            ontouchstart={startReveal}
+            ontouchend={endReveal}
+            aria-label={t("hold_reveal")}
+          >{revealing ? (appState.lang === "zh" ? "翻回正面" : "Flip back") : t("hold_reveal")}</button>
+        {/if}
       </div>
 
       <!-- 卡包舞台 -->
+      {#if cards.length === 0}
+        <div class="wallet-empty">
+          <svg width="40" height="28" viewBox="0 0 40 28" fill="none" aria-hidden="true">
+            <rect class="av-emblem-path" x="1" y="1" width="38" height="26" rx="4" stroke="var(--l-g)" stroke-width="1"/>
+            <line x1="1" y1="9" x2="39" y2="9" stroke="var(--l-2)" stroke-width="1"/>
+            <rect x="6" y="14" width="9" height="6" rx="1" stroke="var(--gold)" stroke-width="1"/>
+          </svg>
+          <strong>{appState.lang === "zh" ? "尚未收录实体或虚拟银行卡" : "No cards in wallet yet"}</strong>
+          <span>{appState.lang === "zh" ? "添加银行卡后可在此直接抽卡、翻面查 CVV 并按序速拷。" : "Add a card to fan, flip for CVV, and copy fields in sequence."}</span>
+          <button class="btn btn-xs btn-gold" onclick={openAddCard}>
+            {appState.lang === "zh" ? "+ 添加首张卡片" : "+ Add first card"}
+          </button>
+        </div>
+      {:else}
       <div class="wallet-stage">
 
-        <!-- 左：层叠实体卡 + 卡袋前唇 -->
+        <!-- 左：层叠实体卡 + 卡袋前唇（支持悬停抽卡与 3D 原地翻面） -->
         <div class="pocket-zone" aria-label="实体卡堆叠">
-          <div class="card-stack">
+          <div class="card-stack" style="height:{Math.max(152, 132 + Math.max(0, stack.length - 1) * 24)}px;">
             {#each stack as c, idx (c.id)}
               {@const isFront = activeCard !== null && c.id === activeCard.id}
               <div
-                class="phys-card {matFor(c.id)}"
+                class="phys-card-wrap"
                 class:tucked={!isFront}
                 style="top:{idx * 24}px; z-index:{idx + 1};"
-                onclick={() => { activeCardId = c.id; }}
+                onclick={() => { if (isFront) toggleRevealFlip(); else { endReveal(); activeCardId = c.id; } }}
                 role="button"
                 tabindex="0"
                 aria-label="{c.display_name}"
-                onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") activeCardId = c.id; }}
+                onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { if (isFront) toggleRevealFlip(); else { endReveal(); activeCardId = c.id; } } }}
               >
-                <!-- 卡头 -->
-                <div class="card-head">
-                  <span class="card-bank">{appState.mask ? "••••••" : c.display_name}</span>
-                  <span class="f-mono card-last4">*{c.display_name.slice(-4)}</span>
+                <div class="phys-card-inner" class:flipped={isFront && revealing}>
+                  <!-- 正面 -->
+                  <div class="phys-card phys-front {matFor(c.id)}">
+                    <div class="card-head">
+                      <span class="card-bank mask-target">{appState.mask ? "••••••" : c.display_name}</span>
+                      <span class="f-mono card-last4">*{c.display_name.slice(-4)}</span>
+                    </div>
+                    <svg class="emv" width="34" height="26" viewBox="0 0 34 26" fill="none" aria-hidden="true">
+                      <polygon points="6,1 28,1 33,6 33,20 28,25 6,25 1,20 1,6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+                      <line x1="1" y1="9" x2="33" y2="9" stroke="currentColor" stroke-width="1" />
+                      <line x1="1" y1="17" x2="33" y2="17" stroke="currentColor" stroke-width="1" />
+                      <line x1="12" y1="1" x2="12" y2="9" stroke="currentColor" stroke-width="1" />
+                      <line x1="12" y1="17" x2="12" y2="25" stroke="currentColor" stroke-width="1" />
+                      <line x1="22" y1="1" x2="22" y2="9" stroke="currentColor" stroke-width="1" />
+                      <line x1="22" y1="17" x2="22" y2="25" stroke="currentColor" stroke-width="1" />
+                    </svg>
+                    {#if isFront}
+                      <div class="f-mono card-num mask-target">
+                        {revealing && revealedPan ? revealedPan : `•••• •••• •••• ${c.display_name.slice(-4)}`}
+                      </div>
+                      <div class="card-footer f-mono">
+                        <span>EXP {revealing && cardExp ? cardExp : "••/••"}</span>
+                        <span>{appState.lang === "zh" ? "点击翻面" : "Click to flip"}</span>
+                      </div>
+                    {/if}
+                  </div>
+                  <!-- 背面（3D rotateY 180deg 呈现磁条、CVV 与账单邮编） -->
+                  <div class="phys-card phys-back {matFor(c.id)}">
+                    <div class="card-magstripe" aria-hidden="true"></div>
+                    <div class="card-back-row f-mono">
+                      <span class="card-back-k">CVV</span>
+                      <span class="card-back-v mask-target">{revealing && revealedCvv ? revealedCvv : "•••"}</span>
+                      <span class="card-back-k">ZIP</span>
+                      <span class="card-back-v mask-target">{cardZip ?? "•••••"}</span>
+                    </div>
+                    <div class="card-footer f-mono">
+                      <span>EXP {cardExp ?? "••/••"}</span>
+                      <span>{appState.lang === "zh" ? "5s 自动翻回" : "Auto-flip 5s"}</span>
+                    </div>
+                  </div>
                 </div>
-                <!-- 45° 切角 EMV 芯片（线性 1.25px，无渐变） -->
-                <svg class="emv" width="34" height="26" viewBox="0 0 34 26" fill="none" aria-hidden="true">
-                  <polygon points="6,1 28,1 33,6 33,20 28,25 6,25 1,20 1,6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-                  <line x1="1" y1="9" x2="33" y2="9" stroke="currentColor" stroke-width="1" />
-                  <line x1="1" y1="17" x2="33" y2="17" stroke="currentColor" stroke-width="1" />
-                  <line x1="12" y1="1" x2="12" y2="9" stroke="currentColor" stroke-width="1" />
-                  <line x1="12" y1="17" x2="12" y2="25" stroke="currentColor" stroke-width="1" />
-                  <line x1="22" y1="1" x2="22" y2="9" stroke="currentColor" stroke-width="1" />
-                  <line x1="22" y1="17" x2="22" y2="25" stroke="currentColor" stroke-width="1" />
-                </svg>
-                {#if isFront}
-                  <!-- 卡号（高敏字段：常态遮码，按住显露） -->
-                  <div class="f-mono card-num">
-                    {revealing && revealedPan ? revealedPan : `•••• •••• •••• ${c.display_name.slice(-4)}`}
-                  </div>
-                  <!-- 效期 + CVV -->
-                  <div class="card-footer f-mono">
-                    <span>EXP {revealing && cardExp ? cardExp : "••/••"}</span>
-                    <span>CVV {revealing && revealedCvv ? revealedCvv : "•••"}</span>
-                  </div>
-                {/if}
               </div>
             {/each}
           </div>
@@ -690,7 +751,7 @@
 
         <!-- 右：速拷区 -->
         <div class="card-ins" aria-label="卡片字段速拷">
-          <div class="card-ins-title">
+          <div class="card-ins-title mask-target">
             {activeCard ? `${appState.mask ? "••••••" : activeCard.display_name}` : "—"}
           </div>
           <div class="copy-grid" role="group" aria-label="4-slot sequential copy: 1 PAN 2 EXP 3 CVV 4 ZIP">
@@ -702,8 +763,8 @@
                 onkeydown={onWalletKey}
                 aria-label={`${t("masked_copy")} ${t(field.key)}`}
               >
-                <div class="cm-label">{t(field.key)} · {field.key === "c_num" ? "1" : field.key === "c_exp" ? "2" : field.key === "c_cvv" ? "3" : "4"}</div>
-                <div class="f-mono cm-val">
+                <div class="cm-label">{t(field.key)}</div>
+                <div class="f-mono cm-val mask-target">
                   {#if copiedSlot === field.key}
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="vertical-align:-1px;"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
                   {/if}
@@ -714,6 +775,7 @@
           </div>
         </div>
       </div>
+      {/if}
     </section>
   </div>
 
@@ -748,16 +810,23 @@
         <span class="f-mono t-val" style="color:var(--t-4);">30D</span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 280 96" aria-hidden="true">
-        <line x1="18" y1="82" x2="268" y2="82" stroke="var(--l-2)"/>
-        <line x1="18" y1="10" x2="18"  y2="82" stroke="var(--l-2)"/>
+        <line x1="28" y1="78" x2="268" y2="78" stroke="var(--l-2)"/>
+        <line x1="28" y1="10" x2="28"  y2="78" stroke="var(--l-2)"/>
+        <line x1="148" y1="10" x2="148" y2="78" stroke="var(--l-1)" stroke-dasharray="3 3"/>
+        <line x1="28" y1="44" x2="268" y2="44" stroke="var(--l-1)" stroke-dasharray="3 3"/>
+        <text x="266" y="91" text-anchor="end" font-size="11.5" fill="var(--t-4)" font-family="var(--font-serif)">{appState.lang === "zh" ? "高频使用 →" : "High freq →"}</text>
+        <text x="32" y="14" font-size="11.5" fill="var(--t-4)" font-family="var(--font-serif)">{appState.lang === "zh" ? "高关联" : "High link"}</text>
         {#each accounts as a}
           {@const uses = useCounts.get(a.id) ?? 0}
+          {@const cx = 42 + Math.min(200, uses * 18)}
+          {@const cy = Math.max(28, 72 - Math.min(6, a.risk_weight_max) * 7.2)}
           <circle
-            cx={24 + Math.min(230, uses * 5)}
-            cy={78 - Math.min(6, a.risk_weight_max) * 10}
-            r="3.6"
+            cx={cx}
+            cy={cy}
+            r="3.8"
             fill={a.status === "banned" ? "var(--err)" : "var(--gold)"}
           />
+          <text x={Math.min(220, cx + 6)} y={cy + 4} font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.mask ? "•••" : a.display_name.slice(0, 10)}</text>
         {/each}
       </svg>
     </div>
@@ -769,9 +838,15 @@
         <span class="f-mono t-val" style="color:{conflicts > 0 ? 'var(--err)' : 'var(--t-3)'};">{conflicts} Conflict</span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 300 96" aria-hidden="true">
-        <path d="M 88 24 C 150 24, 150 24, 212 24" fill="none" stroke={conflicts > 0 ? "var(--err)" : "var(--l-2)"}  stroke-width="1.4" stroke-dasharray="4 3"/>
-        <path d="M 88 48 C 150 48, 150 48, 212 48" fill="none" stroke="var(--gold)" stroke-width="1.4"/>
-        <path d="M 88 72 C 150 72, 150 72, 212 72" fill="none" stroke="var(--l-2)" stroke-width="1.4"/>
+        <text x="10" y="28" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "邮箱底座" : "Emails"}</text>
+        <text x="10" y="52" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "支付卡源" : "Cards"}</text>
+        <text x="10" y="76" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "代理出口" : "Proxies"}</text>
+        <path d="M 76 24 C 140 24, 140 24, 210 24" fill="none" stroke={conflicts > 0 ? "var(--err)" : "var(--l-2)"}  stroke-width="1.4" stroke-dasharray="4 3"/>
+        <path d="M 76 48 C 140 48, 140 48, 210 48" fill="none" stroke="var(--gold)" stroke-width="1.5"/>
+        <path d="M 76 72 C 140 72, 140 72, 210 72" fill="none" stroke="var(--l-2)" stroke-width="1.4"/>
+        <text x="220" y="28" font-size="11.5" fill="var(--t-2)" font-family="var(--font-mono)">{entities.filter((e) => e.entity_type === "email").length} → {accounts.length}</text>
+        <text x="220" y="52" font-size="11.5" fill="var(--gold)" font-family="var(--font-mono)">{cards.length} → {accounts.length}</text>
+        <text x="220" y="76" font-size="11.5" fill="var(--t-2)" font-family="var(--font-mono)">{entities.filter((e) => e.entity_type === "proxy_node").length} → {accounts.length}</text>
       </svg>
     </div>
   </section>
@@ -870,27 +945,73 @@
   min-height: 0; overflow: hidden;
 }
 .pocket-zone {
-  padding: 10px 14px 10px 18px;
+  padding: 14px 14px 10px 18px;
   border-right: 1px solid var(--l-1);
-  display: flex; flex-direction: column; min-height: 0;
+  display: flex; flex-direction: column; justify-content: flex-start; min-height: 0;
 }
-.card-stack { position: relative; flex: 1; min-height: 0; }
+.card-stack { position: relative; flex: 0 0 auto; }
 
-/* 拟态卡面 */
-.phys-card {
+.ov-empty-host {
+  grid-row: 1 / -1;
+  display: flex;
+  min-height: 0;
+}
+.wallet-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 20px;
+}
+.wallet-empty strong { font-size: 13.5px; color: var(--t-1); font-weight: 600; }
+.wallet-empty span { font-size: 12px; color: var(--t-3); max-width: 300px; line-height: 1.5; }
+
+/* 拟态卡面（3D 原地翻面 + 悬停抽卡） */
+.phys-card-wrap {
   position: absolute; left: 0; right: 0; height: 132px;
-  border-radius: 10px; padding: 12px 13px;
+  perspective: 900px;
   cursor: pointer; user-select: none;
+  transition: transform 240ms var(--ease-vault), top 240ms var(--ease-vault);
+}
+.phys-card-wrap:focus-visible { outline: 1.5px solid var(--gold); outline-offset: 2px; border-radius: 10px; }
+.phys-card-wrap.tucked:hover { transform: translateY(-10px); }
+.phys-card-wrap.tucked:hover .phys-front { border-color: var(--gold); }
+
+.phys-card-inner {
+  position: relative; width: 100%; height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 380ms var(--ease-vault);
+}
+.phys-card-inner.flipped { transform: rotateY(180deg); }
+
+.phys-card {
+  position: absolute; inset: 0;
+  border-radius: 10px; padding: 12px 13px;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
   display: flex; flex-direction: column; justify-content: space-between;
   box-shadow:
     inset 0 1px 0 rgba(255,255,255,0.22),
-    0 -4px 14px rgba(0,0,0,0.55),
-    0 6px 16px rgba(0,0,0,0.4);
-  transition: transform 0.24s ease, top 0.24s ease;
+    0 -4px 14px rgba(0,0,0,0.45),
+    0 6px 16px rgba(0,0,0,0.35);
   overflow: hidden;
 }
-.phys-card:focus-visible { outline: 1.5px solid var(--gold); outline-offset: 2px; }
-.tucked:hover { transform: translateY(-7px); }
+.phys-back { transform: rotateY(180deg); padding: 10px 0 12px; }
+.card-magstripe { height: 26px; width: 100%; background: rgba(0, 0, 0, 0.52); margin-top: 2px; }
+.card-back-row {
+  display: flex; align-items: center; gap: 8px;
+  margin: 8px 13px 0; padding: 5px 8px;
+  background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 12px;
+}
+.card-back-k { opacity: 0.72; font-size: 11.5px; flex-shrink: 0; }
+.card-back-v {
+  font-weight: 600; letter-spacing: 0.08em; margin-right: 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 72px;
+}
+.phys-back .card-footer { padding: 0 13px; }
 
 /* 八种实色哑光工艺材质（零渐变 · 顶部 1px 高光棱线 · 层叠阴影由 .phys-card 统一承载） */
 .mat-obsidian { background: #1C1915; border: 1px solid rgba(202,168,98,0.42); color: #F2EDE2; }
@@ -915,7 +1036,7 @@
 /* 卡袋前唇 */
 .pocket-lip {
   position: relative; z-index: 20;
-  height: 42px; margin-top: -22px;
+  height: 42px; margin-top: -8px;
   pointer-events: none; flex-shrink: 0;
 }
 

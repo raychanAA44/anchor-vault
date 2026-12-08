@@ -88,7 +88,8 @@ html[data-theme="dark"] {
   --pocket-bg:     var(--color-pocket-bg);
   --pocket-edge:   var(--color-pocket-edge);
   --pocket-stitch: var(--color-pocket-stitch);
-  --drawer-scrim: rgba(10, 9, 8, 0.38);
+  --drawer-scrim: rgba(5, 5, 4, 0.55);
+  --ease-vault: cubic-bezier(0.22, 1, 0.36, 1);
   --z-drawer: 60;
   --z-modal: 80;
   --z-toast: 99;
@@ -122,7 +123,8 @@ html[data-theme="light"] {
   --pocket-bg:      #DFD8C8;
   --pocket-edge:    rgba(140, 102, 32, 0.35);
   --pocket-stitch:  rgba(140, 102, 32, 0.3);
-  --drawer-scrim: rgba(244, 240, 231, 0.72);
+  --drawer-scrim: rgba(28, 24, 18, 0.38);
+  --ease-vault: cubic-bezier(0.22, 1, 0.36, 1);
   --z-drawer: 60;
   --z-modal: 80;
   --z-toast: 99;
@@ -336,12 +338,70 @@ input:focus, select:focus { border-color: var(--gold); }
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
-/* ---- 防窥遮蔽：高敏字段 ---- */
+/* ---- 防窥遮蔽：高敏字段 + 120ms 轻模糊微动效 ---- */
 .masked-field {
   letter-spacing: 0.18em; color: var(--t-4);
   font-family: var(--font-mono);
 }
+.mask-target { transition: filter 120ms var(--ease-vault), opacity 120ms var(--ease-vault); }
 body.masked .mask-target { filter: blur(5px); pointer-events: none; }
+
+/* ---- 隐私复制微压回弹 + 30s 剪贴板清零进度底线（P2-02） ---- */
+.cp:active, .btn:active { transform: scale(0.97); }
+.cp, .btn { transition: border-color 0.13s, color 0.13s, background-color 0.13s, transform 0.12s var(--ease-vault); }
+
+/* ---- 列表行辅助动作按需悬停渐显（P2-02） ---- */
+.row-actions-reveal {
+  opacity: 0.42;
+  transition: opacity 150ms var(--ease-vault);
+}
+.row-hover-host:hover .row-actions-reveal,
+.row-hover-host:focus-within .row-actions-reveal {
+  opacity: 1;
+}
+
+/* ---- 顶沿 1.5px 暗金流光（隐私遮蔽 / 解锁反馈） ---- */
+#pulse-line.sweep {
+  width: 100vw;
+  opacity: 1;
+  transition: width 360ms var(--ease-vault), opacity 220ms ease;
+}
+
+/* ---- 解锁后主工作区错峰落位（P2-02） ---- */
+@keyframes av-stage-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.av-stagger-enter {
+  animation: av-stage-rise 260ms var(--ease-vault) both;
+}
+
+/* ---- 1px 暗金 SVG 描边徽标勾勒动效（450ms，P2-02） ---- */
+@keyframes av-emblem-draw {
+  from { stroke-dashoffset: 160; opacity: 0.35; }
+  to { stroke-dashoffset: 0; opacity: 1; }
+}
+.av-emblem-path {
+  stroke-dasharray: 160;
+  stroke-dashoffset: 0;
+  animation: av-emblem-draw 450ms var(--ease-vault) both;
+}
+
+/* ---- 30s 隐私复制倒计时底线 ---- */
+@keyframes av-copy-ttl {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+.copy-ttl-bar {
+  position: fixed;
+  left: 0; right: 0; bottom: var(--h-bottombar);
+  height: 1.5px;
+  background: var(--gold);
+  transform-origin: left center;
+  pointer-events: none;
+  z-index: 98;
+  animation: av-copy-ttl var(--copy-ttl, 30s) linear forwards;
+}
 
 /* ---- Non-color redundant status shapes (P1B-UX-DEPTH): 1.25px linear SVG container ---- */
 .stat-ico { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex-shrink: 0; }

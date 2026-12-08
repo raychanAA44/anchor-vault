@@ -45,7 +45,9 @@ const ZH: Dict = {
   all_cards:  "全部卡包",
   copy_pwd:   "密码",
   copy_key:   "密钥",
+  // 资产库 & 实体类型
   c_num: "1 · 卡号", c_exp: "2 · 效期", c_cvv: "3 · CVV", c_zip: "4 · 邮编",
+  risk_ok: "隔离合规",
   tel_pulse: "60 日取用脉冲标尺",
   tel_quad:  "频次 × 关联象限仪",
   tel_hub:   "枢纽承重弦流",
@@ -73,8 +75,8 @@ const ZH: Dict = {
   // 入库前核对摘要卡
   cf_title:   "入库前核对",
   cf_temp:    "临时资产",
-  cf_promote: "随草稿入库（promote）",
-  cf_archive: "归档其余临时资产（archive）",
+  cf_promote: "随草稿转入正式资产",
+  cf_archive: "归档其余临时资产",
   cf_billing: "账单地址",
   // 原子分段速拷
   atom_first:  "名 First",
@@ -98,12 +100,12 @@ const ZH: Dict = {
   otp_expired: "已过期",
   link_badge:  "联",   // "联 N" 中的"联"
   // 注册台 6 类资产标签
-  slot_email:  "01 邮箱",
-  slot_phone:  "02 手机",
-  slot_proxy:  "03 出口 IP 与容器",
-  slot_entity: "04 主体",
-  slot_card:   "05 银行卡",
-  slot_addr:   "06 账单地址",
+  slot_email:  "注册邮箱",
+  slot_phone:  "验证手机",
+  slot_proxy:  "出口 IP",
+  slot_entity: "主体身份",
+  slot_card:   "支付银行卡",
+  slot_addr:   "账单地址",
   // 风险层级
   risk_isolated: "隔离合规",
   risk_watch:    "新户观察期",
@@ -127,20 +129,20 @@ const ZH: Dict = {
   mail_filter_receipt: "开通回执",
   mail_filter_bill: "账单",
   mail_filter_ban: "封禁工单",
-  mail_search_ph: "检索邮件历史（FTS5）",
+  mail_search_ph: "检索本地邮件历史",
   mail_scan_leaks: "扫描漏录",
   mail_add_channel: "+ 接入邮箱通道",
   mail_add_title: "接入邮箱通道",
-  mail_proto_imap: "通用只读 IMAP（必选代理）",
+  mail_proto_imap: "通用只读 IMAP（需绑定独立代理）",
   mail_proto_bridge: "本地 Proton Bridge (127.0.0.1)",
   mail_proto_eml: "导入 .eml 离线文件",
-  mail_proto_locked: "Phase 2B 开放",
+  mail_proto_locked: "待配置",
   mail_otp_copy: "隐私复制",
   mail_no_otp: "无可用验证码",
   mail_marketing_fold: "营销邮件已折叠",
   mail_tracking_title: "追踪像素与远程资源硬拦截",
-  mail_tracking_blocked: "Phase 2A 全部硬拦截 · 未加载任何远程资源",
-  mail_rules_title: "本地确定性规则提取卡 (0 联网 · 规则引擎）",
+  mail_tracking_blocked: "默认全部拦截 · 未加载任何远程资源",
+  mail_rules_title: "本地规则提取（离线运行）",
   mail_confirm_links: "确认链接（已脱敏）",
   mail_never_open: "永不在此打开 · 仅可复制比对",
   mail_to_appeal: "写入申诉日志",
@@ -191,6 +193,7 @@ const EN: Dict = {
   copy_pwd:   "Pass",
   copy_key:   "Key",
   c_num: "1 · Number", c_exp: "2 · Expiry", c_cvv: "3 · CVV", c_zip: "4 · ZIP",
+  risk_ok: "Isolated",
   tel_pulse: "60D Usage Pulse",
   tel_quad:  "Usage × Degree",
   tel_hub:   "Hub Load Threads",
@@ -237,12 +240,12 @@ const EN: Dict = {
   otp_copy_now: "Masked Copy",
   otp_expired: "Expired",
   link_badge:  "Lnk",
-  slot_email:  "01 Email",
-  slot_phone:  "02 Phone",
-  slot_proxy:  "03 Exit IP & Container",
-  slot_entity: "04 Entity",
-  slot_card:   "05 Bank Card",
-  slot_addr:   "06 Billing Address",
+  slot_email:  "Email",
+  slot_phone:  "Phone",
+  slot_proxy:  "Exit IP",
+  slot_entity: "Identity",
+  slot_card:   "Bank Card",
+  slot_addr:   "Billing Address",
   risk_isolated: "Isolated",
   risk_watch:    "New Account Watch",
   risk_dormant:  "Dormant Risk",
@@ -263,20 +266,20 @@ const EN: Dict = {
   mail_filter_receipt: "Receipts",
   mail_filter_bill: "Bills",
   mail_filter_ban: "Ban Tickets",
-  mail_search_ph: "Search mail (FTS5)",
+  mail_search_ph: "Search local mail history",
   mail_scan_leaks: "Scan Leaks",
   mail_add_channel: "+ Add Mail Channel",
   mail_add_title: "Add Mail Channel",
   mail_proto_imap: "Generic read-only IMAP (proxy required)",
   mail_proto_bridge: "Local Proton Bridge (127.0.0.1)",
   mail_proto_eml: "Import .eml offline file",
-  mail_proto_locked: "Phase 2B only",
+  mail_proto_locked: "Setup required",
   mail_otp_copy: "Masked Copy",
   mail_no_otp: "No verification code available",
   mail_marketing_fold: "Marketing mail folded",
-  mail_tracking_title: "Tracking-pixel & remote-resource hard block",
-  mail_tracking_blocked: "Phase 2A hard-blocks 100% · no remote resource loaded",
-  mail_rules_title: "Local deterministic rules card (0 network · rules engine)",
+  mail_tracking_title: "Tracking-pixel & remote-resource block",
+  mail_tracking_blocked: "Blocked by default · no remote resource loaded",
+  mail_rules_title: "Local rule extraction (offline)",
   mail_confirm_links: "Confirm links (redacted)",
   mail_never_open: "Never open here · copy to compare only",
   mail_to_appeal: "Write to Appeal Log",
@@ -304,4 +307,99 @@ export function t(key: string, vars?: Record<string, string | number>): string {
   const raw = dict[key] ?? visual[key] ?? key;
   if (!vars) return raw;
   return raw.replace(/\{(\w+)\}/g, (_m, name: string) => String(vars[name] ?? `{${name}}`));
+}
+
+/** 统一规范实体类型枚举（容错归一历史别名，确保跨页计数与筛选一致） */
+export type CanonicalEntityType =
+  | "platform_account"
+  | "cloud_account"
+  | "email"
+  | "card"
+  | "identity"
+  | "phone"
+  | "address"
+  | "proxy_node"
+  | "ssh_key"
+  | "browser_container";
+
+export function normalizeEntityType(raw: string | null | undefined): CanonicalEntityType {
+  const k = (raw ?? "").trim().toLowerCase();
+  if (k === "mailbox" || k === "mail" || k === "email") return "email";
+  if (k === "payment_card" || k === "bank_card" || k === "card") return "card";
+  if (k === "proxy" || k === "proxy_node" || k === "ip") return "proxy_node";
+  if (k === "platform_account" || k === "account") return "platform_account";
+  if (k === "cloud_account") return "cloud_account";
+  if (k === "identity" || k === "id") return "identity";
+  if (k === "phone") return "phone";
+  if (k === "address" || k === "addr") return "address";
+  if (k === "ssh_key" || k === "key") return "ssh_key";
+  if (k === "browser_container" || k === "container") return "browser_container";
+  return "platform_account";
+}
+
+export type VaultCategory = "all" | "account" | "core" | "network";
+
+/** 将 10 类规范实体收口为 4 大业务维度：全部 / 平台账号 / 核心底座 / 网络与密钥 */
+export function entityCategory(raw: string | null | undefined): Exclude<VaultCategory, "all"> {
+  const t0 = normalizeEntityType(raw);
+  if (t0 === "platform_account" || t0 === "cloud_account") return "account";
+  if (t0 === "proxy_node" || t0 === "browser_container" || t0 === "ssh_key") return "network";
+  return "core";
+}
+
+const ENTITY_LABELS_ZH: Record<CanonicalEntityType, string> = {
+  platform_account: "平台账号",
+  cloud_account: "云服务账号",
+  email: "电子邮箱",
+  card: "支付银行卡",
+  identity: "主体身份",
+  phone: "验证手机",
+  address: "账单地址",
+  proxy_node: "代理节点",
+  browser_container: "浏览器容器",
+  ssh_key: "SSH 密钥",
+};
+
+const ENTITY_LABELS_EN: Record<CanonicalEntityType, string> = {
+  platform_account: "Account",
+  cloud_account: "Cloud Account",
+  email: "Email",
+  card: "Bank Card",
+  identity: "Identity",
+  phone: "Phone",
+  address: "Address",
+  proxy_node: "Proxy Node",
+  browser_container: "Browser Container",
+  ssh_key: "SSH Key",
+};
+
+/** 实体类型业务名称（100% 经词典映射，杜绝英文表名直出） */
+export function entityTypeLabel(raw: string | null | undefined, lang: "zh" | "en" = appState.lang): string {
+  const norm = normalizeEntityType(raw);
+  return lang === "zh" ? ENTITY_LABELS_ZH[norm] : ENTITY_LABELS_EN[norm];
+}
+
+/** 实体风险态业务名称 */
+export function entityStatusLabel(status: string | null | undefined, lang: "zh" | "en" = appState.lang): string {
+  const s = (status ?? "").trim().toLowerCase();
+  if (lang === "zh") {
+    if (s === "isolated") return "隔离合规";
+    if (s === "watch") return "新户观察";
+    if (s === "dormant") return "长期闲置";
+    if (s === "banned") return "封禁风险";
+    if (s === "archived") return "已归档";
+    return "正常";
+  }
+  if (s === "isolated") return "Isolated";
+  if (s === "watch") return "Watch";
+  if (s === "dormant") return "Dormant";
+  if (s === "banned") return "Banned";
+  if (s === "archived") return "Archived";
+  return "Active";
+}
+
+/** 清理路径双反斜杠显示转义 */
+export function formatDisplayPath(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.replace(/\\\\+/g, "\\");
 }

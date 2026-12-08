@@ -9,6 +9,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { normalizeEntityType } from "../i18n";
 import type {
   AddressFingerprintRequest,
   AddressFingerprintResponse,
@@ -1084,6 +1085,8 @@ class VaultStoreState {
     if (epoch !== sessionEpoch) return null;
     vaultStore.clipboardLastSha256 = res.sha256;
     startClipboardCountdown(res.ttl_secs);
+    appState.copyPulseTtlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+    appState.copyPulseSeq += 1;
     if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
     if (res.usage_event_id && vaultStore.initialized) {
       void refreshOverview().catch(() => {});
@@ -1463,8 +1466,12 @@ export async function listEntities(query: EntityQuery = {}): Promise<Page<Entity
     const epoch = sessionEpoch;
     const page = await invokeCommand<Page<EntitySummary>>("vault_list_entities", { query });
     if (epoch !== sessionEpoch) return emptyPage<EntitySummary>();
-    if (query.only_archived) vaultStore.archivedEntities = page.items ?? [];
-    else if (!query.include_archived) vaultStore.entities = page.items ?? [];
+    const normItems = (page.items ?? []).map((item) => ({
+      ...item,
+      entity_type: normalizeEntityType(item.entity_type),
+    }));
+    if (query.only_archived) vaultStore.archivedEntities = normItems;
+    else if (!query.include_archived) vaultStore.entities = normItems;
     // include_archived=true 时不覆盖主列表，避免污染当前筛选视图
     return page;
   });
@@ -2589,7 +2596,10 @@ export async function bootstrap(): Promise<void> {
     if (epoch !== sessionEpoch) return;
     vaultStore.securityStatus = securityStatus;
     vaultStore.overview = overview;
-    vaultStore.entities = entitiesPage.items ?? [];
+    vaultStore.entities = (entitiesPage.items ?? []).map((item) => ({
+      ...item,
+      entity_type: normalizeEntityType(item.entity_type),
+    }));
     vaultStore.groups = groups ?? [];
     vaultStore.stagingProposals = stagingPage.items ?? [];
     vaultStore.stagingTotal = stagingPage.total ?? vaultStore.stagingProposals.length;

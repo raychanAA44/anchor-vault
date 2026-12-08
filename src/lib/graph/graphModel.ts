@@ -8,6 +8,7 @@
 import type {
   GraphProjectionResponse,
 } from "../types";
+import { entityStatusLabel, entityTypeLabel, normalizeEntityType } from "../i18n";
 
 export type EntityKind =
   | "identity"
@@ -122,15 +123,28 @@ export function projectFromBackend(resp: GraphProjectionResponse): {
   const groupById = new Map(groups.map((g) => [g.id, g.label]));
 
   const degree = new Map<string, number>();
-  for (const e of rawEdges) {
-    degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
-    degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+  const resolveEnd = (e: Record<string, unknown>, primary: string, alt1: string, alt2: string): string => {
+    const v = e[primary] ?? e[alt1] ?? e[alt2];
+    return typeof v === "string" ? v : "";
+  };
+  for (const rawE of rawEdges) {
+    const rec = rawE as unknown as Record<string, unknown>;
+    const s = resolveEnd(rec, "source", "source_id", "from_entity_id");
+    const t0 = resolveEnd(rec, "target", "target_id", "to_entity_id");
+    if (s) degree.set(s, (degree.get(s) ?? 0) + 1);
+    if (t0) degree.set(t0, (degree.get(t0) ?? 0) + 1);
   }
 
   const nodes: GraphNode[] = rawNodes.map((n, idx) => {
-    const kind = toKind(n.entity_type);
+    const rec = n as unknown as Record<string, unknown>;
+    const normType = normalizeEntityType(n.entity_type);
+    const kind = toKind(normType);
     const deg = degree.get(n.id) ?? n.degree ?? 0;
     const groupLabel = (n.group_ids?.[0] && groupById.get(n.group_ids[0])) ?? groups[0]?.label ?? "";
+    const displayLabel =
+      (typeof n.label === "string" && n.label.trim()) ||
+      (typeof rec["display_name"] === "string" && (rec["display_name"] as string).trim()) ||
+      entityTypeLabel(normType);
     // 确定性初始位置：按分组黄金角散布（无 Math.random）。
     const gi = Math.max(0, groups.findIndex((g) => g.label === groupLabel));
     const golden = Math.PI * (3 - Math.sqrt(5));
@@ -140,15 +154,15 @@ export function projectFromBackend(resp: GraphProjectionResponse): {
     const cy = groups[gi]?.cy ?? 0;
     return {
       id: n.id,
-      label: n.label,
+      label: displayLabel,
       kind,
       risk: toRisk(n.risk_state),
       group: groupLabel,
       layer: layerFor(kind, deg),
       mass: Number((1 + 0.35 * deg).toFixed(2)),
-      detail: n.detail || `${n.entity_type} · ${n.status}`,
+      detail: n.detail || `${entityTypeLabel(normType)} · ${entityStatusLabel(n.status)}`,
       vaultId: n.id,
-      sensitive: n.sensitive,
+      sensitive: Boolean(n.sensitive),
       x: cx + Math.cos(a) * r,
       y: cy + Math.sin(a) * r,
       vx: 0,
@@ -159,16 +173,20 @@ export function projectFromBackend(resp: GraphProjectionResponse): {
   const nodeIds = new Set(nodes.map((n) => n.id));
   const seen = new Set<string>();
   const edges: GraphEdge[] = [];
-  for (const e of rawEdges) {
-    if (!nodeIds.has(e.source) || !nodeIds.has(e.target)) continue;
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
+  for (const rawE of rawEdges) {
+    const rec = rawE as unknown as Record<string, unknown>;
+    const s = resolveEnd(rec, "source", "source_id", "from_entity_id");
+    const t0 = resolveEnd(rec, "target", "target_id", "to_entity_id");
+    if (!nodeIds.has(s) || !nodeIds.has(t0)) continue;
+    const eid = rawE.id || `${s}->${t0}`;
+    if (seen.has(eid)) continue;
+    seen.add(eid);
     edges.push({
-      id: e.id,
-      source: e.source,
-      target: e.target,
-      kind: toRisk(e.risk_state),
-      relation: e.relation,
+      id: eid,
+      source: s,
+      target: t0,
+      kind: toRisk(rawE.risk_state),
+      relation: rawE.relation || (typeof rec["relation_type"] === "string" ? (rec["relation_type"] as string) : "linked"),
     });
   }
 

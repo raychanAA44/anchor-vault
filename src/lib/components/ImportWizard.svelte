@@ -36,6 +36,7 @@
     ImportSourceFormat,
     ImportTargetField,
   } from "../types";
+  import { entityTypeLabel } from "../i18n";
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -52,15 +53,60 @@
     "identity_nationality", "phone_number", "status_hint",
   ];
 
+  const FIELD_LABELS: Record<ImportTargetField, { zh: string; en: string }> = {
+    ignore: { zh: "忽略该列", en: "Ignore column" },
+    entity_type: { zh: "资产类型", en: "Asset type" },
+    display_name: { zh: "档案名称", en: "Display name" },
+    platform_name: { zh: "平台名称", en: "Platform name" },
+    login_url: { zh: "登录网址", en: "Login URL" },
+    username: { zh: "登录账号", en: "Username" },
+    email: { zh: "电子邮箱", en: "Email address" },
+    password: { zh: "登录密码", en: "Password" },
+    totp_secret: { zh: "双因素密钥 (TOTP)", en: "TOTP secret" },
+    notes: { zh: "备注说明", en: "Notes" },
+    group_name: { zh: "所属分组", en: "Group" },
+    card_brand: { zh: "发卡组织", en: "Card brand" },
+    card_number: { zh: "银行卡号", en: "Card number" },
+    card_last4: { zh: "卡号后四位", en: "Card last 4" },
+    card_expiry: { zh: "有效期", en: "Expiry date" },
+    card_cvv: { zh: "安全码 (CVV)", en: "Security code (CVV)" },
+    holder_name: { zh: "持卡人姓名", en: "Cardholder name" },
+    address_country: { zh: "国家 / 地区", en: "Country / Region" },
+    address_region: { zh: "省 / 州", en: "State / Province" },
+    address_city: { zh: "城市", en: "City" },
+    address_line1: { zh: "街道地址 1", en: "Address line 1" },
+    address_line2: { zh: "街道地址 2", en: "Address line 2" },
+    address_postal_code: { zh: "邮政编码", en: "Postal code" },
+    identity_name: { zh: "主体全名", en: "Identity full name" },
+    identity_first_name: { zh: "名", en: "First name" },
+    identity_last_name: { zh: "姓", en: "Last name" },
+    identity_dob: { zh: "出生日期", en: "Date of birth" },
+    identity_nationality: { zh: "国籍", en: "Nationality" },
+    phone_number: { zh: "手机号码", en: "Phone number" },
+    status_hint: { zh: "风险状态", en: "Status" },
+  };
+
+  function targetFieldLabel(f: ImportTargetField): string {
+    const entry = FIELD_LABELS[f];
+    return entry ? (zh ? entry.zh : entry.en) : f;
+  }
+
   const SENSITIVE_FIELDS: ImportTargetField[] = ["password", "totp_secret", "card_number", "card_cvv"];
 
-  const POLICY_LABEL: Record<ImportConflictPolicy, string> = {
-    skip: "跳过 / Skip",
-    keep_new_push_history: "留新并压栈历史 / Keep new",
-    create_separate: "独立新建 / Create separate",
-    overwrite: "覆盖 / Overwrite",
-    merge: "合并 / Merge",
+  const POLICY_META: Record<ImportConflictPolicy, { zh: string; en: string }> = {
+    skip: { zh: "跳过", en: "Skip" },
+    keep_new_push_history: { zh: "保留新值并存档旧密", en: "Keep new & archive old" },
+    create_separate: { zh: "独立新建", en: "Create separate" },
+    overwrite: { zh: "覆盖原记录", en: "Overwrite" },
+    merge: { zh: "合并字段", en: "Merge fields" },
   };
+
+  function policyLabel(p: ImportConflictPolicy): string {
+    const entry = POLICY_META[p];
+    return entry ? (zh ? entry.zh : entry.en) : p;
+  }
+
+  const ALL_POLICIES: ImportConflictPolicy[] = ["skip", "keep_new_push_history", "create_separate", "overwrite", "merge"];
 
   const KIND_META: Record<ImportClusterKind, { zh: string; en: string }> = {
     exact_duplicate: { zh: "完全重复 · 建议跳过", en: "Exact duplicate · suggest skip" },
@@ -514,7 +560,7 @@
                 <span class="f-mono iw-col">{m.source_column}</span>
                 <select class="btn btn-xs iw-select" value={m.target_field} aria-label={zh ? `目标字段：${m.source_column}` : `Target field for ${m.source_column}`} onchange={(e) => { mappings[i] = { source_column: mappings[i].source_column, target_field: e.currentTarget.value as ImportTargetField }; }}>
                   {#each TARGET_FIELDS as f (f)}
-                    <option value={f}>{f === "ignore" ? (zh ? "ignore · 忽略该列" : "ignore · skip column") : f}</option>
+                    <option value={f}>{targetFieldLabel(f)}</option>
                   {/each}
                 </select>
                 <span class="f-mono iw-sample">{maskIfSensitive(m.target_field, (probeRes?.sample_rows[0]?.cells ?? {})[m.source_column] ?? "—")}</span>
@@ -540,7 +586,10 @@
                 : `exact ${preview?.clusters.exact_duplicate_count ?? 0} · same-account ${preview?.clusters.same_account_diff_password_count ?? 0} · same-address ${preview?.clusters.same_address_diff_person_count ?? 0}`}
             </div>
             {#if (preview?.validation_errors ?? []).length > 0}
-              <div class="iw-err" role="alert">{zh ? `校对错误 ${preview?.validation_errors.length ?? 0} 行，详见第 4 步失败行表。` : `${preview?.validation_errors.length ?? 0} validation errors, see step 4.`}</div>
+              <button type="button" class="iw-err iw-err-link" aria-live="polite" onclick={() => { step = 4; }}>
+                <span>{zh ? `发现 ${preview?.validation_errors.length ?? 0} 行数据格式校验未通过` : `${preview?.validation_errors.length ?? 0} rows failed validation`}</span>
+                <span class="f-mono">{zh ? "查看错误明细 →" : "Inspect rows →"}</span>
+              </button>
             {/if}
             {#each clusterGroups as g (g.kind)}
               <div class="iw-cluster">
@@ -552,7 +601,7 @@
                 <div class="iw-row">
                   <span class="iw-label">{zh ? "一键批量策略" : "Bulk policy"}</span>
                   {#each KIND_QUICK[g.kind] as p (p)}
-                    <button class="btn btn-xs" onclick={() => setKindPolicy(g.kind, p)}>{POLICY_LABEL[p]}</button>
+                    <button class="btn btn-xs" onclick={() => setKindPolicy(g.kind, p)}>{policyLabel(p)}</button>
                   {/each}
                 </div>
                 {#each g.items as c (c.cluster_id)}
@@ -563,8 +612,8 @@
                     <span class="iw-summary">{c.summary}</span>
                     {#if c.existing_display_name}<span class="f-mono iw-count">{c.existing_display_name}</span>{/if}
                     <select class="btn btn-xs iw-select" value={clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `聚类策略：${c.cluster_id}` : `Cluster policy: ${c.cluster_id}`} onchange={(e) => { clusterPolicies = { ...clusterPolicies, [c.cluster_id]: e.currentTarget.value as ImportConflictPolicy }; }}>
-                      {#each Object.keys(POLICY_LABEL) as p (p)}
-                        <option value={p}>{POLICY_LABEL[p as ImportConflictPolicy]}</option>
+                      {#each ALL_POLICIES as p (p)}
+                        <option value={p}>{policyLabel(p)}</option>
                       {/each}
                     </select>
                     {#if expandedClusters.includes(c.cluster_id)}
@@ -573,8 +622,8 @@
                           <div class="iw-row">
                             <span class="f-mono iw-count">{zh ? `行 ${rn}` : `row ${rn}`}</span>
                             <select class="btn btn-xs iw-select" value={rowOverrides[String(rn)] ?? clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `行 ${rn} 覆盖策略` : `Row ${rn} override`} onchange={(e) => { rowOverrides = { ...rowOverrides, [String(rn)]: e.currentTarget.value as ImportConflictPolicy }; }}>
-                              {#each Object.keys(POLICY_LABEL) as p (p)}
-                                <option value={p}>{POLICY_LABEL[p as ImportConflictPolicy]}</option>
+                              {#each ALL_POLICIES as p (p)}
+                                <option value={p}>{policyLabel(p)}</option>
                               {/each}
                             </select>
                           </div>
@@ -616,10 +665,10 @@
                 <span class="f-mono iw-count">{row.row_number}</span>
                 <span class="iw-preview-main">
                   <span>{row.display_name}</span>
-                  <span class="f-mono iw-count">{row.entity_type} · {row.masked_summary}</span>
+                  <span class="f-mono iw-count">{entityTypeLabel(row.entity_type)} · {row.masked_summary}</span>
                 </span>
                 {#if row.cluster_kind}
-                  <span class={row.cluster_kind === "same_address_diff_person" ? "tag tag-r" : "tag tag-w"}>{row.cluster_kind}</span>
+                  <span class={row.cluster_kind === "same_address_diff_person" ? "tag tag-r" : "tag tag-w"}>{zh ? KIND_META[row.cluster_kind].zh : KIND_META[row.cluster_kind].en}</span>
                 {/if}
                 {#if row.splits_address || row.splits_card || row.splits_identity}
                   <span class="tag">{zh ? "拆分" : "split"}</span>

@@ -129,9 +129,14 @@
     void getRiskPropagation(id)
       .then((rep) => {
         if (cancelled || !rep) return;
-        riskInfo = `${rep.tier} · weight ${rep.max_weight}` +
+        const tierLabel = rep.tier === "err"
+          ? (appState.lang === "zh" ? "封禁风险源" : "High risk")
+          : rep.tier === "warn"
+            ? (appState.lang === "zh" ? "观察警戒" : "Watch")
+            : (appState.lang === "zh" ? "隔离合规" : "Isolated");
+        riskInfo = `${tierLabel} · ${appState.lang === "zh" ? "传导权重" : "Weight"} ${rep.max_weight}` +
           (rep.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : "") +
-          (rep.implicit_link_count ? ` · implicit×${rep.implicit_link_count}` : "");
+          (rep.implicit_link_count ? (appState.lang === "zh" ? ` · 隐性关联 ${rep.implicit_link_count}` : ` · implicit ${rep.implicit_link_count}`) : "");
       })
       .catch(() => {
         if (!cancelled) riskInfo = null;
@@ -247,24 +252,37 @@
     line: "rgba(240,235,226,0.075)", lineGold: "rgba(202,168,98,0.45)",
   };
 
+  let lastPaletteTheme = "";
+
   function readPalette() {
-    const cs = getComputedStyle(document.documentElement);
-    const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+    const el = wrapEl ?? document.documentElement;
+    const cs = getComputedStyle(el);
+    const rootCs = getComputedStyle(document.documentElement);
+    const isLight = (document.documentElement.getAttribute("data-theme") || appState.theme) === "light";
+    const v = (name: string, fallback: string) =>
+      cs.getPropertyValue(name).trim() || rootCs.getPropertyValue(name).trim() || fallback;
     palette = {
-      gold: v("--gold", "#CAA862"),
-      err: v("--err", "#D45B5B"),
-      warn: v("--warn", "#DDA03B"),
-      ok: v("--ok", "#4AA678"),
-      t1: v("--t-1", "#F0ECE3"),
-      t2: v("--t-2", "#C8C2B6"),
-      t3: v("--t-3", "#8D877B"),
-      t4: v("--t-4", "#5C574E"),
-      bg0: v("--bg-0", "#0A0908"),
-      bg1: v("--bg-1", "#100F0D"),
-      line: v("--l-1", "rgba(240,235,226,0.075)"),
-      lineGold: v("--l-g", "rgba(202,168,98,0.45)"),
+      gold: v("--gold", isLight ? "#735112" : "#CAA862"),
+      err: v("--err", isLight ? "#A32828" : "#E06B6B"),
+      warn: v("--warn", isLight ? "#754403" : "#DDA03B"),
+      ok: v("--ok", isLight ? "#146B40" : "#52B784"),
+      t1: v("--t-1", isLight ? "#1C1A16" : "#F0ECE3"),
+      t2: v("--t-2", isLight ? "#3A352D" : "#CFC9BD"),
+      t3: v("--t-3", isLight ? "#575045" : "#ACA598"),
+      t4: v("--t-4", isLight ? "#60584B" : "#90897D"),
+      bg0: v("--bg-0", isLight ? "#F4F0E7" : "#0A0908"),
+      bg1: v("--bg-1", isLight ? "#ECE7DC" : "#100F0D"),
+      line: v("--l-1", isLight ? "rgba(28,24,18,0.12)" : "rgba(240,235,226,0.10)"),
+      lineGold: v("--l-g", isLight ? "rgba(128,90,22,0.75)" : "rgba(202,168,98,0.55)"),
     };
+    lastPaletteTheme = isLight ? "light" : "dark";
   }
+
+  // 主题热切换时强制同步 Canvas 色板（彻底消除宣纸亮色黑底割裂）
+  $effect(() => {
+    const _theme = appState.theme;
+    requestAnimationFrame(() => readPalette());
+  });
 
   function riskColor(risk: string): string {
     if (risk === "taint" || risk === "conflict") return palette.err;
@@ -826,9 +844,8 @@
   }
 
   function drawLabels(ctx: CanvasRenderingContext2D) {
-    const macro = cam.scale < 0.65;
-    const micro = cam.scale > 1.35;
-    const dense = cam.scale >= 1.0;
+    const macro = cam.scale < 0.55;
+    const micro = cam.scale > 1.45;
     const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
     copyHotspots = [];
 
@@ -836,10 +853,7 @@
       if (!activeSet.nodes.has(node.id)) continue;
       const focused = node.id === hoverId || node.id === selectedId;
       const deg = degree.get(node.id) ?? 0;
-      if (!focused && !dense) {
-        if (macro && node.risk === "ok" && deg < 5) continue;
-        if (!macro && node.risk === "ok" && deg < 2) continue;
-      }
+      if (macro && !focused && node.risk === "ok" && deg < 3 && nodes.length > 24) continue;
       const p = toScreen(node.x, node.y);
       const r = nodeScreenRadius(node);
       const col = riskColor(node.risk);
@@ -849,20 +863,20 @@
         continue;
       }
 
-      const fontPx = macro ? 10.5 : 11.5;
+      const fontPx = macro ? 11.5 : 12;
       ctx.font = `${focused ? "600 " : ""}${fontPx}px "Noto Serif SC", "Songti SC", serif`;
-      const label = truncate(maskLabel(node), macro ? 14 : 18);
+      const label = truncate(maskLabel(node), macro ? 14 : 20);
       const tw = ctx.measureText(label).width;
-      const h = 13;
+      const h = 16;
       const candidates = [
-        { x: p.x - tw / 2 - 3, y: p.y + r + 6 },
-        { x: p.x - tw / 2 - 3, y: p.y - r - h - 6 },
+        { x: p.x - tw / 2 - 5, y: p.y + r + 6 },
+        { x: p.x - tw / 2 - 5, y: p.y - r - h - 6 },
       ];
       let chosen: { x: number; y: number } | null = null;
       for (const c of candidates) {
         let overlap = false;
         for (const rect of placed) {
-          if (c.x < rect.x + rect.w && c.x + tw + 6 > rect.x && c.y < rect.y + rect.h && c.y + h > rect.y) {
+          if (c.x < rect.x + rect.w && c.x + tw + 10 > rect.x && c.y < rect.y + rect.h && c.y + h > rect.y) {
             overlap = true;
             break;
           }
@@ -873,21 +887,23 @@
         if (!focused) continue;
         chosen = candidates[0];
       }
-      placed.push({ x: chosen.x, y: chosen.y, w: tw + 6, h });
+      placed.push({ x: chosen.x, y: chosen.y, w: tw + 10, h });
 
       ctx.fillStyle = palette.bg0;
-      ctx.globalAlpha = 0.82;
-      ctx.fillRect(chosen.x, chosen.y - 1, tw + 6, h);
+      ctx.globalAlpha = 0.88;
+      ctx.fillRect(chosen.x, chosen.y - 1, tw + 10, h);
       ctx.globalAlpha = 1;
       ctx.fillStyle = focused ? palette.t1 : palette.t2;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      ctx.fillText(label, chosen.x + tw / 2 + 3, chosen.y);
+      ctx.fillText(label, chosen.x + tw / 2 + 5, chosen.y + 1);
     }
   }
 
   function draw(now: number) {
     if (!canvasEl || !wrapEl) return;
+    const curTheme = document.documentElement.getAttribute("data-theme") || appState.theme;
+    if (curTheme !== lastPaletteTheme) readPalette();
     const rect = wrapEl.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     viewW = Math.max(1, rect.width);
@@ -1463,7 +1479,7 @@
       <span>{t("gr_nodes")} <b>{activeSet.nodes.size}</b>/{nodes.length}</span>
       <span>{t("gr_edges")} <b>{activeSet.edges.size}</b>/{edges.length}</span>
       <span>{t("gr_scale")} <b>{zoomPct}%</b></span>
-      <span class:live={!paused}>{paused ? t("gr_physics_paused") : t("gr_physics_live")} · {fps}fps</span>
+      <span class:live={!paused}>{paused ? t("gr_physics_paused") : t("gr_physics_live")}</span>
     </div>
 
     <!-- 操作提示 -->

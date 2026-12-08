@@ -227,10 +227,43 @@
     if (stage) stage.scrollTop = 0;
   });
 
-  // 双主题与隐私遮蔽状态唯一同步点（设置抽屉 / 冷启动 / 快捷键都走这里）
+  // 隐私遮蔽微动效：切换遮蔽时触发顶沿 1.5px 暗金流光（P2-02）
+  let pulseSweep = $state(false);
+  let _sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  function triggerTopSweep(): void {
+    pulseSweep = false;
+    queueMicrotask(() => {
+      pulseSweep = true;
+      if (_sweepTimer) clearTimeout(_sweepTimer);
+      _sweepTimer = setTimeout(() => { pulseSweep = false; }, 420);
+    });
+  }
+
+  let _prevMask: boolean | null = null;
   $effect(() => {
     document.documentElement.setAttribute("data-theme", appState.theme);
     document.body.classList.toggle("masked", appState.mask);
+    if (_prevMask !== null && _prevMask !== appState.mask) {
+      untrack(() => triggerTopSweep());
+    }
+    _prevMask = appState.mask;
+  });
+
+  // 30s 隐私复制倒计时底线
+  let copyBarActive = $state(false);
+  let _copyBarTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const seq = appState.copyPulseSeq;
+    const ttl = Math.max(5, appState.copyPulseTtlSecs || 30);
+    if (seq <= 0) return;
+    untrack(() => {
+      copyBarActive = false;
+      queueMicrotask(() => {
+        copyBarActive = true;
+        if (_copyBarTimer) clearTimeout(_copyBarTimer);
+        _copyBarTimer = setTimeout(() => { copyBarActive = false; }, ttl * 1000);
+      });
+    });
   });
 
   function editable(target: EventTarget | null): boolean {
@@ -415,8 +448,8 @@
       return;
     }
 
-    // ⌘/Ctrl + / · 按键图谱
-    if (mod && e.key === "/") {
+    // ⌘/Ctrl + / 或非输入区 ? · 快捷键一览（兼容 Windows/macOS 与不同键盘布局）
+    if ((mod && (e.key === "/" || e.code === "Slash")) || (!mod && !inField && e.key === "?")) {
       e.preventDefault();
       appState.keymapOpen = !appState.keymapOpen;
       appState.paletteOpen = false;
@@ -496,8 +529,13 @@
   data-theme={appState.theme}
   class:masked={appState.mask}
 >
-  <!-- 进度脉冲条 -->
-  <div id="pulse-line" class:active={vaultStore.pasteCompiling}></div>
+  <!-- 进度脉冲条 / 顶沿 1.5px 暗金流光 -->
+  <div id="pulse-line" class:active={vaultStore.pasteCompiling} class:sweep={pulseSweep}></div>
+  {#if copyBarActive}
+    {#key appState.copyPulseSeq}
+      <div class="copy-ttl-bar" style={`--copy-ttl:${appState.copyPulseTtlSecs || 30}s`} aria-hidden="true"></div>
+    {/key}
+  {/if}
 
   <!-- 顶栏 44px -->
   <TopBar />

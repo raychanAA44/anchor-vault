@@ -30,6 +30,7 @@
     recordUsageEvent,
     refreshOverview,
     refreshGraphProjection,
+    compilePaste,
     privateCopy,
   } from "../stores/vaultStore.svelte";
   import {
@@ -39,8 +40,9 @@
     closeDrawer,
     openImportWizard,
     focusSyncConflict,
+    clearPendingVaultCreate,
   } from "../stores/navigationStore.svelte";
-  import { t } from "../i18n";
+  import { entityCategory, entityTypeLabel, normalizeEntityType, t, type VaultCategory } from "../i18n";
   import type {
     Entity,
     EntityCookieTtlSummary,
@@ -51,11 +53,49 @@
     SshAlgorithm,
   } from "../types";
 
-  type Cat = "All" | EntityType | "recycle";
-  const categories: Cat[] = ["All", "platform_account", "card", "identity", "email", "phone", "address", "proxy_node", "browser_container", "cloud_account", "ssh_key"];
+  type Cat = VaultCategory | EntityType | "recycle";
+  const topCategories: VaultCategory[] = ["all", "account", "core", "network"];
+  const allEntityTypes: EntityType[] = ["platform_account", "card", "identity", "email", "phone", "address", "proxy_node", "browser_container", "cloud_account", "ssh_key"];
+
+  function topCatLabel(cat: VaultCategory): string {
+    const zh = appState.lang === "zh";
+    if (cat === "all") return zh ? "全部" : "All";
+    if (cat === "account") return zh ? "平台账号" : "Accounts";
+    if (cat === "core") return zh ? "核心底座" : "Core Base";
+    return zh ? "网络与密钥" : "Network & Keys";
+  }
+
+  function topCatCount(cat: VaultCategory): number {
+    if (cat === "all") return entities.length;
+    return entities.filter((e) => entityCategory(e.entity_type) === cat).length;
+  }
+
+  const ADDR_LABELS_ZH: Record<string, string> = {
+    country_code: "国家 / 地区",
+    admin_area: "省 / 州",
+    city: "城市",
+    line1: "街道地址 1",
+    line2: "街道地址 2",
+    postal_code: "邮政编码",
+    is_default_billing: "默认账单地址",
+    address_fingerprint: "地址指纹",
+  };
+  const ADDR_LABELS_EN: Record<string, string> = {
+    country_code: "Country",
+    admin_area: "State / Region",
+    city: "City",
+    line1: "Street 1",
+    line2: "Street 2",
+    postal_code: "Postal code",
+    is_default_billing: "Default billing",
+    address_fingerprint: "Address hash",
+  };
+  function addrFieldLabel(key: string): string {
+    return (appState.lang === "zh" ? ADDR_LABELS_ZH[key] : ADDR_LABELS_EN[key]) ?? key;
+  }
 
   // ---- UI 状态 ----
-  let selectedCat = $state<Cat>("All");
+  let selectedCat = $state<Cat>("all");
   let selectedGroup = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
   let showCreate = $state(false);
@@ -147,7 +187,11 @@
   const list = $derived.by(() => {
     if (selectedCat === "recycle") return archived;
     let out = entities;
-    if (selectedCat !== "All") out = out.filter((e) => e.entity_type === selectedCat);
+    if (selectedCat === "account" || selectedCat === "core" || selectedCat === "network") {
+      out = out.filter((e) => entityCategory(e.entity_type) === selectedCat);
+    } else if (selectedCat !== "all") {
+      out = out.filter((e) => normalizeEntityType(e.entity_type) === selectedCat);
+    }
     const g = selectedGroup;
     if (g) out = out.filter((e) => e.group_ids?.includes(g));
     return out;
@@ -271,9 +315,15 @@
 
   onMount(() => {
     void reload();
-    // 统一 Esc：仅在本视图的两个右侧抽屉处于 activeDrawer 槽时关闭（设置/其它抽屉由全局处理）。
+    // 统一 Esc：优先关闭本视图新建抽屉或两个右侧抽屉
     const onEsc = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (showCreate) {
+        showCreate = false;
+        resetCreateForm();
+        event.preventDefault();
+        return;
+      }
       const drawer = navigationStore.activeDrawer;
       if (drawer === "entity_history" || drawer === "ssh_workshop") {
         closeDrawer(true);
@@ -282,6 +332,21 @@
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
+  });
+
+  // 跨视图无竞态响应：从总览/空态/注册台跳转打开 420px 新建抽屉
+  let handledCreateSeq = 0;
+  $effect(() => {
+    const seq = navigationStore.pendingVaultCreateSeq;
+    if (seq > handledCreateSeq) {
+      handledCreateSeq = seq;
+      const preset = navigationStore.pendingVaultCreateType;
+      if (preset) {
+        newType = normalizeEntityType(preset) as EntityType;
+      }
+      showCreate = true;
+      clearPendingVaultCreate();
+    }
   });
 
   // 隐私遮蔽一旦开启、组件卸载，立刻作废在途显露并清空明文
@@ -294,7 +359,7 @@
   $effect(() => {
     const fid = appState.focusVaultId;
     if (!fid) return;
-    selectedCat = "All";
+    selectedCat = "all";
     selectedGroup = null;
     void (async () => {
       await reload();
@@ -585,7 +650,22 @@
     showToast(appState.lang === "zh" ? zh : en);
   }
 
-  async function doCreate() {
+  async function smartClipboardParse(): Promise<void> {
+    try {
+      const txt = (await navigator.clipboard?.readText?.())?.trim() ?? "";
+      if (!txt) {
+        showToast(appState.lang === "zh" ? "剪贴板为空，请先复制文本或直接按 Ctrl+V" : "Clipboard empty");
+        return;
+      }
+      await compilePaste({ raw_text: txt, now_secs: Math.floor(Date.now() / 1000) });
+      showCreate = false;
+      showToast(appState.lang === "zh" ? "已识别剪贴板内容，请看底部确认条" : "Clipboard recognized");
+    } catch {
+      showToast(appState.lang === "zh" ? "无法读取剪贴板，请直接按 Ctrl+V 粘贴" : "Use Ctrl+V to paste");
+    }
+  }
+
+  async function doCreate(keepOpen = false) {
     const name = newName.trim();
     if (!name) {
       rejectCreate("请填写名称", "Name required");
@@ -724,8 +804,8 @@
         });
       }
       resetCreateForm();
-      showCreate = false;
-      showToast(appState.lang === "zh" ? "已新建" : "Created");
+      if (!keepOpen) showCreate = false;
+      showToast(appState.lang === "zh" ? (keepOpen ? "已保存，可继续录入下一条" : "已新建资产") : (keepOpen ? "Saved, ready for next" : "Asset created"));
       await reload();
       await refreshOverview().catch(() => {});
       await refreshGraphProjection().catch(() => {});
@@ -745,130 +825,221 @@
   }
 </script>
 
-<!-- 次级工具栏 40px -->
-<div class="sub-bar">
-  <div style="display:flex;align-items:center;gap:8px;">
-    <strong class="sub-title">{t("nav_va")}</strong>
-    <!-- 分类快速切换 -->
-    <div class="seg" role="tablist">
-      {#each categories as cat}
+<!-- 次级工具栏 40px（P1-03：4 大图标化业务维度，标题绝不折行） -->
+<div class="sub-bar va-subbar">
+  <div class="va-sub-left">
+    <strong class="sub-title va-title-nowrap">{t("nav_va")}</strong>
+    <!-- 4 大业务维度切换 -->
+    <div class="seg" role="tablist" aria-label={appState.lang === "zh" ? "资产维度筛选" : "Asset categories"}>
+      {#each topCategories as cat (cat)}
         <button class="seg-b" class:on={selectedCat === cat}
           role="tab" aria-selected={selectedCat === cat}
           onclick={() => { selectedCat = cat; selectedGroup = null; selectedId = null; void reload(); }}>
-          {cat}
-          <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
-            {cat === "All" ? entities.length : cat === "recycle" ? archived.length : entities.filter((e) => e.entity_type === cat).length}
-          </span>
+          {#if cat === "all"}
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" stroke="currentColor" stroke-width="1.1"/><rect x="9" y="2" width="5" height="5" stroke="currentColor" stroke-width="1.1"/><rect x="2" y="9" width="5" height="5" stroke="currentColor" stroke-width="1.1"/><rect x="9" y="9" width="5" height="5" stroke="currentColor" stroke-width="1.1"/></svg>
+          {:else if cat === "account"}
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="5.5" r="2.8" stroke="currentColor" stroke-width="1.1"/><path d="M3 13.5c0-2.5 2.2-4 5-4s5 1.5 5 4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+          {:else if cat === "core"}
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5" stroke="currentColor" stroke-width="1.1"/><line x1="2" y1="6.8" x2="14" y2="6.8" stroke="currentColor" stroke-width="1"/></svg>
+          {:else}
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5.5" cy="8" r="2.5" stroke="currentColor" stroke-width="1.1"/><path d="M8 8h6M11.5 8v2.5M13.5 8v1.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+          {/if}
+          <span>{topCatLabel(cat)}</span>
+          <span class="f-mono va-cat-cnt">{topCatCount(cat)}</span>
         </button>
       {/each}
     </div>
   </div>
-  <div style="display:flex;gap:6px;align-items:center;">
+  <div class="va-sub-right">
     <div class="seg" role="tablist" aria-label="清单密度">
       <button class="seg-b" class:on={viewMode === "cards"} role="tab" aria-selected={viewMode === "cards"} onclick={() => { viewMode = "cards"; }}>{t("va_std_card")}</button>
       <button class="seg-b" class:on={viewMode === "table"} role="tab" aria-selected={viewMode === "table"} onclick={() => { viewMode = "table"; }}>{t("dense_table")}</button>
     </div>
-    {#if selectedCat === "All"}
-      <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 x 地区星阵热图" : "Service x Region matrix"}>{appState.lang === "zh" ? "总览热图" : "Matrix"}</button>
+    {#if selectedCat === "all"}
+      <button class="cp" class:on={showMatrix} onclick={() => { showMatrix = !showMatrix; }} aria-pressed={showMatrix} title={appState.lang === "zh" ? "业务 × 地区分布热图" : "Service × Region matrix"}>{appState.lang === "zh" ? "分布热图" : "Matrix"}</button>
     {/if}
     <button class="cp" class:on={navigationStore.activeDrawer === "import_wizard"} onclick={() => openImportWizard()} title={appState.lang === "zh" ? "打开导入向导" : "Open import wizard"}>{appState.lang === "zh" ? "导入" : "Import"}</button>
-    <button class="cp" class:on={workshopOpen} onclick={() => { if (workshopOpen) closeDrawer(true); else openDrawer("ssh_workshop"); }} aria-pressed={workshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH Workshop"}</button>
+    <button class="cp" class:on={workshopOpen} onclick={() => { if (workshopOpen) closeDrawer(true); else openDrawer("ssh_workshop"); }} aria-pressed={workshopOpen}>{appState.lang === "zh" ? "SSH 工坊" : "SSH"}</button>
     {#if !isPreview}
-      <button class="btn btn-xs" onclick={() => { showCreate = !showCreate; }}>
-        {appState.lang === "zh" ? "新建实体" : "New entity"}
+      <button class="btn btn-xs btn-gold" onclick={() => { showCreate = true; }}>
+        {appState.lang === "zh" ? "+ 新建实体" : "+ New"}
       </button>
-    {/if}
-    {#if isPreview}
-      <span class="tag">{appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
+    {:else}
+      <span class="tag">{appState.lang === "zh" ? "预览模式" : "Preview"}</span>
     {/if}
   </div>
 </div>
 
+<!-- P1-03 · 420px 右侧滑出结构化新建实体抽屉（取代单行简陋录入条） -->
 {#if showCreate}
-  <div class="sub-bar create-bar">
-    <select class="btn btn-xs" bind:value={newType} aria-label="type">
-      {#each categories.filter((c) => c !== "All" && c !== "recycle") as c}
-        <option value={c}>{c}</option>
-      {/each}
-    </select>
-    <input class="btn btn-xs" style="min-width:150px;" placeholder={appState.lang === "zh" ? "名称" : "Name"} bind:value={newName} />
-    <input class="btn btn-xs" style="width:80px;" placeholder="region" bind:value={newRegion} />
-    <select class="btn btn-xs" bind:value={newGroup} aria-label="group">
-      <option value="">— group —</option>
-      {#each groups as g (g.id)}
-        <option value={g.id}>{g.name}</option>
-      {/each}
-    </select>
-    {#if newType === "card"}
-      <input class="btn btn-xs" style="width:64px;" maxlength="4" inputmode="numeric" placeholder="last4" bind:value={newLast4} />
-      <select class="btn btn-xs" bind:value={newBillingAddress} aria-label="billing address">
-        <option value="">— billing —</option>
-        {#each entities.filter((e) => e.entity_type === "address") as a (a.id)}
-          <option value={a.id}>{a.display_name}</option>
-        {/each}
-      </select>
-    {/if}
-    {#if newType === "address"}
-      <input class="btn btn-xs" style="width:64px;" maxlength="2" placeholder="US" bind:value={newCountry} />
-      <input class="btn btn-xs" style="width:96px;" placeholder={appState.lang === "zh" ? "邮编" : "Postal"} bind:value={newPostal} />
-      <input class="btn btn-xs" style="min-width:130px;" placeholder={appState.lang === "zh" ? "街道" : "Street"} bind:value={newStreet} />
-      <input class="btn btn-xs" style="width:96px;" placeholder={appState.lang === "zh" ? "城市" : "City"} bind:value={newCity} />
-    {/if}
-    {#if newType === "email"}
-      <input class="btn btn-xs" style="min-width:190px;" type="email" placeholder="name@domain.tld" bind:value={newEmail} />
-    {/if}
-    {#if newType === "phone"}
-      <input class="btn btn-xs" style="width:70px;" placeholder="+1" bind:value={newPhoneArea} />
-      <input class="btn btn-xs" style="min-width:130px;" inputmode="numeric" placeholder={appState.lang === "zh" ? "号码" : "Number"} bind:value={newPhoneDigits} />
-    {/if}
-    {#if newType === "cloud_account"}
-      <input class="btn btn-xs" style="min-width:190px;" type="url" placeholder="https://console…" bind:value={newConsoleUrl} />
-    {/if}
-    {#if newType === "ssh_key"}
-      <select class="btn btn-xs" bind:value={newSshAlgo} aria-label="ssh algorithm">
-        <option value="ed25519">ed25519</option>
-        <option value="rsa4096">rsa4096</option>
-        <option value="rsa2048">rsa2048</option>
-        <option value="ecdsa_p256">ecdsa_p256</option>
-      </select>
-      <input class="btn btn-xs" style="min-width:220px;" placeholder="ssh-ed25519 AAAA…" bind:value={newSshPub} />
-      <input class="btn btn-xs" style="min-width:170px;" placeholder="SHA256:…" bind:value={newFingerprint} />
-    {/if}
-    {#if newType === "platform_account" || newType === "card" || newType === "cloud_account" || newType === "ssh_key"}
-      <input class="btn btn-xs" style="min-width:150px;" type="password"
-        placeholder={newType === "card"
-          ? (appState.lang === "zh" ? "卡号（可选·入冷块）" : "PAN (optional)")
-          : newType === "platform_account"
-            ? (appState.lang === "zh" ? "登录口令（冷块）" : "Password")
-            : newType === "cloud_account"
-              ? (appState.lang === "zh" ? "根凭据（冷块）" : "Root credential")
-              : (appState.lang === "zh" ? "私钥（冷块）" : "Private key")}
-        bind:value={newSecret} />
-    {/if}
-    <button class="btn btn-xs" onclick={() => { void doCreate(); }}>{appState.lang === "zh" ? "保存" : "Save"}</button>
-    <button class="btn btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
-  </div>
-  {#if newType === "cloud_account"}
-    <div class="create-servers" aria-label={appState.lang === "zh" ? "云主机行编辑" : "Cloud server rows"}>
-      <div class="servers-head">
-        <span class="sub-title">{appState.lang === "zh" ? "云主机" : "Cloud servers"} ({newServers.length})</span>
-        <button class="btn btn-xs" onclick={addNewServer}>{appState.lang === "zh" ? "添加主机" : "Add host"}</button>
+  <button class="drawer-scrim" aria-label={appState.lang === "zh" ? "关闭新建抽屉" : "Close create drawer"} onclick={() => { showCreate = false; resetCreateForm(); }}></button>
+  <div class="create-drawer" role="dialog" aria-modal="false" aria-label={appState.lang === "zh" ? "新建资产" : "New asset"}>
+    <header class="cd-head">
+      <div>
+        <strong>{appState.lang === "zh" ? "新建金库资产" : "New vault asset"}</strong>
+        <span class="cd-sub">{appState.lang === "zh" ? "结构化加密录入 · 敏感原文独立封存" : "Structured local encryption"}</span>
       </div>
-      {#each newServers as srv, i (i)}
-        <div class="server-row">
-          <input class="sh-input" placeholder="host" aria-label="host" bind:value={srv.host} />
-          <input class="sh-input" placeholder="ssh_user" aria-label="ssh user" bind:value={srv.ssh_user} />
-          <input class="sh-input" type="number" min="1" max="65535" placeholder="22" aria-label="port"
-            value={srv.port ?? ""} oninput={(e) => setServerPort(srv, e.currentTarget.value)} />
-          <input class="sh-input" placeholder="region" aria-label="region" bind:value={srv.region_code} />
-          <button class="cp" onclick={() => removeNewServer(i)} aria-label={appState.lang === "zh" ? "删除主机" : "Remove host"}>{appState.lang === "zh" ? "删除" : "Remove"}</button>
+      <button class="lnk btn-xs" onclick={() => { showCreate = false; resetCreateForm(); }}>{t("collapse")}</button>
+    </header>
+
+    <div class="cd-smart-bar">
+      <span class="cd-smart-hint">{appState.lang === "zh" ? "已复制账号、卡号或配置片段？" : "Have text on clipboard?"}</span>
+      <button class="btn btn-xs" onclick={() => void smartClipboardParse()}>{appState.lang === "zh" ? "剪贴板智能识别" : "Smart paste"}</button>
+    </div>
+
+    <div class="cd-body">
+      <label class="cd-field">
+        <span class="cd-lbl">{appState.lang === "zh" ? "资产类型" : "Asset type"}</span>
+        <select class="cd-input" bind:value={newType} aria-label={appState.lang === "zh" ? "资产类型" : "Asset type"}>
+          {#each allEntityTypes as et (et)}
+            <option value={et}>{entityTypeLabel(et)}</option>
+          {/each}
+        </select>
+      </label>
+
+      <label class="cd-field">
+        <span class="cd-lbl">{appState.lang === "zh" ? "档案名称（必填）" : "Display name (required)"}</span>
+        <input class="cd-input" placeholder={appState.lang === "zh" ? `例如：${entityTypeLabel(newType)}名称` : `e.g. ${entityTypeLabel(newType)} name`} bind:value={newName} />
+      </label>
+
+      <div class="cd-row-2">
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "所属地区" : "Region"}</span>
+          <input class="cd-input f-mono" placeholder="US / HK / JP" maxlength="6" bind:value={newRegion} />
+        </label>
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "隔离分组" : "Group"}</span>
+          <select class="cd-input" bind:value={newGroup} aria-label={appState.lang === "zh" ? "隔离分组" : "Group"}>
+            <option value="">{appState.lang === "zh" ? "默认分组" : "Default"}</option>
+            {#each groups as g (g.id)}
+              <option value={g.id}>{g.name}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+
+      {#if newType === "card"}
+        <div class="cd-row-2">
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "卡号后四位" : "Last 4 digits"}</span>
+            <input class="cd-input f-mono" maxlength="4" inputmode="numeric" placeholder="4821" bind:value={newLast4} />
+          </label>
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "随卡账单地址" : "Billing address"}</span>
+            <select class="cd-input" bind:value={newBillingAddress}>
+              <option value="">{appState.lang === "zh" ? "暂不绑定" : "None"}</option>
+              {#each entities.filter((e) => e.entity_type === "address") as a (a.id)}
+                <option value={a.id}>{a.display_name}</option>
+              {/each}
+            </select>
+          </label>
         </div>
-      {/each}
-      {#if newServers.length === 0}
-        <div class="servers-empty">{appState.lang === "zh" ? "尚未添加主机；保存时 servers 为空数组" : "No hosts yet; servers will be saved empty"}</div>
+      {/if}
+
+      {#if newType === "address"}
+        <div class="cd-row-2">
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "国家代码" : "Country"}</span>
+            <input class="cd-input f-mono" maxlength="2" placeholder="US" bind:value={newCountry} />
+          </label>
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "邮政编码" : "Postal code"}</span>
+            <input class="cd-input f-mono" placeholder="19901" bind:value={newPostal} />
+          </label>
+        </div>
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "街道地址" : "Street"}</span>
+          <input class="cd-input" placeholder={appState.lang === "zh" ? "街道门牌" : "Street address"} bind:value={newStreet} />
+        </label>
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "城市" : "City"}</span>
+          <input class="cd-input" placeholder={appState.lang === "zh" ? "城市名称" : "City"} bind:value={newCity} />
+        </label>
+      {/if}
+
+      {#if newType === "email"}
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "电子邮箱地址" : "Email address"}</span>
+          <input class="cd-input f-mono" type="email" placeholder="ops@example.com" bind:value={newEmail} />
+        </label>
+      {/if}
+
+      {#if newType === "phone"}
+        <div class="cd-row-2">
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "国际区号" : "Country code"}</span>
+            <input class="cd-input f-mono" placeholder="+1" bind:value={newPhoneArea} />
+          </label>
+          <label class="cd-field">
+            <span class="cd-lbl">{appState.lang === "zh" ? "手机号码" : "Phone number"}</span>
+            <input class="cd-input f-mono" inputmode="numeric" placeholder="3025550194" bind:value={newPhoneDigits} />
+          </label>
+        </div>
+      {/if}
+
+      {#if newType === "cloud_account"}
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "控制台地址" : "Console URL"}</span>
+          <input class="cd-input f-mono" type="url" placeholder="https://console.aws.amazon.com" bind:value={newConsoleUrl} />
+        </label>
+        <div class="cd-sub-sec">
+          <div class="servers-head">
+            <span class="cd-lbl">{appState.lang === "zh" ? "关联主机" : "Servers"} ({newServers.length})</span>
+            <button class="btn btn-xs" onclick={addNewServer}>{appState.lang === "zh" ? "+ 添加主机" : "+ Add host"}</button>
+          </div>
+          {#each newServers as srv, i (i)}
+            <div class="server-row">
+              <input class="sh-input" placeholder={appState.lang === "zh" ? "主机地址" : "Host"} bind:value={srv.host} />
+              <input class="sh-input" placeholder={appState.lang === "zh" ? "用户名" : "User"} bind:value={srv.ssh_user} />
+              <input class="sh-input" type="number" min="1" max="65535" placeholder="22"
+                value={srv.port ?? ""} oninput={(e) => setServerPort(srv, e.currentTarget.value)} />
+              <button class="cp" onclick={() => removeNewServer(i)}>{appState.lang === "zh" ? "删" : "Del"}</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if newType === "ssh_key"}
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "密钥算法" : "Algorithm"}</span>
+          <select class="cd-input f-mono" bind:value={newSshAlgo}>
+            <option value="ed25519">Ed25519</option>
+            <option value="rsa4096">RSA-4096</option>
+            <option value="rsa2048">RSA-2048</option>
+            <option value="ecdsa_p256">ECDSA P-256</option>
+          </select>
+        </label>
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "OpenSSH 公钥" : "Public key"}</span>
+          <input class="cd-input f-mono" placeholder="ssh-ed25519 AAAA…" bind:value={newSshPub} />
+        </label>
+        <label class="cd-field">
+          <span class="cd-lbl">{appState.lang === "zh" ? "公钥指纹" : "Fingerprint"}</span>
+          <input class="cd-input f-mono" placeholder="SHA256:…" bind:value={newFingerprint} />
+        </label>
+      {/if}
+
+      {#if newType === "platform_account" || newType === "card" || newType === "cloud_account" || newType === "ssh_key"}
+        <label class="cd-field">
+          <span class="cd-lbl">
+            {newType === "card"
+              ? (appState.lang === "zh" ? "完整卡号（独立加密存储）" : "Card number (encrypted)")
+              : newType === "platform_account"
+                ? (appState.lang === "zh" ? "登录密码（独立加密存储）" : "Password (encrypted)")
+                : newType === "cloud_account"
+                  ? (appState.lang === "zh" ? "根凭据（独立加密存储）" : "Root credential (encrypted)")
+                  : (appState.lang === "zh" ? "私钥原文（独立加密存储）" : "Private key (encrypted)")}
+          </span>
+          <input class="cd-input f-mono" type="password" autocomplete="new-password" placeholder="••••••••••••" bind:value={newSecret} />
+        </label>
       {/if}
     </div>
-  {/if}
+
+    <footer class="cd-foot">
+      <button class="btn btn-xs" onclick={() => { void doCreate(true); }}>{appState.lang === "zh" ? "保存并继续" : "Save & add another"}</button>
+      <button class="btn btn-xs btn-gold" onclick={() => { void doCreate(false); }}>{appState.lang === "zh" ? "保存资产" : "Save"}</button>
+    </footer>
+  </div>
 {/if}
 
 <!-- 三栏主体 -->
@@ -907,17 +1078,17 @@
       {/if}
     </div>
     <div class="v-body">
-      {#if selectedCat === "All" && showMatrix}
+      {#if selectedCat === "all" && showMatrix}
         <div class="mx-wrap" role="grid" aria-label={t("mx_title")} style="--mx-n: {matrixRegions.length}">
           <div class="mx-row mx-head" role="row">
-            <span class="mx-corner f-mono">{t("mx_service")} × {t("mx_region")}</span>
+            <span class="mx-corner">{t("mx_service")} × {t("mx_region")}</span>
             {#each matrixRegions as rg (rg)}
               <span class="mx-h f-mono" role="columnheader">{rg}</span>
             {/each}
           </div>
           {#each matrixTypes as ty (ty)}
             <div class="mx-row" role="row">
-              <span class="mx-t f-mono" role="rowheader">{ty}</span>
+              <span class="mx-t" role="rowheader">{entityTypeLabel(ty)}</span>
               {#each matrixRegions as rg (rg)}
                 {@const n = matrixCount(ty, rg)}
                 {#if n > 0}
@@ -941,7 +1112,7 @@
                 <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
                 <span>
                   <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
-                  <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}{` · ${appState.lang === "zh" ? `删${rg.age}天·剩${rg.left}天` : `d${rg.age}·${rg.left} left`}`}</span>
+                  <span class="v-item-sub">{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}{` · ${appState.lang === "zh" ? `删${rg.age}天·剩${rg.left}天` : `d${rg.age}·${rg.left} left`}`}</span>
                 </span>
               </button>
               <button class="btn btn-xs v-restore-btn" onclick={() => { void (async () => { await restoreEntity({ entity_id: r.id }); showToast(t("restored")); await reload(); })(); }} aria-label={`${t("restore")} ${r.display_name}`}>{t("restore")}</button>
@@ -952,7 +1123,7 @@
                 <span class="monogram" aria-hidden="true">{codeFor(r.display_name)}</span>
                 <span>
                   <span class="v-item-name">{appState.mask ? "••••••" : r.display_name}</span>
-                  <span class="f-mono v-item-sub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+                  <span class="v-item-sub">{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}</span>
                 </span>
               </button>
               {#if syncConflictSet.has(r.id)}
@@ -968,7 +1139,7 @@
             <div class="v-trow-wrap" role="row">
               <button class="v-trow" class:on={selectedRecord?.id === r.id} onclick={() => { void selectEntity(r.id); }}>
                 <span class="f-mono v-tname">{appState.mask ? "••••••" : r.display_name}</span>
-                <span class="f-mono v-tsub">{r.entity_type}{r.region_code ? ` · ${r.region_code}` : ""}{selectedCat === "recycle" ? ` · ${rg.age}d/${rg.left}` : ""}</span>
+                <span class="v-tsub">{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}{selectedCat === "recycle" ? ` · ${rg.age}d/${rg.left}` : ""}</span>
               </button>
               {#if syncConflictSet.has(r.id)}
                 <button class="tag tag-w v-sync-tag" onclick={() => focusSyncConflict(r.id)} title={appState.lang === "zh" ? "查看同步冲突审单" : "Review sync conflict"} aria-label={`${r.display_name} · ${appState.lang === "zh" ? "同步冲突" : "sync conflict"}`}>[同步冲突]</button>
@@ -993,12 +1164,12 @@
       {@const attrs = ent.attributes as unknown as Record<string, unknown>}
       <div class="v-col-head">
         {appState.mask ? "••••••" : ent.display_name}
-        <span class="f-mono v-count">{ent.entity_type}</span>
+        <span class="v-count">{entityTypeLabel(ent.entity_type)}</span>
       </div>
       <div class="v-body v-detail-wrap">
        <div class="v-detail-body">
-        <div class="v-main-title">{appState.mask ? "••••••" : ent.display_name}</div>
-        <div class="v-region-line">{ent.entity_type}{ent.region_code ? ` · ${ent.region_code}` : ""}</div>
+        <div class="v-main-title mask-target">{appState.mask ? "••••••" : ent.display_name}</div>
+        <div class="v-region-line">{entityTypeLabel(ent.entity_type)}{ent.region_code ? ` · ${ent.region_code}` : ""}</div>
         {#if syncConflictSet.has(ent.id)}
           <div class="v-sync-line">
             <button class="tag tag-w v-sync-tag" onclick={() => focusSyncConflict(ent.id)} title={appState.lang === "zh" ? "查看同步冲突审单" : "Review sync conflict"} aria-label={`${ent.display_name} · ${appState.lang === "zh" ? "同步冲突" : "sync conflict"}`}>[同步冲突]</button>
@@ -1006,16 +1177,13 @@
         {/if}
         <div class="field-table">
         <div class="sh-row">
-          <span class="sh-k">ID</span><span class="sh-cell"><b class="f-mono">{ent.id}</b></span>
-        </div>
-        <div class="sh-row">
           <span class="sh-k">{appState.lang === "zh" ? "名称" : "Name"}</span><span class="sh-cell">
           {#if editingField === "display_name"}
             <input class="btn btn-xs" bind:value={editingValue} />
             <button class="btn btn-xs" onclick={() => { void commitEdit(); }} aria-label={appState.lang === "zh" ? "保存" : "Save"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
             <button class="btn btn-xs" onclick={cancelEdit} aria-label={appState.lang === "zh" ? "取消" : "Cancel"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
           {:else}
-            <b>{appState.mask ? "••••••" : ent.display_name}</b>
+            <b class="mask-target">{appState.mask ? "••••••" : ent.display_name}</b>
             {#if !isPreview}
               <button class="cp" onclick={() => startEdit("display_name", ent.display_name)} aria-label={appState.lang === "zh" ? "编辑名称" : "Edit name"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 19 L6.2 13.8 L15.7 4.3 L19.7 8.3 L10.2 17.8 Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><path d="M13.8 6.2 L17.8 10.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
             {/if}
@@ -1023,7 +1191,7 @@
           </span>
         </div>
         <div class="sh-row">
-          <span class="sh-k">region</span><span class="sh-cell">
+          <span class="sh-k">{appState.lang === "zh" ? "所属地区" : "Region"}</span><span class="sh-cell">
           {#if editingField === "region_code"}
             <input class="btn btn-xs" bind:value={editingValue} />
             <button class="btn btn-xs" onclick={() => { void commitEdit(); }} aria-label={appState.lang === "zh" ? "保存" : "Save"}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -1049,9 +1217,9 @@
           ] as Array<[string, string]>).filter((row) => row[1] !== "")}
           {#each addrRows as [ak, av] (ak)}
             <div class="sh-row">
-              <span class="sh-k f-mono">{ak}</span>
-              <span class="sh-cell"><b class="f-mono">{(appState.mask && ak !== "is_default_billing" && ak !== "address_fingerprint") ? "••••••" : av}</b></span>
-              <button class="cp" onclick={() => copyPlainText(av, ak)} aria-label={`${t("va_copy")} ${ak}`}>{t("va_copy")}</button>
+              <span class="sh-k">{addrFieldLabel(ak)}</span>
+              <span class="sh-cell"><b class="f-mono mask-target">{(appState.mask && ak !== "is_default_billing" && ak !== "address_fingerprint") ? "••••••" : av}</b></span>
+              <button class="cp" onclick={() => copyPlainText(av, addrFieldLabel(ak))} aria-label={`${t("va_copy")} ${addrFieldLabel(ak)}`}>{t("va_copy")}</button>
             </div>
           {/each}
         {/if}
@@ -1082,7 +1250,7 @@
         {/if}
         {#if ent.entity_type === "cloud_account"}
           <div class="sh-row">
-            <span class="sh-k">servers</span>
+            <span class="sh-k">{appState.lang === "zh" ? "关联主机" : "Servers"}</span>
             <span class="sh-cell"><b class="f-mono">{cloudServersDraft?.length ?? 0}</b></span>
             <button class="cp" onclick={addDraftServer}>{appState.lang === "zh" ? "添加主机" : "Add host"}</button>
           </div>
@@ -1116,28 +1284,28 @@
           {@const sshPub = String((attrs as Record<string, unknown>)["public_key"] ?? "")}
           {@const sshPrivRef = (attrs as Record<string, unknown>)["private_key_ref"] as { cold_blob_id?: string } | undefined}
           <div class="sh-row">
-            <span class="sh-k">algorithm</span>
+            <span class="sh-k">{appState.lang === "zh" ? "密钥算法" : "Algorithm"}</span>
             <span class="sh-cell"><b class="f-mono">{sshAlg}</b></span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">fingerprint</span>
+            <span class="sh-k">{appState.lang === "zh" ? "公钥指纹" : "Fingerprint"}</span>
             <span class="sh-cell"><b class="f-mono">{appState.mask ? "••••••••••••" : (sshFp || "—")}</b>
               {#if sshFp && !appState.mask && !isPreview}
-                <button class="cp" onclick={() => { void copySshText(sshFp, "fingerprint", ent.id); }}>{t("va_copy")}</button>
+                <button class="cp" onclick={() => { void copySshText(sshFp, appState.lang === "zh" ? "公钥指纹" : "fingerprint", ent.id); }}>{t("va_copy")}</button>
               {/if}
             </span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">public_key</span>
+            <span class="sh-k">{appState.lang === "zh" ? "公钥内容" : "Public key"}</span>
             <span class="sh-cell"><b class="f-mono ssh-pub">{appState.mask ? "••••••••••••" : (sshPub ? `${sshPub.slice(0, 42)}…` : "—")}</b>
               {#if sshPub && !appState.mask && !isPreview}
-                <button class="cp" onclick={() => { void copySshText(sshPub, "public_key", ent.id); }}>{t("va_copy")}</button>
+                <button class="cp" onclick={() => { void copySshText(sshPub, appState.lang === "zh" ? "公钥" : "public key", ent.id); }}>{t("va_copy")}</button>
               {/if}
             </span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">private_key</span>
-            <span class="sh-cell"><b class="f-mono">{sshPrivRef?.cold_blob_id ? (appState.lang === "zh" ? "已封存 (ColdStore)" : "Sealed (ColdStore)") : (appState.lang === "zh" ? "未绑定" : "Unbound")}</b></span>
+            <span class="sh-k">{appState.lang === "zh" ? "私钥状态" : "Private key"}</span>
+            <span class="sh-cell"><b>{sshPrivRef?.cold_blob_id ? (appState.lang === "zh" ? "已本地加密封存" : "Encrypted locally") : (appState.lang === "zh" ? "未绑定" : "Unbound")}</b></span>
           </div>
           <div class="sh-row">
             <span class="sh-k">{appState.lang === "zh" ? "挑战签名" : "Challenge"}</span>
@@ -1182,42 +1350,37 @@
           {@const sessRef = (attrs as Record<string, unknown>)["session_state_ref"] as { cold_blob_id?: string } | undefined}
           {@const sessBlob = sessRef?.cold_blob_id}
           <div class="sh-row">
-            <span class="sh-k">session_state</span>
+            <span class="sh-k">{appState.lang === "zh" ? "登录会话态" : "Session"}</span>
             <span class="sh-cell">
               {#if sessBlob}
-                <b class="f-mono">{appState.lang === "zh" ? "已封存会话态 (ColdStore)" : "Sealed session (ColdStore)"} · {sessBlob.slice(0, 10)}…</b>
+                <b>{appState.lang === "zh" ? "已本地加密封存" : "Encrypted session"}</b>
                 {#if !appState.mask && !isPreview}
                   <button
                     class="cp"
                     onclick={() => {
                       void privateCopy(
                         { cold_blob_id: sessBlob, target_entity_id: ent.id, target_field: "session_state", action: "private_copy", context: "vault" },
-                        `${t("copied")} · session_state`,
+                        t("copied"),
                       );
                     }}
                   >{t("va_copy")}</button>
                 {/if}
               {:else}
-                <b class="f-mono">{appState.lang === "zh" ? "未绑定会话态" : "No session bound"}</b>
+                <span style="color:var(--t-4);">{appState.lang === "zh" ? "未绑定（按 Ctrl+V 粘贴浏览器会话可自动导入）" : "Unbound (press Ctrl+V to import browser session)"}</span>
               {/if}
             </span>
-          </div>
-          <div class="sh-row">
-            <span class="sh-k">storage_state</span>
-            <span class="sh-cell"><b class="f-mono">{appState.lang === "zh" ? "⌘V 粘贴 storageState.json 导入" : "Paste storageState.json via Cmd+V to import"}</b></span>
           </div>
         {/if}
         {#if ent.entity_type === "browser_container" || ent.entity_type === "platform_account"}
           {@const ttl = attrs["cookie_ttl_summary"] as EntityCookieTtlSummary | undefined}
           {#if ttl}
             <div class="sh-row">
-              <span class="sh-k">cookie_ttl</span>
+              <span class="sh-k">{appState.lang === "zh" ? "会话有效期" : "Session TTL"}</span>
               <span class="sh-cell cookie-ttl f-mono">
-                <span class="ttl-chip">domain {ttl.domain_count}</span>
-                <span class="ttl-chip">cookie {ttl.cookie_count}</span>
-                <span class="ttl-chip" style={ttl.expired_count > 0 ? "color:var(--err);" : "color:var(--t-3);"}>expired {ttl.expired_count}</span>
-                <span class="ttl-chip">expiring_soon {ttl.expiring_soon_count}</span>
-                <span class="ttl-chip">session_only {ttl.session_only_count}</span>
+                <span class="ttl-chip">{appState.lang === "zh" ? `域名 ${ttl.domain_count}` : `${ttl.domain_count} domains`}</span>
+                <span class="ttl-chip">{appState.lang === "zh" ? `凭证 ${ttl.cookie_count}` : `${ttl.cookie_count} cookies`}</span>
+                <span class="ttl-chip" style={ttl.expired_count > 0 ? "color:var(--err);" : "color:var(--t-3);"}>{appState.lang === "zh" ? `已过期 ${ttl.expired_count}` : `expired ${ttl.expired_count}`}</span>
+                <span class="ttl-chip">{appState.lang === "zh" ? `临期 ${ttl.expiring_soon_count}` : `soon ${ttl.expiring_soon_count}`}</span>
                 {#if ttl.earliest_expires_at}
                   <span class="ttl-chip">{formatTs(ttl.earliest_expires_at)}</span>
                 {/if}
@@ -1388,26 +1551,10 @@
 /* ---- 次级工具栏内标题 ---- */
 .sub-title { font-size: 14px; font-weight: 600; color: var(--t-1); font-family: var(--font-serif); }
 
-/* ---- 新建行：40px 定高不变，字段多时横向滚动而非换行挤压 ---- */
-.create-bar {
-  justify-content: flex-start; gap: 8px;
-  overflow-x: auto; overflow-y: hidden;
-  border-bottom: 1px solid var(--l-1);
-  scrollbar-width: none;
-}
-.create-bar::-webkit-scrollbar { height: 0; }
-.create-bar > * { flex: 0 0 auto; }
-
-/* ---- 云账户新建：主机行编辑（32px 行高，发丝线切分） ---- */
-.create-servers {
-  padding: 6px 14px 8px;
-  border-bottom: 1px solid var(--l-1);
-  background: var(--bg-1);
-}
+/* ---- 云账户新建与详情：主机行编辑（32px 行高，发丝线切分） ---- */
 .servers-head {
   height: 28px; display: flex; align-items: center; gap: 10px;
 }
-.servers-head .sub-title { flex: 1; }
 .server-row {
   display: grid; grid-template-columns: 1.3fr 1fr 78px 100px auto;
   gap: 6px; align-items: center; height: 32px;
@@ -1415,7 +1562,6 @@
 .server-row-detail { grid-template-columns: 1.2fr 0.9fr 68px 86px 1.1fr auto; }
 .server-row .sh-input, .server-row .sh-select { width: 100%; }
 .servers-actions { display: flex; justify-content: flex-end; height: 32px; align-items: center; }
-.servers-empty { font-size: 12px; line-height: 1.45; color: var(--t-4); }
 
 /* ---- 三栏网格布局 ---- */
 .vault-grid {
@@ -1633,4 +1779,48 @@ button.mx-cell.hit { color: var(--t-1); font-weight: 600; }
 }
 .ssh-input { min-width: 170px; }
 .ssh-pub { word-break: break-all; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---- P1-03 顶栏防折行 & 420px 右侧滑出结构化新建实体抽屉 ---- */
+.va-subbar { overflow: hidden; }
+.va-sub-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.va-sub-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.va-title-nowrap { white-space: nowrap; flex-shrink: 0; }
+.va-cat-cnt { font-size: 11.5px; color: var(--t-4); }
+
+.create-drawer {
+  position: fixed; top: 44px; right: 0; bottom: 28px; width: 420px; max-width: 94vw;
+  display: flex; flex-direction: column;
+  background: var(--bg-1); border-left: 1px solid var(--l-g);
+  z-index: calc(var(--z-drawer) + 1);
+  animation: drawer-slide 220ms var(--ease-vault) both;
+}
+.cd-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 16px; border-bottom: 1px solid var(--l-1); background: var(--bg-0); flex-shrink: 0;
+}
+.cd-head strong { display: block; font-size: 14px; font-weight: 600; color: var(--t-1); }
+.cd-sub { display: block; font-size: 11.5px; color: var(--t-4); margin-top: 2px; }
+.cd-smart-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 16px; background: var(--act); border-bottom: 1px solid var(--l-g); flex-shrink: 0;
+}
+.cd-smart-hint { font-size: 12px; color: var(--t-2); }
+.cd-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.cd-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.cd-lbl { font-size: 12px; color: var(--t-3); }
+.cd-input {
+  width: 100%; height: 32px; padding: 0 9px;
+  background: var(--bg-in); border: 1px solid var(--l-2); border-radius: 2px;
+  color: var(--t-1); font-size: 12px; outline: none; box-sizing: border-box;
+}
+.cd-input:focus { border-color: var(--gold); }
+.cd-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.cd-sub-sec { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--l-1); }
+.cd-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 10px 16px; border-top: 1px solid var(--l-1); background: var(--bg-0); flex-shrink: 0;
+}
 </style>

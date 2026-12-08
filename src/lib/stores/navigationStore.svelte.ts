@@ -8,7 +8,7 @@
 
 import { appState } from "./appState.svelte";
 import type { Page } from "./appState.svelte";
-import type { MailChannelProtocol, MailChannelTlsMode } from "../types";
+import type { EntityType, MailChannelProtocol, MailChannelTlsMode } from "../types";
 
 export type RightDrawerKind =
   | "none"
@@ -91,6 +91,8 @@ export const navigationStore = $state({
   lastFocusEl: null as HTMLElement | null,
   focusSyncConflictEntityId: null as string | null,
   focusSyncConflictSeq: 0 as number,
+  pendingVaultCreateType: null as EntityType | null,
+  pendingVaultCreateSeq: 0 as number,
 });
 
 /** 白名单拷贝：显式剥离任何高敏字段，绝不残留明文密码与令牌。 */
@@ -221,6 +223,19 @@ export function clearFocusSyncConflict(): void {
   navigationStore.focusSyncConflictEntityId = null;
 }
 
+/** 跨视图无竞态打开资产库 420px 新建抽屉，并可选预设资产类型。 */
+export function requestVaultCreate(type?: EntityType): void {
+  appState.demoEmpty = false;
+  navigationStore.pendingVaultCreateType = type ?? null;
+  navigationStore.pendingVaultCreateSeq += 1;
+  appState.page = "vault";
+}
+
+/** 消费跨视图新建抽屉一次性请求。 */
+export function clearPendingVaultCreate(): void {
+  navigationStore.pendingVaultCreateType = null;
+}
+
 /** 关闭抽屉：清空聚焦上下文、保留非密草案、归还焦点。 */
 export function closeDrawer(restoreFocus = true): void {
   navigationStore.activeDrawer = "none";
@@ -306,6 +321,8 @@ export function resetNavigationStore(): void {
   navigationStore.lastFocusEl = null;
   navigationStore.focusSyncConflictEntityId = null;
   navigationStore.focusSyncConflictSeq = 0;
+  navigationStore.pendingVaultCreateType = null;
+  navigationStore.pendingVaultCreateSeq = 0;
   appState.settingsOpen = false;
   appState.importWizardOpen = false;
 }

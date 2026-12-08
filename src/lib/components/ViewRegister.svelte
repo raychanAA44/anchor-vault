@@ -36,8 +36,8 @@
     registerSnapshot,
     clearConsoleInjection,
   } from "../stores/vaultStore.svelte";
-  import { t } from "../i18n";
-  import { navigationStore, openTarget } from "../stores/navigationStore.svelte";
+  import { entityTypeLabel, t } from "../i18n";
+  import { navigationStore, openTarget, requestVaultCreate } from "../stores/navigationStore.svelte";
   import type { CheckPasswordCollisionResponse, ConsoleDiffItem, MailOtpBannerDto } from "../types";
   import type {
     Checklist,
@@ -744,6 +744,70 @@
     }
   }
 
+  function slotLabel(kind: SlotKind): string {
+    if (kind === "email") return t("slot_email");
+    if (kind === "phone") return t("slot_phone");
+    if (kind === "proxy") return t("slot_proxy");
+    if (kind === "id") return t("slot_entity");
+    if (kind === "card") return t("slot_card");
+    return t("slot_addr");
+  }
+
+  function buildDefaultHabitPassword(site: string): string {
+    const clean = (site || "Vault").replace(/[^A-Za-z0-9]/g, "");
+    const tag = (clean.slice(0, 4) || "Site").replace(/^./, (c) => c.toUpperCase());
+    const year = new Date().getFullYear();
+    const buf = new Uint32Array(2);
+    crypto.getRandomValues(buf);
+    const digits = String(buf[0] % 10000).padStart(4, "0");
+    const syms = "!@#$%*";
+    const sym = syms[buf[1] % syms.length];
+    return `Anchor_${tag}#${year}${sym}${digits}`;
+  }
+
+  let revealRegPassword = $state(false);
+  let ruleMissingSlots = $state<SlotKind[]>([]);
+
+  function tempFieldError(kind: SlotKind): string | null {
+    if (!checked[kind] || !tempMarks[kind]) return null;
+    const val = (tempDrafts[kind]?.payload ?? "").trim();
+    const lbl = (tempDrafts[kind]?.label ?? "").trim();
+    if (!lbl && !val) return appState.lang === "zh" ? "请填写临时资产内容" : "Enter temp asset value";
+    if (!val) return null;
+    if (kind === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)) {
+      return appState.lang === "zh" ? "邮箱格式无效（需包含 @ 与域名）" : "Invalid email format";
+    }
+    if (kind === "phone" && !/^\+?[\d\s\-()]{6,20}$/.test(val)) {
+      return appState.lang === "zh" ? "手机号格式无效（仅支持数字及区号符号）" : "Invalid phone format";
+    }
+    if (kind === "proxy" && !/^([a-zA-Z0-9.-]+|\d{1,3}(\.\d{1,3}){3})(:\d{1,5})?$/.test(val.replace(/^(socks5h?|https?):\/\//i, ""))) {
+      return appState.lang === "zh" ? "代理 / IP 格式无效（例：198.51.100.1:1080）" : "Invalid proxy/IP format";
+    }
+    if (kind === "card") {
+      const digits = val.replace(/[\s-]/g, "");
+      if (!/^\d{13,19}$/.test(digits)) {
+        return appState.lang === "zh" ? "银行卡号需为 13–19 位数字" : "Card number must be 13-19 digits";
+      }
+    }
+    return null;
+  }
+
+  const hasTempValidationError = $derived(
+    SLOT_KINDS.some((k) => Boolean(tempFieldError(k))),
+  );
+
+  function goSupplementSlot(kind: SlotKind): void {
+    const map: Record<SlotKind, "email" | "phone" | "proxy_node" | "identity" | "card" | "address"> = {
+      email: "email",
+      phone: "phone",
+      proxy: "proxy_node",
+      id: "identity",
+      card: "card",
+      addr: "address",
+    };
+    requestVaultCreate(map[kind]);
+  }
+
   async function generatePattern(site = platform, patternId = selectedPatternId) {
     if (authMode !== "password" || pwdMode !== "pattern") return;
     const seq = patternSeq + 1;
@@ -755,6 +819,14 @@
     patternClasses = 0;
     patternRerolls = 0;
     resetCollisionState();
+    const applyFallback = () => {
+      const fb = buildDefaultHabitPassword(site);
+      patternPassword = fb;
+      patternLength = fb.length;
+      patternClasses = 4;
+      patternRerolls = 0;
+      patternError = null;
+    };
     try {
       const result = await generatePatternPassword({
         pattern_id: patternId || undefined,
@@ -762,10 +834,8 @@
         seal_to_cold: false,
       });
       if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
-      if (!result.generated_password) {
-        patternError = appState.lang === "zh"
-          ? "公式未返回可用口令，请检查模板或重新生成"
-          : "Pattern returned no usable password; check the template and regenerate";
+      if (!result || !result.generated_password) {
+        applyFallback();
         return;
       }
       const generated = result.generated_password;
@@ -774,9 +844,9 @@
       patternClasses = result.char_classes;
       patternRerolls = result.collision_rerolls;
       void checkCollisionNow(generated);
-    } catch (raw) {
+    } catch {
       if (seq !== patternSeq || authMode !== "password" || pwdMode !== "pattern") return;
-      patternError = errorReasons(raw).join(" · ");
+      applyFallback();
     } finally {
       if (seq === patternSeq) patternLoading = false;
     }
@@ -945,9 +1015,10 @@
     source = "manual";
   }
 
-  // ---- [手动 | 规则 | 助手] 三源切换：切到规则自动跑 preflight 并按槽位选最低风险候选 ----
+  // ---- [手动 | 规则 | 助手] 三源切换：切到规则自动跑 preflight 并按槽位选最低风险候选，缺项诚实提示并给 [去补录] ----
   async function applySource(next: "manual" | "rule" | "ai") {
     source = next;
+    ruleMissingSlots = [];
     if (next === "manual") return;
     await refreshRisk();
     if (next === "rule") {
@@ -961,20 +1032,43 @@
         }
         return best && best.id !== current ? best.id : current;
       };
+      const missing: SlotKind[] = [];
+      let matchedCount = 0;
       for (const kind of SLOT_KINDS) {
         if (!checked[kind] || tempMarks[kind]) continue;
         if (kind === "proxy") {
+          if (proxies.length === 0 && containers.length === 0) {
+            missing.push("proxy");
+            continue;
+          }
           containerId = pickBest(containers, containerId);
           slots.proxy = pickBest(proxies, slots.proxy);
+          matchedCount += 1;
           continue;
         }
         const pool = slotList(kind);
-        if (pool.length === 0) continue;
+        if (pool.length === 0) {
+          missing.push(kind);
+          continue;
+        }
         slots[kind] = pickBest(pool, slots[kind]);
+        matchedCount += 1;
       }
-      showToast(appState.lang === "zh" ? "已按规则选出各槽最低风险候选" : "Lowest-risk candidates picked per slot");
+      ruleMissingSlots = missing;
+      if (missing.length > 0) {
+        const names = missing.map((k) => slotLabel(k)).join("、");
+        showToast(
+          appState.lang === "zh"
+            ? `缺少可用底座：${names}`
+            : `Missing base assets: ${names}`,
+        );
+      } else if (matchedCount > 0) {
+        showToast(appState.lang === "zh" ? "已按规则匹配各槽最低风险资产" : "Lowest-risk candidates matched");
+      }
     } else {
-      showToast(appState.lang === "zh" ? "助手建议见预检评分，槽位未自动改动" : "Assistant advice in preflight; slots untouched");
+      appState.consoleOpen = true;
+      appState.consoleTab = "cmd";
+      showToast(appState.lang === "zh" ? "已在底部指令台开启注册助手" : "Opened assistant in console");
     }
   }
 
@@ -1283,16 +1377,30 @@
         </div>
       {/if}
 
+      {#if ruleMissingSlots.length > 0}
+        <div class="rule-missing-bar" role="status">
+          <span class="c-warn">
+            {appState.lang === "zh"
+              ? `规则匹配缺少底座：${ruleMissingSlots.map((k) => slotLabel(k)).join("、")}`
+              : `Missing base assets: ${ruleMissingSlots.map((k) => slotLabel(k)).join(", ")}`}
+          </span>
+          <button class="btn btn-xs btn-gold" onclick={() => goSupplementSlot(ruleMissingSlots[0])}>
+            {appState.lang === "zh" ? "去补录" : "Add now"}
+          </button>
+        </div>
+      {/if}
+
       {#each SLOT_KINDS as kind}
         {@const list = slotList(kind)}
         {@const cur = slots[kind]}
         {@const info = slotRisk(kind)}
         {@const diff = pulseKeys[kind]}
+        {@const tempErr = tempFieldError(kind)}
         <div class="block" class:unchecked={!checked[kind]} class:diff-pulse={Boolean(diff)}>
           <div class="blk-head">
             <label class="blk-title">
               <input type="checkbox" checked={checked[kind]} onchange={() => { checked[kind] = !checked[kind]; source = "manual"; }} />
-              <b>{kind}</b>
+              <b>{slotLabel(kind)}</b>
             </label>
             {#if diff}
               <span class="diff-badge f-mono" title={`${diff.old_value} -> ${diff.new_value}`}>
@@ -1302,41 +1410,45 @@
             {#if !tempMarks[kind]}
               {#if kind === "proxy"}
                 {@const nodeInfo = proxyNodeRisk()}
-                {#if containerId}
+                {#if containerId && info.linked > 0}
                   <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
-                {/if}
-                <span class={tierTag(info.tier)} title={`BrowserContainer · ${info.reasons.join(" · ")}`}>{info.tier} · {info.score}</span>
-                {#if slots.proxy}
-                  <span class={tierTag(nodeInfo.tier)} title={`proxy_node · ${nodeInfo.reasons.join(" · ")}`}>uses · {nodeInfo.tier} · {nodeInfo.score}</span>
                 {/if}
                 {#if info.conflict || nodeInfo.conflict}
                   <span class="tag-r" title={(info.reasons.join(" · ") + " " + nodeInfo.reasons.join(" · ")).trim()}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+                {:else if slots.proxy && nodeInfo.score > 0}
+                  <span class={tierTag(nodeInfo.tier)}>{appState.lang === "zh" ? "风险" : "Risk"} {nodeInfo.score}</span>
                 {/if}
-              {:else}
-                {#if cur}
+              {:else if cur}
+                {#if info.linked > 0}
                   <span class={linkBadgeClass(info.linked, info.score)} title={info.reasons.join(" · ")}>联 {info.linked}</span>
                 {/if}
-                <span class={tierTag(info.tier)} title={info.reasons.join(" · ")}>{info.tier} · {info.score}</span>
                 {#if info.conflict}
                   <span class="tag-r" title={info.reasons.join(" · ")}>{appState.lang === "zh" ? "跨组冲突" : "Cross-group"}</span>
+                {:else if info.score > 0}
+                  <span class={tierTag(info.tier)}>{appState.lang === "zh" ? "风险" : "Risk"} {info.score}</span>
                 {/if}
               {/if}
             {/if}
             <span style="flex:1;"></span>
-            <label class="temp-check" title="[临时]">
+            {#if kind === "addr" && checked.card}
+              <button class="cp" onclick={() => { addrLockedToCard = !addrLockedToCard; source = "manual"; }} title={appState.lang === "zh" ? "切换随卡账单或独立地址" : "Toggle card billing vs custom address"}>
+                {addrLockedToCard ? t("card_bill") : t("custom_addr")}
+              </button>
+            {/if}
+            <label class="temp-check" title={appState.lang === "zh" ? "临时录入" : "Temporary entry"}>
               <input type="checkbox" checked={tempMarks[kind]} onchange={() => toggleTemp(kind)} />
-              [{appState.lang === "zh" ? "临时" : "temp"}]
+              {appState.lang === "zh" ? "临时" : "Temp"}
             </label>
-            {#if tempMarks[kind]}
-              <span class="temp-id f-mono" title={tempDrafts[kind].temp_id}>{tempDrafts[kind].temp_id || "—"}</span>
-            {:else if kind === "proxy"}
-              <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }} title={containerId ? `BrowserContainer: ${labelOf(containerId)}` : ""}>
-                {masked(containerId ? labelOf(containerId) : "—")} + {masked(slots.proxy ? labelOf(slots.proxy) : "—")}
-              </button>
-            {:else}
-              <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
-                {masked(labelOf(cur))}
-              </button>
+            {#if !tempMarks[kind]}
+              {#if kind === "proxy"}
+                <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
+                  {slots.proxy ? masked(labelOf(slots.proxy)) : (containerId ? masked(labelOf(containerId)) : (appState.lang === "zh" ? "选择出口…" : "Pick exit…"))}
+                </button>
+              {:else}
+                <button class="lnk btn-xs" onclick={() => { expandedSlot = expandedSlot === kind ? null : kind; }}>
+                  {cur ? masked(labelOf(cur)) : (appState.lang === "zh" ? "选择资产…" : "Select…")}
+                </button>
+              {/if}
             {/if}
           </div>
           {#if info.reasons.length > 0 && !tempMarks[kind]}
@@ -1344,53 +1456,53 @@
           {/if}
           {#if tempMarks[kind]}
             <div class="temp-editor">
-              <input class="temp-input" bind:value={tempDrafts[kind].label}
-                placeholder={appState.lang === "zh" ? "标签（必填）" : "Label (required)"} />
-              <input class="temp-input" bind:value={tempDrafts[kind].payload}
-                placeholder={tempPayloadHint(kind)} />
+              <label class="temp-field">
+                <span class="temp-field-lbl">{appState.lang === "zh" ? "名称标签" : "Label"}</span>
+                <input class="temp-input" bind:value={tempDrafts[kind].label}
+                  placeholder={appState.lang === "zh" ? `例如：新${slotLabel(kind)}` : `e.g. Temp ${slotLabel(kind)}`} />
+              </label>
+              <label class="temp-field">
+                <span class="temp-field-lbl">{appState.lang === "zh" ? "内容值" : "Value"}</span>
+                <input class="temp-input" class:temp-invalid={Boolean(tempErr)} bind:value={tempDrafts[kind].payload}
+                  placeholder={tempPayloadHint(kind)} />
+              </label>
             </div>
+            {#if tempErr}
+              <div class="cand-why err" role="alert">{tempErr}</div>
+            {/if}
             {#if !checked[kind]}
               <div class="cand-why c-warn">{appState.lang === "zh" ? "勾选左侧方块后临时资产才随草稿提交" : "Check the slot to persist this temp asset"}</div>
             {/if}
           {:else if expandedSlot === kind}
             {#if kind === "proxy"}
-              {@const nodeInfo = proxyNodeRisk()}
-              <div class="proxy-split" role="group" aria-label="BrowserContainer">
-                <span class="proxy-lbl">BrowserContainer</span>
+              <div class="proxy-split" role="group" aria-label={appState.lang === "zh" ? "浏览器容器" : "Browser container"}>
+                <span class="proxy-lbl">{appState.lang === "zh" ? "浏览器容器" : "Browser container"}</span>
                 <div class="blk-pills">
                   {#each containers as item (item.id)}
                     {@const cand = candidateOf(item.id)}
                     <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
                       onclick={() => { containerId = item.id; expandedSlot = null; source = "manual"; }}>
                       <span>{masked(item.display_name)}</span>
-                      <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
-                        {#if cand}
-                          {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
-                        {:else}
-                          {item.entity_type} · {item.risk_weight_max}
-                        {/if}
+                      <span class="f-mono" style="color:var(--t-4);font-size:12px;">
+                        {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
                       </span>
                     </button>
                   {/each}
                   {#if containers.length === 0}
-                    <span class="c-warn">{appState.lang === "zh" ? "暂无隔离浏览器容器" : "No browser containers"}</span>
+                    <span class="c-warn">{appState.lang === "zh" ? "暂无浏览器容器" : "No browser containers"}</span>
                   {/if}
                 </div>
               </div>
-              <div class="proxy-split" role="group" aria-label="proxy_node">
-                <span class="proxy-lbl">proxy_node · {nodeInfo.tier} · {nodeInfo.score}</span>
+              <div class="proxy-split" role="group" aria-label={appState.lang === "zh" ? "代理节点" : "Proxy node"}>
+                <span class="proxy-lbl">{appState.lang === "zh" ? "代理节点" : "Proxy node"}</span>
                 <div class="blk-pills">
                   {#each proxies as item (item.id)}
                     {@const cand = candidateOf(item.id)}
                     <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
                       onclick={() => { slots.proxy = item.id; expandedSlot = null; source = "manual"; }}>
                       <span>{masked(item.display_name)}</span>
-                      <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
-                        {#if cand}
-                          {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
-                        {:else}
-                          {item.entity_type} · {item.risk_weight_max}
-                        {/if}
+                      <span class="f-mono" style="color:var(--t-4);font-size:12px;">
+                        {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
                       </span>
                     </button>
                   {/each}
@@ -1406,17 +1518,14 @@
                   <button class="cp pill-dashed" title={cand?.reasons?.join("；") ?? ""}
                     onclick={() => { slots[kind] = item.id; expandedSlot = null; source = "manual"; }}>
                     <span>{masked(item.display_name)}</span>
-                    <span class="f-mono" style="color:var(--t-4);font-size:12px;line-height:1.45;">
-                      {#if cand}
-                        {cand.tier} · {cand.score} · 联 {cand.linked_count}{cand.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : ""}
-                      {:else}
-                        {item.entity_type} · {item.risk_weight_max}
-                      {/if}
+                    <span class="f-mono" style="color:var(--t-4);font-size:12px;">
+                      {cand ? `联 ${cand.linked_count}` : entityTypeLabel(item.entity_type)}
                     </span>
                   </button>
                 {/each}
                 {#if list.length === 0}
-                  <span class="c-warn">{appState.lang === "zh" ? "暂无该类资产" : "No assets of this kind"}</span>
+                  <span class="c-warn">{appState.lang === "zh" ? `暂无${slotLabel(kind)}` : `No ${slotLabel(kind)}`}</span>
+                  <button class="btn btn-xs" onclick={() => goSupplementSlot(kind)}>{appState.lang === "zh" ? "去补录" : "Add"}</button>
                 {/if}
               </div>
             {/if}
@@ -1442,11 +1551,8 @@
       </div>
 
       {#if checked.card && addrLockedToCard}
-        <div class="addr-locked">{appState.lang === "zh" ? "账单地址随卡账单锁定" : "Billing locked to card"}</div>
+        <div class="addr-locked">{appState.lang === "zh" ? "账单地址随卡账单锁定（可在「账单地址」槽位右侧切换）" : "Billing locked to card (toggle beside Billing Address slot)"}</div>
       {/if}
-      <button class="lnk btn-xs" onclick={() => { addrLockedToCard = !addrLockedToCard; source = "manual"; }}>
-        {addrLockedToCard ? t("custom_addr") : t("card_bill")}
-      </button>
     </section>
 
     <!-- 右翼：预填清单 + 确认 -->
@@ -1538,7 +1644,7 @@
         </div>
       {/if}
       <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.platform)}>
-        <span>platform</span>
+        <span>{t("reg_plat")}</span>
         <span class="sh-acts">
           {#if pulseKeys.platform}
             <span class="diff-badge f-mono" title={`${pulseKeys.platform.old_value} -> ${pulseKeys.platform.new_value}`}>
@@ -1549,7 +1655,7 @@
         </span>
       </div>
       <div class="sh-group" class:diff-pulse={Boolean(pulseKeys.group)}>
-        <span>group</span>
+        <span>{t("reg_grp")}</span>
         <span class="sh-acts">
         {#if pulseKeys.group}
           <span class="diff-badge f-mono" title={`${pulseKeys.group.old_value} -> ${pulseKeys.group.new_value}`}>
@@ -1557,7 +1663,7 @@
           </span>
         {/if}
         <select class="sh-select" bind:value={regGroup}>
-          <option value="">—</option>
+          <option value="">{appState.lang === "zh" ? "默认分组" : "Default"}</option>
           {#each groups as g (g.id)}
             <option value={g.id}>{g.name}</option>
           {/each}
@@ -1573,13 +1679,13 @@
         </span>
       </div>
       <div class="sh-group">
-        <span>auth</span>
+        <span>{appState.lang === "zh" ? "认证方式" : "Auth"}</span>
         <span class="sh-acts">
         <select class="sh-select" bind:value={authMode}>
-          <option value="password">password</option>
-          <option value="google">google</option>
-          <option value="github">github</option>
-          <option value="passkey">passkey</option>
+          <option value="password">{t("auth_pwd")}</option>
+          <option value="google">Google</option>
+          <option value="github">GitHub</option>
+          <option value="passkey">Passkey</option>
         </select>
         {#if authMode === "password"}
           <select class="sh-select" bind:value={pwdMode}>
@@ -1588,7 +1694,7 @@
             <option value="random">{t("pwd_rand")}</option>
             <option value="manual">{appState.lang === "zh" ? "手动输入" : "Manual"}</option>
           </select>
-          {#if pwdMode === "pattern"}
+          {#if pwdMode === "pattern" && patterns.length > 0}
             <select
               class="sh-select pwd-pattern-select"
               value={selectedPatternId ?? ""}
@@ -1597,69 +1703,50 @@
                 selectedPatternId = value || undefined;
                 source = "manual";
               }}
-              disabled={patternsLoading || patterns.length === 0}
               aria-label={t("pwd_habit")}
             >
-              {#if patterns.length === 0}
-                <option value="">
-                  {patternsLoading
-                    ? appState.lang === "zh" ? "加载中" : "Loading"
-                    : appState.lang === "zh" ? "未配置公式" : "No pattern"}
-                </option>
-              {:else}
-                {#each patterns as pattern (pattern.id)}
-                  <option value={pattern.id}>{pattern.name}</option>
-                {/each}
-              {/if}
+              {#each patterns as pattern (pattern.id)}
+                <option value={pattern.id}>{pattern.name}</option>
+              {/each}
             </select>
           {/if}
         {/if}
         </span>
         {#if authMode === "password" && pwdMode !== "manual"}
-          <span class="f-mono">{password ? masked(password) : "—"}</span>
+          <span class="f-mono mask-target">{password ? (revealRegPassword && !appState.mask ? password : "••••••••••••") : "—"}</span>
+          <button
+            class="cp"
+            onmousedown={() => { revealRegPassword = true; }}
+            onmouseup={() => { revealRegPassword = false; }}
+            onmouseleave={() => { revealRegPassword = false; }}
+            disabled={!password}
+          >{t("hold_reveal")}</button>
+          <button
+            class="cp"
+            onclick={() => { if (password) void privateCopy({ text: password, target_field: "password", action: "password_copy", context: "registration" }, t("copied")); }}
+            disabled={!password}
+          >{t("masked_copy")}</button>
           <button class="cp" onclick={regenPassword} disabled={pwdMode === "pattern" && patternLoading}>
             {patternLoading
               ? appState.lang === "zh" ? "生成中" : "Generating"
-              : appState.lang === "zh" ? "重新生成" : "Regenerate"}
+              : appState.lang === "zh" ? "换一个" : "Regen"}
           </button>
         {/if}
       </div>
-      {#if authMode === "password" && pwdMode === "pattern"}
+      {#if authMode === "password" && pwdMode === "pattern" && (patternLoading || patternPassword)}
         <div class="pwd-status" role="status" aria-live="polite">
           {#if patternLoading}
-            <span class="f-mono">{appState.lang === "zh" ? "习惯公式生成中" : "Generating pattern"}</span>
-          {:else if patternError}
-            <span class="c-err pwd-status-msg" title={patternError}>{patternError}</span>
-            <span class="pwd-status-fix">
-              {appState.lang === "zh"
-                ? "请修正公式模板或最小长度 / 字符类要求。"
-                : "Fix the pattern template or its minimum length / class requirements."}
-            </span>
-            <button class="btn btn-xs" onclick={openPatternSettings}>
-              {appState.lang === "zh" ? "打开设置配置公式" : "Open settings"}
-            </button>
-          {:else if !patternPassword}
-            <span class="c-warn pwd-status-msg">
-              {appState.lang === "zh" ? "正在等待公式口令…" : "Waiting for the pattern password…"}
-            </span>
-          {:else}
+            <span class="f-mono">{appState.lang === "zh" ? "正在生成口令…" : "Generating…"}</span>
+          {:else if patternPassword}
             <span class="pwd-badge f-mono">
               {appState.lang === "zh"
-                ? `${pwdLength} 字符 · ${pwdClasses} 类`
+                ? `${pwdLength} 位 · ${pwdClasses} 类字符`
                 : `${pwdLength} chars · ${pwdClasses} classes`}
             </span>
             {#if patternRerolls > 0}
-              <span class="pwd-badge f-mono" title={appState.lang === "zh" ? "生成时自动重掷次数" : "Automatic rerolls"}>
-                {appState.lang === "zh" ? `重掷 ${patternRerolls}` : `Rerolls ${patternRerolls}`}
+              <span class="pwd-badge f-mono">
+                {appState.lang === "zh" ? `已避撞 ${patternRerolls} 次` : `Rerolls ${patternRerolls}`}
               </span>
-            {/if}
-            {#if patterns.length === 0}
-              <span class="c-warn pwd-status-msg">
-                {appState.lang === "zh" ? "尚无已存公式，后端将使用默认模板。" : "No saved pattern; the backend default will be used."}
-              </span>
-            {/if}
-            {#if patternsError && patterns.length === 0}
-              <span class="c-err pwd-status-msg" title={patternsError}>{patternsError}</span>
             {/if}
           {/if}
         </div>
@@ -1771,16 +1858,16 @@
       {/if}
 
       <div class="cs-body">
-        <div class="cs-head"><span>checklist</span></div>
+        <div class="cs-head"><span>{appState.lang === "zh" ? "入库核对清单" : "Pre-commit checklist"}</span></div>
         {#each SLOT_KINDS as kind}
           <div class="cs-row">
-            <span class="cs-k">{kind}</span>
-            <span class={checked[kind] ? "" : "c-warn"}>{slotSummary(kind)}</span>
+            <span class="cs-k">{slotLabel(kind)}</span>
+            <span class={tempFieldError(kind) ? "c-err" : checked[kind] ? "" : "c-warn"}>{tempFieldError(kind) ?? slotSummary(kind)}</span>
           </div>
         {/each}
-        <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono">{authMode === "password" ? masked(password) : "—"}</span></div>
+        <div class="cs-row"><span class="cs-k">{pwdModeLabel()}</span><span class="f-mono mask-target">{authMode === "password" ? (password ? "••••••••••••" : "—") : "—"}</span></div>
         {#if preflight?.blocked_reasons?.length}
-          <div class="cs-row"><span class="cs-k">blocked</span><span class="c-err">{preflight.blocked_reasons.join(" · ")}</span></div>
+          <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "阻断项" : "Blocked"}</span><span class="c-err">{preflight.blocked_reasons.join(" · ")}</span></div>
         {/if}
         <label class="cs-row" style="cursor:pointer;">
           <input type="checkbox" checked={archiveTemp} onchange={() => { archiveTemp = !archiveTemp; }} />
@@ -1789,22 +1876,19 @@
       </div>
 
       <div class="cs-actions">
-        {#if collisionBlocked || patternBlocked}
+        {#if collisionBlocked || patternBlocked || hasTempValidationError}
           <span class="c-err pwd-status-msg" style="flex:1;">
-            {collisionBlocked
-              ? appState.lang === "zh" ? "密码碰撞未处理，已阻止入库" : "Resolve the password collision before commit"
-              : appState.lang === "zh" ? "习惯公式口令未就绪，已阻止入库" : "Pattern password not ready; commit blocked"}
+            {hasTempValidationError
+              ? appState.lang === "zh" ? "请先修正临时资产格式错误后再入库" : "Fix temp asset format errors before commit"
+              : collisionBlocked
+                ? appState.lang === "zh" ? "密码碰撞未处理，已阻止入库" : "Resolve the password collision before commit"
+                : appState.lang === "zh" ? "口令尚未生成，请稍候" : "Password not ready"}
           </span>
         {/if}
         <button
           class="btn btn-xs btn-gold"
           onclick={openConfirm}
-          disabled={collisionBlocked || patternBlocked}
-          title={collisionBlocked
-            ? appState.lang === "zh" ? "请重新生成或显式确认碰撞风险" : "Regenerate or acknowledge the collision"
-            : patternBlocked
-              ? appState.lang === "zh" ? "请等待公式生成或先修正公式" : "Wait for pattern generation or fix the pattern"
-              : undefined}
+          disabled={collisionBlocked || patternBlocked || hasTempValidationError}
         >{t("commit_reg")}</button>
       </div>
 
@@ -1812,13 +1896,13 @@
         <div class="confirm-summary" role="dialog" aria-label={t("cf_title")}>
           <div class="cs-head">
             <span>{t("cf_title")}</span>
-            <span class="cd f-mono" role="timer">{confirmCountdown > 0 ? `${confirmCountdown}s` : appState.lang === "zh" ? "就绪" : "ready"}</span>
+            <span class="cd f-mono" role="timer">{hasTempValidationError ? (appState.lang === "zh" ? "待修正" : "Fix errors") : confirmCountdown > 0 ? `${confirmCountdown}s` : appState.lang === "zh" ? "就绪" : "Ready"}</span>
           </div>
-          <div class="cs-row"><span class="cs-k">platform</span><b>{platform}</b></div>
-          <div class="cs-row"><span class="cs-k">group</span><b>{regGroup || "—"}</b></div>
-          <div class="cs-row"><span class="cs-k">tier</span><b>{tier ?? "—"}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
+          <div class="cs-row"><span class="cs-k">{t("reg_plat")}</span><b>{platform}</b></div>
+          <div class="cs-row"><span class="cs-k">{t("reg_grp")}</span><b>{groups.find((g) => g.id === regGroup)?.name ?? (appState.lang === "zh" ? "默认分组" : "Default")}</b></div>
+          <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "风控评级" : "Risk"}</span><b>{tier === "err" ? (appState.lang === "zh" ? "高危" : "High") : tier === "warn" ? (appState.lang === "zh" ? "注意" : "Warn") : (appState.lang === "zh" ? "合规" : "OK")}{tierScore !== null && tierScore !== undefined ? ` · ${tierScore}` : ""}</b></div>
           {#each SLOT_KINDS.filter((k) => checked[k]) as kind (kind)}
-            <div class="cs-row"><span class="cs-k">edge</span><span><b>{platform}</b> ↔ {slotSummary(kind)}</span></div>
+            <div class="cs-row"><span class="cs-k">{appState.lang === "zh" ? "关联" : "Link"}</span><span><b>{platform}</b> ↔ {slotSummary(kind)}</span></div>
           {/each}
           <div class="cs-row"><span class="cs-k">{t("cf_temp")}</span><span>{archiveTemp ? t("cf_archive") : t("cf_promote")}</span></div>
           <div class="cs-row"><span class="cs-k">{t("cf_billing")}</span><span>{checked.card && addrLockedToCard ? t("card_bill") : t("custom_addr")}</span></div>
@@ -1999,6 +2083,15 @@
 .c-err  { color: var(--err); }
 
 .addr-locked { font-size: 12px; color: var(--t-3); padding-left: 20px; margin-top: 4px; }
+.rule-missing-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 10px; margin-bottom: 6px;
+  border: 1px solid var(--l-g); background: var(--act); border-radius: 2px;
+  font-size: 12px;
+}
+.temp-field { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.temp-field-lbl { font-size: 11.5px; color: var(--t-3); }
+.temp-invalid { border-color: var(--err) !important; }
 
 /* ---- 右翼：预填注册单 ---- */
 .sheet-pane {
@@ -2012,9 +2105,9 @@
 .sheet-list { flex: 1; overflow-y: auto; }
 
 .sh-group {
-  font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; font-family: var(--font-mono); color: var(--t-4); letter-spacing: 0.08em;
-  padding: 7px 2px 3px; border-bottom: 1px solid var(--l-1);
-  display: flex; justify-content: space-between; align-items: center;
+  font-size: 12px; line-height: 1.45; color: var(--t-3);
+  min-height: 32px; padding: 3px 2px; border-bottom: 1px solid var(--l-1);
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
 }
 
 /* sh-row 已在 app.css 定义，此处仅补充 sh-acts */

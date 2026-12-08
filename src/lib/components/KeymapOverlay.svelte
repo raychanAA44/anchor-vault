@@ -117,16 +117,16 @@
 
 <style>
   .km-backdrop {
-    position: fixed; inset: 0; z-index: 200;
-    border: none; background: rgba(6, 5, 4, 0.62); cursor: default;
+    position: fixed; inset: 0; z-index: 260;
+    border: none; background: var(--drawer-scrim); cursor: default;
   }
   .km-panel {
-    position: fixed; z-index: 201; left: 50%; top: 9vh; transform: translateX(-50%);
+    position: fixed; z-index: 261; left: 50%; top: 9vh; transform: translateX(-50%);
     width: min(760px, calc(100vw - 80px)); max-height: 78vh;
     display: flex; flex-direction: column;
     background: var(--bg-1); border: 1px solid var(--l-g);
     box-shadow: 0 24px 80px rgba(0,0,0,0.5);
-    animation: km-in 0.18s ease both;
+    animation: km-in 180ms var(--ease-vault) both;
   }
   @keyframes km-in { from { opacity: 0; transform: translateX(-50%) translateY(6px); } to { opacity: 1; transform: translateX(-50%); } }
 
@@ -136,7 +136,7 @@
   }
   .km-title-wrap { display: flex; flex-direction: column; gap: 3px; }
   .km-title-wrap strong { font-size: 15px; font-weight: 600; color: var(--t-1); letter-spacing: 0.04em; }
-  .km-sub { font-size: 9.5px; color: var(--t-4); line-height: 1.4; max-width: 560px; }
+  .km-sub { font-size: 11.5px; color: var(--t-3); line-height: 1.45; max-width: 560px; }
   .km-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
   .km-body {
@@ -145,26 +145,26 @@
   }
   .km-section { padding-top: 10px; }
   .km-section-title {
-    font-size: 9px; letter-spacing: 0.14em; color: var(--gold);
+    font-size: 11.5px; letter-spacing: 0.1em; color: var(--gold);
     padding-bottom: 4px; border-bottom: 1px solid var(--l-1); margin-bottom: 2px;
   }
   .km-row {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    min-height: 27px; border-bottom: 1px solid var(--l-1);
+    min-height: 30px; border-bottom: 1px solid var(--l-1);
   }
-  .km-label { font-size: 11.5px; color: var(--t-2); }
-  .km-keys { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+  .km-label { font-size: 12px; color: var(--t-2); }
+  .km-keys { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   kbd {
-    font-family: var(--font-mono); font-size: 9.5px; color: var(--t-2);
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--t-2);
     background: var(--bg-in); border: 1px solid var(--l-2); border-bottom-color: var(--l-g);
-    border-radius: 2px; padding: 1px 5px; min-width: 18px; text-align: center;
-    line-height: 15px;
+    border-radius: 2px; padding: 1px 6px; min-width: 22px; text-align: center;
+    line-height: 18px;
   }
-  .km-note { font-size: 9.5px; color: var(--t-4); line-height: 1.4; padding: 3px 0 5px; }
+  .km-note { font-size: 11.5px; color: var(--t-3); line-height: 1.45; padding: 3px 0 5px; }
 
   .km-foot {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 8px 16px; border-top: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 9.5px; color: var(--t-4);
+    font-size: 11.5px; color: var(--t-3);
   }
 </style>

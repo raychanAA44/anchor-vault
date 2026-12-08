@@ -404,12 +404,11 @@
   <div class="cold-start" role="dialog" aria-modal="true" aria-label={t("cold_title")}>
     <header class="cs-head">
       <div class="cs-brand">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
-          <circle cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.3"/>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path class="av-emblem-path" d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.3"/>
+          <circle class="av-emblem-path" cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.2"/>
         </svg>
         <span>Anchor Vault</span>
-        <span class="cs-badge f-mono">LOCAL · 0 NETWORK</span>
       </div>
       <div class="cs-head-right">
         <span class="f-mono cs-stepcount">{t("cold_step_n", { n: step })}</span>
@@ -437,8 +436,8 @@
             </span>
           </div>
         {/each}
-        <div class="cs-rail-note f-mono">
-          <span class="dot-ok"></span> Argon2id · SQLCipher · WAL
+        <div class="cs-rail-note">
+          <span class="dot-ok"></span> {appState.lang === "zh" ? "离线本机加密" : "Offline local vault"}
         </div>
       </aside>
 
@@ -475,10 +474,10 @@
           <p class="cs-lead">{t("cold_lang_desc")}</p>
           <div class="lang-grid">
             <button class="lang-card" class:on={chosenLang === "zh"} onclick={() => pickLang("zh")}>
-              <b>中文 · zh-CN</b><small>总览 / 资产库 / 注册台 / 关联图谱</small>
+              <b>中文 · zh-CN</b><small>总览 / 资产库 / 注册台 / 邮箱中枢 / 关联图谱</small>
             </button>
             <button class="lang-card" class:on={chosenLang === "en"} onclick={() => pickLang("en")}>
-              <b>English · en-US</b><small>Overview / Vault / Registration / Graph</small>
+              <b>English · en-US</b><small>Overview / Vault / Registration / Mail Hub / Graph</small>
             </button>
           </div>
 
@@ -722,10 +721,10 @@
             <h3>{t("cold_ledger_1_title")}</h3>
             <p>{t("cold_ledger_1_p")}</p>
             <div class="lg-rows f-mono">
-              <div><span>NETWORK</span><b>0 outgoing</b></div>
-              <div><span>DATABASE</span><b>SQLCipher · WAL</b></div>
-              <div><span>MASTER KEY</span><b>Argon2id · 64 MiB</b></div>
-              <div><span>TELEMETRY</span><b>local only</b></div>
+              <div><span>{appState.lang === "zh" ? "网络连接" : "NETWORK"}</span><b>{appState.lang === "zh" ? "默认零外连" : "0 outgoing"}</b></div>
+              <div><span>{appState.lang === "zh" ? "数据存储" : "STORAGE"}</span><b>{appState.lang === "zh" ? "本机全库加密" : "Local encrypted"}</b></div>
+              <div><span>{appState.lang === "zh" ? "主密钥" : "MASTER KEY"}</span><b>{appState.lang === "zh" ? "本地高强度派生" : "Local derived"}</b></div>
+              <div><span>{appState.lang === "zh" ? "行为统计" : "TELEMETRY"}</span><b>{appState.lang === "zh" ? "仅限本机" : "Local only"}</b></div>
             </div>
           {:else if step === 2}
             <h3>{t("cold_ledger_2_title")}</h3>
@@ -807,10 +806,6 @@
     padding: 0 22px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
   }
   .cs-brand { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--t-1); letter-spacing: 0.06em; }
-  .cs-badge {
-    font-size: 11.5px; color: var(--gold); border: 1px solid var(--l-g);
-    padding: 1px 5px; border-radius: 2px; letter-spacing: 0.08em; margin-left: 5px;
-  }
   .cs-head-right { display: flex; align-items: center; gap: 12px; }
   .cs-stepcount { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; }
 

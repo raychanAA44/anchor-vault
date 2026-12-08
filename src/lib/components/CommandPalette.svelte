@@ -10,13 +10,15 @@
   import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy } from "../stores/vaultStore.svelte";
   import { openImportWizard } from "../stores/navigationStore.svelte";
   import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
-  import { t } from "../i18n";
+  import { entityStatusLabel, entityTypeLabel, normalizeEntityType, t, type CanonicalEntityType } from "../i18n";
   import { isMac, modCombo } from "../platform";
 
   interface AssetMeta {
     mainRef?: SecretRef;
     mainField?: string;
+    cvvRef?: SecretRef;
     hasTotp: boolean;
+    plainCopyText?: string;
   }
 
   interface Item {
@@ -25,6 +27,7 @@
     label: string;
     hint: string;
     assetId?: string;
+    entityType?: CanonicalEntityType;
     action: () => void;
   }
 
@@ -50,13 +53,15 @@
   ]);
 
   function toAssetItem(e: EntitySummary): Item {
-    const meta = [e.entity_type, e.region_code ?? "—", e.status].join(" · ");
+    const normType = normalizeEntityType(e.entity_type);
+    const meta = [entityTypeLabel(normType), e.region_code ?? "—", entityStatusLabel(e.status)].join(" · ");
     return {
       id: `as-${e.id}`,
       group: "asset",
       label: e.display_name,
       hint: meta,
       assetId: e.id,
+      entityType: normType,
       action: () => {
         appState.focusVaultId = e.id;
         appState.page = "vault";
@@ -110,8 +115,33 @@
     return undefined;
   }
 
+  function pickCvvRef(detail: EntityDetail): SecretRef | undefined {
+    for (const scope of scopesOf(detail)) {
+      const v = scope["cvv_ref"] as { cold_blob_id?: string } | undefined;
+      if (v && typeof v.cold_blob_id === "string" && v.cold_blob_id.length > 0) {
+        return v as SecretRef;
+      }
+    }
+    return undefined;
+  }
+
+  function pickPlainCopyText(detail: EntityDetail, normType: CanonicalEntityType): string | undefined {
+    const attrs = (detail?.entity?.attributes ?? {}) as unknown as Record<string, unknown>;
+    if (normType === "email") {
+      const addr = attrs["email_address"] ?? attrs["address"];
+      return typeof addr === "string" && addr.trim() ? addr.trim() : detail?.entity?.display_name;
+    }
+    if (normType === "proxy_node") {
+      const host = typeof attrs["host"] === "string" ? attrs["host"] : "";
+      const port = typeof attrs["port"] === "number" ? `:${attrs["port"]}` : "";
+      const exitIp = typeof attrs["exit_ip"] === "string" ? attrs["exit_ip"] : "";
+      return exitIp || (host ? `${host}${port}` : detail?.entity?.display_name);
+    }
+    return undefined;
+  }
+
   // 异步非阻塞拉取命中项 EntityDetail 元数据（seq 守卫 + 锁屏守卫），仅存指针。
-  async function prefetchAssetMeta(assetId: string, seq: number): Promise<void> {
+  async function prefetchAssetMeta(assetId: string, normType: CanonicalEntityType, seq: number): Promise<void> {
     if (appState.locked || !hasTauriRuntime()) return;
     if (metaCache[assetId]) return;
     try {
@@ -119,9 +149,16 @@
       if (seq !== searchSeq || appState.locked) return;
       const { ref, field } = pickMainRef(detail);
       const totp = pickTotpRef(detail);
-      metaCache[assetId] = { mainRef: ref, mainField: field, hasTotp: Boolean(totp?.cold_blob_id) };
+      const cvv = pickCvvRef(detail);
+      metaCache[assetId] = {
+        mainRef: ref,
+        mainField: field,
+        cvvRef: cvv,
+        hasTotp: Boolean(totp?.cold_blob_id),
+        plainCopyText: pickPlainCopyText(detail, normType),
+      };
     } catch {
-      // 元数据不可用时不阻断检索，仅私拷按钮誠实提示。
+      // 元数据不可用时不阻断检索，仅私拷按钮诚实提示。
     }
   }
 
@@ -149,7 +186,7 @@
       entityItems = (page.items ?? []).map(toAssetItem);
       entityTotal = page.total ?? entityItems.length;
       for (const it of entityItems) {
-        if (it.assetId) void prefetchAssetMeta(it.assetId, seq);
+        if (it.assetId) void prefetchAssetMeta(it.assetId, it.entityType ?? "platform_account", seq);
       }
     } catch (raw) {
       if (seq !== searchSeq) return;
@@ -308,6 +345,64 @@
     }
   }
 
+  async function copyCardCvv(item: Item): Promise<void> {
+    if (appState.mask) {
+      showToast(t("mask_blocked"));
+      return;
+    }
+    if (!item.assetId) return;
+    let cvvRef = metaCache[item.assetId]?.cvvRef;
+    if (!cvvRef && hasTauriRuntime()) {
+      try {
+        const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: item.assetId });
+        cvvRef = pickCvvRef(detail);
+      } catch {
+        cvvRef = undefined;
+      }
+    }
+    if (!cvvRef?.cold_blob_id) {
+      appState.focusVaultId = item.assetId;
+      appState.page = "vault";
+      close();
+      return;
+    }
+    const res = await privateCopy(
+      {
+        cold_blob_id: cvvRef.cold_blob_id,
+        target_entity_id: item.assetId,
+        target_field: "cvv_ref",
+        action: "private_copy",
+        kind: "private_copy",
+        context: "vault",
+      },
+      appState.lang === "zh" ? "已隐私复制 CVV" : "CVV copied",
+    );
+    if (res) close();
+  }
+
+  async function copyPlainField(item: Item, label: string): Promise<void> {
+    if (!item.assetId) return;
+    const text = metaCache[item.assetId]?.plainCopyText || item.label;
+    await privateCopy(
+      { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
+      label,
+    );
+    close();
+  }
+
+  function inspectProxyHealth(item: Item): void {
+    close();
+    appState.consoleTab = "tools";
+    appState.consoleOpen = true;
+    appState.consoleDraft = `/ip ${item.label}`;
+    appState.consoleDraftSeq += 1;
+  }
+
+  function openMailForItem(): void {
+    close();
+    appState.page = "mail";
+  }
+
   function onInputKey(e: KeyboardEvent) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -410,16 +505,17 @@
             <span class="cp-empty-meta f-mono">{searchError}</span>
           {:else}
             {t("palette_empty")}
-            <span class="cp-empty-meta f-mono">SQLCipher · {entityTotal}</span>
+            <span class="cp-empty-meta f-mono">{appState.lang === "zh" ? `本地索引 · ${entityTotal} 项` : `Local index · ${entityTotal}`}</span>
           {/if}
         </div>
       {:else}
         {#each grouped as group (group.key)}
-          <div class="cp-group-title f-mono">{group.label}</div>
+          <div class="cp-group-title">{group.label}</div>
           {#each group.items as item (item.id)}
             {@const idx = indexOfItem(item.id)}
             {#if item.group === "asset" && item.assetId}
               {@const meta = metaCache[item.assetId]}
+              {@const et = item.entityType ?? "platform_account"}
               <div
                 class="cp-item-row"
                 class:on={idx === selected}
@@ -433,24 +529,52 @@
                   onclick={() => run(item)}
                   aria-label={item.label}
                 >
-                  <span class="cp-kind asset">ASSET</span>
                   <span class="cp-label">{item.label}</span>
-                  <span class="cp-hint f-mono">{item.hint}</span>
+                  <span class="cp-hint">{item.hint}</span>
                 </button>
                 <span class="cp-side">
-                  <button
-                    class="cp-side-btn"
-                    title={t("palette_copy_pwd")}
-                    aria-label={t("palette_copy_pwd")}
-                    onclick={(e) => { e.stopPropagation(); void copyAssetSecret(item); }}
-                  >{t("palette_copy_pwd")}</button>
-                  {#if meta?.hasTotp}
+                  {#if et === "card"}
                     <button
                       class="cp-side-btn"
-                      title="TOTP"
-                      aria-label="TOTP"
-                      onclick={(e) => { e.stopPropagation(); void copyAssetTotp(item); }}
-                    >TOTP</button>
+                      onclick={(e) => { e.stopPropagation(); void copyAssetSecret(item); }}
+                    >{appState.lang === "zh" ? "复制卡号" : "Copy card"}</button>
+                    <button
+                      class="cp-side-btn"
+                      onclick={(e) => { e.stopPropagation(); void copyCardCvv(item); }}
+                    >{appState.lang === "zh" ? "显露 CVV" : "CVV"}</button>
+                  {:else if et === "email"}
+                    <button
+                      class="cp-side-btn"
+                      onclick={(e) => { e.stopPropagation(); void copyPlainField(item, appState.lang === "zh" ? "已复制邮箱" : "Email copied"); }}
+                    >{appState.lang === "zh" ? "复制地址" : "Copy email"}</button>
+                    <button
+                      class="cp-side-btn"
+                      onclick={(e) => { e.stopPropagation(); openMailForItem(); }}
+                    >{appState.lang === "zh" ? "查看收件" : "Inbox"}</button>
+                  {:else if et === "proxy_node"}
+                    <button
+                      class="cp-side-btn"
+                      onclick={(e) => { e.stopPropagation(); void copyPlainField(item, appState.lang === "zh" ? "已复制出口" : "Exit copied"); }}
+                    >{appState.lang === "zh" ? "复制出口" : "Copy exit"}</button>
+                    <button
+                      class="cp-side-btn"
+                      onclick={(e) => { e.stopPropagation(); inspectProxyHealth(item); }}
+                    >{appState.lang === "zh" ? "检测健康度" : "Health"}</button>
+                  {:else}
+                    <button
+                      class="cp-side-btn"
+                      title={t("palette_copy_pwd")}
+                      aria-label={t("palette_copy_pwd")}
+                      onclick={(e) => { e.stopPropagation(); void copyAssetSecret(item); }}
+                    >{t("palette_copy_pwd")}</button>
+                    {#if meta?.hasTotp}
+                      <button
+                        class="cp-side-btn"
+                        title="TOTP"
+                        aria-label="TOTP"
+                        onclick={(e) => { e.stopPropagation(); void copyAssetTotp(item); }}
+                      >TOTP</button>
+                    {/if}
                   {/if}
                 </span>
               </div>
@@ -463,7 +587,6 @@
                 onclick={() => run(item)}
                 onpointerenter={() => { selected = idx; }}
               >
-                <span class={`cp-kind ${item.group}`}>{item.group === "nav" ? "VIEW" : item.group === "asset" ? "ASSET" : "ACT"}</span>
                 <span class="cp-label">{item.label}</span>
                 <span class="cp-hint f-mono">{item.hint}</span>
               </button>
@@ -531,13 +654,6 @@
     padding: 2px 6px; min-height: 24px; cursor: pointer; white-space: nowrap;
   }
   .cp-side-btn:hover { border-color: var(--gold); color: var(--gold); background: var(--act); }
-  .cp-kind {
-    font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.06em; line-height: 1.45;
-    width: 44px; flex-shrink: 0; color: var(--t-4);
-  }
-  .cp-kind.nav { color: var(--gold); }
-  .cp-kind.asset { color: var(--ok); }
-  .cp-kind.action { color: var(--warn); }
   .cp-label { font-size: 12.5px; color: var(--t-2); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cp-item.on .cp-label, .cp-item-row.on .cp-label { color: var(--t-1); }
   .cp-hint { font-size: 11.5px; color: var(--t-3); flex-shrink: 0; line-height: 1.45; }

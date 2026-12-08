@@ -240,6 +240,17 @@
   function isOAuthProto(p: MailChannelProtocol): boolean {
     return p === "gmail_oauth2" || p === "outlook_oauth2";
   }
+
+  function mailProtoLabel(p: string): string {
+    const zh = appState.lang === "zh";
+    if (p === "proton_bridge" || p === "proton_bridge_local") return zh ? "本地 Proton Bridge" : "Proton Bridge";
+    if (p === "imap_readonly") return zh ? "只读 IMAP" : "Read-only IMAP";
+    if (p === "gmail_oauth2") return "Gmail OAuth";
+    if (p === "outlook_oauth2") return "Outlook OAuth";
+    if (p === "cloudflare_worker") return zh ? "Cloudflare 代收" : "Cloudflare Relay";
+    if (p === "eml_import") return zh ? "离线 .eml" : "Offline .eml";
+    return p;
+  }
   function buildSafeSrcdocWithImages(
     sanitizedHtml: string,
     theme: string,
@@ -1116,7 +1127,7 @@
             <span class="tag">{t("mail_bound")} {view.bound_account_count}</span>
           </button>
           <div class="mb-sub">
-            <span class="f-mono">{ch.protocol}{view.proxy_name ? ` · ${view.proxy_name}` : ""}</span>
+            <span>{mailProtoLabel(ch.protocol)}{view.proxy_name ? ` · ${view.proxy_name}` : ""}</span>
             {#if warnProxy}<span class="warn-t">{t("mail_proxy_missing")}</span>{/if}
             {#if ch.reauth_required}<span class="warn-t">{appState.lang === "zh" ? "需要重新授权" : "Re-auth required"}</span>{/if}
           </div>
@@ -1166,7 +1177,7 @@
 
     <div class="msg-list" role="list">
       {#if visibleItems.length === 0}
-        <div class="mh-empty pad">{isPreview ? (appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent") : t("mail_no_body_hint")}</div>
+        <div class="mh-empty pad">{isPreview ? (appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent") : (appState.lang === "zh" ? "暂无收件记录，接入邮箱或导入 .eml 后展示。" : "No mail yet. Connect a mailbox or import .eml files.")}</div>
       {:else}
         {#each visibleItems as item (item.message.id)}
           {@const m = item.message}
@@ -1218,7 +1229,7 @@
   <section class="mh-right" aria-label={t("mail_rules_title")}>
     <div class="reader">
       {#if !selectedItem}
-        <div class="mh-empty pad">{t("mail_no_body")} · {t("mail_no_body_hint")}</div>
+        <div class="mh-empty pad">{appState.lang === "zh" ? "选择左侧邮件查看净化正文。" : "Pick a message on the left to read its sanitized body."}</div>
       {:else}
         {#if selectedChannelView && selectedChannelView.channel.reauth_required}
           <div class="reauth-strip" role="alert">
@@ -1403,7 +1414,7 @@
       </div>
       <div class="lookup-list">
         {#if !selectedItem}
-          <div class="mh-empty">{t("mail_no_body_hint")}</div>
+          <div class="mh-empty">{appState.lang === "zh" ? "选中邮件后自动反查该邮箱在资产库中的关联账号。" : "Select a message to look up linked vault accounts."}</div>
         {:else if boundAccounts.length === 0}
           <div class="mh-empty">{appState.lang === "zh" ? "该邮箱暂未绑定资产" : "No bound accounts"}</div>
         {:else}
@@ -1478,7 +1489,7 @@
               onclick={() => { drawerProto = "gmail_oauth2"; }}
             >
               <strong>Gmail OAuth 2.0</strong>
-              <span class="hint">{t("mail_proxy_required")}</span>
+              <span class="hint">{appState.lang === "zh" ? "只读 OAuth 授权，经绑定代理收件" : "Read-only OAuth via bound proxy"}</span>
             </button>
             <button
               class="proto"
@@ -1486,7 +1497,7 @@
               onclick={() => { drawerProto = "outlook_oauth2"; }}
             >
               <strong>Outlook Modern Auth</strong>
-              <span class="hint">{t("mail_proxy_required")}</span>
+              <span class="hint">{appState.lang === "zh" ? "微软现代授权，经绑定代理收件" : "Microsoft OAuth via bound proxy"}</span>
             </button>
             <button
               class="proto"
@@ -1510,12 +1521,6 @@
             {#if !drawerProxy.trim()}
               <div class="warn-t">{t("mail_proxy_required")}</div>
             {/if}
-            <div class="f-lbl">Client ID</div>
-            <input class="f-in" bind:value={drawerClientId} autocomplete="off" placeholder="client-id" />
-            <div class="f-lbl">{appState.lang === "zh" ? "Client Secret（可选，仅本次使用）" : "Client secret (optional, single use)"}</div>
-            <input class="f-in" type="password" bind:value={drawerClientSecret} autocomplete="new-password" placeholder="—" />
-            <div class="f-lbl">Redirect URI（{appState.lang === "zh" ? "可选" : "optional"}）</div>
-            <input class="f-in" bind:value={drawerRedirectUri} autocomplete="off" placeholder="http://127.0.0.1/callback" />
             <div class="f-row">
               <div><div class="f-lbl">{appState.lang === "zh" ? "目录" : "Folder"}</div><input class="f-in" bind:value={drawerFolder} placeholder="INBOX" /></div>
               <div><div class="f-lbl">{appState.lang === "zh" ? "缓存窗口" : "Cache"}</div>
@@ -1526,12 +1531,21 @@
                 </select>
               </div>
             </div>
-            <div class="st-row">
-              <span class="st-label">{appState.lang === "zh" ? "启用本机 127.0.0.1 回调监听" : "Loopback listener on 127.0.0.1"}</span>
-              <button class="st-toggle" class:on={drawerUseLoopback} onclick={() => { drawerUseLoopback = !drawerUseLoopback; }} aria-pressed={drawerUseLoopback}>
-                {drawerUseLoopback ? "ON" : "OFF"}
-              </button>
-            </div>
+            <details class="oauth-adv">
+              <summary class="oauth-adv-sum">{appState.lang === "zh" ? "高级配置（开发者 OAuth 参数）" : "Advanced (OAuth developer parameters)"}</summary>
+              <div class="f-lbl">Client ID</div>
+              <input class="f-in" bind:value={drawerClientId} autocomplete="off" placeholder="client-id" />
+              <div class="f-lbl">{appState.lang === "zh" ? "Client Secret（可选，仅本次使用）" : "Client secret (optional, single use)"}</div>
+              <input class="f-in" type="password" bind:value={drawerClientSecret} autocomplete="new-password" placeholder="—" />
+              <div class="f-lbl">Redirect URI（{appState.lang === "zh" ? "可选" : "optional"}）</div>
+              <input class="f-in" bind:value={drawerRedirectUri} autocomplete="off" placeholder="http://127.0.0.1/callback" />
+              <div class="st-row">
+                <span class="st-label">{appState.lang === "zh" ? "启用本机回调监听" : "Enable local callback listener"}</span>
+                <button class="st-toggle" class:on={drawerUseLoopback} onclick={() => { drawerUseLoopback = !drawerUseLoopback; }} aria-pressed={drawerUseLoopback}>
+                  {drawerUseLoopback ? "ON" : "OFF"}
+                </button>
+              </div>
+            </details>
             {#if drawerEditChannelId}
               {@const editView = channels.find((c) => c.channel.id === drawerEditChannelId)}
               {#if editView && editView.channel.reauth_required}
@@ -1696,7 +1710,6 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
   .mb-addr { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--font-serif); }
   .mb-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px 21px; font-size: 12px; color: var(--t-3); font-family: var(--font-serif); }
-  .mb-sub .f-mono { font-size: 12px; font-family: var(--font-mono); }
   .warn-t { color: var(--warn); font-size: 12px; }
   .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
   .cand-dom { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }

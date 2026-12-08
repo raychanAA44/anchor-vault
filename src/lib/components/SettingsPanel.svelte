@@ -53,7 +53,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     vaultStore,
   } from "../stores/vaultStore.svelte";
   import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SyncConfigDto, SyncPeerDto, SyncScanApplyResponse, SyncDeltaExportResponse, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
-  import { t } from "../i18n";
+  import { formatDisplayPath, t } from "../i18n";
 
   function close() {
     clearRotationInputs();
@@ -898,7 +898,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   const mailPolicy = $derived(vaultStore.mailPolicy);
   let syncingCache = $state(false);
   let lastCacheSync = $state<string | null>(null);
-  const mailChannelViews = $derived(vaultStore.mailChannels);
+  const mailChannelViews = $derived(vaultStore.mailChannels ?? []);
   let proxyDetails = $state<Entity[]>([]);
   let proxyLoading = $state(false);
   let proxyTogglingId = $state<string | null>(null);
@@ -924,7 +924,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
     try {
       const list = await listProxyNodeDetails();
       untrack(() => {
-        proxyDetails = list ?? [];
+        proxyDetails = (list ?? []).filter((e) => e.entity_type === "proxy_node");
       });
     } catch {
       untrack(() => {
@@ -1196,7 +1196,9 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
   const PATTERN_TOKENS: string[] = ["{prefix}", "{site_code:4}", "{sep}", "{rand_digits:4}", "{sym:2}", "{salt_hash:4}"];
   const ALLOWED_PATTERN_TOKENS = new Set(["prefix", "site_code", "sep", "rand_digits", "sym", "salt_hash"]);
 
-  const hmacLabel = $derived(patterns[0]?.hmac_version ?? "password-hmac/v1");
+  const hmacLabel = $derived(
+    appState.lang === "zh" ? "本地 HMAC 密码公式" : "Local HMAC pattern",
+  );
   const backfillDone = $derived(patterns.length > 0 && patterns.every((p) => p.backfill_completed));
 
   function appendToken(tok: string) {
@@ -1367,12 +1369,12 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       </span>
     </header>
 
-    <nav class="st-tabs" aria-label={t("settings_title")}>
-      <button class="st-tab" class:on={activeTab === "general"} onclick={() => { activeTab = "general"; }}>{t("settings_tab_general")}</button>
-      <button class="st-tab" class:on={activeTab === "security"} onclick={() => { activeTab = "security"; }}>{t("settings_tab_security")}</button>
-      <button class="st-tab" class:on={activeTab === "backup"} onclick={() => { activeTab = "backup"; }}>{t("settings_tab_backup")}</button>
-      <button class="st-tab" class:on={activeTab === "network"} onclick={() => { activeTab = "network"; }}>{t("settings_tab_network")}</button>
-    </nav>
+    <div class="st-tabs" role="tablist" aria-label={t("settings_title")}>
+      <button type="button" role="tab" aria-selected={activeTab === "general"} class="st-tab" class:on={activeTab === "general"} onclick={() => { activeTab = "general"; }}>{t("settings_tab_general")}</button>
+      <button type="button" role="tab" aria-selected={activeTab === "security"} class="st-tab" class:on={activeTab === "security"} onclick={() => { activeTab = "security"; }}>{t("settings_tab_security")}</button>
+      <button type="button" role="tab" aria-selected={activeTab === "backup"} class="st-tab" class:on={activeTab === "backup"} onclick={() => { activeTab = "backup"; }}>{t("settings_tab_backup")}</button>
+      <button type="button" role="tab" aria-selected={activeTab === "network"} class="st-tab" class:on={activeTab === "network"} onclick={() => { activeTab = "network"; }}>{t("settings_tab_network")}</button>
+    </div>
 
     <div class="st-body">
       {#if activeTab === "general"}
@@ -1406,22 +1408,28 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       {/if}
       {#if activeTab === "security"}
       <section class="st-section" data-section="02">
-        <div class="st-sec-title">02 · {t("settings_security")}</div>
+        <div class="st-sec-title">01 · {t("settings_security")}</div>
         <div class="st-status-row">
           <span class={cipherDot}></span>
           <span>{t("settings_db")}</span>
-          <b class="f-mono">{sqlcipherLabel}</b>
+          <b>{sec?.locked ? (appState.lang === "zh" ? "已锁定" : "Locked") : (appState.lang === "zh" ? "本机加密运行中" : "Encrypted locally")}</b>
         </div>
         <div class="st-status-row">
           <span class={netDot}></span>
           <span>{t("settings_airgap")}</span>
           <b class="f-mono">{outboundLabel}</b>
         </div>
-        <div class="st-status-row">
-          <span class={isPreview || !sec || sec.locked || sec.dev_mode ? "dot-warn" : "dot-ok"}></span>
-          <span>{appState.lang === "zh" ? "信封 / Envelope" : "Envelope"}</span>
-          <b class="f-mono">{envLabel}</b>
-        </div>
+        <details class="st-details">
+          <summary class="st-summary">{t("tech_details")}</summary>
+          <div class="st-status-row">
+            <span>{appState.lang === "zh" ? "加密存储引擎" : "Storage engine"}</span>
+            <b class="f-mono">{sqlcipherLabel}</b>
+          </div>
+          <div class="st-status-row">
+            <span>{appState.lang === "zh" ? "密钥信封" : "Key envelope"}</span>
+            <b class="f-mono">{envLabel}</b>
+          </div>
+        </details>
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "安全偏好" : "Security prefs"}</div>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "空闲锁定" : "Idle lock"}</span>
@@ -1553,20 +1561,20 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       {/if}
       {#if activeTab === "general"}
       <section class="st-section st-about" data-section="04">
-        <div class="st-sec-title">04 · {t("settings_about")}</div>
+        <div class="st-sec-title">02 · {t("settings_about")}</div>
         <div class="about-brand">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
             <circle cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.3"/>
           </svg>
-          <span>Anchor Vault · v4.4</span>
+          <span>{t("settings_version")}</span>
         </div>
         <p>{t("settings_about_body")}</p>
       </section>
       {/if}
       {#if activeTab === "network"}
       <section class="st-section" data-section="05" class:diff-pulse={pulseSection === "05"}>
-        <div class="st-sec-title">05 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+        <div class="st-sec-title">01 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
         {#if navigationStore.returnStack.length > 0}
           <div class="st-actions">
             <button class="btn btn-xs" onclick={() => { returnToOrigin(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
@@ -1577,7 +1585,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <span>{appState.lang === "zh" ? "强制非本地 IMAP 绑定独立代理节点" : "Require proxy for non-local IMAP"}</span>
           <b class="f-mono">{appState.lang === "zh" ? "强制锁定 · 仅 127.0.0.1 Proton Bridge 免代理" : "Enforced · 127.0.0.1 Proton Bridge only"}</b>
         </div>
-        <div class="st-hint f-mono">{appState.lang === "zh" ? "2A imap_readonly 经代理出站；127.0.0.1 Proton Bridge 本地回环例外" : "2A imap_readonly via proxy; 127.0.0.1 Proton Bridge loopback exempt"}</div>
+        <div class="st-hint">{appState.lang === "zh" ? "非本地 IMAP 统一经独立代理出站；仅本机 Proton Bridge 例外" : "Non-local IMAP always routes via bound proxy; local Proton Bridge exempt"}</div>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "默认缓存窗口" : "Default cache window"}</span>
           <div class="seg" role="group" aria-label={appState.lang === "zh" ? "默认缓存窗口" : "Default cache window"}>
@@ -1622,13 +1630,13 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         </div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
-          <span>{appState.lang === "zh" ? "2A 远程追踪图与外链资源" : "2A remote tracking & externals"}</span>
-          <b class="f-mono">{appState.lang === "zh" ? "100% 硬阻断 (connect-src 'none' · sandbox=\"\")" : "100% hard-blocked (connect-src 'none' · sandbox=\"\")"}</b>
+          <span>{appState.lang === "zh" ? "远程追踪图与外链资源" : "Remote tracking & externals"}</span>
+          <b>{appState.lang === "zh" ? "默认全部硬拦截" : "Blocked by default"}</b>
         </div>
       </section>
 
       <section class="st-section" data-section="06" class:diff-pulse={pulseSection === "06"}>
-        <div class="st-sec-title">06 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
+        <div class="st-sec-title">02 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
         <div class="st-status-row">
           <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
           <span class="f-mono">{hmacLabel}</span>
@@ -1651,7 +1659,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           {/each}
         {/if}
         <label class="st-field">
-          <span>{appState.lang === "zh" ? "名称 (name)" : "Name"}</span>
+          <span>{appState.lang === "zh" ? "模板名称" : "Name"}</span>
           <input class="st-input f-mono" type="text" bind:value={patternName} maxlength={64} />
         </label>
         <div class="seg st-tokens-seg" role="group" aria-label="tokens">
@@ -1660,17 +1668,17 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           {/each}
         </div>
         <label class="st-field">
-          <span>{appState.lang === "zh" ? "公式模板 (template_plaintext)" : "Formula template"}</span>
+          <span>{appState.lang === "zh" ? "公式模板" : "Formula template"}</span>
           <input class="st-input f-mono" type="text" bind:value={patternTemplate} autocomplete="off" spellcheck={false} />
         </label>
         <details class="st-details">
           <summary class="st-summary">{appState.lang === "zh" ? "进阶参数" : "Advanced params"}</summary>
           <label class="st-field">
-            <span>{appState.lang === "zh" ? "最小长度 (min_length >= 12)" : "Min length (>= 12)"}</span>
+            <span>{appState.lang === "zh" ? "最小长度（至少 12 位）" : "Min length (12+)"}</span>
             <input class="st-input f-mono" type="number" min={12} bind:value={minLengthText} />
           </label>
           <label class="st-field">
-            <span>{appState.lang === "zh" ? "字符类别数 (min_char_classes >= 3)" : "Char classes (>= 3)"}</span>
+            <span>{appState.lang === "zh" ? "字符类别数（至少 3 类）" : "Char classes (3+)"}</span>
             <input class="st-input f-mono" type="number" min={3} bind:value={minClassesText} />
           </label>
           <div class="st-row">
@@ -1696,7 +1704,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       </section>
 
       <section class="st-section" data-section="07" class:diff-pulse={pulseSection === "07"}>
-        <div class="st-sec-title">07 · {appState.lang === "zh" ? "本地数据与自动化" : "Local data & automation"}</div>
+        <div class="st-sec-title">03 · {appState.lang === "zh" ? "本地文件扫描与安全粉碎" : "Local scan & secure shred"}</div>
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
@@ -1729,7 +1737,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
             </div>
           {/each}
         {/if}
-        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "阶段 1 只读扫盘：未写 ColdStore（0 冷块写入）" : "Stage 1 read-only scan: 0 ColdStore writes"}</div>
+        <div class="st-sub-title">{appState.lang === "zh" ? "第一步 · 只读扫描（不直接入库）" : "Step 1 · Read-only scan (zero direct writes)"}</div>
         {#if !scanResult}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "尚未扫盘" : "Not scanned yet"}</div>
         {:else if scanResult.findings.length === 0}
@@ -1806,7 +1814,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
       {/if}
       {#if activeTab === "backup"}
       <section class="st-section" data-section="08">
-        <div class="st-sec-title">08 · {t("backup_snapshots")}</div>
+        <div class="st-sec-title">01 · {t("backup_snapshots")}</div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "保留" : "Retained"}</span>
@@ -1835,7 +1843,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
                 <span class="f-mono st-trunc" title={s.id}>{s.id}</span>
                 <span class="st-snap-meta f-mono">{s.kind} · #{s.generation} · v{s.schema_version}</span>
               </div>
-              <div class="st-snap-meta f-mono">{fmtTime(s.created_at)} · {fmtBytes(s.size_bytes)} · {s.referenced_blob_count} blobs · {s.file_name}</div>
+              <div class="st-snap-meta f-mono">{fmtTime(s.created_at)} · {fmtBytes(s.size_bytes)} · {s.referenced_blob_count} {appState.lang === "zh" ? "密文块" : "blobs"} · {s.file_name}</div>
               <div class="st-actions">
                 <button class="btn btn-xs" onclick={() => { rollbackTargetId = rollbackTargetId === s.id ? null : s.id; rollbackResult = null; }}>{rollbackTargetId === s.id ? (appState.lang === "zh" ? "收起" : "Collapse") : (appState.lang === "zh" ? "回滚到此快照" : "Rollback here")}</button>
               </div>
@@ -1864,12 +1872,12 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {/if}
       </section>
       <section class="st-section" data-section="09">
-        <div class="st-sec-title">09 · {t("backup_avbackup")}</div>
-        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "导出" : "Export"}</div>
+        <div class="st-sec-title">02 · {t("backup_avbackup")}</div>
+        <div class="st-sub-title">{appState.lang === "zh" ? "导出加密备份包" : "Export backup"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
           <div class="st-path-row">
-            <input class="st-input f-mono" type="text" bind:value={avExpPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+            <input class="st-input f-mono" type="text" bind:value={avExpPath} placeholder="D:\backups\vault.avbackup" autocomplete="off" spellcheck={false} />
             <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("export")}>{t("native_save_backup")}</button>
             <button class="btn btn-xs" onclick={() => void revealPath(avExpPath)} disabled={!avExpPath.trim()}>{t("native_open_folder")}</button>
           </div>
@@ -1899,7 +1907,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <label class="st-field">
           <span>{appState.lang === "zh" ? "备份路径" : "Backup path"}</span>
           <div class="st-path-row">
-            <input class="st-input f-mono" type="text" bind:value={avResPath} placeholder="D:\\backups\\vault.avbackup" autocomplete="off" spellcheck={false} />
+            <input class="st-input f-mono" type="text" bind:value={avResPath} placeholder="D:\backups\vault.avbackup" autocomplete="off" spellcheck={false} />
             <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("restore")}>{t("native_pick_backup")}</button>
           </div>
         </label>
@@ -1939,9 +1947,9 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {/if}
       </section>
       <section class="st-section" data-section="10">
-        <div class="st-sec-title">10 · {t("backup_capsule")}</div>
+        <div class="st-sec-title">03 · {t("backup_capsule")}</div>
         <div class="st-redline" role="note">
-          <span>{appState.lang === "zh" ? "红线：邮件正文/附件、邮件 OTP、SSH 私钥与浏览器 storageState 永久禁出" : "Red line: mail body/attachments, OTP, SSH private keys, and storageState are permanently blocked"}</span>
+          <span>{appState.lang === "zh" ? "安全红线：邮件正文/附件、验证码、SSH 私钥与浏览器会话态永久禁止导出" : "Red line: mail bodies, verification codes, SSH keys, and browser sessions are never exported"}</span>
         </div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "主口令（二次鉴权）" : "Master passphrase"}</span>
@@ -1954,7 +1962,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
           <div class="st-path-row">
-            <input class="st-input f-mono" type="text" bind:value={capPath} placeholder="D:\\capsule\\offline.html" autocomplete="off" spellcheck={false} />
+            <input class="st-input f-mono" type="text" bind:value={capPath} placeholder="D:\capsule\offline.html" autocomplete="off" spellcheck={false} />
             <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("capsule")}>{t("native_save_capsule")}</button>
             <button class="btn btn-xs" onclick={() => void revealPath(capPath)} disabled={!capPath.trim()}>{t("native_open_folder")}</button>
           </div>
@@ -1990,7 +1998,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         {/if}
       </section>
       <section class="st-section" data-section="sync">
-        <div class="st-sec-title">SYNC · {t("sync_title")}</div>
+        <div class="st-sec-title">04 · {t("sync_title")}</div>
         {#if syncLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {/if}
@@ -2006,7 +2014,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
         <label class="st-field">
           <span>{t("sync_folder")}</span>
           <div class="st-path-row">
-            <input class="st-input f-mono" type="text" value={vaultStore.syncConfig?.sync_folder_path ?? ""} placeholder={appState.lang === "zh" ? "尚未选择同步目录" : "No sync folder selected"} readonly autocomplete="off" spellcheck={false} />
+            <input class="st-input f-mono" type="text" value={formatDisplayPath(vaultStore.syncConfig?.sync_folder_path)} placeholder={appState.lang === "zh" ? "尚未选择同步目录" : "No sync folder selected"} readonly autocomplete="off" spellcheck={false} />
             <button class="btn btn-xs" onclick={() => void browsePickFolder("sync")}>{t("native_pick_folder")}</button>
             <button class="btn btn-xs" onclick={() => void revealPath(vaultStore.syncConfig?.sync_folder_path ?? "")} disabled={!vaultStore.syncConfig?.sync_folder_path}>{t("native_open_folder")}</button>
           </div>
@@ -2071,7 +2079,7 @@ import { navigationStore, closeDrawer, returnToOrigin } from "../stores/navigati
           <label class="st-field">
             <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
             <div class="st-path-row">
-              <input class="st-input f-mono" type="text" bind:value={paPath} placeholder="D:\\exports\\vault.json" autocomplete="off" spellcheck={false} />
+              <input class="st-input f-mono" type="text" bind:value={paPath} placeholder="D:\exports\vault.json" autocomplete="off" spellcheck={false} />
               <button class="btn btn-xs" onclick={() => void browseSaveAvBackup("portable")}>{t("native_save_export")}</button>
               <button class="btn btn-xs" onclick={() => void revealPath(paPath)} disabled={!paPath.trim()}>{t("native_open_folder")}</button>
             </div>

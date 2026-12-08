@@ -12,14 +12,13 @@
 
   const statusText = $derived.by(() => {
     if (appState.isPreviewMode) {
-      return appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent";
+      return appState.lang === "zh" ? "预览模式" : "Preview";
     }
     const s = vaultStore.securityStatus;
-    if (!s) return appState.lang === "zh" ? "未检查" : "Unchecked";
+    if (!s) return appState.lang === "zh" ? "本地加密待检" : "Local vault";
     if (s.locked) return appState.lang === "zh" ? "已锁定" : "Locked";
-    if (s.cipher_integrity === false) return appState.lang === "zh" ? "完整性异常" : "Integrity error";
-    if (s.sqlcipher_wal) return "SQLCipher · WAL";
-    return appState.lang === "zh" ? "已解锁" : "Unlocked";
+    if (s.cipher_integrity === false) return appState.lang === "zh" ? "完整性异常" : "Integrity alert";
+    return appState.lang === "zh" ? "本地加密已就绪" : "Local encryption ready";
   });
 
   const statusDot = $derived.by(() => {
@@ -57,8 +56,8 @@
 
     <span class="sep">·</span>
 
-    <!-- 按键图谱（S6） -->
-    <button class="f-btn" title={t("keymap")} onclick={() => { appState.keymapOpen = true; }}>{t("keymap")}</button>
+    <!-- 快捷键（S6） -->
+    <button class="f-btn" title={isMac ? "快捷键 ⌘/" : "快捷键 Ctrl+/"} onclick={() => { appState.keymapOpen = true; }}>{appState.lang === "zh" ? "快捷键" : "Shortcuts"}</button>
   </div>
 
   <!-- 右侧 -->
@@ -74,14 +73,11 @@
       </button>
     {/if}
 
-    <!-- 状态指示芯片：预览显式 warn；桌面绑定真实 securityStatus -->
+    <!-- 状态指示芯片：去后端术语，仅呈现清晰加密状态 -->
     <span class="status-chip">
       <span class={statusDot}></span>
       <span>{statusText}</span>
     </span>
-
-    <!-- 版本号 -->
-    <span class="f-mono ver">v4.4</span>
   </div>
 </footer>
 
@@ -89,15 +85,12 @@
   .f-left  { display: flex; align-items: center; gap: 2px; }
   .f-right { display: flex; align-items: center; gap: 10px; }
 
-  .sep { color: var(--t-4); font-size: 10px; padding: 0 2px; }
+  .sep { color: var(--t-4); font-size: 11.5px; padding: 0 2px; }
 
   .pending-btn { color: var(--gold); }
 
   .status-chip {
     display: inline-flex; align-items: center; gap: 5px;
-    font-size: 11px; color: var(--t-4);
+    font-size: 11.5px; color: var(--t-3);
   }
-
-  .f-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-  .ver    { font-size: 10.5px; color: var(--t-4); }
 </style>

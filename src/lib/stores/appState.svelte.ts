@@ -35,13 +35,19 @@ const appState = $state({
   lang: "zh" as Lang,
   mask: false,
 
-  // ---- 底部 IDE 控制台 ----
-  consoleOpen: true,
-  consoleH: 196,       // px，可拖拽范围 120~60vh
+  // ---- 底部 IDE 控制台（P1-02：默认收起为 28px 底条，按需展开） ----
+  consoleOpen: false,
+  consoleH: 204,       // px，可拖拽范围 120~60vh
   consoleTab: "cmd" as ConsoleTab,
   consoleDraft: "",    // 外部视图送入指令台的草案
   consoleDraftSeq: 0,
   consoleUndoSeq: 0,   // 全局 ⌘Z 请求撤销注入
+
+  // ---- P2-02 仪式感微动效触发器 ----
+  unlockAnimSeq: 0,
+  maskPulseSeq: 0,
+  copyPulseSeq: 0,
+  copyPulseTtlSecs: 30,
 
   // ---- S6 浮层 / 状态预览 ----
   settingsOpen: false,
