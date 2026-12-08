@@ -18,10 +18,10 @@
   - `agy.exe`、`opencode v2.0.32`
 - **已验证可用模型**：
   - 指挥（Commander）：`agy` CLI · `gemini-4-hydrogen-xhigh`
-  - 异构红队（Judge）：`agy` CLI · `claude-opus-5-5-high`（只读 `--mode plan`）
+  - 异构红队（Judge）：`agy` CLI · `claude-sonnet-5-5-high`（只读 `--mode plan`）
   - 工程 Worker（`dev-worker`）：`opencode` CLI · `oc/deepseek-v4.1-flash#max`
   - UX 指挥 / 施工（`ux-worker`）：`opencode` CLI · `oc/muse-spark-1.3-contributor#xhigh`
-  - 代码预审（Precheck）：`opencode` CLI · `oc/beam-free#max`
+  - 代码预审（Precheck）：`opencode` CLI · `oc/beam-contributor#max`
   - **已弃用**：`oc/hy4-flash-free`（实测接口返回 HTTP 400，严禁再派）。
 
 ## 三、常见踩坑预防
