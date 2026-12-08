@@ -1,0 +1,123 @@
+// Anchor Vault · 资产库纯函数校验（零持久化、零网络）。
+// 仅做输入归一化与格式校验，绝不触碰密文与存储。
+
+const REGION_RE = /^[A-Z]{2}(-[A-Z0-9]{1,3})?$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const HOST_RE = /^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$|^\d{1,3}(\.\d{1,3}){3}$/;
+
+export function normalizeRegionCode(input: string): string | undefined {
+  const v = (input ?? "").trim().toUpperCase();
+  if (!v) return undefined;
+  if (!REGION_RE.test(v)) return v;
+  return v;
+}
+
+export function isValidRegionCode(input: string): boolean {
+  const v = (input ?? "").trim();
+  if (!v) return true;
+  return REGION_RE.test(v.trim().toUpperCase());
+}
+
+export function regionError(input: string, lang: string): string {
+  const v = (input ?? "").trim();
+  if (!v) return "";
+  if (REGION_RE.test(v.toUpperCase())) return "";
+  return lang === "zh" ? "地区码格式应为 US 或 US-CA（2 字母，可选 -1~3 位）" : "Region must be like US or US-CA";
+}
+
+export function isValidEmail(input: string): boolean {
+  const v = (input ?? "").trim();
+  if (!v) return false;
+  return EMAIL_RE.test(v);
+}
+
+export function emailError(input: string, lang: string): string {
+  if (!input.trim()) return lang === "zh" ? "请填写邮箱地址" : "Email required";
+  if (!EMAIL_RE.test(input.trim())) return lang === "zh" ? "邮箱格式不正确" : "Invalid email";
+  return "";
+}
+
+export function digitsOnly(input: string): string {
+  return (input ?? "").replace(/\D/g, "");
+}
+
+export function extractLast4(panInput: string): string {
+  return digitsOnly(panInput).slice(-4);
+}
+
+export function isValidCardNumber(input: string): boolean {
+  const d = digitsOnly(input);
+  return d.length >= 12 && d.length <= 19 && /^[0-9]+$/.test(d);
+}
+
+export function cardError(input: string, lang: string): string {
+  if (!input.trim()) return lang === "zh" ? "请填写卡号" : "Card number required";
+  const d = digitsOnly(input);
+  if (!/^[0-9]+$/.test(d) || d.length < 12 || d.length > 19)
+    return lang === "zh" ? "卡号应为 12~19 位纯数字" : "Card must be 12-19 digits";
+  return "";
+}
+
+export function parseExpiry(input: string): { month: number; year: number } | null {
+  const m = (input ?? "").trim().match(/^(0[1-9]|1[0-2])\/(\d{2})$/);
+  if (!m) return null;
+  return { month: Number(m[1]), year: Number(m[2]) };
+}
+
+export function expiryError(input: string, lang: string): string {
+  if (!input.trim()) return "";
+  if (!parseExpiry(input.trim())) return lang === "zh" ? "有效期格式应为 MM/YY，如 08/27" : "Use MM/YY";
+  return "";
+}
+
+export function isValidCvv(input: string): boolean {
+  if (!input) return true;
+  return /^[0-9]{3,4}$/.test(input.trim());
+}
+
+export function cvvError(input: string, lang: string): string {
+  if (!input.trim()) return "";
+  if (!/^[0-9]{3,4}$/.test(input.trim())) return lang === "zh" ? "安全码应为 3~4 位数字" : "CVV must be 3-4 digits";
+  return "";
+}
+
+export function isValidHost(input: string): boolean {
+  const v = (input ?? "").trim();
+  if (!v) return true;
+  if (v.length > 253) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) {
+    return v.split(".").every((p) => {
+      const n = Number(p);
+      return p !== "" && Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  return HOST_RE.test(v);
+}
+
+export function hostError(input: string, lang: string): string {
+  if (!input.trim()) return "";
+  if (!isValidHost(input)) return lang === "zh" ? "主机地址格式不正确" : "Invalid host";
+  return "";
+}
+
+export function isValidPortNum(n: unknown): boolean {
+  if (n === undefined || n === null || n === "") return true;
+  const v = Number(n);
+  return Number.isInteger(v) && v >= 1 && v <= 65535;
+}
+
+export function portError(input: string, lang: string): string {
+  if (!String(input ?? "").trim()) return "";
+  if (!isValidPortNum(input.trim())) return lang === "zh" ? "端口应为 1~65535" : "Port must be 1-65535";
+  return "";
+}
+
+export function maskCardTail(last4: string): string {
+  const t = (last4 ?? "").slice(-4);
+  if (!t) return "····";
+  return "···· " + t;
+}
+
+export function isAsciiDigits4(s: string): boolean {
+  return /^[0-9]{4}$/.test(s);
+}
