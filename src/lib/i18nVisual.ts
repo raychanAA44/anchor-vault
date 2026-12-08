@@ -469,7 +469,7 @@ export const VISUAL_EN: Record<string, string> = {
   gr_pinned: "Pinned",
   gr_unpinned: "Unpinned",
   gr_rewire_exists: "These nodes already share an edge",
-  gr_rewire_done: "Rewire preview created · undoable",
+  gr_rewire_done: "Rebind preview created · undoable",
   gr_open_vault: "Located in Vault",
   gr_no_vault: "This node has no standalone record",
   gr_adv_sent: "Advisory draft sent to Assistant",

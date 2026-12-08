@@ -102,7 +102,7 @@ html[data-theme="dark"] {
   --pocket-bg:     var(--color-pocket-bg);
   --pocket-edge:   var(--color-pocket-edge);
   --pocket-stitch: var(--color-pocket-stitch);
-  --drawer-scrim: rgba(5, 5, 4, 0.55);
+  --drawer-scrim: rgba(0, 0, 0, 0.55);
   --ease-vault: cubic-bezier(0.22, 1, 0.36, 1);
   --z-drawer: 60;
   --z-modal: 80;
@@ -476,7 +476,7 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
 .lock-screen.stream-active .lock-stream-track { animation-duration: 14s; }
 .lock-stream-hex {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 2.1;
   letter-spacing: 0.18em;
   color: var(--t-4);
