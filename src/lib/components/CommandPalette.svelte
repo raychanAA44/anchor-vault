@@ -622,7 +622,7 @@
   .cp-mark { color: var(--gold); font-size: 14px; }
   .cp-input {
     flex: 1; border: none; background: transparent; color: var(--t-1);
-    font-family: var(--font-serif); font-size: 13px; outline: none;
+    font-family: var(--font-sans); font-size: 0.95rem; outline: none;
   }
   .cp-input::placeholder { color: var(--t-4); }
   .cp-kbd {

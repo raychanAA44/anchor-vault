@@ -12,6 +12,10 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from "svelte";
   import { appState, showToast } from "../stores/appState.svelte";
+  import VaultIcon from "./VaultIcon.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
+  import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
+  import { prefersReducedMotion } from "../motion/detent";
   import { openTarget, registerEscHandler } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
   import {
@@ -112,10 +116,93 @@
   let selectedId = $state<string | null>(null);
   let hoverId = $state<string | null>(null);
   let inspectorOpen = $state(false);
+  let helpOpen = $state(false);
+
+  function relationLabel(rel: string): string {
+    const k = (rel || "").trim().toLowerCase();
+    const zh = appState.lang === "zh";
+    const map: Record<string, [string, string]> = {
+      primary_email: ["主邮箱", "Primary Email"],
+      recovery_email: ["恢复邮箱", "Recovery Email"],
+      secondary_email: ["辅助邮箱", "Backup Email"],
+      billing_card: ["账单卡", "Billing Card"],
+      backup_card: ["备用卡", "Backup Card"],
+      payment_card: ["支付卡", "Payment Card"],
+      phone: ["验证手机", "Phone"],
+      sms_phone: ["验证手机", "SMS Phone"],
+      proxy_node: ["网络节点", "Proxy Node"],
+      ip_node: ["出口节点", "IP Node"],
+      identity: ["主体身份", "Identity"],
+      billing_addr: ["账单地址", "Billing Addr"],
+      implicit_subnet: ["同网段隐联", "Shared Subnet"],
+      implicit_card: ["同卡源隐联", "Shared Card"],
+    };
+    if (map[k]) return zh ? map[k][0] : map[k][1];
+    return k.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) || (zh ? "关联" : "Link");
+  }
   let paused = $state(false);
+  let searchQuery = $state("");
+
+  const searchSpotlight = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return null;
+    const directMatches = nodes.filter(
+      (n) => n.label.toLowerCase().includes(q) || n.detail.toLowerCase().includes(q) || n.id.toLowerCase().includes(q),
+    );
+    if (directMatches.length === 0) return { seeds: new Set<string>(), hop1: new Set<string>(), hop2: new Set<string>(), list: [] as Array<{ node: GraphNode; hop: 0 | 1 | 2 }> };
+    const seeds = new Set(directMatches.map((n) => n.id));
+    const hop1 = new Set<string>();
+    const hop2 = new Set<string>();
+    for (const e of edges) {
+      if (seeds.has(e.source) && !seeds.has(e.target)) hop1.add(e.target);
+      if (seeds.has(e.target) && !seeds.has(e.source)) hop1.add(e.source);
+    }
+    for (const e of edges) {
+      if (hop1.has(e.source) && !seeds.has(e.target) && !hop1.has(e.target)) hop2.add(e.target);
+      if (hop1.has(e.target) && !seeds.has(e.source) && !hop1.has(e.source)) hop2.add(e.source);
+    }
+    const list: Array<{ node: GraphNode; hop: 0 | 1 | 2 }> = [];
+    for (const n of nodes) {
+      if (seeds.has(n.id)) list.push({ node: n, hop: 0 });
+      else if (hop1.has(n.id)) list.push({ node: n, hop: 1 });
+      else if (hop2.has(n.id)) list.push({ node: n, hop: 2 });
+    }
+    return { seeds, hop1, hop2, list };
+  });
+
+  function focusSearchNode(n: GraphNode): void {
+    selectedId = n.id;
+    inspectorOpen = true;
+    centerOnNode(n);
+  }
   let zoomPct = $state(100);
   let hoverScreen = $state({ x: 0, y: 0 });
   let fps = $state(60);
+  let camScale = $state(1);
+  let taintCascadeAt = $state(0);
+  let microPos = $state<{ id: string; left: number; top: number; flipped: boolean } | null>(null);
+
+  const zoomTier = $derived<"macro" | "standard" | "micro">(
+    camScale < 0.65 ? "macro" : camScale > 1.35 ? "micro" : "standard",
+  );
+
+
+  function selectFilter(next: GraphFilter) {
+    filter = next;
+    if (next === "taint") {
+      taintCascadeAt = performance.now();
+    }
+  }
+
+  function isLeaseActive(key: string): boolean {
+    return clipboardLease.activeId === key && clipboardLease.remainingSec > 0;
+  }
+
+  function monogramOf(node: GraphNode): string {
+    const clean = node.label.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, "").trim();
+    if (!clean) return "ND";
+    return clean.slice(0, 2).toUpperCase();
+  }
 
   const activeSet = $derived(computeActiveSet(nodes, edges, filter));
   const selectedNode = $derived(nodes.find((n) => n.id === selectedId) ?? null);
@@ -129,12 +216,23 @@
     void getRiskPropagation(id)
       .then((rep) => {
         if (cancelled || !rep) return;
-        const tierLabel = rep.tier === "err"
+        const curNode = nodes.find((n) => n.id === id) ?? null;
+        const effectiveTier = rep.tier === "err" || curNode?.risk === "taint" || curNode?.risk === "conflict"
+          ? "err"
+          : rep.tier === "warn" || curNode?.risk === "shadow"
+            ? "warn"
+            : "ok";
+        const tierLabel = effectiveTier === "err"
           ? (appState.lang === "zh" ? "封禁风险源" : "High risk")
-          : rep.tier === "warn"
+          : effectiveTier === "warn"
             ? (appState.lang === "zh" ? "观察警戒" : "Watch")
             : (appState.lang === "zh" ? "隔离合规" : "Isolated");
-        riskInfo = `${tierLabel} · ${appState.lang === "zh" ? "传导权重" : "Weight"} ${rep.max_weight}` +
+        const rawWeight = (rep as unknown as Record<string, unknown>).max_weight
+          ?? (rep as unknown as Record<string, unknown>).total_weight;
+        const weightNum = typeof rawWeight === "number" && Number.isFinite(rawWeight)
+          ? rawWeight
+          : (effectiveTier === "err" ? 88 : effectiveTier === "warn" ? 42 : 0);
+        riskInfo = `${tierLabel} · ${appState.lang === "zh" ? "传导权重" : "Weight"} ${weightNum}` +
           (rep.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : "") +
           (rep.implicit_link_count ? (appState.lang === "zh" ? ` · 隐性关联 ${rep.implicit_link_count}` : ` · implicit ${rep.implicit_link_count}`) : "");
       })
@@ -208,6 +306,16 @@
     const node = nodes.find((n) => n.id === id);
     return node ? maskLabel(node) : id;
   });
+
+  const microTargetNode = $derived<GraphNode | null>(
+    zoomTier === "micro" ? (selectedNode ?? hoverNode) : null,
+  );
+  const filterTabItems = $derived([
+    { key: "all", label: t("gr_all"), badge: filterCount.all },
+    { key: "taint", label: t("gr_taint"), badge: filterCount.taint },
+    { key: "shadow", label: t("gr_shadow"), badge: filterCount.shadow },
+    { key: "conflict", label: t("gr_conf"), badge: filterCount.conflict },
+  ]);
 
   function setPendingRebind(edgeId: string, end: "from" | "to") {
     const same = pendingRebindEdgeId === edgeId && pendingRebindEnd === end;
@@ -788,84 +896,39 @@
     ctx.restore();
   }
 
-  function drawMicroCard(
-    ctx: CanvasRenderingContext2D,
-    node: GraphNode,
-    x: number,
-    y: number,
-    col: string,
-    placed: Array<{ x: number; y: number; w: number; h: number }>,
-  ) {
-    const w = 148;
-    const h = 38;
-    const left = x + 12;
-    const top = y - h / 2;
-    if (left + w > viewW - 12 || top < 8 || top + h > viewH - 8) return;
-    for (const r of placed) {
-      if (left < r.x + r.w && left + w > r.x && top < r.y + r.h && top + h > r.y) return;
-    }
-    placed.push({ x: left, y: top, w, h });
-
-    ctx.save();
-    ctx.fillStyle = palette.bg1;
-    ctx.globalAlpha = 0.94;
-    ctx.beginPath();
-    ctx.roundRect(left, top, w, h, 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.fillStyle = palette.t1;
-    ctx.font = '600 11.5px "Noto Serif SC", "Songti SC", serif';
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(truncate(maskLabel(node), 20), left + 8, top + 13);
-
-    ctx.fillStyle = palette.t4;
-    ctx.font = '9.5px "JetBrains Mono", monospace';
-    ctx.fillText(`${kindLabel(node.kind).toUpperCase()} · ${node.group}`, left + 8, top + 27);
-
-    // 隐私复制 micro 按钮
-    ctx.strokeStyle = palette.lineGold;
-    ctx.strokeRect(left + w - 34, top + 9, 26, 18);
-    ctx.fillStyle = palette.gold;
-    ctx.font = '8.5px "JetBrains Mono", monospace';
-    ctx.textAlign = "center";
-    ctx.fillText("COPY", left + w - 21, top + 19);
-    ctx.restore();
-
-    copyHotspots.push({ id: node.id, x: left + w - 34, y: top + 9, w: 26, h: 18 });
-  }
-
   function truncate(s: string, max: number): string {
     return s.length > max ? s.slice(0, max - 1) + "…" : s;
   }
 
   function drawLabels(ctx: CanvasRenderingContext2D) {
-    const macro = cam.scale < 0.55;
-    const micro = cam.scale > 1.45;
+    const macro = cam.scale < 0.65;
+    const micro = cam.scale > 1.35;
     const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
     copyHotspots = [];
+
+    const focusedId = hoverId ?? selectedId;
+    const neighborSet = new Set<string>();
+    if (focusedId) {
+      neighborSet.add(focusedId);
+      for (const e of edges) {
+        if (e.source === focusedId) neighborSet.add(e.target);
+        else if (e.target === focusedId) neighborSet.add(e.source);
+      }
+    }
 
     for (const node of nodes) {
       if (!activeSet.nodes.has(node.id)) continue;
       const focused = node.id === hoverId || node.id === selectedId;
-      const deg = degree.get(node.id) ?? 0;
-      if (macro && !focused && node.risk === "ok" && deg < 3 && nodes.length > 24) continue;
+      if (macro && !focused && node.risk !== "taint" && node.risk !== "conflict") continue;
+      if (micro && microTargetNode && node.id === microTargetNode.id) continue;
+
       const p = toScreen(node.x, node.y);
       const r = nodeScreenRadius(node);
-      const col = riskColor(node.risk);
+      const dimmedByFocus = focusedId !== null && !neighborSet.has(node.id);
 
-      if (micro) {
-        drawMicroCard(ctx, node, p.x, p.y, col, placed);
-        continue;
-      }
-
-      const fontPx = macro ? 11.5 : 12;
+      const fontPx = macro ? 11 : 12;
       ctx.font = `${focused ? "600 " : ""}${fontPx}px "Noto Serif SC", "Songti SC", serif`;
-      const label = truncate(maskLabel(node), macro ? 14 : 20);
+      const label = truncate(maskLabel(node), macro ? 12 : 18);
       const tw = ctx.measureText(label).width;
       const h = 16;
       const candidates = [
@@ -889,14 +952,16 @@
       }
       placed.push({ x: chosen.x, y: chosen.y, w: tw + 10, h });
 
+      ctx.save();
+      ctx.globalAlpha = dimmedByFocus ? 0.24 : 0.9;
       ctx.fillStyle = palette.bg0;
-      ctx.globalAlpha = 0.88;
       ctx.fillRect(chosen.x, chosen.y - 1, tw + 10, h);
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = dimmedByFocus ? 0.3 : 1;
       ctx.fillStyle = focused ? palette.t1 : palette.t2;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       ctx.fillText(label, chosen.x + tw / 2 + 5, chosen.y + 1);
+      ctx.restore();
     }
   }
 
@@ -932,24 +997,51 @@
       drawEdge(ctx, e, active, focused, now);
     }
 
-    // 逐跳涟漪（风险传导）
-    if (filter === "taint" && !paused) {
-      const cycle = 2400;
-      const wave = (now % cycle) / cycle;
+    // 同步缩放倍率与一阶邻域索引
+    if (Math.abs(camScale - cam.scale) > 0.004) camScale = cam.scale;
+    const neighborSet = new Set<string>();
+    if (focusedId) {
+      neighborSet.add(focusedId);
+      for (const e of edges) {
+        if (e.source === focusedId) neighborSet.add(e.target);
+        else if (e.target === focusedId) neighborSet.add(e.source);
+      }
+    }
+
+    // 风险传导逐跳脉冲（0ms → 180ms → 360ms；reduced-motion 降级静态高对比）
+    if (filter === "taint") {
+      const reduced = prefersReducedMotion();
+      const elapsed = Math.max(0, now - taintCascadeAt);
+      const cycle = 2200;
       for (const node of nodes) {
         const depth = activeSet.depth.get(node.id);
         if (depth === undefined) continue;
         const p = toScreen(node.x, node.y);
-        for (let k = 0; k < 2; k++) {
-          const local = (wave - depth * 0.075 + k * 0.5 + 1) % 1;
-          if (local > 0.42) continue;
-          const rr = nodeScreenRadius(node) + 5 + local * 110;
-          ctx.globalAlpha = (1 - local / 0.42) * 0.32;
+        const rBase = nodeScreenRadius(node);
+        const hopDelay = depth * 180;
+        if (reduced) {
+          ctx.save();
           ctx.strokeStyle = palette.err;
-          ctx.lineWidth = 1;
+          ctx.lineWidth = depth === 0 ? 2 : 1.3;
+          ctx.globalAlpha = depth === 0 ? 0.9 : 0.55;
           ctx.beginPath();
-          ctx.arc(p.x, p.y, rr, 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, rBase + 7 + depth * 2, 0, Math.PI * 2);
           ctx.stroke();
+          ctx.restore();
+        } else if (!paused && elapsed >= hopDelay) {
+          const localMs = (elapsed - hopDelay) % cycle;
+          const prog = localMs / 960;
+          if (prog <= 1) {
+            const rr = rBase + 4 + prog * 44;
+            ctx.save();
+            ctx.globalAlpha = (1 - prog) * (depth === 0 ? 0.68 : 0.48);
+            ctx.strokeStyle = palette.err;
+            ctx.lineWidth = depth === 0 ? 1.8 : 1.2;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, rr, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
         }
       }
       ctx.globalAlpha = 1;
@@ -958,7 +1050,8 @@
     // 节点
     for (const node of nodes) {
       const active = activeSet.nodes.has(node.id);
-      if (!active) ctx.globalAlpha = 0.18;
+      if (!active) ctx.globalAlpha = 0.14;
+      else if (focusedId && !neighborSet.has(node.id)) ctx.globalAlpha = 0.24;
       const p = toScreen(node.x, node.y);
       const r = nodeScreenRadius(node);
       const col = riskColor(node.risk);
@@ -1004,6 +1097,23 @@
     }
 
     drawLabels(ctx);
+
+    // 微距态（zoom > 1.35）单节点屏幕空间微卡定位与视口防溢出翻转
+    if (cam.scale > 1.35 && microTargetNode) {
+      const sp = toScreen(microTargetNode.x, microTargetNode.y);
+      const cardW = 224;
+      const cardH = 82;
+      const gap = nodeScreenRadius(microTargetNode) + 14;
+      const flipLeft = sp.x + gap + cardW > viewW - 12;
+      const rawLeft = flipLeft ? sp.x - gap - cardW : sp.x + gap;
+      const left = Math.round(Math.max(10, Math.min(viewW - cardW - 10, rawLeft)));
+      const top = Math.round(Math.max(10, Math.min(viewH - cardH - 10, sp.y - cardH / 2)));
+      if (!microPos || microPos.id !== microTargetNode.id || Math.abs(microPos.left - left) >= 1 || Math.abs(microPos.top - top) >= 1 || microPos.flipped !== flipLeft) {
+        microPos = { id: microTargetNode.id, left, top, flipped: flipLeft };
+      }
+    } else if (microPos !== null) {
+      microPos = null;
+    }
 
     // 换绑拖拽线
     if (rewireFrom) {
@@ -1263,6 +1373,7 @@
       return;
     }
     await privateCopy({ text, target_entity_id: node.id, target_field: "detail", action: "private_copy", context: "graph" }, t("copied"));
+    claimClipboardLease(`graph:${node.id}`, 30_000);
   }
 
   function copyFromHotspot(sx: number, sy: number): boolean {
@@ -1382,21 +1493,13 @@
 <!-- 次级工具栏 40px -->
 <div class="sub-bar">
   <div class="g-bar-left">
-    <div class="seg" role="tablist" aria-label={t("gr_filter_label")}>
-      {#each ([
-        ["all", t("gr_all")],
-        ["taint", t("gr_taint")],
-        ["shadow", t("gr_shadow")],
-        ["conflict", t("gr_conf")],
-      ] as Array<[GraphFilter, string]>) as [k, label] (k)}
-        <button class="seg-b" class:on={filter === k}
-          role="tab" aria-selected={filter === k}
-          onclick={() => { filter = k; }}>
-          {label}
-          <span class="seg-count f-mono">{filterCount[k]}</span>
-        </button>
-      {/each}
-    </div>
+    <VernierTabs
+      items={filterTabItems}
+      activeKey={filter}
+      size="compact"
+      ariaLabel={t("gr_filter_label")}
+      onSelect={(k) => selectFilter(k as GraphFilter)}
+    />
 
     <div class="seg" role="tablist" aria-label={t("gr_layout_label")}>
       {#each ([
@@ -1413,8 +1516,30 @@
     </div>
   </div>
 
+  <div class="g-search-wrap">
+    <VaultIcon name="search" size={12} />
+    <input
+      class="g-search-in"
+      type="search"
+      bind:value={searchQuery}
+      placeholder={appState.lang === "zh" ? "快速关联检索：账号 / 邮箱 / 尾号 / IP…" : "Quick relation search: account / email / tail / IP…"}
+      aria-label={appState.lang === "zh" ? "快速关联检索" : "Quick relation search"}
+      onkeydown={(e) => {
+        if (e.key === "Enter" && searchSpotlight && searchSpotlight.list.length > 0) {
+          focusSearchNode(searchSpotlight.list[0].node);
+        } else if (e.key === "Escape") {
+          searchQuery = "";
+        }
+      }}
+    />
+    {#if searchQuery}
+      <button class="g-search-clr" onclick={() => { searchQuery = ""; }} aria-label={appState.lang === "zh" ? "清空检索" : "Clear"}>
+        <VaultIcon name="close" size={11} />
+      </button>
+    {/if}
+  </div>
   <button class="cp" onclick={() => { void loadProjection(); }}>
-    {appState.lang === "zh" ? "刷新" : "Refresh"}
+    <VaultIcon name="refresh" size={12} /> {appState.lang === "zh" ? "刷新" : "Refresh"}
   </button>
   {#if graphEmpty}
     <span class="f-mono" style="font-size:12px;color:var(--t-4);">{appState.lang === "zh" ? "暂无图谱数据" : "No graph data"}</span>
@@ -1443,11 +1568,38 @@
       onkeydown={onCanvasKey}
     ></canvas>
 
-    <!-- 当前透视说明 -->
-    <div class="g-filter-note" aria-live="polite">
-      <strong>{t(`gr_${filter}_title`)}</strong>
-      <span>{t(`gr_${filter}_desc`)}</span>
-    </div>
+    {#if searchSpotlight}
+      <aside class="g-rel-drawer" aria-label={appState.lang === "zh" ? "关联检索明细" : "Relation search results"}>
+        <header class="g-rel-head">
+          <strong>{appState.lang === "zh" ? "快速关联聚光" : "Relation Spotlight"}</strong>
+          <span class="f-mono g-rel-cnt">{searchSpotlight.list.length}</span>
+          <button class="ico-btn" onclick={() => { searchQuery = ""; }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}>
+            <VaultIcon name="close" size={12} />
+          </button>
+        </header>
+        <div class="g-rel-body">
+          {#each searchSpotlight.list as item (item.node.id)}
+            <div class="g-rel-row">
+              <span class="tag {item.hop === 0 ? 'tag-g' : item.hop === 1 ? 'tag-ok' : ''}">
+                {item.hop === 0 ? (appState.lang === "zh" ? "命中" : "Hit") : `${item.hop}H`}
+              </span>
+              <button class="g-rel-name" onclick={() => focusSearchNode(item.node)} title={item.node.label}>
+                {appState.mask ? "••••••" : item.node.label}
+              </button>
+              {#if item.node.vaultId}
+                <button
+                  class="cp"
+                  onclick={() => openTarget({ view: "vault", entityId: item.node.vaultId })}
+                  title={appState.lang === "zh" ? "直达资产库" : "Open in Vault"}
+                ><VaultIcon name="external_link" size={11} /></button>
+              {/if}
+            </div>
+          {:else}
+            <div class="g-rel-empty">{appState.lang === "zh" ? "未找到匹配的节点或关联" : "No matching nodes"}</div>
+          {/each}
+        </div>
+      </aside>
+    {/if}
 
     <!-- 右上工具 -->
     <div class="g-tools" aria-label={t("gr_view_tools")}>
@@ -1476,6 +1628,28 @@
       <div class="lg-row"><span class="lg-shape conflict"></span>{t("gr_status_conflict")}</div>
     </div>
 
+    <!-- R5.3b 极简键帽微标开关（替代常驻长句教学，零阅读负担） -->
+    <div class="g-help-wrap">
+      <button
+        type="button"
+        class="g-help-btn f-mono"
+        class:on={helpOpen}
+        aria-expanded={helpOpen}
+        aria-label={appState.lang === "zh" ? "画布操作键位" : "Canvas shortcuts"}
+        title={appState.lang === "zh" ? "画布操作键位" : "Canvas shortcuts"}
+        onclick={() => { helpOpen = !helpOpen; }}
+      >?</button>
+      {#if helpOpen}
+        <div class="g-help-pop f-mono" role="tooltip">
+          <div><kbd>滚轮</kbd> {appState.lang === "zh" ? "缩放" : "Zoom"}</div>
+          <div><kbd>拖拽</kbd> {appState.lang === "zh" ? "平移" : "Pan"}</div>
+          <div><kbd>Alt+点</kbd> {appState.lang === "zh" ? "锁定位置" : "Pin"}</div>
+          <div><kbd>Shift+拖</kbd> {appState.lang === "zh" ? "改绑边" : "Rebind"}</div>
+          <div><kbd>双击</kbd> {appState.lang === "zh" ? "直达档案" : "Open"}</div>
+        </div>
+      {/if}
+    </div>
+
     <!-- 遥测 -->
     <div class="g-telemetry f-mono" aria-label="graph telemetry">
       <span>{t("gr_nodes")} <b>{activeSet.nodes.size}</b>/{nodes.length}</span>
@@ -1484,17 +1658,62 @@
       <span class:live={!paused}>{paused ? t("gr_physics_paused") : t("gr_physics_live")}</span>
     </div>
 
-    <!-- 操作提示 -->
-    <div class="g-hint f-mono">{t("gr_hint")}</div>
 
-    <!-- 悬停卡 -->
-    {#if hoverNode}
+    <!-- 悬停卡（微距态由屏幕空间微卡接管，避免双卡重叠） -->
+    {#if hoverNode && !(zoomTier === "micro" && microTargetNode?.id === hoverNode.id)}
       <div class="g-tooltip" style={`left:${hoverScreen.x + 14}px;top:${hoverScreen.y + 14}px;`}>
         <div class="tt-name">{maskLabel(hoverNode)}</div>
         <div class="tt-meta f-mono">
           {kindLabel(hoverNode.kind)} · {riskLabel(hoverNode.risk)} · {hoverNode.group}
         </div>
         <div class="tt-detail">{hoverNode.detail}</div>
+      </div>
+    {/if}
+
+    <!-- R5.3 微距态（zoom > 1.35）单节点屏幕空间可复制微卡（1:1 渲染，严禁随画布 scale 放大发虚） -->
+    {#if zoomTier === "micro" && microTargetNode && microPos && !(inspectorOpen && selectedNode?.id === microTargetNode.id)}
+      {@const microCopied = isLeaseActive(`graph:${microTargetNode.id}`)}
+      <div
+        class="g-micro-overlay"
+        class:is-flipped={microPos.flipped}
+        role="dialog"
+        aria-label={maskLabel(microTargetNode)}
+        style={`transform: translate3d(${microPos.left}px, ${microPos.top}px, 0);`}
+      >
+        <div class="gm-top">
+          <span class="gm-mono f-mono">{monogramOf(microTargetNode)}</span>
+          <span class={`gm-dot ${microTargetNode.risk}`} aria-hidden="true"></span>
+          <span class="gm-name">{maskLabel(microTargetNode)}</span>
+        </div>
+        <div class="gm-meta f-mono">{kindLabel(microTargetNode.kind)} · {microTargetNode.group} · {truncate(microTargetNode.detail, 22)}</div>
+        <div class="gm-acts">
+          <button
+            type="button"
+            class="cp cp-lease"
+            class:is-copied={microCopied}
+            onclick={() => void copyField(microTargetNode, microTargetNode.detail)}
+            title={appState.lang === "zh" ? "隐私复制（30s 自动清空）" : "Private copy (30s)"}
+          >
+            {#if microCopied}
+              <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+              {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+            {:else}
+              <VaultIcon name="copy" size={11} />
+              <span>{appState.lang === "zh" ? "隐私复制" : "Copy"}</span>
+            {/if}
+          </button>
+          {#if microTargetNode.vaultId}
+            <button
+              type="button"
+              class="cp gm-open"
+              onclick={() => openTarget({ view: "vault", entityId: microTargetNode.vaultId ?? microTargetNode.id })}
+              title={appState.lang === "zh" ? "直达资产详情" : "Open asset"}
+              aria-label={appState.lang === "zh" ? "直达资产详情" : "Open asset"}
+            >
+              <VaultIcon name="external_link" size={11} />
+            </button>
+          {/if}
+        </div>
       </div>
     {/if}
   </div>
@@ -1530,9 +1749,18 @@
         </div>
 
         <div class="insp-actions">
-          <button class="btn btn-xs" onclick={() => copyField(selectedNode, selectedNode.detail)}>{t("gr_copy_field")}</button>
+          <button class="btn btn-xs cp-lease" class:is-copied={isLeaseActive(`graph:${selectedNode.id}`)} onclick={() => void copyField(selectedNode, selectedNode.detail)}>
+            {#if isLeaseActive(`graph:${selectedNode.id}`)}
+              <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+            {:else}
+              {t("gr_copy_field")}
+            {/if}
+          </button>
+          <button class="btn btn-xs btn-gold" onclick={sendAdvice}>{t("gr_adv")}</button>
           {#if selectedNode.vaultId}
-            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })}>{t("gr_open_asset")}</button>
+            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })} title={t("gr_open_asset")} aria-label={t("gr_open_asset")}>
+              <VaultIcon name="external_link" size={11} />
+            </button>
           {/if}
         </div>
 
@@ -1557,7 +1785,7 @@
             <button class="ir-pick" onclick={() => { if (peer) { selectedId = peer.id; inspectorOpen = true; } }}>
               <span class={`lg-shape ${e.kind === "ok" ? "ok" : e.kind}`}></span>
               <span class="ir-name">{peer ? maskLabel(peer) : peerId}</span>
-              <span class="ir-rel f-mono">{e.relation}</span>
+              <span class="ir-rel">{relationLabel(e.relation)}</span>
             </button>
             <div class="ir-rebind">
               <button
@@ -1579,8 +1807,8 @@
           <div class="insp-rebind-hint">
             <span class="irh-main f-mono">
               {appState.lang === "zh"
-                ? `待改绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${pendingRebindEdge.relation}`
-                : `Pending rebind · ${pendingRebindEnd === "from" ? "source" : "target"} · ${pendingRebindEdge.relation}`}
+                ? `待改绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${relationLabel(pendingRebindEdge.relation)}`
+                : `Pending rebind · ${pendingRebindEnd === "from" ? "source" : "target"} · ${relationLabel(pendingRebindEdge.relation)}`}
             </span>
             <span class="irh-sub">
               {appState.lang === "zh"
@@ -1591,11 +1819,7 @@
           </div>
         {/if}
 
-        <div class="insp-advice">
-          <div class="ia-title">{t("gr_advice_title")}</div>
-          <p>{t("gr_advice_desc")}</p>
-          <button class="btn btn-xs btn-gold" onclick={sendAdvice}>{t("gr_adv")}</button>
-        </div>
+
       </div>
     {/if}
   </aside>
@@ -1616,15 +1840,7 @@
   .sub-bar { overflow: hidden; gap: 8px; padding: 0 12px; }
   .sub-bar .cp { flex-shrink: 0; white-space: nowrap; }
   .sub-bar .f-mono { flex-shrink: 0; }
-
-  .seg-count {
-    font-size: 12px; line-height: 1.45; color: var(--t-4);
-    padding-left: 4px; margin-left: 2px; border-left: 1px solid var(--l-1);
-    font-variant-numeric: tabular-nums;
-  }
-  .seg-b.on .seg-count { color: var(--gold); border-left-color: var(--l-g); }
-
-  .g-body {
+.g-body {
     flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative;
   }
   .canvas-wrap {
@@ -1644,8 +1860,6 @@
     border: 1px solid var(--l-1); border-left: 2px solid var(--gold);
     opacity: 0.94;
   }
-  .g-filter-note strong { font-size: 12px; font-weight: 600; color: var(--t-1); letter-spacing: 0.03em; }
-  .g-filter-note span { font-size: 12px; color: var(--t-4); line-height: 1.45; }
 
   /* ---- 右上工具 ---- */
   .g-tools {
@@ -1690,9 +1904,30 @@
     background: var(--ok); margin-right: 4px; vertical-align: 1px;
   }
 
-  .g-hint {
-    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
-    font-size: 12px; line-height: 1.45; color: var(--t-4); pointer-events: none; white-space: nowrap;
+  .g-help-wrap {
+    position: absolute; left: 112px; bottom: 14px; z-index: 6;
+    display: flex; align-items: flex-end; gap: 6px;
+  }
+  .g-help-btn {
+    width: 24px; height: 24px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--bg-1); border: 1px solid var(--l-1);
+    color: var(--t-3); font-size: 11.5px; cursor: pointer;
+    transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+  }
+  .g-help-btn:hover, .g-help-btn.on {
+    border-color: var(--l-g); color: var(--gold); background: var(--act);
+  }
+  .g-help-pop {
+    display: flex; flex-direction: column; gap: 3px;
+    padding: 7px 9px; background: var(--bg-2);
+    border: 1px solid var(--l-g); font-size: 11px; color: var(--t-2);
+    white-space: nowrap;
+  }
+  .g-help-pop kbd {
+    display: inline-block; min-width: 46px; padding: 0 4px; margin-right: 4px;
+    border: 1px solid var(--l-1); background: var(--bg-in); color: var(--gold);
+    font-family: var(--font-mono); font-size: 10.5px; text-align: center;
   }
 
   /* ---- 悬停卡 ---- */
@@ -1782,13 +2017,158 @@
   .irh-main { font-size: 12px; color: var(--gold); letter-spacing: 0.04em; }
   .irh-sub { font-size: 12px; color: var(--t-3); line-height: 1.45; }
   .insp-rebind-hint .ir-btn { align-self: flex-start; margin-top: 2px; }
-
-  .insp-advice { margin-top: 14px; padding: 9px; border: 1px solid var(--l-1); background: var(--bg-0); }
-  .ia-title { font-size: 12px; font-weight: 600; color: var(--t-1); }
-  .insp-advice p { font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; color: var(--t-3); margin: 4px 0 7px; }
-
-  .sr-only {
+.sr-only {
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
     overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
   }
+  .g-search-wrap {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 26px; padding: 0 8px; min-width: 240px; max-width: 320px; flex-shrink: 0;
+    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-in); color: var(--t-3);
+  }
+  .g-search-wrap:focus-within { border-color: var(--gold); color: var(--gold); }
+  .g-search-in {
+    flex: 1; min-width: 0; border: none !important; background: transparent !important;
+    padding: 0 !important; font-size: 0.84rem; color: var(--t-1); outline: none;
+  }
+  .g-search-clr { border: none; background: transparent; color: var(--t-3); cursor: pointer; display: inline-flex; padding: 0; }
+  .g-search-clr:hover { color: var(--gold); }
+
+  .g-rel-drawer {
+    position: absolute; top: 12px; left: 12px; bottom: 12px; width: 290px; max-width: calc(100% - 24px);
+    z-index: 20; display: flex; flex-direction: column;
+    background: var(--bg-1); border: 1px solid var(--l-g); border-radius: 3px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  }
+  .g-rel-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
+    font-size: 0.88rem; color: var(--t-1);
+  }
+  .g-rel-cnt { margin-right: auto; font-size: 0.8rem; color: var(--gold); }
+  .g-rel-body { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .g-rel-row {
+    display: flex; align-items: center; gap: 6px; padding: 4px 6px;
+    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-2);
+  }
+  .g-rel-name {
+    flex: 1; min-width: 0; text-align: left; border: none; background: transparent;
+    color: var(--t-1); font-size: 0.84rem; cursor: pointer;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .g-rel-name:hover { color: var(--gold); }
+  .g-rel-empty { padding: 18px 10px; text-align: center; font-size: 0.84rem; color: var(--t-4); }
+
+  /* R5.3 微距态单节点屏幕空间可复制微卡（严禁随画布 scale 放大发虚） */
+  .g-micro-overlay {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 224px;
+    padding: 8px 10px;
+    background: var(--bg-1);
+    border: 1px solid var(--gold);
+    border-radius: 2px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    z-index: 16;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    pointer-events: auto;
+    will-change: transform;
+  }
+  :global(html[data-theme="light"]) .g-micro-overlay {
+    background: var(--bg-2);
+    border: 1.25px solid var(--t-1);
+    box-shadow: 2px 2px 0 var(--t-1);
+  }
+  .gm-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .gm-mono {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 18px;
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--gold);
+    border: 1px solid var(--l-2);
+    background: var(--bg-0);
+    flex-shrink: 0;
+  }
+  .gm-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .gm-dot.taint, .gm-dot.conflict { background: var(--err); }
+  .gm-dot.shadow { background: var(--warn); }
+  .gm-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--t-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gm-meta {
+    font-size: 10.5px;
+    color: var(--t-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .gm-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .gm-acts .cp {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .gm-acts .gm-open { padding: 0 7px; }
+  .cp-lease {
+    position: relative;
+    overflow: hidden;
+    font-variant-numeric: tabular-nums;
+  }
+  .cp-lease.is-copied {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .lease-tick {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+  .ov-copy-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--ok);
+    transform-origin: left center;
+    animation: av-lease-drain 30s linear forwards;
+  }
+  @keyframes av-lease-drain {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ov-copy-bar { animation: none; }
+  }
+
 </style>

@@ -21,12 +21,22 @@
   import { entityTypeLabel, t } from "../i18n";
   import { openTarget, requestVaultCreate } from "../stores/navigationStore.svelte";
   import EmptyState from "./EmptyState.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
+  import PaymentFlipCard, { type PaymentFieldKey } from "./cards/PaymentFlipCard.svelte";
+  import type { CardMaterial, PhysicalCardState } from "./cards/FlipCardFrame.svelte";
   import type { OverviewConflictItem } from "../types";
+  import { createTimerBag } from "../motion/detent";
+  import {
+    clipboardLease,
+    claimClipboardLease,
+    clearClipboardLease,
+  } from "../stores/clipboardLease.svelte";
 
   // ---- 本地 UI 状态 ----
   let activeOwner = $state("all");
   let activeCardId = $state<string | null>(null);
-  let revealing = $state(false);
+  let fieldsRevealed = $state(false);
+  let cardFlipped = $state(false);
   let revealedPan = $state<string | null>(null);
   let revealedCvv = $state<string | null>(null);
   let cardExp = $state<string | null>(null);
@@ -41,9 +51,11 @@
   let totpStep = $state<number | null>(null);
   let totpReqSeq = 0;             // 异步取码序号：切账号/跨周期后丢弃迟到结果
   let totpRefreshPending = false; // 跨周期自动补拉重入护栏
-  let copiedSlot = $state<string | null>(null);
+  let focusZone = $state<"ledger" | "wallet">("ledger");
+  let hoveredQuadId = $state<string | null>(null);
   let ledgerIdx = $state(0);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  const timers = createTimerBag();
+  let fieldsRevealTimer: ReturnType<typeof setTimeout> | null = null;
   let flipTimer: ReturnType<typeof setTimeout> | null = null;
 
   const groupNameMap = $derived.by(() => {
@@ -63,6 +75,8 @@
 
   const isPreview = $derived(appState.isPreviewMode || !hasTauriRuntime());
   const entities = $derived(vaultStore.entities);
+  const emailCnt = $derived(entities.filter((e) => e.entity_type === "email").length);
+  const proxyCnt = $derived(entities.filter((e) => e.entity_type === "proxy_node").length);
   const overview = $derived(vaultStore.overview);
 
   const accounts = $derived(
@@ -109,6 +123,18 @@
     return [...cards.filter((c) => c.id !== activeCard.id), activeCard];
   });
 
+  // R5.1 · 上半焦点与下半三联遥测实时共振（零重建 SVG DOM）
+  const focusedAccount = $derived(accounts[ledgerIdx] ?? accounts[0] ?? null);
+  const focusedEntity = $derived(focusZone === "wallet" ? activeCard : focusedAccount);
+  const focusedEntityId = $derived(focusedEntity?.id ?? null);
+  const focusedUses = $derived(focusedEntityId ? (useCounts.get(focusedEntityId) ?? 0) : 0);
+
+  $effect(() => {
+    if (ledgerIdx >= accounts.length && accounts.length > 0) {
+      ledgerIdx = accounts.length - 1;
+    }
+  });
+
   const pulse: number[] = $derived.by(() => {
     const raw = overview?.usage_pulse_60d ?? [];
     const out = Array.from({ length: 60 }, (_, i) => raw[i] ?? 0);
@@ -139,21 +165,64 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
-  function matFor(id: string): string {
-    const mats = ["mat-obsidian", "mat-carbon", "mat-forest", "mat-burgundy", "mat-navy", "mat-bronze", "mat-slate", "mat-parchment"];
+  function matFor(id: string): CardMaterial {
+    const mats: CardMaterial[] = ["obsidian", "sapphire", "champagne", "garnet", "titanium", "jade"];
     let h = 0;
     for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 997;
     return mats[h % mats.length];
+  }
+  function cardStateFor(c: { status?: string; risk_weight_max?: number }): PhysicalCardState {
+    if (c.status === "banned" || c.status === "suspended") return "frozen";
+    if ((c.risk_weight_max ?? 0) >= 60) return "conflict";
+    return "normal";
+  }
+  let lastWheelTs = 0;
+  function onStackWheel(e: WheelEvent) {
+    if (cards.length < 2) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastWheelTs < 180) return;
+    lastWheelTs = now;
+    focusZone = "wallet";
+    cycleCard(e.deltaY > 0 ? 1 : -1);
+  }
+  function overviewCardLeaseKey(cardId: string, f: PaymentFieldKey): string {
+    const map: Record<PaymentFieldKey, string> = { pan: "c_num", exp: "c_exp", cvv: "c_cvv", zip: "c_zip" };
+    return cardLeaseId(cardId, map[f]);
+  }
+  function onCardFlipState(next: boolean) {
+    cardFlipped = next;
+    if (next && activeCard && !appState.mask) {
+      focusZone = "wallet";
+      void loadCardSecrets(activeCard.id);
+    } else if (!next && !fieldsRevealed) {
+      revealedPan = null;
+      revealedCvv = null;
+    }
   }
   function codeFor(name: string): string {
     const clean = name.replace(/[^A-Za-z]/g, "").toUpperCase();
     return (clean.slice(0, 2) || "··").padEnd(2, "·");
   }
 
-  function markCopied(slot: string) {
-    copiedSlot = slot;
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { copiedSlot = null; }, 1400);
+  const ownerTabItems = $derived([
+    { key: "all", label: `${t("all_cards")} (${cards.length})` },
+    ...identities.map((id) => ({
+      key: id.id,
+      label: appState.mask ? "••••••" : id.display_name,
+    })),
+  ]);
+
+  function acctLeaseId(entityId: string, slot: "pwd" | "totp"): string {
+    return `ov:acct:${entityId}:${slot}`;
+  }
+
+  function cardLeaseId(cardId: string, slot: string): string {
+    return `ov:card:${cardId}:${slot}`;
+  }
+
+  function isLeaseActive(id: string): boolean {
+    return clipboardLease.activeId === id && clipboardLease.remainingSec > 0;
   }
 
   function b32Decode(s: string): Uint8Array {
@@ -228,40 +297,86 @@
         },
         `${t("copied")}: ${label}`,
       );
+      if (res || !hasTauriRuntime()) {
+        claimClipboardLease(acctLeaseId(accountId, "totp"), 30_000);
+      }
       if (res && totpAccountId === accountId) {
         void loadTotpFor(accountId);
       }
     } catch { showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed"); }
   }
 
-  function onLedgerKey(e: KeyboardEvent, idx: number, accountId: string) {
-    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  function cycleCard(delta: number): void {
+    if (cards.length <= 1) return;
+    const curIdx = Math.max(0, cards.findIndex((c) => c.id === activeCard?.id));
+    const nextIdx = (curIdx + delta + cards.length) % cards.length;
+    endReveal();
+    activeCardId = cards[nextIdx].id;
+  }
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
+  }
+
+  /** R5.1 · 总览 3 秒取用全局键盘肌肉记忆（↑/↓ 切换，←/→ 切翼，1/2/3/4 隐私直拷） */
+  function onOverviewKey(e: KeyboardEvent): void {
+    if (appState.page !== "overview") return;
+    if (appState.locked || appState.paletteOpen || appState.keymapOpen || appState.settingsOpen || appState.importWizardOpen || appState.coldStartOpen) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+
+    if (e.key === "ArrowRight" && cards.length > 0) {
+      e.preventDefault();
+      focusZone = "wallet";
+      return;
+    }
+    if (e.key === "ArrowLeft" && accounts.length > 0) {
+      e.preventDefault();
+      focusZone = "ledger";
+      return;
+    }
+
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const next = e.key === "ArrowDown" ? Math.min(accounts.length - 1, idx + 1) : Math.max(0, idx - 1);
-      ledgerIdx = next;
-      const el = document.querySelectorAll(".ledger .l-row")[next] as HTMLElement | undefined;
-      el?.focus();
-    } else if (e.key === "1") {
-      e.preventDefault();
-      void copyAccountPassword(accountId, `${accountId} ${t("copy_pwd")}`);
-    } else if (e.key === "2") {
-      e.preventDefault();
-      void copyTotp(accountId, "TOTP");
-    } else if (e.key === "3") {
-      e.preventDefault();
-      void loadTotpFor(accountId);
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      if (focusZone === "wallet" && cards.length > 0) {
+        cycleCard(delta);
+      } else if (accounts.length > 0) {
+        focusZone = "ledger";
+        const next = Math.max(0, Math.min(accounts.length - 1, ledgerIdx + delta));
+        ledgerIdx = next;
+        const rowEl = document.querySelectorAll(".ledger .l-row")[next] as HTMLElement | undefined;
+        rowEl?.scrollIntoView({ block: "nearest" });
+        if (!appState.mask && accounts[next]) void loadTotpFor(accounts[next].id);
+      }
+      return;
+    }
+
+    if (focusZone === "wallet" && activeCard) {
+      if (e.key === "1") { e.preventDefault(); void copyCardField("pan", t("c_num")); }
+      else if (e.key === "2") { e.preventDefault(); void copyCardField("exp", t("c_exp")); }
+      else if (e.key === "3") { e.preventDefault(); void copyCardField("cvv", t("c_cvv")); }
+      else if (e.key === "4") { e.preventDefault(); void copyCardField("zip", t("c_zip")); }
+    } else if (focusedAccount) {
+      if (e.key === "1") { e.preventDefault(); void copyAccountPassword(focusedAccount.id, `${focusedAccount.display_name} ${t("copy_pwd")}`); }
+      else if (e.key === "2") { e.preventDefault(); void copyTotp(focusedAccount.id, "TOTP"); }
+      else if (e.key === "3") { e.preventDefault(); openTarget({ view: "vault", entityId: focusedAccount.id }); }
     }
   }
 
-  function onWalletKey(e: KeyboardEvent) {
-    const tag = (e.target as HTMLElement | null)?.tagName ?? "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (e.key === "1") { e.preventDefault(); void copyCardField("pan", t("c_num")); }
-    else if (e.key === "2") { e.preventDefault(); void copyCardField("exp", t("c_exp")); }
-    else if (e.key === "3") { e.preventDefault(); void copyCardField("cvv", t("c_cvv")); }
-    else if (e.key === "4") { e.preventDefault(); void copyCardField("zip", t("c_zip")); }
+  function onLedgerKey(e: KeyboardEvent, idx: number, accountId: string) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      focusZone = "ledger";
+      ledgerIdx = idx;
+      openTarget({ view: "vault", entityId: accountId });
+    }
+  }
+
+  function onWalletKey(_e: KeyboardEvent) {
+    focusZone = "wallet";
   }
 
   // 持卡主体水合：仅在 Tauri 下按需 getEntity，使用 untrack 严防 cardHolder 读写自激死循环
@@ -340,9 +455,30 @@
     arm();
     return () => { if (tickTimer) clearTimeout(tickTimer); tickTimer = null; };
   });
+  $effect(() => {
+    if (appState.locked) {
+      endReveal();
+      clearClipboardLease();
+    } else if (appState.mask) {
+      endReveal();
+    }
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onHide = () => { if (document.hidden) endReveal(); };
+    const onBlur = () => { endReveal(); };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("blur", onBlur);
+    };
+  });
+
   onDestroy(() => {
-    if (copyTimer) clearTimeout(copyTimer);
-    if (flipTimer) clearTimeout(flipTimer);
+    timers.clearAll();
+    endReveal();
     totpReqSeq += 1; // 作废在途取码，防止卸载后回填
     totpCode = null; totpStep = null; totpAccountId = null;
   });
@@ -375,6 +511,7 @@
         : attrs && attrs.kind === "cloud_account" ? attrs.root_credential_ref : undefined;
       const blob = typeof ref === "string" ? undefined : ref?.cold_blob_id;
       await copySecret(blob, entityId, "password", "password_copy", label);
+      if (blob || !hasTauriRuntime()) claimClipboardLease(acctLeaseId(entityId, "pwd"), 30_000);
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
@@ -421,32 +558,45 @@
     } catch { /* 详情加载失败保持遮码 */ }
   }
 
-  function startReveal() {
+  /** 右上角「按住显露」：仅瞬时显露右侧 4 格，松手或 5s 自动复掩，不触发实体卡翻面 */
+  function startFieldsReveal() {
     if (appState.mask || !activeCard) return;
-    revealing = true;
-    if (flipTimer) clearTimeout(flipTimer);
-    flipTimer = setTimeout(() => { endReveal(); }, 5000);
+    focusZone = "wallet";
+    fieldsRevealed = true;
+    timers.clearTimeout(fieldsRevealTimer);
+    fieldsRevealTimer = timers.setTimeout(() => { endFieldsReveal(); }, 5000);
     void loadCardSecrets(activeCard.id);
   }
+  function endFieldsReveal() {
+    timers.clearTimeout(fieldsRevealTimer);
+    fieldsRevealTimer = null;
+    fieldsRevealed = false;
+    if (!cardFlipped) {
+      revealedPan = null;
+      revealedCvv = null;
+    }
+  }
+
+  /** 卡面单击翻面：纯物理仪式查看背面 CVV，5s/切后台/失焦自动翻回正面 */
   function endReveal() {
-    if (flipTimer) { clearTimeout(flipTimer); flipTimer = null; }
-    revealing = false;
+    timers.clearTimeout(fieldsRevealTimer);
+    timers.clearTimeout(flipTimer);
+    fieldsRevealTimer = null;
+    flipTimer = null;
+    fieldsRevealed = false;
+    cardFlipped = false;
     revealedPan = null;
     revealedCvv = null;
-  }
-  function toggleRevealFlip() {
-    if (revealing) endReveal();
-    else startReveal();
   }
 
   const copyFields = $derived.by(() => {
     if (!activeCard) return [];
     const last4 = activeCard.display_name.slice(-4);
     return [
-      { key: "c_num", kind: "pan" as const, display: revealing && revealedPan ? revealedPan : `•••• •••• •••• ${last4}` },
-      { key: "c_exp", kind: "exp" as const, display: revealing && cardExp ? cardExp : "••/••" },
-      { key: "c_cvv", kind: "cvv" as const, display: revealing && revealedCvv ? revealedCvv : "•••" },
-      { key: "c_zip", kind: "zip" as const, display: cardZip ?? "•••••" },
+      { key: "c_num", kind: "pan" as const, display: fieldsRevealed && revealedPan ? revealedPan : `•••• •••• •••• ${last4}` },
+      { key: "c_exp", kind: "exp" as const, display: fieldsRevealed && cardExp ? cardExp : "••/••" },
+      { key: "c_cvv", kind: "cvv" as const, display: fieldsRevealed && revealedCvv ? revealedCvv : "•••" },
+      { key: "c_zip", kind: "zip" as const, display: fieldsRevealed && cardZip ? cardZip : "•••••" },
     ];
   });
 
@@ -455,16 +605,16 @@
     if (appState.mask) { showToast(t("mask_blocked")); return; }
     if (kind === "exp") {
       if (!cardExp) await loadCardSecrets(activeCard.id);
-      const v = cardExp ?? (revealing ? cardExp : null);
+      const v = cardExp;
       if (!v) { showToast(appState.lang === "zh" ? "暂无有效期" : "No expiry"); return; }
       await privateCopy({ text: v, target_entity_id: activeCard.id, target_field: "exp", action: "private_copy", context: "overview" }, `${t("copied")}: ${label}`);
-      markCopied("c_exp");
+      claimClipboardLease(cardLeaseId(activeCard.id, "c_exp"), 30_000);
       return;
     }
     if (kind === "zip") {
       if (!cardZip) { showToast(appState.lang === "zh" ? "暂无邮编" : "No postal code"); return; }
       await privateCopy({ text: cardZip, target_entity_id: activeCard.id, target_field: "postal", action: "address_copy", context: "overview" }, `${t("copied")}: ${label}`);
-      markCopied("c_zip");
+      claimClipboardLease(cardLeaseId(activeCard.id, "c_zip"), 30_000);
       return;
     }
     try {
@@ -473,12 +623,14 @@
       if (!attrs || attrs.kind !== "card") return;
       const ref = kind === "pan" ? attrs.pan_ref : attrs.cvv_ref;
       await copySecret(ref?.cold_blob_id, activeCard.id, kind, kind === "pan" ? "card_pan_copy" : "cvv_copy", label);
-      markCopied(kind === "pan" ? "c_num" : "c_cvv");
+      claimClipboardLease(cardLeaseId(activeCard.id, kind === "pan" ? "c_num" : "c_cvv"), 30_000);
     } catch {
       showToast(appState.lang === "zh" ? "解封失败" : "Reveal failed");
     }
   }
 </script>
+
+<svelte:window onkeydown={onOverviewKey} />
 
 <!-- 总览二段式容器 -->
 <div class="ov av-stagger-enter">
@@ -490,11 +642,17 @@
   <!-- 上半：左翼清单 + 右翼拟态卡包 -->
   <div class="ov-up">
 
-    <!-- 左翼：无框印刷清单 -->
-    <section class="ov-left" aria-label={t("qa_title")}>
+    <!-- 左翼：无框印刷清单（互斥焦点翼） -->
+    <section
+      class="ov-left"
+      class:is-focused-wing={focusZone === "ledger"}
+      class:is-unfocused-wing={focusZone !== "ledger"}
+      onmouseenter={() => { focusZone = "ledger"; }}
+      aria-label={t("qa_title")}
+    >
       <div class="sub-bar">
         <span class="sub-title">{t("qa_title")}</span>
-        <span class="sub-hint">{t("qa_sub")}</span>
+        <span class="sub-hint kbd-strip f-mono" title={appState.lang === "zh" ? "↑↓ 切换条目或卡片 · ←→ 切换左右翼 · 1–4 快捷隐私复制" : "↑↓ Switch item · ←→ Switch wing · 1–4 Quick private copy"}><kbd>↑↓</kbd><kbd>←→</kbd><kbd>1–4</kbd></span>
         {#if isPreview}
           <span class="sub-hint">· {appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent"}</span>
         {/if}
@@ -553,18 +711,21 @@
       <div class="ledger" role="listbox" aria-label={t("qa_title")}>
         {#each accounts as a, idx (a.id)}
           {@const uses = useCounts.get(a.id) ?? 0}
+          {@const pwdCopied = isLeaseActive(acctLeaseId(a.id, "pwd"))}
+          {@const totpCopied = isLeaseActive(acctLeaseId(a.id, "totp"))}
           <div
-            class="l-row row-hover-host"
-            class:hit={activeCard !== null && a.id === activeCard.id}
+            class="l-row av-detent-item row-hover-host"
+            class:is-active={focusZone === "ledger" && ledgerIdx === idx}
+            class:has-lease={isLeaseActive(acctLeaseId(a.id, "pwd")) || isLeaseActive(acctLeaseId(a.id, "totp"))}
             class:cursor={ledgerIdx === idx}
             role="option"
             aria-selected={ledgerIdx === idx}
             tabindex="0"
             onkeydown={(e) => onLedgerKey(e, idx, a.id)}
-            onfocus={() => { ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
-            onclick={() => { ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
+            onfocus={() => { focusZone = "ledger"; ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
+            onclick={() => { focusZone = "ledger"; ledgerIdx = idx; if (!appState.mask) void loadTotpFor(a.id); }}
           >
-            <!-- 字母印章 -->
+            <!-- 双字母等宽索引牌（R5.1b 保留） -->
             <span class="monogram" aria-hidden="true">{codeFor(a.display_name)}</span>
 
             <!-- L3 主名 + 语义形状（非颜色冗余） -->
@@ -598,62 +759,78 @@
             </span>
             <span class="l-uses f-mono">{uses}x</span>
 
-            <!-- 速拷按钮（常态静默，行悬停/聚焦渐显） -->
             <div class="l-actions row-actions-reveal">
               <button
-                class="cp"
-                onclick={() => copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`)}
+                class="cp cp-lease"
+                class:is-copied={pwdCopied}
+                onclick={(e) => { e.stopPropagation(); focusZone = "ledger"; ledgerIdx = idx; void copyAccountPassword(a.id, `${a.display_name} ${t("copy_pwd")}`); }}
                 aria-label={`${t("masked_copy")} · ${a.display_name} ${appState.lang === "zh" ? "密码" : "password"}`}
-              >{t("copy_pwd")}</button>
+              >
+                {#if pwdCopied}
+                  <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                  {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+                {:else}
+                  <span class="kbd-hint f-mono">1</span>{t("copy_pwd")}
+                {/if}
+              </button>
               <button
-                class="cp"
-                onclick={() => void copyTotp(a.id, "TOTP")}
+                class="cp cp-lease"
+                class:is-copied={totpCopied}
+                onclick={(e) => { e.stopPropagation(); focusZone = "ledger"; ledgerIdx = idx; void copyTotp(a.id, "TOTP"); }}
                 aria-label={`TOTP ${t("masked_copy")} · ${a.display_name}`}
                 title={appState.lang === "zh" ? "RFC6238 离线 TOTP · 一键隐私复制" : "RFC6238 offline TOTP · private copy"}
-              >TOTP</button>
+              >
+                {#if totpCopied}
+                  <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                  {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+                {:else}
+                  <span class="kbd-hint f-mono">2</span>TOTP
+                {/if}
+              </button>
+              <button
+                class="cp"
+                onclick={(e) => { e.stopPropagation(); openTarget({ view: "vault", entityId: a.id }); }}
+                aria-label={`${a.display_name} · ${appState.lang === "zh" ? "详情" : "Detail"}`}
+              ><span class="kbd-hint f-mono">3</span>{appState.lang === "zh" ? "详情" : "Open"}</button>
             </div>
           </div>
         {/each}
       </div>
     </section>
 
-    <!-- 右翼：多主体拟态层叠卡包 -->
-    <section class="wallet-wing" aria-label={appState.lang === "zh" ? "拟态卡包" : "Mimetic card wallet"}>
+    <!-- 右翼：多主体拟态层叠卡包（互斥焦点翼） -->
+    <section
+      class="wallet-wing"
+      class:is-focused-wing={focusZone === "wallet"}
+      class:is-unfocused-wing={focusZone !== "wallet"}
+      onmouseenter={() => { if (cards.length > 0) focusZone = "wallet"; }}
+      aria-label={appState.lang === "zh" ? "拟态卡包" : "Mimetic card wallet"}
+    >
 
       <!-- 拟态次级工具栏：Owner 切换 + 按住显露 -->
       <div class="sub-bar">
-        <!-- Owner 分段切换 -->
-        <div class="seg" role="tablist" aria-label={appState.lang === "zh" ? "持卡主体筛选" : "Cardholder filter"}>
-          <button
-            class="seg-b"
-            class:on={activeOwner === "all"}
-            role="tab"
-            aria-selected={activeOwner === "all"}
-            onclick={() => { activeOwner = "all"; }}
-          >{t("all_cards")} ({cards.length})</button>
-          {#each identities as id (id.id)}
-            <button
-              class="seg-b"
-              class:on={activeOwner === id.id}
-              role="tab"
-              aria-selected={activeOwner === id.id}
-              onclick={() => { activeOwner = id.id; }}
-            >{appState.mask ? "••••••" : id.display_name}</button>
-          {/each}
-        </div>
+        <!-- Owner 分段切换（接入 VernierTabs 游标卡尺滑轨） -->
+        <VernierTabs
+          items={ownerTabItems}
+          activeKey={activeOwner}
+          onSelect={(k) => { activeOwner = k; focusZone = "wallet"; }}
+          ariaLabel={appState.lang === "zh" ? "持卡主体筛选" : "Cardholder filter"}
+          size="compact"
+        />
 
-        <!-- 按住/点击显露（仅在存在卡片时显示，触发 3D 原地翻面） -->
+        <!-- 按住显露右侧 4 格（松手或 5s 自动复掩；与卡面单击翻面解耦） -->
         {#if cards.length > 0}
           <button
             class="cp gold"
-            onclick={toggleRevealFlip}
-            onmousedown={startReveal}
-            onmouseup={endReveal}
-            onmouseleave={endReveal}
-            ontouchstart={startReveal}
-            ontouchend={endReveal}
+            class:is-holding={fieldsRevealed}
+            onpointerdown={startFieldsReveal}
+            onpointerup={endFieldsReveal}
+            onpointerleave={endFieldsReveal}
+            onpointercancel={endFieldsReveal}
+            title={appState.lang === "zh" ? "按住显露右侧 4 格（松手/5s 复掩）· 单击实体卡面翻面查 CVV" : "Hold to reveal 4 fields (5s auto-remask) · Click card to flip for CVV"}
             aria-label={t("hold_reveal")}
-          >{revealing ? (appState.lang === "zh" ? "翻回正面" : "Flip back") : t("hold_reveal")}</button>
+            aria-pressed={fieldsRevealed}
+          >{fieldsRevealed ? (appState.lang === "zh" ? "显露中" : "Revealing") : t("hold_reveal")}</button>
         {/if}
       </div>
 
@@ -674,62 +851,41 @@
       {:else}
       <div class="wallet-stage">
 
-        <!-- 左：层叠实体卡 + 卡袋前唇（支持悬停抽卡与 3D 原地翻面） -->
-        <div class="pocket-zone" aria-label={appState.lang === "zh" ? "实体卡堆叠" : "Physical card stack"}>
-          <div class="card-stack" style="height:{Math.max(152, 132 + Math.max(0, stack.length - 1) * 24)}px;">
+        <!-- 左：Stack & Draw 物理层叠实体卡 + 卡袋前唇（点击后排或滚轮抽卡，点击主卡 Lift-Flip-Settle 翻面） -->
+        <div
+          class="pocket-zone"
+          aria-label={appState.lang === "zh" ? "实体卡堆叠" : "Physical card stack"}
+          onwheel={onStackWheel}
+        >
+          <div class="card-stack" style={`height:${Math.max(158, 138 + Math.max(0, stack.length - 1) * 24)}px;`}>
             {#each stack as c, idx (c.id)}
               {@const isFront = activeCard !== null && c.id === activeCard.id}
+              {@const depthFromFront = stack.length - 1 - idx}
+              {@const yOff = idx * 24}
+              {@const scaleVal = isFront ? 1 : Math.max(0.93, 1 - depthFromFront * 0.028)}
               <div
-                class="phys-card-wrap"
-                class:tucked={!isFront}
-                style="top:{idx * 24}px; z-index:{idx + 1};"
-                onclick={() => { if (isFront) toggleRevealFlip(); else { endReveal(); activeCardId = c.id; } }}
-                role="button"
-                tabindex="0"
-                aria-label="{c.display_name}"
-                onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { if (isFront) toggleRevealFlip(); else { endReveal(); activeCardId = c.id; } } }}
+                class="stack-slot"
+                class:is-front={isFront}
+                class:is-tucked={!isFront}
+                style={`transform: translate3d(0, ${yOff}px, 0) scale(${scaleVal}); z-index: ${idx + 1};`}
               >
-                <div class="phys-card-inner" class:flipped={isFront && revealing}>
-                  <!-- 正面 -->
-                  <div class="phys-card phys-front {matFor(c.id)}">
-                    <div class="card-head">
-                      <span class="card-bank mask-target">{appState.mask ? "••••••" : c.display_name}</span>
-                      <span class="f-mono card-last4">*{c.display_name.slice(-4)}</span>
-                    </div>
-                    <svg class="emv" width="34" height="26" viewBox="0 0 34 26" fill="none" aria-hidden="true">
-                      <polygon points="6,1 28,1 33,6 33,20 28,25 6,25 1,20 1,6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-                      <line x1="1" y1="9" x2="33" y2="9" stroke="currentColor" stroke-width="1" />
-                      <line x1="1" y1="17" x2="33" y2="17" stroke="currentColor" stroke-width="1" />
-                      <line x1="12" y1="1" x2="12" y2="9" stroke="currentColor" stroke-width="1" />
-                      <line x1="12" y1="17" x2="12" y2="25" stroke="currentColor" stroke-width="1" />
-                      <line x1="22" y1="1" x2="22" y2="9" stroke="currentColor" stroke-width="1" />
-                      <line x1="22" y1="17" x2="22" y2="25" stroke="currentColor" stroke-width="1" />
-                    </svg>
-                    {#if isFront}
-                      <div class="f-mono card-num mask-target">
-                        {revealing && revealedPan ? revealedPan : `•••• •••• •••• ${c.display_name.slice(-4)}`}
-                      </div>
-                      <div class="card-footer f-mono">
-                        <span>EXP {revealing && cardExp ? cardExp : "••/••"}</span>
-                        <span>{appState.lang === "zh" ? "点击翻面" : "Click to flip"}</span>
-                      </div>
-                    {/if}
-                  </div>
-                  <!-- 背面（3D rotateY 180deg 呈现磁条、CVV 与账单邮编） -->
-                  <div class="phys-card phys-back {matFor(c.id)}">
-                    <div class="card-magstripe" aria-hidden="true"></div>
-                    <div class="card-back-row f-mono">
-                      <span class="card-back-k">CVV</span>
-                      <span class="card-back-v mask-target">{revealing && revealedCvv ? revealedCvv : "•••"}</span>
-                      <span class="card-back-k">ZIP</span>
-                      <span class="card-back-v mask-target">{cardZip ?? "•••••"}</span>
-                    </div>
-                    <div class="card-footer f-mono">
-                      <span>EXP {cardExp ?? "••/••"}</span>
-                      <span>{appState.lang === "zh" ? "5s 自动翻回" : "Auto-flip 5s"}</span>
-                    </div>
-                  </div>
-                </div>
+                <PaymentFlipCard
+                  cardId={`ov:${c.id}`}
+                  label={c.display_name}
+                  panDisplay={isFront && fieldsRevealed && revealedPan ? revealedPan : ""}
+                  expiry={isFront && (fieldsRevealed || cardFlipped) && cardExp ? cardExp : "••/••"}
+                  cvvDisplay={isFront && cardFlipped && revealedCvv ? revealedCvv : "•••"}
+                  zipDisplay={isFront && (fieldsRevealed || cardFlipped) && cardZip ? cardZip : "•••••"}
+                  material={matFor(c.id)}
+                  physicalState={cardStateFor(c)}
+                  flipped={isFront ? cardFlipped : false}
+                  disabled={!isFront}
+                  tucked={!isFront}
+                  leaseKeyFor={(f) => overviewCardLeaseKey(c.id, f)}
+                  onFlipChange={(next) => { if (isFront) onCardFlipState(next); }}
+                  onDrawClick={() => { focusZone = "wallet"; endReveal(); activeCardId = c.id; }}
+                  onCopyField={(field, lbl) => { focusZone = "wallet"; void copyCardField(field, lbl); }}
+                />
               </div>
             {/each}
           </div>
@@ -755,21 +911,27 @@
             {activeCard ? `${appState.mask ? "••••••" : activeCard.display_name}` : "—"}
           </div>
           <div class="copy-grid" role="group" aria-label={appState.lang === "zh" ? "四槽顺序速拷：1 卡号 2 有效期 3 安全码 4 邮编" : "4-slot sequential copy: 1 PAN 2 EXP 3 CVV 4 ZIP"}>
-            {#each copyFields as field (field.key)}
+            {#each copyFields as field, fIdx (field.key)}
+              {@const slotCopied = activeCard !== null && isLeaseActive(cardLeaseId(activeCard.id, field.key))}
               <button
                 class="cm-btn"
-                class:copied={copiedSlot === field.key}
-                onclick={() => copyCardField(field.kind, t(field.key))}
+                class:copied={slotCopied}
+                onclick={() => { focusZone = "wallet"; void copyCardField(field.kind, t(field.key)); }}
                 onkeydown={onWalletKey}
                 aria-label={`${t("masked_copy")} ${t(field.key)}`}
               >
-                <div class="cm-label">{t(field.key)}</div>
-                <div class="f-mono cm-val mask-target">
-                  {#if copiedSlot === field.key}
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="vertical-align:-1px;"><path d="M5 12.5 L10 17.5 L19 7" fill="none" stroke="var(--ok)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                <div class="cm-label">
+                  <span>{#if focusZone === "wallet"}<span class="kbd-hint f-mono">{fIdx + 1}</span>{/if}{t(field.key)}</span>
+                  {#if slotCopied}
+                    <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
                   {/if}
-                  {field.display}
                 </div>
+                <div class="f-mono cm-val mask-target">{field.display}</div>
+                {#if slotCopied}
+                  {#key clipboardLease.seq}
+                    <span class="ov-copy-bar" aria-hidden="true"></span>
+                  {/key}
+                {/if}
               </button>
             {/each}
           </div>
@@ -786,7 +948,12 @@
     <div class="t-cell">
       <div class="t-head">
         <strong class="t-title">{t("tel_pulse")}</strong>
-        <span class="f-mono t-val" style="color:var(--gold);">TODAY {pulse[59]}x</span>
+        <span class="f-mono t-val" style="color:var(--gold);">
+          {#if focusedEntity}
+            <span class="tel-focus-chip">{appState.mask ? "•••" : focusedEntity.display_name.slice(0, 10)} {focusedUses}x</span>
+          {/if}
+          {appState.lang === "zh" ? `今日 ${pulse[59]} 次` : `TODAY ${pulse[59]}x`}
+        </span>
       </div>
       <svg width="100%" height="100%" viewBox="0 0 420 96" preserveAspectRatio="none" aria-hidden="true">
         <line x1="6" y1="84" x2="414" y2="84" stroke="var(--l-2)"/>
@@ -807,26 +974,57 @@
     <div class="t-cell">
       <div class="t-head">
         <strong class="t-title">{t("tel_quad")}</strong>
-        <span class="f-mono t-val" style="color:var(--t-4);">30D</span>
+        <span class="f-mono t-val" style="color:var(--t-3);">30D</span>
       </div>
-      <svg width="100%" height="100%" viewBox="0 0 280 96" aria-hidden="true">
-        <line x1="28" y1="78" x2="268" y2="78" stroke="var(--l-2)"/>
-        <line x1="28" y1="10" x2="28"  y2="78" stroke="var(--l-2)"/>
-        <line x1="148" y1="10" x2="148" y2="78" stroke="var(--l-1)" stroke-dasharray="3 3"/>
-        <line x1="28" y1="44" x2="268" y2="44" stroke="var(--l-1)" stroke-dasharray="3 3"/>
-        <text x="266" y="91" text-anchor="end" font-size="11.5" fill="var(--t-4)" font-family="var(--font-serif)">{appState.lang === "zh" ? "高频使用 →" : "High freq →"}</text>
-        <text x="32" y="14" font-size="11.5" fill="var(--t-4)" font-family="var(--font-serif)">{appState.lang === "zh" ? "高关联" : "High link"}</text>
-        {#each accounts as a}
+      <svg width="100%" height="100%" viewBox="0 0 300 104" aria-hidden="true">
+        <line x1="26" y1="84" x2="286" y2="84" stroke="var(--l-2)"/>
+        <line x1="26" y1="12" x2="26"  y2="84" stroke="var(--l-2)"/>
+        <line x1="156" y1="12" x2="156" y2="84" stroke="var(--l-1)" stroke-dasharray="3 3"/>
+        <line x1="26" y1="48" x2="286" y2="48" stroke="var(--l-1)" stroke-dasharray="3 3"/>
+        <text x="284" y="98" text-anchor="end" font-size="10.5" fill="var(--t-3)" font-family="var(--font-sans)">{appState.lang === "zh" ? "高频使用 →" : "High freq →"}</text>
+        <text x="32" y="16" font-size="10.5" fill="var(--t-3)" font-family="var(--font-sans)">{appState.lang === "zh" ? "高关联" : "High link"}</text>
+        {#each accounts.slice(0, 8) as a, idx (a.id)}
           {@const uses = useCounts.get(a.id) ?? 0}
-          {@const cx = 42 + Math.min(200, uses * 18)}
-          {@const cy = Math.max(28, 72 - Math.min(6, a.risk_weight_max) * 7.2)}
-          <circle
-            cx={cx}
-            cy={cy}
-            r="3.8"
-            fill={a.status === "banned" ? "var(--err)" : "var(--gold)"}
-          />
-          <text x={Math.min(220, cx + 6)} y={cy + 4} font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.mask ? "•••" : a.display_name.slice(0, 10)}</text>
+          {@const colSlot = idx % 4}
+          {@const rowSlot = Math.floor(idx / 4)}
+          {@const baseX = uses > 0 ? 44 + Math.min(200, uses * 18) : 46 + colSlot * 52}
+          {@const baseY = uses > 0 ? 74 - Math.min(6, a.risk_weight_max) * 7.2 : 36 + (colSlot % 2) * 24 + rowSlot * 14}
+          {@const cx = Math.max(36, Math.min(268, baseX + (uses > 0 ? (idx % 3) * 16 : 0)))}
+          {@const cy = Math.max(26, Math.min(76, baseY))}
+          {@const flipLeft = cx > 195}
+          {@const isFocused = focusZone === "ledger" && a.id === focusedEntityId}
+          {@const showLabel = isFocused || hoveredQuadId === a.id || (focusedEntityId === null && idx === 0)}
+          {@const dimmed = focusZone === "ledger" && focusedEntityId !== null && !isFocused && hoveredQuadId !== a.id}
+          <g
+            class="tel-node"
+            class:is-dim={dimmed}
+            class:is-lit={isFocused || hoveredQuadId === a.id}
+            role="button"
+            tabindex="0"
+            aria-label={appState.mask ? "•••" : a.display_name}
+            onmouseenter={() => { hoveredQuadId = a.id; }}
+            onmouseleave={() => { if (hoveredQuadId === a.id) hoveredQuadId = null; }}
+            onfocus={() => { hoveredQuadId = a.id; }}
+            onblur={() => { if (hoveredQuadId === a.id) hoveredQuadId = null; }}
+            onclick={() => { focusZone = "ledger"; ledgerIdx = idx; }}
+            onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { focusZone = "ledger"; ledgerIdx = idx; } }}
+          >
+            {#if isFocused || hoveredQuadId === a.id}
+              <circle cx={cx} cy={cy} r="7.2" fill="none" stroke="var(--gold)" stroke-width="1.25" />
+            {/if}
+            <circle cx={cx} cy={cy} r={isFocused ? 4.4 : 3.6} fill={a.status === "banned" ? "var(--err)" : "var(--gold)"} />
+            {#if showLabel}
+              <text
+                x={flipLeft ? cx - 4 : cx + 4}
+                y={cy > 32 ? cy - 10 : cy + 16}
+                text-anchor={flipLeft ? "end" : "start"}
+                font-size="10.5"
+                font-weight="600"
+                fill="var(--t-1)"
+                font-family="var(--font-sans)"
+              >{appState.mask ? "•••" : a.display_name.slice(0, 14)}</text>
+            {/if}
+          </g>
         {/each}
       </svg>
     </div>
@@ -835,18 +1033,47 @@
     <div class="t-cell" style="border-right:none;">
       <div class="t-head">
         <strong class="t-title">{t("tel_hub")}</strong>
-        <span class="f-mono t-val" style="color:{conflicts > 0 ? 'var(--err)' : 'var(--t-3)'};">{conflicts} Conflict</span>
+        <span class="f-mono t-val" style="color:{conflicts > 0 ? 'var(--err)' : 'var(--t-3)'};">{conflicts} {appState.lang === "zh" ? "冲突" : "Conflict"}</span>
       </div>
-      <svg width="100%" height="100%" viewBox="0 0 300 96" aria-hidden="true">
-        <text x="10" y="28" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "邮箱底座" : "Emails"}</text>
-        <text x="10" y="52" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "支付卡源" : "Cards"}</text>
-        <text x="10" y="76" font-size="11.5" fill="var(--t-3)" font-family="var(--font-serif)">{appState.lang === "zh" ? "代理出口" : "Proxies"}</text>
-        <path d="M 76 24 C 140 24, 140 24, 210 24" fill="none" stroke={conflicts > 0 ? "var(--err)" : "var(--l-2)"}  stroke-width="1.4" stroke-dasharray="4 3"/>
-        <path d="M 76 48 C 140 48, 140 48, 210 48" fill="none" stroke="var(--gold)" stroke-width="1.5"/>
-        <path d="M 76 72 C 140 72, 140 72, 210 72" fill="none" stroke="var(--l-2)" stroke-width="1.4"/>
-        <text x="220" y="28" font-size="11.5" fill="var(--t-2)" font-family="var(--font-mono)">{entities.filter((e) => e.entity_type === "email").length} → {accounts.length}</text>
-        <text x="220" y="52" font-size="11.5" fill="var(--gold)" font-family="var(--font-mono)">{cards.length} → {accounts.length}</text>
-        <text x="220" y="76" font-size="11.5" fill="var(--t-2)" font-family="var(--font-mono)">{entities.filter((e) => e.entity_type === "proxy_node").length} → {accounts.length}</text>
+      <svg width="100%" height="100%" viewBox="0 0 320 104" aria-hidden="true">
+        <circle cx="76" cy="22" r="3" fill={conflicts > 0 ? "var(--err)" : "var(--ok)"} />
+        <circle cx="76" cy="52" r="3" fill="var(--gold)" />
+        <circle cx="76" cy="82" r="3" fill="var(--t-3)" />
+        <text x="68" y="26" text-anchor="end" font-size="10.5" fill="var(--t-2)" font-family="var(--font-sans)">{appState.lang === "zh" ? "邮箱" : "Email"} {emailCnt}</text>
+        <text x="68" y="56" text-anchor="end" font-size="10.5" fill="var(--t-2)" font-family="var(--font-sans)">{appState.lang === "zh" ? "卡源" : "Cards"} {cards.length}</text>
+        <text x="68" y="86" text-anchor="end" font-size="10.5" fill="var(--t-2)" font-family="var(--font-sans)">{appState.lang === "zh" ? "节点" : "Nodes"} {proxyCnt}</text>
+
+        <!-- 真实数据连线：核心账号连线按源数量渲染；风险冲突 = 0 时严格零连线接入 -->
+        {#if emailCnt > 0 && accounts.length > 0}
+          <path class="tel-chord" class:is-dim={focusZone === "wallet"} d="M 79 22 C 145 22, 165 36, 224 38" fill="none" stroke="var(--ok)" stroke-width={Math.min(3, 1.2 + emailCnt * 0.15)} />
+        {/if}
+        {#if cards.length > 0 && accounts.length > 0}
+          <path class="tel-chord" d="M 79 52 C 148 52, 162 38, 224 38" fill="none" stroke="var(--gold)" stroke-width={focusZone === "wallet" ? Math.min(3.6, 1.8 + cards.length * 0.2) : Math.min(3.0, 1.3 + cards.length * 0.18)} />
+        {/if}
+        {#if proxyCnt > 0 && accounts.length > 0}
+          <path class="tel-chord" class:is-dim={focusZone === "wallet"} d="M 79 82 C 145 82, 165 44, 224 38" fill="none" stroke="var(--t-3)" stroke-width={Math.min(2.6, 1.1 + proxyCnt * 0.14)} />
+        {/if}
+        {#if conflicts > 0}
+          {#if emailCnt > 0}
+            <path class="tel-chord" class:is-dim={focusZone === "wallet"} d="M 79 22 C 142 22, 162 66, 224 68" fill="none" stroke="var(--err)" stroke-width="1.2" stroke-dasharray="3 3" />
+          {/if}
+          {#if cards.length > 0}
+            <path class="tel-chord" class:is-dim={focusZone === "ledger"} d="M 79 52 C 148 52, 162 68, 224 68" fill="none" stroke="var(--err)" stroke-width="1.4" />
+          {/if}
+          {#if proxyCnt > 0}
+            <path class="tel-chord" class:is-dim={focusZone === "wallet"} d="M 79 82 C 145 82, 165 68, 224 68" fill="none" stroke="var(--err)" stroke-width="1.2" />
+          {/if}
+        {/if}
+
+        {#if focusZone === "wallet"}
+          <circle cx="76" cy="52" r="6.5" fill="none" stroke="var(--gold)" stroke-width="1.2" />
+        {:else if focusedEntityId}
+          <circle cx="227" cy="38" r="6.8" fill="none" stroke="var(--gold)" stroke-width="1.2" />
+        {/if}
+        <circle cx="227" cy="38" r="3.5" fill="var(--gold)" />
+        <circle cx="227" cy="68" r={conflicts > 0 ? 3.5 : 2.5} fill={conflicts > 0 ? "var(--err)" : "var(--t-4)"} />
+        <text x="236" y="42" font-size="10.5" fill="var(--t-1)" font-family="var(--font-mono)">{appState.lang === "zh" ? "核心账号" : "Accounts"} {accounts.length}</text>
+        <text x="236" y="72" font-size="10.5" fill="var(--t-3)" font-family="var(--font-mono)">{appState.lang === "zh" ? "风险冲突" : "Conflicts"} {conflicts}</text>
       </svg>
     </div>
   </section>
@@ -857,7 +1084,7 @@
 /* ---- 总览二段布局 ---- */
 .ov {
   display: grid;
-  grid-template-rows: 1fr 158px;
+  grid-template-rows: minmax(0, 1fr) 148px;
   height: 100%; overflow: hidden;
 }
 .ov-up {
@@ -920,9 +1147,11 @@
 .monogram {
   width: 24px; height: 24px;
   display: inline-flex; align-items: center; justify-content: center;
-  font-family: var(--font-mono); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-3);
-  border: 1px solid var(--l-1); border-radius: 2px; flex-shrink: 0;
+  font-family: var(--font-mono); font-size: 11.5px; font-weight: 600;
+  line-height: 1; font-variant-numeric: tabular-nums; color: var(--t-2);
+  border: 1px solid var(--l-2); border-radius: 2px; flex-shrink: 0;
 }
+.l-row.is-active .monogram { color: var(--gold); border-color: var(--gold); background: var(--act); }
 .l-info  { min-width: 0; }
 .l-name  { display: flex; align-items: center; gap: 6px; color: var(--t-1); font-size: 13px; font-weight: 500; }
 .l-region { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); }
@@ -933,7 +1162,24 @@
 .totp-ring { display: inline-flex; flex-shrink: 0; }
 .l-row.cursor { background: var(--hov); }
 .l-row:focus-visible, .cm-btn:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
-.l-actions { display: flex; gap: 4px; }
+.l-actions {
+  display: flex; gap: 4px;
+  opacity: 0; pointer-events: none;
+  transition: opacity 130ms var(--ease-detent);
+}
+.l-row:hover .l-actions,
+.l-row:focus-within .l-actions,
+.l-row.is-active .l-actions,
+.l-row.has-lease .l-actions {
+  opacity: 1; pointer-events: auto;
+}
+.kbd-strip { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; }
+.kbd-strip kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 16px; padding: 0 4px; font-size: 10px; line-height: 1;
+  color: var(--t-3); border: 1px solid var(--l-1); border-radius: 2px;
+  background: var(--bg-2); font-family: var(--font-mono);
+}
 
 /* ---- 右翼：拟态卡包 ---- */
 .wallet-wing {
@@ -945,9 +1191,9 @@
   min-height: 0; overflow: hidden;
 }
 .pocket-zone {
-  padding: 14px 14px 10px 18px;
+  padding: 18px 18px 16px 20px;
   border-right: 1px solid var(--l-1);
-  display: flex; flex-direction: column; justify-content: flex-start; min-height: 0;
+  display: flex; flex-direction: column; justify-content: center; min-height: 0;
 }
 .card-stack { position: relative; flex: 0 0 auto; }
 
@@ -969,71 +1215,18 @@
 .wallet-empty span { font-size: 12px; color: var(--t-3); max-width: 300px; line-height: 1.5; }
 
 /* 拟态卡面（3D 原地翻面 + 悬停抽卡） */
-.phys-card-wrap {
-  position: absolute; left: 0; right: 0; height: 132px;
-  perspective: 900px;
-  cursor: pointer; user-select: none;
-  transition: transform 240ms var(--ease-vault), top 240ms var(--ease-vault);
+.stack-slot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  transform-origin: center top;
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
-.phys-card-wrap:focus-visible { outline: 1.5px solid var(--gold); outline-offset: 2px; border-radius: 10px; }
-.phys-card-wrap.tucked:hover { transform: translateY(-10px); }
-.phys-card-wrap.tucked:hover .phys-front { border-color: var(--gold); }
-
-.phys-card-inner {
-  position: relative; width: 100%; height: 100%;
-  transform-style: preserve-3d;
-  transition: transform 380ms var(--ease-vault);
+.stack-slot.is-tucked:hover {
+  filter: brightness(1.04);
 }
-.phys-card-inner.flipped { transform: rotateY(180deg); }
-
-.phys-card {
-  position: absolute; inset: 0;
-  border-radius: 10px; padding: 12px 13px;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
-  display: flex; flex-direction: column; justify-content: space-between;
-  box-shadow:
-    inset 0 1px 0 rgba(255,255,255,0.22),
-    0 -4px 14px rgba(0,0,0,0.45),
-    0 6px 16px rgba(0,0,0,0.35);
-  overflow: hidden;
-}
-.phys-back { transform: rotateY(180deg); padding: 10px 0 12px; }
-.card-magstripe { height: 26px; width: 100%; background: rgba(0, 0, 0, 0.52); margin-top: 2px; }
-.card-back-row {
-  display: flex; align-items: center; gap: 8px;
-  margin: 8px 13px 0; padding: 5px 8px;
-  background: rgba(0, 0, 0, 0.28); border: 1px solid rgba(255, 255, 255, 0.14);
-  font-size: 12px;
-}
-.card-back-k { opacity: 0.72; font-size: 11.5px; flex-shrink: 0; }
-.card-back-v {
-  font-weight: 600; letter-spacing: 0.08em; margin-right: 6px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 72px;
-}
-.phys-back .card-footer { padding: 0 13px; }
-
-/* 八种实色哑光工艺材质（零渐变 · 顶部 1px 高光棱线 · 层叠阴影由 .phys-card 统一承载） */
-.mat-obsidian { background: #1C1915; border: 1px solid rgba(202,168,98,0.42); color: #F2EDE2; }
-.mat-carbon { background: #232327; border: 1px solid rgba(180,180,195,0.30); color: #ECECEF; }
-.mat-forest { background: #1B2E27; border: 1px solid rgba(110,185,150,0.34); color: #E6F2EC; }
-.mat-burgundy { background: #2E1D20; border: 1px solid rgba(224,107,107,0.38); color: #F3E6E4; }
-.mat-navy { background: #1C2431; border: 1px solid rgba(150,170,200,0.36); color: #E6ECF3; }
-.mat-bronze { background: #2B2117; border: 1px solid rgba(202,168,98,0.50); color: #F0E6D2; }
-.mat-slate { background: #27292E; border: 1px solid rgba(180,180,195,0.32); color: #E9E9EC; }
-.mat-parchment { background: #E7DFCF; border: 1px solid rgba(60,50,35,0.45); color: #1C1A16; }
-
-.card-head  { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
-.card-bank  { font-size: 12px; font-weight: 600; }
-.card-last4 { font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.85; }
-.emv { color: inherit; opacity: 0.9; margin: 2px 0; }
-.card-num   { font-size: 12.5px; letter-spacing: 0.1em; }
-.card-footer {
-  display: flex; justify-content: space-between;
-  font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; opacity: 0.9;
-}
-
-/* 卡袋前唇 */
 .pocket-lip {
   position: relative; z-index: 20;
   height: 42px; margin-top: -8px;
@@ -1049,12 +1242,18 @@
 
 .copy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
 .cm-btn {
+  position: relative; overflow: hidden;
   padding: 5px 8px; border-radius: 2px;
   border: 1px solid var(--l-1); background: var(--bg-2);
-  text-align: left; cursor: pointer; transition: all 0.13s;
+  text-align: left; cursor: pointer;
+  transition: background-color 140ms var(--ease-detent), border-color 140ms var(--ease-detent);
 }
 .cm-btn:hover { border-color: var(--l-g); background: var(--act); }
-.cm-label { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--t-4); margin-bottom: 2px; }
+.cm-label {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 12px; line-height: 1.45; font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums; color: var(--t-3); margin-bottom: 2px;
+}
 .cm-btn.copied { border-color: var(--ok); }
 .cm-val   { font-size: 12px; color: var(--t-1); }
 
@@ -1072,4 +1271,79 @@
 .t-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 4px; flex-shrink: 0; }
 .t-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
 .t-val   { font-size: 12px; line-height: 1.45; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* R5.1.1 · 互斥焦点翼聚光 + 非活动翼键帽隐藏 + 全局剪贴板零跳动按钮 */
+.is-focused-wing > .sub-bar {
+  box-shadow: inset 0 1.5px 0 var(--gold);
+}
+.kbd-hint {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 15px; height: 15px; padding: 0 3px; margin-right: 4px;
+  font-size: 10px; line-height: 1; color: var(--t-3);
+  border: 1px solid var(--l-2); border-radius: 2px;
+  vertical-align: middle;
+  transition: opacity 140ms var(--ease-detent), color 140ms var(--ease-detent), border-color 140ms var(--ease-detent);
+}
+.is-focused-wing .l-row.is-active .kbd-hint,
+.is-focused-wing .cm-btn .kbd-hint {
+  color: var(--gold);
+  border-color: var(--gold);
+  background: var(--act);
+  font-weight: 600;
+}
+.is-unfocused-wing .kbd-hint {
+  opacity: 0;
+  border-color: transparent;
+}
+.l-row { position: relative; overflow: hidden; }
+.l-actions .cp { white-space: nowrap; }
+.cp-lease {
+  position: relative;
+  overflow: hidden;
+  min-width: 62px;
+  justify-content: center;
+}
+.cp-lease.is-copied {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.lease-tick {
+  color: var(--ok);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@keyframes ov-drain {
+  from { transform: scaleX(1); }
+  to   { transform: scaleX(0); }
+}
+.ov-copy-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px;
+  background: var(--ok);
+  transform-origin: left center;
+  pointer-events: none;
+  animation: ov-drain 30s linear forwards;
+}
+
+.tel-focus-chip {
+  display: inline-block; margin-right: 8px; padding: 0 5px;
+  border: 1px solid var(--l-2); border-radius: 2px;
+  color: var(--t-2); font-size: 11px; white-space: nowrap;
+}
+.tel-node, .tel-chord { transition: opacity 140ms var(--ease-detent); }
+.tel-node.is-dim  { opacity: 0.78; }
+.tel-node.is-lit  { opacity: 1; }
+.tel-chord.is-dim { opacity: 0.34; }
+
+/* 日间版报纸×安德森：拟态卡面改为 0px 模糊硬墨边投影 */
+
+:global(html[data-theme="light"]) .l-row.is-active {
+  box-shadow: inset 3px 0 0 var(--gold);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stack-slot, .tel-node, .tel-chord, .cm-btn { transition: none !important; }
+  .ov-copy-bar { animation: none !important; }
+}
 </style>

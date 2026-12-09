@@ -57,11 +57,18 @@
   } from "./lib/stores/vaultStore.svelte";
   import type { MailOtpBannerDto } from "./lib/types";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { enterLockMode, enterMainMode } from "./lib/windowMode";
 
   let isMac = false;
 
-  // v0.7 Phase 0 · 开机徽标：非阻塞暗金呼吸（~360ms，380ms 自清；减弱动效直接跳过）
-  let showBootSplash = $state(true);
+  // R4.1 · Tauri 环境下首帧即保持锁定透明态，避免闪现黑底、启动遮罩或顶底栏
+  if (hasTauriRuntime()) {
+    appState.locked = true;
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.add("av-launcher");
+    }
+  }
+  let showBootSplash = $state(!hasTauriRuntime());
 
   /** 全局禁用原生右键：仅 input / textarea / 可编辑区保留原生菜单 */
   function handleContextMenu(e: MouseEvent): void {
@@ -82,8 +89,8 @@
   });
   let lastHeartbeat = 0;
 
-  /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层。 */
-  function handleVaultLocked(): void {
+  /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层，并缩回单窗口透明启动器。 */
+  function handleVaultLocked(morphWindow = true): void {
     appState.locked = true;
     appState.settingsOpen = false;
     appState.paletteOpen = false;
@@ -92,6 +99,9 @@
     appState.consoleDraft = "";
     clearNotice();
     vaultReset();
+    if (morphWindow) {
+      void enterLockMode();
+    }
   }
 
   function vaultReset(): void {
@@ -122,7 +132,7 @@
           return;
         }
         failure = res
-          ? `${appState.lang === "zh" ? "后端未确认落锁" : "Backend did not confirm lock"} · envelope_status=${res.envelope_status}`
+          ? (appState.lang === "zh" ? "金库未能确认锁定，请重试" : "Vault did not confirm lock, please retry")
           : (appState.lang === "zh" ? "后端未返回落锁结果" : "Backend returned no lock result");
       } catch (raw) {
         failure = raw && typeof raw === "object" && "message" in raw
@@ -160,7 +170,7 @@
     if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       showBootSplash = false;
     } else {
-      window.setTimeout(() => { showBootSplash = false; }, 380);
+      window.setTimeout(() => { showBootSplash = false; }, 520);
     }
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
@@ -180,7 +190,7 @@
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
       if (!probe) {
-        handleVaultLocked();
+        handleVaultLocked(false);
         showNotice({
           tone: "error",
           title: appState.lang === "zh" ? "信封探测失败" : "Envelope probe failed",
@@ -191,17 +201,21 @@
       }
       const st = probe.envelope_status;
       if (st === "uninitialized" || st === "dev_migration_needed") {
-        appState.locked = false;
-        appState.coldStartOpen = true;
+        void enterMainMode().then(() => {
+          appState.locked = false;
+          appState.coldStartOpen = true;
+        });
         return;
       }
       if (st === "locked" || st === "integrity_unchecked") {
-        handleVaultLocked();
+        handleVaultLocked(false);
         return;
       }
       // unlocked
-      appState.locked = false;
-      appState.coldStartOpen = false;
+      void enterMainMode().then(() => {
+        appState.locked = false;
+        appState.coldStartOpen = false;
+      });
       bootstrap().catch((raw) => {
         const msg = raw && typeof raw === "object" && "message" in raw
           ? String((raw as { message: unknown }).message)
@@ -214,7 +228,7 @@
         });
       });
     }).catch(() => {
-      handleVaultLocked();
+      handleVaultLocked(false);
       showNotice({
         tone: "error",
         title: appState.lang === "zh" ? "保险库加载失败" : "Vault load failed",
@@ -549,11 +563,15 @@
   id="app"
   data-theme={appState.theme}
   class:masked={appState.mask}
+  class:launcher-locked={appState.locked}
   class:av-unlock-anim={appState.unlockAnimSeq > 0}
 >
-  {#if showBootSplash}
+  {#if showBootSplash && !appState.locked}
     <div class="av-boot-splash" aria-hidden="true">
-      <VaultIcon name="vault" size={44} strokeWidth={1.5} />
+      <div class="av-boot-ring">
+        <VaultIcon name="vault" size={34} strokeWidth={1.5} />
+      </div>
+      <span class="av-boot-label">ANCHOR VAULT</span>
     </div>
   {/if}
   <!-- 进度脉冲条 / 顶沿 1.5px 暗金流光 -->
@@ -564,6 +582,7 @@
     {/key}
   {/if}
 
+  {#if !appState.locked}
   <!-- 顶栏 44px -->
   <TopBar />
   <NoticeBar />
@@ -647,7 +666,7 @@
         class="btn btn-xs"
         onclick={() => { closePasteBar(); }}
         aria-label={appState.lang === "zh" ? "关闭" : "Close"}
-      ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6 L18 18 M18 6 L6 18" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg></button>
+      ><VaultIcon name="close" size={12} /></button>
     </div>
   {/if}
 
@@ -658,6 +677,7 @@
 
   <!-- 底栏 28px -->
   <BottomBar />
+  {/if}
 
   <Toast />
 
@@ -674,6 +694,7 @@
   /* App.svelte 只负责宿主容器不含任何 token 定义 */
   :global(html[data-theme="dark"])  { color-scheme: dark; }
   :global(html[data-theme="light"]) { color-scheme: light; }
+  #app.launcher-locked { background: transparent !important; }
 
   /* Grid 显式行位：TopBar(1) / 主舞台(2) / 粘贴条(3) / 控制台(4) / 底栏(5) */
   .paste-bar { grid-row: 3; }

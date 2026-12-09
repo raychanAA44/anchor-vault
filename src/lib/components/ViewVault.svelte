@@ -1,7 +1,4 @@
-<!-- Anchor Vault v4.4 · 资产库视图（WO1 重构）
-  布局：次级顶栏 40px｜三栏 190px|300px|1fr｜460px 右滑抽屉
-  视觉：雅宋排版、深渊墨金/宣纸亮色、1px 发丝线、32px 定高零抖动、零渐变、零 Emoji、图标 1px 线性 SVG
--->
+<!-- Anchor Vault v0.7 · R5.5 资产库视图（物理翻转卡 + 全站图标化降噪与单一剪贴板租约） -->
 <script lang="ts">
   import { onMount, onDestroy, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
@@ -11,6 +8,7 @@
     vaultStore,
     listEntities,
     listGroups,
+    upsertGroup,
     getEntity,
     upsertEntity,
     deleteEntity,
@@ -38,6 +36,17 @@
   } from "../stores/navigationStore.svelte";
   import { entityCategory, entityTypeLabel, normalizeEntityType } from "../i18n";
   import VaultIcon from "./VaultIcon.svelte";
+  import CategoryOverview from "./vault/CategoryOverview.svelte";
+  import PaymentFlipCard, { type PaymentFieldKey } from "./cards/PaymentFlipCard.svelte";
+  import IdentityFlipCard, { type IdentityAddrItem } from "./cards/IdentityFlipCard.svelte";
+  import SimFlipCard from "./cards/SimFlipCard.svelte";
+  import RuntimeNodeFlipCard, { type RuntimeNodeField } from "./cards/RuntimeNodeFlipCard.svelte";
+  import type { CardMaterial, PhysicalCardState } from "./cards/FlipCardFrame.svelte";
+  import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
+  import TagPills from "./vault/TagPills.svelte";
+  import { formatCardNumber4, lookupBinOffline, type BinInfo } from "../vault/binLookup";
+  import { PLATFORM_CATEGORIES, PLATFORM_PRESETS, type PlatformPreset } from "../vault/platformPresets";
   import {
     normalizeRegionCode,
     regionError,
@@ -53,7 +62,7 @@
   } from "../vault/validators";
   import { totpNow } from "../vault/totp";
   import { buildHaystack, matchesQuery } from "../vault/searchIndex";
-  import type { EntityDetail, EntityType, RiskStatus, SecretRef, ServerEntry, FieldHistoryEntry } from "../types";
+  import type { Entity, EntitySummary, EntityDetail, EntityType, RiskStatus, SecretRef, ServerEntry, FieldHistoryEntry } from "../types";
 
   type TopCat = "all" | "account" | "core" | "network";
 
@@ -62,8 +71,44 @@
   const archived = $derived(vaultStore.archivedEntities ?? []);
   const groups = $derived(vaultStore.groups ?? []);
   const isPreview = $derived(vaultStore.isPreviewMode);
+  const topCatTabs = $derived((["all", "account", "core", "network"] as TopCat[]).map((cat) => ({
+    key: cat,
+    label: catLabel(cat),
+    badge: catCount(cat),
+  })));
+  const viewModeTabs = $derived([
+    { key: "cards", label: zh ? "标准卡" : "Cards" },
+    { key: "table", label: zh ? "高密表" : "Dense" },
+    { key: "board", label: zh ? "分类看板" : "Board" },
+  ]);
   const detail = $derived(vaultStore.selectedEntity);
   const syncSet = $derived(new Set(vaultStore.syncConflictEntityIds ?? []));
+  function summaryTags(e: EntitySummary): string[] {
+    const raw = (e as EntitySummary & { tags?: string[] }).tags;
+    return Array.isArray(raw) ? raw : [];
+  }
+  const allVaultTags = $derived.by(() => {
+    const s = new Set<string>();
+    for (const e of entities) {
+      for (const tg of summaryTags(e)) {
+        if (tg && tg.trim()) s.add(tg.trim());
+      }
+    }
+    return [...s].sort();
+  });
+  const sortedGroups = $derived(
+    [...groups].sort((a, b) => (a.sort_order ?? 999) - (b.sort_order ?? 999) || a.name.localeCompare(b.name)),
+  );
+  const boardColumns = $derived.by(() => {
+    const map = new Map<string, typeof filtered>();
+    for (const r of filtered) {
+      const k = normalizeEntityType(r.entity_type);
+      const arr = map.get(k) ?? [];
+      arr.push(r);
+      map.set(k, arr);
+    }
+    return [...map.entries()];
+  });
   const historyOpen = $derived(navigationStore.activeDrawer === "entity_history");
   const workshopOpen = $derived(navigationStore.activeDrawer === "ssh_workshop");
 
@@ -72,7 +117,27 @@
   let selectedGroupId = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
   let query = $state("");
-  let viewMode = $state<"cards" | "table">("cards");
+  let viewMode = $state<"cards" | "table" | "board">("cards");
+  let newGroupOpen = $state(false);
+  let newGroupName = $state("");
+  let renamingGroupId = $state<string | null>(null);
+  let renamingGroupName = $state("");
+  let dragGroupId = $state<string | null>(null);
+  let decoding = $state<Record<string, string>>({});
+  let presetCat = $state<PlatformPreset["category"]>("dev_cloud");
+  let quickHolderOpen = $state(false);
+  let quickHolderName = $state("");
+  let quickHolderFirst = $state("");
+  let quickHolderLast = $state("");
+  let quickHolderSaving = $state(false);
+  let cardBillingMode = $state<"card" | "separate">("card");
+  let cardBillLine1 = $state("");
+  let cardBillCity = $state("");
+  let cardBillState = $state("");
+  let cardBillPostal = $state("");
+  let cardBillCountry = $state("US");
+  let binMatched = $state<BinInfo | null>(null);
+  let formTags = $state<string[]>([]);
   let moreOpen = $state<boolean>(false);
   let matrixOpen = $state<boolean>(false);
   let moreRef: HTMLElement | null = $state(null);
@@ -135,7 +200,13 @@
     holderId: "",
     billingId: "",
     emailAddr: "",
+    emailPassword: "",
     recoveryEmail: "",
+    recoveryPhone: "",
+    emailTotp: "",
+    emailBackupCodes: "",
+    emailCreatedDate: "",
+    emailDeviceNote: "",
     emailMethod: "password",
     ownerId: "",
     firstName: "",
@@ -237,6 +308,41 @@
     if (k === "voip") return "VoIP";
     return raw;
   }
+  function runtimeNodeState(ent: Entity): PhysicalCardState {
+    const st = String(ent.status ?? "active").toLowerCase();
+    if (st === "frozen" || st === "suspended" || st === "disabled" || st === "conflict" || st === "compromised") return "frozen";
+    if (st === "expired" || st === "revoked") return "expired";
+    if (st === "expiring") return "expiring";
+    return "normal";
+  }
+
+  function runtimeNodeDotColor(state: PhysicalCardState): string {
+    if (state === "frozen" || state === "expired") return "var(--err)";
+    if (state === "expiring") return "var(--warn)";
+    return "var(--ok)";
+  }
+
+  function proxyKindBadge(attrs: Record<string, unknown>): string {
+    const raw = String(attrs["node_kind"] ?? attrs["exit_type"] ?? attrs["category"] ?? "").toLowerCase();
+    if (raw.includes("res") || raw.includes("isp") || raw.includes("home")) return zh ? "住宅" : "Resi";
+    if (raw.includes("dc") || raw.includes("data")) return zh ? "机房" : "DC";
+    if (raw.includes("mobile") || raw.includes("4g") || raw.includes("5g")) return zh ? "移动" : "Mobile";
+    if (raw.includes("vps") || raw.includes("cloud")) return "VPS";
+    if (raw.includes("api")) return "API";
+    const proto = String(attrs["protocol"] ?? "").toUpperCase();
+    if (proto === "SOCKS5" || proto === "HTTP" || proto === "HTTPS") return zh ? "住宅" : "Resi";
+    return zh ? "节点" : "Node";
+  }
+
+  function maskNodeEndpoint(host: string, port: unknown, proto: string): string {
+    const p = proto ? proto.toUpperCase() : "NODE";
+    const portStr = typeof port === "number" && port > 0 ? `:${port}` : "";
+    if (!host) return `${p} ··· ${portStr}`.trim();
+    const parts = host.split(".");
+    const tail = parts.length >= 2 ? `.${parts[parts.length - 1]}` : host.slice(-4);
+    return `${p} ···${tail}${portStr}`;
+  }
+
   function proxyProtoLabel(raw: string): string {
     const k = (raw ?? "").trim().toLowerCase();
     if (k === "socks5") return "SOCKS5";
@@ -393,53 +499,128 @@
     }
   }
 
+  function vaultCardMaterial(id: string): CardMaterial {
+    const mats: CardMaterial[] = ["obsidian", "sapphire", "champagne", "garnet", "titanium", "jade"];
+    let h = 0;
+    for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 997;
+    return mats[h % mats.length];
+  }
+  function computePhysicalState(
+    status: string,
+    riskWeight: number,
+    expYear?: unknown,
+    expMonth?: unknown,
+    isoExpiry?: unknown,
+  ): { state: PhysicalCardState; expiringDays: number | null } {
+    let expMs: number | null = null;
+    if (typeof expYear === "number" && typeof expMonth === "number" && expYear > 2000 && expMonth >= 1 && expMonth <= 12) {
+      expMs = new Date(expYear, expMonth, 0, 23, 59, 59).getTime();
+    } else if (typeof isoExpiry === "string" && /^\d{4}-\d{2}-\d{2}/.test(isoExpiry)) {
+      const parsed = Date.parse(isoExpiry);
+      if (!Number.isNaN(parsed)) expMs = parsed;
+    }
+    if (expMs !== null) {
+      const diffDays = Math.ceil((expMs - Date.now()) / 86_400_000);
+      if (diffDays <= 0) return { state: "expired", expiringDays: 0 };
+      if (diffDays <= 90) return { state: "expiring", expiringDays: diffDays };
+    }
+    if (status === "banned" || status === "suspended") return { state: "frozen", expiringDays: null };
+    if (riskWeight >= 60) return { state: "conflict", expiringDays: null };
+    return { state: "normal", expiringDays: null };
+  }
+  async function vaultCardCopyWithLease(leaseId: string, value: string, label: string, eid: string): Promise<void> {
+    if (!value) return;
+    await copyTextValue(value, label, eid, leaseId);
+  }
+  function identityAddressesFor(entId: string): IdentityAddrItem[] {
+    const out: IdentityAddrItem[] = [];
+    for (const ed of detail?.edges ?? []) {
+      const peerId = ed.from_entity_id === entId ? ed.to_entity_id : ed.from_entity_id;
+      const peer = entities.find((x) => x.id === peerId);
+      if (peer && normalizeEntityType(peer.entity_type) === "address") {
+        out.push({ id: peer.id, label: zh ? `地址 ${out.length + 1}` : `Addr ${out.length + 1}`, line: peer.display_name, postalCode: peer.region_code ?? "" });
+      }
+    }
+    return out;
+  }
+
   function jumpEntity(id: string | undefined | null): void {
     if (!id) return;
     inRecycle = false;
     void selectEntity(id);
   }
 
-  async function copyTextValue(text: string, label: string, eid?: string): Promise<void> {
+  async function copyTextValue(text: string, label: string, eid?: string, leaseId?: string): Promise<void> {
     if (!text) return;
     try {
       await privateCopy(
         { text, target_entity_id: eid ?? selectedId ?? undefined, target_field: label, action: "private_copy", context: "vault" },
         `${zh ? "已复制" : "Copied"} · ${label}`,
       );
+      claimClipboardLease(leaseId ?? `vault:${eid ?? selectedId ?? "x"}:${label}`, 30_000);
     } catch {
       showToast(zh ? "复制失败" : "Copy failed");
     }
   }
-  async function copySecretBlob(blobId: string | undefined, eid: string, field: string, label: string, action: "private_copy" | "password_copy" | "card_pan_copy" | "cvv_copy" | "totp_copy" | "phone_copy" | "email_copy" | "address_copy" = "private_copy"): Promise<void> {
+  async function copySecretBlob(blobId: string | undefined, eid: string, field: string, label: string, action: "private_copy" | "password_copy" | "card_pan_copy" | "cvv_copy" | "totp_copy" | "phone_copy" | "email_copy" | "address_copy" = "private_copy", leaseId?: string): Promise<void> {
     if (!blobId) return;
     try {
       await privateCopy(
         { cold_blob_id: blobId, target_entity_id: eid, target_field: field, action, context: "vault" },
         `${zh ? "已复制" : "Copied"} · ${label}`,
       );
+      claimClipboardLease(leaseId ?? `vault:${eid}:${field}`, 30_000);
     } catch {
       showToast(zh ? "复制失败" : "Copy failed");
     }
+  }
+
+  const CIPHER_GLYPHS = "0123456789ABCDEF";
+  function randomScramble(len: number): string {
+    let out = "";
+    const n = Math.max(4, Math.min(16, len));
+    for (let i = 0; i < n; i++) out += CIPHER_GLYPHS[(i * 7 + Date.now()) % CIPHER_GLYPHS.length];
+    return out;
   }
 
   async function revealToKey(blobId: string | undefined, key: string, eid: string, field: string): Promise<void> {
     if (appState.mask || !blobId) return;
     const seq = ++revealSeq;
     const want = eid;
+    decoding = { ...decoding, [key]: randomScramble(field === "cvv" ? 4 : 10) };
+    const tickTimer = window.setInterval(() => {
+      if (seq !== revealSeq) { window.clearInterval(tickTimer); return; }
+      decoding = { ...decoding, [key]: randomScramble(field === "cvv" ? 4 : 10) };
+    }, 45);
     try {
       const r = await revealSecret({ cold_blob_id: blobId, target_entity_id: eid, target_field: field });
+      await new Promise((res) => window.setTimeout(res, 140));
+      window.clearInterval(tickTimer);
       if (seq !== revealSeq || appState.mask || selectedId !== want) return;
-      revealed = { ...revealed, [key]: r.plaintext };
+      const nextDec = { ...decoding };
+      delete nextDec[key];
+      decoding = nextDec;
+      revealed = { ...revealed, [key]: field === "pan" ? formatCardNumber4(r.plaintext) : r.plaintext };
       try {
         await recordUsageEvent({ action: "reveal", target_entity_id: eid, target_field: field, context: "vault" });
       } catch { /* 忽略 */ }
-    } catch { /* 保持遮码 */ }
+    } catch {
+      window.clearInterval(tickTimer);
+      const nextDec = { ...decoding };
+      delete nextDec[key];
+      decoding = nextDec;
+    }
   }
   function hideKey(key: string): void {
     revealSeq++;
     const next = { ...revealed };
     delete next[key];
     revealed = next;
+    if (key in decoding) {
+      const nextDec = { ...decoding };
+      delete nextDec[key];
+      decoding = nextDec;
+    }
   }
 
   function startInline(field: string, cur: string): void {
@@ -524,7 +705,7 @@
       primaryEmailId: "", regIdentityId: "",
       consoleUrl: "", accountId: "", tenancyId: "", rootCred: "",
       label: "", pan: "", expiry: "", cvv: "", brand: "other", currency: "", holderId: "", billingId: "",
-      emailAddr: "", recoveryEmail: "", emailMethod: "password", ownerId: "",
+      emailAddr: "", emailPassword: "", recoveryEmail: "", recoveryPhone: "", emailTotp: "", emailBackupCodes: "", emailCreatedDate: "", emailDeviceNote: "", emailMethod: "password", ownerId: "",
       firstName: "", lastName: "", companyName: "", dob: "", docLast4: "",
       line1: "", line2: "", city: "", adminArea: "", postal: "", country: "", countryCode: "",
       phoneNumber: "", carrier: "", lineType: "unknown",
@@ -533,7 +714,19 @@
       containerLabel: "", containerKind: "other", profileHint: "",
     };
     formGroupIds = [];
+    formTags = [];
     formStatus = "normal";
+    binMatched = null;
+    quickHolderOpen = false;
+    quickHolderName = "";
+    quickHolderFirst = "";
+    quickHolderLast = "";
+    cardBillingMode = "card";
+    cardBillLine1 = "";
+    cardBillCity = "";
+    cardBillState = "";
+    cardBillPostal = "";
+    cardBillCountry = "US";
     formErrors = {};
     pasteText = "";
     pasteHint = "";
@@ -569,6 +762,7 @@
     form.displayName = ent.display_name ?? "";
     form.region = ent.region_code ?? "";
     form.tags = (ent.tags ?? []).join(", ");
+    formTags = [...(ent.tags ?? [])];
     const a = ent.attributes as unknown as Record<string, unknown>;
     const s = (k: string): string => {
       const v = a[k];
@@ -593,6 +787,7 @@
       form.currency = s("currency");
       form.holderId = s("holder_identity_id");
       form.billingId = s("billing_address_id");
+      cardBillingMode = form.billingId ? "separate" : "card";
       const m = a["expiry_month"];
       const y = a["expiry_year"];
       if (typeof m === "number" && typeof y === "number") {
@@ -601,6 +796,7 @@
     } else if (ty === "email") {
       form.emailAddr = s("address");
       form.recoveryEmail = s("recovery_email");
+      form.recoveryPhone = s("recovery_phone");
       form.emailMethod = s("login_method") || "password";
       form.ownerId = s("owner_identity_id");
     } else if (ty === "identity") {
@@ -768,6 +964,113 @@
     }
   }
 
+  async function createGroupInline(): Promise<void> {
+    const name = newGroupName.trim();
+    if (!name || isPreview) return;
+    try {
+      await upsertGroup({ name, cross_group_isolation: true, sort_order: sortedGroups.length });
+      await listGroups();
+      newGroupName = "";
+      newGroupOpen = false;
+      showToast(zh ? `已创建分组 · ${name}` : `Group created · ${name}`);
+    } catch {
+      showToast(zh ? "创建分组失败" : "Failed to create group");
+    }
+  }
+
+  async function commitRenameGroup(gId: string): Promise<void> {
+    const name = renamingGroupName.trim();
+    const orig = groups.find((x) => x.id === gId);
+    renamingGroupId = null;
+    if (!name || !orig || name === orig.name || isPreview) return;
+    try {
+      await upsertGroup({
+        id: orig.id,
+        name,
+        cross_group_isolation: orig.cross_group_isolation,
+        sort_order: orig.sort_order,
+      });
+      await listGroups();
+      showToast(zh ? "分组已重命名" : "Group renamed");
+    } catch {
+      showToast(zh ? "重命名失败" : "Rename failed");
+    }
+  }
+
+  async function dropGroupOrder(targetId: string): Promise<void> {
+    if (!dragGroupId || dragGroupId === targetId || isPreview) { dragGroupId = null; return; }
+    const list = [...sortedGroups];
+    const fromIdx = list.findIndex((g) => g.id === dragGroupId);
+    const toIdx = list.findIndex((g) => g.id === targetId);
+    dragGroupId = null;
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const g = list[i];
+        await upsertGroup({ id: g.id, name: g.name, cross_group_isolation: g.cross_group_isolation, sort_order: i });
+      }
+      await listGroups();
+      showToast(zh ? "分组排序已更新" : "Group order updated");
+    } catch {
+      showToast(zh ? "排序保存失败" : "Failed to save order");
+    }
+  }
+
+  function handlePanInput(raw: string): void {
+    const formatted = formatCardNumber4(raw);
+    form.pan = formatted;
+    const info = lookupBinOffline(formatted);
+    binMatched = info;
+    if (info) {
+      if (form.brand === "other" || !form.brand) form.brand = info.brand;
+      if (!form.label.trim()) form.label = info.issuer;
+      if (!form.displayName.trim()) form.displayName = `${info.issuer} ${info.tier}`.trim();
+      if (!form.currency.trim() && info.currency) form.currency = info.currency;
+      if (!form.region.trim() && info.country) form.region = info.country;
+    }
+  }
+
+  async function createQuickHolder(): Promise<void> {
+    const name = quickHolderName.trim() || `${quickHolderFirst.trim()} ${quickHolderLast.trim()}`.trim();
+    if (!name || quickHolderSaving || isPreview) return;
+    quickHolderSaving = true;
+    try {
+      const saved = await upsertEntity({
+        display_name: name,
+        region_code: form.region.trim() ? normalizeRegionCode(form.region) : undefined,
+        group_ids: [...formGroupIds],
+        status: "normal",
+        change_source: "manual_edit",
+        attributes: {
+          kind: "identity",
+          subject_type: "natural_person",
+          first_name: quickHolderFirst.trim() || undefined,
+          last_name: quickHolderLast.trim() || undefined,
+        } as unknown as never,
+      });
+      await listEntities();
+      form.holderId = saved.id;
+      quickHolderOpen = false;
+      quickHolderName = "";
+      quickHolderFirst = "";
+      quickHolderLast = "";
+      showToast(zh ? `已创建并选中持卡人 · ${name}` : `Holder created · ${name}`);
+    } catch {
+      showToast(zh ? "新建持卡人失败" : "Failed to create holder");
+    } finally {
+      quickHolderSaving = false;
+    }
+  }
+
+  function applyPlatformPreset(p: PlatformPreset): void {
+    form.platformName = p.name;
+    if (!form.displayName.trim()) form.displayName = p.name;
+    form.loginUrl = p.url;
+    form.serviceType = p.serviceType;
+  }
+
   async function buildAttributes(): Promise<Record<string, unknown> | null> {
     const a: Record<string, unknown> = drawerMode === "edit" ? { ...editOrigAttrs } : {};
     delete a["mail_channel"];
@@ -845,10 +1148,22 @@
     } else if (drawerType === "email") {
       a["address"] = form.emailAddr.trim();
       setOrDel("recovery_email", form.recoveryEmail);
+      setOrDel("recovery_phone", form.recoveryPhone);
       a["login_method"] = form.emailMethod || "password";
       if (form.ownerId.trim()) a["owner_identity_id"] = form.ownerId.trim();
       else if (drawerMode === "edit") delete a["owner_identity_id"];
-      setOrDel("notes", form.notes);
+      const totpRef = await sealIfFilled(form.emailTotp, "totp_secret", editOrigAttrs["totp_secret_ref"] as SecretRef | undefined);
+      if (totpRef) a["totp_secret_ref"] = totpRef;
+      else if (drawerMode === "edit" && editOrigAttrs["totp_secret_ref"]) a["totp_secret_ref"] = editOrigAttrs["totp_secret_ref"];
+      const bkRef = await sealIfFilled(form.emailBackupCodes, "backup_codes", editOrigAttrs["backup_codes_ref"] as SecretRef | undefined);
+      if (bkRef) a["backup_codes_ref"] = bkRef;
+      else if (drawerMode === "edit" && editOrigAttrs["backup_codes_ref"]) a["backup_codes_ref"] = editOrigAttrs["backup_codes_ref"];
+      const extraMeta = [
+        form.emailCreatedDate.trim() ? `${zh ? "创建日期" : "Created"}: ${form.emailCreatedDate.trim()}` : "",
+        form.emailDeviceNote.trim() ? `${zh ? "常用设备/地区" : "Device/Region"}: ${form.emailDeviceNote.trim()}` : "",
+        form.notes.trim(),
+      ].filter(Boolean).join(" | ");
+      setOrDel("notes", extraMeta);
     } else if (drawerType === "identity") {
       setOrDel("first_name", form.firstName);
       setOrDel("last_name", form.lastName);
@@ -943,9 +1258,9 @@
       }
       const regionSend = form.region.trim() ? regionNorm : undefined;
       const groupSend = drawerMode === "edit" && formGroupIds.length === 0 ? [...editOrigGroups] : [...formGroupIds];
-      const tagsSend = form.tags.trim()
-        ? form.tags.split(",").map((s) => s.trim()).filter(Boolean)
-        : drawerMode === "edit" ? [...editOrigTags] : [];
+      const tagsSend = formTags.length > 0
+        ? [...formTags]
+        : (form.tags.trim() ? form.tags.split(",").map((s) => s.trim()).filter(Boolean) : []);
       const attrs = await buildAttributes();
       if (!attrs) {
         saving = false;
@@ -953,7 +1268,31 @@
       }
       if (drawerType === "card") {
         delete (attrs as Record<string, unknown>)["_needBilling"];
-        let billing = form.billingId.trim() || (editOrigAttrs["billing_address_id"] as string) || "";
+        let billing = cardBillingMode === "separate"
+          ? (form.billingId.trim() || (editOrigAttrs["billing_address_id"] as string) || "")
+          : "";
+        if (cardBillingMode === "card" && cardBillLine1.trim() && cardBillPostal.trim()) {
+          const createdBill = await upsertEntity({
+            display_name: `${form.displayName.trim() || form.label.trim() || "Card"} · ${zh ? "随卡账单" : "Billing"}`,
+            region_code: cardBillCountry.trim().toUpperCase() || regionSend,
+            group_ids: [...groupSend],
+            status: "normal",
+            change_source: "manual_edit",
+            attributes: {
+              kind: "address",
+              line1: cardBillLine1.trim(),
+              city: cardBillCity.trim() || undefined,
+              admin_area: cardBillState.trim() || undefined,
+              postal_code: cardBillPostal.trim(),
+              country_code: cardBillCountry.trim().toUpperCase() || "US",
+              is_default_billing: true,
+            } as unknown as never,
+          });
+          billing = createdBill.id;
+        }
+        if (!billing) {
+          billing = form.billingId.trim() || (editOrigAttrs["billing_address_id"] as string) || "";
+        }
         if (!billing) {
           const auto = await ensureBillingAddress(form.displayName, regionSend);
           if (!auto) {
@@ -1420,36 +1759,36 @@
 </script>
 
 <div class="va">
+{#snippet copyIcon(leaseId: string, tip: string, onRun: () => void, tag?: string)}
+  {@const active = clipboardLease.activeId === leaseId}
+  <button type="button" class="cp v-ico-btn" class:is-copied={active} title={tip} aria-label={tip} onclick={onRun}>
+    {#if active}<span class="cp-ttl f-mono">✓ {clipboardLease.remainingSec}s</span>{:else}<VaultIcon name="copy" size={12} />{#if tag}<span class="cp-tag f-mono">{tag}</span>{/if}{/if}
+  </button>
+{/snippet}
+{#snippet holdIcon(tip: string, onDown: () => void, onUp: () => void)}
+  <button type="button" class="cp v-ico-btn hold" title={tip} aria-label={tip} onpointerdown={onDown} onpointerup={onUp} onpointerleave={onUp} onpointercancel={onUp}>
+    <VaultIcon name="eye" size={12} />
+  </button>
+{/snippet}
   <div class="va-subbar">
-    <div class="va-sub-left" role="tablist" aria-label={zh ? "资产分类" : "Categories"}>
-      {#each (["all", "account", "core", "network"] as TopCat[]) as cat (cat)}
-        <button
-          class="va-cat"
-          class:on={selectedCat === cat && !inRecycle}
-          role="tab"
-          aria-selected={selectedCat === cat && !inRecycle}
-          onclick={() => { selectedCat = cat; inRecycle = false; selectedGroupId = null; }}
-        >
-          {#if cat === "all"}
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" stroke="currentColor" stroke-width="1.2"/><rect x="9" y="2" width="5" height="5" stroke="currentColor" stroke-width="1.2"/><rect x="2" y="9" width="5" height="5" stroke="currentColor" stroke-width="1.2"/><rect x="9" y="9" width="5" height="5" stroke="currentColor" stroke-width="1.2"/></svg>
-          {:else if cat === "account"}
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="5.5" r="2.8" stroke="currentColor" stroke-width="1.2"/><path d="M3 13.5c0-2.5 2.2-4 5-4s5 1.5 5 4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-          {:else if cat === "core"}
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><line x1="2" y1="6.8" x2="14" y2="6.8" stroke="currentColor" stroke-width="1"/></svg>
-          {:else}
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5.5" cy="8" r="2.5" stroke="currentColor" stroke-width="1.2"/><path d="M8 8h6M11.5 8v2.5M13.5 8v1.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-          {/if}
-          <span>{catLabel(cat)}</span>
-          <span class="f-mono va-cnt">{catCount(cat)}</span>
-        </button>
-      {/each}
+    <div class="va-sub-left">
+      <VernierTabs
+        items={topCatTabs}
+        activeKey={inRecycle ? "" : selectedCat}
+        size="compact"
+        ariaLabel={zh ? "资产分类" : "Categories"}
+        onSelect={(k) => { selectedCat = k as TopCat; inRecycle = false; selectedGroupId = null; }}
+      />
     </div>
     <div class="va-sub-right">
       <input class="va-search" placeholder={zh ? "搜索名称 / 账号 / 邮箱 / 尾号 / 地区" : "Search"} bind:value={query} aria-label={zh ? "实时搜索" : "Search"} />
-      <div class="seg" role="tablist" aria-label={zh ? "视图" : "View"}>
-        <button class="seg-b" class:on={viewMode === "cards"} onclick={() => { viewMode = "cards"; }}>{zh ? "标准卡" : "Cards"}</button>
-        <button class="seg-b" class:on={viewMode === "table"} onclick={() => { viewMode = "table"; }}>{zh ? "高密表" : "Dense"}</button>
-      </div>
+      <VernierTabs
+        items={viewModeTabs}
+        activeKey={viewMode}
+        size="compact"
+        ariaLabel={zh ? "视图" : "View"}
+        onSelect={(k) => { viewMode = k as "cards" | "table" | "board"; }}
+      />
       {#if !isPreview}
         <button class="btn-gold" onclick={() => openCreate()}>{zh ? "+ 新建资产" : "+ New"}</button>
       {:else}
@@ -1482,19 +1821,93 @@
 
   <div class="va-cols">
     <section class="v-col v-left" aria-label={zh ? "分组" : "Groups"}>
-      <div class="v-col-head">{zh ? "分组" : "Groups"}</div>
-      <div class="v-body">
-        <button class="g-row" class:on={!inRecycle && !selectedGroupId} onclick={() => { inRecycle = false; selectedGroupId = null; }}>
-          <span>{zh ? "全部分组" : "All groups"}</span><span class="f-mono g-cnt">{entities.length}</span>
-        </button>
-        {#each groups as g (g.id)}
-          <button class="g-row" class:on={!inRecycle && selectedGroupId === g.id} onclick={() => { inRecycle = false; selectedGroupId = g.id; }}>
-            <span class="g-name">{g.name}</span><span class="f-mono g-cnt">{groupCount(g.id)}</span>
+      <div class="v-col-head">
+        <span>{zh ? "分组" : "Groups"}</span>
+        {#if !isPreview}
+          <button
+            class="ico-mini"
+            title={zh ? "新建分组" : "New group"}
+            aria-label={zh ? "新建分组" : "New group"}
+            onclick={() => { newGroupOpen = !newGroupOpen; newGroupName = ""; }}
+          >
+            <VaultIcon name="folder_plus" size={13} />
           </button>
+        {/if}
+      </div>
+      <div class="v-body">
+        {#if newGroupOpen}
+          <div class="g-create">
+            <input
+              class="g-in"
+              placeholder={zh ? "输入分组名回车…" : "Group name…"}
+              bind:value={newGroupName}
+              onkeydown={(e) => {
+                if (e.key === "Enter") void createGroupInline();
+                if (e.key === "Escape") newGroupOpen = false;
+              }}
+            />
+            <button class="cp" onclick={() => void createGroupInline()} aria-label={zh ? "保存" : "Save"}><VaultIcon name="check" size={12} /></button>
+          </div>
+        {/if}
+
+        <button class="g-row" class:on={!inRecycle && !selectedGroupId} onclick={() => { inRecycle = false; selectedGroupId = null; }}>
+          <span class="g-lhs"><VaultIcon name="folder" size={12} /><span class="g-name">{zh ? "全部分组" : "All groups"}</span></span>
+          <span class="f-mono g-cnt">{entities.length}</span>
+        </button>
+
+        {#each sortedGroups as g (g.id)}
+          <div
+            class="g-row-wrap row-hover-host"
+            class:dragging={dragGroupId === g.id}
+            draggable={!isPreview}
+            ondragstart={() => { dragGroupId = g.id; }}
+            ondragover={(e) => { e.preventDefault(); }}
+            ondrop={() => { void dropGroupOrder(g.id); }}
+            ondragend={() => { dragGroupId = null; }}
+            role="listitem"
+          >
+            {#if renamingGroupId === g.id}
+              <input
+                class="g-in"
+                bind:value={renamingGroupName}
+                onblur={() => { void commitRenameGroup(g.id); }}
+                onkeydown={(e) => {
+                  if (e.key === "Enter") void commitRenameGroup(g.id);
+                  if (e.key === "Escape") renamingGroupId = null;
+                }}
+              />
+            {:else}
+              <button
+                class="g-row"
+                class:on={!inRecycle && selectedGroupId === g.id}
+                onclick={() => { inRecycle = false; selectedGroupId = g.id; }}
+                ondblclick={() => { if (!isPreview) { renamingGroupId = g.id; renamingGroupName = g.name; } }}
+              >
+                <span class="g-lhs">
+                  {#if !isPreview}<span class="g-grip" aria-hidden="true"><VaultIcon name="grip" size={11} /></span>{/if}
+                  <span class="g-name">{g.name}</span>
+                </span>
+                <span class="g-rhs">
+                  {#if !isPreview}
+                    <span
+                      class="g-edit row-actions-reveal"
+                      role="button"
+                      tabindex="0"
+                      title={zh ? "重命名分组" : "Rename"}
+                      onclick={(e) => { e.stopPropagation(); renamingGroupId = g.id; renamingGroupName = g.name; }}
+                      onkeydown={(e) => { if (e.key === "Enter") { e.stopPropagation(); renamingGroupId = g.id; renamingGroupName = g.name; } }}
+                    ><VaultIcon name="edit" size={11} /></span>
+                  {/if}
+                  <span class="f-mono g-cnt">{groupCount(g.id)}</span>
+                </span>
+              </button>
+            {/if}
+          </div>
         {/each}
+
         <button class="g-row g-rec" class:on={inRecycle} onclick={() => { inRecycle = true; selectedGroupId = null; }}>
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 5h10M6 5V3.5h4V5M4.5 5l1 8h5l1-8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>{zh ? "回收站" : "Trash"}</span><span class="f-mono g-cnt">{archived.length}</span>
+          <span class="g-lhs"><VaultIcon name="trash" size={12} /><span>{zh ? "回收站" : "Trash"}</span></span>
+          <span class="f-mono g-cnt">{archived.length}</span>
         </button>
       </div>
     </section>
@@ -1509,10 +1922,15 @@
               <span class="badge"><VaultIcon name={normalizeEntityType(r.entity_type)} size={14} /></span>
               <span class="v-main">
                 <span class="v-name">{appState.mask ? "······" : r.display_name}</span>
-                <span class="v-sub">{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+                <span class="v-sub">
+                  <span>{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}</span>
+                  {#each summaryTags(r).slice(0, 2) as tg (tg)}
+                    <span class="v-tag">{tg}</span>
+                  {/each}
+                </span>
               </span>
-              <span class="dot" style={`background:${dot}`} title={statusLabel(r.status)}></span>
-              <span class="row-actions-reveal">
+              <span class="v-dot-col"><span class="dot" style={`background:${dot}`} title={statusLabel(r.status)}></span></span>
+              <span class="v-act-col row-actions-reveal">
                 <span
                   class="mini-copy"
                   role="button"
@@ -1527,26 +1945,50 @@
               <button class="tag tag-w v-sync" onclick={() => focusSyncConflict(r.id)}>[{zh ? "同步冲突" : "Conflict"}]</button>
             {/if}
           {/each}
-        {:else}
+        {:else if viewMode === "table"}
           <div class="v-table" role="table" aria-label={zh ? "高密表" : "Dense"}>
             {#each filtered as r (r.id)}
+              {@const dot = statusDot(r.status)}
               <button class="v-trow" class:on={selectedId === r.id} onclick={() => { void selectEntity(r.id); }}>
+                <span class="v-dot-col"><span class="dot" style={`background:${dot}`} title={statusLabel(r.status)}></span></span>
                 <span class="f-mono v-tname">{appState.mask ? "······" : r.display_name}</span>
                 <span class="v-tsub">{entityTypeLabel(r.entity_type)}{r.region_code ? ` · ${r.region_code}` : ""}</span>
-                <span
-                  class="mini-copy"
-                  role="button"
-                  tabindex="0"
-                  title={quickCopyLabel(r.entity_type)}
-                  onclick={(e) => { e.stopPropagation(); void quickCopy(r); }}
-                  onkeydown={(e) => { if (e.key === "Enter") { e.stopPropagation(); void quickCopy(r); } }}
-                >{quickCopyLabel(r.entity_type)}</span>
+                <span class="v-act-col">
+                  <span
+                    class="mini-copy"
+                    role="button"
+                    tabindex="0"
+                    title={quickCopyLabel(r.entity_type)}
+                    onclick={(e) => { e.stopPropagation(); void quickCopy(r); }}
+                    onkeydown={(e) => { if (e.key === "Enter") { e.stopPropagation(); void quickCopy(r); } }}
+                  >{quickCopyLabel(r.entity_type)}</span>
+                </span>
               </button>
+            {/each}
+          </div>
+        {:else}
+          <div class="v-board">
+            {#each boardColumns as [ty, rows] (ty)}
+              <div class="v-bgroup">
+                <div class="v-bhead">
+                  <VaultIcon name={ty as never} size={12} />
+                  <span>{entityTypeLabel(ty)}</span>
+                  <span class="f-mono v-count">{rows.length}</span>
+                </div>
+                {#each rows as r (r.id)}
+                  {@const dot = statusDot(r.status)}
+                  <button class="v-brow" class:on={selectedId === r.id} onclick={() => { void selectEntity(r.id); }}>
+                    <span class="dot" style={`background:${dot}`} title={statusLabel(r.status)}></span>
+                    <span class="v-bname">{appState.mask ? "······" : r.display_name}</span>
+                    {#if r.region_code}<span class="f-mono v-breg">{r.region_code}</span>{/if}
+                  </button>
+                {/each}
+              </div>
             {/each}
           </div>
         {/if}
         {#if filtered.length === 0}
-          <div class="v-empty">{isPreview ? (zh ? "预览模式 · 暂无持久化数据" : "Preview") : (zh ? "空库 · 暂无实体" : "Empty")}</div>
+          <div class="v-empty">{isPreview ? (zh ? "预览模式" : "Preview") : (zh ? "暂无资产" : "Empty")}</div>
         {/if}
       </div>
     </section>
@@ -1556,17 +1998,17 @@
         {@const ent = detail.entity}
         {@const attrs = ent.attributes as unknown as Record<string, unknown>}
         <div class="v-col-head v-detail-head">
+          <VaultIcon name={normalizeEntityType(ent.entity_type)} size={15} />
           <span class="d-title">{appState.mask ? "······" : ent.display_name}</span>
-          <span class="tag">{entityTypeLabel(ent.entity_type)}</span>
-          {#if ent.region_code}<span class="tag f-mono">{ent.region_code}</span>{/if}
-          {#each (ent.group_ids ?? []).slice(0, 2) as gid (gid)}<span class="tag">{groupName(gid)}</span>{/each}
+          <span class="dot" style={`background:${statusDot(ent.status)}`} title={statusLabel(ent.status)}></span>
           {#if syncSet.has(ent.id)}
             <button class="tag tag-w" onclick={() => focusSyncConflict(ent.id)}>[{zh ? "同步冲突" : "Conflict"}]</button>
           {/if}
           <span class="d-ops">
+            {@render copyIcon(`vault:${ent.id}:display_name`, zh ? "复制名称" : "Copy name", () => { void copyTextValue(ent.display_name, "display_name", ent.id); })}
             {#if !isPreview}
               <button class="cp" onclick={openEdit}><VaultIcon name="edit" size={12} /> {zh ? "编辑" : "Edit"}</button>
-              <button class="cp" onclick={() => { if (historyOpen) closeDrawer(true); else { navigationStore.entityHistoryEntityId = ent.id; openDrawer("entity_history"); } }}>{zh ? "历史版本" : "History"}</button>
+              <button class="cp" onclick={() => { if (historyOpen) closeDrawer(true); else { navigationStore.entityHistoryEntityId = ent.id; openDrawer("entity_history"); } }}><VaultIcon name="history" size={12} /> {zh ? "历史" : "History"}</button>
               {#if !inRecycle}
                 <button class="cp danger" onclick={() => { void doDelete(ent.id); }}><VaultIcon name="trash" size={12} /> {zh ? "移入回收站" : "Move to Trash"}</button>
               {:else}
@@ -1575,30 +2017,33 @@
             {/if}
           </span>
         </div>
+        <div class="d-meta-bar">
+          <span class="tag">{entityTypeLabel(ent.entity_type)}</span>
+          {#if ent.region_code}<span class="tag f-mono">{ent.region_code}</span>{/if}
+          {#each (ent.group_ids ?? []) as gid (gid)}<span class="tag"><VaultIcon name="folder" size={10} /> {groupName(gid)}</span>{/each}
+          {#each (ent.tags ?? []) as tg (tg)}<span class="tag tag-g"><VaultIcon name="tag" size={10} /> {tg}</span>{/each}
+        </div>
         <div class="v-body v-detail">
           {#if normalizeEntityType(ent.entity_type) === "platform_account" || normalizeEntityType(ent.entity_type) === "cloud_account"}
             {@const isCloud = normalizeEntityType(ent.entity_type) === "cloud_account"}
             {@const pwdRef = (attrs["password_ref"] ?? attrs["root_credential_ref"]) as SecretRef | undefined}
             {@const pwdKey = `pwd-${ent.id}`}
-            <div class="sh-row"><span class="sh-k">{zh ? "名称" : "Name"}</span><span class="sh-cell"><b>{appState.mask ? "······" : ent.display_name}</b><button class="cp" title={zh ? "复制名称" : "Copy"} onclick={() => { void copyTextValue(ent.display_name, "display_name", ent.id); }}><VaultIcon name="copy" size={12} /></button></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "登录网址" : "URL"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["login_url"] ?? attrs["console_url"] ?? "—")}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["login_url"] ?? attrs["console_url"] ?? ""), "url", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "登录网址" : "URL"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["login_url"] ?? attrs["console_url"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:url`, zh ? "复制网址" : "Copy URL", () => { void copyTextValue(String(attrs["login_url"] ?? attrs["console_url"] ?? ""), "url", ent.id); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "认证方式" : "Auth"}</span><span class="sh-cell">{attrs["login_method"] ? loginMethodLabel(String(attrs["login_method"])) : (attrs["service_type"] ? serviceTypeLabel(String(attrs["service_type"])) : "—")}</span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "用户名 / 邮箱" : "Account"}</span><span class="sh-cell"><span>{String(attrs["handle"] ?? attrs["account_id"] ?? "—")}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["handle"] ?? attrs["account_id"] ?? ""), "handle", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "用户名 / 邮箱" : "Account"}</span><span class="sh-cell"><span>{String(attrs["handle"] ?? attrs["account_id"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:handle`, zh ? "复制账号" : "Copy account", () => { void copyTextValue(String(attrs["handle"] ?? attrs["account_id"] ?? ""), "handle", ent.id); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "密码 / 根凭据" : "Secret"}</span><span class="sh-cell">
               <span class="f-mono">{revealed[pwdKey] ?? (pwdRef ? "········" : "—")}</span>
               {#if pwdRef}
-                <button class="cp hold" title={zh ? "按住显露" : "Hold"}
-                  onpointerdown={() => { void revealToKey(pwdRef.cold_blob_id, pwdKey, ent.id, "password"); }}
-                  onpointerup={() => hideKey(pwdKey)} onpointerleave={() => hideKey(pwdKey)}>{zh ? "按住显露" : "Hold"}</button>
-                <button class="cp" title={zh ? "隐私复制" : "Copy"} onclick={() => { void copySecretBlob(pwdRef.cold_blob_id, ent.id, "password", "password", "password_copy"); }}>{zh ? "复制" : "Copy"}</button>
+                {@render holdIcon(zh ? "按住显露密码" : "Hold to reveal", () => { void revealToKey(pwdRef.cold_blob_id, pwdKey, ent.id, "password"); }, () => hideKey(pwdKey))}
+                {@render copyIcon(`vault:${ent.id}:password`, zh ? "隐私复制密码" : "Copy secret", () => { void copySecretBlob(pwdRef.cold_blob_id, ent.id, "password", "password", "password_copy"); })}
               {/if}
             </span></div>
             <div class="sh-row"><span class="sh-k">2FA</span><span class="sh-cell">
               {#if totpCode}
                 <span class="f-mono">{appState.mask ? "······" : totpCode}</span><span class="f-mono t-left">{totpLeft}s</span>
-                <button class="cp" title={zh ? "复制动态码" : "Copy"} onclick={() => { void copyTextValue(totpCode, "totp", ent.id); }}>{zh ? "复制" : "Copy"}</button>
+                {@render copyIcon(`vault:${ent.id}:totp`, zh ? "复制动态码" : "Copy TOTP", () => { void copyTextValue(totpCode, "totp", ent.id); })}
               {:else}
-                <span class="t-empty">{zh ? "未配置，可点编辑补充" : "Not set"}</span>
+                <span class="t-empty">{zh ? "未配置" : "Not set"}</span>
               {/if}
             </span></div>
             {#if attrs["primary_email_id"]}
@@ -1618,7 +2063,7 @@
             {/if}
             <div class="sh-row"><span class="sh-k">{zh ? "归属分组" : "Group"}</span><span class="sh-cell">{(ent.group_ids ?? []).map(groupName).join("、") || "—"}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "地区" : "Region"}</span><span class="sh-cell"><span class="f-mono">{ent.region_code ?? "—"}</span>{#if !isPreview}<button class="cp" onclick={() => startInline("region_code", ent.region_code ?? "")} aria-label={zh ? "编辑" : "Edit"} title={zh ? "编辑" : "Edit"}><VaultIcon name="edit" size={12} /></button>{/if}</span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "备注" : "Notes"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["notes"] ?? ""), "notes", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "备注" : "Notes"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:notes`, zh ? "复制备注" : "Copy notes", () => { void copyTextValue(String(attrs["notes"] ?? ""), "notes", ent.id); })}</span></div>
             {#if (detail.edges ?? []).length > 0}
               <div class="sh-row"><span class="sh-k">{zh ? "关联底座" : "Linked Assets"}</span><span class="sh-cell">
                 {#each (detail.edges ?? []).slice(0, 6) as ed (ed.id)}
@@ -1632,16 +2077,49 @@
             {@const panKey = `pan-${ent.id}`}
             {@const cvvKey = `cvv-${ent.id}`}
             {@const last4 = String(attrs["last4"] ?? "")}
+            {@const expStr = typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "").slice(-2).padStart(2, "0")}` : "••/••"}
+            {@const cardPhys = computePhysicalState(ent.status, detail.risk?.max_weight ?? 0, attrs["expiry_year"], attrs["expiry_month"])}
+            <div class="vault-card-stage">
+              <PaymentFlipCard
+                cardId={`vault:${ent.id}`}
+                label={String(attrs["label"] ?? ent.display_name)}
+                {last4}
+                panDisplay={revealed[panKey] ?? ""}
+                expiry={expStr}
+                cvvDisplay={revealed[cvvKey] ?? "•••"}
+                zipDisplay={String(attrs["billing_postal_code"] ?? "•••••")}
+                holderName={attrs["holder_identity_id"] ? entityName(String(attrs["holder_identity_id"])) : ""}
+                currency={String(attrs["currency"] ?? "")}
+                material={vaultCardMaterial(ent.id)}
+                physicalState={cardPhys.state}
+                expiringDays={cardPhys.expiringDays}
+                onCopyField={(field: PaymentFieldKey, lbl: string) => {
+                  const lk = `card:vault:${ent.id}:${field}`;
+                  if (field === "pan" && panRef) void copySecretBlob(panRef.cold_blob_id, ent.id, "pan", lbl, "card_pan_copy", lk);
+                  else if (field === "cvv" && cvvRef) void copySecretBlob(cvvRef.cold_blob_id, ent.id, "cvv", lbl, "cvv_copy", lk);
+                  else if (field === "exp" && expStr !== "••/••") void copyTextValue(expStr, lbl, ent.id, lk);
+                  else if (field === "zip" && attrs["billing_postal_code"]) void copyTextValue(String(attrs["billing_postal_code"]), lbl, ent.id, lk);
+                }}
+              />
+            </div>
             <div class="sh-row"><span class="sh-k">{zh ? "发卡行 / 卡名" : "Label"}</span><span class="sh-cell"><b>{appState.mask ? "······" : String(attrs["label"] ?? ent.display_name)}</b></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "卡号" : "PAN"}</span><span class="sh-cell"><span class="f-mono">{revealed[panKey] ?? maskCardTail(last4)}</span>
-              {#if panRef}<button class="cp hold" title={zh ? "按住显露" : "Hold"} onpointerdown={() => { void revealToKey(panRef.cold_blob_id, panKey, ent.id, "pan"); }} onpointerup={() => hideKey(panKey)} onpointerleave={() => hideKey(panKey)}>{zh ? "按住显露" : "Hold"}</button>
-              <button class="cp" title={zh ? "纯数字复制" : "Digits"} onclick={() => { void copySecretBlob(panRef.cold_blob_id, ent.id, "pan", "pan", "card_pan_copy"); }}>{zh ? "复制" : "Copy"}</button>{/if}
+            <div class="sh-row"><span class="sh-k">{zh ? "卡号" : "PAN"}</span><span class="sh-cell">
+              <span class="f-mono secret-val" class:decoding={Boolean(decoding[panKey])} class:revealed={Boolean(revealed[panKey])}>
+                <VaultIcon name={revealed[panKey] ? "unlock" : "lock"} size={12} />
+                <span>{decoding[panKey] ?? revealed[panKey] ?? maskCardTail(last4)}</span>
+              </span>
+              {#if panRef}{@render holdIcon(zh ? "按住显露卡号" : "Hold to reveal PAN", () => { void revealToKey(panRef.cold_blob_id, panKey, ent.id, "pan"); }, () => hideKey(panKey))}
+              {@render copyIcon(`card:vault:${ent.id}:pan`, zh ? "复制卡号" : "Copy PAN", () => { void copySecretBlob(panRef.cold_blob_id, ent.id, "pan", "pan", "card_pan_copy", `card:vault:${ent.id}:pan`); })}{/if}
             </span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "持卡人" : "Holder"}</span><span class="sh-cell">{#if attrs["holder_identity_id"]}<button class="link" onclick={() => jumpEntity(String(attrs["holder_identity_id"]))}>{entityName(String(attrs["holder_identity_id"]))}</button>{:else}—{/if}</span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "有效期" : "Expiry"}</span><span class="sh-cell"><span class="f-mono">{typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "").slice(-2).padStart(2, "0")}` : "—"}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "")}` : "", "expiry", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
-            <div class="sh-row"><span class="sh-k">CVV</span><span class="sh-cell"><span class="f-mono">{revealed[cvvKey] ?? (cvvRef ? "···" : "—")}</span>
-              {#if cvvRef}<button class="cp hold" title={zh ? "按住显露" : "Hold"} onpointerdown={() => { void revealToKey(cvvRef.cold_blob_id, cvvKey, ent.id, "cvv"); }} onpointerup={() => hideKey(cvvKey)} onpointerleave={() => hideKey(cvvKey)}>{zh ? "按住显露" : "Hold"}</button>
-              <button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copySecretBlob(cvvRef.cold_blob_id, ent.id, "cvv", "cvv", "cvv_copy"); }}>{zh ? "复制" : "Copy"}</button>{/if}
+            <div class="sh-row"><span class="sh-k">{zh ? "有效期" : "Expiry"}</span><span class="sh-cell"><span class="f-mono">{typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "").slice(-2).padStart(2, "0")}` : "—"}</span>{@render copyIcon(`card:vault:${ent.id}:exp`, zh ? "复制有效期" : "Copy expiry", () => { void copyTextValue(typeof attrs["expiry_month"] === "number" ? `${String(attrs["expiry_month"]).padStart(2, "0")}/${String(attrs["expiry_year"] ?? "")}` : "", "expiry", ent.id, `card:vault:${ent.id}:exp`); })}</span></div>
+            <div class="sh-row"><span class="sh-k">CVV</span><span class="sh-cell">
+              <span class="f-mono secret-val" class:decoding={Boolean(decoding[cvvKey])} class:revealed={Boolean(revealed[cvvKey])}>
+                <VaultIcon name={revealed[cvvKey] ? "unlock" : "lock"} size={12} />
+                <span>{decoding[cvvKey] ?? revealed[cvvKey] ?? (cvvRef ? "···" : "—")}</span>
+              </span>
+              {#if cvvRef}{@render holdIcon(zh ? "按住显露 CVV" : "Hold to reveal CVV", () => { void revealToKey(cvvRef.cold_blob_id, cvvKey, ent.id, "cvv"); }, () => hideKey(cvvKey))}
+              {@render copyIcon(`card:vault:${ent.id}:cvv`, zh ? "复制 CVV" : "Copy CVV", () => { void copySecretBlob(cvvRef.cold_blob_id, ent.id, "cvv", "cvv", "cvv_copy", `card:vault:${ent.id}:cvv`); })}{/if}
             </span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "账单地址" : "Billing"}</span><span class="sh-cell">{#if attrs["billing_address_id"]}<button class="link" onclick={() => jumpEntity(String(attrs["billing_address_id"]))}>{entityName(String(attrs["billing_address_id"]))}</button>{:else}—{/if}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "归属分组" : "Group"}</span><span class="sh-cell">{(ent.group_ids ?? []).map(groupName).join("、") || "—"}</span></div>
@@ -1651,9 +2129,22 @@
               <div class="sh-row"><span class="sh-k">{zh ? "已绑账号" : "Bound Accounts"}</span><span class="sh-cell">{#each (detail.edges ?? []).slice(0, 8) as ed (ed.id)}<button class="link" onclick={() => jumpEntity(ed.from_entity_id === ent.id ? ed.to_entity_id : ed.from_entity_id)}>{entityName(ed.from_entity_id === ent.id ? ed.to_entity_id : ed.from_entity_id)}</button>{/each}</span></div>
             {/if}
           {:else if normalizeEntityType(ent.entity_type) === "email"}
-            <div class="sh-row"><span class="sh-k">{zh ? "邮箱地址" : "Email"}</span><span class="sh-cell"><b class="f-mono">{appState.mask ? "······" : String(attrs["address"] ?? ent.display_name)}</b><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["address"] ?? ""), "address", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "辅助恢复邮箱" : "Recovery"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["recovery_email"] ?? "—")}</span></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "接入协议与状态" : "Channel"}</span><span class="sh-cell"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><path d="M2.5 4.5 8 9l5.5-4.5" stroke="currentColor" stroke-width="1.2"/></svg><span class="dot" style="background:var(--ok)"></span><span class="f-mono">{mailChannelFor(String(attrs["address"] ?? ""))}</span></span></div>
+            {@const emTotpRef = attrs["totp_secret_ref"] as SecretRef | undefined}
+            {@const emBkRef = attrs["backup_codes_ref"] as SecretRef | undefined}
+            {@const emBkKey = `embk-${ent.id}`}
+            <div class="sh-row"><span class="sh-k">{zh ? "主邮箱" : "Email"}</span><span class="sh-cell"><b class="f-mono">{appState.mask ? "······" : String(attrs["address"] ?? ent.display_name)}</b>{@render copyIcon(`vault:${ent.id}:address`, zh ? "复制邮箱" : "Copy email", () => { void copyTextValue(String(attrs["address"] ?? ""), "address", ent.id); })}</span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "登录方式" : "Login"}</span><span class="sh-cell">{loginMethodLabel(String(attrs["login_method"] ?? "password"))}</span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "辅助恢复邮箱" : "Recovery Email"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["recovery_email"] ?? "—")}</span></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "恢复手机号" : "Recovery Phone"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["recovery_phone"] ?? "—")}</span></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "2FA 密钥" : "2FA Secret"}</span><span class="sh-cell">
+              <span class="f-mono">{emTotpRef ? (zh ? "已加密托管" : "Encrypted") : "—"}</span>
+              {#if emTotpRef}{@render copyIcon(`vault:${ent.id}:totp_secret`, zh ? "复制 2FA 密钥" : "Copy 2FA", () => { void copySecretBlob(emTotpRef.cold_blob_id, ent.id, "totp_secret", "2FA", "totp_copy"); })}{/if}
+            </span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "备用恢复码" : "Backup Codes"}</span><span class="sh-cell">
+              <span class="f-mono secret-val" class:decoding={Boolean(decoding[emBkKey])} class:revealed={Boolean(revealed[emBkKey])}>{decoding[emBkKey] ?? revealed[emBkKey] ?? (emBkRef ? "········" : "—")}</span>
+              {#if emBkRef}{@render holdIcon(zh ? "按住显露恢复码" : "Hold to reveal", () => { void revealToKey(emBkRef.cold_blob_id, emBkKey, ent.id, "backup_codes"); }, () => hideKey(emBkKey))}{/if}
+            </span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "收件通道" : "Channel"}</span><span class="sh-cell"><VaultIcon name="email" size={13} /><span class="dot" style="background:var(--ok)"></span><span class="f-mono">{mailChannelFor(String(attrs["address"] ?? ""))}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "归属分组" : "Group"}</span><span class="sh-cell">{(ent.group_ids ?? []).map(groupName).join("、") || "—"}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "地区" : "Region"}</span><span class="sh-cell"><span class="f-mono">{ent.region_code ?? "—"}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "备注" : "Notes"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span></span></div>
@@ -1661,9 +2152,33 @@
               <div class="sh-row"><span class="sh-k">{zh ? "已绑账号" : "Bound Accounts"}</span><span class="sh-cell">{#each (detail.edges ?? []).slice(0, 8) as ed (ed.id)}<button class="link" onclick={() => jumpEntity(ed.from_entity_id === ent.id ? ed.to_entity_id : ed.from_entity_id)}>{entityName(ed.from_entity_id === ent.id ? ed.to_entity_id : ed.from_entity_id)}</button>{/each}</span></div>
             {/if}
           {:else if normalizeEntityType(ent.entity_type) === "identity"}
-            <div class="sh-row"><span class="sh-k">{zh ? "中文名 / 显示名" : "Name"}</span><span class="sh-cell"><b>{appState.mask ? "······" : ent.display_name}</b><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(ent.display_name, "display_name", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
-            <div class="sh-row"><span class="sh-k">First</span><span class="sh-cell"><span>{String(attrs["first_name"] ?? "—")}</span><button class="cp" title="First" onclick={() => { void copyTextValue(String(attrs["first_name"] ?? ""), "first", ent.id); }}>{zh ? "复制 First" : "Copy First"}</button></span></div>
-            <div class="sh-row"><span class="sh-k">Last</span><span class="sh-cell"><span>{String(attrs["last_name"] ?? "—")}</span><button class="cp" title="Last" onclick={() => { void copyTextValue(String(attrs["last_name"] ?? ""), "last", ent.id); }}>{zh ? "复制 Last" : "Copy Last"}</button></span></div>
+            {@const doc0 = Array.isArray(attrs["documents"]) && attrs["documents"].length > 0 ? (attrs["documents"][0] as Record<string, unknown>) : null}
+            {@const idPhys = computePhysicalState(ent.status, detail.risk?.max_weight ?? 0, undefined, undefined, doc0?.["expiry_date"] ?? attrs["expiry_date"])}
+            {@const fullEn = [attrs["first_name"], attrs["last_name"]].filter(Boolean).join(" ")}
+            {@const linkedAddrs = identityAddressesFor(ent.id)}
+            <div class="vault-card-stage">
+              <IdentityFlipCard
+                entityId={ent.id}
+                displayName={ent.display_name}
+                englishName={fullEn}
+                regionCode={ent.region_code ?? "US"}
+                docType={String(doc0?.["doc_type"] ?? "PASSPORT").toUpperCase()}
+                docLast4={String(doc0?.["last4"] ?? "••••")}
+                docNumber={String(doc0?.["number_masked"] ?? doc0?.["number"] ?? "")}
+                dob={String(attrs["date_of_birth"] ?? "")}
+                issueDate={String(doc0?.["issue_date"] ?? "")}
+                expiryDate={String(doc0?.["expiry_date"] ?? "")}
+                addresses={linkedAddrs.length > 0 ? linkedAddrs : (attrs["address_line"] ? [{ id: "main", label: zh ? "主址" : "Primary", line: String(attrs["address_line"]), postalCode: String(attrs["postal_code"] ?? "") }] : [])}
+                hasColdScan={Boolean(doc0?.["scan_blob_id"] ?? attrs["scan_blob_id"])}
+                physicalState={idPhys.state}
+                expiringDays={idPhys.expiringDays}
+                onCopyField={(val, leaseKey, lbl) => { void vaultCardCopyWithLease(leaseKey, val, lbl, ent.id); }}
+                onOpenColdScan={() => { showToast(zh ? "需本地解锁冷块" : "Requires local unlock"); }}
+              />
+            </div>
+            <div class="sh-row"><span class="sh-k">{zh ? "中文名 / 显示名" : "Name"}</span><span class="sh-cell"><b>{appState.mask ? "······" : ent.display_name}</b>{@render copyIcon(`vault:${ent.id}:name`, zh ? "复制姓名" : "Copy name", () => { void copyTextValue(ent.display_name, "display_name", ent.id, `vault:${ent.id}:name`); })}</span></div>
+            <div class="sh-row"><span class="sh-k">First</span><span class="sh-cell"><span>{String(attrs["first_name"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:first`, zh ? "复制名 (First)" : "Copy First", () => { void copyTextValue(String(attrs["first_name"] ?? ""), "First", ent.id, `vault:${ent.id}:first`); }, "F")}</span></div>
+            <div class="sh-row"><span class="sh-k">Last</span><span class="sh-cell"><span>{String(attrs["last_name"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:last`, zh ? "复制姓 (Last)" : "Copy Last", () => { void copyTextValue(String(attrs["last_name"] ?? ""), "Last", ent.id, `vault:${ent.id}:last`); }, "L")}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "公司 / 组织" : "Org"}</span><span class="sh-cell"><span>{String(attrs["chinese_name"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "出生日期" : "DOB"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["date_of_birth"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "证件尾号" : "Doc"}</span><span class="sh-cell"><span class="f-mono">{(() => { const d = attrs["documents"]; if (Array.isArray(d) && d.length > 0) return String((d[0] as Record<string, unknown>)["last4"] ?? "—"); return "—"; })()}</span></span></div>
@@ -1674,20 +2189,81 @@
             <div class="sh-row"><span class="sh-k">{zh ? "街道 2" : "Street 2"}</span><span class="sh-cell"><span>{String(attrs["line2"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "城市" : "City"}</span><span class="sh-cell"><span>{String(attrs["city"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "州省" : "State"}</span><span class="sh-cell"><span>{String(attrs["admin_area"] ?? "—")}</span></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "邮编" : "ZIP"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["postal_code"] ?? "—")}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["postal_code"] ?? ""), "postal", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "邮编" : "ZIP"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["postal_code"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:postal`, zh ? "复制邮编" : "Copy ZIP", () => { void copyTextValue(String(attrs["postal_code"] ?? ""), "postal", ent.id); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "国家" : "Country"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["country_code"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "备注" : "Notes"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span></span></div>
           {:else if normalizeEntityType(ent.entity_type) === "phone"}
+            {@const rawNum = String(attrs["number_digits"] ?? "")}
+            {@const maskedNum = rawNum.length > 4 ? `${rawNum.slice(0, 3)} ••• ${rawNum.slice(-4)}` : (rawNum || "••• ••••")}
+            {@const ltRaw = String(attrs["line_type"] ?? "esim").toLowerCase()}
+            {@const ltBadge = ltRaw.includes("voip") ? "VoIP" : ltRaw.includes("esim") ? "eSIM" : "SIM"}
+            {@const simPhys = computePhysicalState(ent.status, detail.risk?.max_weight ?? 0, undefined, undefined, attrs["keep_alive_due"])}
+            <div class="vault-card-stage">
+              <SimFlipCard
+                entityId={ent.id}
+                carrier={String(attrs["carrier"] ?? ent.display_name)}
+                regionCode={ent.region_code ?? "US"}
+                countryCode={String(attrs["country_code"] ?? "+1")}
+                maskedNumber={maskedNum}
+                rawNumber={digitsOnly(rawNum)}
+                lineBadge={ltBadge}
+                iccid={String(attrs["iccid"] ?? "")}
+                eid={String(attrs["eid"] ?? "")}
+                pin={String(attrs["pin"] ?? "")}
+                puk={String(attrs["puk"] ?? "")}
+                keepAliveCycle={String(attrs["keep_alive_cycle"] ?? (zh ? "90D 保号" : "90D Keep-Alive"))}
+                linkedCount={(detail.edges ?? []).length}
+                physicalState={simPhys.state}
+                expiringDays={simPhys.expiringDays}
+                onCopyField={(val, leaseKey, lbl) => { void vaultCardCopyWithLease(leaseKey, val, lbl, ent.id); }}
+              />
+            </div>
             <div class="sh-row"><span class="sh-k">{zh ? "国家区号" : "Code"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["country_code"] ?? "—")}</span></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "号码" : "Number"}</span><span class="sh-cell"><span class="f-mono">{appState.mask ? "······" : String(attrs["number_digits"] ?? "")}</span><button class="cp" title={zh ? "纯数字复制" : "Digits"} onclick={() => { void copyTextValue(digitsOnly(String(attrs["number_digits"] ?? "")), "number", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "号码" : "Number"}</span><span class="sh-cell"><span class="f-mono">{appState.mask ? "······" : String(attrs["number_digits"] ?? "")}</span>{@render copyIcon(`sim:${ent.id}:num`, zh ? "纯数字复制号码" : "Copy digits", () => { void copyTextValue(digitsOnly(String(attrs["number_digits"] ?? "")), "number", ent.id, `sim:${ent.id}:num`); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "运营商" : "Carrier"}</span><span class="sh-cell"><span>{String(attrs["carrier"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">VoIP</span><span class="sh-cell"><span>{lineTypeLabel(String(attrs["line_type"] ?? "—"))}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "地区" : "Region"}</span><span class="sh-cell"><span class="f-mono">{ent.region_code ?? "—"}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "备注" : "Notes"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span></span></div>
           {:else if normalizeEntityType(ent.entity_type) === "proxy_node"}
             {@const pp = attrs["port"]}
+            {@const pHost = String(attrs["host"] ?? "")}
+            {@const pProto = String(attrs["protocol"] ?? "SOCKS5")}
+            {@const pState = runtimeNodeState(ent)}
+            {@const pRegion = ent.region_code ?? String(attrs["region_code"] ?? "US")}
+            {@const pZip = String(attrs["target_postal_code"] ?? "")}
+            {@const pSecretRef = attrs["password_ref"] as SecretRef | undefined}
+            <div class="vault-card-stage">
+              <RuntimeNodeFlipCard
+                entityId={ent.id}
+                title={ent.display_name}
+                kindBadge={proxyKindBadge(attrs)}
+                regionCode={pRegion}
+                groupLabel={(ent.group_ids ?? []).map(groupName).join(" / ")}
+                statusDotColor={runtimeNodeDotColor(pState)}
+                endpointMasked={maskNodeEndpoint(pHost, pp, pProto)}
+                endpointRaw={pHost ? (typeof pp === "number" ? `${pHost}:${pp}` : pHost) : ""}
+                fingerprintLabel={zh ? "出口 / 邮编" : "Exit / ZIP"}
+                fingerprintValue={pZip ? `${pRegion} · ${pZip}` : pRegion}
+                secretLabel={zh ? "认证口令" : "Auth"}
+                secretTail={pSecretRef ? "••••" : (zh ? "免密" : "None")}
+                hasSecret={Boolean(pSecretRef)}
+                material="titanium"
+                physicalState={pState}
+                leaseKeyFor={(f: RuntimeNodeField) =>
+                  f === "endpoint" ? `vault:${ent.id}:host` : f === "fingerprint" ? `vault:${ent.id}:region` : `vault:${ent.id}:proxy_auth`
+                }
+                onCopyField={(f, raw, label, lk) => {
+                  if (f === "secret" && pSecretRef) {
+                    void copySecretBlob(pSecretRef.cold_blob_id, ent.id, "proxy_auth", label, "private_copy", lk);
+                  } else {
+                    const val = f === "endpoint" ? pHost : raw;
+                    void copyTextValue(val, label, ent.id, lk);
+                  }
+                }}
+              />
+            </div>
             <div class="sh-row"><span class="sh-k">{zh ? "节点名称" : "Name"}</span><span class="sh-cell"><b>{appState.mask ? "······" : ent.display_name}</b></span></div>
-            <div class="sh-row"><span class="sh-k">Host</span><span class="sh-cell"><span class="f-mono">{String(attrs["host"] ?? "—")}</span><button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copyTextValue(String(attrs["host"] ?? ""), "host", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">Host</span><span class="sh-cell"><span class="f-mono">{String(attrs["host"] ?? "—")}</span>{@render copyIcon(`vault:${ent.id}:host`, zh ? "复制主机" : "Copy host", () => { void copyTextValue(String(attrs["host"] ?? ""), "host", ent.id); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "端口 / 协议" : "Port"}</span><span class="sh-cell"><span class="f-mono">{typeof pp === "number" ? pp : "—"} · {proxyProtoLabel(String(attrs["protocol"] ?? "—"))}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "地区与邮编" : "Region"}</span><span class="sh-cell"><span class="f-mono">{ent.region_code ?? String(attrs["region_code"] ?? "—")} · {String(attrs["target_postal_code"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "风险备注" : "Risk"}</span><span class="sh-cell"><span>{String(attrs["notes"] ?? "—")}</span></span></div>
@@ -1695,13 +2271,46 @@
           {:else if normalizeEntityType(ent.entity_type) === "ssh_key"}
             {@const pkRef = attrs["private_key_ref"] as SecretRef | undefined}
             {@const pkKey = `pk-${ent.id}`}
+            {@const sState = runtimeNodeState(ent)}
+            {@const sAlgo = String(attrs["algorithm"] ?? "Ed25519")}
+            {@const sPub = String(attrs["public_key"] ?? "")}
+            {@const sFp = String(attrs["fingerprint"] ?? "—")}
+            <div class="vault-card-stage">
+              <RuntimeNodeFlipCard
+                entityId={ent.id}
+                title={ent.display_name}
+                kindBadge="SSH"
+                regionCode={sAlgo.toUpperCase()}
+                groupLabel={(ent.group_ids ?? []).map(groupName).join(" / ")}
+                statusDotColor={runtimeNodeDotColor(sState)}
+                endpointMasked={sPub ? `${sAlgo} ··· ${sPub.slice(-10)}` : sAlgo}
+                endpointRaw={sPub}
+                fingerprintLabel={zh ? "密钥指纹" : "Fingerprint"}
+                fingerprintValue={sFp}
+                secretLabel={zh ? "私钥" : "Private"}
+                secretTail={pkRef ? "••••" : "—"} 
+                hasSecret={Boolean(pkRef)}
+                material="obsidian"
+                physicalState={sState}
+                leaseKeyFor={(f: RuntimeNodeField) =>
+                  f === "endpoint" ? `vault:${ent.id}:public_key` : f === "fingerprint" ? `vault:${ent.id}:fingerprint` : `vault:${ent.id}:private_key`
+                }
+                onCopyField={(f, raw, label, lk) => {
+                  if (f === "secret" && pkRef) {
+                    void copySecretBlob(pkRef.cold_blob_id, ent.id, "private_key", label, "private_copy", lk);
+                  } else {
+                    void copyTextValue(raw, label, ent.id, lk);
+                  }
+                }}
+              />
+            </div>
             <div class="sh-row"><span class="sh-k">{zh ? "名称" : "Name"}</span><span class="sh-cell"><b>{ent.display_name}</b></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "算法" : "Algo"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["algorithm"] ?? "—")}</span></span></div>
-            <div class="sh-row"><span class="sh-k">{zh ? "公钥" : "Public"}</span><span class="sh-cell"><span class="f-mono clip">{String(attrs["public_key"] ?? "—").slice(0, 42)}…</span><button class="cp" title={zh ? "复制公钥" : "Copy"} onclick={() => { void copyTextValue(String(attrs["public_key"] ?? ""), "public_key", ent.id); }}>{zh ? "复制" : "Copy"}</button></span></div>
+            <div class="sh-row"><span class="sh-k">{zh ? "公钥" : "Public"}</span><span class="sh-cell"><span class="f-mono clip">{String(attrs["public_key"] ?? "—").slice(0, 42)}…</span>{@render copyIcon(`vault:${ent.id}:public_key`, zh ? "复制公钥" : "Copy public key", () => { void copyTextValue(String(attrs["public_key"] ?? ""), "public_key", ent.id); })}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "指纹" : "FP"}</span><span class="sh-cell"><span class="f-mono">{String(attrs["fingerprint"] ?? "—")}</span></span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "私钥" : "Private"}</span><span class="sh-cell"><span class="f-mono">{revealed[pkKey] ?? (pkRef ? "········" : "—")}</span>
-              {#if pkRef}<button class="cp hold" title={zh ? "按住显露" : "Hold"} onpointerdown={() => { void revealToKey(pkRef.cold_blob_id, pkKey, ent.id, "private_key"); }} onpointerup={() => hideKey(pkKey)} onpointerleave={() => hideKey(pkKey)}>{zh ? "按住显露" : "Hold"}</button>
-              <button class="cp" title={zh ? "复制" : "Copy"} onclick={() => { void copySecretBlob(pkRef.cold_blob_id, ent.id, "private_key", "private_key"); }}>{zh ? "复制" : "Copy"}</button>{/if}
+              {#if pkRef}{@render holdIcon(zh ? "按住显露私钥" : "Hold to reveal", () => { void revealToKey(pkRef.cold_blob_id, pkKey, ent.id, "private_key"); }, () => hideKey(pkKey))}
+              {@render copyIcon(`vault:${ent.id}:private_key`, zh ? "复制私钥" : "Copy private key", () => { void copySecretBlob(pkRef.cold_blob_id, ent.id, "private_key", "private_key"); })}{/if}
             </span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "离线签名测试" : "Sign"}</span><span class="sh-cell"><input class="sh-input" bind:value={signChallenge} aria-label="challenge" /><button class="cp" disabled={signing} onclick={() => { void testSignFor(ent.id); }}>{zh ? "签名" : "Sign"}</button>{#if signResult}<span class="f-mono">{signResult}</span>{/if}</span></div>
             <div class="sh-row"><span class="sh-k">{zh ? "绑定云主机" : "Bind"}</span><span class="sh-cell"><button class="cp" onclick={() => { void bindToCloud(ent.id); }}>{zh ? "绑定至云账户" : "Bind"}</button></span></div>
@@ -1715,10 +2324,15 @@
             <div class="sh-row edit-row"><span class="sh-k">{zh ? "编辑中" : "Editing"}</span><span class="sh-cell"><input class="sh-input" bind:value={editingValue} /><button class="cp" onclick={() => { void commitInline(); }}>{zh ? "保存" : "Save"}</button><button class="cp" onclick={cancelInline}>{zh ? "取消" : "Cancel"}</button></span></div>
           {/if}
 
-          <div class="sh-row"><span class="sh-k">{zh ? "历史" : "History"} ({historyList.length})</span><span class="sh-cell"><button class="cp" onclick={() => { navigationStore.entityHistoryEntityId = ent.id; if (historyOpen) closeDrawer(true); else openDrawer("entity_history"); }}>{historyOpen ? (zh ? "收起" : "Hide") : (zh ? "历史版本" : "History")}</button></span></div>
         </div>
       {:else}
-        <div class="v-empty">{zh ? "左侧选择一条资产查看完整档案" : "Select an asset"}</div>
+        <CategoryOverview
+          category={selectedCat}
+          {inRecycle}
+          items={filtered.map((s) => ({ ...s, tags: summaryTags(s), attributes: {} as Entity["attributes"], created_at: s.updated_at }))}
+          onCreate={!isPreview ? (preset) => openCreate(preset) : undefined}
+          onSelectRegion={(rg) => { query = rg; }}
+        />
       {/if}
     </section>
   </div>
@@ -1774,9 +2388,25 @@
           {#if groups.length === 0}<span class="muted">{zh ? "暂无分组" : "No groups"}</span>{/if}
         </div>
 
-        <label class="f-row"><span class="f-lbl">{zh ? "标签（逗号分隔，选填）" : "Tags"}</span><input class="f-in f-mono" placeholder={zh ? "vip, 常用" : "vip, primary"} bind:value={form.tags} /></label>
+        <div class="f-row">
+          <span class="f-lbl">{zh ? "标签" : "Tags"}</span>
+          <TagPills bind:tags={formTags} suggestions={allVaultTags} />
+        </div>
 
         {#if drawerType === "platform_account"}
+          <div class="f-row">
+            <span class="f-lbl">{zh ? "预设平台" : "Quick platform presets (or enter custom)"}</span>
+            <div class="preset-cats">
+              {#each PLATFORM_CATEGORIES as pc (pc.key)}
+                <button type="button" class="pcat-b" class:on={presetCat === pc.key} onclick={() => { presetCat = pc.key; }}>{zh ? pc.zh : pc.en}</button>
+              {/each}
+            </div>
+            <div class="preset-grid">
+              {#each PLATFORM_PRESETS.filter((p) => p.category === presetCat) as p (p.id)}
+                <button type="button" class="pitem-b" class:on={form.platformName === p.name} onclick={() => applyPlatformPreset(p)}>{p.name}</button>
+              {/each}
+            </div>
+          </div>
           <label class="f-row"><span class="f-lbl">{zh ? "平台名" : "Platform"}</span><input class="f-in" placeholder="GitHub" bind:value={form.platformName} /></label>
           <label class="f-row"><span class="f-lbl">{zh ? "服务类型" : "Service"}</span><select class="f-in" bind:value={form.serviceType}><option value="cloud_servers">{zh ? "云与服务器" : "Cloud & Servers"}</option><option value="ai_compute">{zh ? "AI 与算力" : "AI & Compute"}</option><option value="finance_payments">{zh ? "金融与支付" : "Finance & Payments"}</option><option value="dev_ops">{zh ? "开发与运维" : "Dev & Ops"}</option><option value="subscriptions">{zh ? "订阅服务" : "Subscriptions"}</option><option value="network_proxies">{zh ? "网络与代理" : "Network & Proxies"}</option><option value="social_custom">{zh ? "社交与通用" : "Social & General"}</option></select></label>
           <label class="f-row"><span class="f-lbl">{zh ? "登录网址" : "URL"}</span><input class="f-in f-mono" placeholder="https://…" bind:value={form.loginUrl} /></label>
@@ -1799,35 +2429,115 @@
           </div>
           <label class="f-row"><span class="f-lbl">{zh ? "根凭据（留空保留）" : "Root secret"}</span><input class="f-in f-mono" type="password" autocomplete="new-password" placeholder="·······" bind:value={form.rootCred} /></label>
         {:else if drawerType === "card"}
-          <div class="f-grid">
-            <label class="f-row"><span class="f-lbl">{zh ? "发卡行 / 卡名" : "Label"}</span><input class="f-in" bind:value={form.label} /></label>
-            <label class="f-row"><span class="f-lbl">{zh ? "品牌" : "Brand"}</span><select class="f-in" bind:value={form.brand}><option value="other">—</option><option value="visa">Visa</option><option value="mastercard">Mastercard</option><option value="amex">Amex</option><option value="unionpay">UnionPay</option><option value="jcb">JCB</option><option value="discover">Discover</option></select></label>
-          </div>
-          <label class="f-row"><span class="f-lbl">{zh ? "卡号（必填，12~19 位）" : "PAN"}</span><input class="f-in f-mono" inputmode="numeric" placeholder="6225 …" bind:value={form.pan} /></label>
+          <label class="f-row">
+            <span class="f-lbl">{zh ? "卡号" : "Card Number (4-digit format · 6-digit offline BIN)"}</span>
+            <input
+              class="f-in f-mono"
+              inputmode="numeric"
+              placeholder="4532 8810 2940 4821"
+              value={form.pan}
+              oninput={(e) => handlePanInput(e.currentTarget.value)}
+            />
+          </label>
+          {#if binMatched}
+            <div class="bin-chip f-mono">
+              <VaultIcon name="check" size={12} />
+              <span>BIN {binMatched.bin} · {binMatched.issuer} · {binMatched.brand.toUpperCase()} · {binMatched.country || "—"}</span>
+            </div>
+          {/if}
           {#if formErrors.pan}<div class="f-err">{formErrors.pan}</div>{/if}
           <div class="f-grid">
-            <label class="f-row"><span class="f-lbl">MM/YY</span><input class="f-in f-mono" placeholder="08/27" bind:value={form.expiry} /></label>
-            <label class="f-row"><span class="f-lbl">CVV</span><input class="f-in f-mono" inputmode="numeric" placeholder="···" bind:value={form.cvv} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "发卡行 / 卡名（可自动识别）" : "Issuer / Label"}</span><input class="f-in" placeholder={zh ? "输入前 6 位自动填充" : "Auto-filled via BIN"} bind:value={form.label} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "卡组织" : "Brand"}</span><select class="f-in" bind:value={form.brand}><option value="other">—</option><option value="visa">Visa</option><option value="mastercard">Mastercard</option><option value="amex">Amex</option><option value="unionpay">UnionPay</option><option value="jcb">JCB</option><option value="discover">Discover</option></select></label>
+          </div>
+          <div class="f-grid">
+            <label class="f-row"><span class="f-lbl">{zh ? "有效期 (MM/YY)" : "Expiry (MM/YY)"}</span><input class="f-in f-mono" placeholder="08/28" bind:value={form.expiry} /></label>
+            <label class="f-row"><span class="f-lbl">CVV</span><input class="f-in f-mono" type="password" inputmode="numeric" placeholder="···" bind:value={form.cvv} /></label>
           </div>
           {#if formErrors.expiry}<div class="f-err">{formErrors.expiry}</div>{/if}
           {#if formErrors.cvv}<div class="f-err">{formErrors.cvv}</div>{/if}
-          <div class="f-grid">
-            <label class="f-row"><span class="f-lbl">{zh ? "持卡人" : "Holder"}</span><select class="f-in" bind:value={form.holderId}><option value="">—</option>{#each entities.filter((e) => normalizeEntityType(e.entity_type) === "identity") as im (im.id)}<option value={im.id}>{im.display_name}</option>{/each}</select></label>
-            <label class="f-row"><span class="f-lbl">{zh ? "账单地址（选填，空则自动建）" : "Billing"}</span><select class="f-in" bind:value={form.billingId}><option value="">— {zh ? "自动建" : "Auto"}</option>{#each entities.filter((e) => normalizeEntityType(e.entity_type) === "address") as ad (ad.id)}<option value={ad.id}>{ad.display_name}</option>{/each}</select></label>
+
+          <div class="f-row">
+            <div class="f-lbl-row">
+              <span class="f-lbl">{zh ? "持卡人" : "Cardholder"}</span>
+              {#if !isPreview}
+                <button type="button" class="cp" onclick={() => { quickHolderOpen = !quickHolderOpen; }}>
+                  <VaultIcon name="plus" size={11} /> {zh ? "快捷新建持卡人" : "New holder"}
+                </button>
+              {/if}
+            </div>
+            <select class="f-in" bind:value={form.holderId}>
+              <option value="">—</option>
+              {#each entities.filter((e) => normalizeEntityType(e.entity_type) === "identity") as im (im.id)}
+                <option value={im.id}>{im.display_name}</option>
+              {/each}
+            </select>
+            {#if quickHolderOpen}
+              <div class="inline-subcard">
+                <input class="f-in" placeholder={zh ? "持卡人显示名" : "Display name"} bind:value={quickHolderName} />
+                <div class="f-grid">
+                  <input class="f-in" placeholder={zh ? "名（选填）" : "First name"} bind:value={quickHolderFirst} />
+                  <input class="f-in" placeholder={zh ? "姓（选填）" : "Last name"} bind:value={quickHolderLast} />
+                </div>
+                <div class="paste-row">
+                  <button type="button" class="btn-gold" disabled={quickHolderSaving} onclick={() => void createQuickHolder()}>{zh ? "创建并选中" : "Create & Select"}</button>
+                  <button type="button" class="cp" onclick={() => { quickHolderOpen = false; }}>{zh ? "取消" : "Cancel"}</button>
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <div class="f-row">
+            <div class="f-lbl-row">
+              <span class="f-lbl">{zh ? "账单地址模式" : "Billing Address Mode"}</span>
+              <div class="seg">
+                <button type="button" class="seg-b" class:on={cardBillingMode === "card"} onclick={() => { cardBillingMode = "card"; }}>{zh ? "随卡账单地址" : "Card Billing"}</button>
+                <button type="button" class="seg-b" class:on={cardBillingMode === "separate"} onclick={() => { cardBillingMode = "separate"; }}>{zh ? "独立地址簿" : "Separate"}</button>
+              </div>
+            </div>
+            {#if cardBillingMode === "separate"}
+              <select class="f-in" bind:value={form.billingId}>
+                <option value="">— {zh ? "选择已有独立地址" : "Pick existing address"}</option>
+                {#each entities.filter((e) => normalizeEntityType(e.entity_type) === "address") as ad (ad.id)}
+                  <option value={ad.id}>{ad.display_name}</option>
+                {/each}
+              </select>
+            {:else}
+              <div class="inline-subcard">
+                <input class="f-in" placeholder={zh ? "随卡街道地址（留空则沿用默认）" : "Street address (optional)"} bind:value={cardBillLine1} />
+                <div class="f-grid">
+                  <input class="f-in" placeholder={zh ? "城市" : "City"} bind:value={cardBillCity} />
+                  <input class="f-in" placeholder={zh ? "州 / 省" : "State"} bind:value={cardBillState} />
+                </div>
+                <div class="f-grid">
+                  <input class="f-in f-mono" placeholder={zh ? "邮编 (ZIP)" : "ZIP"} bind:value={cardBillPostal} />
+                  <input class="f-in f-mono" placeholder={zh ? "国家码 (US)" : "Country (US)"} bind:value={cardBillCountry} />
+                </div>
+              </div>
+            {/if}
           </div>
           <label class="f-row"><span class="f-lbl">{zh ? "币种" : "Currency"}</span><input class="f-in f-mono" placeholder="USD" bind:value={form.currency} /></label>
         {:else if drawerType === "email"}
-          <label class="f-row"><span class="f-lbl">{zh ? "邮箱地址（必填）" : "Address"}</span><input class="f-in f-mono" placeholder="name@example.com" bind:value={form.emailAddr} /></label>
+          <label class="f-row"><span class="f-lbl">{zh ? "主邮箱地址（必填）" : "Primary Email (required)"}</span><input class="f-in f-mono" placeholder="name@example.com" bind:value={form.emailAddr} /></label>
           {#if formErrors.emailAddr}<div class="f-err">{formErrors.emailAddr}</div>{/if}
-          <label class="f-row"><span class="f-lbl">{zh ? "辅助恢复邮箱" : "Recovery"}</span><input class="f-in f-mono" bind:value={form.recoveryEmail} /></label>
           <div class="f-grid">
-            <label class="f-row"><span class="f-lbl">{zh ? "登录方式" : "Method"}</span><select class="f-in" bind:value={form.emailMethod}><option value="password">{zh ? "密码" : "Password"}</option><option value="passkey">Passkey</option><option value="oauth_google">Google</option><option value="oauth_github">GitHub</option></select></label>
-            <label class="f-row"><span class="f-lbl">{zh ? "归属身份" : "Owner"}</span><select class="f-in" bind:value={form.ownerId}><option value="">—</option>{#each entities.filter((e) => normalizeEntityType(e.entity_type) === "identity") as im (im.id)}<option value={im.id}>{im.display_name}</option>{/each}</select></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "辅助恢复邮箱" : "Recovery Email"}</span><input class="f-in f-mono" placeholder="backup@example.com" bind:value={form.recoveryEmail} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "恢复手机号" : "Recovery Phone"}</span><input class="f-in f-mono" placeholder="+1 …" bind:value={form.recoveryPhone} /></label>
           </div>
+          <div class="f-grid">
+            <label class="f-row"><span class="f-lbl">{zh ? "登录方式" : "Login Method"}</span><select class="f-in" bind:value={form.emailMethod}><option value="password">{zh ? "密码" : "Password"}</option><option value="passkey">Passkey</option><option value="oauth_google">Google</option><option value="oauth_github">GitHub</option></select></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "归属身份" : "Owner Identity"}</span><select class="f-in" bind:value={form.ownerId}><option value="">—</option>{#each entities.filter((e) => normalizeEntityType(e.entity_type) === "identity") as im (im.id)}<option value={im.id}>{im.display_name}</option>{/each}</select></label>
+          </div>
+          <div class="f-grid">
+            <label class="f-row"><span class="f-lbl">{zh ? "账号创建日期" : "Created Date"}</span><input class="f-in f-mono" placeholder="2024-06" bind:value={form.emailCreatedDate} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "常用登录地区 / 设备" : "Usual Region / Device"}</span><input class="f-in" placeholder={zh ? "如 US-CA · MacBook" : "e.g. US-CA · MacBook"} bind:value={form.emailDeviceNote} /></label>
+          </div>
+          <label class="f-row"><span class="f-lbl">{zh ? "2FA 密钥（留空保留）" : "2FA Secret (optional)"}</span><input class="f-in f-mono" placeholder="JBSW…" bind:value={form.emailTotp} /></label>
+          <label class="f-row"><span class="f-lbl">{zh ? "备用恢复码（加密托管）" : "Backup Recovery Codes"}</span><textarea class="dr-area f-mono" rows={2} placeholder={zh ? "每行或空格分隔 8 位恢复码" : "Space or newline separated codes"} bind:value={form.emailBackupCodes}></textarea></label>
         {:else if drawerType === "identity"}
           <div class="f-grid">
-            <label class="f-row"><span class="f-lbl">First</span><input class="f-in" bind:value={form.firstName} /></label>
-            <label class="f-row"><span class="f-lbl">Last</span><input class="f-in" bind:value={form.lastName} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "名" : "First Name"}</span><input class="f-in" bind:value={form.firstName} /></label>
+            <label class="f-row"><span class="f-lbl">{zh ? "姓" : "Last Name"}</span><input class="f-in" bind:value={form.lastName} /></label>
           </div>
           <label class="f-row"><span class="f-lbl">{zh ? "公司 / 组织" : "Org"}</span><input class="f-in" bind:value={form.companyName} /></label>
           <div class="f-grid">
@@ -1937,15 +2647,13 @@
   .va { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-0); color: var(--t-1); font-size: 0.925rem; }
   .va-subbar { height: 40px; min-height: 40px; max-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--l-1); background: var(--bg-1); overflow: visible; }
   .va-sub-left { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
-  .va-cat { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 1px solid transparent; border-radius: 2px; background: transparent; color: var(--t-2); font-size: 12.5px; white-space: nowrap; }
-  .va-cat.on { color: var(--t-1); border-color: var(--l-2); background: var(--bg-in); box-shadow: inset 2px 0 0 var(--gold); }
-  .va-cnt { font-size: 11.5px; color: var(--t-4); }
-  .va-sub-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .va-search { height: 26px; width: 220px; padding: 0 8px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-in); color: var(--t-1); font-size: 12px; outline: none; }
+  .va-sub-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .va-search { height: 26px; width: 208px; padding: 0 8px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-in); color: var(--t-1); font-size: 12px; outline: none; }
   .va-search:focus { border-color: var(--gold); }
-  .seg { display: inline-flex; border: 1px solid var(--l-2); border-radius: 2px; overflow: hidden; }
-  .seg-b { height: 26px; padding: 0 8px; font-size: 12px; color: var(--t-3); background: var(--bg-1); }
-  .seg-b.on { background: var(--bg-in); color: var(--t-1); box-shadow: inset 2px 0 0 var(--gold); }
+  .cp.v-ico-btn { width: auto; min-width: 24px; padding: 0 6px; justify-content: center; }
+  .cp.v-ico-btn.is-copied { min-width: 48px; border-color: var(--ok); color: var(--ok); }
+  .cp-ttl { font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .cp-tag { font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
   .btn-gold { height: 26px; padding: 0 10px; font-size: 12px; background: var(--gold); color: var(--gold-ink, #FAF7F1); font-weight: 600; border: 1px solid var(--gold); border-radius: 2px; white-space: nowrap; }
   .btn-ghost { height: 30px; padding: 0 10px; font-size: 12px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-1); color: var(--t-1); }
   .cp { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 7px; font-size: 12px; color: var(--t-2); border: 1px solid var(--l-1); border-radius: 2px; background: transparent; white-space: nowrap; }
@@ -1953,14 +2661,14 @@
   .cp.danger { color: var(--err); }
   .more-wrap { position: relative; }
   .more-btn { border-color: var(--l-2); }
-  .more-menu { position: absolute; right: 0; top: 30px; z-index: 140; display: flex; flex-direction: column; min-width: 140px; background: var(--bg-2); border: 1px solid var(--l-2); border-radius: 2px; padding: 4px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35); }
+  .more-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 150; display: flex; flex-direction: column; min-width: 148px; background: var(--bg-2); border: 1px solid var(--l-g); border-radius: 2px; padding: 4px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42); }
   .more-menu button { text-align: left; padding: 7px 8px; font-size: 12.5px; color: var(--t-1); border-radius: 2px; }
   .more-menu button:hover { background: var(--bg-in); }
   .va-matrix { border-bottom: 1px solid var(--l-1); background: var(--bg-1); padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; }
   .m-title { font-size: 12.5px; font-weight: 600; }
   .m-head, .m-row { display: grid; grid-template-columns: 110px repeat(6, 64px); gap: 6px; align-items: center; font-size: 12px; }
   .m-cell { color: var(--t-2); }
-  .va-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 190px 300px 1fr; }
+  .va-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: 204px 310px 1fr; }
   .v-col { min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--l-1); background: var(--bg-0); }
   .v-col:last-child { border-right: none; }
   .v-col-head { height: 32px; min-height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-bottom: 1px solid var(--l-1); font-size: 12.5px; font-weight: 600; background: var(--bg-1); white-space: nowrap; overflow: hidden; }
@@ -1972,21 +2680,21 @@
   .g-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .g-cnt { font-size: 11.5px; color: var(--t-4); }
   .g-rec { margin-top: 6px; border-top: 1px solid var(--l-1); border-radius: 0; padding-top: 8px; }
-  .v-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 8px; border: 1px solid transparent; border-radius: 2px; text-align: left; color: var(--t-1); background: transparent; }
+  .v-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) 14px 66px; align-items: center; gap: 8px; min-height: 38px; padding: 4px 8px; border: 1px solid transparent; border-radius: 2px; text-align: left; color: var(--t-1); background: transparent; width: 100%; }
   .v-row:hover { border-color: var(--l-1); }
   .v-row.on { background: var(--bg-in); border-color: var(--l-2); box-shadow: inset 2px 0 0 var(--gold); }
   .badge { width: 22px; height: 22px; min-width: 22px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; border: 1px solid var(--l-2); border-radius: 2px; color: var(--t-2); background: var(--bg-1); }
   .v-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .v-name { font-size: 0.96rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .v-sub { font-size: 0.885rem; color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dot { width: 7px; height: 7px; min-width: 7px; border-radius: 50%; }
+  .dot { width: 7px; height: 7px; min-width: 7px; min-height: 7px; border-radius: 50%; flex-shrink: 0; }
   .row-actions-reveal { opacity: 0; }
   .row-hover-host:hover .row-actions-reveal, .row-hover-host:focus-within .row-actions-reveal { opacity: 1; }
   .mini-copy { font-size: 11.5px; color: var(--t-3); border: 1px solid var(--l-2); border-radius: 2px; padding: 2px 5px; background: var(--bg-1); }
   .mini-copy:hover { color: var(--t-1); }
   .v-sync { align-self: flex-start; margin-left: 30px; }
   .v-table { display: flex; flex-direction: column; gap: 2px; }
-  .v-trow { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 2px; text-align: left; }
+  .v-trow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto 66px; align-items: center; gap: 8px; min-height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 2px; text-align: left; width: 100%; }
   .v-trow.on { background: var(--bg-in); border-color: var(--l-2); box-shadow: inset 2px 0 0 var(--gold); }
   .v-tname { font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .v-tsub { font-size: 11.5px; color: var(--t-4); }
@@ -2037,4 +2745,48 @@
   .h-row { display: flex; align-items: center; gap: 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
   .h-f { color: var(--t-3); }
   .h-v { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-2); }
+  .ico-mini { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 1px solid transparent; border-radius: 2px; background: transparent; color: var(--t-3); cursor: pointer; }
+  .ico-mini:hover { color: var(--gold); border-color: var(--l-g); background: var(--hov); }
+  .g-create { display: flex; align-items: center; gap: 4px; padding: 4px 2px 6px; }
+  .g-in { flex: 1; min-width: 0; height: 26px; padding: 0 6px; font-size: 0.84rem; border: 1px solid var(--gold); border-radius: 2px; background: var(--bg-in); color: var(--t-1); outline: none; }
+  .g-row-wrap { display: flex; flex-direction: column; }
+  .g-row-wrap.dragging { opacity: 0.45; }
+  .g-lhs { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+  .g-rhs { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .g-grip { color: var(--t-4); cursor: grab; display: inline-flex; }
+  .g-edit { color: var(--t-3); cursor: pointer; display: inline-flex; padding: 2px; }
+  .g-edit:hover { color: var(--gold); }
+
+  .v-dot-col { display: flex; align-items: center; justify-content: center; width: 14px; }
+  .v-act-col { display: flex; align-items: center; justify-content: flex-end; width: 66px; overflow: hidden; }
+  .v-tag { display: inline-flex; padding: 0 4px; margin-left: 4px; border: 1px solid var(--l-g); border-radius: 2px; color: var(--gold); font-size: 0.72rem; line-height: 1.4; }
+
+  .v-board { display: flex; flex-direction: column; gap: 10px; padding: 2px; }
+  .v-bgroup { border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-1); padding: 6px; display: flex; flex-direction: column; gap: 3px; }
+  .v-bhead { display: flex; align-items: center; gap: 6px; font-size: 0.82rem; font-weight: 600; color: var(--gold); padding: 2px 4px 4px; border-bottom: 1px solid var(--l-1); }
+  .v-brow { display: flex; align-items: center; gap: 7px; padding: 4px 6px; border: 1px solid transparent; border-radius: 2px; background: transparent; color: var(--t-1); text-align: left; font-size: 0.85rem; cursor: pointer; }
+  .v-brow:hover { border-color: var(--l-1); background: var(--hov); }
+  .v-brow.on { border-color: var(--l-2); background: var(--bg-in); box-shadow: inset 2px 0 0 var(--gold); }
+  .v-bname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .v-breg { font-size: 0.78rem; color: var(--t-4); }
+
+  .d-meta-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-1); }
+  .secret-val { display: inline-flex; align-items: center; gap: 5px; padding: 1px 6px; border-radius: 2px; border: 1px solid transparent; transition: border-color 0.14s, color 0.14s, background-color 0.14s; }
+  .secret-val.decoding { color: var(--gold); border-color: var(--l-g); background: var(--act); letter-spacing: 0.08em; }
+  .secret-val.revealed { color: var(--t-1); border-color: var(--l-2); background: var(--bg-in); }
+
+  .f-lbl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .bin-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--l-g); border-radius: 2px; background: var(--act); color: var(--gold); font-size: 0.8rem; }
+  .inline-subcard { display: flex; flex-direction: column; gap: 7px; padding: 8px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0); }
+  .preset-cats { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pcat-b { padding: 2px 7px; border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-0); color: var(--t-3); font-size: 0.78rem; cursor: pointer; }
+  .pcat-b.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .preset-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pitem-b { padding: 3px 8px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-2); color: var(--t-2); font-size: 0.8rem; cursor: pointer; }
+  .pitem-b:hover, .pitem-b.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .vault-card-stage {
+    width: 100%;
+    max-width: 312px;
+    margin: 4px 0 14px;
+  }
 </style>

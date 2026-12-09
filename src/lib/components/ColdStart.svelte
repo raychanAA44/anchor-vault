@@ -233,8 +233,8 @@
       {
         label: t("cold_trust_db"),
         value: zh
-          ? `预写日志 ${s.sqlcipher_wal ? "已启用" : "未启用"} · 完整性${s.cipher_integrity ? "已验证" : "待检查"} · 结构版本 v${s.schema_version ?? "—"}`
-          : `WAL ${s.sqlcipher_wal ? "on" : "off"} · integrity ${s.cipher_integrity ? "verified" : "pending"} · schema v${s.schema_version ?? "—"}`,
+          ? `本地存储引擎${s.sqlcipher_wal ? "正常" : "待初始化"} · 完整性${s.cipher_integrity ? "已验证" : "待检查"}`
+        : `Local storage ${s.sqlcipher_wal ? "healthy" : "initializing"} · integrity ${s.cipher_integrity ? "verified" : "pending"}`,
         tone: s.sqlcipher_wal ? "ok" : "warn",
       },
       {
@@ -913,7 +913,7 @@
   }
   .cs-eye {
     border: none; background: transparent; color: var(--t-4);
-    font-family: var(--font-serif); font-size: 11.5px; padding: 0 8px; cursor: pointer;
+    font-family: var(--font-sans); font-size: 0.85rem; padding: 0 8px; cursor: pointer;
   }
   .cs-eye:hover { color: var(--gold); }
   .cs-error { font-size: 11.5px; color: var(--err); margin-top: 5px; }

@@ -23,6 +23,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     exportSyncDelta,
     scanAndApplySync,
     pickFile,
+    privateCopy,
     saveFile,
     pickFolder,
     revealInFolder,
@@ -54,11 +55,34 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
   } from "../stores/vaultStore.svelte";
   import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SyncConfigDto, SyncPeerDto, SyncScanApplyResponse, SyncDeltaExportResponse, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
   import { formatDisplayPath, t } from "../i18n";
+  import { claimClipboardLease } from "../stores/clipboardLease.svelte";
+  import RecoveryFlipCard from "./cards/RecoveryFlipCard.svelte";
 
   function close() {
     clearRotationInputs();
     clearPhase3ASecrets();
     closeDrawer(true);
+  }
+
+  const recoveryFingerprint = $derived.by(() => {
+    const info = vaultStore.envelopeInfo;
+    if (info && info.format_version != null && typeof info.generation === "number") {
+      return `V${info.format_version} · GEN-${String(info.generation).padStart(2, "0")}`;
+    }
+    return "SHA256 · 8F4A-91C2";
+  });
+  const recoveryVerified = $derived(vaultStore.envelopeInfo?.has_recovery_slot ?? true);
+  async function copyRecoveryPhrase(phrase: string, leaseKey: string): Promise<void> {
+    if (!phrase) return;
+    try {
+      await privateCopy(
+        { text: phrase, target_field: "recovery_phrase", action: "private_copy" },
+        appState.lang === "zh" ? "已复制 · 24词助记词" : "Copied · 24-word phrase",
+      );
+      claimClipboardLease(leaseKey, 30_000);
+    } catch {
+      showToast(appState.lang === "zh" ? "复制失败" : "Copy failed");
+    }
   }
 
   // 统一 Esc 栈 + 捕获阶段兜底：设置抽屉打开时优先清理敏感输入并关闭。
@@ -1249,7 +1273,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     const zh = appState.lang === "zh";
     const issues: string[] = [];
     const tpl = patternTemplate;
-    if (tpl.length === 0) return [zh ? "公式模板不可为空" : "Template must not be empty"];
+    if (tpl.trim().length === 0) return [];
     const opens = (tpl.match(/\{/g) ?? []).length;
     const closes = (tpl.match(/\}/g) ?? []).length;
     if (opens !== closes) issues.push(zh ? "花括号未闭合：每个 { 需配对 }" : "Unbalanced braces: every { needs }");
@@ -1400,31 +1424,24 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     <div class="st-body">
       {#if activeTab === "general"}
       <section class="st-section" data-section="01">
-        <div class="st-sec-title">01 · {t("settings_appearance")}</div>
+        <div class="st-sec-title">01 · {appState.lang === "zh" ? "工作区与启动" : "Workspace & Startup"}</div>
         <div class="st-row">
-          <span class="st-label">{t("settings_theme")}</span>
+          <span class="st-label">{appState.lang === "zh" ? "默认启动视图" : "Default Landing View"}</span>
           <div class="seg">
-            <button class="seg-b" class:on={appState.theme === "dark"} onclick={() => setTheme("dark")}>{t("theme_dark")}</button>
-            <button class="seg-b" class:on={appState.theme === "light"} onclick={() => setTheme("light")}>{t("theme_light")}</button>
+            <button class="seg-b" class:on={appState.page === "overview"} onclick={() => { appState.page = "overview"; }}>{t("nav_ov")}</button>
+            <button class="seg-b" class:on={appState.page === "vault"} onclick={() => { appState.page = "vault"; }}>{t("nav_va")}</button>
+            <button class="seg-b" class:on={appState.page === "register"} onclick={() => { appState.page = "register"; }}>{t("nav_re")}</button>
           </div>
         </div>
         <div class="st-row">
-          <span class="st-label">{t("settings_lang")}</span>
-          <div class="seg">
-            <button class="seg-b" class:on={appState.lang === "zh"} onclick={() => { appState.lang = "zh"; }}>{appState.lang === "zh" ? "中文" : "Chinese"}</button>
-            <button class="seg-b" class:on={appState.lang === "en"} onclick={() => { appState.lang = "en"; }}>EN</button>
-          </div>
+          <span class="st-label">{t("settings_lock")}</span>
+          <button class="btn btn-xs btn-gold" onclick={() => { close(); appState.locked = true; }}>{appState.lang === "zh" ? "立即锁定金库" : "Lock Vault Now"}</button>
         </div>
         <div class="st-row">
-          <span class="st-label">{t("k_mask")}</span>
-          <button class="st-toggle" class:on={appState.mask} onclick={toggleMask} aria-pressed={appState.mask}>
-            {appState.mask ? t("mask_on") : t("mask_off")}
-          </button>
+          <span class="st-label">{t("settings_replay_boot")}</span>
+          <button class="btn btn-xs" onclick={() => { close(); appState.coldStartOpen = true; }}>{appState.lang === "zh" ? "打开引导" : "Open Guide"}</button>
         </div>
-        <div class="st-row">
-          <span class="st-label">{t("settings_keymap")}</span>
-          <button class="btn btn-xs" onclick={openKeymap}>Keymap</button>
-        </div>
+        <div class="st-hint">{appState.lang === "zh" ? "主题、语言与隐私遮蔽可在顶栏随时一键切换；快捷键可从底栏打开。" : "Theme, language, and privacy mask are in the top bar; shortcuts are in the bottom bar."}</div>
       </section>
       {/if}
       {#if activeTab === "security"}
@@ -1440,17 +1457,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <span>{t("settings_airgap")}</span>
           <b class="f-mono">{outboundLabel}</b>
         </div>
-        <details class="st-details">
-          <summary class="st-summary">{t("tech_details")}</summary>
-          <div class="st-status-row">
-            <span>{appState.lang === "zh" ? "加密存储引擎" : "Storage engine"}</span>
-            <b class="f-mono">{sqlcipherLabel}</b>
-          </div>
-          <div class="st-status-row">
-            <span>{appState.lang === "zh" ? "密钥信封" : "Key envelope"}</span>
-            <b class="f-mono">{envLabel}</b>
-          </div>
-        </details>
+
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "安全偏好" : "Security prefs"}</div>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "空闲锁定" : "Idle lock"}</span>
@@ -1495,8 +1502,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {/if}
         <details class="st-details">
           <summary class="st-summary">{t("tech_details")}</summary>
-          <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "信封版本" : "Envelope"}: {vaultStore.envelopeInfo ? `v${vaultStore.envelopeInfo.format_version} · 代次 #${vaultStore.envelopeInfo.generation}` : "—"}</div>
-          <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "Argon2id 参数" : "Argon2 params"}: {vaultStore.envelopeInfo?.argon2_params ? `${vaultStore.envelopeInfo.argon2_params.memory_kib} KiB · t=${vaultStore.envelopeInfo.argon2_params.iterations} · p=${vaultStore.envelopeInfo.argon2_params.parallelism}` : "—"}</div>
+          <div class="st-status-row">
+            <span>{appState.lang === "zh" ? "本地存储状态" : "Local storage"}</span>
+            <b class="f-mono">{sec?.sqlcipher_wal ? (appState.lang === "zh" ? "正常" : "Healthy") : "—"}</b>
+          </div>
+          <div class="st-status-row">
+            <span>{appState.lang === "zh" ? "密钥信封" : "Key envelope"}</span>
+            <b class="f-mono">{envLabel}</b>
+          </div>
+          <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "密钥派生强度" : "Key derivation"}: {vaultStore.envelopeInfo?.argon2_params ? `${Math.round(vaultStore.envelopeInfo.argon2_params.memory_kib / 1024)} MiB · ${vaultStore.envelopeInfo.argon2_params.iterations}x` : "—"}</div>
         </details>
         <div class="st-status-row">
           <span class="dot-warn"></span>
@@ -1516,15 +1530,13 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
               </div>
             {:else}
               <div class="st-hint f-mono">{appState.lang === "zh" ? `抽检倒计时 ${rotCooldownSecs}s · 挑战 ${vaultStore.rotationChallenge.challenge_id}` : `Countdown ${rotCooldownSecs}s · ${vaultStore.rotationChallenge.challenge_id}`}</div>
-              <div class="st-word-grid" aria-label={appState.lang === "zh" ? "新 24 词" : "New 24 words"}>
-                {#each vaultStore.rotationChallenge.recovery_phrase_words as w, i (i)}
-                  <div class="st-word-cell f-mono">
-                    <span class="st-word-no">{String(i + 1).padStart(2, "0")}</span>
-                    <span class="st-word-val">{w}</span>
-                  </div>
-                {/each}
-              </div>
-              <div class="st-hint f-mono">{appState.lang === "zh" ? "仅内存展示，不落盘" : "Memory-only · never written to disk"}</div>
+              <RecoveryFlipCard
+                cardId="settings:rotation-seal"
+                fingerprint={vaultStore.rotationChallenge.challenge_id}
+                verified={false}
+                words={vaultStore.rotationChallenge.recovery_phrase_words}
+                onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
+              />
               {#each vaultStore.rotationChallenge.word_positions as pos, qi (pos)}
                 <label class="st-field">
                   <span>{appState.lang === "zh" ? `抽检第 ${pos} 个词` : `Word #${pos}`}</span>
@@ -1834,6 +1846,16 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       </section>
       {/if}
       {#if activeTab === "backup"}
+      <section class="st-section st-recovery-sec" data-section="00">
+        <div class="st-sec-title">00 · {appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
+        <RecoveryFlipCard
+          cardId="settings:backup-seal"
+          fingerprint={recoveryFingerprint}
+          verified={recoveryVerified}
+          words={vaultStore.rotationChallenge?.recovery_phrase_words ?? []}
+          onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
+        />
+      </section>
       <section class="st-section" data-section="08" class:diff-pulse={pulseSection === "08"}>
         <div class="st-sec-title">01 · {t("backup_snapshots")}</div>
         <div class="st-status-row">
@@ -1860,13 +1882,11 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {:else}
           {#each vaultStore.snapshots as s (s.id)}
             <div class="st-snap-item">
-              <div class="st-snap-head">
-                <span class="f-mono st-trunc" title={s.id}>{s.id}</span>
-                <span class="st-snap-meta f-mono">{s.kind} · #{s.generation} · v{s.schema_version}</span>
-              </div>
-              <div class="st-snap-meta f-mono">{fmtTime(s.created_at)} · {fmtBytes(s.size_bytes)} · {s.referenced_blob_count} {appState.lang === "zh" ? "密文块" : "blobs"} · {s.file_name}</div>
-              <div class="st-actions">
-                <button class="btn btn-xs" onclick={() => { rollbackTargetId = rollbackTargetId === s.id ? null : s.id; rollbackResult = null; }}>{rollbackTargetId === s.id ? (appState.lang === "zh" ? "收起" : "Collapse") : (appState.lang === "zh" ? "回滚到此快照" : "Rollback here")}</button>
+              <div class="st-snap-line">
+                <span class="f-mono st-snap-time">{fmtTime(s.created_at)}</span>
+                <span class="st-snap-kind">{s.kind === "manual" ? (appState.lang === "zh" ? "手动快照" : "Manual") : (appState.lang === "zh" ? "自动快照" : "Auto")}</span>
+                <span class="f-mono st-snap-size">{fmtBytes(s.size_bytes)}</span>
+                <button class="btn btn-xs" onclick={() => { rollbackTargetId = rollbackTargetId === s.id ? null : s.id; rollbackResult = null; }}>{rollbackTargetId === s.id ? (appState.lang === "zh" ? "收起" : "Hide") : (appState.lang === "zh" ? "恢复" : "Restore")}</button>
               </div>
               {#if rollbackTargetId === s.id}
                 <div class="st-block">
@@ -2223,10 +2243,6 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
   .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
   .st-block { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
   .st-check { display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
-  .st-word-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
-  .st-word-cell { display: flex; align-items: center; gap: 6px; border: 1px solid var(--l-1); background: var(--bg-0); padding: 5px 7px; min-height: 32px; }
-  .st-word-no { font-size: 11.5px; color: var(--t-4); }
-  .st-word-val { font-size: 12px; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--l-1); }
   .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 32px; flex-wrap: wrap; }
   .st-snap-meta { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
@@ -2259,4 +2275,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
 
   .about-brand { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--t-1); }
   .st-about p { font-size: 11.5px; color: var(--t-4); margin-top: 4px; line-height: 1.45; }
+  .st-snap-line { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+  .st-snap-time { font-size: 0.84rem; color: var(--t-1); white-space: nowrap; }
+  .st-snap-kind { font-size: 0.82rem; color: var(--t-3); flex: 1; }
+  .st-snap-size { font-size: 0.8rem; color: var(--t-4); white-space: nowrap; }
 </style>

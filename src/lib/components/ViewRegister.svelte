@@ -8,6 +8,7 @@
     vaultStore,
     listEntities,
     listGroups,
+    getEntity,
     saveRegistrationDraft,
     commitRegistration,
     upsertEntity,
@@ -23,9 +24,19 @@
   } from "../stores/vaultStore.svelte";
   import { navigationStore, openTarget, registerEscHandler, requestVaultCreate } from "../stores/navigationStore.svelte";
   import type { Checklist, EntityDetail, EntitySummary, MailOtpBannerDto, RegistrationDraft } from "../types";
-  import { PLATFORM_PRESETS, matchPreset, suggestedArchiveName } from "../register/presets";
+  import AnchoredPopover from "./shared/AnchoredPopover.svelte";
+  import { createTimerBag } from "../motion/detent";
+  import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
+  import { matchPreset, suggestedArchiveName } from "../register/presets";
+  import {
+    PLATFORM_CATEGORIES as TAXONOMY_CATS,
+    PLATFORM_PRESETS as TAXONOMY_PRESETS,
+    type PlatformCategoryKey,
+  } from "../vault/platformPresets";
   import { generateHabitPassword, generatePhrasePassword, generateRandomPassword, digitsOnly } from "../register/password";
   import { tempSlotError } from "../register/validate";
+  import { normalizeEntityType } from "../i18n";
+  import VaultIcon from "./VaultIcon.svelte";
 
   type SlotKind = "email" | "phone" | "proxy" | "id" | "card" | "addr";
   type AuthMode = "password" | "google" | "github" | "passkey";
@@ -60,7 +71,42 @@
   let oauthAccountId = $state("");
   let pwdMode = $state<PwdMode>("habit");
   let password = $state(generateHabitPassword("GitHub"));
-  let peekPwd = $state(false);
+  let showPwd = $state(false);
+  let dragSlot = $state<{ kind: SlotKind; id: string; name: string } | null>(null);
+  let dropOver = $state(false);
+  let showClone = $state(false);
+  let cloneQuery = $state("");
+  let cloning = $state(false);
+  let showExtraFields = $state(false);
+  let autoPrefilled = $state(false);
+  let selectedPlatCat = $state<PlatformCategoryKey>("social");
+  const catPresets = $derived(TAXONOMY_PRESETS.filter((p) => p.category === selectedPlatCat));
+
+  function applyCategoryProfile(catKey: PlatformCategoryKey, presetName?: string): void {
+    selectedPlatCat = catKey;
+    const cat = TAXONOMY_CATS.find((c) => c.key === catKey);
+    if (!cat) return;
+    const rec = new Set(cat.recommendedSlots);
+    for (const k of SLOT_KINDS) {
+      checked[k] = rec.has(k);
+    }
+    const targetPreset = presetName
+      ? TAXONOMY_PRESETS.find((p) => p.name === presetName)
+      : TAXONOMY_PRESETS.find((p) => p.category === catKey);
+    if (targetPreset) {
+      platform = targetPreset.name;
+      loginUrl = targetPreset.url;
+      platformTouchedLogin = false;
+      if (!archiveNameTouched) archiveName = suggestedArchiveName(targetPreset.name, appState.lang);
+      password = pwdMode === "phrase" ? generatePhrasePassword() : pwdMode === "random" ? generateRandomPassword(16) : generateHabitPassword(targetPreset.name);
+    }
+    applyRule();
+    showToast(
+      zh
+        ? `已按「${cat.zh}」档案模板生成注册配置${targetPreset ? ` · ${targetPreset.name}` : ""}`
+        : `Generated "${cat.en}" registration profile${targetPreset ? ` · ${targetPreset.name}` : ""}`,
+    );
+  }
 
   let slots = $state<Record<SlotKind, string>>({ email: "", phone: "", proxy: "", id: "", card: "", addr: "" });
   let checked = $state<Record<SlotKind, boolean>>({ email: true, phone: true, proxy: true, id: true, card: true, addr: true });
@@ -99,10 +145,23 @@
   let receiptAccount = $state("");
   let receiptNotes = $state("");
 
-  let editingField = $state<string | null>(null);
-  let editValue = $state("");
   let otp = $state<MailOtpBannerDto | null>(null);
   let otpTimer: ReturnType<typeof setInterval> | null = null;
+  let otpNowMs = $state(Date.now());
+  let otpTickTimer: ReturnType<typeof setInterval> | null = null;
+  const regTimers = createTimerBag();
+
+  // R5.2 · 邮箱中枢「漏录转草案」跨页预填脉冲（inset 2px，0px 布局抖动）
+  let prefillPlatform = $state(false);
+  let prefillEmail = $state(false);
+  let prefillClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // R5.2 · 联 N 缩影浮卡与跨组/封禁高危底座长按豁免确认
+  let openLinkSlot = $state<SlotKind | null>(null);
+  let waivePopoverOpen = $state(false);
+  let riskWaived = $state(false);
+  let waiveCharging = $state(false);
+  let waiveHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   let hydrated = $state<Record<string, EntityDetail>>({});
   let lastHandoffSeq = $state(0);
@@ -113,6 +172,134 @@
   const emails = $derived(entities.filter((e) => e.entity_type === "email"));
   const phones = $derived(entities.filter((e) => e.entity_type === "phone"));
   const proxies = $derived(entities.filter((e) => e.entity_type === "proxy_node"));
+  const existingAccounts = $derived(
+    entities.filter((e) => {
+      const nt = normalizeEntityType(e.entity_type);
+      return nt === "platform_account" || nt === "cloud_account";
+    }),
+  );
+  const filteredCloneAccounts = $derived.by(() => {
+    const q = cloneQuery.trim().toLowerCase();
+    if (!q) return existingAccounts.slice(0, 20);
+    return existingAccounts.filter((a) => a.display_name.toLowerCase().includes(q)).slice(0, 20);
+  });
+
+  // 进入注册台且库内有可用底座时，自动预选最干净的隔离组合（不覆盖用户手动选择）
+  $effect(() => {
+    if (autoPrefilled) return;
+    if (entities.length === 0) return;
+    const anySelected = SLOT_KINDS.some((k) => Boolean(slots[k]));
+    if (!anySelected) {
+      untrack(() => {
+        autoPrefilled = true;
+        applyRule();
+      });
+    } else {
+      autoPrefilled = true;
+    }
+  });
+
+  function startDragAsset(e: DragEvent, kind: SlotKind, item: EntitySummary): void {
+    dragSlot = { kind, id: item.id, name: item.display_name };
+    try {
+      e.dataTransfer?.setData("application/x-anchor-slot", JSON.stringify({ kind, id: item.id }));
+      if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+    } catch { /* ignore */ }
+  }
+
+  function handleRightDragOver(e: DragEvent): void {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    dropOver = true;
+  }
+
+  function handleRightDrop(e: DragEvent): void {
+    e.preventDefault();
+    dropOver = false;
+    let payload: { kind: SlotKind; id: string } | null = dragSlot ? { kind: dragSlot.kind, id: dragSlot.id } : null;
+    if (!payload) {
+      try {
+        const raw = e.dataTransfer?.getData("application/x-anchor-slot");
+        if (raw) payload = JSON.parse(raw);
+      } catch { /* ignore */ }
+    }
+    dragSlot = null;
+    if (!payload) return;
+    checked[payload.kind] = true;
+    tempOn[payload.kind] = false;
+    pickSlot(payload.kind, payload.id);
+    showToast(zh ? `已拖入装配 · ${slotLabel(payload.kind)}` : `Assembled · ${slotLabel(payload.kind)}`);
+  }
+
+  async function cloneFromAccount(acctId: string): Promise<void> {
+    if (cloning) return;
+    cloning = true;
+    try {
+      const det = await getEntity(acctId);
+      if (!det) return;
+      const ent = det.entity;
+      const attrs = ent.attributes as unknown as Record<string, unknown>;
+      if (ent.group_ids && ent.group_ids.length > 0) {
+        groupId = ent.group_ids[0];
+      }
+      const nextSlots: Record<SlotKind, string> = { email: "", phone: "", proxy: "", id: "", card: "", addr: "" };
+      if (typeof attrs["primary_email_id"] === "string") nextSlots.email = attrs["primary_email_id"];
+      if (typeof attrs["registration_identity_id"] === "string") nextSlots.id = attrs["registration_identity_id"];
+      for (const ed of det.edges ?? []) {
+        const peerId = ed.from_entity_id === ent.id ? ed.to_entity_id : ed.from_entity_id;
+        const peer = entities.find((x) => x.id === peerId);
+        if (!peer) continue;
+        const nt = normalizeEntityType(peer.entity_type);
+        if (nt === "email" && !nextSlots.email) nextSlots.email = peer.id;
+        else if (nt === "phone" && !nextSlots.phone) nextSlots.phone = peer.id;
+        else if (nt === "proxy_node" && !nextSlots.proxy) nextSlots.proxy = peer.id;
+        else if (nt === "identity" && !nextSlots.id) nextSlots.id = peer.id;
+        else if (nt === "card" && !nextSlots.card) nextSlots.card = peer.id;
+        else if (nt === "address" && !nextSlots.addr) nextSlots.addr = peer.id;
+      }
+      let clonedCount = 0;
+      for (const k of SLOT_KINDS) {
+        if (nextSlots[k]) {
+          checked[k] = true;
+          tempOn[k] = false;
+          pickSlot(k, nextSlots[k]);
+          clonedCount++;
+        }
+      }
+      password = pwdMode === "phrase" ? generatePhrasePassword() : pwdMode === "random" ? generateRandomPassword(16) : generateHabitPassword(platform);
+      showClone = false;
+      cloneQuery = "";
+      showToast(
+        zh
+          ? `已复刻「${ent.display_name}」的 ${clonedCount} 项底座，请调整目标平台与密码`
+          : `Cloned ${clonedCount} base assets from "${ent.display_name}"`,
+      );
+    } catch {
+      showToast(zh ? "复刻档案失败" : "Failed to clone account");
+    } finally {
+      cloning = false;
+    }
+  }
+
+  function confirmItems(): Array<{ kind: SlotKind; label: string; value: string; isTemp: boolean }> {
+    const out: Array<{ kind: SlotKind; label: string; value: string; isTemp: boolean }> = [];
+    for (const k of SLOT_KINDS) {
+      if (!checked[k]) continue;
+      let val = "";
+      if (tempOn[k]) {
+        if (k === "email") val = tempEmail.trim();
+        else if (k === "phone") val = `${tempPhoneCc} ${tempPhoneNum}`.trim();
+        else if (k === "proxy") val = tempProxyLabel.trim() || tempProxyEnd.trim();
+        else if (k === "id") val = `${tempFirst} ${tempLast}`.trim();
+        else if (k === "card") val = tempCardLabel.trim() || (tempCardNum ? `•••• ${digitsOnly(tempCardNum).slice(-4)}` : "");
+        else val = [tempAddrLine1, tempAddrCity, tempAddrZip].filter(Boolean).join(", ");
+      } else {
+        val = slots[k] ? displayOf(slots[k]) : "";
+      }
+      if (val) out.push({ kind: k, label: slotLabel(k), value: val, isTemp: tempOn[k] });
+    }
+    return out;
+  }
   const identities = $derived(entities.filter((e) => e.entity_type === "identity"));
   const cards = $derived(entities.filter((e) => e.entity_type === "card"));
   const addresses = $derived(entities.filter((e) => e.entity_type === "address"));
@@ -149,6 +336,98 @@
     return null;
   }
 
+  interface LinkedAccountPreview {
+    id: string;
+    name: string;
+    status: string;
+  }
+
+  function linkedAccountsFor(entityId: string): LinkedAccountPreview[] {
+    if (!entityId) return [];
+    const edges = vaultStore.graphProjection?.edges ?? [];
+    const entMap = new Map((vaultStore.entities ?? []).map((e) => [e.id, e]));
+    const seen = new Set<string>();
+    const out: LinkedAccountPreview[] = [];
+    for (const edge of edges) {
+      const otherId = edge.source === entityId ? edge.target : edge.target === entityId ? edge.source : "";
+      if (!otherId || seen.has(otherId)) continue;
+      const other = entMap.get(otherId);
+      if (!other) continue;
+      if (other.entity_type === "platform_account" || other.entity_type === "cloud_account") {
+        seen.add(otherId);
+        out.push({ id: other.id, name: other.display_name, status: other.status });
+      }
+    }
+    return out;
+  }
+
+  interface BlockingRiskItem {
+    kind: SlotKind;
+    id: string;
+    name: string;
+    reason: "banned" | "cross_group";
+  }
+
+  const blockingRisks = $derived.by<BlockingRiskItem[]>(() => {
+    const out: BlockingRiskItem[] = [];
+    const kinds: SlotKind[] = ["email", "phone", "proxy", "id", "card", "addr"];
+    const entMap = new Map((vaultStore.entities ?? []).map((e) => [e.id, e]));
+    for (const kind of kinds) {
+      if (!checked[kind] || tempOn[kind]) continue;
+      const id = slots[kind];
+      if (!id) continue;
+      const ent = entMap.get(id);
+      if (!ent) continue;
+      if (ent.status === "banned") {
+        out.push({ kind, id, name: ent.display_name, reason: "banned" });
+        continue;
+      }
+      if (groupId && ent.group_ids && ent.group_ids.length > 0 && !ent.group_ids.includes(groupId)) {
+        out.push({ kind, id, name: ent.display_name, reason: "cross_group" });
+      }
+    }
+    return out;
+  });
+
+  const riskSignature = $derived(blockingRisks.map((r) => `${r.kind}:${r.id}:${r.reason}`).join("|"));
+  let lastRiskSig = "";
+  $effect(() => {
+    const sig = riskSignature;
+    if (sig !== lastRiskSig) {
+      lastRiskSig = sig;
+      riskWaived = false;
+      waivePopoverOpen = false;
+      cancelWaiveHold();
+    }
+  });
+
+  function startWaiveHold(): void {
+    cancelWaiveHold();
+    waiveCharging = true;
+    waiveHoldTimer = regTimers.setTimeout(() => {
+      waiveCharging = false;
+      riskWaived = true;
+      waivePopoverOpen = false;
+      showToast(zh ? "已记录高危底座豁免确认" : "High-risk base waiver confirmed");
+    }, 520);
+  }
+
+  function cancelWaiveHold(): void {
+    regTimers.clearTimeout(waiveHoldTimer);
+    waiveHoldTimer = null;
+    waiveCharging = false;
+  }
+
+  function triggerPrefillPulse(hitPlatform: boolean, hitEmail: boolean): void {
+    regTimers.clearTimeout(prefillClearTimer);
+    prefillPlatform = hitPlatform;
+    prefillEmail = hitEmail;
+    prefillClearTimer = regTimers.setTimeout(() => {
+      prefillPlatform = false;
+      prefillEmail = false;
+    }, 1800);
+  }
+
   function slotList(kind: SlotKind): EntitySummary[] {
     if (kind === "email") return emails;
     if (kind === "phone") return phones;
@@ -168,6 +447,19 @@
   function maskedText(v: string): string {
     if (!v) return "—";
     return appState.mask ? "••••••••••••" : v;
+  }
+
+  function maskPhone(v: string): string {
+    if (!v || v === "—") return "—";
+    if (appState.mask) return "••••••••";
+    const m = v.match(/^(\+?\d{1,3}[\s-]?\d{2,3}).*?(\d{4})$/);
+    if (m) return `${m[1]}•••${m[2]}`;
+    return v.length > 6 ? `${v.slice(0, 3)}•••${v.slice(-4)}` : v;
+  }
+
+  function maskExpiry(v: string): string {
+    if (!v || v === "—") return "—";
+    return revealedCvv && !appState.mask ? v : "••/••";
   }
 
   function tempPayload(kind: SlotKind): string {
@@ -303,23 +595,14 @@
     return displayOf(slots.proxy);
   }
 
-  function edgeSummary(): string {
-    const parts: string[] = [];
-    for (const k of SLOT_KINDS) {
-      if (!checked[k]) continue;
-      const name = tempOn[k] ? `${tempPayload(k)} (${zh ? "临时" : "temp"})` : displayOf(slots[k]) || slots[k].slice(0, 8);
-      parts.push(`${slotLabel(k)}·${name || "—"}`);
-    }
-    if ((authMode === "google" || authMode === "github") && oauthAccountId) {
-      parts.push(`${authLabel()}·${displayOf(oauthAccountId) || oauthAccountId.slice(0, 8)}`);
-    }
-    return parts.length > 0 ? parts.join(" ｜ ") : "—";
+  function isLeaseActive(key: string): boolean {
+    return clipboardLease.activeId === key && clipboardLease.remainingSec > 0;
   }
 
-  async function copyPlain(text: string, label: string): Promise<void> {
+  async function copyPlain(text: string, label: string, leaseKey?: string): Promise<void> {
     const body = (text ?? "").trim();
     if (!body || body === "—") {
-      showToast(zh ? `${label}为空，无法复制` : `${label} is empty`);
+      showToast(zh ? `${label}为空` : `${label} is empty`);
       return;
     }
     try {
@@ -328,13 +611,14 @@
       } else if (typeof navigator !== "undefined" && navigator.clipboard) {
         await navigator.clipboard.writeText(body);
       }
+      if (leaseKey) claimClipboardLease(leaseKey, 30_000);
       showToast(`${label}${zh ? "已复制" : " copied"}`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e));
     }
   }
 
-  async function copyEntityField(entityId: string, field: string, label: string, fallback: string): Promise<void> {
+  async function copyEntityField(entityId: string, field: string, label: string, fallback: string, leaseKey?: string): Promise<void> {
     if (hasTauriRuntime() && entityId) {
       try {
         if (field === "pan_ref" || field === "cvv_ref") {
@@ -353,12 +637,14 @@
               },
               label,
             );
+            if (leaseKey) claimClipboardLease(leaseKey, 30_000);
             showToast(`${label}${zh ? "已复制" : " copied"}`);
             return;
           }
           /* 无冷块指针时走明文兜底 */
         } else {
           await privateCopy({ target_entity_id: entityId, target_field: field, kind: "copy", context: "registration" }, label);
+          if (leaseKey) claimClipboardLease(leaseKey, 30_000);
           showToast(`${label}${zh ? "已复制" : " copied"}`);
           return;
         }
@@ -366,7 +652,7 @@
         /* fall through to plaintext fallback */
       }
     }
-    await copyPlain(fallback, label);
+    await copyPlain(fallback, label, leaseKey);
   }
 
   let revealedCvv = $state("");
@@ -393,33 +679,6 @@
   function clearCvvReveal(): void {
     cvvRevealSeq += 1;
     revealedCvv = "";
-  }
-
-  function startEdit(field: string, current: string): void {
-    editingField = field;
-    editValue = current === "—" ? "" : current;
-  }
-
-  function cancelEdit(): void {
-    editingField = null;
-    editValue = "";
-  }
-
-  function commitEdit(): void {
-    const f = editingField;
-    const v = editValue.trim();
-    if (!f) return;
-    if (f === "archive") {
-      archiveName = v || archiveName;
-      archiveNameTouched = true;
-    }
-    else if (f === "loginUrl") loginUrl = v;
-    else if (f === "handle") handle = v;
-    else if (f === "receiptTotp") receiptTotp = v;
-    else if (f === "receiptAccount") receiptAccount = v;
-    else if (f === "receiptNotes") receiptNotes = v;
-    editingField = null;
-    editValue = "";
   }
 
   function pickSlot(kind: SlotKind, id: string): void {
@@ -794,10 +1053,27 @@
     }
   }
 
-  function otpValid(): boolean {
+  function otpVisible(): boolean {
     if (!otp || !slots.email || tempOn.email) return false;
     if (otp.mailbox_entity_id !== slots.email) return false;
-    return otp.expires_at > Date.now();
+    const receivedAt = (otp as unknown as { received_at?: number }).received_at ?? (otp.expires_at - 300_000);
+    // 超过 8 分钟自动收起，避免长期占屏
+    return otpNowMs - receivedAt < 480_000;
+  }
+
+  function otpExpired(): boolean {
+    if (!otp) return true;
+    const receivedAt = (otp as unknown as { received_at?: number }).received_at ?? (otp.expires_at - 300_000);
+    return otp.expires_at <= otpNowMs || (otpNowMs - receivedAt) >= 300_000;
+  }
+
+  function otpAgeText(): string {
+    if (!otp) return "";
+    const receivedAt = (otp as unknown as { received_at?: number }).received_at ?? (otp.expires_at - 300_000);
+    const secs = Math.max(1, Math.floor((otpNowMs - receivedAt) / 1000));
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    return `${mins}m`;
   }
 
   // 语言热切换：仅在归档名称仍为默认建议值时同步，避免覆盖用户已编辑内容。
@@ -863,6 +1139,8 @@
   onDestroy(() => {
     clearConfirmTimer();
     if (otpTimer !== null) clearInterval(otpTimer);
+    if (otpTickTimer !== null) clearInterval(otpTickTimer);
+    regTimers.clearAll();
   });
 
   $effect(() => {
@@ -897,6 +1175,17 @@
       }
     }
     if (h.account) handle = h.account.slice(0, 120);
+    if (np || h.email) triggerPrefillPulse(Boolean(np), Boolean(h.email));
+  });
+
+  $effect(() => {
+    if (!otp) {
+      if (otpTickTimer !== null) { clearInterval(otpTickTimer); otpTickTimer = null; }
+      return;
+    }
+    otpNowMs = Date.now();
+    otpTickTimer = setInterval(() => { otpNowMs = Date.now(); }, 1000);
+    return () => { if (otpTickTimer !== null) { clearInterval(otpTickTimer); otpTickTimer = null; } };
   });
 
   $effect(() => {
@@ -972,36 +1261,68 @@
 </script>
 
 <div class="reg" data-testid="register-workbench">
+  {#snippet copyBtn(leaseKey: string, tip: string, onCopy: () => void, disabled = false)}
+    {@const active = isLeaseActive(leaseKey)}
+    <button
+      type="button"
+      class="cp cp-ico cp-lease"
+      class:is-copied={active}
+      {disabled}
+      onclick={onCopy}
+      title={tip}
+      aria-label={tip}
+    >
+      {#if active}
+        <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+        {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+      {:else}
+        <VaultIcon name="copy" size={12} />
+      {/if}
+    </button>
+  {/snippet}
   <!-- 次级顶栏 40px -->
   <div class="reg-top">
     <div class="top-left">
       <label class="top-item">
-        <span class="top-k">{zh ? "目标平台" : "Platform"}</span>
+        <span class="top-k">{zh ? "平台" : "Platform"}</span>
         <input
           class="top-input"
+          class:reg-prefill-pulse={prefillPlatform}
           list="reg-presets"
           value={platform}
-          placeholder={zh ? "输入或选择平台" : "Type or pick"}
+          placeholder={zh ? "平台" : "Platform"}
           oninput={(e) => {
             platform = e.currentTarget.value.slice(0, 80);
           }}
           onchange={(e) => applyPresetPick(e.currentTarget.value)}
         />
         <datalist id="reg-presets">
-          {#each PLATFORM_PRESETS as p}
-            <option value={p.name}>{appState.lang === "zh" ? p.hint.zh : p.hint.en}</option>
+          {#each TAXONOMY_PRESETS as p (p.id)}
+            <option value={p.name}>{p.url}</option>
           {/each}
         </datalist>
       </label>
+      <label class="top-item">
+        <span class="top-k">{zh ? "分类" : "Cat"}</span>
+        <select
+          class="top-input top-select"
+          value={selectedPlatCat}
+          onchange={(e) => applyCategoryProfile(e.currentTarget.value as PlatformCategoryKey)}
+        >
+          {#each TAXONOMY_CATS as c (c.key)}
+            <option value={c.key}>{zh ? c.zh : c.en}</option>
+          {/each}
+        </select>
+      </label>
       <div class="preset-chips">
-        {#each PLATFORM_PRESETS.slice(0, 6) as p}
-          <button class="chip" class:on={platform === p.name} onclick={() => applyPresetPick(p.name)} title={p.loginUrl}>{p.name}</button>
+        {#each catPresets.slice(0, 5) as p (p.id)}
+          <button class="chip" class:on={platform === p.name} onclick={() => applyCategoryProfile(p.category, p.name)} title={p.url}>{p.name}</button>
         {/each}
       </div>
       <label class="top-item">
-        <span class="top-k">{zh ? "归属分组" : "Group"}</span>
+        <span class="top-k">{zh ? "分组" : "Group"}</span>
         <select class="top-input top-select" value={groupId} onchange={(e) => (groupId = e.currentTarget.value)}>
-          <option value="">{zh ? "未分组" : "Ungrouped"}</option>
+          <option value="">{zh ? "未分组" : "None"}</option>
           {#each groups as g}
             <option value={g.id}>{g.name}</option>
           {/each}
@@ -1009,11 +1330,56 @@
       </label>
     </div>
     <div class="top-right">
-      <button class="btn btn-line drafts-trigger" onclick={() => { showDrafts = !showDrafts; void loadDrafts(); }}>
-        {zh ? "草稿" : "Drafts"} ({drafts.length})
+      <button
+        class="btn btn-line btn-ico-txt"
+        onclick={() => { showClone = !showClone; showDrafts = false; }}
+        title={zh ? "从已有账号复刻底座" : "Clone base assets from account"}
+        aria-label={zh ? "复刻已有账号" : "Clone account"}
+      >
+        <VaultIcon name="clone" size={12} />
+        <span>{zh ? "复刻" : "Clone"}</span>
       </button>
-      <button class="btn btn-line" onclick={() => void refreshOtp()}>{zh ? "刷新验证码" : "Refresh OTP"}</button>
+      <button
+        class="btn btn-line btn-ico-txt drafts-trigger"
+        onclick={() => { showDrafts = !showDrafts; showClone = false; void loadDrafts(); }}
+        title={zh ? "草稿箱" : "Drafts"}
+        aria-label={zh ? `草稿箱 (${drafts.length})` : `Drafts (${drafts.length})`}
+      >
+        <VaultIcon name="draft" size={12} />
+        <span class="f-mono">{drafts.length}</span>
+      </button>
+      <button
+        class="btn btn-line btn-ico-only"
+        onclick={() => void refreshOtp()}
+        title={zh ? "刷新邮箱验证码" : "Refresh OTP"}
+        aria-label={zh ? "刷新邮箱验证码" : "Refresh OTP"}
+      >
+        <VaultIcon name="refresh" size={13} />
+      </button>
     </div>
+    {#if showClone}
+      <div class="draft-pop clone-pop" role="dialog" aria-label={zh ? "复刻已有账号" : "Clone existing account"}>
+        <div class="draft-head">
+          <span>{zh ? "从已有账号一键复刻底座" : "Clone base assets from account"}</span>
+          <button class="mini" onclick={() => (showClone = false)}>{zh ? "关闭" : "Close"}</button>
+        </div>
+        <input
+          class="pop-search"
+          placeholder={zh ? "搜索已有账号名…" : "Search accounts…"}
+          bind:value={cloneQuery}
+        />
+        <div class="pop-list">
+          {#each filteredCloneAccounts as acct (acct.id)}
+            <button class="pop-row" disabled={cloning} onclick={() => void cloneFromAccount(acct.id)}>
+              <span class="pop-name">{acct.display_name}</span>
+              <span class="f-mono pop-risk">{acct.region_code ?? "—"}</span>
+            </button>
+          {:else}
+            <div class="pop-empty">{zh ? "暂无可复刻的已有账号" : "No existing accounts"}</div>
+          {/each}
+        </div>
+      </div>
+    {/if}
     {#if showDrafts}
       <div class="draft-pop" role="dialog" aria-label={zh ? "草稿列表" : "Drafts"}>
         <div class="draft-head">
@@ -1037,15 +1403,15 @@
 
   {#if vaultStore.consoleInjection?.active}
     <div class="inject-bar" role="status">
-      <span>{zh ? `数字助手预填 ${vaultStore.consoleInjection.diffs.length} 项差异（被动呈现，不自动覆写）` : `Assistant prefill: ${vaultStore.consoleInjection.diffs.length} diffs (shown for review, not auto-applied)`}</span>
-      <button class="mini" onclick={() => clearConsoleInjection()}>{zh ? "知晓并关闭" : "Dismiss"}</button>
+      <span>{zh ? `助手预填 · ${vaultStore.consoleInjection.diffs.length}` : `Prefill · ${vaultStore.consoleInjection.diffs.length}`}</span>
+      <button class="mini" onclick={() => clearConsoleInjection()}>{zh ? "关闭" : "Dismiss"}</button>
     </div>
   {/if}
 
   {#if ruleMissing.length > 0}
     <div class="missing-bar" role="alert">
-      <span class="c-warn">{zh ? `规则匹配缺少底座：${ruleMissing.map((k) => slotLabel(k)).join("、")}` : `Missing base assets: ${ruleMissing.map((k) => slotLabel(k)).join(", ")}`}</span>
-      <button class="btn btn-xs btn-gold" onclick={() => goSupplement(ruleMissing[0])}>{zh ? "去补录" : "Add now"}</button>
+      <span class="c-warn">{zh ? `缺底座：${ruleMissing.map((k) => slotLabel(k)).join(" / ")}` : `Missing: ${ruleMissing.map((k) => slotLabel(k)).join(", ")}`}</span>
+      <button class="btn btn-xs btn-gold" onclick={() => goSupplement(ruleMissing[0])}>{zh ? "补录" : "Add"}</button>
     </div>
   {/if}
 
@@ -1057,7 +1423,8 @@
         {@const cur = slots[kind]}
         {@const badge = riskBadge(cur)}
         {@const err = tempError(kind)}
-        <div class="block" data-slot={kind} class:unchecked={!checked[kind]}>
+        <div class="block" data-slot={kind} class:unchecked={!checked[kind]}
+          class:reg-prefill-pulse={kind === "email" && prefillEmail}>
           <div class="blk-head">
             <label class="blk-title">
               <input
@@ -1070,13 +1437,64 @@
               />
               <b>{slotLabel(kind)}</b>
             </label>
+            {#if kind === "email" && prefillEmail}
+              <span class="prefill-tag" title={zh ? "已由邮箱中枢自动预填" : "Prefilled from Mail Hub"}>
+                <VaultIcon name="email" size={11} />
+                <span>{zh ? "邮件预填" : "Prefilled"}</span>
+              </span>
+            {/if}
             {#if badge}
               <span class={badge.cls}>{badge.text}</span>
             {/if}
+            {#if cur && !tempOn[kind]}
+              {@const linkedList = linkedAccountsFor(cur)}
+              {#if linkedList.length > 0}
+                <AnchoredPopover
+                  open={openLinkSlot === kind}
+                  onClose={() => { if (openLinkSlot === kind) openLinkSlot = null; }}
+                  placement="bottom-start"
+                  width="256px"
+                  ariaLabel={zh ? "关联账号" : "Linked accounts"}
+                >
+                  {#snippet trigger()}
+                    <button
+                      type="button"
+                      class="link-badge f-mono"
+                      onclick={(e) => { e.stopPropagation(); openLinkSlot = openLinkSlot === kind ? null : kind; }}
+                      title={zh ? `查看已关联的 ${linkedList.length} 个账号` : `Inspect ${linkedList.length} linked accounts`}
+                    >
+                      {zh ? `联 ${linkedList.length}` : `Lnk ${linkedList.length}`}
+                    </button>
+                  {/snippet}
+                  {#snippet content()}
+                    <div class="lp-head">
+                      <span>{zh ? `关联 · ${linkedList.length}` : `Linked · ${linkedList.length}`}</span>
+                    </div>
+                    <div class="lp-list">
+                      {#each linkedList.slice(0, 6) as lk (lk.id)}
+                        <div class="lp-row">
+                          <span class={lk.status === "banned" ? "dot-err" : lk.status === "risk_hold" ? "dot-warn" : "dot-ok"}></span>
+                          <span class="lp-name">{lk.name}</span>
+                          <button
+                            type="button"
+                            class="cp cp-ico"
+                            onclick={() => { openLinkSlot = null; openTarget({ view: "vault", entityId: lk.id }); }}
+                            title={zh ? "直达资产库" : "Open in Vault"}
+                            aria-label={zh ? `直达 ${lk.name}` : `Open ${lk.name}`}
+                          >
+                            <VaultIcon name="external_link" size={12} />
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/snippet}
+                </AnchoredPopover>
+              {/if}
+            {/if}
             {#if kind === "addr"}
               <span class="bill-toggle" role="group" aria-label={zh ? "账单模式" : "Billing mode"}>
-                <button class:on={billMode === "card"} onclick={() => (billMode = "card")}>{zh ? "随卡账单" : "On-card"}</button>
-                <button class:on={billMode === "separate"} onclick={() => (billMode = "separate")}>{zh ? "独立地址" : "Separate"}</button>
+                <button class:on={billMode === "card"} onclick={() => (billMode = "card")}>{zh ? "随卡" : "Card"}</button>
+                <button class:on={billMode === "separate"} onclick={() => (billMode = "separate")}>{zh ? "独立" : "Custom"}</button>
               </span>
             {/if}
             <label class="temp-switch">
@@ -1088,15 +1506,24 @@
                   source = "manual";
                 }}
               />
-              <span>{zh ? "临时填写" : "Temp"}</span>
+              <span>{zh ? "临时" : "Temp"}</span>
             </label>
           </div>
 
           {#if !tempOn[kind]}
             <div class="pill-row">
               {#each list.slice(0, 3) as item}
-                <button class="pill" class:on={cur === item.id} onclick={() => pickSlot(kind, item.id)} title={item.display_name}>
-                  {item.display_name}
+                <button
+                  class="pill draggable-pill"
+                  class:on={cur === item.id}
+                  draggable="true"
+                  ondragstart={(e) => startDragAsset(e, kind, item)}
+                  ondragend={() => { dragSlot = null; dropOver = false; }}
+                  onclick={() => pickSlot(kind, item.id)}
+                  title={zh ? `${kind === "phone" ? maskPhone(item.display_name) : item.display_name}（点击选用或拖到右侧装配）` : `${kind === "phone" ? maskPhone(item.display_name) : item.display_name} (click or drag right)`}
+                >
+                  <span class="pill-grip" aria-hidden="true"><VaultIcon name="grip" size={10} /></span>
+                  <span>{kind === "phone" ? maskPhone(item.display_name) : item.display_name}</span>
                 </button>
               {/each}
               <button
@@ -1119,9 +1546,18 @@
                 />
                 <div class="pop-list">
                   {#each filteredSlotList(kind).slice(0, 30) as item}
-                    <button class="pop-row" class:on={cur === item.id} onclick={() => pickSlot(kind, item.id)}>
-                      <span class="pop-name">{item.display_name}</span>
-                      <span class="pop-risk">{item.risk_weight_max ?? 0}</span>
+                    <button
+                      class="pop-row"
+                      class:on={cur === item.id}
+                      draggable="true"
+                      ondragstart={(e) => startDragAsset(e, kind, item)}
+                      ondragend={() => { dragSlot = null; dropOver = false; }}
+                      onclick={() => pickSlot(kind, item.id)}
+                    >
+                      <span class="pop-name">{kind === "phone" ? maskPhone(item.display_name) : item.display_name}</span>
+                      {#if (item.risk_weight_max ?? 0) > 0}
+                        <span class="pop-risk">{zh ? `关注 ${item.risk_weight_max}` : `Risk ${item.risk_weight_max}`}</span>
+                      {/if}
                     </button>
                   {:else}
                     <div class="pop-empty">{zh ? "无匹配资产" : "No match"}</div>
@@ -1129,7 +1565,7 @@
                 </div>
               </div>
             {/if}
-            <div class="slot-current">{zh ? "当前：" : "Current: "}{maskedText(displayOf(cur))}</div>
+            <div class="slot-current f-mono" title={kind === "phone" ? maskPhone(displayOf(cur)) : maskedText(displayOf(cur))}>{kind === "phone" ? maskPhone(displayOf(cur)) : maskedText(displayOf(cur))}</div>
           {:else}
             <div class="temp-form">
               {#if kind === "email"}
@@ -1141,8 +1577,8 @@
                 <label class="tf"><span>{zh ? "节点名称" : "Node"}</span><input value={tempProxyLabel} placeholder={zh ? "如 香港家宽01" : "e.g. hk-home-01"} oninput={(e) => (tempProxyLabel = e.currentTarget.value)} /></label>
                 <label class="tf"><span>{zh ? "IP / 端口" : "IP / Port"}</span><input value={tempProxyEnd} placeholder="198.51.100.1:1080" oninput={(e) => (tempProxyEnd = e.currentTarget.value)} /></label>
               {:else if kind === "id"}
-                <label class="tf"><span>First</span><input value={tempFirst} placeholder="Ada" oninput={(e) => (tempFirst = e.currentTarget.value)} /></label>
-                <label class="tf"><span>Last</span><input value={tempLast} placeholder="Lovelace" oninput={(e) => (tempLast = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "名" : "First"}</span><input value={tempFirst} placeholder="Ada" oninput={(e) => (tempFirst = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "姓" : "Last"}</span><input value={tempLast} placeholder="Lovelace" oninput={(e) => (tempLast = e.currentTarget.value)} /></label>
               {:else if kind === "card"}
                 <label class="tf"><span>{zh ? "卡名称" : "Label"}</span><input value={tempCardLabel} placeholder={zh ? "如 招行万事达" : "e.g. CMB MC"} oninput={(e) => (tempCardLabel = e.currentTarget.value)} /></label>
                 <label class="tf"><span>{zh ? "卡号" : "Number"}</span><input value={tempCardNum} inputmode="numeric" placeholder="6225888812345678" oninput={(e) => (tempCardNum = e.currentTarget.value)} /></label>
@@ -1150,7 +1586,7 @@
               {:else}
                 <label class="tf"><span>{zh ? "街道" : "Line1"}</span><input value={tempAddrLine1} placeholder={zh ? "街道门牌" : "Street"} oninput={(e) => (tempAddrLine1 = e.currentTarget.value)} /></label>
                 <label class="tf"><span>{zh ? "城市" : "City"}</span><input value={tempAddrCity} placeholder={zh ? "城市" : "City"} oninput={(e) => (tempAddrCity = e.currentTarget.value)} /></label>
-                <label class="tf"><span>ZIP</span><input value={tempAddrZip} placeholder="100001" oninput={(e) => (tempAddrZip = e.currentTarget.value)} /></label>
+                <label class="tf"><span>{zh ? "邮编" : "ZIP"}</span><input value={tempAddrZip} placeholder="100001" oninput={(e) => (tempAddrZip = e.currentTarget.value)} /></label>
               {/if}
               {#if err}
                 <div class="temp-err" role="alert">{err}</div>
@@ -1161,13 +1597,27 @@
       {/each}
     </section>
 
-    <!-- 右翼 1fr -->
-    <section class="reg-right" aria-label={zh ? "预填速拷单" : "Copy sheet"}>
-      <div class="sheet-head">
-        <div class="seg" role="group" aria-label={zh ? "勾选预设" : "Preset"}>
-          <button class:on={formPreset === "basic"} onclick={applyBasic}>{zh ? "基础注册" : "Basic"}</button>
-          <button class:on={formPreset === "full"} onclick={applyFull}>{zh ? "完整档案" : "Full"}</button>
+    <!-- 右翼 1fr（支持接收左侧拖入资产即时装配） -->
+    <section
+      class="reg-right"
+      class:drop-over={dropOver}
+      aria-label={zh ? "预填速拷单" : "Copy sheet"}
+      ondragover={handleRightDragOver}
+      ondragleave={() => { dropOver = false; }}
+      ondrop={handleRightDrop}
+    >
+      {#if dragSlot}
+        <div class="drop-banner" role="status">
+          <VaultIcon name="arrow_right" size={13} />
+          <span>{zh ? `松开即可装配「${slotLabel(dragSlot.kind)}：${dragSlot.name}」` : `Release to assemble ${slotLabel(dragSlot.kind)}: ${dragSlot.name}`}</span>
         </div>
+      {/if}
+      <div class="sheet-head">
+        <div class="seg" role="group" aria-label={zh ? "预设" : "Preset"}>
+          <button class:on={formPreset === "basic"} onclick={applyBasic}>{zh ? "基础" : "Basic"}</button>
+          <button class:on={formPreset === "full"} onclick={applyFull}>{zh ? "完整" : "Full"}</button>
+        </div>
+        <span class="sheet-mode f-mono">{authMode === "password" ? (zh ? "密码 · OTP" : "Pwd · OTP") : authLabel()}</span>
         <div class="seg" role="group" aria-label={zh ? "来源" : "Source"}>
           <button class:on={source === "manual"} onclick={() => (source = "manual")}>{zh ? "手动" : "Manual"}</button>
           <button class:on={source === "rule"} onclick={applyRule}>{zh ? "规则" : "Rule"}</button>
@@ -1177,10 +1627,10 @@
 
       <div class="sheet-rows">
         <div class="sh-row">
-          <span class="sh-k">{zh ? "认证方式" : "Auth"}</span>
+          <span class="sh-k">{zh ? "认证" : "Auth"}</span>
           <div class="sh-cell">
             <div class="seg small">
-              <button class:on={authMode === "password"} onclick={() => (authMode = "password")}>{zh ? "账密" : "Pwd"}</button>
+              <button class:on={authMode === "password"} onclick={() => (authMode = "password")}>{zh ? "密码" : "Pwd"}</button>
               <button class:on={authMode === "google"} onclick={() => (authMode = "google")}>Google</button>
               <button class:on={authMode === "github"} onclick={() => (authMode = "github")}>GitHub</button>
               <button class:on={authMode === "passkey"} onclick={() => (authMode = "passkey")}>Passkey</button>
@@ -1191,121 +1641,69 @@
 
         {#if authMode === "google" || authMode === "github"}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "关联主账号" : "Main acct"}</span>
+            <span class="sh-k">{zh ? "主账号" : "Main"}</span>
             <div class="sh-cell">
               <select class="sh-select" value={oauthAccountId} onchange={(e) => (oauthAccountId = e.currentTarget.value)}>
-                <option value="">{zh ? "请选择库内主账号" : "Pick account"}</option>
+                <option value="">{zh ? "选择主账号" : "Pick account"}</option>
                 {#each oauthPool as o}
                   <option value={o.id}>{o.display_name}</option>
                 {/each}
               </select>
             </div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(displayOf(oauthAccountId), zh ? "主账号" : "Account")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:oauth", zh ? "复制主账号" : "Copy account", () => copyPlain(displayOf(oauthAccountId), zh ? "主账号" : "Account", "reg:oauth"))}</span>
           </div>
         {/if}
 
         <div class="sh-row">
-          <span class="sh-k">{zh ? "归档名称" : "Archive"}</span>
+          <span class="sh-k">{zh ? "名称" : "Name"}</span>
           <div class="sh-cell">
-            {#if editingField === "archive"}
-              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-            {:else}
-              <span class="sh-val">{maskedText(archiveName)}</span>
-            {/if}
+            <input class="sh-direct" value={appState.mask ? "••••••" : archiveName} readonly={appState.mask} oninput={(e) => { archiveNameTouched = true; archiveName = e.currentTarget.value; }} />
           </div>
-          <span class="sh-act">
-            {#if editingField === "archive"}
-              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
-            {:else}
-              <button class="cp" onclick={() => startEdit("archive", archiveName)} aria-label={zh ? "编辑" : "Edit"}>
-                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
-              </button>
-              <button class="cp" onclick={() => copyPlain(archiveName, zh ? "归档名称" : "Archive")}>{zh ? "复制" : "Copy"}</button>
-            {/if}
-          </span>
+          <span class="sh-act">{@render copyBtn("reg:archive", zh ? "复制名称" : "Copy name", () => copyPlain(archiveName, zh ? "名称" : "Name", "reg:archive"))}</span>
         </div>
 
         <div class="sh-row">
-          <span class="sh-k">{zh ? "登录地址" : "Login URL"}</span>
+          <span class="sh-k">URL</span>
           <div class="sh-cell">
-            {#if editingField === "loginUrl"}
-              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-            {:else}
-              <span class="sh-val f-mono">{maskedText(loginUrl)}</span>
-            {/if}
+            <input class="sh-direct f-mono" value={appState.mask ? "••••••" : loginUrl} readonly={appState.mask} placeholder="https://…" oninput={(e) => { platformTouchedLogin = true; loginUrl = e.currentTarget.value; }} />
           </div>
-          <span class="sh-act">
-            {#if editingField === "loginUrl"}
-              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
-            {:else}
-              <button class="cp" onclick={() => { platformTouchedLogin = true; startEdit("loginUrl", loginUrl); }} aria-label={zh ? "编辑" : "Edit"}>
-                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
-              </button>
-              <button class="cp" onclick={() => copyPlain(loginUrl, zh ? "登录地址" : "Login URL")}>{zh ? "复制" : "Copy"}</button>
-            {/if}
-          </span>
+          <span class="sh-act">{@render copyBtn("reg:url", zh ? "复制登录地址" : "Copy URL", () => copyPlain(loginUrl, "URL", "reg:url"))}</span>
         </div>
 
         <div class="sh-row">
-          <span class="sh-k">{zh ? "用户名" : "Handle"}</span>
+          <span class="sh-k">{zh ? "账号" : "User"}</span>
           <div class="sh-cell">
-            {#if editingField === "handle"}
-              <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-            {:else}
-              <span class="sh-val">{maskedText(handle || "—")}</span>
-            {/if}
+            <input class="sh-direct" value={appState.mask ? "••••••" : handle} readonly={appState.mask} placeholder={zh ? "用户名" : "Username"} oninput={(e) => { handle = e.currentTarget.value; }} />
           </div>
-          <span class="sh-act">
-            {#if editingField === "handle"}
-              <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              <button class="cp" onclick={cancelEdit}>{zh ? "取消" : "Cancel"}</button>
-            {:else}
-              <button class="cp" onclick={() => startEdit("handle", handle)} aria-label={zh ? "编辑" : "Edit"}>
-                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1"><path d="M8.5 1.5 10.5 3.5 4 10l-2.5.5L2 8z" /></svg>
-              </button>
-              <button class="cp" onclick={() => copyPlain(handle, zh ? "用户名" : "Handle")}>{zh ? "复制" : "Copy"}</button>
-            {/if}
-          </span>
+          <span class="sh-act">{@render copyBtn("reg:handle", zh ? "复制用户名" : "Copy username", () => copyPlain(handle, zh ? "账号" : "User", "reg:handle"))}</span>
         </div>
 
         {#if checked.email}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "注册邮箱" : "Email"}</span>
+            <span class="sh-k">{zh ? "邮箱" : "Email"}</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(tempOn.email ? tempEmail : displayOf(slots.email))}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.email ? tempEmail : displayOf(slots.email), zh ? "注册邮箱" : "Email")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:email", zh ? "复制邮箱" : "Copy email", () => copyPlain(tempOn.email ? tempEmail : displayOf(slots.email), zh ? "邮箱" : "Email", "reg:email"))}</span>
           </div>
         {/if}
 
         {#if authMode === "password"}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "登录密码" : "Password"}</span>
+            <span class="sh-k">{zh ? "密码" : "Pass"}</span>
             <div class="sh-cell">
-              <span class="sh-val f-mono">{peekPwd ? password : "••••••••••••"}</span>
+              <input class="sh-direct f-mono" type={showPwd && !appState.mask ? "text" : "password"} bind:value={password} readonly={appState.mask} autocomplete="new-password" />
+              <button type="button" class="cp cp-ico eye-btn" onclick={() => { showPwd = !showPwd; }} title={showPwd ? (zh ? "隐藏密码" : "Hide password") : (zh ? "显示明文密码" : "Show password")} aria-label={showPwd ? (zh ? "隐藏密码" : "Hide password") : (zh ? "显示明文密码" : "Show password")}>
+                <VaultIcon name={showPwd ? "eye_off" : "eye"} size={13} />
+              </button>
               <span class="pwd-seg seg small">
-                <button class:on={pwdMode === "habit"} onclick={() => { pwdMode = "habit"; password = generateHabitPassword(platform); }}>{zh ? "习惯公式" : "Habit"}</button>
-                <button class:on={pwdMode === "phrase"} onclick={() => { pwdMode = "phrase"; password = generatePhrasePassword(); }}>{zh ? "易记词组" : "Phrase"}</button>
-                <button class:on={pwdMode === "random"} onclick={() => { pwdMode = "random"; password = generateRandomPassword(16); }}>{zh ? "随机强密" : "Random"}</button>
+                <button class:on={pwdMode === "habit"} onclick={() => { pwdMode = "habit"; password = generateHabitPassword(platform); }} title={zh ? "习惯公式" : "Habit pattern"}>{zh ? "公式" : "Rule"}</button>
+                <button class:on={pwdMode === "phrase"} onclick={() => { pwdMode = "phrase"; password = generatePhrasePassword(); }} title={zh ? "易记词组" : "Passphrase"}>{zh ? "词组" : "Word"}</button>
+                <button class:on={pwdMode === "random"} onclick={() => { pwdMode = "random"; password = generateRandomPassword(16); }} title={zh ? "随机强密" : "Random strong"}>{zh ? "随机" : "Rand"}</button>
               </span>
             </div>
             <span class="sh-act">
-              <button
-                class="cp"
-                onpointerdown={() => (peekPwd = true)}
-                onpointerup={() => (peekPwd = false)}
-                onpointerleave={() => (peekPwd = false)}
-              >
-                {zh ? "按住显露" : "Hold"}
-              </button>
-              <button class="cp" onclick={() => copyPlain(password, zh ? "登录密码" : "Password")}>{zh ? "隐私复制" : "Copy"}</button>
-              <button
-                class="cp"
-                onclick={() => {
-                  password = pwdMode === "phrase" ? generatePhrasePassword() : pwdMode === "random" ? generateRandomPassword(16) : generateHabitPassword(platform);
-                }}
-              >
-                {zh ? "换一个" : "New"}
+              {@render copyBtn("reg:pwd", zh ? "隐私复制密码（30s 自动清空）" : "Copy password", () => copyPlain(password, zh ? "密码" : "Password", "reg:pwd"))}
+              <button class="cp cp-ico" onclick={() => { password = pwdMode === "phrase" ? generatePhrasePassword() : pwdMode === "random" ? generateRandomPassword(16) : generateHabitPassword(platform); }} title={zh ? "重新生成密码" : "Regenerate password"} aria-label={zh ? "重新生成密码" : "Regenerate password"}>
+                <VaultIcon name="refresh" size={12} />
               </button>
             </span>
           </div>
@@ -1313,33 +1711,35 @@
 
         {#if checked.phone}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "验证手机" : "Phone"}</span>
-            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(tempOn.phone ? `${tempPhoneCc} ${tempPhoneNum}`.trim() : displayOf(slots.phone))}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(phoneDigits(), zh ? "验证手机" : "Phone")}>{zh ? "纯数字复制" : "Digits"}</button></span>
+            <span class="sh-k">{zh ? "手机" : "Phone"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskPhone(tempOn.phone ? `${tempPhoneCc} ${tempPhoneNum}`.trim() : displayOf(slots.phone))}</span></div>
+            <span class="sh-act">{@render copyBtn("reg:phone", zh ? "纯数字复制手机号" : "Copy phone digits", () => copyPlain(phoneDigits(), zh ? "手机" : "Phone", "reg:phone"))}</span>
           </div>
         {/if}
 
         {#if checked.proxy}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "注册 IP" : "Registration IP"}</span>
+            <span class="sh-k">IP</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(proxyLabel())}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(tempOn.proxy ? tempProxyEnd || tempProxyLabel : displayOf(slots.proxy), zh ? "注册 IP" : "Registration IP")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:proxy", zh ? "复制注册 IP" : "Copy IP", () => copyPlain(tempOn.proxy ? tempProxyEnd || tempProxyLabel : displayOf(slots.proxy), "IP", "reg:proxy"))}</span>
           </div>
         {/if}
 
         {#if checked.id}
+          {@const cFirst = isLeaseActive("reg:first")}
+          {@const cLast = isLeaseActive("reg:last")}
           <div class="sh-row">
-            <span class="sh-k">{zh ? "英文姓名" : "Name"}</span>
+            <span class="sh-k">{zh ? "姓名" : "Name"}</span>
             <div class="sh-cell"><span class="sh-val">{maskedText(`${identityFirst()} ${identityLast()}`.trim() || "—")}</span></div>
             <span class="sh-act">
-              <button class="cp" onclick={() => copyPlain(identityFirst(), "First")}>{zh ? "复制 First" : "Copy First"}</button>
-              <button class="cp" onclick={() => copyPlain(identityLast(), "Last")}>{zh ? "复制 Last" : "Copy Last"}</button>
+              <button class="cp cp-lease" class:is-copied={cFirst} onclick={() => copyPlain(identityFirst(), "First", "reg:first")} title={zh ? "复制 First Name" : "Copy First Name"}>{#if cFirst}<span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>{#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}{:else}First{/if}</button>
+              <button class="cp cp-lease" class:is-copied={cLast} onclick={() => copyPlain(identityLast(), "Last", "reg:last")} title={zh ? "复制 Last Name" : "Copy Last Name"}>{#if cLast}<span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>{#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}{:else}Last{/if}</button>
             </span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">{zh ? "出生日期" : "DOB"}</span>
+            <span class="sh-k">{zh ? "生日" : "DOB"}</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(identityDob() || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(identityDob(), zh ? "出生日期" : "DOB")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:dob", zh ? "复制出生日期" : "Copy DOB", () => copyPlain(identityDob(), "DOB", "reg:dob"))}</span>
           </div>
         {/if}
 
@@ -1347,26 +1747,21 @@
           <div class="sh-row">
             <span class="sh-k">{zh ? "卡号" : "PAN"}</span>
             <div class="sh-cell"><span class="sh-val f-mono">{appState.mask || !revealedCvv ? (cardLast4() ? `•••• •••• •••• ${cardLast4()}` : "—") : (tempOn.card ? tempCardNum : `•••• ${cardLast4()}`)}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "pan_ref", zh ? "卡号" : "PAN", tempOn.card ? digitsOnly(tempCardNum) : cardLast4())}>{zh ? "纯数字复制" : "Digits"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:pan", zh ? "纯数字隐私复制卡号" : "Copy card PAN", () => copyEntityField(tempOn.card ? "" : slots.card, "pan_ref", zh ? "卡号" : "PAN", tempOn.card ? digitsOnly(tempCardNum) : cardLast4(), "reg:pan"))}</span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">{zh ? "有效期" : "Expiry"}</span>
-            <div class="sh-cell"><span class="sh-val f-mono">{maskedText(cardExpiry() || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(cardExpiry(), zh ? "有效期" : "Expiry")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-k">{zh ? "效期" : "EXP"}</span>
+            <div class="sh-cell"><span class="sh-val f-mono">{maskExpiry(cardExpiry())}</span></div>
+            <span class="sh-act">{@render copyBtn("reg:exp", zh ? "复制有效期" : "Copy expiry", () => copyPlain(cardExpiry(), "EXP", "reg:exp"))}</span>
           </div>
           <div class="sh-row">
             <span class="sh-k">CVV</span>
             <div class="sh-cell"><span class="sh-val f-mono">{revealedCvv || "•••"}</span></div>
             <span class="sh-act">
-              <button
-                class="cp"
-                onpointerdown={() => { void holdCvvReveal(); }}
-                onpointerup={() => clearCvvReveal()}
-                onpointerleave={() => clearCvvReveal()}
-              >
-                {zh ? "按住显露" : "Hold"}
+              <button class="cp cp-ico" onpointerdown={() => { void holdCvvReveal(); }} onpointerup={() => clearCvvReveal()} onpointerleave={() => clearCvvReveal()} title={zh ? "按住显露效期与 CVV，松手复掩" : "Hold to reveal EXP & CVV"} aria-label={zh ? "按住显露效期与 CVV" : "Hold to reveal EXP & CVV"}>
+                <VaultIcon name="eye" size={12} />
               </button>
-              <button class="cp" onclick={() => copyEntityField(tempOn.card ? "" : slots.card, "cvv_ref", "CVV", "")}>{zh ? "复制" : "Copy"}</button>
+              {@render copyBtn("reg:cvv", zh ? "隐私复制 CVV" : "Copy CVV", () => copyEntityField(tempOn.card ? "" : slots.card, "cvv_ref", "CVV", "", "reg:cvv"))}
             </span>
           </div>
         {/if}
@@ -1375,88 +1770,64 @@
           <div class="sh-row">
             <span class="sh-k">{zh ? "街道" : "Line1"}</span>
             <div class="sh-cell"><span class="sh-val">{maskedText(addrField("line1") || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("line1"), zh ? "街道" : "Line1")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:line1", zh ? "复制街道" : "Copy street", () => copyPlain(addrField("line1"), zh ? "街道" : "Line1", "reg:line1"))}</span>
           </div>
           <div class="sh-row">
             <span class="sh-k">{zh ? "城市" : "City"}</span>
             <div class="sh-cell"><span class="sh-val">{maskedText(addrField("city") || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("city"), zh ? "城市" : "City")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:city", zh ? "复制城市" : "Copy city", () => copyPlain(addrField("city"), zh ? "城市" : "City", "reg:city"))}</span>
           </div>
           <div class="sh-row">
             <span class="sh-k">ZIP</span>
             <div class="sh-cell"><span class="sh-val f-mono">{maskedText(addrField("postal_code") || "—")}</span></div>
-            <span class="sh-act"><button class="cp" onclick={() => copyPlain(addrField("postal_code"), "ZIP")}>{zh ? "复制" : "Copy"}</button></span>
+            <span class="sh-act">{@render copyBtn("reg:zip", zh ? "复制邮编" : "Copy ZIP", () => copyPlain(addrField("postal_code"), "ZIP", "reg:zip"))}</span>
           </div>
         {/if}
       </div>
 
-      {#if otpValid()}
-        <div class="otp-strip" role="status">
-          <span class="otp-k">{zh ? "邮箱验证码" : "OTP"}</span>
+      {#if otpVisible()}
+        {@const isExp = otpExpired()}
+        <div class="otp-strip" class:is-expired={isExp} class:is-yielded={waivePopoverOpen} role="status">
+          <span class="otp-k f-mono">OTP</span>
           <span class="otp-v f-mono">{otp?.masked_code ?? ""}</span>
-          <button class="cp" onclick={() => copyPlain(otp?.masked_code ?? "", zh ? "验证码" : "OTP")}>{zh ? "复制" : "Copy"}</button>
+          <span class="otp-age f-mono">{isExp ? (zh ? "过期" : "EXP") : otpAgeText()}</span>
+          {@render copyBtn("reg:otp", zh ? "隐私复制验证码" : "Copy OTP", () => copyPlain(otp?.masked_code ?? "", "OTP", "reg:otp"), isExp)}
         </div>
       {/if}
 
-      <details class="receipt">
-        <summary>{zh ? "注册回执（2FA 密钥 / Account ID / 备注）" : "Receipt (2FA / Account ID / notes)"}</summary>
-        <div class="rc-grid">
+      {#if committedId || showExtraFields}
+        <div class="extra-panel">
+          <div class="extra-head">
+            <span>{zh ? "附加信息（选填）" : "Additional Info (Optional)"}</span>
+            <button class="mini" onclick={() => (showExtraFields = false)}>{zh ? "收起" : "Hide"}</button>
+          </div>
           <div class="sh-row">
             <span class="sh-k">2FA</span>
             <div class="sh-cell">
-              {#if editingField === "receiptTotp"}
-                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-              {:else}
-                <span class="sh-val f-mono">{receiptTotp ? "••••••" : "—"}</span>
-              {/if}
+              <input class="sh-direct f-mono" bind:value={receiptTotp} placeholder="JBSW…" />
             </div>
-            <span class="sh-act">
-              {#if editingField === "receiptTotp"}
-                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              {:else}
-                <button class="cp" onclick={() => startEdit("receiptTotp", receiptTotp)}>{receiptTotp ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
-              {/if}
-            </span>
+            <span class="sh-act"></span>
           </div>
           <div class="sh-row">
-            <span class="sh-k">Account ID</span>
+            <span class="sh-k">{zh ? "账号 ID" : "Account ID"}</span>
             <div class="sh-cell">
-              {#if editingField === "receiptAccount"}
-                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-              {:else}
-                <span class="sh-val f-mono">{maskedText(receiptAccount || "—")}</span>
-              {/if}
+              <input class="sh-direct f-mono" bind:value={receiptAccount} placeholder={zh ? "平台分配的唯一编号" : "Platform account ID"} />
             </div>
             <span class="sh-act">
-              {#if editingField === "receiptAccount"}
-                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              {:else}
-                <button class="cp" onclick={() => startEdit("receiptAccount", receiptAccount)}>{receiptAccount ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
-                {#if receiptAccount}
-                  <button class="cp" onclick={() => copyPlain(receiptAccount, "Account ID")}>{zh ? "复制" : "Copy"}</button>
-                {/if}
+              {#if receiptAccount}
+                <button class="cp" onclick={() => copyPlain(receiptAccount, "Account ID")}>{zh ? "复制" : "Copy"}</button>
               {/if}
             </span>
           </div>
           <div class="sh-row">
             <span class="sh-k">{zh ? "备注" : "Notes"}</span>
             <div class="sh-cell">
-              {#if editingField === "receiptNotes"}
-                <input class="sh-input" value={editValue} oninput={(e) => (editValue = e.currentTarget.value)} onkeydown={(e) => { if (e.key === "Enter") commitEdit(); if (e.key === "Escape") cancelEdit(); }} />
-              {:else}
-                <span class="sh-val">{maskedText(receiptNotes || "—")}</span>
-              {/if}
+              <input class="sh-direct" bind:value={receiptNotes} placeholder={zh ? "补充记录" : "Optional notes"} />
             </div>
-            <span class="sh-act">
-              {#if editingField === "receiptNotes"}
-                <button class="cp" onclick={commitEdit}>{zh ? "保存" : "Save"}</button>
-              {:else}
-                <button class="cp" onclick={() => startEdit("receiptNotes", receiptNotes)}>{receiptNotes ? (zh ? "修改" : "Edit") : (zh ? "登记" : "Add")}</button>
-              {/if}
-            </span>
+            <span class="sh-act"></span>
           </div>
         </div>
-      </details>
+      {/if}
 
       {#if commitError}
         <div class="err-box" role="alert">
@@ -1469,16 +1840,73 @@
 
       {#if committedId}
         <div class="ok-box" role="status">
-          <span>{zh ? "已入库，资产库可见完整字段与关联边" : "Committed with full fields and edges"}</span>
-          <button class="mini" onclick={() => openTarget({ view: "vault", entityId: committedId ?? undefined })}>{zh ? "直达资产库" : "Open vault"}</button>
+          <span>{zh ? "已入库" : "Committed"}</span>
+          <button class="mini" onclick={() => openTarget({ view: "vault", entityId: committedId ?? undefined })}>{zh ? "资产库" : "Vault"}</button>
         </div>
       {/if}
 
       {#if isPreview}
-        <div class="preview-note">{zh ? "预览模式·操作不持久化" : "Preview mode: no persistence"}</div>
+        <div class="preview-note">{zh ? "预览模式 · 非持久化" : "Preview · non-persistent"}</div>
+      {/if}
+
+      {#if blockingRisks.length > 0 && !riskWaived}
+        {@const hasBanned = blockingRisks.some((r) => r.reason === "banned")}
+        <div class="risk-block-bar" role="alert">
+          <span class="rb-msg">
+            <VaultIcon name="warn" size={13} />
+            <span>{zh ? `${hasBanned ? "高危冲突" : "跨组冲突"} · ${blockingRisks.length}` : `${hasBanned ? "Risk" : "Conflict"} · ${blockingRisks.length}`}</span>
+          </span>
+          <AnchoredPopover
+            open={waivePopoverOpen}
+            onClose={() => { waivePopoverOpen = false; cancelWaiveHold(); }}
+            placement="top-end"
+            width="276px"
+            ariaLabel={zh ? "冲突底座豁免" : "Waive conflict"}
+          >
+            {#snippet trigger()}
+              <button
+                type="button"
+                class="mini danger"
+                onclick={() => { waivePopoverOpen = !waivePopoverOpen; }}
+                title={zh ? "查看冲突底座并长按豁免" : "Inspect conflicts and hold to waive"}
+              >{zh ? "豁免" : "Waive"}</button>
+            {/snippet}
+            {#snippet content()}
+              <div class="waive-pop">
+                <div class="waive-title">{zh ? "冲突底座" : "Conflicts"}</div>
+                <ul class="waive-list">
+                  {#each blockingRisks as r (r.kind + r.id)}
+                    <li>
+                      <span class="f-mono">{r.name}</span>
+                      <span class="waive-tag">{r.reason === "banned" ? (zh ? "封禁" : "Banned") : (zh ? "跨组" : "Cross")}</span>
+                    </li>
+                  {/each}
+                </ul>
+                <button
+                  type="button"
+                  class="waive-hold-btn"
+                  class:is-charging={waiveCharging}
+                  onpointerdown={startWaiveHold}
+                  onpointerup={cancelWaiveHold}
+                  onpointerleave={cancelWaiveHold}
+                  onpointercancel={cancelWaiveHold}
+                >
+                  <span>{waiveCharging ? (zh ? "松手取消…" : "Holding…") : (zh ? "长按豁免" : "Hold waive")}</span>
+                  <span class="waive-fill" aria-hidden="true"></span>
+                </button>
+              </div>
+            {/snippet}
+          </AnchoredPopover>
+        </div>
       {/if}
 
       <div class="sheet-foot">
+        {#if !showExtraFields && !committedId}
+          <button class="btn btn-line btn-ico-txt extra-toggle" onclick={() => (showExtraFields = true)}>
+            <VaultIcon name="plus" size={12} />
+            <span>{zh ? "2FA/备注" : "2FA/Note"}</span>
+          </button>
+        {/if}
         <button
           class="btn btn-line"
           disabled={committing}
@@ -1487,39 +1915,73 @@
               try {
                 const d = await persistDraft();
                 await loadDrafts();
-                showToast(zh ? `草稿已保存：${d.title}` : `Draft saved: ${d.title}`);
+                showToast(zh ? `草稿已存：${d.title}` : `Saved: ${d.title}`);
               } catch (e) {
                 showToast(e instanceof Error ? e.message : String(e));
               }
             })();
           }}
         >
-          {zh ? "存为草稿" : "Save draft"}
+          {zh ? "存草稿" : "Draft"}
         </button>
-        <button class="btn btn-gold" disabled={committing || hasTempError} onclick={openConfirm}>
-          {hasTempError ? (zh ? "先修正临时填写" : "Fix temp first") : zh ? "确认入库" : "Commit"}
+        <button
+          class="btn btn-gold btn-ico-txt"
+          disabled={committing || hasTempError || (blockingRisks.length > 0 && !riskWaived)}
+          onclick={openConfirm}
+        >
+          {#if hasTempError}
+            {zh ? "修正临时项" : "Fix temp"}
+          {:else if blockingRisks.length > 0 && !riskWaived}
+            <VaultIcon name="lock" size={12} />
+            <span>{zh ? "已阻断" : "Blocked"}</span>
+          {:else}
+            {zh ? "确认入库" : "Commit"}
+          {/if}
         </button>
       </div>
     </section>
   </div>
 
   {#if showConfirm}
+    {@const items = confirmItems()}
     <div class="overlay" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) closeConfirm(); }}>
-      <div class="modal" role="dialog" aria-modal="true" aria-label={zh ? "入库核对" : "Review"}>
-        <div class="modal-title">{zh ? "入库核对" : "Review commit"}</div>
-        <div class="modal-rows">
-          <div><span>{zh ? "账号" : "Account"}：</span><b>{archiveName}</b></div>
-          <div><span>{zh ? "登录地址" : "URL"}：</span><span class="f-mono">{loginUrl || "—"}</span></div>
-          <div><span>{zh ? "认证" : "Auth"}：</span><b>{authLabel()}</b></div>
-          <div><span>{zh ? "关联边" : "Edges"}：</span><span>{edgeSummary()}</span></div>
+      <div class="modal" role="dialog" aria-modal="true" aria-label={zh ? "入库核对" : "Review commit"}>
+        <header class="modal-head">
+          <strong class="f-serif">{zh ? "入库核对清单" : "Commit Checklist"}</strong>
+          <button class="ico-btn" onclick={closeConfirm} aria-label={zh ? "关闭" : "Close"}><VaultIcon name="close" size={13} /></button>
+        </header>
+        <div class="modal-list">
+          <div class="m-item"><span class="m-k">{zh ? "归档名称" : "Archive"}</span><b class="m-v">{archiveName}</b></div>
+          <div class="m-item"><span class="m-k">{zh ? "登录地址" : "Login URL"}</span><span class="m-v f-mono">{loginUrl || "—"}</span></div>
+          <div class="m-item"><span class="m-k">{zh ? "认证方式" : "Auth"}</span><span class="m-v">{authLabel()}</span></div>
+          {#if groupId}
+            <div class="m-item"><span class="m-k">{zh ? "归属分组" : "Group"}</span><span class="m-v">{groups.find((g) => g.id === groupId)?.name ?? "—"}</span></div>
+          {/if}
         </div>
-        <div class="modal-foot">
-          <span class="cd f-mono">{confirmCount > 0 ? `${confirmCount}s` : zh ? "就绪" : "Ready"}</span>
-          <button class="btn btn-line" onclick={closeConfirm}>Esc</button>
-          <button class="btn btn-gold" disabled={confirmCount > 0 || committing} onclick={() => void commitReg()}>
-            {committing ? (zh ? "写入中…" : "Writing…") : zh ? "确认写入" : "Confirm"}
+        {#if riskWaived && blockingRisks.length > 0}
+          <div class="modal-waive-trace" role="note">
+            <span class="waive-tag">{zh ? `已豁免高危底座 · ${blockingRisks.length} 项` : `Risk waived · ${blockingRisks.length}`}</span>
+            <span>{blockingRisks.map((r) => r.name).join(" / ")}</span>
+          </div>
+        {/if}
+        <div class="modal-sec">{zh ? `将建立关联底座（${items.length} 项）` : `Linked Base Assets (${items.length})`}</div>
+        <ul class="modal-edges">
+          {#each items as it (it.kind)}
+            <li>
+              <span class="m-ek">{it.label}</span>
+              <span class="m-ev f-mono">{maskedText(it.value)}</span>
+              {#if it.isTemp}<span class="tag tag-g">{zh ? "新建" : "New"}</span>{/if}
+            </li>
+          {:else}
+            <li class="m-empty">{zh ? "无关联底座" : "No linked base"}</li>
+          {/each}
+        </ul>
+        <footer class="modal-foot">
+          <button class="btn btn-line" onclick={closeConfirm}>{zh ? "返回修改" : "Back"}</button>
+          <button class="btn btn-gold" disabled={committing} onclick={() => void commitReg()}>
+            {committing ? (zh ? "写入中…" : "Writing…") : zh ? "确认入库" : "Confirm Commit"}
           </button>
-        </div>
+        </footer>
       </div>
     </div>
   {/if}
@@ -1558,7 +2020,7 @@
   .block { border: 1px solid var(--l-1); border-radius: 4px; background: var(--bg-1); padding: 8px 10px; }
   .block.unchecked { opacity: 0.55; }
   .blk-head { display: flex; align-items: center; gap: 8px; min-height: 24px; }
-  .blk-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+  .blk-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
   .blk-title input { width: 14px; height: 14px; accent-color: var(--gold); }
   .risk-err { font-size: 11.5px; color: var(--err); border: 1px solid var(--err); border-radius: 2px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
   .risk-warn { font-size: 11.5px; color: var(--warn); border: 1px solid var(--warn); border-radius: 2px; padding: 0 5px; line-height: 18px; white-space: nowrap; }
@@ -1585,7 +2047,7 @@
   .tf span { color: var(--t-3); font-size: 11.5px; }
   .tf input { height: 24px; background: var(--bg-in); border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-1); font-size: 12.5px; padding: 0 8px; width: 100%; }
   .temp-err { color: var(--err); font-size: 11.5px; line-height: 1.45; }
-  .reg-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .reg-right { position: relative; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
   .sheet-head { height: 40px; min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--l-1); }
   .seg { display: inline-flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
   .seg button { height: 24px; padding: 0 10px; font-size: 12px; background: transparent; border: 0; color: var(--t-3); cursor: pointer; white-space: nowrap; }
@@ -1600,21 +2062,152 @@
   .sh-act { display: flex; align-items: center; gap: 4px; }
   .cp { height: 22px; padding: 0 7px; font-size: 11.5px; background: transparent; border: 1px solid var(--l-1); border-radius: 3px; color: var(--t-2); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .pwd-seg { flex-shrink: 0; }
-  .otp-strip { display: flex; align-items: center; gap: 8px; min-height: 32px; margin: 6px 12px 0; padding: 4px 10px; border: 1px solid var(--l-1); border-radius: 4px; font-size: 12px; }
+  .otp-strip { position: absolute; left: 12px; right: 12px; bottom: 54px; z-index: 25; display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 10px; background: var(--bg-2); border: 1px solid var(--gold); border-radius: 3px; font-size: 12px; box-shadow: 0 6px 18px rgba(0,0,0,0.32); }
+  .otp-strip.is-expired { opacity: 0.62; border-color: var(--l-2); }
+  .otp-age { margin-left: auto; font-size: 11px; color: var(--t-3); white-space: nowrap; }
   .otp-k { color: var(--t-3); font-size: 11.5px; }
   .otp-v { font-size: 13px; letter-spacing: 0.08em; }
-  .receipt { margin: 8px 12px 0; border: 1px solid var(--l-1); border-radius: 4px; }
-  .receipt summary { height: 32px; display: flex; align-items: center; padding: 0 10px; font-size: 12.5px; cursor: pointer; }
-  .rc-grid { padding: 2px 10px 8px; }
   .err-box, .ok-box, .preview-note { margin: 8px 12px 0; border: 1px solid var(--l-1); border-radius: 4px; padding: 6px 10px; font-size: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .err-box { color: var(--err); border-color: var(--err); }
   .ok-box { color: var(--t-1); }
   .preview-note { color: var(--t-3); font-size: 11.5px; }
   .sheet-foot { min-height: 48px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--l-1); background: var(--bg-1); position: sticky; bottom: 0; }
   .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; z-index: 160; }
-  .modal { width: 420px; max-width: calc(100vw - 48px); background: var(--bg-2); border: 1px solid var(--l-1); border-radius: 6px; padding: 14px; }
-  .modal-title { font-size: 14px; margin-bottom: 8px; }
-  .modal-rows { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; margin-bottom: 12px; }
-  .modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-  .cd { margin-right: auto; font-size: 12.5px; color: var(--t-2); }
+  .clone-pop { right: 92px; width: 320px; }
+  .draggable-pill { display: inline-flex; align-items: center; gap: 5px; cursor: grab; }
+  .draggable-pill:active { cursor: grabbing; }
+  .pill-grip { color: var(--t-4); display: inline-flex; }
+
+  .reg-right { position: relative; transition: box-shadow 140ms ease; }
+  .reg-right.drop-over { box-shadow: inset 0 0 0 1.5px var(--gold); background: var(--hov); }
+  .drop-banner {
+    display: flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-bottom: 1px solid var(--l-g);
+    background: var(--act); color: var(--gold); font-size: 0.85rem; font-weight: 500;
+  }
+
+  .sh-direct {
+    flex: 1; min-width: 0; height: 24px; padding: 0 6px;
+    border: 1px solid transparent; border-radius: 2px;
+    background: transparent; color: var(--t-1);
+    font-size: 0.9rem; outline: none;
+    transition: border-color 0.13s, background-color 0.13s;
+  }
+  .sh-direct:hover { border-color: var(--l-1); background: var(--hov); }
+  .sh-direct:focus { border-color: var(--gold); background: var(--bg-in); }
+  .eye-btn { padding: 0 6px; color: var(--t-3); }
+  .eye-btn:hover { color: var(--gold); }
+
+  .extra-toggle { margin-right: auto; }
+  .extra-panel {
+    margin: 8px 12px 0; padding: 6px 10px 8px;
+    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-0);
+  }
+  .extra-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 0.82rem; font-weight: 600; color: var(--t-3);
+    padding-bottom: 4px; border-bottom: 1px solid var(--l-1);
+  }
+
+  .modal { width: 460px; max-width: calc(100vw - 48px); background: var(--bg-1); border: 1px solid var(--l-g); border-radius: 3px; padding: 0; overflow: hidden; }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--l-1); background: var(--bg-0); font-size: 1rem; color: var(--t-1); }
+  .modal-list { padding: 8px 16px; display: flex; flex-direction: column; }
+  .m-item { display: grid; grid-template-columns: 88px 1fr; gap: 10px; align-items: center; min-height: 28px; border-bottom: 1px solid var(--l-1); font-size: 0.88rem; }
+  .m-k { color: var(--t-3); }
+  .m-v { color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-sec { padding: 10px 16px 4px; font-size: 0.82rem; font-weight: 600; color: var(--gold); }
+  .modal-edges { list-style: none; padding: 0 16px 12px; display: flex; flex-direction: column; gap: 4px; max-height: 190px; overflow-y: auto; }
+  .modal-edges li { display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 2px 8px; border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-2); font-size: 0.85rem; }
+  .m-ek { color: var(--t-3); min-width: 72px; }
+  .m-ev { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-1); }
+  .m-empty { color: var(--t-4); justify-content: center; }
+  .modal-foot { padding: 10px 16px; border-top: 1px solid var(--l-1); background: var(--bg-0); display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* R5.2 · 跨页预填脉冲、联 N 浮卡、高危阻断与长按豁免 */
+  .reg-prefill-pulse {
+    box-shadow: inset 2px 0 0 var(--gold) !important;
+    background: var(--act) !important;
+  }
+  .link-badge {
+    height: 20px; padding: 0 6px; font-size: 11px;
+    border: 1px solid var(--l-2); border-radius: 2px;
+    background: var(--bg-2); color: var(--t-2); cursor: pointer;
+    white-space: nowrap;
+  }
+  .link-badge:hover { border-color: var(--gold); color: var(--gold); }
+  .lp-head { font-size: 11.5px; font-weight: 600; color: var(--t-2); padding-bottom: 6px; border-bottom: 1px solid var(--l-1); margin-bottom: 6px; }
+  .lp-list { display: flex; flex-direction: column; gap: 5px; }
+  .lp-row { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .lp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t-1); }
+
+  .risk-block-bar {
+    margin: 6px 12px 0; padding: 6px 10px;
+    border: 1px solid var(--err); border-radius: 3px;
+    background: var(--bg-2);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; color: var(--err);
+  }
+  .rb-msg { flex: 1; min-width: 0; }
+  .waive-pop { display: flex; flex-direction: column; gap: 8px; }
+  .waive-title { font-size: 12px; font-weight: 600; color: var(--err); }
+  .waive-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+  .waive-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--t-1); }
+  .waive-tag { font-size: 10.5px; font-weight: 600; color: var(--err); border: 1px solid var(--err); border-radius: 2px; padding: 1px 5px; white-space: nowrap; }
+  .waive-hold-btn {
+    position: relative; overflow: hidden;
+    height: 28px; width: 100%; border-radius: 2px;
+    border: 1px solid var(--err); background: transparent;
+    color: var(--err); font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .waive-fill {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+    background: var(--err); transform: scaleX(0); transform-origin: left center;
+    pointer-events: none;
+  }
+  .waive-hold-btn.is-charging .waive-fill {
+    animation: waive-charge 520ms linear forwards;
+  }
+  @keyframes waive-charge {
+    from { transform: scaleX(0); }
+    to   { transform: scaleX(1); }
+  }
+  .modal-waive-trace {
+    display: flex; align-items: center; gap: 8px; margin: 6px 0 8px;
+    padding: 5px 8px; border: 1px solid var(--err); border-radius: 2px;
+    font-size: 11.5px; color: var(--t-2);
+  }
+  .btn-ico-txt { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .btn-ico-only { display: inline-flex; align-items: center; justify-content: center; width: 26px; padding: 0; color: var(--t-2); }
+  .btn-ico-only:hover { color: var(--t-1); border-color: var(--l-2); }
+  .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); }
+  .cp-ico:hover { color: var(--t-1); border-color: var(--l-2); }
+  .sheet-mode { font-size: 11px; color: var(--t-3); white-space: nowrap; }
+  .prefill-tag {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 19px; padding: 0 6px; font-size: 11px;
+    border: 1px solid var(--gold); border-radius: 2px;
+    color: var(--gold); background: var(--act); white-space: nowrap;
+  }
+  .otp-strip.is-yielded { opacity: 0; pointer-events: none; }
+  .rb-msg { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+  .cp-lease { position: relative; overflow: hidden; min-width: 44px; justify-content: center; }
+  .cp-lease.is-copied { min-width: 56px; }
+  .cp-lease.is-copied { border-color: var(--ok); color: var(--ok); }
+  .lease-tick { color: var(--ok); font-weight: 600; }
+  .ov-copy-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px;
+    background: var(--ok); transform-origin: left center; pointer-events: none;
+    animation: reg-drain 30s linear forwards;
+  }
+  @keyframes reg-drain {
+    from { transform: scaleX(1); }
+    to   { transform: scaleX(0); }
+  }
+  :global(html[data-theme="light"]) .otp-strip {
+    border: 1px solid var(--t-1);
+    box-shadow: 2px 3px 0 #1A1917;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ov-copy-bar, .waive-hold-btn.is-charging .waive-fill { animation: none !important; }
+  }
 </style>

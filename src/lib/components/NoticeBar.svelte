@@ -73,7 +73,7 @@
   .nb-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .nb-btn {
     border: 1px solid var(--l-2); background: transparent; color: var(--t-2);
-    font-family: var(--font-serif); font-size: 11.5px; line-height: 1.45; padding: 2px 8px;
+    font-family: var(--font-sans); font-size: 0.85rem; line-height: 1.45; padding: 2px 8px;
     border-radius: 2px; cursor: pointer;
   }
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }

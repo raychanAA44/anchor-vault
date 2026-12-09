@@ -56,6 +56,8 @@
     SyncConflictFieldChoice,
   } from "../types";
   import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
+  import VernierTabs from "./shared/VernierTabs.svelte";
+  import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
   type Fsm =
@@ -133,6 +135,10 @@
   let toolSeq = 0;
   let disposed = false;
   let diffPulseActive = $state(false);
+  let tracePinnedByUser = $state(false);
+  const consoleTabItems = $derived(
+    tabs.map((tb) => ({ key: tb.key, label: tb.label(), badge: tb.shortcut })),
+  );
   let diffPulseTimer: ReturnType<typeof setTimeout> | null = null;
 
   // P1-02 · 页面上下文联动快捷工具芯片：随当前一级视图自动切换
@@ -217,6 +223,34 @@
     return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${n.toFixed(1)}ms`;
   }
 
+  function humanizeStepLabel(raw: string): string {
+    const zh = appState.lang === "zh";
+    let s = (raw || "").trim();
+    const replacements: Array<[RegExp, string]> = zh
+      ? [
+          [/\bcheck_risk_prop\b/gi, "风险传导扫描"],
+          [/\bplan_rebind\b/gi, "改绑方案规划"],
+          [/\baudit_implicit\b/gi, "隐性关联审计"],
+          [/\bfetch_otp\b/gi, "验证码读取"],
+          [/\blocal_rules\b/gi, "本机规则"],
+          [/\bcard_(\d+)\b/gi, "卡源 #$1"],
+          [/\bemail_(\d+)\b/gi, "邮箱 #$1"],
+          [/\bnode_(\d+)\b/gi, "节点 #$1"],
+        ]
+      : [
+          [/\bcheck_risk_prop\b/gi, "Risk propagation scan"],
+          [/\bplan_rebind\b/gi, "Rebind planner"],
+          [/\baudit_implicit\b/gi, "Implicit link audit"],
+          [/\bfetch_otp\b/gi, "OTP reader"],
+          [/\blocal_rules\b/gi, "Local rules"],
+          [/\bcard_(\d+)\b/gi, "Card #$1"],
+          [/\bemail_(\d+)\b/gi, "Email #$1"],
+          [/\bnode_(\d+)\b/gi, "Node #$1"],
+        ];
+    for (const [rx, rep] of replacements) s = s.replace(rx, rep);
+    return s.replace(/\b([a-z]+)_([a-z0-9_]+)\b/g, (_, a, b) => `${a} ${b.replace(/_/g, " ")}`);
+  }
+
   async function execCmd(raw?: string) {
     const q = (raw ?? cmdInput).trim();
     if (!q) {
@@ -235,6 +269,7 @@
     cmdInput = q;
     running = true;
     traceCollapsed = false;
+    tracePinnedByUser = false;
     artifact = null;
     lastToolCalls = 0;
     airgapPreview = "";
@@ -311,7 +346,7 @@
     pushTrace({
       no: "03", code: "TOOLS",
       label: appState.lang === "zh" ? "数字助手执行" : "Assistant run",
-      detail: `${res.action} · ${res.degrade_tier} · redacted ${res.redacted_count}${diffNote}`,
+      detail: `${humanizeStepLabel(res.action)} · ${humanizeStepLabel(res.degrade_tier)} · ${appState.lang === "zh" ? `脱敏 ${res.redacted_count}` : `redacted ${res.redacted_count}`}${diffNote}`,
       ms: fmtMs(toolElapsed), state: "active",
     });
     await tick();
@@ -320,11 +355,12 @@
     const synthStart = performance.now();
     smState = "SYNTHESIS";
     const steps = res.trace_steps ?? [];
+    lastToolCalls = Math.max(1, steps.length);
     steps.forEach((step, i) => {
       pushTrace({
         no: String(4 + i).padStart(2, "0"),
         code: "STEP",
-        label: step,
+        label: humanizeStepLabel(step),
         detail: "",
         ms: "",
         state: i === steps.length - 1 ? "active" : "done",
@@ -358,7 +394,7 @@
     appendConsoleChunk(streamRunId, { kind: "stdout", text: `${res.action} · ${res.summary.slice(0, 160)}` });
     finishConsoleRun(streamRunId, "completed", res.summary.slice(0, 200));
     running = false;
-    schedule(() => { if (seq === runSeq) traceCollapsed = true; }, 2600);
+    schedule(() => { if (seq === runSeq && !tracePinnedByUser) traceCollapsed = true; }, 400);
   }
 
   /** TTL 仅展示掩码验证码剩余有效期，绝不回显明文验证码。 */
@@ -467,11 +503,14 @@
       ...artifact.diffs.map((d) => `${d.slot_key}: ${d.old_value || "(empty)"} -> ${d.new_value}`),
     ].join("\n");
     navigator.clipboard?.writeText(text).catch(() => {});
+    claimClipboardLease("console:artifact", 30_000);
     showToast(t("copied"));
   }
 
   const traceSummary = $derived(
-    `${t("cmd_summary_a")} ${trace.length} ${t("cmd_summary_b")} ${lastToolCalls} ${t("cmd_summary_c")}`,
+    appState.lang === "zh"
+      ? `${trace.length} 步 · ${lastToolCalls} 工具 · ${airgapMode === "local" ? "0B 出境" : `${redactedCount} 脱敏`}`
+      : `${trace.length} steps · ${lastToolCalls} tools · ${airgapMode === "local" ? "0B outbound" : `${redactedCount} redacted`}`,
   );
 
   // ---- 本地工具 ----
@@ -1160,20 +1199,13 @@
 
   <!-- 标签栏 -->
   <div class="ide-bar">
-    <div class="ide-tabs" role="tablist" aria-label={t("tab_cmd")}>
-      {#each tabs as tab (tab.key)}
-        <button
-          class="ide-tab"
-          class:on={appState.consoleTab === tab.key}
-          role="tab"
-          aria-selected={appState.consoleTab === tab.key}
-          onclick={() => switchTab(tab.key)}
-        >
-          {tab.label()}
-          <span class="tab-key f-mono">{tab.shortcut}</span>
-        </button>
-      {/each}
-    </div>
+    <VernierTabs
+      items={consoleTabItems}
+      activeKey={appState.consoleTab}
+      size="compact"
+      ariaLabel={t("tab_cmd")}
+      onSelect={(k) => switchTab(k as Tab)}
+    />
     <div class="ide-bar-right">
       {#if vaultStore.ollamaProbe}
         {@const probe = vaultStore.ollamaProbe}
@@ -1226,19 +1258,38 @@
             <span class="sm-pill f-mono" class:busy={running}>{fsmLabel}</span>
           </div>
 
-          <div class="trace-pane" aria-live="polite" aria-label={t("cmd_quick")}>
+          <div
+            class="trace-pane"
+            aria-live="polite"
+            aria-label={t("cmd_quick")}
+            onwheel={() => { tracePinnedByUser = true; }}
+            onscroll={() => { tracePinnedByUser = true; }}
+          >
             {#if traceCollapsed && trace.length > 0}
-              <button class="trace-summary f-mono" onclick={() => { traceCollapsed = false; }}>
-                <span>{traceSummary}</span>
-                <span class="ts-action">{t("cmd_expand")}</span>
-              </button>
+              <div class="trace-summary-bar f-mono">
+                <button
+                  type="button"
+                  class="trace-summary f-mono"
+                  onclick={() => { tracePinnedByUser = true; traceCollapsed = false; }}
+                >
+                  <span class="tr-dot done" aria-hidden="true"></span>
+                  <span>{traceSummary}</span>
+                  <span class="ts-action">[{t("cmd_expand")}]</span>
+                </button>
+                {#if vaultStore.consoleInjection.active}
+                  <button type="button" class="ts-undo f-mono" onclick={undoInjection}>
+                    {appState.lang === "zh" ? "撤销 ⌘Z" : "Undo ⌘Z"}
+                  </button>
+                {/if}
+              </div>
             {:else if trace.length > 0}
-              {#each trace as line (line.no + line.code)}
-                <div class="tr-row f-mono" class:active={line.state === "active"}>
+              {#each trace as line (line.no + line.code + line.label)}
+                <div class="tr-row f-mono" class:active={line.state === "active"} class:is-err={line.code === "ERROR"}>
+                  <span class="tr-dot" class:active={line.state === "active"} class:err={line.code === "ERROR"} aria-hidden="true"></span>
                   <span class="tr-no">{line.no}</span>
                   <span class="tr-code">{line.code}</span>
                   <span class="tr-detail">{line.label}</span>
-                  <span class="tr-sub">{line.detail}</span>
+                  {#if line.detail}<span class="tr-sub">· {line.detail}</span>{/if}
                   <span class="tr-ms">{line.ms}</span>
                 </div>
               {/each}
@@ -1307,7 +1358,6 @@
                 <div class="diff-list">
                   {#each artifact.diffs as d, i (d.slot_key + i)}
                     <div class="diff-row" class:diff-pulse={diffPulseActive}>
-                      <span class="diff-slot f-mono">{d.slot_key}</span>
                       <span class="diff-label">{d.label}</span>
                       <span class="diff-old f-mono">{t("cmd_diff_old")} {d.old_value || "—"}</span>
                       <span class="diff-arrow f-mono">-></span>
@@ -1318,7 +1368,7 @@
               {/if}
             </div>
             <div class="art-note">
-              {artifact.redactedCount} redacted · {appState.lang === "zh" ? "0 明文出境" : "0 plaintext outbound"}
+              {appState.lang === "zh" ? `${artifact.redactedCount} 项脱敏 · 0 明文出境` : `${artifact.redactedCount} redacted · 0 plaintext outbound`}
             </div>
             <div class="art-actions">
               {#if vaultStore.consoleInjection.active}
@@ -1326,7 +1376,13 @@
               {:else if artifact.canInject && artifact.diffs.length > 0}
                 <button class="btn btn-xs btn-gold" onclick={injectArtifact}>{t("cmd_inject")}</button>
               {/if}
-              <button class="btn btn-xs" onclick={copyArtifact}>{t("cmd_copy")}</button>
+              <button class="btn btn-xs cp-lease" class:is-copied={(clipboardLease.activeId === "console:artifact" && clipboardLease.remainingSec > 0)} onclick={copyArtifact}>
+                {#if (clipboardLease.activeId === "console:artifact" && clipboardLease.remainingSec > 0)}
+                  <span class="f-mono">✓ {clipboardLease.remainingSec}s</span>
+                {:else}
+                  {t("cmd_copy")}
+                {/if}
+              </button>
               {#if vaultStore.consoleInjection.active}
                 <span class="art-hint f-mono">{t("cmd_inject_note")}</span>
               {:else}
@@ -1620,36 +1676,14 @@
     background: var(--bg-0); border-bottom: 1px solid var(--l-1);
     user-select: none;
   }
-  .ide-tabs { display: flex; align-items: center; gap: 16px; }
-  .ide-bar-right { display: flex; align-items: center; gap: 10px; }
+.ide-bar-right { display: flex; align-items: center; gap: 10px; }
   .ide-status { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.08em; }
   .probe-badge {
     font-size: 11.5px; line-height: 1.35; color: var(--ok); letter-spacing: 0.03em;
     border: 1px solid var(--l-1); padding: 0 4px; white-space: nowrap;
   }
   .probe-badge.off { color: var(--warn); }
-
-  .ide-tab {
-    position: relative; border: none; background: transparent;
-    color: var(--t-3); font-family: var(--font-serif);
-    font-size: 12px; padding: 5px 2px; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 5px;
-    transition: color 0.13s;
-  }
-  .ide-tab:hover { color: var(--t-1); }
-  .ide-tab.on { color: var(--gold); font-weight: 600; }
-  .ide-tab.on::after {
-    content: ""; position: absolute;
-    left: 0; right: 0; bottom: -1px;
-    height: 1.5px; background: var(--gold);
-  }
-  .tab-key {
-    font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 0 3px; line-height: 1.35; border-radius: 1px;
-  }
-  .ide-tab.on .tab-key { color: var(--gold); border-color: var(--l-g); }
-
-  .ide-content {
+.ide-content {
     flex: 1; min-height: 0;
     display: flex; flex-direction: column;
     overflow: hidden; background: var(--bg-1);
@@ -1677,13 +1711,13 @@
   }
   .qt-chip {
     border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
-    font-family: var(--font-serif); font-size: 11.5px; padding: 2px 7px;
-    border-radius: 2px; cursor: pointer; transition: all 0.13s;
+    font-family: var(--font-sans); font-size: 11.5px; padding: 2px 7px;
+    border-radius: 2px; cursor: pointer; transition: color 0.13s, border-color 0.13s, background-color 0.13s, opacity 0.13s, transform 0.13s;
   }
   .qt-chip:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
   .qt-clear {
     margin-left: auto; border: none; background: transparent; color: var(--t-4);
-    font-size: 11.5px; cursor: pointer; font-family: var(--font-serif);
+    font-size: 11.5px; cursor: pointer; font-family: var(--font-sans);
   }
   .qt-clear:hover { color: var(--t-2); }
 
@@ -1700,7 +1734,7 @@
   .prompt-in::placeholder { color: var(--t-4); }
   .prompt-run {
     border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-family: var(--font-serif); font-size: 11.5px; padding: 2px 8px;
+    font-family: var(--font-sans); font-size: 11.5px; padding: 2px 8px;
     border-radius: 2px; cursor: pointer; white-space: nowrap;
   }
   .prompt-run:disabled {
@@ -1806,8 +1840,7 @@
     display: flex; align-items: baseline; gap: 8px; padding: 3px 0;
     border-bottom: 1px solid var(--l-1); font-size: 11.5px;
   }
-  .diff-slot { width: 84px; flex-shrink: 0; font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
-  .diff-label { color: var(--t-3); min-width: 56px; }
+  .diff-label { color: var(--gold); min-width: 74px; flex-shrink: 0; font-weight: 500; }
   .diff-old { color: var(--t-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
   .diff-arrow { color: var(--gold); }
   .diff-new { color: var(--ok); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1940,7 +1973,7 @@
     min-height: 0; overflow-y: auto; border-right: 1px solid var(--l-1);
     background: var(--bg-in); padding: 8px 12px;
   }
-  .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 20px; }
+  .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 36px; display: flex; flex-direction: column; }
   .mcp-sec-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
   .mcp-sec-title:first-child { margin-top: 0; }
   .pipe-box {
@@ -1987,7 +2020,11 @@
   .sc-input:focus { outline: 1px solid var(--gold); outline-offset: -1px; }
   .sc-err { font-size: 12px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere; }
   .sc-ok { font-size: 12px; line-height: 1.5; color: var(--ok); overflow-wrap: anywhere; }
-  .sc-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sc-actions {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    position: sticky; bottom: 0; padding: 6px 0 2px;
+    background: var(--bg-0); border-top: 1px solid var(--l-1); z-index: 4;
+  }
   .sc-card .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
   .scanner-direct { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--l-1); }
   .scanner-direct-tip { font-size: 11.5px; line-height: 1.35; color: var(--warn); }
@@ -2010,4 +2047,47 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .prop-more { align-self: flex-start; margin: 8px 0 2px; }
+
+  /* R5.3 仪器化步骤流状态点 + 自动收叠单行摘要 + Zero-CLS inset 2px 脉冲 */
+  .tr-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .tr-dot.active { background: var(--gold); }
+  .tr-dot.err { background: var(--err); }
+  .tr-ms { font-variant-numeric: tabular-nums; }
+  .trace-summary-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  .trace-summary-bar .trace-summary {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .ts-undo {
+    border: 1px solid var(--gold);
+    background: var(--act);
+    color: var(--gold);
+    padding: 2px 8px;
+    font-size: 11px;
+    border-radius: 2px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .diff-row.diff-pulse {
+    box-shadow: inset 2px 0 0 var(--gold), inset 0 0 0 1px var(--l-g);
+  }
+  .cp-lease.is-copied {
+    border-color: var(--ok);
+    color: var(--ok);
+    font-variant-numeric: tabular-nums;
+  }
+
 </style>

@@ -1,10 +1,9 @@
-<!-- Anchor Vault v4.4 · 全局按键图谱（S6）
-     规格书 CH-13：跨平台键帽自动映射；所有鼠标操作均有键盘路径。
--->
+<!-- Anchor Vault v0.7 · Phase 0 · 全局快捷键浮层（去重 + 统一术语 + 暗幕遮罩） -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState } from "../stores/appState.svelte";
   import { t } from "../i18n";
+  import VaultIcon from "./VaultIcon.svelte";
 
   let isMac = $state(false);
   onMount(() => {
@@ -53,7 +52,7 @@
       rows: [
         { label: t("k_mask"), mac: ["⌘", "."], win: ["Ctrl", "Alt", "L"] },
         { label: t("k_lock"), mac: ["⌘", "L"], win: ["Ctrl", "L"] },
-        { label: t("k_escape"), mac: ["Esc"], win: ["Esc"], note: t("mcp_handle_note") },
+        { label: t("k_escape"), mac: ["Esc"], win: ["Esc"] },
       ],
     },
   ]);
@@ -77,19 +76,21 @@
   <div class="km-panel" role="dialog" aria-modal="true" aria-label={t("keymap_title")} tabindex="-1">
     <header class="km-head">
       <div class="km-title-wrap">
-        <strong>{t("keymap_title")}</strong>
-        <span class="f-mono km-sub">{t("keymap_sub")}</span>
+        <strong class="f-serif">{t("keymap_title")}</strong>
+        <span class="km-sub">{t("keymap_sub")}</span>
       </div>
       <div class="km-head-right">
         <span class="tag tag-g f-mono">{isMac ? t("keymap_os_mac") : t("keymap_os_win")}</span>
-        <button class="lnk btn-xs" onclick={close} aria-label={t("keymap_close")}>{t("collapse")}</button>
+        <button class="ico-btn" onclick={close} aria-label={t("keymap_close")} title={t("keymap_close")}>
+          <VaultIcon name="close" size={14} />
+        </button>
       </div>
     </header>
 
     <div class="km-body">
       {#each sections as section (section.title)}
         <div class="km-section">
-          <div class="km-section-title f-mono">{section.title}</div>
+          <div class="km-section-title">{section.title}</div>
           {#each section.rows as row (row.label)}
             <div class="km-row">
               <span class="km-label">{row.label}</span>
@@ -99,9 +100,6 @@
                 {/each}
               </span>
             </div>
-            {#if row.note}
-              <div class="km-note">{row.note}</div>
-            {/if}
           {/each}
         </div>
       {/each}
@@ -109,7 +107,7 @@
 
     <footer class="km-foot">
       <span>{t("keymap_custom")}</span>
-      <span class="f-mono">ESC</span>
+      <span class="f-mono">Esc</span>
     </footer>
   </div>
 {/if}
@@ -120,50 +118,52 @@
     border: none; background: var(--drawer-scrim); cursor: default;
   }
   .km-panel {
-    position: fixed; z-index: 261; left: 50%; top: 9vh; transform: translateX(-50%);
-    width: min(760px, calc(100vw - 80px)); max-height: 78vh;
+    position: fixed; z-index: 261; left: 50%; top: 10vh; transform: translateX(-50%);
+    width: min(760px, calc(100vw - 64px)); max-height: 78vh;
     display: flex; flex-direction: column;
-    background: var(--bg-1); border: 1px solid var(--l-g);
-    box-shadow: 0 24px 80px rgba(0,0,0,0.5);
+    background: var(--bg-1); border: 1px solid var(--l-g); border-radius: var(--radius-layer);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5);
     animation: km-in 180ms var(--ease-vault) both;
   }
-  @keyframes km-in { from { opacity: 0; transform: translateX(-50%) translateY(6px); } to { opacity: 1; transform: translateX(-50%); } }
+  @keyframes km-in {
+    from { opacity: 0; transform: translateX(-50%) translateY(6px); }
+    to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+  }
 
   .km-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
-    padding: 12px 16px 10px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
+    padding: 14px 18px 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
   }
   .km-title-wrap { display: flex; flex-direction: column; gap: 3px; }
-  .km-title-wrap strong { font-size: 15px; font-weight: 600; color: var(--t-1); letter-spacing: 0.04em; }
-  .km-sub { font-size: 11.5px; color: var(--t-3); line-height: 1.45; max-width: 560px; }
+  .km-title-wrap strong { font-size: 1.08rem; font-weight: 600; color: var(--t-1); letter-spacing: 0.03em; }
+  .km-sub { font-size: 0.85rem; color: var(--t-3); line-height: 1.45; }
   .km-head-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
   .km-body {
-    overflow-y: auto; padding: 4px 16px 12px;
-    display: grid; grid-template-columns: 1fr 1fr; gap: 0 26px;
+    overflow-y: auto; padding: 6px 18px 14px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px 28px;
   }
   .km-section { padding-top: 10px; }
   .km-section-title {
-    font-size: 11.5px; letter-spacing: 0.1em; color: var(--gold);
-    padding-bottom: 4px; border-bottom: 1px solid var(--l-1); margin-bottom: 2px;
+    font-size: 0.82rem; font-weight: 600; letter-spacing: 0.06em; color: var(--gold);
+    padding-bottom: 5px; border-bottom: 1px solid var(--l-1); margin-bottom: 2px;
   }
   .km-row {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    min-height: 30px; border-bottom: 1px solid var(--l-1);
+    min-height: 32px; border-bottom: 1px solid var(--l-1);
   }
-  .km-label { font-size: 12px; color: var(--t-2); }
-  .km-keys { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .km-label { font-size: 0.9rem; color: var(--t-2); }
+  .km-keys  { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   kbd {
-    font-family: var(--font-mono); font-size: 11.5px; color: var(--t-2);
+    font-family: var(--font-mono); font-size: 0.82rem; color: var(--t-1);
     background: var(--bg-in); border: 1px solid var(--l-2); border-bottom-color: var(--l-g);
     border-radius: 2px; padding: 1px 6px; min-width: 22px; text-align: center;
     line-height: 18px;
   }
-  .km-note { font-size: 11.5px; color: var(--t-3); line-height: 1.45; padding: 3px 0 5px; }
 
   .km-foot {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 8px 16px; border-top: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 11.5px; color: var(--t-3);
+    padding: 9px 18px; border-top: 1px solid var(--l-1); background: var(--bg-0);
+    font-size: 0.82rem; color: var(--t-3);
   }
 </style>

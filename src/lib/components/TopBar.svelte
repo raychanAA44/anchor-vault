@@ -1,36 +1,32 @@
-<!-- Anchor Vault v4.4 · 顶栏 44px（S0）
-     规格书 CH-01 § 1.2 & 1.3：
-     - 顶栏锁死 44px，常驻控件 ≤ 5
-     - 左侧：品牌标志 + 五主视图导航
-     - 右侧：⌘K 检索（占位）/ 中英切换 / 主题切换 / ⌘. 隐私遮蔽
-     - 激活态用 box-shadow: inset，严禁动态改 padding / border-width
+<!-- Anchor Vault v0.7 · R5.2b 顶栏 44px 三段式零阅读负担布局
+     左翼：品牌徽标 | 中翼：VernierTabs 游标卡尺滑轨五主导航 | 右翼：⌘K / EN·中 / 纯图标主题 / 纯图标遮蔽
 -->
 <script lang="ts">
   import { appState, setTheme } from "../stores/appState.svelte";
   import { t } from "../i18n";
   import { isMac, modCombo } from "../platform";
   import VaultIcon from "./VaultIcon.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
   import type { Page } from "../stores/appState.svelte";
 
   const zh = $derived(appState.lang === "zh");
 
-  const pages: { key: Page; label: () => string }[] = [
-    { key: "overview", label: () => t("nav_ov") },
-    { key: "vault",    label: () => t("nav_va") },
-    { key: "register", label: () => t("nav_re") },
-    { key: "mail",     label: () => t("nav_ma") },
-    { key: "graph",    label: () => t("nav_gr") },
-  ];
+  const navItems = $derived([
+    { key: "overview", label: t("nav_ov") },
+    { key: "vault",    label: t("nav_va") },
+    { key: "register", label: t("nav_re") },
+    { key: "mail",     label: t("nav_ma") },
+    { key: "graph",    label: t("nav_gr") },
+  ]);
 
-  function switchPage(p: Page) {
-    appState.page = p;
+  function switchPage(p: string) {
+    appState.page = p as Page;
   }
   function toggleTheme() {
     setTheme(appState.theme === "dark" ? "light" : "dark");
   }
   function toggleMask() {
     appState.mask = !appState.mask;
-    // 同步 body.masked（隐私遮蔽）
     document.body.classList.toggle("masked", appState.mask);
   }
   function toggleLang() {
@@ -39,100 +35,104 @@
 </script>
 
 <header id="top">
-  <!-- 左翼：品牌徽标 -->
+  <!-- 左翼：品牌徽标（保留安全左距，防 1280px 贴边） -->
   <div class="left">
     <div class="brand">
-      <VaultIcon name="vault" size={16} />
+      <span class="brand-ico" aria-hidden="true"><VaultIcon name="vault" size={16} /></span>
       <span>Anchor Vault</span>
     </div>
   </div>
 
-  <!-- 中翼：五主视图导航（grid 居中列，数学水平居中） -->
-  <nav class="nav" aria-label={zh ? "主视图导航" : "Primary views"}>
-    {#each pages as p}
-      <button
-        class="nav-b"
-        class:on={appState.page === p.key}
-        onclick={() => switchPage(p.key)}
-        aria-current={appState.page === p.key ? "page" : undefined}
-      >
-        {p.label()}
-      </button>
-    {/each}
-  </nav>
+  <!-- 中翼：五主视图游标卡尺导航 -->
+  <div class="nav">
+    <VernierTabs
+      items={navItems}
+      activeKey={appState.page}
+      onSelect={switchPage}
+      ariaLabel={zh ? "主视图导航" : "Primary views"}
+      size="nav"
+    />
+  </div>
 
-  <!-- 右翼：检索 / 语言 / 主题 / 隐私遮蔽（4 控件） -->
+  <!-- 右翼：⌘K / EN·中 / 纯图标主题切换 / 纯图标隐私遮蔽 -->
   <div class="right">
-    <!-- ① ⌘K 万能检索（S6 本地秒搜） -->
     <button
-      class="lnk mono"
+      class="top-ctrl mono"
       title={zh ? `全局检索 ${modCombo("K")}` : `Global search ${modCombo("K")}`}
       aria-label={zh ? `全局检索 ${modCombo("K")}` : `Global search ${modCombo("K")}`}
       onclick={() => { appState.paletteOpen = true; }}
-    ><VaultIcon name="search" size={13} />{isMac ? "⌘K" : "Ctrl K"}</button>
+    >
+      <VaultIcon name="search" size={13} />
+      <span>{isMac ? "⌘K" : "Ctrl K"}</span>
+    </button>
 
-    <!-- ② 中/EN 双语切换 -->
     <button
-      class="lnk"
+      class="top-ctrl mono"
       onclick={toggleLang}
-      title={zh ? "切换语言" : "Switch language"}
-      aria-label={zh ? "切换语言" : "Switch language"}
-    ><VaultIcon name="globe" size={13} />{t("lang_btn")}</button>
+      title={zh ? "切换中/英文" : "Switch language"}
+      aria-label={zh ? "切换中/英文" : "Switch language"}
+    >
+      <span>{zh ? "EN" : "中"}</span>
+    </button>
 
-    <!-- ③ 主题切换 -->
     <button
-      class="lnk"
+      class="top-ctrl icon-only"
       onclick={toggleTheme}
-      title={zh ? "切换主题" : "Switch theme"}
-      aria-label={zh ? "切换主题" : "Switch theme"}
-    ><VaultIcon name={appState.theme === "dark" ? "sun" : "moon"} size={13} />{appState.theme === "dark" ? t("theme_light") : t("theme_dark")}</button>
+      title={appState.theme === "dark" ? (zh ? "切换日间版" : "Switch to light theme") : (zh ? "切换暗色版" : "Switch to dark theme")}
+      aria-label={appState.theme === "dark" ? (zh ? "切换日间版" : "Switch to light theme") : (zh ? "切换暗色版" : "Switch to dark theme")}
+    >
+      <VaultIcon name={appState.theme === "dark" ? "sun" : "moon"} size={14} />
+    </button>
 
-    <!-- ④ ⌘. 隐私遮蔽 -->
     <button
-      class="lnk"
+      class="top-ctrl icon-only"
       class:mask-on={appState.mask}
       onclick={toggleMask}
       title={zh ? (isMac ? "隐私遮蔽 ⌘." : "隐私遮蔽 Ctrl+Alt+L") : (isMac ? "Privacy Mask ⌘." : "Privacy Mask Ctrl+Alt+L")}
       aria-label={zh ? "隐私遮蔽" : "Privacy Mask"}
       aria-pressed={appState.mask}
     >
-      <VaultIcon name={appState.mask ? "eye_off" : "eye"} size={13} />{appState.mask ? t("mask_on") : t("mask_off")}
+      <VaultIcon name={appState.mask ? "eye_off" : "eye"} size={14} />
     </button>
   </div>
 </header>
 
 <style>
-  /* 顶栏自身样式（继承 app.css #top 三段网格，此处仅补充内部布局） */
-  .left  { justify-self: start; display: flex; align-items: center; min-width: 0; }
-  .nav   { justify-self: center; display: flex; align-items: center; gap: 4px; }
-  .right { justify-self: end; display: flex; align-items: center; gap: 6px; }
-  .right .lnk { display: inline-flex; align-items: center; gap: 5px; }
+  .left  { justify-self: start; display: flex; align-items: center; min-width: 0; padding-left: 4px; }
+  .nav   { justify-self: center; display: flex; align-items: center; flex-shrink: 0; }
+  .right { justify-self: end; display: flex; align-items: center; gap: 6px; padding-right: 4px; flex-shrink: 0; }
 
   .brand {
     display: flex; align-items: center; gap: 8px;
     font-family: var(--font-serif);
-    font-size: 14px; font-weight: 600; color: var(--t-1);
-    letter-spacing: 0.08em; white-space: nowrap;
+    font-size: 1.05rem; font-weight: 600; color: var(--t-1);
+    letter-spacing: 0.05em; white-space: nowrap;
+  }
+  .brand-ico {
+    display: inline-flex; align-items: center; color: var(--gold); flex-shrink: 0;
   }
 
-  .nav-b {
-    position: relative; border: none; background: transparent;
-    color: var(--t-3); font-family: var(--font-serif);
-    font-size: 13px; padding: 6px 12px; cursor: pointer;
-    letter-spacing: 0.06em; transition: color 0.13s;
+  .top-ctrl {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    height: 26px; padding: 0 8px;
+    border: 1px solid transparent; border-radius: 2px;
+    background: transparent; color: var(--t-1);
+    font-family: var(--font-sans); font-size: 0.85rem;
+    cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    transition: color 0.13s, background-color 0.13s, border-color 0.13s;
   }
-  .nav-b:hover { color: var(--t-1); }
-  .nav-b.on {
-    color: var(--gold); font-weight: 600;
-    /* 激活下划线：bottom 相对顶栏底边 8px */
+  .top-ctrl.icon-only {
+    width: 28px; padding: 0;
   }
-  .nav-b.on::after {
-    content: ""; position: absolute;
-    left: 14px; right: 14px; bottom: -8px;
-    height: 1.5px; background: var(--gold);
+  .top-ctrl :global(svg) {
+    color: currentColor; stroke: currentColor; flex-shrink: 0;
   }
-
-  .mask-on { color: var(--gold); }
+  .top-ctrl:hover {
+    color: var(--gold); background: var(--hov); border-color: var(--l-1);
+  }
+  .top-ctrl.mask-on {
+    color: var(--gold); background: var(--act); border-color: var(--gold);
+  }
 
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>

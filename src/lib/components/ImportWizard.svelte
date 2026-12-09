@@ -265,7 +265,12 @@
       preview = null;
       commitRes = null;
       undoResult = null;
-      step = 2;
+      try {
+        await previewNext();
+        step = 4;
+      } catch {
+        step = 2;
+      }
     } catch (raw) {
       stepError = `${zh ? "文件识别失败，请核对格式" : "Probe failed, check the format"} · ${errMsg(raw)}`;
     } finally {
@@ -450,7 +455,7 @@
     <header class="iw-head">
       <div class="iw-title">
         <strong>{zh ? "导入向导" : "Import wizard"}</strong>
-        <span class="f-mono iw-sub">{zh ? "5 步导入 · 本地解析" : "5-step import · local parse"}</span>
+        <span class="f-mono iw-sub">{zh ? "极简 2 步 · 本地离线解析" : "2-step · local offline import"}</span>
       </div>
       <span class="iw-head-actions">
         <div class="seg" role="tablist" aria-label={zh ? "导入视图" : "Import views"}>
@@ -503,11 +508,12 @@
       </div>
     {:else}
       <ol class="iw-steps" aria-label={zh ? "导入步骤" : "Import steps"}>
-        {#each [1, 2, 3, 4, 5] as n (n)}
+        {#each [1, 2] as n (n)}
+          {@const visualStep = step === 1 ? 1 : 2}
           <li>
-            <button class="iw-step" class:on={step === n} class:done={step > n} disabled={n > step} onclick={() => { if (n < step) step = n; }} aria-current={step === n ? "step" : undefined}>
+            <button class="iw-step" class:on={visualStep === n} class:done={visualStep > n || step === 5} disabled={n > visualStep} onclick={() => { if (n === 1) step = 1; }} aria-current={visualStep === n ? "step" : undefined}>
               <span class="f-mono">{n}</span>
-              <span>{n === 1 ? (zh ? "来源" : "Source") : n === 2 ? (zh ? "映射" : "Mapping") : n === 3 ? (zh ? "去重" : "Dedup") : n === 4 ? (zh ? "预检" : "Dry run") : (zh ? "结果" : "Result")}</span>
+              <span>{n === 1 ? (zh ? "选择或拖入文件" : "Pick or Drop File") : (zh ? "核对并一键导入" : "Review & Import")}</span>
             </button>
           </li>
         {/each}
@@ -544,10 +550,10 @@
                 <button class="btn btn-xs" onclick={() => { void revealInFolder({ path: templatePath ?? "" }); }}>{zh ? "打开所在文件夹" : "Reveal in folder"}</button>
               {/if}
             </div>
-            <div class="iw-hint">{zh ? "CSV 样例列名：display_name, username, email, password, login_url, group_name，敏感列将自动掩码。" : "Sample CSV columns: display_name, username, email, password, login_url, group_name. Sensitive columns are masked."}</div>
+            <div class="iw-hint">{zh ? "支持直接拖入或选择文件，自动识别表格、1Password、Bitwarden 与浏览器导出格式，敏感凭据全程本地掩码。" : "Drop or pick any CSV, 1Password, Bitwarden, or Chrome export. Format is detected automatically and secrets stay local."}</div>
           </section>
           <div class="iw-foot">
-            <button class="btn btn-xs btn-gold" disabled={busy === "probe" || filePath.trim() === ""} onclick={() => { void probeNext(); }}>{busy === "probe" ? (zh ? "探测中" : "Probing") : (zh ? "下一步：探测字段" : "Next: probe fields")}</button>
+            <button class="btn btn-xs btn-gold" disabled={busy === "probe" || filePath.trim() === ""} onclick={() => { void probeNext(); }}>{busy === "probe" ? (zh ? "识别中…" : "Detecting…") : (zh ? "下一步：识别并核对" : "Next: Detect & Review")}</button>
           </div>
         {:else if step === 2}
           <section class="iw-sec">
@@ -677,9 +683,18 @@
               </label>
             {/each}
           </section>
+          <details class="iw-adv">
+            <summary>{zh ? "高级选项：字段映射与冲突策略（默认已自动匹配）" : "Advanced: Field Mapping & Dedup Policy (Auto-matched)"}</summary>
+            <div class="iw-adv-body">
+              <div class="iw-row">
+                <button class="btn btn-xs" onclick={() => { step = 2; }}>{zh ? "调整字段映射" : "Edit Field Mapping"}</button>
+                <button class="btn btn-xs" onclick={() => { step = 3; }}>{zh ? "调整去重策略" : "Edit Dedup Policy"}</button>
+              </div>
+            </div>
+          </details>
           <div class="iw-foot">
-            <button class="btn btn-xs" onclick={() => { step = 3; }}>{zh ? "上一步" : "Back"}</button>
-            <button class="btn btn-xs btn-gold" disabled={busy === "commit"} onclick={() => { void commitNow(); }}>{busy === "commit" ? (zh ? "导入中" : "Importing") : (zh ? "确认导入" : "Confirm import")}</button>
+            <button class="btn btn-xs" onclick={() => { step = 1; }}>{zh ? "重新选文件" : "Back"}</button>
+            <button class="btn btn-xs btn-gold" disabled={busy === "commit"} onclick={() => { void commitNow(); }}>{busy === "commit" ? (zh ? "导入中…" : "Importing…") : (zh ? "一键确认导入" : "Confirm Import")}</button>
           </div>
         {:else}
           <section class="iw-sec">
@@ -771,7 +786,10 @@
   .iw-step.done { color: var(--t-2); }
   .iw-body { overflow-y: auto; overflow-x: hidden; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .iw-sec { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
-  .iw-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); }
+  .iw-sec-title { font-size: 0.95rem; font-weight: 600; font-family: var(--font-sans); color: var(--t-1); }
+  .iw-adv { border: 1px solid var(--l-1); border-radius: 2px; padding: 8px 10px; background: var(--bg-0); }
+  .iw-adv summary { font-size: 0.85rem; color: var(--t-3); cursor: pointer; }
+  .iw-adv-body { padding-top: 8px; }
   .iw-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
   .iw-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
   .iw-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.55; overflow-wrap: anywhere; }

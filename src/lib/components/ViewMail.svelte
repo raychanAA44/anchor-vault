@@ -6,6 +6,10 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
+  import VaultIcon from "./VaultIcon.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
+  import AnchoredPopover from "./shared/AnchoredPopover.svelte";
+  import { clipboardLease, claimClipboardLease, clearClipboardLease } from "../stores/clipboardLease.svelte";
   import {
     hasTauriRuntime,
     vaultStore,
@@ -96,6 +100,21 @@
   let remoteImageGen = $state(0);
   let remoteProxyPick = $state("");
   let remoteTargetMsg = $state<string | null>(null);
+  let remoteConfirmOpen = $state(false);
+  let rawPreviewOpen = $state(false);
+  let rawPreviewUnlocked = $state(false);
+
+  const eventTabItems = $derived([
+    { key: "all", label: t("mail_filter_all") },
+    { key: "verification_code", label: t("mail_filter_otp") },
+    { key: "account_notice", label: t("mail_filter_receipt") },
+    { key: "billing_receipt", label: t("mail_filter_bill") },
+    { key: "appeal_update", label: t("mail_filter_ban") },
+  ]);
+
+  function isLeaseActive(id: string): boolean {
+    return clipboardLease.activeId === id && clipboardLease.remainingSec > 0;
+  }
   let remoteSeq = 0;
   let drawerBusy = $state(false);
   let scanBusy = $state(false);
@@ -207,9 +226,13 @@
 
   function fmtTime(ts: number): string {
     if (!ts) return "—";
+    const diffSec = Math.max(1, Math.floor((nowMs - ts) / 1000));
+    if (diffSec < 60) return `${diffSec}s`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
     const d = new Date(ts);
     const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
   function ttlOf(expiresAt?: number): number {
@@ -232,7 +255,21 @@
       `p{margin:0 0 10px;}table{border-collapse:collapse;}td,th{border:1px solid var(--l-1);padding:4px 8px;}`;
     return (
       `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-      `<style>:root{${vars}}${css}</style>` +
+      `<style>:root{${vars}}${css}  .proto-grid-3x2 {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    margin-bottom: 10px;
+  }
+  .proto-card {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+    min-height: 54px; padding: 8px 6px;
+    border: 1px solid var(--l-2); border-radius: 2px;
+    background: var(--bg-0); color: var(--t-2);
+    font-family: var(--font-sans); font-size: 0.82rem; cursor: pointer;
+    transition: border-color 0.13s, color 0.13s, background-color 0.13s;
+  }
+  .proto-card:hover { border-color: var(--l-g); color: var(--t-1); background: var(--hov); }
+  .proto-card.on { border-color: var(--gold); color: var(--gold); background: var(--act); font-weight: 600; }
+</style>` +
       (sanitizedHtml || "")
     );
   }
@@ -244,13 +281,15 @@
 
   function mailProtoLabel(p: string): string {
     const zh = appState.lang === "zh";
-    if (p === "proton_bridge" || p === "proton_bridge_local") return zh ? "本地 Proton Bridge" : "Proton Bridge";
-    if (p === "imap_readonly") return zh ? "只读 IMAP" : "Read-only IMAP";
+    if (p === "proton_bridge" || p === "proton_bridge_local") return "Proton Bridge";
+    if (p === "imap_readonly" || p === "imap") return "IMAP";
+    if (p === "pop3") return "POP3";
+    if (p === "jmap") return "JMAP";
     if (p === "gmail_oauth2") return "Gmail OAuth";
     if (p === "outlook_oauth2") return "Outlook OAuth";
-    if (p === "cloudflare_worker") return zh ? "Cloudflare 代收" : "Cloudflare Relay";
+    if (p === "cf_worker" || p === "cloudflare_worker") return "CF Worker";
     if (p === "eml_import") return zh ? "离线 .eml" : "Offline .eml";
-    return p;
+    return p.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   }
   function buildSafeSrcdocWithImages(
     sanitizedHtml: string,
@@ -341,6 +380,9 @@
     remoteLoading = false;
     remoteTargetMsg = null;
     remoteImageGen += 1;
+    remoteConfirmOpen = false;
+    rawPreviewOpen = false;
+    rawPreviewUnlocked = false;
   }
   function snapshotMailDraft(): Record<string, unknown> {
     const portNum = drawerPort.trim() ? Number(drawerPort.trim()) : undefined;
@@ -492,6 +534,7 @@
       },
       t("copied"),
     );
+    claimClipboardLease(`mail:row:${item.message.id}`, 30_000);
   }
 
   async function copySignalOtp(): Promise<void> {
@@ -512,6 +555,7 @@
       },
       t("copied"),
     );
+    claimClipboardLease(`mail:sig:${selectedItem.message.id}`, 30_000);
   }
 
   async function copyText(text: string, label: string): Promise<void> {
@@ -531,6 +575,7 @@
       },
       t("copied"),
     );
+    claimClipboardLease(`mail:txt:${label}:${text.slice(0, 16)}`, 30_000);
   }
 
   function mailboxAddressFor(item: MailMessageListItem | null): string {
@@ -1031,6 +1076,7 @@
         oauthCallbackUrl = "";
         oauthState = "";
         clearRemoteImages();
+        clearClipboardLease();
       });
     }
   });
@@ -1174,13 +1220,13 @@
   <!-- 中栏 1fr -->
   <section class="mh-mid" aria-label={t("mail_all")}>
     <div class="sub-bar">
-      <div class="pills" role="group" aria-label="event filter">
-        <button class="cp" class:gold={eventFilter === "all"} onclick={() => { eventFilter = "all"; }}>{t("mail_filter_all")}</button>
-        <button class="cp" class:gold={eventFilter === "verification_code"} onclick={() => { eventFilter = "verification_code"; }}>{t("mail_filter_otp")}</button>
-        <button class="cp" class:gold={eventFilter === "account_notice"} onclick={() => { eventFilter = "account_notice"; }}>{t("mail_filter_receipt")}</button>
-        <button class="cp" class:gold={eventFilter === "billing_receipt"} onclick={() => { eventFilter = "billing_receipt"; }}>{t("mail_filter_bill")}</button>
-        <button class="cp" class:gold={eventFilter === "appeal_update"} onclick={() => { eventFilter = "appeal_update"; }}>{t("mail_filter_ban")}</button>
-      </div>
+      <VernierTabs
+        items={eventTabItems}
+        activeKey={eventFilter}
+        onSelect={(k) => { eventFilter = k as typeof eventFilter; }}
+        ariaLabel={appState.lang === "zh" ? "邮件类型筛选" : "Event filter"}
+        size="compact"
+      />
       <input
         class="mail-search"
         type="search"
@@ -1189,14 +1235,21 @@
         oninput={onSearchInput}
         aria-label={t("mail_search_ph")}
       />
-      <button class="btn btn-xs" disabled={scanBusy} onclick={() => void scanLeaks()}>
-        {scanBusy ? t("mail_syncing") : t("mail_scan_leaks")}
+      <button
+        class="btn btn-xs btn-ico-txt"
+        disabled={scanBusy}
+        onclick={() => void scanLeaks()}
+        title={appState.lang === "zh" ? "扫描邮箱中未纳管的漏录账号" : "Scan for unmanaged accounts"}
+        aria-label={t("mail_scan_leaks")}
+      >
+        <VaultIcon name="radar" size={12} />
+        <span>{scanBusy ? (appState.lang === "zh" ? "扫描中" : "Scanning") : t("mail_scan_leaks")}</span>
       </button>
     </div>
 
     <div class="msg-list" role="list">
       {#if visibleItems.length === 0}
-        <div class="mh-empty pad">{isPreview ? (appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent") : (appState.lang === "zh" ? "暂无收件记录，接入邮箱或导入 .eml 后展示。" : "No mail yet. Connect a mailbox or import .eml files.")}</div>
+        <div class="mh-empty pad">{isPreview ? (appState.lang === "zh" ? "预览模式 · 非持久化" : "Preview · non-persistent") : (appState.lang === "zh" ? "暂无邮件" : "No mail")}</div>
       {:else}
         {#each visibleItems as item (item.message.id)}
           {@const m = item.message}
@@ -1215,18 +1268,38 @@
               <span class="row-meta f-mono">{maskedAddr(fromAddr)} · {fmtTime(m.received_at)} · {eventLabel(m.event_class)}</span>
             </button>
             {#if item.otp_active && m.verification_code_ref}
+              {@const rowOtpCopied = isLeaseActive(`mail:row:${m.id}`)}
               <span class="otp-inline">
                 <span class="f-mono otp-mask">••••••</span>
-                <button class="cp gold" onclick={() => void copyRowOtp(item)}>{t("mail_otp_copy")}</button>
-                <button class="cp" onclick={() => continueInRegisterFor(item)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
+                <button
+                  class="cp gold cp-ico cp-lease"
+                  class:is-copied={rowOtpCopied}
+                  onclick={() => void copyRowOtp(item)}
+                  title={appState.lang === "zh" ? "隐私复制验证码（30s 自动清空）" : "Copy OTP"}
+                  aria-label={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"}
+                >
+                  {#if rowOtpCopied}
+                    <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                    {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+                  {:else}
+                    <VaultIcon name="copy" size={12} />
+                  {/if}
+                </button>
+                <button
+                  class="cp btn-ico-txt"
+                  onclick={() => continueInRegisterFor(item)}
+                  title={appState.lang === "zh" ? "携带邮箱与域名在注册台继续" : "Continue in Register"}
+                  aria-label={appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}
+                >
+                  <VaultIcon name="external_link" size={11} />
+                  <span>{appState.lang === "zh" ? "注册台" : "Register"}</span>
+                </button>
               </span>
             {/if}
             <span class="row-tools">
               {#if !m.is_read}<span class="tag-g2"></span>{/if}
               <button class="lnk" title={t("mail_delete_msg")} onclick={() => void deleteMessage(m.id)} aria-label={t("mail_delete_msg")}>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
+                <VaultIcon name="trash" size={12} />
               </button>
             </span>
           </div>
@@ -1234,11 +1307,9 @@
       {/if}
       {#if marketingItems.length > 0}
         <button class="fold-bar" onclick={() => { marketingOpen = !marketingOpen; }} aria-expanded={marketingOpen}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span>{t("mail_marketing_fold")} · <span class="mono">{marketingItems.length}</span></span>
-          <span class="fold-state">{marketingOpen ? (appState.lang === "zh" ? "收起" : "Fold") : (appState.lang === "zh" ? "展开" : "Expand")}</span>
+          <VaultIcon name="chevron_down" size={12} />
+          <span>{appState.lang === "zh" ? "营销" : "Promo"} · <span class="mono">{marketingItems.length}</span></span>
+          <span class="fold-state">{marketingOpen ? (appState.lang === "zh" ? "收起" : "Hide") : (appState.lang === "zh" ? "展开" : "Show")}</span>
         </button>
       {/if}
     </div>
@@ -1248,62 +1319,122 @@
   <section class="mh-right" aria-label={t("mail_rules_title")}>
     <div class="reader">
       {#if !selectedItem}
-        <div class="mh-empty pad">{appState.lang === "zh" ? "选择左侧邮件查看净化正文。" : "Pick a message on the left to read its sanitized body."}</div>
+        <div class="mh-empty pad">{appState.lang === "zh" ? "选择左侧邮件" : "Select a message"}</div>
       {:else}
         {#if selectedChannelView && selectedChannelView.channel.reauth_required}
           <div class="reauth-strip" role="alert">
-            <span class="warn-t">{appState.lang === "zh" ? "需要重新授权" : "Re-auth required"}</span>
+            <span class="warn-t">{appState.lang === "zh" ? "需重新授权" : "Re-auth"}</span>
             <span class="reauth-btns">
               <button class="cp gold" disabled={syncBusyId === selectedChannelView.channel.id} onclick={() => void refreshChannelToken(selectedChannelView.channel.id)}>
-                {appState.lang === "zh" ? "立即刷新令牌" : "Refresh token"}
+                {appState.lang === "zh" ? "刷新令牌" : "Refresh"}
               </button>
               <button class="cp" onclick={() => openReauthDrawer(selectedChannelView)}>
-                {appState.lang === "zh" ? "重新 OAuth 授权" : "Re-authorize"}
+                {appState.lang === "zh" ? "重授权" : "Re-auth"}
               </button>
             </span>
           </div>
         {/if}
-        <div class="block-bar" role="note">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Z" stroke="var(--warn)" stroke-width="1.25" stroke-linejoin="round" />
-            <path d="M9 12l2 2 4-4" stroke="var(--warn)" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span><strong>{t("mail_tracking_title")}</strong> · <span class="mono">{blockedCount}</span></span>
-        </div>
-        <div class="block-sub">
-          {#if blockedItems.length === 0}
-            <span>{t("mail_tracking_blocked")}</span>
-          {:else}
-            {#each blockedItems as b (b.kind)}
-              <span class="tag">{b.kind} · <span class="mono">{b.count}</span></span>
-            {/each}
-            <span>{t("mail_tracking_blocked")}</span>
+
+        <div class="sec-bar" role="note" title={appState.lang === "zh" ? "追踪像素与远程资源默认硬拦截" : "Tracking pixels & remote resources blocked by default"}>
+          <span class="sec-chip">
+            <VaultIcon name="shield" size={13} />
+            <span>{appState.lang === "zh" ? "拦" : "Blk"} <b class="mono">{blockedCount}</b> {appState.lang === "zh" ? "追踪" : "trk"}</span>
+          </span>
+          {#if selectedBoundProxyId}
+            <span class="sec-sep">·</span>
+            <span class="sec-chip f-mono" title={appState.lang === "zh" ? "绑定受信出口代理" : "Bound trusted proxy"}>
+              <VaultIcon name="proxy_node" size={12} />
+              <span>{proxyDisplayName(selectedBoundProxyId)}</span>
+            </span>
+          {/if}
+          {#if hasRemoteImages && selectedBoundProxyId && selectedProxyEgress === true}
+            <span style="flex:1;"></span>
+            <AnchoredPopover
+              open={remoteConfirmOpen}
+              onClose={() => { remoteConfirmOpen = false; }}
+              placement="bottom-end"
+              width="248px"
+              ariaLabel={appState.lang === "zh" ? "确认加载远图" : "Confirm remote images"}
+            >
+              {#snippet trigger()}
+                <button
+                  class="cp gold btn-ico-txt"
+                  disabled={remoteLoading}
+                  onclick={() => { remoteConfirmOpen = !remoteConfirmOpen; }}
+                  title={appState.lang === "zh" ? "经受信代理单次加载外部图片" : "Load external images via proxy"}
+                >
+                  <VaultIcon name="image" size={12} />
+                  <span>{remoteLoading ? (appState.lang === "zh" ? "加载中" : "Loading") : (appState.lang === "zh" ? "加载远图" : "Images")}</span>
+                </button>
+              {/snippet}
+              {#snippet content()}
+                <div class="sec-confirm-pop">
+                  <div class="scp-desc">{appState.lang === "zh" ? `经 ${proxyDisplayName(selectedBoundProxyId)} 代理拉取，不直连本机` : `Via ${proxyDisplayName(selectedBoundProxyId)} proxy only`}</div>
+                  <div class="scp-acts">
+                    <button class="cp" onclick={() => { remoteConfirmOpen = false; }}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
+                    <button class="cp gold" disabled={remoteLoading} onclick={() => { remoteConfirmOpen = false; void loadRemoteImages(); }}>
+                      {appState.lang === "zh" ? "确认加载" : "Load"}
+                    </button>
+                  </div>
+                </div>
+              {/snippet}
+            </AnchoredPopover>
           {/if}
         </div>
 
+        {#if signals?.detected_domain}
+          <div class="unmanaged-bar" role="status">
+            <span class="sig-lbl">{appState.lang === "zh" ? "未纳管" : "Unmanaged"} · <span class="f-mono">{signals.detected_domain}</span></span>
+            <span class="unmanaged-acts">
+              <button class="cp gold" onclick={() => continueInRegisterFor(selectedItem)}>{appState.lang === "zh" ? "转注册" : "Register"}</button>
+              <button
+                class="cp"
+                onclick={() => {
+                  if (!hasTauriRuntime()) return;
+                  void discoverUnmanagedAccounts({ create_proposals: true });
+                }}
+              >{t("mail_to_staging")}</button>
+            </span>
+          </div>
+        {/if}
+
         <div class="rules-card">
           <button class="rules-head" onclick={() => { rulesOpen = !rulesOpen; }} aria-expanded={rulesOpen}>
-            <span>{t("mail_rules_title")}</span>
-            <span class="fold-state">{rulesOpen ? (appState.lang === "zh" ? "收起" : "Fold") : (appState.lang === "zh" ? "展开" : "Expand")}</span>
+            <span>{t("mail_rules_title")} · <span class="mono">{blockedCount}</span></span>
+            <span class="fold-state">{rulesOpen ? (appState.lang === "zh" ? "收起" : "Hide") : (appState.lang === "zh" ? "展开" : "Show")}</span>
           </button>
-          {#if !rulesOpen}
-            <div class="rules-summary">{signals?.otp_present ? (appState.lang === "zh" ? "含验证码，可一键复制或到注册台继续" : "Has OTP; copy or continue in Register") : (appState.lang === "zh" ? "已拦截追踪，见摘要" : "Tracking blocked; see summary")} · <span class="mono">{blockedCount}</span></div>
-          {:else}
+          {#if rulesOpen}
           {#if signals?.otp_present && signals?.otp_blob_id}
             {@const ttl = ttlOf(signals?.otp_expires_at)}
+            {@const sigOtpCopied = isLeaseActive(`mail:sig:${selectedItem.message.id}`)}
             <div class="otp-line">
               <span class="f-mono otp-mask">••••••</span>
               {#if signals?.otp_masked_hint}<span class="hint">{signals?.otp_masked_hint}</span>{/if}
               <span class="mono ttl">{ttl}s</span>
-              <button class="cp gold" onclick={() => void copySignalOtp()}>{t("mail_otp_copy")}</button>
-              <button class="cp" onclick={() => continueInRegisterFor(selectedItem)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
+              <button class="cp gold cp-ico cp-lease" class:is-copied={sigOtpCopied} onclick={() => void copySignalOtp()} title={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"} aria-label={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"}>
+                {#if sigOtpCopied}
+                  <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                  {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
+                {:else}
+                  <VaultIcon name="copy" size={12} />
+                {/if}
+              </button>
+              <button class="cp btn-ico-txt" onclick={() => continueInRegisterFor(selectedItem)} title={appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}>
+                <VaultIcon name="external_link" size={11} />
+                <span>{appState.lang === "zh" ? "注册台" : "Register"}</span>
+              </button>
             </div>
           {:else if selectedItem.otp_active && selectedItem.message.verification_code_ref}
             <div class="otp-line">
               <span class="f-mono otp-mask">••••••</span>
               {#if selectedItem.otp_masked_hint}<span class="hint">{selectedItem.otp_masked_hint}</span>{/if}
-              <button class="cp gold" onclick={() => void copyRowOtp(selectedItem)}>{t("mail_otp_copy")}</button>
-              <button class="cp" onclick={() => continueInRegisterFor(selectedItem)}>{appState.lang === "zh" ? "在注册台继续" : "Continue in Register"}</button>
+              <button class="cp gold cp-ico" onclick={() => void copyRowOtp(selectedItem)} title={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"} aria-label={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"}>
+                <VaultIcon name="copy" size={12} />
+              </button>
+              <button class="cp btn-ico-txt" onclick={() => continueInRegisterFor(selectedItem)}>
+                <VaultIcon name="external_link" size={11} />
+                <span>{appState.lang === "zh" ? "注册台" : "Register"}</span>
+              </button>
             </div>
           {/if}
           {#if signals?.confirm_links_redacted?.length}
@@ -1312,10 +1443,11 @@
               {#each signals.confirm_links_redacted as link (link)}
                 <div class="link-row">
                   <span class="f-mono link-t">{link}</span>
-                  <button class="cp" onclick={() => void copyText(link, "link")}>{t("copied")}</button>
+                  <button class="cp cp-ico" onclick={() => void copyText(link, "link")} title={appState.lang === "zh" ? "仅复制比对，不直接打开" : "Copy link to compare"} aria-label={appState.lang === "zh" ? "复制链接" : "Copy link"}>
+                    <VaultIcon name="copy" size={12} />
+                  </button>
                 </div>
               {/each}
-              <div class="warn-t">{t("mail_confirm_copy_warn")} · {t("mail_never_open")}</div>
             </div>
           {/if}
           {#if signals?.ticket_numbers?.length}
@@ -1324,83 +1456,44 @@
               {#each signals.ticket_numbers as tk (tk)}
                 <div class="link-row">
                   <span class="f-mono">{tk}</span>
-                  <button class="cp" onclick={() => void appealFromMail(tk)}>{t("mail_to_appeal")}</button>
+                  <button class="cp" onclick={() => void appealFromMail(tk)}>{appState.lang === "zh" ? "入申诉" : "Appeal"}</button>
                 </div>
               {/each}
-            </div>
-          {/if}
-          {#if signals?.detected_domain}
-            <div class="sig-sec">
-              <div class="sig-lbl">{t("mail_unmanaged_found")} · <span class="f-mono">{signals.detected_domain}</span></div>
-              <button
-                class="cp"
-                onclick={() => {
-                  if (!hasTauriRuntime()) return;
-                  void discoverUnmanagedAccounts({ create_proposals: true });
-                }}
-              >{t("mail_to_staging")}</button>
             </div>
           {/if}
           {/if}
         </div>
 
         <div class="sandbox-wrap">
-          {#if hasRemoteImages}
+          {#if hasRemoteImages && (!selectedBoundProxyId || selectedProxyEgress !== true)}
             <div class="remote-bar" role="note">
               {#if selectedBoundProxyId}
-                <span class="f-mono">{proxyDisplayName(selectedBoundProxyId)}</span>
-                {#if selectedProxyEgress === true}
-                  <span class="tag">{appState.lang === "zh" ? "受信出口" : "Trusted egress"}</span>
-                  <button class="cp gold" disabled={remoteLoading} onclick={() => void loadRemoteImages()}>
-                    {remoteLoading ? t("mail_syncing") : (appState.lang === "zh" ? "仅本次经该邮箱代理加载图片" : "Load images via this proxy once")}
-                  </button>
-                {:else}
-                  <button class="cp" disabled={true} aria-disabled="true">
-                    {appState.lang === "zh" ? "仅本次经该邮箱代理加载图片" : "Load images via this proxy once"}
-                  </button>
-                  <span class="warn-t">
-                    <span>{appState.lang === "zh" ? "代理未开启受信出口拦截私网，拒绝拉取远图" : "Proxy egress not enforced; image fetch blocked"}</span>
-                    {#if selectedBoundProxyId}
-                      <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? "")}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
-                    {/if}
-                    {#if navigationStore.returnStack.length > 0}
-                      <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
-                    {/if}
-                  </span>
-                {/if}
+                <span class="warn-t">{appState.lang === "zh" ? "代理未设受信出口" : "Proxy egress off"}</span>
+                <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? "")}>{appState.lang === "zh" ? "配置代理" : "Config"}</button>
+              {:else if trustedProxyOptions.length === 0}
+                <span class="warn-t">{appState.lang === "zh" ? "无受信出口代理" : "No trusted proxy"}</span>
+                <button class="cp" onclick={() => goConfigureProxy(remoteProxyPick || proxyEntities[0]?.id || "")}>{appState.lang === "zh" ? "配置代理" : "Config"}</button>
               {:else}
-                {#if trustedProxyOptions.length === 0}
-                  <span class="warn-t">
-                    <span>{appState.lang === "zh" ? "无可用受信出口代理，请先到设置开启" : "No trusted-egress proxy; enable one in Settings"}</span>
-                    <button class="cp" onclick={() => goConfigureProxy(remoteProxyPick || proxyEntities[0]?.id || "")}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
-                    {#if navigationStore.returnStack.length > 0}
-                      <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
-                    {/if}
-                  </span>
-                {:else}
-                  <select class="f-in" bind:value={remoteProxyPick} aria-label="proxy">
-                    <option value="">—</option>
-                    {#each trustedProxyOptions as p (p.id)}
-                      <option value={p.id}>{p.display_name}</option>
-                    {/each}
-                  </select>
-                  <button class="cp gold" disabled={remoteLoading || !remoteProxyPick} onclick={() => void loadRemoteImages()}>
-                    {remoteLoading ? t("mail_syncing") : (appState.lang === "zh" ? "仅本次经所选代理加载图片" : "Load images via selected proxy once")}
-                  </button>
-                {/if}
+                <select class="f-in" bind:value={remoteProxyPick} aria-label="proxy">
+                  <option value="">—</option>
+                  {#each trustedProxyOptions as p (p.id)}
+                    <option value={p.id}>{p.display_name}</option>
+                  {/each}
+                </select>
+                <button class="cp gold btn-ico-txt" disabled={remoteLoading || !remoteProxyPick} onclick={() => void loadRemoteImages()}>
+                  <VaultIcon name="image" size={12} />
+                  <span>{appState.lang === "zh" ? "加载远图" : "Images"}</span>
+                </button>
               {/if}
             </div>
-            {#if remoteError}
-              <div class="warn-t" role="alert">
-                <span>{remoteError}</span>
-                {#if selectedBoundProxyId || remoteProxyPick}
-                  <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? remoteProxyPick)}>{appState.lang === "zh" ? "配置此代理" : "Configure proxy"}</button>
-                {/if}
-                {#if navigationStore.returnStack.length > 0}
-                  <button class="cp gold" onclick={() => { if (returnToOrigin()) void loadRemoteImages(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back & retry"}</button>
-                {/if}
-              </div>
-            {/if}
+          {/if}
+          {#if remoteError}
+            <div class="remote-bar warn-t" role="alert">
+              <span>{remoteError}</span>
+              {#if selectedBoundProxyId || remoteProxyPick}
+                <button class="cp" onclick={() => goConfigureProxy(selectedBoundProxyId ?? remoteProxyPick)}>{appState.lang === "zh" ? "配置代理" : "Config"}</button>
+              {/if}
+            </div>
           {/if}
           {#key remoteImageGen}
             {#if body}
@@ -1417,9 +1510,50 @@
                   srcdoc={buildSafeSrcdoc(body.sanitized_html, appState.theme)}
                 ></iframe>
               {/if}
-              <div class="plain-prev">{body.plain_preview?.slice(0, 280) ?? ""}</div>
+              <div class="raw-foot">
+                <div class="raw-foot-row">
+                  <AnchoredPopover
+                    open={rawPreviewOpen}
+                    onClose={() => { rawPreviewOpen = false; }}
+                    placement="top-start"
+                    width="244px"
+                    ariaLabel={appState.lang === "zh" ? "查看邮件源码" : "View raw mail"}
+                  >
+                    {#snippet trigger()}
+                      <button
+                        type="button"
+                        class="cp btn-ico-txt"
+                        onclick={() => {
+                          if (rawPreviewUnlocked) rawPreviewUnlocked = false;
+                          else rawPreviewOpen = !rawPreviewOpen;
+                        }}
+                        title={appState.lang === "zh" ? "查看脱敏纯文本源码" : "View sanitized raw text"}
+                      >
+                        <VaultIcon name="code" size={12} />
+                        <span>{rawPreviewUnlocked ? (appState.lang === "zh" ? "收起" : "Hide") : (appState.lang === "zh" ? "源码" : "Raw")}</span>
+                      </button>
+                    {/snippet}
+                    {#snippet content()}
+                      <div class="sec-confirm-pop">
+                        <div class="scp-desc">{appState.lang === "zh" ? "仅本地只读纯文本，不执行脚本" : "Local read-only text; no scripts"}</div>
+                        <div class="scp-acts">
+                          <button class="cp" onclick={() => { rawPreviewOpen = false; }}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
+                          <button class="cp gold" onclick={() => { rawPreviewOpen = false; rawPreviewUnlocked = true; }}>{appState.lang === "zh" ? "确认展开" : "Expand"}</button>
+                        </div>
+                      </div>
+                    {/snippet}
+                  </AnchoredPopover>
+                  <span class="sandbox-tag" title={appState.lang === "zh" ? "零脚本隔离沙箱" : "Zero-script sandbox"}>
+                    <VaultIcon name="shield" size={11} />
+                    <span>{appState.lang === "zh" ? "沙箱只读" : "Sandbox"}</span>
+                  </span>
+                </div>
+                {#if rawPreviewUnlocked}
+                  <div class="plain-prev f-mono">{body.plain_preview?.slice(0, 360) ?? ""}</div>
+                {/if}
+              </div>
             {:else}
-              <div class="mh-empty pad">{appState.lang === "zh" ? "正文脱敏加载中" : "Loading sanitized body"}</div>
+              <div class="mh-empty pad">{appState.lang === "zh" ? "加载中…" : "Loading…"}</div>
             {/if}
           {/key}
         </div>
@@ -1428,21 +1562,22 @@
 
     <div class="lookup">
       <div class="lookup-head">
-        <span>{t("mail_asset_lookup")}</span>
-        {#if selectedItem}<span class="mono">{boundAccounts.length}</span>{/if}
+        <span>{t("mail_asset_lookup")}{#if selectedItem} · <span class="mono">{boundAccounts.length}</span>{/if}</span>
       </div>
       <div class="lookup-list">
         {#if !selectedItem}
-          <div class="mh-empty">{appState.lang === "zh" ? "选中邮件后自动反查该邮箱在资产库中的关联账号。" : "Select a message to look up linked vault accounts."}</div>
+          <div class="mh-empty">{appState.lang === "zh" ? "未选邮件" : "No selection"}</div>
         {:else if boundAccounts.length === 0}
-          <div class="mh-empty">{appState.lang === "zh" ? "该邮箱暂未绑定资产" : "No bound accounts"}</div>
+          <div class="mh-empty">{appState.lang === "zh" ? "无关联资产" : "No linked assets"}</div>
         {:else}
           {#each boundAccounts as acc (acc.entity_id)}
             <div class="acc-row">
               <span class="acc-name">{acc.display_name}</span>
               <span class="tag">{entityStatusLabel(acc.status)}</span>
               <span style="flex:1;"></span>
-              <button class="cp" onclick={() => jumpVault(acc.entity_id)}>{t("mail_jump_vault")}</button>
+              <button class="cp cp-ico" onclick={() => jumpVault(acc.entity_id)} title={appState.lang === "zh" ? "直达资产库" : "Open in Vault"} aria-label={appState.lang === "zh" ? `直达 ${acc.display_name}` : `Open ${acc.display_name}`}>
+                <VaultIcon name="external_link" size={12} />
+              </button>
             </div>
           {/each}
         {/if}
@@ -1477,54 +1612,30 @@
           </select>
 
           <div class="f-lbl">{appState.lang === "zh" ? "通道协议" : "Protocol"}</div>
-          <div class="proto-grid">
-            <button
-              class="proto"
-              class:on={drawerProto === "imap_readonly"}
-              onclick={() => { drawerProto = "imap_readonly"; }}
-            >
-              <strong>{t("mail_proto_imap")}</strong>
-              <span class="hint">{t("mail_proxy_required")}</span>
+          <div class="proto-grid-3x2">
+            <button class="proto-card" class:on={drawerProto === "imap_readonly"} onclick={() => { drawerProto = "imap_readonly"; }}>
+              <VaultIcon name="mail_imap" size={16} />
+              <strong>{appState.lang === "zh" ? "只读 IMAP" : "IMAP"}</strong>
             </button>
-            <button
-              class="proto"
-              class:on={drawerProto === "proton_bridge"}
-              onclick={() => { drawerProto = "proton_bridge"; }}
-            >
-              <strong>{t("mail_proto_bridge")}</strong>
-              <span class="hint">{appState.lang === "zh" ? "本机客户端桥接" : "Local desktop bridge"}</span>
+            <button class="proto-card" class:on={drawerProto === "proton_bridge"} onclick={() => { drawerProto = "proton_bridge"; }}>
+              <VaultIcon name="mail_bridge" size={16} />
+              <strong>Proton Bridge</strong>
             </button>
-            <button
-              class="proto"
-              class:on={drawerProto === "eml_import"}
-              onclick={() => { drawerProto = "eml_import"; }}
-            >
-              <strong>{t("mail_proto_eml")}</strong>
-              <span class="hint">{t("mail_eml_hint")}</span>
+            <button class="proto-card" class:on={drawerProto === "eml_import"} onclick={() => { drawerProto = "eml_import"; }}>
+              <VaultIcon name="mail_eml" size={16} />
+              <strong>{appState.lang === "zh" ? "导入 .eml" : "Import .eml"}</strong>
             </button>
-            <button
-              class="proto"
-              class:on={drawerProto === "gmail_oauth2"}
-              onclick={() => { drawerProto = "gmail_oauth2"; }}
-            >
-              <strong>Gmail OAuth 2.0</strong>
-              <span class="hint">{appState.lang === "zh" ? "只读 OAuth 授权，经绑定代理收件" : "Read-only OAuth via bound proxy"}</span>
+            <button class="proto-card" class:on={drawerProto === "gmail_oauth2"} onclick={() => { drawerProto = "gmail_oauth2"; }}>
+              <VaultIcon name="mail_oauth" size={16} />
+              <strong>Gmail</strong>
             </button>
-            <button
-              class="proto"
-              class:on={drawerProto === "outlook_oauth2"}
-              onclick={() => { drawerProto = "outlook_oauth2"; }}
-            >
-              <strong>Outlook Modern Auth</strong>
-              <span class="hint">{appState.lang === "zh" ? "微软现代授权，经绑定代理收件" : "Microsoft OAuth via bound proxy"}</span>
+            <button class="proto-card" class:on={drawerProto === "outlook_oauth2"} onclick={() => { drawerProto = "outlook_oauth2"; }}>
+              <VaultIcon name="mail_oauth" size={16} />
+              <strong>Outlook</strong>
             </button>
-            <button
-              class="proto"
-              class:on={drawerProto === "cloudflare_worker"}
-              onclick={() => { drawerProto = "cloudflare_worker"; }}
-            >
-              <strong>Cloudflare {appState.lang === "zh" ? "域名代收" : "catch-all"}</strong>
-              <span class="hint">https:// · Bearer</span>
+            <button class="proto-card" class:on={drawerProto === "cloudflare_worker"} onclick={() => { drawerProto = "cloudflare_worker"; }}>
+              <VaultIcon name="mail_worker" size={16} />
+              <strong>Cloudflare</strong>
             </button>
           </div>
 
@@ -1693,13 +1804,13 @@
 
 <style>
   .mail-hub {
-    display: grid; grid-template-columns: 236px 1fr 386px;
+    display: grid; grid-template-columns: 204px minmax(0, 1fr) 356px;
     height: 100%; min-height: 0; overflow: hidden;
     background: var(--bg-0); color: var(--t-1);
   }
-  .mh-left { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--l-1); background: var(--bg-1); }
-  .mh-mid { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--l-1); }
-  .mh-right { display: flex; flex-direction: column; min-height: 0; background: var(--bg-1); }
+  .mh-left { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); background: var(--bg-1); }
+  .mh-mid { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); }
+  .mh-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg-1); }
   .mh-head {
     height: 40px; flex-shrink: 0; padding: 0 14px; border-bottom: 1px solid var(--l-1);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1727,7 +1838,7 @@
   .mb-row:hover { background: var(--hov); }
   .mb-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
   .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .mb-addr { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--font-serif); }
+  .mb-addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--font-mono); }
   .mb-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px 21px; font-size: 12px; color: var(--t-3); font-family: var(--font-serif); }
   .warn-t { color: var(--warn); font-size: 12px; }
   .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
@@ -1741,9 +1852,6 @@
     height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
     padding: 0 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
   }
-  .pills { display: flex; align-items: center; gap: 4px; }
-  .pills .cp { height: 24px; font-size: 12px; }
-  .pills .cp.gold { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .mail-search {
     flex: 1; height: 24px; min-width: 120px;
     background: var(--bg-in); border: 1px solid var(--l-2); color: var(--t-1);
@@ -1775,19 +1883,12 @@
   .fold-state { margin-left: auto; font-size: 12px; color: var(--t-4); }
 
   .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; border-bottom: 1px solid var(--l-1); }
-  .block-bar {
-    display: flex; align-items: center; gap: 8px; min-height: 32px;
-    padding: 6px 10px; border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0);
-    font-size: 12px; color: var(--t-2);
-  }
-  .block-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; font-size: 12px; color: var(--t-3); }
   .rules-card { border-bottom: 1px solid var(--l-1); background: transparent; padding: 8px 2px; margin-bottom: 10px; }
   .rules-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
     background: transparent; border: none; cursor: pointer; padding: 0;
     font-size: 12px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); margin-bottom: 6px; line-height: 1.45;
   }
-  .rules-summary { font-size: 12px; font-family: var(--font-serif); color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .otp-line { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 0; flex-wrap: wrap; }
   .otp-line .hint { font-size: 12px; color: var(--t-3); }
   .otp-line .ttl { font-size: 12px; color: var(--t-2); font-family: var(--font-mono); }
@@ -1827,16 +1928,6 @@
   input[type="file"].f-in { height: auto; padding: 4px; }
   .f-in:focus { border-color: var(--gold); }
   .f-row { display: grid; grid-template-columns: 1fr 90px; gap: 8px; }
-  .proto-grid { display: grid; gap: 6px; }
-  .proto {
-    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
-    padding: 8px 10px; border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-0);
-    cursor: pointer; text-align: left;
-  }
-  .proto:hover { border-color: var(--l-g); }
-  .proto.on { border-color: var(--gold); background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
-  .proto strong { font-size: 12px; color: var(--t-1); font-weight: 600; }
-  .proto .hint { font-size: 12px; color: var(--t-3); }
   .drawer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
   .drawer-actions .btn { height: 24px; }
   .reauth-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 4px 8px; border-bottom: 1px solid var(--l-1); }
@@ -1849,4 +1940,44 @@
   .st-toggle { border: 1px solid var(--l-1); background: transparent; color: var(--t-3); font-size: 12px; padding: 1px 8px; min-height: 24px; cursor: pointer; }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .st-hint { font-size: 12px; color: var(--t-4); line-height: 1.45; }
+
+  /* R5.2 · 单一剪贴板倒计时与低频危险动作二级确认 */
+  .btn-ico-txt { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); }
+  .cp-ico:hover { color: var(--t-1); border-color: var(--l-2); }
+  .sec-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+    min-height: 32px; padding: 4px 10px; margin-bottom: 8px;
+    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0);
+    font-size: 11.5px; color: var(--t-2); overflow: hidden;
+  }
+  .sec-chip { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .sec-sep { color: var(--t-4); }
+  .unmanaged-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 10px; margin-bottom: 8px;
+    border: 1px solid var(--gold); border-radius: 2px; background: var(--act);
+  }
+  .unmanaged-acts { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+  .raw-foot-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sandbox-tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--t-3); white-space: nowrap; }
+  .sec-confirm-pop { display: flex; flex-direction: column; gap: 7px; }
+  .scp-desc { font-size: 11.5px; line-height: 1.45; color: var(--t-3); }
+  .scp-acts { display: flex; justify-content: flex-end; gap: 6px; }
+  .raw-foot { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--l-1); }
+  .cp-lease { position: relative; overflow: hidden; min-width: 60px; justify-content: center; }
+  .cp-lease.is-copied { border-color: var(--ok); color: var(--ok); }
+  .lease-tick { color: var(--ok); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .ov-copy-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px;
+    background: var(--ok); transform-origin: left center; pointer-events: none;
+    animation: mail-drain 30s linear forwards;
+  }
+  @keyframes mail-drain {
+    from { transform: scaleX(1); }
+    to   { transform: scaleX(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ov-copy-bar { animation: none !important; }
+  }
 </style>
