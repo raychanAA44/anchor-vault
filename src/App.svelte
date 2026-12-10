@@ -67,6 +67,7 @@
     disposeLifecycleGuard,
     handleBeforeWindowClose,
     handleVisibilityOrBlurChange,
+    getActiveDirtyGuards,
     type CloseGuardPromptState,
   } from "./lib/lifecycle/lifecycleGuard";
 
@@ -228,7 +229,7 @@
     });
     const onBeforeUnload = (ev: BeforeUnloadEvent) => {
       clearClipboardLease();
-      if (!appState.locked && closeGuardPrompt.open) {
+      if (!appState.locked && getActiveDirtyGuards().length > 0) {
         ev.preventDefault();
         ev.returnValue = "";
       }

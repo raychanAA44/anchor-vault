@@ -4,7 +4,9 @@
      - 内置紧凑历史时间轴微面板（由顶栏「历史」钮开关），支持一键复制旧值
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     vaultStore,
@@ -39,6 +41,14 @@
     void account.id;
     editingField = null;
   });
+
+  onMount(() =>
+    registerDirtyGuard(
+      "vault-inline-editor",
+      zh ? "原地编辑" : "Inline edit",
+      () => editingField !== null,
+    ),
+  );
 
   function startEdit(field: EditableAccountField, currentVal: string) {
     editingField = field;

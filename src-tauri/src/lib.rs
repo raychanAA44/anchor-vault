@@ -9,6 +9,8 @@
 mod commands;
 mod commands_ch02;
 mod core;
+#[cfg(test)]
+mod v6_blackbox_tests;
 mod ipc;
 mod runtime;
 
@@ -453,6 +455,32 @@ pub fn run() {
             commands_ch02::vault_save_file,
             commands_ch02::vault_pick_folder,
             commands_ch02::vault_reveal_in_folder,
+            commands_ch02::vault_list_profiles,
+            commands_ch02::vault_upsert_profile,
+            commands_ch02::vault_list_essentials,
+            commands_ch02::vault_upsert_essential,
+            commands_ch02::vault_delete_essential,
+            commands_ch02::vault_complete_quick_setup,
+            commands_ch02::vault_quick_add_account,
+            commands_ch02::vault_update_entity_field,
+            commands_ch02::vault_toggle_backup_code_used,
+            commands_ch02::vault_update_recovery_key_single,
+            commands_ch02::vault_set_lifecycle_status,
+            commands_ch02::vault_list_subscriptions,
+            commands_ch02::vault_upsert_subscription,
+            commands_ch02::vault_delete_subscription,
+            commands_ch02::vault_sync_mail_billing_and_create_account,
+            commands_ch02::vault_set_custom_fx_rates,
+            commands_ch02::vault_list_registration_templates,
+            commands_ch02::vault_save_registration_template,
+            commands_ch02::vault_delete_registration_template,
+            commands_ch02::vault_check_registration_collisions,
+            commands_ch02::vault_set_masking_mode,
+            commands_ch02::vault_run_security_audit,
+            commands_ch02::vault_upsert_custom_registry_item,
+            commands_ch02::vault_clear_clipboard_now,
+            commands_ch02::vault_unlock_with_biometric,
+            commands_ch02::vault_update_lifecycle_prefs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

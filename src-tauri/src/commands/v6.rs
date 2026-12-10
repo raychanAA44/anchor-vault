@@ -1,0 +1,1503 @@
+//! V6 全栈合并命令切片（26 条）。
+//!
+//! 硬契约：每条命令 `#[tauri::command(rename_all = "snake_case")]`，
+//! 返回 Tauri 原生 `Result<T, IpcError>`（禁 `{ok,data}` 包装），错误只用既有
+//! 10 个 `IpcErrorCode` 变体，细分原因一律写进 `IpcError::detail`。
+//! 响应体禁含 password/cvv/totp_secret/backup_codes 明文，只回 ref / 掩码 / 末四位。
+//! 仅确无宿主能力（biometric）保留 `not_implemented` + 具体缺口；其余一律真实 SQL。
+
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use zeroize::ZeroizeOnDrop;
+
+use crate::core::clipboard;
+use crate::core::crypto::{hex_encode, random_bytes};
+use crate::core::entities::{
+    ChangeSource, EntityAttributes, PlatformAccountAttributes, RiskStatus, SecretKind, ServiceType,
+};
+use crate::core::risk;
+use crate::password_pattern;
+use crate::core::storage::sqlcipher::repo;
+use crate::ipc::{
+    BiometricStatus, CheckPasswordCollisionRequest, CheckPasswordCollisionResponse, IpcError,
+    IpcErrorCode, RiskPropagationReport, SealSecretRequest, UpsertEntityRequest, VaultSecurityStatus,
+};
+use crate::runtime::{VaultRuntime, VaultSession};
+
+// ---------------------------------------------------------------------------
+// 权威硬阻断：full 掩码模式下所有明文分支 forbidden。
+// 接线点由主台接入 security.rs::vault_private_copy / vault.rs::vault_reveal_secret。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum V6MaskingMode {
+    Full,
+    Balanced,
+    Off,
+}
+
+static MASKING_MODE: OnceLock<Mutex<V6MaskingMode>> = OnceLock::new();
+
+fn masking_slot() -> &'static Mutex<V6MaskingMode> {
+    MASKING_MODE.get_or_init(|| Mutex::new(V6MaskingMode::Balanced))
+}
+
+/// Rust 权威硬阻断。本模块提供，明文分支一律 `Forbidden`。
+/// `kind` 取 "private_copy" / "reveal_secret" / 其他敏感动作标识。
+pub(crate) fn assert_sensitive_action_allowed(
+    _state: &VaultRuntime,
+    kind: &str,
+) -> Result<(), IpcError> {
+    let mode = masking_slot()
+        .lock()
+        .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
+    if *mode == V6MaskingMode::Full {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: format!("full 掩码模式下禁止明文操作: {kind}"),
+            detail: Some(format!("sensitive_action={kind}; masking_mode=full")),
+        });
+    }
+    Ok(())
+}
+
+/// 统一 `not_implemented` 构造器：code 只用既有变体，缺口写 detail。
+/// 保留给确无宿主能力的分支（当前 biometric 走显式错误构造）。
+#[allow(dead_code)]
+fn ni(capability: &str, gap: &str) -> IpcError {
+    IpcError {
+        code: IpcErrorCode::NotImplemented,
+        message: format!("{capability} 未实现"),
+        detail: Some(format!("gap: {gap}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v6 真实 SQL 写域共用小工具（无新依赖；全部参数化，敏感值不进日志/历史）。
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_id(prefix: &str) -> Result<String, IpcError> {
+    let bytes = random_bytes::<16>()
+        .map_err(|e| IpcError::storage(format!("安全随机数不可用: {e}")))?;
+    Ok(format!("{prefix}_{}", hex_encode(&bytes)))
+}
+
+fn active_profile_id(conn: &Connection) -> Result<Option<String>, IpcError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT active_profile_id FROM vault_settings WHERE id=1;",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取活动档案失败: {e}")))?;
+    Ok(raw.filter(|v| !v.is_empty() && v != "all"))
+}
+
+fn first_profile_id(conn: &Connection) -> Result<Option<String>, IpcError> {
+    conn.query_row(
+        "SELECT id FROM profiles WHERE deleted_at IS NULL \
+         ORDER BY is_default DESC, created_at LIMIT 1;",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| IpcError::storage(format!("读取默认档案失败: {e}")))
+}
+
+/// 保证存在一个可引用的档案，并把 `vault_settings.active_profile_id` 指向它。
+fn ensure_profile(conn: &Connection, name: &str) -> Result<String, IpcError> {
+    if let Some(id) = active_profile_id(conn)? {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1 AND deleted_at IS NULL);",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|e| IpcError::storage(format!("校验活动档案失败: {e}")))?;
+        if exists != 0 {
+            return Ok(id);
+        }
+    }
+    if let Some(id) = first_profile_id(conn)? {
+        conn.execute(
+            "UPDATE vault_settings SET active_profile_id=?1 WHERE id=1;",
+            params![id],
+        )
+        .map_err(|e| IpcError::storage(format!("切换活动档案失败: {e}")))?;
+        return Ok(id);
+    }
+    let id = new_id("prf")?;
+    let ts = now_ms().to_string();
+    conn.execute(
+        "INSERT INTO profiles (id, name, is_default, default_currency, ext_fields_json, \
+         created_at, updated_at) VALUES (?1, ?2, 1, 'CNY', '{}', ?3, ?3);",
+        params![id, name, ts],
+    )
+    .map_err(|e| IpcError::storage(format!("创建默认档案失败: {e}")))?;
+    conn.execute(
+        "UPDATE vault_settings SET active_profile_id=?1 WHERE id=1;",
+        params![id],
+    )
+    .map_err(|e| IpcError::storage(format!("写入活动档案失败: {e}")))?;
+    Ok(id)
+}
+
+/// 把 ref/元数据写入 `entities.ext_fields_json`（不进 FTS5，不写明文）。
+fn set_entity_ext(
+    conn: &Connection,
+    entity_id: &str,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), IpcError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT ext_fields_json FROM entities WHERE id=?1;",
+            params![entity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取实体扩展字段失败: {e}")))?;
+    let raw = raw.ok_or_else(|| IpcError::not_found(format!("实体不存在: {entity_id}")))?;
+    let mut obj: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    if !obj.is_object() {
+        obj = serde_json::json!({});
+    }
+    obj[key] = value;
+    let json = serde_json::to_string(&obj)
+        .map_err(|e| IpcError::storage(format!("序列化实体扩展字段失败: {e}")))?;
+    conn.execute(
+        "UPDATE entities SET ext_fields_json=?2 WHERE id=?1;",
+        params![entity_id, json],
+    )
+    .map_err(|e| IpcError::storage(format!("写入实体扩展字段失败: {e}")))?;
+    Ok(())
+}
+
+/// 通用「建壳」：无凭据实体，供 quick_add / subscription / mail 记账复用。
+fn create_shell_entity(session: &VaultSession, display_name: &str) -> Result<String, IpcError> {
+    let request = UpsertEntityRequest {
+        id: None,
+        display_name: display_name.to_string(),
+        region_code: None,
+        group_ids: Vec::new(),
+        status: None,
+        tags: Vec::new(),
+        attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+            platform_name: display_name.to_string(),
+            service_type: ServiceType::SocialCustom,
+            login_url: None,
+            login_method: None,
+            primary_email_id: None,
+            handle: None,
+            password_ref: None,
+            password_hint: None,
+            totp_secret_ref: None,
+            backup_codes_ref: None,
+            security_questions: Vec::new(),
+            registration_identity_id: None,
+            registration_address_snapshot: None,
+            registration_postal_code: None,
+            registration_ip_snapshot_id: None,
+            registered_at: None,
+            container_id: None,
+            status: None,
+            subscription: None,
+            session_state_ref: None,
+            cookie_ttl_summary: None,
+            notes: None,
+        }),
+        change_source: Some(ChangeSource::ManualEdit),
+        note: None,
+    };
+    let entity = repo::upsert_entity(&session.db, &session.cold, &request)?;
+    Ok(entity.id)
+}
+
+/// 通用未实现能力的成功侧占位契约（实际路径一律 Err(not_implemented)）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6CapabilityAck {
+    pub capability: String,
+    pub implemented: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6MutationAck {
+    pub entity_id: String,
+    pub history_written: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6ListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+// 真实列表响应：只含 id/ref/掩码与元数据，绝不含 password/cvv/totp_secret/backup_codes 明文。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6ProfileItem {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub default_currency: String,
+    pub accent_color: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6ProfileListResponse {
+    pub profiles: Vec<V6ProfileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6EssentialItem {
+    pub id: String,
+    pub profile_id: String,
+    pub kind: String,
+    pub label: String,
+    pub pinned_home: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6EssentialListResponse {
+    pub essentials: Vec<V6EssentialItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6SubscriptionItem {
+    pub id: String,
+    pub account_id: String,
+    pub payment_method_id: Option<String>,
+    pub cycle: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub next_renewal_at: Option<String>,
+    pub auto_renew: bool,
+    pub status: String,
+    pub source_mail_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6SubscriptionListResponse {
+    pub subscriptions: Vec<V6SubscriptionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6TemplateItem {
+    pub id: String,
+    pub name: String,
+    pub profile_id: Option<String>,
+    pub enabled_fields_json: String,
+    pub preset_bindings_json: String,
+    pub source_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6TemplateListResponse {
+    pub templates: Vec<V6TemplateItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6DeleteByIdRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 1-7 profile / essentials / quick setup：repo 层无对应表与 DTO。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpsertProfileRequest {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpsertEssentialRequest {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6QuickSetupRequest {
+    pub display_name: String,
+    /// 仅接受 cold blob ref；禁传明文口令。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6QuickAddAccountRequest {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_ref: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_profiles(
+    _state: State<'_, VaultRuntime>,
+    _request: V6ListRequest,
+) -> Result<V6ProfileListResponse, IpcError> {
+    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, is_default, default_currency, accent_color, updated_at \
+                 FROM profiles WHERE deleted_at IS NULL ORDER BY created_at LIMIT ?1;",
+            )
+            .map_err(|e| IpcError::storage(format!("查询档案失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok(V6ProfileItem {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    is_default: row.get::<_, i64>(2)? != 0,
+                    default_currency: row.get(3)?,
+                    accent_color: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| IpcError::storage(format!("读取档案行失败: {e}")))?;
+        let mut profiles = Vec::new();
+        for row in rows {
+            profiles.push(row.map_err(|e| IpcError::storage(format!("解析档案行失败: {e}")))?);
+        }
+        Ok(V6ProfileListResponse { profiles })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_profile(
+    _state: State<'_, VaultRuntime>,
+    _request: V6UpsertProfileRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let name = _request.display_name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(IpcError::validation_failed(
+            "display_name 不得为空且不得超过 128 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM profiles WHERE name=?1 AND deleted_at IS NULL \
+                 ORDER BY created_at LIMIT 1;",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询档案幂等键失败: {e}")))?;
+        let id = match existing {
+            Some(id) => id,
+            None => new_id("prf")?,
+        };
+        let ext = match _request.note.as_deref() {
+            Some(note) => serde_json::json!({ "note": note }).to_string(),
+            None => "{}".to_string(),
+        };
+        let ts = now_ms().to_string();
+        conn.execute(
+            "INSERT INTO profiles (id, name, default_currency, ext_fields_json, created_at, updated_at) \
+             VALUES (?1, ?2, 'CNY', ?3, ?4, ?4) \
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, \
+             ext_fields_json=excluded.ext_fields_json, updated_at=excluded.updated_at, deleted_at=NULL;",
+            params![id, name, ext, ts],
+        )
+        .map_err(|e| IpcError::storage(format!("写入档案失败: {e}")))?;
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_essentials(
+    _state: State<'_, VaultRuntime>,
+    _request: V6ListRequest,
+) -> Result<V6EssentialListResponse, IpcError> {
+    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let active = active_profile_id(conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, profile_id, kind, label, pinned_home FROM essentials \
+                 WHERE (?1 IS NULL OR profile_id=?1) \
+                 ORDER BY pinned_home DESC, label LIMIT ?2;",
+            )
+            .map_err(|e| IpcError::storage(format!("查询 essentials 失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![active, limit], |row| {
+                Ok(V6EssentialItem {
+                    id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    label: row.get(3)?,
+                    pinned_home: row.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(|e| IpcError::storage(format!("读取 essentials 行失败: {e}")))?;
+        let mut essentials = Vec::new();
+        for row in rows {
+            essentials.push(
+                row.map_err(|e| IpcError::storage(format!("解析 essentials 行失败: {e}")))?,
+            );
+        }
+        Ok(V6EssentialListResponse { essentials })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_essential(
+    _state: State<'_, VaultRuntime>,
+    _request: V6UpsertEssentialRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let label = _request.display_name.trim();
+    if label.is_empty() || label.chars().count() > 128 {
+        return Err(IpcError::validation_failed(
+            "display_name 不得为空且不得超过 128 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let profile_id = ensure_profile(conn, "默认档案")?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM essentials WHERE profile_id=?1 AND label=?2 \
+                 ORDER BY rowid LIMIT 1;",
+                params![profile_id, label],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询 essential 幂等键失败: {e}")))?;
+        let id = match existing {
+            Some(id) => id,
+            None => new_id("ess")?,
+        };
+        conn.execute(
+            "INSERT INTO essentials (id, profile_id, kind, label, pinned_home, wifi_hidden) \
+             VALUES (?1, ?2, 'device', ?3, 0, 0) \
+             ON CONFLICT(id) DO UPDATE SET label=excluded.label;",
+            params![id, profile_id, label],
+        )
+        .map_err(|e| IpcError::storage(format!("写入 essential 失败: {e}")))?;
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_delete_essential(
+    _state: State<'_, VaultRuntime>,
+    _request: V6DeleteByIdRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    _state.with_session(|session| {
+        let changed = session
+            .db
+            .conn()
+            .execute("DELETE FROM essentials WHERE id=?1;", params![_request.id])
+            .map_err(|e| IpcError::storage(format!("删除 essential 失败: {e}")))?;
+        if changed == 0 {
+            return Err(IpcError::not_found(format!(
+                "essential 不存在: {}",
+                _request.id
+            )));
+        }
+        Ok(V6CapabilityAck {
+            capability: "vault_delete_essential".to_string(),
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_complete_quick_setup(
+    _state: State<'_, VaultRuntime>,
+    _request: V6QuickSetupRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    let name = _request.display_name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(IpcError::validation_failed(
+            "display_name 不得为空且不得超过 128 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let id = new_id("prf")?;
+        let ts = now_ms().to_string();
+        let ext = match _request.secret_ref.as_deref() {
+            Some(reference) => serde_json::json!({ "secret_ref": reference }).to_string(),
+            None => "{}".to_string(),
+        };
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| IpcError::storage(format!("quick_setup 事务开启失败: {e}")))?;
+        tx.execute(
+            "INSERT INTO profiles (id, name, is_default, default_currency, ext_fields_json, \
+             created_at, updated_at) VALUES (?1, ?2, 1, 'CNY', ?3, ?4, ?4);",
+            params![id, name, ext, ts],
+        )
+        .map_err(|e| IpcError::storage(format!("写入默认档案失败: {e}")))?;
+        tx.execute(
+            "UPDATE vault_settings SET active_profile_id=?1 WHERE id=1;",
+            params![id],
+        )
+        .map_err(|e| IpcError::storage(format!("切换活动档案失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| IpcError::storage(format!("quick_setup 事务提交失败: {e}")))?;
+        Ok(V6CapabilityAck {
+            capability: id,
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_quick_add_account(
+    _state: State<'_, VaultRuntime>,
+    _request: V6QuickAddAccountRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let display_name = _request.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 256 {
+        return Err(IpcError::validation_failed(
+            "display_name 不得为空且不得超过 256 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let id = create_shell_entity(session, display_name)?;
+        if let Some(reference) = _request.secret_ref.as_deref() {
+            set_entity_ext(
+                session.db.conn(),
+                &id,
+                "quick_add_secret_ref",
+                serde_json::json!(reference),
+            )?;
+        }
+        super::refresh_index(session)?;
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 8 / 10 / 11 字段更新：唯一公开的 field_history 压栈入口是
+// repo::upsert_entity_with_pwd_hmac（内部调 helpers::history_for_entity_update +
+// insert_history_row；两者为 pub(super)，commands 层不可直调）。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpdateEntityFieldRequest {
+    pub entity_id: String,
+    /// 白名单：display_name / region_code。其余字段无公开写入口。
+    pub field_path: String,
+    pub new_value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_entity_field(
+    state: State<'_, VaultRuntime>,
+    request: V6UpdateEntityFieldRequest,
+) -> Result<V6MutationAck, IpcError> {
+    state.with_session(|session| {
+        let mut entity = repo::get_entity(&session.db, &request.entity_id)?.entity;
+        match request.field_path.as_str() {
+            "display_name" => entity.display_name = request.new_value.clone(),
+            "region_code" => entity.region_code = Some(request.new_value.clone()),
+            other => {
+                return Err(IpcError::validation_failed(format!(
+                    "field_path={other} 不在白名单；仅 display_name/region_code 可定向更新并压栈 history"
+                )));
+            }
+        }
+        let upsert = UpsertEntityRequest {
+            id: Some(entity.id.clone()),
+            display_name: entity.display_name.clone(),
+            region_code: entity.region_code.clone(),
+            group_ids: entity.group_ids.clone(),
+            status: Some(entity.status.clone()),
+            tags: entity.tags.clone(),
+            attributes: entity.attributes.clone(),
+            change_source: Some(ChangeSource::ManualEdit),
+            note: request.note.clone(),
+        };
+        let updated = repo::upsert_entity_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            &upsert,
+            &session.pwd_hmac,
+        )?;
+        super::refresh_index(session)?;
+        Ok(V6MutationAck {
+            entity_id: updated.id,
+            history_written: true,
+        })
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpdateRecoveryKeyRequest {
+    pub entity_id: String,
+    /// 新恢复密钥明文，仅内存驻留；响应不回传。
+    pub recovery_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl std::fmt::Debug for V6UpdateRecoveryKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V6UpdateRecoveryKeyRequest")
+            .field("entity_id", &self.entity_id)
+            .field("recovery_key", &"<redacted>")
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_recovery_key_single(
+    _state: State<'_, VaultRuntime>,
+    _request: V6UpdateRecoveryKeyRequest,
+) -> Result<V6MutationAck, IpcError> {
+    _state.with_session(|session| {
+        repo::get_entity(&session.db, &_request.entity_id)?;
+        if _request.recovery_key.trim().is_empty() {
+            return Err(IpcError::validation_failed("recovery_key 不得为空"));
+        }
+        // 明文只在内存中封存到冷块；DB 与 history 只留 ref，无明文。
+        let secret_ref = repo::seal_secret(
+            &session.cold,
+            &SealSecretRequest {
+                kind: SecretKind::PrivateKey,
+                plaintext: _request.recovery_key.clone(),
+                hint: None,
+            },
+        )?;
+        let ref_value = serde_json::to_value(&secret_ref)
+            .map_err(|e| IpcError::storage(format!("序列化恢复密钥 ref 失败: {e}")))?;
+        let new_ref_json = ref_value.to_string();
+
+        let conn = session.db.conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT ext_fields_json FROM entities WHERE id=?1;",
+                params![_request.entity_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("读取实体扩展字段失败: {e}")))?;
+        let raw = raw.ok_or_else(|| {
+            IpcError::not_found(format!("实体不存在: {}", _request.entity_id))
+        })?;
+        let mut obj: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+        if !obj.is_object() {
+            obj = serde_json::json!({});
+        }
+        let old_ref_json = obj
+            .get("recovery_key_ref")
+            .filter(|v| !v.is_null())
+            .map(|v| v.to_string());
+        obj["recovery_key_ref"] = ref_value;
+        let ext_json = serde_json::to_string(&obj)
+            .map_err(|e| IpcError::storage(format!("序列化实体扩展字段失败: {e}")))?;
+
+        let history_id = new_id("fh")?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| IpcError::storage(format!("恢复密钥事务开启失败: {e}")))?;
+        tx.execute(
+            "UPDATE entities SET ext_fields_json=?2 WHERE id=?1;",
+            params![_request.entity_id, ext_json],
+        )
+        .map_err(|e| IpcError::storage(format!("写入恢复密钥 ref 失败: {e}")))?;
+        tx.execute(
+            "INSERT INTO field_history (id, entity_id, field_path, old_value_masked, \
+             new_value_masked, old_value_ref_json, new_value_ref_json, change_source, actor, \
+             changed_at, note) VALUES (?1, ?2, 'recovery_key_single', NULL, NULL, ?3, ?4, \
+             'manual_edit', 'human', ?5, ?6);",
+            params![
+                history_id,
+                _request.entity_id,
+                old_ref_json,
+                new_ref_json,
+                now_ms(),
+                _request.note
+            ],
+        )
+        .map_err(|e| IpcError::storage(format!("写入 field_history 失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| IpcError::storage(format!("恢复密钥事务提交失败: {e}")))?;
+
+        Ok(V6MutationAck {
+            entity_id: _request.entity_id.clone(),
+            history_written: true,
+        })
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6SetLifecycleStatusRequest {
+    pub entity_id: String,
+    pub status: RiskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_set_lifecycle_status(
+    state: State<'_, VaultRuntime>,
+    request: V6SetLifecycleStatusRequest,
+) -> Result<V6MutationAck, IpcError> {
+    state.with_session(|session| {
+        let entity = repo::get_entity(&session.db, &request.entity_id)?.entity;
+        let upsert = UpsertEntityRequest {
+            id: Some(entity.id.clone()),
+            display_name: entity.display_name.clone(),
+            region_code: entity.region_code.clone(),
+            group_ids: entity.group_ids.clone(),
+            status: Some(request.status),
+            tags: entity.tags.clone(),
+            attributes: entity.attributes.clone(),
+            change_source: Some(ChangeSource::ManualEdit),
+            note: request.note.clone(),
+        };
+        let updated = repo::upsert_entity_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            &upsert,
+            &session.pwd_hmac,
+        )?;
+        super::refresh_index(session)?;
+        Ok(V6MutationAck {
+            entity_id: updated.id,
+            history_written: true,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 9 / 12-19 / 23 直写 0007 新表：参数化 SQL + 空表返回空 Vec。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6ToggleBackupCodeRequest {
+    pub backup_code_ref: String,
+    pub used: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpsertSubscriptionRequest {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6SyncMailBillingRequest {
+    pub mail_message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6SyncMailBillingResponse {
+    pub undo_handle: String,
+    pub created_entity_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6SetFxRatesRequest {
+    /// ISO-4217 代码 -> 对 CNY 汇率；数值字符串避免 f64 精度漂移。
+    pub rates: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6SaveTemplateRequest {
+    pub template_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6UpsertRegistryItemRequest {
+    pub registry_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_ref: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_toggle_backup_code_used(
+    _state: State<'_, VaultRuntime>,
+    _request: V6ToggleBackupCodeRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    let reference = _request.backup_code_ref.trim();
+    if reference.is_empty() || reference.len() > 512 {
+        return Err(IpcError::validation_failed(
+            "backup_code_ref 不得为空且不得超过 512 字节",
+        ));
+    }
+    let key = format!("v6_backup_code_used:{reference}");
+    let value = if _request.used { "1" } else { "0" };
+    _state.with_session(|session| {
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+                params![key, value],
+            )
+            .map_err(|e| IpcError::storage(format!("写入备用码 used 位失败: {e}")))?;
+        Ok(V6CapabilityAck {
+            capability: "vault_toggle_backup_code_used".to_string(),
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_subscriptions(
+    _state: State<'_, VaultRuntime>,
+    _request: V6ListRequest,
+) -> Result<V6SubscriptionListResponse, IpcError> {
+    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let active = active_profile_id(conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.account_id, s.payment_method_id, s.cycle, s.amount_minor, \
+                 s.currency, s.next_renewal_at, s.auto_renew, s.status, s.source_mail_id \
+                 FROM subscriptions s WHERE (?1 IS NULL OR EXISTS \
+                 (SELECT 1 FROM entities e WHERE e.id=s.account_id AND e.profile_id=?1)) \
+                 ORDER BY s.next_renewal_at LIMIT ?2;",
+            )
+            .map_err(|e| IpcError::storage(format!("查询订阅失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![active, limit], |row| {
+                Ok(V6SubscriptionItem {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    payment_method_id: row.get(2)?,
+                    cycle: row.get(3)?,
+                    amount_minor: row.get(4)?,
+                    currency: row.get(5)?,
+                    next_renewal_at: row.get(6)?,
+                    auto_renew: row.get::<_, i64>(7)? != 0,
+                    status: row.get(8)?,
+                    source_mail_id: row.get(9)?,
+                })
+            })
+            .map_err(|e| IpcError::storage(format!("读取订阅行失败: {e}")))?;
+        let mut subscriptions = Vec::new();
+        for row in rows {
+            subscriptions.push(
+                row.map_err(|e| IpcError::storage(format!("解析订阅行失败: {e}")))?,
+            );
+        }
+        Ok(V6SubscriptionListResponse { subscriptions })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_subscription(
+    _state: State<'_, VaultRuntime>,
+    _request: V6UpsertSubscriptionRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let display_name = _request.display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 256 {
+        return Err(IpcError::validation_failed(
+            "display_name 不得为空且不得超过 256 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let existing_entity: Option<String> = conn
+            .query_row(
+                "SELECT id FROM entities WHERE display_name=?1 ORDER BY created_at LIMIT 1;",
+                params![display_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询订阅账号失败: {e}")))?;
+        let account_id = match existing_entity {
+            Some(id) => id,
+            None => create_shell_entity(session, display_name)?,
+        };
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM subscriptions WHERE account_id=?1 ORDER BY rowid LIMIT 1;",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询订阅幂等键失败: {e}")))?;
+        let id = match existing {
+            Some(id) => id,
+            None => new_id("sub")?,
+        };
+        conn.execute(
+            "INSERT INTO subscriptions (id, account_id, cycle, amount_minor, currency, \
+             auto_renew, status) VALUES (?1, ?2, 'monthly', 0, 'CNY', 1, 'active') \
+             ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id;",
+            params![id, account_id],
+        )
+        .map_err(|e| IpcError::storage(format!("写入订阅失败: {e}")))?;
+        if let Some(reference) = _request.card_ref.as_deref() {
+            set_entity_ext(
+                conn,
+                &account_id,
+                "subscription_card_ref",
+                serde_json::json!(reference),
+            )?;
+        }
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_delete_subscription(
+    _state: State<'_, VaultRuntime>,
+    _request: V6DeleteByIdRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    _state.with_session(|session| {
+        let changed = session
+            .db
+            .conn()
+            .execute("DELETE FROM subscriptions WHERE id=?1;", params![_request.id])
+            .map_err(|e| IpcError::storage(format!("删除订阅失败: {e}")))?;
+        if changed == 0 {
+            return Err(IpcError::not_found(format!(
+                "订阅不存在: {}",
+                _request.id
+            )));
+        }
+        Ok(V6CapabilityAck {
+            capability: "vault_delete_subscription".to_string(),
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_sync_mail_billing_and_create_account(
+    _state: State<'_, VaultRuntime>,
+    _request: V6SyncMailBillingRequest,
+) -> Result<V6SyncMailBillingResponse, IpcError> {
+    let message_id = _request.mail_message_id.trim();
+    if message_id.is_empty() || message_id.chars().count() > 256 {
+        return Err(IpcError::validation_failed(
+            "mail_message_id 不得为空且不得超过 256 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let entity_id = create_shell_entity(session, &format!("mail-billing-{message_id}"))?;
+        let undo_handle = new_id("imp")?;
+        // 诚实记账：邮件源未接入，只做本地建壳 + 可回滚批次，不假报同步成功。
+        let summary = serde_json::json!({
+            "source": "mail_billing_local_shell",
+            "mail_message_id": message_id,
+            "mail_source_connected": false,
+            "detail": "邮件源未接入；仅完成本地建壳、记账与 Undo 句柄，未读取邮件正文，未执行真实同步",
+            "created_entity_ids": [&entity_id],
+        })
+        .to_string();
+        let tx = session
+            .db
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| IpcError::storage(format!("邮件账单记账事务开启失败: {e}")))?;
+        tx.execute(
+            "INSERT INTO import_batches (id, source_format, created_at, status, summary_json) \
+             VALUES (?1, 'mail_billing_shell_offline', ?2, 'committed', ?3);",
+            params![undo_handle, now_ms(), summary],
+        )
+        .map_err(|e| IpcError::storage(format!("写入 import_batches 失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| IpcError::storage(format!("邮件账单记账事务提交失败: {e}")))?;
+        Ok(V6SyncMailBillingResponse {
+            undo_handle,
+            created_entity_ids: vec![entity_id],
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_set_custom_fx_rates(
+    _state: State<'_, VaultRuntime>,
+    _request: V6SetFxRatesRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    for (code, rate) in &_request.rates {
+        if code.trim().is_empty() || code.chars().count() > 8 {
+            return Err(IpcError::validation_failed(format!(
+                "货币代码非法: {code}"
+            )));
+        }
+        let parsed: f64 = rate
+            .parse()
+            .map_err(|_| IpcError::validation_failed(format!("{code} 汇率非法: {rate}")))?;
+        if !parsed.is_finite() || parsed <= 0.0 {
+            return Err(IpcError::validation_failed(format!(
+                "{code} 汇率必须为正有限数"
+            )));
+        }
+    }
+    let json = serde_json::to_string(&_request.rates)
+        .map_err(|e| IpcError::storage(format!("序列化汇率表失败: {e}")))?;
+    _state.with_session(|session| {
+        let changed = session
+            .db
+            .conn()
+            .execute(
+                "UPDATE vault_settings SET custom_fx_rates_json=?1 WHERE id=1;",
+                params![json],
+            )
+            .map_err(|e| IpcError::storage(format!("写入汇率表失败: {e}")))?;
+        if changed == 0 {
+            return Err(IpcError::storage("vault_settings 单行(id=1)缺失"));
+        }
+        Ok(V6CapabilityAck {
+            capability: "vault_set_custom_fx_rates".to_string(),
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_list_registration_templates(
+    _state: State<'_, VaultRuntime>,
+    _request: V6ListRequest,
+) -> Result<V6TemplateListResponse, IpcError> {
+    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let active = active_profile_id(conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, profile_id, enabled_fields_json, preset_bindings_json, \
+                 source_account_id FROM registration_templates \
+                 WHERE (?1 IS NULL OR profile_id=?1) ORDER BY rowid LIMIT ?2;",
+            )
+            .map_err(|e| IpcError::storage(format!("查询注册模板失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![active, limit], |row| {
+                Ok(V6TemplateItem {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    profile_id: row.get(2)?,
+                    enabled_fields_json: row.get(3)?,
+                    preset_bindings_json: row.get(4)?,
+                    source_account_id: row.get(5)?,
+                })
+            })
+            .map_err(|e| IpcError::storage(format!("读取注册模板行失败: {e}")))?;
+        let mut templates = Vec::new();
+        for row in rows {
+            templates.push(
+                row.map_err(|e| IpcError::storage(format!("解析注册模板行失败: {e}")))?,
+            );
+        }
+        Ok(V6TemplateListResponse { templates })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_save_registration_template(
+    _state: State<'_, VaultRuntime>,
+    _request: V6SaveTemplateRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let name = _request.template_name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(IpcError::validation_failed(
+            "template_name 不得为空且不得超过 128 字符",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM registration_templates WHERE name=?1 ORDER BY rowid LIMIT 1;",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询注册模板幂等键失败: {e}")))?;
+        let id = match existing {
+            Some(id) => id,
+            None => new_id("tpl")?,
+        };
+        let profile_id = active_profile_id(conn)?;
+        let bindings = match _request.payload_ref.as_deref() {
+            Some(reference) => serde_json::json!({ "payload_ref": reference }).to_string(),
+            None => "{}".to_string(),
+        };
+        conn.execute(
+            "INSERT INTO registration_templates (id, name, profile_id, \
+             enabled_fields_json, preset_bindings_json) VALUES (?1, ?2, ?3, '[]', ?4) \
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, \
+             profile_id=excluded.profile_id, preset_bindings_json=excluded.preset_bindings_json;",
+            params![id, name, profile_id, bindings],
+        )
+        .map_err(|e| IpcError::storage(format!("写入注册模板失败: {e}")))?;
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_delete_registration_template(
+    _state: State<'_, VaultRuntime>,
+    _request: V6DeleteByIdRequest,
+) -> Result<V6CapabilityAck, IpcError> {
+    _state.with_session(|session| {
+        let changed = session
+            .db
+            .conn()
+            .execute(
+                "DELETE FROM registration_templates WHERE id=?1;",
+                params![_request.id],
+            )
+            .map_err(|e| IpcError::storage(format!("删除注册模板失败: {e}")))?;
+        if changed == 0 {
+            return Err(IpcError::not_found(format!(
+                "注册模板不存在: {}",
+                _request.id
+            )));
+        }
+        Ok(V6CapabilityAck {
+            capability: "vault_delete_registration_template".to_string(),
+            implemented: true,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_custom_registry_item(
+    _state: State<'_, VaultRuntime>,
+    _request: V6UpsertRegistryItemRequest,
+) -> Result<V6MutationAck, IpcError> {
+    let key = _request.registry_key.trim();
+    if key.is_empty() || key.len() > 256 {
+        return Err(IpcError::validation_failed(
+            "registry_key 不得为空且不得超过 256 字节",
+        ));
+    }
+    _state.with_session(|session| {
+        let conn = session.db.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT id FROM custom_registry_items \
+                 WHERE item_kind='platform' AND parent_key=?1 ORDER BY rowid LIMIT 1;",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询自定义注册表项失败: {e}")))?;
+        let id = match existing {
+            Some(id) => id,
+            None => new_id("cri")?,
+        };
+        let spec = match _request.value_ref.as_deref() {
+            Some(reference) => serde_json::json!({ "value_ref": reference }).to_string(),
+            None => "{}".to_string(),
+        };
+        conn.execute(
+            "INSERT INTO custom_registry_items (id, item_kind, parent_key, spec_json) \
+             VALUES (?1, 'platform', ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET spec_json=excluded.spec_json;",
+            params![id, key, spec],
+        )
+        .map_err(|e| IpcError::storage(format!("写入自定义注册表项失败: {e}")))?;
+        Ok(V6MutationAck {
+            entity_id: id,
+            history_written: false,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 20 注册碰撞：复用 p2b_tools.rs:72 的密码全生命查重与
+// staging.rs:48 的风险/SSO 父子传导；VoIP 硬阻断，KYC 只提醒。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct V6CheckRegistrationCollisionsRequest {
+    pub entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_entity_id: Option<String>,
+    #[serde(default)]
+    pub voip_number: bool,
+    #[serde(default)]
+    pub kyc_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso_parent_id: Option<String>,
+}
+
+impl std::fmt::Debug for V6CheckRegistrationCollisionsRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V6CheckRegistrationCollisionsRequest")
+            .field("entity_id", &self.entity_id)
+            .field("candidate_password", &"<redacted>")
+            .field("exclude_entity_id", &self.exclude_entity_id)
+            .field("voip_number", &self.voip_number)
+            .field("kyc_pending", &self.kyc_pending)
+            .field("sso_parent_id", &self.sso_parent_id)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6CheckRegistrationCollisionsResponse {
+    pub entity_id: String,
+    pub password_collides: bool,
+    pub matched_entity_ids: Vec<String>,
+    pub kyc_reminders: Vec<String>,
+    pub sso_propagated_ids: Vec<String>,
+    pub hmac_version: Option<String>,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_check_registration_collisions(
+    state: State<'_, VaultRuntime>,
+    request: V6CheckRegistrationCollisionsRequest,
+) -> Result<V6CheckRegistrationCollisionsResponse, IpcError> {
+    // VoIP 硬阻断：不开豁免口，不降级为提醒。
+    if request.voip_number {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "VoIP 号码注册被硬阻断".to_string(),
+            detail: Some("capability=vault_check_registration_collisions; rule=voip_hard_block".to_string()),
+        });
+    }
+
+    state.with_session(|session| {
+        let check: Option<CheckPasswordCollisionResponse> = match request.candidate_password.as_deref() {
+            Some(candidate) => {
+                let check_request = CheckPasswordCollisionRequest {
+                    candidate_password: candidate.to_string(),
+                    exclude_entity_id: request.exclude_entity_id.clone(),
+                };
+                Some(
+                    password_pattern::check_password_collision(
+                        &session.db,
+                        &session.cold,
+                        &session.pwd_hmac,
+                        &check_request,
+                    )
+                    .map_err(IpcError::from)?,
+                )
+            }
+            None => None,
+        };
+
+        let propagation: RiskPropagationReport =
+            risk::compute_risk_propagation(&session.db, &request.entity_id)?;
+
+        let kyc_reminders = if request.kyc_pending {
+            vec![
+                "KYC 未完成：注册前需补齐身份核验".to_string(),
+                "KYC 提醒仅警示，不阻断注册".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+
+        // SSO 父子传导：父实体存在时，传导风险传播命中的全部后代。
+        let sso_propagated_ids = if request.sso_parent_id.is_some() {
+            propagation.affected_entity_ids.clone()
+        } else {
+            Vec::new()
+        };
+
+        Ok(V6CheckRegistrationCollisionsResponse {
+            entity_id: request.entity_id.clone(),
+            password_collides: check.as_ref().is_some_and(|value| value.collides),
+            matched_entity_ids: check
+                .as_ref()
+                .map(|value| value.matched_entity_ids.clone())
+                .unwrap_or_default(),
+            kyc_reminders,
+            sso_propagated_ids,
+            hmac_version: check.map(|value| value.hmac_version),
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 21 masking mode
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6MaskingModeRequest {
+    pub mode: V6MaskingMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6MaskingModeResponse {
+    pub mode: V6MaskingMode,
+    pub private_copy_blocked: bool,
+    pub reveal_blocked: bool,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_set_masking_mode(
+    _state: State<'_, VaultRuntime>,
+    request: V6MaskingModeRequest,
+) -> Result<V6MaskingModeResponse, IpcError> {
+    let mut guard = masking_slot()
+        .lock()
+        .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
+    *guard = request.mode;
+    let blocked = *guard == V6MaskingMode::Full;
+    Ok(V6MaskingModeResponse {
+        mode: *guard,
+        private_copy_blocked: blocked,
+        reveal_blocked: blocked,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 22 安全审计：复用 security.rs 的 security_status（只读信封，锁定态亦可用）。
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_run_security_audit(
+    state: State<'_, VaultRuntime>,
+) -> Result<VaultSecurityStatus, IpcError> {
+    super::security::security_status(state.inner())
+}
+
+// ---------------------------------------------------------------------------
+// 24 立即清剪贴板：走 clipboard 既有租约校验，不误删用户新内容。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6ClearClipboardResponse {
+    pub cleared: bool,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_clear_clipboard_now(
+    _state: State<'_, VaultRuntime>,
+) -> Result<V6ClearClipboardResponse, IpcError> {
+    Ok(V6ClearClipboardResponse {
+        cleared: clipboard::clear_if_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 25 生物解锁：本机无 DPAPI/CNG，诚实 not_implemented；保留 DisabledNoDpapi。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6BiometricResponse {
+    pub biometric_status: BiometricStatus,
+    pub unlocked: bool,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_unlock_with_biometric(
+    _state: State<'_, VaultRuntime>,
+) -> Result<V6BiometricResponse, IpcError> {
+    Err(IpcError {
+        code: IpcErrorCode::NotImplemented,
+        message: "生物解锁未实现".to_string(),
+        detail: Some("LOCAL ONLY — no DPAPI/CNG; biometric_status=disabled_no_dpapi; 禁 DPAPI 回退".to_string()),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 26 安全偏好：复用 runtime 既有校验+持久化，不另起平行实现。
+// 注意：与 security.rs:580 同名；主台接线需消歧（见交接说明）。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V6LifecyclePrefsRequest {
+    pub close_action: String,
+    pub background_blur_shield: bool,
+    pub lock_on_minimize: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct V6LifecyclePrefsResponse {
+    pub close_action: String,
+    pub background_blur_shield: bool,
+    pub lock_on_minimize: bool,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_lifecycle_prefs(
+    state: State<'_, VaultRuntime>,
+    request: V6LifecyclePrefsRequest,
+) -> Result<V6LifecyclePrefsResponse, IpcError> {
+    if request.close_action != "tray" && request.close_action != "lock_quit" {
+        return Err(IpcError::validation_failed("close_action 必须是 tray 或 lock_quit"));
+    }
+    state.with_session(|session| {
+        session
+            .db
+            .conn()
+            .execute(
+                "UPDATE vault_settings SET close_action=?1, background_blur_shield=?2, lock_on_minimize=?3 WHERE id=1;",
+                rusqlite::params![
+                    request.close_action,
+                    i64::from(request.background_blur_shield),
+                    i64::from(request.lock_on_minimize),
+                ],
+            )
+            .map_err(|e| IpcError::storage(format!("写入生命周期开关失败: {e}")))?;
+        Ok(V6LifecyclePrefsResponse {
+            close_action: request.close_action,
+            background_blur_shield: request.background_blur_shield,
+            lock_on_minimize: request.lock_on_minimize,
+        })
+    })
+}

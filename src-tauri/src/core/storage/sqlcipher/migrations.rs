@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
@@ -22,6 +22,7 @@ const MIGRATION_0004_MAIL_CHANNELS_AND_PATTERN: &str =
 const MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST: &str =
     include_str!("../migrations/0005_phase2b_channels_whitelist.sql");
 const MIGRATION_0006_PHASE3: &str = include_str!("../migrations/0006_phase3.sql");
+const MIGRATION_0007_V6_SCHEMA: &str = include_str!("../migrations/0007_v6_schema.sql");
 
 struct Migration {
     version: i64,
@@ -69,6 +70,9 @@ where
     }
     if version < 6 {
         version = apply_migration_0006(db, MIGRATION_0006_PHASE3, on_v6_before_commit)?;
+    }
+    if version < 7 {
+        version = apply_migration_0007(db, MIGRATION_0007_V6_SCHEMA)?;
     }
     Ok(version)
 }
@@ -446,6 +450,53 @@ where
 
         Ok(6)
     })
+}
+
+/// v7：纯加性 schema（profiles / essentials / subscriptions / registration_templates /
+/// custom_registry_items / vault_settings + entities 16 扩展列与无损回填 + SSO 部分索引）。
+/// 不重建表、不动 FTS、不改旧 status CHECK，无需关闭 foreign_keys；
+/// DDL 与 `_meta.schema_version = 7` 同事务提交，任一失败整事务回滚。
+fn apply_migration_0007(db: &mut SqlCipherDb, v7_sql: &str) -> Result<i64, DbError> {
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 7 {
+            return Ok(current);
+        }
+        if current != 6 {
+            return Err(DbError::Migration(format!(
+                "v7 迁移要求前置版本为 6，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v7_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v7 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '7')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v7 版本失败: {err}")))?;
+
+        Ok(7)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 fn begin_immediate_with_retry(db: &SqlCipherDb) -> Result<(), DbError> {
@@ -1179,12 +1230,12 @@ mod tests {
         let key = [31u8; KEY_LEN];
 
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 6);
+        assert_eq!(db.initialize().unwrap(), 7);
         assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "6"
+            "7"
         );
         for table in [
             "staging_proposals",
@@ -1278,7 +1329,7 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 6);
+            assert_eq!(db.initialize().unwrap(), 7);
             assert_eq!(
                 db.query_i64("PRAGMA foreign_keys;").unwrap(),
                 1,
@@ -1287,7 +1338,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "6"
+                "7"
             );
 
             let after_proposals = snapshot_table_digest(

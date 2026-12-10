@@ -293,6 +293,7 @@ pub fn vault_reveal_secret(
     state: State<'_, VaultRuntime>,
     request: RevealSecretRequest,
 ) -> Result<RevealSecretResponse, IpcError> {
+    super::v6::assert_sensitive_action_allowed(state.inner(), "reveal_secret")?;
     state.with_session(|session| {
         repo::reveal_secret(&session.db, &session.cold, &request).map_err(Into::into)
     })

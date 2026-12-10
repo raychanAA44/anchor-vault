@@ -82,6 +82,7 @@ mod security;
 mod staging_commands;
 mod sync;
 mod vault;
+mod v6;
 
 pub use backup::*;
 pub use dialog::*;
@@ -92,6 +93,7 @@ pub use security::*;
 pub use staging_commands::*;
 pub use sync::*;
 pub use vault::*;
+pub use v6::*;
 
 // 显式固化 `otp_copy_receipt` 的 pub(crate) 重导出契约；glob 已带入同名项，
 // 保留该行确保 `commands_ch02` 兼容路径始终存在。

@@ -1,6 +1,8 @@
 <!-- Anchor Vault v0.8 R6.5b · 2026 政策驱动渐进式装配表单（防窥联动 + 浮层扩展 + 去文字噪音） -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     vaultStore,
     privateCopy,
@@ -98,6 +100,22 @@
   let tplName = $state("");
   let showPwdPlain = $state(true);
   let lastPlatformId = $state("");
+
+  onMount(() =>
+    registerDirtyGuard(
+      "progressive-assembly-form",
+      zh ? "注册草稿" : "Registration draft",
+      () =>
+        Boolean(
+          draft.loginIdentifier.trim() ||
+            draft.passwordValue.trim() ||
+            draft.note?.trim() ||
+            draft.backupCodesRaw?.trim() ||
+            tplName.trim() ||
+            manualExtras.length > 0,
+        ),
+    ),
+  );
 
   // 切换平台时重置按需扩展菜单，确保严格按目标平台 2026 政策渐进呈现
   $effect(() => {

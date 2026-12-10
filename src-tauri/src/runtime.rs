@@ -4872,7 +4872,7 @@ mod p3a_tests {
         let runtime = VaultRuntime::new_locked(&dir, true);
         let epoch = runtime.session_epoch();
         runtime.install_unlocked(epoch, prepared).unwrap();
-        assert_eq!(schema_version(&runtime), 6);
+        assert_eq!(schema_version(&runtime), 7);
 
         let listed = runtime.list_snapshots().unwrap();
         assert_eq!(listed.snapshots.len(), 1);
@@ -5049,7 +5049,7 @@ mod p3a_tests {
         drop(prepared);
         assert_eq!(
             db_schema_version_at(&dir.join("vault.db"), &master.db_key[..]),
-            6
+            7
         );
         let db = SqlCipherDb::open_existing_no_create(
             &dir.join("vault.db"),
@@ -5277,7 +5277,7 @@ mod p3a_tests {
             reopened
                 .install_unlocked(reopened.session_epoch(), prepared)
                 .unwrap();
-            assert_eq!(schema_version(&reopened), 6);
+            assert_eq!(schema_version(&reopened), 7);
             assert!(
                 !dir.join("vault.envelope.pending").exists(),
                 "故障 {fault:?} 自愈后不得残留 .pending"
@@ -5342,7 +5342,7 @@ mod p3a_tests {
         reopened
             .install_unlocked(reopened.session_epoch(), prepared)
             .unwrap();
-        assert_eq!(schema_version(&reopened), 6);
+        assert_eq!(schema_version(&reopened), 7);
         assert!(!dir.join("vault.envelope.pending").exists());
         reopened.lock();
         let _ = fs::remove_dir_all(&dir);
@@ -6110,7 +6110,7 @@ mod p3a_tests {
             )
             .unwrap();
         assert!(rolled.rolled_back);
-        assert_eq!(rolled.restored_schema_version, 6);
+        assert_eq!(rolled.restored_schema_version, 7);
         let safety_id = rolled.safety_pre_snapshot_id.expect("必须写安全快照");
         let after = runtime.list_snapshots().unwrap();
         assert!(after.snapshots.iter().any(|record| record.id == safety_id));
@@ -6415,7 +6415,7 @@ mod p3a_tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(restored.schema_version, 6);
+        assert_eq!(restored.schema_version, 7);
         assert!(restored.restored_blob_count >= 1);
         let new_device = restored.recast_device_id.clone().unwrap();
         assert_ne!(new_device, "orig-device");

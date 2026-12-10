@@ -1577,7 +1577,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 6);
+    assert_eq!(LATEST_SCHEMA_VERSION, 7);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -2780,7 +2780,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
 
 #[test]
 fn p2c_contract_freeze_and_v5_backward_compatibility() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 6);
+    assert_eq!(LATEST_SCHEMA_VERSION, 7);
     let ts = 1_760_000_000_000i64;
 
     // 1. MutationReceipt & 全 8 个 MutationDomain 往返 + ResolveStagingResponse Schema 校验

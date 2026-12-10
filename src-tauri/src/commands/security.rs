@@ -1,6 +1,7 @@
 //! 安全域命令：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 安全偏好 / 指纹。
 
 use super::*;
+use super::v6::assert_sensitive_action_allowed;
 use crate::core::storage::envelope;
 use crate::ipc::{
     PrepareRotationChallengeResponse, VaultEnvelopeInfo, VaultRotateMasterKeyRequest,
@@ -346,6 +347,7 @@ fn execute_private_copy<F>(
 where
     F: FnOnce(&str, u64) -> Result<String, IpcError>,
 {
+    assert_sensitive_action_allowed(state, "private_copy")?;
     let ttl_secs = match request.ttl_secs {
         Some(ttl) if crate::runtime::CLIPBOARD_TTL_SECS_CHOICES.contains(&ttl) => ttl,
         Some(_) => {
