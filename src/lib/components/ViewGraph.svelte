@@ -1,2174 +1,835 @@
-<!-- Anchor Vault v4.4 · 关联图谱视图（S4）
-     视觉权威源：mm4.4..html Graph 段 · 规格书 CH-03 §3.5
-
-     - Retina Canvas 2D 渲染（devicePixelRatio 适配）
-     - 自实现 Velocity Verlet 力导向 + 按分组聚拢 + 分层拓扑
-     - 四类透视滤镜：全部脉络 / 风险传导 / 隐性关联 / 跨组冲突
-     - 450ms 布局平滑变形 · 三阶语义变焦 · 四叉树命中
-     - 悬停 200ms 定向光流 · 逐跳涟漪 · 指针中心缩放 · 惯性平移
-     - Alt+单击锁定位置 / Shift+拖拽改绑（须先在 Inspector 选定具体边与端点）/ 双击直达资产库
-     - >1500 节点 WebGL 降级为渐进增强目标（本阶段不实现）
+<!-- Anchor Vault v0.8 · R6.3b 资产「关联」视角（ViewGraph · 流动焦点拓扑）
+     - 支持鼠标拖拽平移画布、滚轮/紧凑控制钮缩放与一键复位
+     - 点击任意节点进入平滑焦点聚光态（一跳/二跳关联保持 100%，无关节点退隐至 opacity 0.18）
+     - 防穿卡曲线路由 + 冷静边线语义色：正常扣款/归属=低饱和暖灰古铜；SSO 父子=冷钢蓝有向虚线；仅风险/冲突=朱砂红
 -->
 <script lang="ts">
-  import { onMount, onDestroy, untrack } from "svelte";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState } from "../stores/appState.svelte";
+  import {
+    vaultStore,
+    getScopedLedgerReport,
+  } from "../stores/vaultStore.svelte";
+  import { formatMinorCurrency } from "../vault/billingLedger";
+  import BrandLogo from "./shared/BrandLogo.svelte";
   import VaultIcon from "./VaultIcon.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
-  import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
-  import { prefersReducedMotion } from "../motion/detent";
-  import { openTarget, registerEscHandler } from "../stores/navigationStore.svelte";
-  import { t } from "../i18n";
-  import {
-    projectFromBackend,
-    computeActiveSet,
-    computeForceLayout,
-    computeLayeredLayout,
-    computeWellLayout,
-    boundsOf,
-    GraphHitIndex,
-    type GraphFilter,
-    type LayoutMode,
-    type GraphNode,
-    type GraphEdge,
-    type GraphGroup,
-  } from "../graph/graphModel";
-  import {
-    hasTauriRuntime,
-    refreshGraphProjection,
-    rebindEdge,
-    getRiskPropagation,
-    privateCopy,
-  } from "../stores/vaultStore.svelte";
+  import type { QuickAddAccountRecord } from "../types";
 
-  type Palette = {
-    gold: string; err: string; warn: string; ok: string;
-    t1: string; t2: string; t3: string; t4: string;
-    bg0: string; bg1: string; line: string; lineGold: string;
-  };
+  let {
+    embedded = true,
+    onJumpAccount,
+  }: {
+    embedded?: boolean;
+    onJumpAccount?: (accountId: string) => void;
+  } = $props();
 
-  let nodes: GraphNode[] = $state([]);
-  let edges: GraphEdge[] = $state([]);
-  let groups: GraphGroup[] = $state([]);
-  let graphEmpty = $state(false);
-  let graphError: string | null = $state(null);
-  let riskInfo: string | null = $state(null);
-  const hitIndex = new GraphHitIndex();
+  const zh = $derived(appState.lang === "zh");
+  type FilterMode = "all" | "risk" | "implicit" | "conflict";
+  let filterMode = $state<FilterMode>("all");
+  let searchQuery = $state("");
+  let focusedNodeId = $state<string | null>(null);
 
-  const degree = $derived.by(() => {
-    const m = new Map<string, number>();
-    for (const e of edges) {
-      m.set(e.source, (m.get(e.source) ?? 0) + 1);
-      m.set(e.target, (m.get(e.target) ?? 0) + 1);
+  // 平移与缩放状态
+  let panX = $state(0);
+  let panY = $state(0);
+  let zoom = $state(1);
+  let draggingCanvas = $state(false);
+  let dragOrigin = $state({ x: 0, y: 0, startPanX: 0, startPanY: 0 });
+
+  const filterItems = $derived([
+    { key: "all", label: zh ? "全部脉络" : "All Links" },
+    { key: "risk", label: zh ? "风险传导" : "Risk Chain" },
+    { key: "implicit", label: zh ? "隐性关联" : "Implicit" },
+    { key: "conflict", label: zh ? "跨组冲突" : "Conflicts" },
+  ]);
+
+  interface TopoNode {
+    id: string;
+    kind: "profile" | "card" | "account";
+    label: string;
+    sub: string;
+    x: number;
+    y: number;
+    platformId?: string;
+    domain?: string;
+    profileId: string;
+    risk?: boolean;
+    badge?: string;
+    account?: QuickAddAccountRecord;
+  }
+
+  interface TopoEdge {
+    id: string;
+    source: string;
+    target: string;
+    kind: "sso_parent" | "billing_card" | "profile_bind" | "implicit_pwd" | "conflict_cross";
+    label: string;
+    riskEdge?: boolean;
+  }
+
+  const CARD_META: Array<{ id: string; profileId: string; label: string; expired?: boolean }> = [
+    { id: "card_1", profileId: "prof_main", label: "Mercury •••• 4821" },
+    { id: "card_2", profileId: "prof_main", label: "Brex MC •••• 9104", expired: true },
+    { id: "card_3", profileId: "prof_biz", label: "Wise Biz •••• 3309" },
+  ];
+
+  const ledger = $derived(getScopedLedgerReport(appState.activeProfileId, "CNY"));
+
+  const cardMonthlyMap = $derived.by(() => {
+    const m = new Map<string, { monthly: number; count: number }>();
+    for (const load of ledger.card_loads) {
+      m.set(load.payment_method_id, { monthly: load.monthly_minor, count: load.subscription_count });
     }
     return m;
   });
 
-  async function loadProjection() {
-    graphError = null;
-    riskInfo = null;
-    if (!hasTauriRuntime()) {
-      nodes = [];
-      edges = [];
-      groups = [];
-      graphEmpty = true;
-      return;
-    }
-    try {
-      const resp = await refreshGraphProjection();
-      if (!resp) {
-        nodes = [];
-        edges = [];
-        groups = [];
-        graphEmpty = true;
-        return;
-      }
-      const proj = projectFromBackend(resp);
-      nodes = proj.nodes;
-      edges = proj.edges;
-      groups = proj.groups;
-      resizePhysics();
-      graphEmpty = nodes.length === 0;
-      if (!graphEmpty) {
-        const initial = computeForceLayout(nodes, edges, groups, 300);
-        for (const n of nodes) {
-          const q = initial.get(n.id);
-          if (q) { n.x = q.x; n.y = q.y; }
-        }
-        computeAccelerations();
-        hitIndex.rebuild(nodes);
-        fitView(false);
-      }
-    } catch (raw) {
-      const msg = raw && typeof raw === "object" && "message" in raw
-        ? String((raw as { message?: unknown }).message ?? "")
-        : String(raw ?? "");
-      graphError = msg;
-      nodes = [];
-      edges = [];
-      groups = [];
-      graphEmpty = true;
-    }
-  }
-
-  // ---- UI 状态 ----
-  let filter = $state<GraphFilter>("all");
-  let layout = $state<LayoutMode>("force");
-  let selectedId = $state<string | null>(null);
-  let hoverId = $state<string | null>(null);
-  let inspectorOpen = $state(false);
-  let helpOpen = $state(false);
-
-  function relationLabel(rel: string): string {
-    const k = (rel || "").trim().toLowerCase();
-    const zh = appState.lang === "zh";
-    const map: Record<string, [string, string]> = {
-      primary_email: ["主邮箱", "Primary Email"],
-      recovery_email: ["恢复邮箱", "Recovery Email"],
-      secondary_email: ["辅助邮箱", "Backup Email"],
-      billing_card: ["账单卡", "Billing Card"],
-      backup_card: ["备用卡", "Backup Card"],
-      payment_card: ["支付卡", "Payment Card"],
-      phone: ["验证手机", "Phone"],
-      sms_phone: ["验证手机", "SMS Phone"],
-      proxy_node: ["网络节点", "Proxy Node"],
-      ip_node: ["出口节点", "IP Node"],
-      identity: ["主体身份", "Identity"],
-      billing_addr: ["账单地址", "Billing Addr"],
-      implicit_subnet: ["同网段隐联", "Shared Subnet"],
-      implicit_card: ["同卡源隐联", "Shared Card"],
-    };
-    if (map[k]) return zh ? map[k][0] : map[k][1];
-    return k.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) || (zh ? "关联" : "Link");
-  }
-  let paused = $state(false);
-  let searchQuery = $state("");
-
-  const searchSpotlight = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return null;
-    const directMatches = nodes.filter(
-      (n) => n.label.toLowerCase().includes(q) || n.detail.toLowerCase().includes(q) || n.id.toLowerCase().includes(q),
+  const topology = $derived.by(() => {
+    const scope = appState.activeProfileId;
+    const profiles = vaultStore.profiles.filter((p) => scope === "all" || p.id === scope);
+    const accounts = vaultStore.quickAccounts.filter(
+      (a) =>
+        a.lifecycle_status !== "archived" &&
+        a.lifecycle_status !== "deleted_upstream" &&
+        (scope === "all" || a.profile_id === scope),
     );
-    if (directMatches.length === 0) return { seeds: new Set<string>(), hop1: new Set<string>(), hop2: new Set<string>(), list: [] as Array<{ node: GraphNode; hop: 0 | 1 | 2 }> };
-    const seeds = new Set(directMatches.map((n) => n.id));
-    const hop1 = new Set<string>();
-    const hop2 = new Set<string>();
-    for (const e of edges) {
-      if (seeds.has(e.source) && !seeds.has(e.target)) hop1.add(e.target);
-      if (seeds.has(e.target) && !seeds.has(e.source)) hop1.add(e.source);
-    }
-    for (const e of edges) {
-      if (hop1.has(e.source) && !seeds.has(e.target) && !hop1.has(e.target)) hop2.add(e.target);
-      if (hop1.has(e.target) && !seeds.has(e.source) && !hop1.has(e.source)) hop2.add(e.source);
-    }
-    const list: Array<{ node: GraphNode; hop: 0 | 1 | 2 }> = [];
-    for (const n of nodes) {
-      if (seeds.has(n.id)) list.push({ node: n, hop: 0 });
-      else if (hop1.has(n.id)) list.push({ node: n, hop: 1 });
-      else if (hop2.has(n.id)) list.push({ node: n, hop: 2 });
-    }
-    return { seeds, hop1, hop2, list };
-  });
+    const cards = CARD_META.filter((c) => scope === "all" || c.profileId === scope);
 
-  function focusSearchNode(n: GraphNode): void {
-    selectedId = n.id;
-    inspectorOpen = true;
-    centerOnNode(n);
-  }
-  let zoomPct = $state(100);
-  let hoverScreen = $state({ x: 0, y: 0 });
-  let fps = $state(60);
-  let camScale = $state(1);
-  let taintCascadeAt = $state(0);
-  let microPos = $state<{ id: string; left: number; top: number; flipped: boolean } | null>(null);
+    const nodes: TopoNode[] = [];
+    const edges: TopoEdge[] = [];
 
-  const zoomTier = $derived<"macro" | "standard" | "micro">(
-    camScale < 0.65 ? "macro" : camScale > 1.35 ? "micro" : "standard",
-  );
-
-
-  function selectFilter(next: GraphFilter) {
-    filter = next;
-    if (next === "taint") {
-      taintCascadeAt = performance.now();
-    }
-  }
-
-  function isLeaseActive(key: string): boolean {
-    return clipboardLease.activeId === key && clipboardLease.remainingSec > 0;
-  }
-
-  function monogramOf(node: GraphNode): string {
-    const clean = node.label.replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g, "").trim();
-    if (!clean) return "ND";
-    return clean.slice(0, 2).toUpperCase();
-  }
-
-  const activeSet = $derived(computeActiveSet(nodes, edges, filter));
-  const selectedNode = $derived(nodes.find((n) => n.id === selectedId) ?? null);
-  $effect(() => {
-    const id = selectedNode?.vaultId ?? selectedNode?.id;
-    if (!id || !hasTauriRuntime()) {
-      riskInfo = null;
-      return;
-    }
-    let cancelled = false;
-    void getRiskPropagation(id)
-      .then((rep) => {
-        if (cancelled || !rep) return;
-        const curNode = nodes.find((n) => n.id === id) ?? null;
-        const effectiveTier = rep.tier === "err" || curNode?.risk === "taint" || curNode?.risk === "conflict"
-          ? "err"
-          : rep.tier === "warn" || curNode?.risk === "shadow"
-            ? "warn"
-            : "ok";
-        const tierLabel = effectiveTier === "err"
-          ? (appState.lang === "zh" ? "封禁风险源" : "High risk")
-          : effectiveTier === "warn"
-            ? (appState.lang === "zh" ? "观察警戒" : "Watch")
-            : (appState.lang === "zh" ? "隔离合规" : "Isolated");
-        const rawWeight = (rep as unknown as Record<string, unknown>).max_weight
-          ?? (rep as unknown as Record<string, unknown>).total_weight;
-        const weightNum = typeof rawWeight === "number" && Number.isFinite(rawWeight)
-          ? rawWeight
-          : (effectiveTier === "err" ? 88 : effectiveTier === "warn" ? 42 : 0);
-        riskInfo = `${tierLabel} · ${appState.lang === "zh" ? "传导权重" : "Weight"} ${weightNum}` +
-          (rep.cross_group_conflict ? (appState.lang === "zh" ? " · 跨组冲突" : " · cross-group") : "") +
-          (rep.implicit_link_count ? (appState.lang === "zh" ? ` · 隐性关联 ${rep.implicit_link_count}` : ` · implicit ${rep.implicit_link_count}`) : "");
-      })
-      .catch(() => {
-        if (!cancelled) riskInfo = null;
+    // Col 0: Profiles (x=105)
+    profiles.forEach((p, i) => {
+      const y = profiles.length === 1 ? 260 : 155 + i * 210;
+      nodes.push({
+        id: p.id,
+        kind: "profile",
+        label: p.name,
+        sub: p.default_currency,
+        x: 105,
+        y,
+        profileId: p.id,
       });
-    return () => { cancelled = true; };
-  });
-
-  // ---- 跨视图焦点交接（Vault → Graph）：消费 appState.focusVaultId 定位节点 ----
-  const focusVaultId = $derived(appState.focusVaultId);
-  $effect(() => {
-    const fid = focusVaultId;
-    if (!fid || nodes.length === 0) return;
-    const hit = nodes.find((n) => n.vaultId === fid || n.id === fid);
-    if (!hit) return;
-    untrack(() => {
-      selectedId = hit.id;
-      inspectorOpen = true;
-      centerOnNode(hit);
     });
-  });
-  const hoverNode = $derived(nodes.find((n) => n.id === hoverId) ?? null);
-  const selectedEdges = $derived(
-    selectedNode
-      ? edges.filter((e) => e.source === selectedNode.id || e.target === selectedNode.id)
-      : [],
-  );
-  const filterCount = $derived.by(() => ({
-    all: nodes.length,
-    taint: computeActiveSet(nodes, edges, "taint").nodes.size,
-    shadow: computeActiveSet(nodes, edges, "shadow").nodes.size,
-    conflict: computeActiveSet(nodes, edges, "conflict").nodes.size,
-  }));
 
-  // ---- Canvas / 相机 ----
-  let canvasEl: HTMLCanvasElement | null = null;
-  let wrapEl: HTMLDivElement | null = null;
-  let rafId: number | null = null;
-  let resizeObserver: ResizeObserver | null = null;
-  let themeObserver: MutationObserver | null = null;
+    // Col 1: Payment Cards (x=345)
+    cards.forEach((c, i) => {
+      const y = cards.length === 1 ? 260 : 105 + i * 155;
+      const load = cardMonthlyMap.get(c.id);
+      const badge =
+        load && load.monthly > 0
+          ? `${formatMinorCurrency(load.monthly, "CNY")}/${zh ? "月" : "mo"}`
+          : undefined;
+      nodes.push({
+        id: c.id,
+        kind: "card",
+        label: c.label,
+        sub: c.expired ? (zh ? "已过期" : "Expired") : (zh ? "支付卡" : "Card"),
+        x: 345,
+        y,
+        profileId: c.profileId,
+        risk: Boolean(c.expired),
+        badge,
+      });
+      if (profiles.some((p) => p.id === c.profileId)) {
+        edges.push({
+          id: `e_pc_${c.id}`,
+          source: c.profileId,
+          target: c.id,
+          kind: "profile_bind",
+          label: zh ? "档案支付卡" : "Profile Card",
+        });
+      }
+    });
 
-  let viewW = 800;
-  let viewH = 600;
-  const cam = { x: 0, y: 0, scale: 1 };
-  let camAnim: { fx: number; fy: number; fs: number; tx: number; ty: number; ts: number; start: number; dur: number } | null = null;
-  let inertia = { x: 0, y: 0 };
-
-  // ---- 交互 ----
-  let pointer = { x: 0, y: 0, downX: 0, downY: 0, lastX: 0, lastY: 0, moved: false };
-  let panning = false;
-  let dragNode: GraphNode | null = null;
-  let dragPrev = { x: 0, y: 0 };
-  let rewireFrom: GraphNode | null = null;
-  let rewireTo: string | null = null;
-  let rewirePointer = { x: 0, y: 0 };
-  let hoverNodeId: string | null = null;
-  let focusStrength = 0;
-
-  // ---- 显式换绑（禁止盲取第一条边）----
-  // 用户必须在 Inspector 明确选中「具体边 + 改起点/改终点」，Shift+拖拽仅提交被选中的那一端。
-  let pendingRebindEdgeId = $state<string | null>(null);
-  let pendingRebindEnd = $state<"from" | "to" | null>(null);
-  const pendingRebindEdge = $derived(
-    pendingRebindEdgeId ? edges.find((e) => e.id === pendingRebindEdgeId) ?? null : null,
-  );
-  const pendingRebindEndNodeLabel = $derived.by(() => {
-    const edge = pendingRebindEdge;
-    if (!edge || !pendingRebindEnd) return "";
-    const id = pendingRebindEnd === "from" ? edge.source : edge.target;
-    const node = nodes.find((n) => n.id === id);
-    return node ? maskLabel(node) : id;
-  });
-
-  const microTargetNode = $derived<GraphNode | null>(
-    zoomTier === "micro" ? (selectedNode ?? hoverNode) : null,
-  );
-  const filterTabItems = $derived([
-    { key: "all", label: t("gr_all"), badge: filterCount.all },
-    { key: "taint", label: t("gr_taint"), badge: filterCount.taint },
-    { key: "shadow", label: t("gr_shadow"), badge: filterCount.shadow },
-    { key: "conflict", label: t("gr_conf"), badge: filterCount.conflict },
-  ]);
-
-  function setPendingRebind(edgeId: string, end: "from" | "to") {
-    const same = pendingRebindEdgeId === edgeId && pendingRebindEnd === end;
-    pendingRebindEdgeId = same ? null : edgeId;
-    pendingRebindEnd = same ? null : end;
-  }
-
-  function clearPendingRebind() {
-    pendingRebindEdgeId = null;
-    pendingRebindEnd = null;
-  }
-
-  // ---- 布局变形 ----
-  let morph: {
-    start: number;
-    dur: number;
-    from: Map<string, { x: number; y: number }>;
-    to: Map<string, { x: number; y: number }>;
-  } | null = null;
-
-  // ---- 物理 ----
-  let alpha = 1;
-  let ax = new Float64Array(0);
-  let ay = new Float64Array(0);
-  let indexOf = new Map<string, number>();
-  function resizePhysics() {
-    ax = new Float64Array(nodes.length);
-    ay = new Float64Array(nodes.length);
-    indexOf = new Map(nodes.map((n, i) => [n.id, i]));
-  }
-  let lastFrame = 0;
-  let lastFpsAt = 0;
-  let frameAvg = 16.7;
-
-  // ---- 微距卡片命中区 ----
-  let copyHotspots: Array<{ id: string; x: number; y: number; w: number; h: number }> = [];
-
-  let palette: Palette = {
-    gold: "#CAA862", err: "#D45B5B", warn: "#DDA03B", ok: "#4AA678",
-    t1: "#F0ECE3", t2: "#C8C2B6", t3: "#8D877B", t4: "#5C574E",
-    bg0: "#0A0908", bg1: "#100F0D",
-    line: "rgba(240,235,226,0.075)", lineGold: "rgba(202,168,98,0.45)",
-  };
-
-  let lastPaletteTheme = "";
-
-  function readPalette() {
-    const el = wrapEl ?? document.documentElement;
-    const cs = getComputedStyle(el);
-    const rootCs = getComputedStyle(document.documentElement);
-    const isLight = (document.documentElement.getAttribute("data-theme") || appState.theme) === "light";
-    const v = (name: string, fallback: string) =>
-      cs.getPropertyValue(name).trim() || rootCs.getPropertyValue(name).trim() || fallback;
-    palette = {
-      gold: v("--gold", isLight ? "#735112" : "#CAA862"),
-      err: v("--err", isLight ? "#A32828" : "#E06B6B"),
-      warn: v("--warn", isLight ? "#754403" : "#DDA03B"),
-      ok: v("--ok", isLight ? "#146B40" : "#52B784"),
-      t1: v("--t-1", isLight ? "#1C1A16" : "#F0ECE3"),
-      t2: v("--t-2", isLight ? "#3A352D" : "#CFC9BD"),
-      t3: v("--t-3", isLight ? "#575045" : "#ACA598"),
-      t4: v("--t-4", isLight ? "#60584B" : "#90897D"),
-      bg0: v("--bg-0", isLight ? "#F4F0E7" : "#0A0908"),
-      bg1: v("--bg-1", isLight ? "#ECE7DC" : "#100F0D"),
-      line: v("--l-1", isLight ? "rgba(28,24,18,0.12)" : "rgba(240,235,226,0.10)"),
-      lineGold: v("--l-g", isLight ? "rgba(128,90,22,0.75)" : "rgba(202,168,98,0.55)"),
-    };
-    lastPaletteTheme = isLight ? "light" : "dark";
-  }
-
-  // 主题热切换时强制同步 Canvas 色板（彻底消除宣纸亮色黑底割裂）
-  $effect(() => {
-    const _theme = appState.theme;
-    requestAnimationFrame(() => readPalette());
-  });
-
-  function riskColor(risk: string): string {
-    if (risk === "taint" || risk === "conflict") return palette.err;
-    if (risk === "shadow") return palette.warn;
-    return palette.ok;
-  }
-
-  function edgeColor(kind: string): string {
-    if (kind === "taint" || kind === "conflict") return palette.err;
-    if (kind === "shadow") return palette.warn;
-    return palette.gold;
-  }
-
-  function maskLabel(node: GraphNode): string {
-    if (!appState.mask || !node.sensitive) return node.label;
-    if (node.kind === "card") return `•••• ${node.label.slice(-4)}`;
-    if (node.kind === "email") return "••••••@••••";
-    if (node.kind === "phone") return "••• ••• ••••";
-    if (node.kind === "identity" || node.kind === "address") return "••••••••";
-    return "••••••";
-  }
-
-  function kindLabel(kind: string): string {
-    return t(`gr_kind_${kind}`);
-  }
-
-  function riskLabel(risk: string): string {
-    return t(`gr_status_${risk}`);
-  }
-
-  function layoutLabel(mode: string): string {
-    return mode === "force" ? t("gr_force") : mode === "layered" ? t("gr_layer") : t("gr_wells");
-  }
-
-  // ---- 坐标 ----
-  function toScreen(x: number, y: number): { x: number; y: number } {
-    return {
-      x: viewW / 2 + (x - cam.x) * cam.scale,
-      y: viewH / 2 + (y - cam.y) * cam.scale,
-    };
-  }
-
-  function toWorld(sx: number, sy: number): { x: number; y: number } {
-    return {
-      x: cam.x + (sx - viewW / 2) / cam.scale,
-      y: cam.y + (sy - viewH / 2) / cam.scale,
-    };
-  }
-
-  function nodeScreenRadius(node: GraphNode): number {
-    const base = node.kind === "identity" ? 10 : node.kind === "account" || node.kind === "card" ? 8 : 7;
-    const zoomK = cam.scale < 0.65 ? 0.85 : cam.scale > 1.35 ? 1.22 : 1;
-    return base * zoomK;
-  }
-
-  // ---- 物理求解（Velocity Verlet） ----
-  const DT = 1 / 60;
-  const REPEL = 17000;
-  const SPRING = 0.024;
-  const REST = 122;
-  const CENTER = 0.0012;
-  const GROUP_GRAVITY = 0.0075;
-  const DAMP = 0.986;
-
-  function computeAccelerations() {
-    ax.fill(0);
-    ay.fill(0);
-    if (nodes.length === 0) return;
-
-    for (let i = 0; i < nodes.length; i++) {
-      const a = nodes[i];
-      if (a.pinned) continue;
-      for (let j = i + 1; j < nodes.length; j++) {
-        const b = nodes[j];
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        let d2 = dx * dx + dy * dy;
-        if (d2 < 1) { dx = (i % 2 === 0 ? 1 : -1) * 0.8; dy = 0.8; d2 = dx * dx + dy * dy; }
-        const d = Math.sqrt(d2);
-        const f = (REPEL * alpha) / d2;
-        const fx = (f * dx) / d;
-        const fy = (f * dy) / d;
-        ax[i] += fx / a.mass;
-        ay[i] += fy / a.mass;
-        if (!b.pinned) {
-          ax[j] -= fx / b.mass;
-          ay[j] -= fy / b.mass;
+    // Password reuse detection
+    const hmacBuckets = new Map<string, string[]>();
+    for (const a of accounts) {
+      if (a.password_hmac) {
+        const arr = hmacBuckets.get(a.password_hmac) ?? [];
+        arr.push(a.id);
+        hmacBuckets.set(a.password_hmac, arr);
+      }
+    }
+    const reusedIds = new Set<string>();
+    for (const ids of hmacBuckets.values()) {
+      if (ids.length > 1) {
+        for (const id of ids) reusedIds.add(id);
+        for (let i = 0; i < ids.length - 1; i++) {
+          edges.push({
+            id: `e_imp_${ids[i]}_${ids[i + 1]}`,
+            source: ids[i],
+            target: ids[i + 1],
+            kind: "implicit_pwd",
+            label: zh ? "密码复用隐联" : "Reused Password",
+            riskEdge: true,
+          });
         }
       }
     }
 
-    for (const e of edges) {
-      const ia = indexOf.get(e.source);
-      const ib = indexOf.get(e.target);
-      if (ia === undefined || ib === undefined) continue;
-      const a = nodes[ia];
-      const b = nodes[ib];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const d = Math.sqrt(dx * dx + dy * dy) + 0.01;
-      const degA = degree.get(a.id) ?? 0;
-      const degB = degree.get(b.id) ?? 0;
-      const rest = REST + Math.min(70, degA * 4 + degB * 4);
-      const force = SPRING * (d - rest) * alpha;
-      const fx = (force * dx) / d;
-      const fy = (force * dy) / d;
-      if (!a.pinned) { ax[ia] += fx / a.mass; ay[ia] += fy / a.mass; }
-      if (!b.pinned) { ax[ib] -= fx / b.mass; ay[ib] -= fy / b.mass; }
-    }
-
-    const groupCenter = new Map(groups.map((g) => [g.label, g]));
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n.pinned) continue;
-      const g = groupCenter.get(n.group);
-      if (g) {
-        ax[i] += (g.cx - n.x) * GROUP_GRAVITY * alpha;
-        ay[i] += (g.cy - n.y) * GROUP_GRAVITY * alpha;
+    // Col 2 (x=630) & Col 3 (x=910): Accounts separated cleanly to avoid card crossing
+    const parentIds = new Set(accounts.map((a) => a.auth_provider_account_id).filter(Boolean));
+    const col1: QuickAddAccountRecord[] = [];
+    const col2: QuickAddAccountRecord[] = [];
+    for (const a of accounts) {
+      if (parentIds.has(a.id)) {
+        col1.unshift(a);
+      } else if (a.auth_provider_account_id) {
+        col2.unshift(a);
+      } else if (col1.length <= col2.length) {
+        col1.push(a);
+      } else {
+        col2.push(a);
       }
-      ax[i] -= n.x * CENTER * alpha;
-      ay[i] -= n.y * CENTER * alpha;
-    }
-  }
-
-  function stepPhysics() {
-    if (layout !== "force" || paused || morph) return;
-
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n.pinned || n === dragNode) continue;
-      n.x += n.vx * DT + 0.5 * ax[i] * DT * DT;
-      n.y += n.vy * DT + 0.5 * ay[i] * DT * DT;
-      n.vx += 0.5 * ax[i] * DT;
-      n.vy += 0.5 * ay[i] * DT;
-      n.vx *= DAMP;
-      n.vy *= DAMP;
-      const limit = 6;
-      if (n.vx > limit) n.vx = limit;
-      if (n.vx < -limit) n.vx = -limit;
-      if (n.vy > limit) n.vy = limit;
-      if (n.vy < -limit) n.vy = -limit;
     }
 
-    computeAccelerations();
+    const placeCol = (list: QuickAddAccountRecord[], x: number) => {
+      const gap = Math.min(76, Math.max(64, 370 / Math.max(1, list.length)));
+      const startY = Math.max(92, 280 - ((list.length - 1) * gap) / 2);
+      list.forEach((a, i) => {
+        const isRisk =
+          reusedIds.has(a.id) ||
+          a.lifecycle_status === "appealing" ||
+          a.payment_method_id === "card_2" ||
+          (a.auth_provider_account_id ? reusedIds.has(a.auth_provider_account_id) : false);
+        nodes.push({
+          id: a.id,
+          kind: "account",
+          label: a.display_name,
+          sub: a.auth_method === "sso" ? "SSO" : a.domain,
+          x,
+          y: startY + i * gap,
+          platformId: a.platform_id,
+          domain: a.domain,
+          profileId: a.profile_id,
+          risk: isRisk,
+          account: a,
+        });
+      });
+    };
+    placeCol(col1, 630);
+    placeCol(col2, 910);
 
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      if (n.pinned || n === dragNode) continue;
-      n.vx += 0.5 * ax[i] * DT;
-      n.vy += 0.5 * ay[i] * DT;
+    const nodeIdSet = new Set(nodes.map((n) => n.id));
+    for (const a of accounts) {
+      if (a.auth_provider_account_id && nodeIdSet.has(a.auth_provider_account_id)) {
+        edges.push({
+          id: `e_sso_${a.auth_provider_account_id}_${a.id}`,
+          source: a.auth_provider_account_id,
+          target: a.id,
+          kind: "sso_parent",
+          label: zh ? "SSO 父子依赖" : "SSO Dependency",
+        });
+      }
+      if (a.payment_method_id && nodeIdSet.has(a.payment_method_id)) {
+        const cardMeta = cards.find((c) => c.id === a.payment_method_id);
+        const crossProfile = cardMeta && cardMeta.profileId !== a.profile_id;
+        const isExpiredCard = Boolean(cardMeta?.expired);
+        edges.push({
+          id: `e_bill_${a.payment_method_id}_${a.id}`,
+          source: a.payment_method_id,
+          target: a.id,
+          kind: crossProfile ? "conflict_cross" : "billing_card",
+          label: crossProfile
+            ? (zh ? "跨档案扣款冲突" : "Cross-Profile Billing")
+            : (zh ? "扣款卡绑定" : "Billing Card"),
+          riskEdge: Boolean(crossProfile || isExpiredCard),
+        });
+      }
     }
 
-    alpha = Math.max(0.12, alpha * 0.996);
-  }
+    return { nodes, edges };
+  });
 
-  // ---- 布局切换（450ms 物理插值） ----
-  function capturePositions(): Map<string, { x: number; y: number }> {
-    return new Map(nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
-  }
+  const nodeMap = $derived(new Map(topology.nodes.map((n) => [n.id, n])));
 
-  function applyLayout(next: LayoutMode, dur = 450) {
-    const from = capturePositions();
-    let to: Map<string, { x: number; y: number }>;
-    if (next === "layered") to = computeLayeredLayout(nodes);
-    else if (next === "wells") to = computeWellLayout(nodes, groups);
-    else to = computeForceLayout(nodes, edges, groups, 280);
-
-    layout = next;
-    alpha = next === "force" ? 0.9 : 0.12;
-    morph = { start: performance.now(), dur, from, to };
-    if (next === "force") {
-      // 让预计算后的物理速度归零，避免形变结束后突跳。
-      for (const n of nodes) { n.vx = 0; n.vy = 0; }
+  // 1-hop & 2-hop neighborhood for focused node
+  const focusNeighbors = $derived.by(() => {
+    if (!focusedNodeId) return null;
+    const hop1 = new Set<string>([focusedNodeId]);
+    const hop2 = new Set<string>([focusedNodeId]);
+    for (const e of topology.edges) {
+      if (e.source === focusedNodeId) hop1.add(e.target);
+      if (e.target === focusedNodeId) hop1.add(e.source);
     }
-    paused = false;
-  }
-
-  function advanceMorph(now: number) {
-    if (!morph) return;
-    const p = Math.min(1, (now - morph.start) / morph.dur);
-    const e = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2; // easeInOutCubic
-    for (const n of nodes) {
-      const a = morph.from.get(n.id);
-      const b = morph.to.get(n.id);
-      if (!a || !b) continue;
-      n.x = a.x + (b.x - a.x) * e;
-      n.y = a.y + (b.y - a.y) * e;
-      n.vx = 0;
-      n.vy = 0;
+    for (const e of topology.edges) {
+      if (hop1.has(e.source)) hop2.add(e.target);
+      if (hop1.has(e.target)) hop2.add(e.source);
     }
-    if (p >= 1) {
-      morph = null;
-      computeAccelerations();
-      hitIndex.rebuild(nodes);
-      fitView(true);
-    }
-  }
+    return { hop1, hop2 };
+  });
 
-  // ---- 相机 ----
-  function clampScale(s: number) { return Math.min(2.4, Math.max(0.35, s)); }
+  const focusedNode = $derived(focusedNodeId ? nodeMap.get(focusedNodeId) ?? null : null);
 
-  function animateCamera(tx: number, ty: number, ts: number, dur = 350) {
-    camAnim = { fx: cam.x, fy: cam.y, fs: cam.scale, tx, ty, ts, start: performance.now(), dur };
-  }
+  const focusedStats = $derived.by(() => {
+    if (!focusedNode) return null;
+    const directEdges = topology.edges.filter(
+      (e) => e.source === focusedNode.id || e.target === focusedNode.id,
+    );
+    const ssoChildren = topology.edges.filter(
+      (e) => e.kind === "sso_parent" && e.source === focusedNode.id,
+    ).length;
+    return {
+      linkCount: directEdges.length,
+      ssoChildren,
+    };
+  });
 
-  function fitView(animate = true) {
-    if (!wrapEl || nodes.length === 0) return;
-    viewW = Math.max(1, wrapEl.clientWidth);
-    viewH = Math.max(1, wrapEl.clientHeight);
-    const b = boundsOf(nodes);
-    const w = Math.max(200, b.maxX - b.minX);
-    const h = Math.max(200, b.maxY - b.minY);
-    const target = clampScale(Math.min((viewW - 140) / w, (viewH - 110) / h, 1.25));
-    const cx = (b.minX + b.maxX) / 2;
-    const cy = (b.minY + b.maxY) / 2;
-    if (animate) animateCamera(cx, cy, target, 380);
-    else { cam.x = cx; cam.y = cy; cam.scale = target; zoomPct = Math.round(target * 100); }
-  }
-
-  /** 聚焦视角：动画平移到指定节点并保证可读缩放。 */
-  function centerOnNode(node: GraphNode, minScale = 1.15) {
-    if (!wrapEl) return;
-    viewW = Math.max(1, wrapEl.clientWidth);
-    viewH = Math.max(1, wrapEl.clientHeight);
-    animateCamera(node.x, node.y, clampScale(Math.max(cam.scale, minScale)), 380);
-  }
-
-  /** 消费跨视图交接焦点（不清空 focusVaultId，保持可重复定位）。 */
-  function focusFromHandoff(): boolean {
-    const fid = appState.focusVaultId;
-    if (!fid || nodes.length === 0) return false;
-    const hit = nodes.find((n) => n.vaultId === fid || n.id === fid);
-    if (!hit) return false;
-    selectedId = hit.id;
-    inspectorOpen = true;
-    centerOnNode(hit);
+  function isEdgeVisible(e: TopoEdge): boolean {
+    if (filterMode === "all") return true;
+    if (filterMode === "risk") return Boolean(e.riskEdge) || e.kind === "sso_parent";
+    if (filterMode === "implicit") return e.kind === "implicit_pwd" || e.kind === "sso_parent";
+    if (filterMode === "conflict") return e.kind === "conflict_cross";
     return true;
   }
 
-  function advanceCamera(now: number) {
-    if (camAnim) {
-      const p = Math.min(1, (now - camAnim.start) / camAnim.dur);
-      const e = 1 - Math.pow(1 - p, 3);
-      cam.x = camAnim.fx + (camAnim.tx - camAnim.fx) * e;
-      cam.y = camAnim.fy + (camAnim.ty - camAnim.fy) * e;
-      cam.scale = camAnim.fs + (camAnim.ts - camAnim.fs) * e;
-      zoomPct = Math.round(cam.scale * 100);
-      if (p >= 1) camAnim = null;
+  function isNodeDimmed(n: TopoNode): boolean {
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      const hit =
+        n.label.toLowerCase().includes(q) ||
+        n.sub.toLowerCase().includes(q) ||
+        (n.domain ?? "").toLowerCase().includes(q);
+      if (!hit) return true;
     }
-    if (Math.abs(inertia.x) > 0.02 || Math.abs(inertia.y) > 0.02) {
-      cam.x += inertia.x;
-      cam.y += inertia.y;
-      inertia.x *= 0.92;
-      inertia.y *= 0.92;
+    if (focusNeighbors) {
+      return !focusNeighbors.hop2.has(n.id);
     }
-  }
-
-  function zoomBy(factor: number, mx = viewW / 2, my = viewH / 2) {
-    camAnim = null;
-    const ns = clampScale(cam.scale * factor);
-    const wx = cam.x + (mx - viewW / 2) / cam.scale;
-    const wy = cam.y + (my - viewH / 2) / cam.scale;
-    cam.scale = ns;
-    cam.x = wx - (mx - viewW / 2) / ns;
-    cam.y = wy - (my - viewH / 2) / ns;
-    zoomPct = Math.round(ns * 100);
-  }
-
-  // ---- 绘制 ----
-  function drawBackdrop(ctx: CanvasRenderingContext2D, now: number) {
-    ctx.fillStyle = palette.bg0;
-    ctx.fillRect(0, 0, viewW, viewH);
-
-    // 极淡点阵（画布坐标系，不做世界缩放，避免摩尔纹）
-    const gap = 96;
-    ctx.fillStyle = palette.line;
-    for (let x = gap / 2; x < viewW; x += gap) {
-      for (let y = gap / 2; y < viewH; y += gap) {
-        ctx.fillRect(x, y, 1, 1);
-      }
-    }
-
-    // 原点十字与同心刻度
-    const o = toScreen(0, 0);
-    ctx.strokeStyle = palette.line;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, Math.round(o.y) + 0.5);
-    ctx.lineTo(viewW, Math.round(o.y) + 0.5);
-    ctx.moveTo(Math.round(o.x) + 0.5, 0);
-    ctx.lineTo(Math.round(o.x) + 0.5, viewH);
-    ctx.stroke();
-
-    ctx.strokeStyle = palette.lineGold;
-    ctx.globalAlpha = 0.12;
-    for (const r of [120, 260, 420]) {
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, r * cam.scale, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    // 星尘（确定性伪随机，无呼吸动画）
-    ctx.fillStyle = palette.t4;
-    ctx.globalAlpha = 0.35;
-    for (let i = 0; i < 70; i++) {
-      const x = ((i * 1973 + 311) % 1000) / 1000 * viewW;
-      const y = ((i * 1249 + 733) % 1000) / 1000 * viewH;
-      ctx.fillRect(x, y, 1, 1);
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  function drawEdge(
-    ctx: CanvasRenderingContext2D,
-    e: GraphEdge,
-    active: boolean,
-    focused: boolean,
-    now: number,
-  ) {
-    const ia = indexOf.get(e.source);
-    const ib = indexOf.get(e.target);
-    if (ia === undefined || ib === undefined) return;
-    const a = nodes[ia];
-    const b = nodes[ib];
-    const p1 = toScreen(a.x, a.y);
-    const p2 = toScreen(b.x, b.y);
-    const hash = (e.id.charCodeAt(0) + e.id.length * 7) % 13;
-    const bend = ((hash - 6) / 6) * 0.08;
-    const mx = (p1.x + p2.x) / 2 - (p2.y - p1.y) * bend;
-    const my = (p1.y + p2.y) / 2 + (p2.x - p1.x) * bend;
-
-    const col = edgeColor(e.kind);
-    let alpha = active ? 0.52 : 0.04;
-    if (focused) alpha = 0.95;
-    else if (focusStrength > 0.01 && (hoverId || selectedId)) alpha *= 1 - focusStrength * 0.75;
-
-    ctx.save();
-    ctx.globalAlpha = Math.max(0.02, alpha);
-    ctx.strokeStyle = col;
-    ctx.lineWidth = focused ? 1.8 : active ? 1.15 : 1;
-    if (e.kind === "shadow") ctx.setLineDash([4, 3]);
-    if (e.kind === "conflict") ctx.setLineDash([1, 3]);
-    ctx.beginPath();
-    ctx.moveTo(p1.x, p1.y);
-    ctx.quadraticCurveTo(mx, my, p2.x, p2.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // 语义冗余标记：朱红三角箭头 / 琥珀菱形
-    if (active) {
-      const ang = Math.atan2(p2.y - my, p2.x - mx);
-      const tipX = p2.x - Math.cos(ang) * (nodeScreenRadius(b) + 4);
-      const tipY = p2.y - Math.sin(ang) * (nodeScreenRadius(b) + 4);
-      if (e.kind === "taint" || e.kind === "conflict") {
-        ctx.globalAlpha = Math.min(1, alpha + 0.15);
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.moveTo(tipX, tipY);
-        ctx.lineTo(tipX - Math.cos(ang - 0.5) * 6, tipY - Math.sin(ang - 0.5) * 6);
-        ctx.lineTo(tipX - Math.cos(ang + 0.5) * 6, tipY - Math.sin(ang + 0.5) * 6);
-        ctx.closePath();
-        ctx.fill();
-      } else if (e.kind === "shadow") {
-        ctx.globalAlpha = Math.min(1, alpha + 0.2);
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.moveTo(tipX, tipY - 4);
-        ctx.lineTo(tipX + 4, tipY);
-        ctx.lineTo(tipX, tipY + 4);
-        ctx.lineTo(tipX - 4, tipY);
-        ctx.closePath();
-        ctx.fill();
-      }
-    }
-
-    // 定向光流：仅活跃边，200ms 聚焦时增强为双向脉冲
-    if (active && (filter !== "all" || focused)) {
-      const speed = focused ? 0.00042 : 0.00022;
-      const phase = (now * speed + hash * 0.13) % 1;
-      const t = focused ? phase : (phase + hash * 0.07) % 1;
-      const qx = (1 - t) * (1 - t) * p1.x + 2 * (1 - t) * t * mx + t * t * p2.x;
-      const qy = (1 - t) * (1 - t) * p1.y + 2 * (1 - t) * t * my + t * t * p2.y;
-      ctx.globalAlpha = focused ? 0.95 : 0.55;
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.arc(qx, qy, focused ? 1.8 : 1.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  function drawNodeShape(
-    ctx: CanvasRenderingContext2D,
-    node: GraphNode,
-    x: number,
-    y: number,
-    r: number,
-    col: string,
-  ) {
-    ctx.beginPath();
-    switch (node.kind) {
-      case "identity":
-        ctx.moveTo(x, y - r - 1);
-        ctx.lineTo(x + r + 1, y);
-        ctx.lineTo(x, y + r + 1);
-        ctx.lineTo(x - r - 1, y);
-        ctx.closePath();
-        break;
-      case "card":
-        ctx.roundRect(x - r - 2, y - r * 0.75, (r + 2) * 2, r * 1.5, 2);
-        break;
-      case "email":
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.moveTo(x - r * 0.55, y - r * 0.35);
-        ctx.lineTo(x, y + r * 0.1);
-        ctx.lineTo(x + r * 0.55, y - r * 0.35);
-        break;
-      case "phone":
-        ctx.roundRect(x - r * 0.7, y - r, r * 1.4, r * 2, 2);
-        break;
-      case "address":
-        for (let i = 0; i < 6; i++) {
-          const ang = (Math.PI / 3) * i - Math.PI / 2;
-          const px = x + Math.cos(ang) * (r + 1);
-          const py = y + Math.sin(ang) * (r + 1);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-        }
-        ctx.closePath();
-        break;
-      case "proxy":
-        ctx.moveTo(x, y - r - 1);
-        ctx.lineTo(x + r + 1, y + r * 0.8);
-        ctx.lineTo(x - r - 1, y + r * 0.8);
-        ctx.closePath();
-        break;
-      case "ip":
-        ctx.rect(x - r, y - r, r * 2, r * 2);
-        break;
-      case "container":
-        ctx.rect(x - r, y - r, r * 2, r * 2);
-        ctx.rect(x - r * 0.45, y - r * 0.45, r * 0.9, r * 0.9);
-        break;
-      case "key":
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.moveTo(x + r * 0.4, y + r * 0.4);
-        ctx.lineTo(x + r * 1.2, y + r * 1.2);
-        break;
-      default:
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        break;
-    }
-    ctx.fillStyle = palette.bg1;
-    ctx.save();
-    ctx.globalAlpha *= 0.9;
-    ctx.fill();
-    ctx.restore();
-    ctx.strokeStyle = col;
-    ctx.lineWidth = node.risk === "ok" ? 1.3 : 1.6;
-    ctx.stroke();
-  }
-
-  function drawStatusMark(ctx: CanvasRenderingContext2D, node: GraphNode, x: number, y: number, r: number, col: string) {
-    const mx = x + r + 4;
-    const my = y - r - 4;
-    ctx.save();
-    ctx.fillStyle = palette.bg0;
-    ctx.beginPath();
-    ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
-    ctx.stroke();
-
-    if (node.risk === "taint" || node.risk === "conflict") {
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(mx, my - 2.6);
-      ctx.lineTo(mx + 2.4, my + 1.8);
-      ctx.lineTo(mx - 2.4, my + 1.8);
-      ctx.closePath();
-      ctx.fill();
-    } else if (node.risk === "shadow") {
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(mx, my - 2.8);
-      ctx.lineTo(mx + 2.8, my);
-      ctx.lineTo(mx, my + 2.8);
-      ctx.lineTo(mx - 2.8, my);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(mx - 2.4, my);
-      ctx.lineTo(mx - 0.6, my + 2);
-      ctx.lineTo(mx + 2.5, my - 2.2);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  function truncate(s: string, max: number): string {
-    return s.length > max ? s.slice(0, max - 1) + "…" : s;
-  }
-
-  function drawLabels(ctx: CanvasRenderingContext2D) {
-    const macro = cam.scale < 0.65;
-    const micro = cam.scale > 1.35;
-    const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
-    copyHotspots = [];
-
-    const focusedId = hoverId ?? selectedId;
-    const neighborSet = new Set<string>();
-    if (focusedId) {
-      neighborSet.add(focusedId);
-      for (const e of edges) {
-        if (e.source === focusedId) neighborSet.add(e.target);
-        else if (e.target === focusedId) neighborSet.add(e.source);
-      }
-    }
-
-    for (const node of nodes) {
-      if (!activeSet.nodes.has(node.id)) continue;
-      const focused = node.id === hoverId || node.id === selectedId;
-      if (macro && !focused && node.risk !== "taint" && node.risk !== "conflict") continue;
-      if (micro && microTargetNode && node.id === microTargetNode.id) continue;
-
-      const p = toScreen(node.x, node.y);
-      const r = nodeScreenRadius(node);
-      const dimmedByFocus = focusedId !== null && !neighborSet.has(node.id);
-
-      const fontPx = macro ? 11 : 12;
-      ctx.font = `${focused ? "600 " : ""}${fontPx}px "Noto Serif SC", "Songti SC", serif`;
-      const label = truncate(maskLabel(node), macro ? 12 : 18);
-      const tw = ctx.measureText(label).width;
-      const h = 16;
-      const candidates = [
-        { x: p.x - tw / 2 - 5, y: p.y + r + 6 },
-        { x: p.x - tw / 2 - 5, y: p.y - r - h - 6 },
-      ];
-      let chosen: { x: number; y: number } | null = null;
-      for (const c of candidates) {
-        let overlap = false;
-        for (const rect of placed) {
-          if (c.x < rect.x + rect.w && c.x + tw + 10 > rect.x && c.y < rect.y + rect.h && c.y + h > rect.y) {
-            overlap = true;
-            break;
-          }
-        }
-        if (!overlap) { chosen = c; break; }
-      }
-      if (!chosen) {
-        if (!focused) continue;
-        chosen = candidates[0];
-      }
-      placed.push({ x: chosen.x, y: chosen.y, w: tw + 10, h });
-
-      ctx.save();
-      ctx.globalAlpha = dimmedByFocus ? 0.24 : 0.9;
-      ctx.fillStyle = palette.bg0;
-      ctx.fillRect(chosen.x, chosen.y - 1, tw + 10, h);
-      ctx.globalAlpha = dimmedByFocus ? 0.3 : 1;
-      ctx.fillStyle = focused ? palette.t1 : palette.t2;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "top";
-      ctx.fillText(label, chosen.x + tw / 2 + 5, chosen.y + 1);
-      ctx.restore();
-    }
-  }
-
-  function draw(now: number) {
-    if (!canvasEl || !wrapEl) return;
-    const curTheme = document.documentElement.getAttribute("data-theme") || appState.theme;
-    if (curTheme !== lastPaletteTheme) readPalette();
-    const rect = wrapEl.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    viewW = Math.max(1, rect.width);
-    viewH = Math.max(1, rect.height);
-    const pw = Math.round(viewW * dpr);
-    const ph = Math.round(viewH * dpr);
-    if (canvasEl.width !== pw || canvasEl.height !== ph) {
-      canvasEl.width = pw;
-      canvasEl.height = ph;
-    }
-    const ctx = canvasEl.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, viewW, viewH);
-
-    drawBackdrop(ctx, now);
-
-    const focusedId = hoverId ?? selectedId;
-    const focusTarget = focusedId ? 1 : 0;
-    focusStrength += (focusTarget - focusStrength) * 0.18;
-
-    // 边
-    for (const e of edges) {
-      const active = filter === "all" || activeSet.edges.has(e.id);
-      const focused = !!focusedId && (e.source === focusedId || e.target === focusedId);
-      drawEdge(ctx, e, active, focused, now);
-    }
-
-    // 同步缩放倍率与一阶邻域索引
-    if (Math.abs(camScale - cam.scale) > 0.004) camScale = cam.scale;
-    const neighborSet = new Set<string>();
-    if (focusedId) {
-      neighborSet.add(focusedId);
-      for (const e of edges) {
-        if (e.source === focusedId) neighborSet.add(e.target);
-        else if (e.target === focusedId) neighborSet.add(e.source);
-      }
-    }
-
-    // 风险传导逐跳脉冲（0ms → 180ms → 360ms；reduced-motion 降级静态高对比）
-    if (filter === "taint") {
-      const reduced = prefersReducedMotion();
-      const elapsed = Math.max(0, now - taintCascadeAt);
-      const cycle = 2200;
-      for (const node of nodes) {
-        const depth = activeSet.depth.get(node.id);
-        if (depth === undefined) continue;
-        const p = toScreen(node.x, node.y);
-        const rBase = nodeScreenRadius(node);
-        const hopDelay = depth * 180;
-        if (reduced) {
-          ctx.save();
-          ctx.strokeStyle = palette.err;
-          ctx.lineWidth = depth === 0 ? 2 : 1.3;
-          ctx.globalAlpha = depth === 0 ? 0.9 : 0.55;
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, rBase + 7 + depth * 2, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        } else if (!paused && elapsed >= hopDelay) {
-          const localMs = (elapsed - hopDelay) % cycle;
-          const prog = localMs / 960;
-          if (prog <= 1) {
-            const rr = rBase + 4 + prog * 44;
-            ctx.save();
-            ctx.globalAlpha = (1 - prog) * (depth === 0 ? 0.68 : 0.48);
-            ctx.strokeStyle = palette.err;
-            ctx.lineWidth = depth === 0 ? 1.8 : 1.2;
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, rr, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.restore();
-          }
-        }
-      }
-      ctx.globalAlpha = 1;
-    }
-
-    // 节点
-    for (const node of nodes) {
-      const active = activeSet.nodes.has(node.id);
-      if (!active) ctx.globalAlpha = 0.14;
-      else if (focusedId && !neighborSet.has(node.id)) ctx.globalAlpha = 0.24;
-      const p = toScreen(node.x, node.y);
-      const r = nodeScreenRadius(node);
-      const col = riskColor(node.risk);
-      const focused = node.id === hoverId || node.id === selectedId;
-
-      if (focused) {
-        ctx.save();
-        ctx.globalAlpha = 0.55;
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r + 8, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.globalAlpha = 0.16;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r + 13, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      if (node.pinned) {
-        ctx.save();
-        ctx.strokeStyle = palette.gold;
-        ctx.globalAlpha = 0.8;
-        ctx.strokeRect(p.x - r - 3, p.y - r - 3, (r + 3) * 2, (r + 3) * 2);
-        ctx.restore();
-      }
-
-      if ((degree.get(node.id) ?? 0) >= 5 && !focused) {
-        ctx.save();
-        ctx.strokeStyle = col;
-        ctx.globalAlpha = 0.2;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r + 4, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      drawNodeShape(ctx, node, p.x, p.y, r, col);
-      drawStatusMark(ctx, node, p.x, p.y, r, col);
-      ctx.globalAlpha = 1;
-    }
-
-    drawLabels(ctx);
-
-    // 微距态（zoom > 1.35）单节点屏幕空间微卡定位与视口防溢出翻转
-    if (cam.scale > 1.35 && microTargetNode) {
-      const sp = toScreen(microTargetNode.x, microTargetNode.y);
-      const cardW = 224;
-      const cardH = 82;
-      const gap = nodeScreenRadius(microTargetNode) + 14;
-      const flipLeft = sp.x + gap + cardW > viewW - 12;
-      const rawLeft = flipLeft ? sp.x - gap - cardW : sp.x + gap;
-      const left = Math.round(Math.max(10, Math.min(viewW - cardW - 10, rawLeft)));
-      const top = Math.round(Math.max(10, Math.min(viewH - cardH - 10, sp.y - cardH / 2)));
-      if (!microPos || microPos.id !== microTargetNode.id || Math.abs(microPos.left - left) >= 1 || Math.abs(microPos.top - top) >= 1 || microPos.flipped !== flipLeft) {
-        microPos = { id: microTargetNode.id, left, top, flipped: flipLeft };
-      }
-    } else if (microPos !== null) {
-      microPos = null;
-    }
-
-    // 换绑拖拽线
-    if (rewireFrom) {
-      const a = toScreen(rewireFrom.x, rewireFrom.y);
-      ctx.save();
-      ctx.strokeStyle = rewireTo ? palette.gold : palette.t3;
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(rewirePointer.x, rewirePointer.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      if (rewireTo) {
-        const target = nodes.find((n) => n.id === rewireTo);
-        if (target) {
-          const b = toScreen(target.x, target.y);
-          ctx.strokeStyle = palette.gold;
-          ctx.beginPath();
-          ctx.arc(b.x, b.y, nodeScreenRadius(target) + 6, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-      }
-      ctx.restore();
-    }
-  }
-
-  // ---- RAF ----
-  function loop(now: number) {
-    const dt = lastFrame ? Math.min(50, now - lastFrame) : 16.7;
-    lastFrame = now;
-    frameAvg = frameAvg * 0.92 + dt * 0.08;
-    if (now - lastFpsAt > 500) {
-      fps = Math.round(1000 / Math.max(1, frameAvg));
-      lastFpsAt = now;
-    }
-
-    advanceCamera(now);
-    advanceMorph(now);
-    stepPhysics();
-    // 命中索引仅在活跃物理 tick 重建（指针移动路径零重建，60fps 上限）
-    if (layout === "force" && !paused && !morph && (alpha > 0.13 || dragNode)) hitIndex.rebuild(nodes);
-    draw(now);
-    rafId = requestAnimationFrame(loop);
-  }
-
-  // ---- 指针 ----
-  function localPointer(e: PointerEvent | WheelEvent | MouseEvent): { x: number; y: number } {
-    if (!wrapEl) return { x: 0, y: 0 };
-    const rect = wrapEl.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  }
-
-  function nodeAt(sx: number, sy: number): GraphNode | null {
-    const w = toWorld(sx, sy);
-    const id = hitIndex.hit(w.x, w.y, 13 / cam.scale + 3);
-    return id ? nodes.find((n) => n.id === id) ?? null : null;
-  }
-
-  function onPointerDown(e: PointerEvent) {
-    if (!canvasEl) return;
-    const p = localPointer(e);
-    pointer = { ...pointer, x: p.x, y: p.y, downX: p.x, downY: p.y, lastX: p.x, lastY: p.y, moved: false };
-    canvasEl.setPointerCapture(e.pointerId);
-    inertia = { x: 0, y: 0 };
-    camAnim = null;
-    const hit = nodeAt(p.x, p.y);
-
-    if (hit) {
-      if (e.altKey) {
-        hit.pinned = !hit.pinned;
-        showToast(hit.pinned ? t("gr_pinned") : t("gr_unpinned"));
-        return;
-      }
-      if (e.shiftKey) {
-        const pending = pendingRebindEdge;
-        if (!pending || !pendingRebindEnd) {
-          selectedId = hit.id;
-          inspectorOpen = true;
-          showToast(appState.lang === "zh"
-            ? "拖拽改绑需先选定：请在关系明细中选择关联边与要改绑的一端"
-            : "Pick an edge and endpoint in the inspector first");
-          return;
-        }
-        const pendingEndNodeId = pendingRebindEnd === "from" ? pending.source : pending.target;
-        if (pendingEndNodeId !== hit.id) {
-          showToast(appState.lang === "zh"
-            ? "待改绑端点不属于该节点，请在关系明细中重新选择"
-            : "Pending endpoint does not belong to this node");
-          return;
-        }
-        rewireFrom = hit;
-        rewireTo = null;
-        rewirePointer = p;
-        return;
-      }
-      dragNode = hit;
-      dragPrev = { x: hit.x, y: hit.y };
-      hit.vx = 0;
-      hit.vy = 0;
-      alpha = Math.max(alpha, 0.45);
-    } else {
-      panning = true;
-    }
-  }
-
-  function onPointerMove(e: PointerEvent) {
-    const p = localPointer(e);
-    pointer.x = p.x;
-    pointer.y = p.y;
-    if (Math.abs(p.x - pointer.downX) + Math.abs(p.y - pointer.downY) > 3) pointer.moved = true;
-
-    if (dragNode) {
-      const w = toWorld(p.x, p.y);
-      dragPrev = { x: dragNode.x, y: dragNode.y };
-      dragNode.x = w.x;
-      dragNode.y = w.y;
-      alpha = Math.max(alpha, 0.35);
-      hoverNodeId = dragNode.id;
-      return;
-    }
-
-    if (rewireFrom) {
-      rewirePointer = p;
-      const target = nodeAt(p.x, p.y);
-      rewireTo = target && target.id !== rewireFrom.id ? target.id : null;
-      return;
-    }
-
-    if (panning) {
-      const dx = p.x - pointer.lastX;
-      const dy = p.y - pointer.lastY;
-      cam.x -= dx / cam.scale;
-      cam.y -= dy / cam.scale;
-      inertia = { x: -dx / cam.scale * 0.55, y: -dy / cam.scale * 0.55 };
-      pointer.lastX = p.x;
-      pointer.lastY = p.y;
-      return;
-    }
-
-    const hit = nodeAt(p.x, p.y);
-    hoverNodeId = hit?.id ?? null;
-    hoverId = hoverNodeId;
-    if (hit) hoverScreen = { x: p.x, y: p.y };
-    pointer.lastX = p.x;
-    pointer.lastY = p.y;
-  }
-
-  async function onPointerUp(e: PointerEvent) {
-    if (canvasEl?.hasPointerCapture(e.pointerId)) canvasEl.releasePointerCapture(e.pointerId);
-
-    if (rewireFrom) {
-      const from = rewireFrom;
-      const to = rewireTo;
-      rewireFrom = null;
-      rewireTo = null;
-      const pending = pendingRebindEdge;
-      const end = pendingRebindEnd;
-      if (!to || !pending || !end) {
-        if (to) {
-          showToast(appState.lang === "zh"
-            ? "未选具体边与端点，改绑已取消"
-            : "No edge/endpoint selected, rebind cancelled");
-        }
-        return;
-      }
-      const anchorId = end === "from" ? pending.target : pending.source;
-      const keeperId = end === "from" ? pending.source : pending.target;
-      if (keeperId !== from.id) {
-        showToast(appState.lang === "zh"
-          ? "拖拽起点与待改绑端点不匹配，已取消"
-          : "Drag origin does not match the pending endpoint");
-        return;
-      }
-      if (to === anchorId) {
-        showToast(t("gr_rewire_exists"));
-        return;
-      }
-      const exists = edges.some(
-        (x) => x.id !== pending.id &&
-          ((x.source === anchorId && x.target === to) || (x.source === to && x.target === anchorId)),
+    if (filterMode === "risk") return !n.risk;
+    if (filterMode === "conflict") {
+      return !topology.edges.some(
+        (e) => e.kind === "conflict_cross" && (e.source === n.id || e.target === n.id),
       );
-      if (exists) {
-        showToast(t("gr_rewire_exists"));
-      } else {
-        try {
-          // 仅提交被选中的那一端，另一端保持原值（绝不盲改未选端点）
-          await rebindEdge(
-            end === "from"
-              ? { edge_id: pending.id, new_from_entity_id: to }
-              : { edge_id: pending.id, new_to_entity_id: to },
-          );
-          clearPendingRebind();
-          await loadProjection();
-          const targetLabel = nodes.find((n) => n.id === to)?.label ?? to;
-          appState.consoleDraft = appState.lang === "zh"
-            ? `为 ${from.label} 与 ${targetLabel} 建立隐性关联复核`
-            : `Review implicit link between ${from.label} and ${targetLabel}`;
-          appState.consoleDraftSeq++;
-          showToast(t("gr_rewire_done"));
-        } catch {
-          showToast(appState.lang === "zh" ? "改绑失败" : "Rebind failed");
-        }
-      }
-      return;
-    }
-
-    if (dragNode) {
-      const node = dragNode;
-      dragNode = null;
-      node.vx = (node.x - dragPrev.x) * 0.4;
-      node.vy = (node.y - dragPrev.y) * 0.4;
-      hitIndex.rebuild(nodes);
-      if (!pointer.moved) {
-        selectedId = node.id;
-        inspectorOpen = true;
-      }
-      return;
-    }
-
-    if (panning) {
-      panning = false;
-      if (!pointer.moved) {
-        selectedId = null;
-        inspectorOpen = false;
-      }
-      return;
-    }
-  }
-
-  function onDoubleClick(e: MouseEvent) {
-    const p = localPointer(e);
-    const hit = nodeAt(p.x, p.y);
-    if (hit) {
-      if (hit.vaultId) {
-        openTarget({ view: "vault", entityId: hit.vaultId });
-        showToast(t("gr_open_vault"));
-      } else {
-        selectedId = hit.id;
-        inspectorOpen = true;
-        showToast(t("gr_no_vault"));
-      }
-    } else {
-      fitView();
-    }
-  }
-
-  function onWheel(e: WheelEvent) {
-    e.preventDefault();
-    const p = localPointer(e);
-    zoomBy(Math.exp(-e.deltaY * 0.0013), p.x, p.y);
-  }
-
-  async function copyField(node: GraphNode, text: string) {
-    if (appState.mask && node.sensitive) {
-      showToast(t("mask_blocked"));
-      return;
-    }
-    await privateCopy({ text, target_entity_id: node.id, target_field: "detail", action: "private_copy", context: "graph" }, t("copied"));
-    claimClipboardLease(`graph:${node.id}`, 30_000);
-  }
-
-  function copyFromHotspot(sx: number, sy: number): boolean {
-    for (const spot of copyHotspots) {
-      if (sx >= spot.x && sx <= spot.x + spot.w && sy >= spot.y && sy <= spot.y + spot.h) {
-        const node = nodes.find((n) => n.id === spot.id);
-        if (node) copyField(node, node.detail);
-        return true;
-      }
     }
     return false;
   }
 
-  function handleCanvasClick(e: MouseEvent) {
-    if (pointer.moved) return;
-    const p = localPointer(e);
-    if (copyFromHotspot(p.x, p.y)) return;
-    const hit = nodeAt(p.x, p.y);
-    if (hit) {
-      selectedId = hit.id;
-      inspectorOpen = true;
+  function isEdgeDimmed(e: TopoEdge): boolean {
+    if (!isEdgeVisible(e)) return true;
+    if (focusNeighbors) {
+      return !(focusNeighbors.hop2.has(e.source) && focusNeighbors.hop2.has(e.target));
     }
+    return false;
   }
 
-  function sendAdvice() {
-    const label = selectedNode?.label ?? t("gr_all");
-    appState.consoleDraft = `${t("gr_advice_draft_a")}「${label}」${t("gr_advice_draft_b")}`;
-    appState.consoleDraftSeq++;
-    appState.consoleOpen = true;
-    appState.consoleTab = "cmd";
-    inspectorOpen = false;
-    showToast(t("gr_adv_sent"));
-  }
+  // 防穿卡平顶拱绕路由（Flat-Crown Smart Arch Routing）：
+  // 1) 同向标准化左右端点，避免反向边穿卡；
+  // 2) 跨列长边在左右列间走廊内完成升降，跨越中列全宽时保持水平平顶于外廓包络之外，数学保证 0 穿卡碰撞。
+  function buildCurvePath(e: TopoEdge): string {
+    const s = nodeMap.get(e.source);
+    const t = nodeMap.get(e.target);
+    if (!s || !t) return "";
 
-  // ---- 冲突源直达 ----
-  function isConflictNode(node: GraphNode): boolean {
-    return node.risk === "conflict" || node.detail.includes("冲突") || /conflict/i.test(node.detail);
-  }
-
-  /** 从选中节点的连线中定位冲突源（无源节点则提示）。 */
-  function focusConflictSource() {
-    const node = selectedNode;
-    if (!node) return;
-    const conflictEdge =
-      selectedEdges.find((e) => e.kind === "conflict") ??
-      selectedEdges.find((e) => e.kind !== "ok") ??
-      null;
-    const peerId = conflictEdge
-      ? (conflictEdge.source === node.id ? conflictEdge.target : conflictEdge.source)
-      : null;
-    const peer = peerId ? nodes.find((n) => n.id === peerId) ?? null : null;
-    if (!peer) {
-      showToast(appState.lang === "zh" ? "该冲突节点暂无可聚焦的源节点" : "No focusable source node");
-      return;
+    // 同列节点（如密码复用隐联）：沿右侧安全通道微拱连接
+    if (Math.abs(s.x - t.x) < 20) {
+      const rx = s.x + 102;
+      const bowX = rx + 26;
+      return `M ${rx} ${s.y} C ${bowX} ${s.y}, ${bowX} ${t.y}, ${rx} ${t.y}`;
     }
-    selectedId = peer.id;
-    inspectorOpen = true;
-    centerOnNode(peer);
+
+    const [left, right] = s.x < t.x ? [s, t] : [t, s];
+    const sx = left.x + 102;
+    const sy = left.y;
+    const tx = right.x - 102;
+    const ty = right.y;
+    const dx = tx - sx;
+
+    const minX = left.x + 120;
+    const maxX = right.x - 120;
+    const middleNodes = topology.nodes.filter(
+      (n) => n.id !== e.source && n.id !== e.target && n.x > minX && n.x < maxX,
+    );
+
+    if (middleNodes.length > 0) {
+      const topMost = Math.min(...middleNodes.map((n) => n.y - 34));
+      const botMost = Math.max(...middleNodes.map((n) => n.y + 34));
+      const colLeft = Math.min(...middleNodes.map((n) => n.x)) - 114;
+      const colRight = Math.max(...middleNodes.map((n) => n.x)) + 114;
+      const avgY = (sy + ty) / 2;
+      const midCenter = (topMost + botMost) / 2;
+      const edgeIdx = topology.edges.indexOf(e);
+      const laneOffset = (edgeIdx % 3) * 7;
+      const safeY =
+        avgY <= midCenter
+          ? Math.max(10, topMost - 18 - laneOffset)
+          : Math.min(550, botMost + 18 + laneOffset);
+      const enterX = Math.max(sx + 18, colLeft);
+      const exitX = Math.min(tx - 18, colRight);
+      return `M ${sx} ${sy} C ${sx + 24} ${sy}, ${enterX - 18} ${safeY}, ${enterX} ${safeY} L ${exitX} ${safeY} C ${exitX + 18} ${safeY}, ${tx - 24} ${ty}, ${tx} ${ty}`;
+    }
+
+    const c1x = sx + dx * 0.45;
+    const c2x = tx - dx * 0.45;
+    return `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ty}, ${tx} ${ty}`;
   }
 
-  function onCanvasKey(e: KeyboardEvent) {
-    if (e.key === "+" || e.key === "=") { zoomBy(1.2); e.preventDefault(); }
-    else if (e.key === "-") { zoomBy(1 / 1.2); e.preventDefault(); }
-    else if (e.key === "f" || e.key === "F") { fitView(); e.preventDefault(); }
-    else if (e.key === " ") { paused = !paused; e.preventDefault(); }
-    else if (e.key === "Escape") { inspectorOpen = false; selectedId = null; clearPendingRebind(); }
+  function handleCanvasPointerDown(ev: PointerEvent) {
+    const target = ev.target as HTMLElement;
+    if (target.closest(".vg-node") || target.closest(".vg-controls") || target.closest(".vg-focus-bar")) return;
+    draggingCanvas = true;
+    dragOrigin = { x: ev.clientX, y: ev.clientY, startPanX: panX, startPanY: panY };
   }
 
-  // ---- 生命周期 ----
-  let unregisterEsc: (() => void) | null = null;
-  onMount(() => {
-    readPalette();
-    // 统一 Esc 栈：Inspector 打开时优先关闭并清空选中
-    unregisterEsc = registerEscHandler("graph_inspector", () => {
-      if (inspectorOpen) {
-        inspectorOpen = false;
-        selectedId = null;
-        clearPendingRebind();
-        return true;
+  function handleCanvasPointerMove(ev: PointerEvent) {
+    if (!draggingCanvas) return;
+    panX = dragOrigin.startPanX + (ev.clientX - dragOrigin.x);
+    panY = dragOrigin.startPanY + (ev.clientY - dragOrigin.y);
+  }
+
+  function handleCanvasPointerUp(ev: PointerEvent) {
+    if (draggingCanvas) {
+      const moved = Math.hypot(ev.clientX - dragOrigin.x, ev.clientY - dragOrigin.y);
+      draggingCanvas = false;
+      if (moved < 4) {
+        focusedNodeId = null;
       }
-      return false;
-    });
-    void loadProjection().finally(() => {
-      computeAccelerations();
-      hitIndex.rebuild(nodes);
-      focusFromHandoff();
-    });
-    requestAnimationFrame(() => { fitView(false); lastFrame = 0; rafId = requestAnimationFrame(loop); });
-
-    resizeObserver = new ResizeObserver(() => {
-      if (wrapEl) { viewW = wrapEl.clientWidth; viewH = wrapEl.clientHeight; }
-    });
-    if (wrapEl) resizeObserver.observe(wrapEl);
-
-    if (canvasEl) canvasEl.addEventListener("wheel", onWheel, { passive: false });
-
-    themeObserver = new MutationObserver(() => { readPalette(); });
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-
-    return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      if (resizeObserver) resizeObserver.disconnect();
-      if (themeObserver) themeObserver.disconnect();
-      if (canvasEl) canvasEl.removeEventListener("wheel", onWheel);
-    };
-  });
-
-  onDestroy(() => {
-    if (unregisterEsc) {
-      unregisterEsc();
-      unregisterEsc = null;
     }
-    if (rafId !== null) cancelAnimationFrame(rafId);
-  });
+  }
+
+  function handleWheel(ev: WheelEvent) {
+    ev.preventDefault();
+    const delta = ev.deltaY > 0 ? -0.08 : 0.08;
+    zoom = Math.min(1.45, Math.max(0.68, Number((zoom + delta).toFixed(2))));
+  }
+
+  function resetView() {
+    panX = 0;
+    panY = 0;
+    zoom = 1;
+    focusedNodeId = null;
+  }
 </script>
 
-<!-- 次级工具栏 40px -->
-<div class="sub-bar">
-  <div class="g-bar-left">
+<section class="vg-root" class:embedded data-view-graph="true">
+  <header class="vg-toolbar">
     <VernierTabs
-      items={filterTabItems}
-      activeKey={filter}
-      size="compact"
-      ariaLabel={t("gr_filter_label")}
-      onSelect={(k) => selectFilter(k as GraphFilter)}
+      items={filterItems}
+      activeKey={filterMode}
+      onSelect={(id: string) => { filterMode = id as FilterMode; }}
     />
 
-    <div class="seg" role="tablist" aria-label={t("gr_layout_label")}>
-      {#each ([
-        ["force", t("gr_force")],
-        ["layered", t("gr_layer")],
-        ["wells", t("gr_wells")],
-      ] as Array<[LayoutMode, string]>) as [k, label] (k)}
-        <button class="seg-b" class:on={layout === k}
-          role="tab" aria-selected={layout === k}
-          onclick={() => { if (layout !== k) applyLayout(k); }}>
-          {label}
+    <div class="vg-legend" aria-label={zh ? "边线语义图例" : "Edge legend"}>
+      <span class="vg-leg-item"><i class="vg-leg-line sso"></i>{zh ? "SSO 父子依赖" : "SSO Dependency"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line bind"></i>{zh ? "正常归属 / 扣款" : "Normal Binding"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line risk"></i>{zh ? "风险 / 冲突传导" : "Risk / Conflict"}</span>
+    </div>
+
+    <div class="vg-search">
+      <VaultIcon name="search" size={12} />
+      <input
+        type="text"
+        bind:value={searchQuery}
+        placeholder={zh ? "聚光灯定位节点..." : "Spotlight node..."}
+        aria-label={zh ? "定位节点" : "Spotlight node"}
+      />
+    </div>
+  </header>
+
+  <!-- 可平移缩放拓扑画布 -->
+  <div
+    class="vg-stage"
+    class:grabbing={draggingCanvas}
+    role="application"
+    aria-label={zh ? "资产关联拓扑画布" : "Asset relationship canvas"}
+    onpointerdown={handleCanvasPointerDown}
+    onpointermove={handleCanvasPointerMove}
+    onpointerup={handleCanvasPointerUp}
+    onpointerleave={() => { draggingCanvas = false; }}
+    onwheel={handleWheel}
+  >
+    <div
+      class="vg-world"
+      style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
+    >
+      <svg class="vg-edges-svg" viewBox="0 0 1120 560" width="1120" height="560" aria-hidden="true">
+        <defs>
+          <marker id="vg-arrow-sso" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 1 1 L 9 5 L 1 9 z" fill="#60A5FA" />
+          </marker>
+        </defs>
+
+        {#each topology.edges as e (e.id)}
+          {@const dimmed = isEdgeDimmed(e)}
+          {@const isFocusedEdge = Boolean(focusNeighbors && !dimmed)}
+          <path
+            d={buildCurvePath(e)}
+            class="vg-edge"
+            class:sso={e.kind === "sso_parent"}
+            class:normal={!e.riskEdge && e.kind !== "sso_parent"}
+            class:risk={Boolean(e.riskEdge)}
+            class:focused={isFocusedEdge}
+            class:dimmed={dimmed}
+            data-edge-kind={e.kind}
+            data-edge-risk={e.riskEdge ? "true" : "false"}
+            marker-end={e.kind === "sso_parent" ? "url(#vg-arrow-sso)" : undefined}
+          />
+        {/each}
+      </svg>
+
+      {#each topology.nodes as n (n.id)}
+        {@const dimmed = isNodeDimmed(n)}
+        {@const isFocus = focusedNodeId === n.id}
+        <button
+          type="button"
+          class="vg-node"
+          class:is-profile={n.kind === "profile"}
+          class:is-card={n.kind === "card"}
+          class:is-account={n.kind === "account"}
+          class:is-risk={Boolean(n.risk)}
+          class:is-focus={isFocus}
+          class:dimmed={dimmed}
+          data-node-id={n.id}
+          data-node-kind={n.kind}
+          data-node-dimmed={dimmed ? "true" : "false"}
+          style:left={`${n.x}px`}
+          style:top={`${n.y}px`}
+          onclick={() => { focusedNodeId = focusedNodeId === n.id ? null : n.id; }}
+        >
+          {#if n.badge}
+            <span class="vg-card-badge f-mono" data-card-spend={n.id}>{n.badge}</span>
+          {/if}
+
+          <div class="vg-node-ic">
+            {#if n.kind === "account"}
+              <BrandLogo platformId={n.platformId} domain={n.domain} name={n.label} size="sm" />
+            {:else if n.kind === "card"}
+              <VaultIcon name="card" size={14} />
+            {:else}
+              <VaultIcon name="identity" size={14} />
+            {/if}
+          </div>
+
+          <div class="vg-node-txt">
+            <span class="vg-node-title">{n.label}</span>
+            <span class="vg-node-sub f-mono">{n.sub}</span>
+          </div>
         </button>
       {/each}
     </div>
-  </div>
 
-  <div class="g-search-wrap">
-    <VaultIcon name="search" size={12} />
-    <input
-      class="g-search-in"
-      type="search"
-      bind:value={searchQuery}
-      placeholder={appState.lang === "zh" ? "快速关联检索：账号 / 邮箱 / 尾号 / IP…" : "Quick relation search: account / email / tail / IP…"}
-      aria-label={appState.lang === "zh" ? "快速关联检索" : "Quick relation search"}
-      onkeydown={(e) => {
-        if (e.key === "Enter" && searchSpotlight && searchSpotlight.list.length > 0) {
-          focusSearchNode(searchSpotlight.list[0].node);
-        } else if (e.key === "Escape") {
-          searchQuery = "";
-        }
-      }}
-    />
-    {#if searchQuery}
-      <button class="g-search-clr" onclick={() => { searchQuery = ""; }} aria-label={appState.lang === "zh" ? "清空检索" : "Clear"}>
-        <VaultIcon name="close" size={11} />
-      </button>
-    {/if}
-  </div>
-  <button class="cp" onclick={() => { void loadProjection(); }}>
-    <VaultIcon name="refresh" size={12} /> {appState.lang === "zh" ? "刷新" : "Refresh"}
-  </button>
-  {#if graphEmpty}
-    <span class="f-mono" style="font-size:12px;color:var(--t-4);">{appState.lang === "zh" ? "暂无图谱数据" : "No graph data"}</span>
-  {/if}
-  {#if graphError}
-    <span class="f-mono" style="font-size:12px;color:var(--err);">{graphError}</span>
-  {/if}
-  <button class="cp gold" onclick={sendAdvice}>
-    {t("gr_adv")}
-  </button>
-</div>
-
-<!-- 图谱主体 -->
-<div class="g-body">
-  <div class="canvas-wrap" bind:this={wrapEl} aria-label={t("gr_canvas_label")}>
-    <canvas
-      bind:this={canvasEl}
-      tabindex="0"
-      aria-label={t("gr_canvas_label")}
-      onpointerdown={onPointerDown}
-      onpointermove={onPointerMove}
-      onpointerup={onPointerUp}
-      onpointercancel={onPointerUp}
-      ondblclick={onDoubleClick}
-      onclick={handleCanvasClick}
-      onkeydown={onCanvasKey}
-    ></canvas>
-
-    {#if searchSpotlight}
-      <aside class="g-rel-drawer" aria-label={appState.lang === "zh" ? "关联检索明细" : "Relation search results"}>
-        <header class="g-rel-head">
-          <strong>{appState.lang === "zh" ? "快速关联聚光" : "Relation Spotlight"}</strong>
-          <span class="f-mono g-rel-cnt">{searchSpotlight.list.length}</span>
-          <button class="ico-btn" onclick={() => { searchQuery = ""; }} aria-label={appState.lang === "zh" ? "关闭" : "Close"}>
-            <VaultIcon name="close" size={12} />
-          </button>
-        </header>
-        <div class="g-rel-body">
-          {#each searchSpotlight.list as item (item.node.id)}
-            <div class="g-rel-row">
-              <span class="tag {item.hop === 0 ? 'tag-g' : item.hop === 1 ? 'tag-ok' : ''}">
-                {item.hop === 0 ? (appState.lang === "zh" ? "命中" : "Hit") : `${item.hop}H`}
-              </span>
-              <button class="g-rel-name" onclick={() => focusSearchNode(item.node)} title={item.node.label}>
-                {appState.mask ? "••••••" : item.node.label}
-              </button>
-              {#if item.node.vaultId}
-                <button
-                  class="cp"
-                  onclick={() => openTarget({ view: "vault", entityId: item.node.vaultId })}
-                  title={appState.lang === "zh" ? "直达资产库" : "Open in Vault"}
-                ><VaultIcon name="external_link" size={11} /></button>
-              {/if}
-            </div>
-          {:else}
-            <div class="g-rel-empty">{appState.lang === "zh" ? "未找到匹配的节点或关联" : "No matching nodes"}</div>
-          {/each}
-        </div>
-      </aside>
-    {/if}
-
-    <!-- 右上工具 -->
-    <div class="g-tools" aria-label={t("gr_view_tools")}>
-      <button class="g-tool" onclick={() => zoomBy(1.2)} title={t("gr_zoom_in")} aria-label={t("gr_zoom_in")}>+</button>
-      <button class="g-tool" onclick={() => zoomBy(1 / 1.2)} title={t("gr_zoom_out")} aria-label={t("gr_zoom_out")}>-</button>
-      <button class="g-tool" onclick={() => fitView()} title={t("gr_fit")} aria-label={t("gr_fit")}>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" stroke="currentColor" stroke-width="1.5"/>
-        </svg>
-      </button>
-      <button class="g-tool" class:on={paused} onclick={() => { paused = !paused; }} title={paused ? t("gr_resume") : t("gr_pause")} aria-label={paused ? t("gr_resume") : t("gr_pause")}>
-        {#if paused}
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5l11 7-11 7V5Z" stroke="currentColor" stroke-width="1.5"/></svg>
-        {:else}
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="1.6"/></svg>
+    <!-- 焦点摘要胶囊 -->
+    {#if focusedNode && focusedStats}
+      <div class="vg-focus-bar" data-graph-focus-bar="true">
+        <span class="vg-fb-name">{focusedNode.label}</span>
+        <span class="vg-fb-sep">·</span>
+        <span class="vg-fb-meta f-mono">
+          {zh ? `${focusedStats.linkCount} 条直连` : `${focusedStats.linkCount} links`}
+        </span>
+        {#if focusedNode.badge}
+          <span class="vg-fb-sep">·</span>
+          <span class="vg-fb-gold f-mono">{focusedNode.badge}</span>
         {/if}
-      </button>
-    </div>
-
-    <!-- 图例 -->
-    <div class="g-legend" aria-label={t("gr_legend")}>
-      <div class="lg-title f-mono">{t("gr_legend")}</div>
-      <div class="lg-row"><span class="lg-shape ok"></span>{t("gr_status_ok")}</div>
-      <div class="lg-row"><span class="lg-shape taint"></span>{t("gr_status_taint")}</div>
-      <div class="lg-row"><span class="lg-shape shadow"></span>{t("gr_status_shadow")}</div>
-      <div class="lg-row"><span class="lg-shape conflict"></span>{t("gr_status_conflict")}</div>
-    </div>
-
-    <!-- R5.3b 极简键帽微标开关（替代常驻长句教学，零阅读负担） -->
-    <div class="g-help-wrap">
-      <button
-        type="button"
-        class="g-help-btn f-mono"
-        class:on={helpOpen}
-        aria-expanded={helpOpen}
-        aria-label={appState.lang === "zh" ? "画布操作键位" : "Canvas shortcuts"}
-        title={appState.lang === "zh" ? "画布操作键位" : "Canvas shortcuts"}
-        onclick={() => { helpOpen = !helpOpen; }}
-      >?</button>
-      {#if helpOpen}
-        <div class="g-help-pop f-mono" role="tooltip">
-          <div><kbd>滚轮</kbd> {appState.lang === "zh" ? "缩放" : "Zoom"}</div>
-          <div><kbd>拖拽</kbd> {appState.lang === "zh" ? "平移" : "Pan"}</div>
-          <div><kbd>Alt+点</kbd> {appState.lang === "zh" ? "锁定位置" : "Pin"}</div>
-          <div><kbd>Shift+拖</kbd> {appState.lang === "zh" ? "改绑边" : "Rebind"}</div>
-          <div><kbd>双击</kbd> {appState.lang === "zh" ? "直达档案" : "Open"}</div>
-        </div>
-      {/if}
-    </div>
-
-    <!-- 遥测 -->
-    <div class="g-telemetry f-mono" aria-label="graph telemetry">
-      <span>{t("gr_nodes")} <b>{activeSet.nodes.size}</b>/{nodes.length}</span>
-      <span>{t("gr_edges")} <b>{activeSet.edges.size}</b>/{edges.length}</span>
-      <span>{t("gr_scale")} <b>{zoomPct}%</b></span>
-      <span class:live={!paused}>{paused ? t("gr_physics_paused") : t("gr_physics_live")}</span>
-    </div>
-
-
-    <!-- 悬停卡（微距态由屏幕空间微卡接管，避免双卡重叠） -->
-    {#if hoverNode && !(zoomTier === "micro" && microTargetNode?.id === hoverNode.id)}
-      <div class="g-tooltip" style={`left:${hoverScreen.x + 14}px;top:${hoverScreen.y + 14}px;`}>
-        <div class="tt-name">{maskLabel(hoverNode)}</div>
-        <div class="tt-meta f-mono">
-          {kindLabel(hoverNode.kind)} · {riskLabel(hoverNode.risk)} · {hoverNode.group}
-        </div>
-        <div class="tt-detail">{hoverNode.detail}</div>
-      </div>
-    {/if}
-
-    <!-- R5.3 微距态（zoom > 1.35）单节点屏幕空间可复制微卡（1:1 渲染，严禁随画布 scale 放大发虚） -->
-    {#if zoomTier === "micro" && microTargetNode && microPos && !(inspectorOpen && selectedNode?.id === microTargetNode.id)}
-      {@const microCopied = isLeaseActive(`graph:${microTargetNode.id}`)}
-      <div
-        class="g-micro-overlay"
-        class:is-flipped={microPos.flipped}
-        role="dialog"
-        aria-label={maskLabel(microTargetNode)}
-        style={`transform: translate3d(${microPos.left}px, ${microPos.top}px, 0);`}
-      >
-        <div class="gm-top">
-          <span class="gm-mono f-mono">{monogramOf(microTargetNode)}</span>
-          <span class={`gm-dot ${microTargetNode.risk}`} aria-hidden="true"></span>
-          <span class="gm-name">{maskLabel(microTargetNode)}</span>
-        </div>
-        <div class="gm-meta f-mono">{kindLabel(microTargetNode.kind)} · {microTargetNode.group} · {truncate(microTargetNode.detail, 22)}</div>
-        <div class="gm-acts">
-          <button
-            type="button"
-            class="cp cp-lease"
-            class:is-copied={microCopied}
-            onclick={() => void copyField(microTargetNode, microTargetNode.detail)}
-            title={appState.lang === "zh" ? "隐私复制（30s 自动清空）" : "Private copy (30s)"}
-          >
-            {#if microCopied}
-              <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
-              {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
-            {:else}
-              <VaultIcon name="copy" size={11} />
-              <span>{appState.lang === "zh" ? "隐私复制" : "Copy"}</span>
-            {/if}
+        {#if focusedStats.ssoChildren > 0}
+          <span class="vg-fb-sep">·</span>
+          <span class="vg-fb-sso f-mono">
+            {zh ? `影响 ${focusedStats.ssoChildren} 个 SSO 子账号` : `${focusedStats.ssoChildren} SSO child`}
+          </span>
+        {/if}
+        {#if focusedNode.kind === "account" && onJumpAccount}
+          <button type="button" class="vg-fb-btn" onclick={() => onJumpAccount?.(focusedNode.id)}>
+            {zh ? "查看详情" : "Inspect"}
           </button>
-          {#if microTargetNode.vaultId}
-            <button
-              type="button"
-              class="cp gm-open"
-              onclick={() => openTarget({ view: "vault", entityId: microTargetNode.vaultId ?? microTargetNode.id })}
-              title={appState.lang === "zh" ? "直达资产详情" : "Open asset"}
-              aria-label={appState.lang === "zh" ? "直达资产详情" : "Open asset"}
-            >
-              <VaultIcon name="external_link" size={11} />
-            </button>
-          {/if}
-        </div>
-      </div>
-    {/if}
-  </div>
-
-  <!-- InspectorDrawer -->
-  <aside class="inspector" class:open={inspectorOpen} aria-label={t("gr_inspector")}>
-    {#if selectedNode}
-      <div class="insp-head">
-        <div class="insp-title-wrap">
-          <span class="insp-title">{maskLabel(selectedNode)}</span>
-          <span class="insp-sub f-mono">{kindLabel(selectedNode.kind)} · {selectedNode.group}</span>
-        </div>
-        <button class="lnk btn-xs" onclick={() => { inspectorOpen = false; selectedId = null; }} aria-label={t("collapse")}>
-          {t("collapse")}
+        {/if}
+        <button type="button" class="vg-fb-close" onclick={() => { focusedNodeId = null; }}>
+          {zh ? "复原" : "Reset"}
         </button>
       </div>
-
-      <div class="insp-body">
-        {#if riskInfo}
-          <div class="f-mono insp-risk-note">{riskInfo}</div>
-        {/if}
-        <div class="insp-risk" class:bad={selectedNode.risk !== "ok"}>
-          <span class={`lg-shape ${selectedNode.risk}`}></span>
-          <strong>{riskLabel(selectedNode.risk)}</strong>
-          <span class="f-mono insp-risk-note">{selectedNode.detail}</span>
-        </div>
-
-        <div class="insp-grid">
-          <div class="ig-cell"><span>{t("gr_group")}</span><b>{selectedNode.group}</b></div>
-          <div class="ig-cell"><span>{t("gr_layer")}</span><b>0{selectedNode.layer + 1} · {t(`gr_layer_${selectedNode.layer}`)}</b></div>
-          <div class="ig-cell"><span>{t("gr_degree")}</span><b class="f-mono">{degree.get(selectedNode.id) ?? 0}</b></div>
-          <div class="ig-cell"><span>{t("gr_risk")}</span><b>{riskLabel(selectedNode.risk)}</b></div>
-        </div>
-
-        <div class="insp-actions">
-          <button class="btn btn-xs cp-lease" class:is-copied={isLeaseActive(`graph:${selectedNode.id}`)} onclick={() => void copyField(selectedNode, selectedNode.detail)}>
-            {#if isLeaseActive(`graph:${selectedNode.id}`)}
-              <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
-            {:else}
-              {t("gr_copy_field")}
-            {/if}
-          </button>
-          <button class="btn btn-xs btn-gold" onclick={sendAdvice}>{t("gr_adv")}</button>
-          {#if selectedNode.vaultId}
-            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })} title={t("gr_open_asset")} aria-label={t("gr_open_asset")}>
-              <VaultIcon name="external_link" size={11} />
-            </button>
-          {/if}
-        </div>
-
-        {#if isConflictNode(selectedNode)}
-          <div class="insp-conflict">
-            <button class="btn btn-xs" onclick={() => openTarget({ view: "vault", entityId: selectedNode.vaultId ?? selectedNode.id })}>
-              {appState.lang === "zh" ? "在资产库打开" : "Open in Vault"}
-            </button>
-            <button class="btn btn-xs btn-gold" onclick={focusConflictSource}>
-              {appState.lang === "zh" ? "聚焦源节点" : "Focus source"}
-            </button>
-          </div>
-        {/if}
-
-        <div class="insp-section f-mono">{t("gr_linked_edges")} · {selectedEdges.length}</div>
-        {#each selectedEdges as e (e.id + ":" + e.relation)}
-          {@const peerId = e.source === selectedNode.id ? e.target : e.source}
-          {@const peer = nodes.find((n) => n.id === peerId)}
-          {@const pendingFrom = pendingRebindEdgeId === e.id && pendingRebindEnd === "from"}
-          {@const pendingTo = pendingRebindEdgeId === e.id && pendingRebindEnd === "to"}
-          <div class="insp-row" class:pending={pendingFrom || pendingTo}>
-            <button class="ir-pick" onclick={() => { if (peer) { selectedId = peer.id; inspectorOpen = true; } }}>
-              <span class={`lg-shape ${e.kind === "ok" ? "ok" : e.kind}`}></span>
-              <span class="ir-name">{peer ? maskLabel(peer) : peerId}</span>
-              <span class="ir-rel">{relationLabel(e.relation)}</span>
-            </button>
-            <div class="ir-rebind">
-              <button
-                class="ir-btn"
-                class:on={pendingFrom}
-                aria-pressed={pendingFrom}
-                onclick={() => setPendingRebind(e.id, "from")}
-              >{appState.lang === "zh" ? "改绑起点" : "Rebind source"}</button>
-              <button
-                class="ir-btn"
-                class:on={pendingTo}
-                aria-pressed={pendingTo}
-                onclick={() => setPendingRebind(e.id, "to")}
-              >{appState.lang === "zh" ? "改绑终点" : "Rebind target"}</button>
-            </div>
-          </div>
-        {/each}
-        {#if pendingRebindEdge}
-          <div class="insp-rebind-hint">
-            <span class="irh-main f-mono">
-              {appState.lang === "zh"
-                ? `待改绑 · ${pendingRebindEnd === "from" ? "起点" : "终点"} · ${relationLabel(pendingRebindEdge.relation)}`
-                : `Pending rebind · ${pendingRebindEnd === "from" ? "source" : "target"} · ${relationLabel(pendingRebindEdge.relation)}`}
-            </span>
-            <span class="irh-sub">
-              {appState.lang === "zh"
-                ? `Shift+从「${pendingRebindEndNodeLabel}」拖到新节点完成改绑`
-                : `Shift+drag from "${pendingRebindEndNodeLabel}" onto the new endpoint to rebind`}
-            </span>
-            <button class="ir-btn" onclick={clearPendingRebind}>{appState.lang === "zh" ? "取消" : "Cancel"}</button>
-          </div>
-        {/if}
-
-
-      </div>
     {/if}
-  </aside>
-</div>
 
-<!-- 屏幕阅读器：Canvas 的文本等价物 -->
-<ul class="sr-only" aria-label={t("gr_canvas_label")}>
-  {#each nodes as n (n.id)}
-    <li>{maskLabel(n)} · {kindLabel(n.kind)} · {riskLabel(n.risk)} · {n.group}</li>
-  {/each}
-</ul>
+    <!-- 紧凑缩放复位控制条 -->
+    <div class="vg-controls" aria-label={zh ? "画布缩放控制" : "Zoom controls"}>
+      <button type="button" onclick={() => { zoom = Math.min(1.45, Number((zoom + 0.12).toFixed(2))); }} aria-label="Zoom in">+</button>
+      <span class="f-mono">{Math.round(zoom * 100)}%</span>
+      <button type="button" onclick={() => { zoom = Math.max(0.68, Number((zoom - 0.12).toFixed(2))); }} aria-label="Zoom out">−</button>
+      <button type="button" class="vg-reset" onclick={resetView}>{zh ? "复位" : "Fit"}</button>
+    </div>
+  </div>
+</section>
 
 <style>
-  .g-bar-left { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
-  .g-bar-left .seg { flex-shrink: 0; }
-
-  /* 次级栏 40px 定高内零溢出零换行：1280×800 与 1600×1000 均单行收纳 */
-  .sub-bar { overflow: hidden; gap: 8px; padding: 0 12px; }
-  .sub-bar .cp { flex-shrink: 0; white-space: nowrap; }
-  .sub-bar .f-mono { flex-shrink: 0; }
-.g-body {
-    flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative;
-  }
-  .canvas-wrap {
-    flex: 1; position: relative; overflow: hidden;
-    background: var(--bg-0); cursor: grab;
-  }
-  .canvas-wrap:active { cursor: grabbing; }
-  canvas { display: block; width: 100%; height: 100%; outline: none; }
-  canvas:focus-visible { outline: 1px solid var(--gold); outline-offset: -1px; }
-
-  /* ---- 滤镜说明 ---- */
-  .g-filter-note {
-    position: absolute; left: 16px; top: 12px;
-    display: flex; flex-direction: column; gap: 2px;
-    pointer-events: none; max-width: 360px;
-    padding: 6px 9px; background: var(--bg-0);
-    border: 1px solid var(--l-1); border-left: 2px solid var(--gold);
-    opacity: 0.94;
-  }
-
-  /* ---- 右上工具 ---- */
-  .g-tools {
-    position: absolute; right: 14px; top: 12px;
-    display: flex; flex-direction: column; gap: 4px;
-  }
-  .g-tool {
-    width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
-    background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
-    color: var(--t-3); cursor: pointer; font-family: var(--font-mono); font-size: 14px;
-    transition: color 0.13s, border-color 0.13s, background 0.13s;
-  }
-  .g-tool:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
-  .g-tool.on { color: var(--gold); border-color: var(--l-g); }
-
-  /* ---- 图例 ---- */
-  .g-legend {
-    position: absolute; left: 16px; bottom: 14px;
-    padding: 8px 10px; background: var(--bg-1); border: 1px solid var(--l-1); border-radius: 2px;
-    display: flex; flex-direction: column; gap: 4px; pointer-events: none;
-  }
-  .lg-title { font-size: 12px; line-height: 1.45; letter-spacing: 0.16em; color: var(--t-4); margin-bottom: 2px; }
-  .lg-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--t-3); }
-
-  .lg-shape { width: 8px; height: 8px; display: inline-block; flex-shrink: 0; border: 1px solid var(--ok); }
-  .lg-shape.ok { border-radius: 50%; transform: none; }
-  .lg-shape.taint { border-color: var(--err); background: var(--err); clip-path: polygon(50% 0, 100% 100%, 0 100%); border: none; }
-  .lg-shape.shadow { border-color: var(--warn); transform: rotate(45deg); }
-  .lg-shape.conflict { border-color: var(--err); background: var(--err); clip-path: polygon(50% 0, 100% 100%, 0 100%); border: none; }
-  .lg-shape { border-radius: 1px; }
-
-  /* ---- 遥测 ---- */
-  .g-telemetry {
-    position: absolute; right: 14px; bottom: 14px;
-    display: flex; align-items: center; gap: 12px;
-    padding: 5px 9px; background: var(--bg-1); border: 1px solid var(--l-1);
-    font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; color: var(--t-4); pointer-events: none;
-  }
-  .g-telemetry b { color: var(--t-2); font-weight: 400; }
-  .g-telemetry .live::before {
-    content: ""; display: inline-block; width: 5px; height: 5px; border-radius: 50%;
-    background: var(--ok); margin-right: 4px; vertical-align: 1px;
-  }
-
-  .g-help-wrap {
-    position: absolute; left: 112px; bottom: 14px; z-index: 6;
-    display: flex; align-items: flex-end; gap: 6px;
-  }
-  .g-help-btn {
-    width: 24px; height: 24px;
-    display: inline-flex; align-items: center; justify-content: center;
-    background: var(--bg-1); border: 1px solid var(--l-1);
-    color: var(--t-3); font-size: 11.5px; cursor: pointer;
-    transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
-  }
-  .g-help-btn:hover, .g-help-btn.on {
-    border-color: var(--l-g); color: var(--gold); background: var(--act);
-  }
-  .g-help-pop {
-    display: flex; flex-direction: column; gap: 3px;
-    padding: 7px 9px; background: var(--bg-2);
-    border: 1px solid var(--l-g); font-size: 11px; color: var(--t-2);
-    white-space: nowrap;
-  }
-  .g-help-pop kbd {
-    display: inline-block; min-width: 46px; padding: 0 4px; margin-right: 4px;
-    border: 1px solid var(--l-1); background: var(--bg-in); color: var(--gold);
-    font-family: var(--font-mono); font-size: 10.5px; text-align: center;
-  }
-
-  /* ---- 悬停卡 ---- */
-  .g-tooltip {
-    position: absolute; z-index: 6; pointer-events: none;
-    max-width: 270px; padding: 7px 9px;
-    background: var(--bg-2); border: 1px solid var(--l-g); border-left: 2px solid var(--gold);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.35);
-    animation: tt-in 0.2s ease both;
-  }
-  @keyframes tt-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
-  .tt-name { font-size: 12px; font-weight: 600; color: var(--t-1); }
-  .tt-meta { font-size: 12px; line-height: 1.45; color: var(--gold); margin-top: 2px; letter-spacing: 0.03em; }
-  .tt-detail { font-size: 12px; color: var(--t-3); margin-top: 3px; line-height: 1.4; }
-
-  /* ---- Inspector ---- */
-  .inspector {
-    width: 0; overflow: hidden; flex-shrink: 0;
-    background: var(--bg-1); border-left: 0 solid var(--l-1);
-    transition: width 0.18s ease;
-    display: flex; flex-direction: column;
-  }
-  .inspector.open { width: 318px; border-left-width: 1px; }
-  .insp-head {
-    height: var(--h-subbar); flex-shrink: 0;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--l-1);
-    background: var(--bg-0);
-  }
-  .insp-title-wrap { min-width: 0; display: flex; flex-direction: column; }
-  .insp-title { font-size: 12px; font-weight: 600; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .insp-sub { font-size: 12px; line-height: 1.45; color: var(--t-4); letter-spacing: 0.04em; }
-
-  .insp-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; }
-
-  .insp-risk {
-    display: flex; align-items: center; gap: 7px;
-    padding: 7px 8px; border: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 12px; color: var(--t-2);
-  }
-  .insp-risk.bad { border-left: 2px solid var(--err); }
-  .insp-risk strong { font-size: 12px; }
-  .insp-risk-note { margin-left: auto; font-size: 12px; line-height: 1.45; color: var(--t-4); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-  .insp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--l-1); margin-top: 10px; }
-  .ig-cell { background: var(--bg-1); padding: 7px 8px; display: flex; flex-direction: column; gap: 2px; }
-  .ig-cell span { font-size: 12px; line-height: 1.45; color: var(--t-4); }
-  .ig-cell b { font-size: 12px; font-weight: 500; color: var(--t-2); }
-
-  .insp-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
-  .insp-conflict { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
-
-  .insp-section {
-    margin-top: 13px; padding-bottom: 4px;
-    font-size: 12px; line-height: 1.45; letter-spacing: 0.13em; color: var(--gold);
-    border-bottom: 1px solid var(--l-1);
-  }
-
-  .insp-row {
-    width: 100%; display: flex; align-items: center; gap: 6px;
-    padding: 4px 0; border-bottom: 1px solid var(--l-1);
-    background: transparent;
-  }
-  .insp-row:hover { background: var(--hov); }
-  .insp-row.pending { box-shadow: inset 2px 0 0 var(--gold); }
-  .ir-pick {
-    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px;
-    padding: 2px 0; border: none; background: transparent; color: inherit;
-    cursor: pointer; text-align: left; font: inherit;
-  }
-  .ir-name { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ir-rel { margin-left: auto; font-size: 12px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
-  .ir-rebind { flex: 0 0 auto; display: flex; gap: 4px; }
-  .ir-btn {
-    padding: 1px 6px; font-size: 12px; line-height: 1.45; white-space: nowrap;
-    border: 1px solid var(--l-1); background: transparent; color: var(--t-4);
-    cursor: pointer; font-variant-numeric: tabular-nums;
-  }
-  .ir-btn:hover { color: var(--t-1); border-color: var(--gold); }
-  .ir-btn.on { color: var(--gold); border-color: var(--gold); background: var(--hov); }
-
-  .insp-rebind-hint {
-    margin-top: 8px; padding: 6px 8px; border-left: 2px solid var(--gold);
-    background: var(--bg-0); display: flex; flex-direction: column; gap: 3px;
-  }
-  .irh-main { font-size: 12px; color: var(--gold); letter-spacing: 0.04em; }
-  .irh-sub { font-size: 12px; color: var(--t-3); line-height: 1.45; }
-  .insp-rebind-hint .ir-btn { align-self: flex-start; margin-top: 2px; }
-.sr-only {
-    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-  }
-  .g-search-wrap {
-    display: inline-flex; align-items: center; gap: 6px;
-    height: 26px; padding: 0 8px; min-width: 240px; max-width: 320px; flex-shrink: 0;
-    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-in); color: var(--t-3);
-  }
-  .g-search-wrap:focus-within { border-color: var(--gold); color: var(--gold); }
-  .g-search-in {
-    flex: 1; min-width: 0; border: none !important; background: transparent !important;
-    padding: 0 !important; font-size: 0.84rem; color: var(--t-1); outline: none;
-  }
-  .g-search-clr { border: none; background: transparent; color: var(--t-3); cursor: pointer; display: inline-flex; padding: 0; }
-  .g-search-clr:hover { color: var(--gold); }
-
-  .g-rel-drawer {
-    position: absolute; top: 12px; left: 12px; bottom: 12px; width: 290px; max-width: calc(100% - 24px);
-    z-index: 20; display: flex; flex-direction: column;
-    background: var(--bg-1); border: 1px solid var(--l-g); border-radius: 3px;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
-  }
-  .g-rel-head {
-    display: flex; align-items: center; gap: 8px;
-    padding: 9px 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
-    font-size: 0.88rem; color: var(--t-1);
-  }
-  .g-rel-cnt { margin-right: auto; font-size: 0.8rem; color: var(--gold); }
-  .g-rel-body { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
-  .g-rel-row {
-    display: flex; align-items: center; gap: 6px; padding: 4px 6px;
-    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-2);
-  }
-  .g-rel-name {
-    flex: 1; min-width: 0; text-align: left; border: none; background: transparent;
-    color: var(--t-1); font-size: 0.84rem; cursor: pointer;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .g-rel-name:hover { color: var(--gold); }
-  .g-rel-empty { padding: 18px 10px; text-align: center; font-size: 0.84rem; color: var(--t-4); }
-
-  /* R5.3 微距态单节点屏幕空间可复制微卡（严禁随画布 scale 放大发虚） */
-  .g-micro-overlay {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 224px;
-    padding: 8px 10px;
-    background: var(--bg-1);
-    border: 1px solid var(--gold);
-    border-radius: 2px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    z-index: 16;
+  .vg-root {
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    pointer-events: auto;
-    will-change: transform;
+    height: 100%;
+    min-height: 540px;
+    background: var(--bg);
   }
-  :global(html[data-theme="light"]) .g-micro-overlay {
-    background: var(--bg-2);
-    border: 1.25px solid var(--t-1);
-    box-shadow: 2px 2px 0 var(--t-1);
-  }
-  .gm-top {
+
+  .vg-toolbar {
     display: flex;
     align-items: center;
-    gap: 6px;
-    min-width: 0;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 18px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
-  .gm-mono {
+  :global([data-theme="light"]) .vg-toolbar {
+    border-bottom-color: rgba(26, 25, 23, 0.09);
+  }
+
+  .vg-legend {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .vg-leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .vg-leg-line {
+    width: 18px;
+    height: 0;
+    display: inline-block;
+  }
+  .vg-leg-line.sso { border-top: 2px dashed #60A5FA; }
+  .vg-leg-line.bind { border-top: 1.5px solid #9A9080; }
+  .vg-leg-line.risk { border-top: 2px solid #E05252; }
+
+  .vg-search {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .vg-search input {
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    font-size: 11.5px;
+    width: 148px;
+    outline: none;
+  }
+
+  .vg-stage {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+    cursor: grab;
+    user-select: none;
+    background:
+      radial-gradient(circle at 50% 45%, rgba(201, 162, 75, 0.03) 0%, transparent 65%),
+      var(--bg);
+  }
+  .vg-stage.grabbing { cursor: grabbing; }
+
+  .vg-world {
+    position: relative;
+    width: 1120px;
+    height: 560px;
+    margin: 12px auto 0;
+    transform-origin: center center;
+    transition: transform 90ms ease-out;
+  }
+  .vg-stage.grabbing .vg-world { transition: none; }
+
+  .vg-edges-svg {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .vg-edge {
+    fill: none;
+    stroke-width: 1.4;
+    transition: opacity 220ms ease, stroke 180ms ease, stroke-width 180ms ease;
+  }
+  /* 冷静暖灰/古铜正常归属与扣款边 */
+  .vg-edge.normal {
+    stroke: #7F776A;
+    opacity: 0.48;
+  }
+  :global([data-theme="light"]) .vg-edge.normal {
+    stroke: #8A8070;
+    opacity: 0.55;
+  }
+  .vg-edge.normal.focused {
+    stroke: #C9A24B;
+    stroke-width: 2;
+    opacity: 0.92;
+  }
+
+  /* 冷钢蓝 SSO 父子依赖虚线 */
+  .vg-edge.sso {
+    stroke: #60A5FA;
+    stroke-width: 1.9;
+    stroke-dasharray: 6 4;
+    opacity: 0.92;
+  }
+  :global([data-theme="light"]) .vg-edge.sso {
+    stroke: #2563EB;
+  }
+
+  /* 仅风险/跨档案冲突独占朱砂红 */
+  .vg-edge.risk {
+    stroke: #E05252;
+    stroke-width: 1.85;
+    opacity: 0.88;
+  }
+  .vg-edge.dimmed {
+    opacity: 0.14;
+  }
+
+  .vg-node {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    width: 196px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--surface);
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    text-align: left;
+    cursor: pointer;
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease, border-color 180ms ease;
+  }
+  :global([data-theme="light"]) .vg-node {
+    background: #FBF8F1;
+    border-color: rgba(26, 25, 23, 0.14);
+    box-shadow: 0 2px 8px rgba(26, 25, 23, 0.05);
+  }
+  .vg-node:hover {
+    border-color: var(--gold);
+    transform: translate(-50%, -50%) scale(1.03);
+    z-index: 4;
+  }
+  .vg-node.is-risk {
+    border-color: rgba(224, 82, 82, 0.52);
+  }
+  .vg-node.is-focus {
+    border-color: var(--gold);
+    box-shadow: 0 0 0 2px rgba(201, 162, 75, 0.3);
+    transform: translate(-50%, -50%) scale(1.06);
+    z-index: 6;
+  }
+  .vg-node.dimmed {
+    opacity: 0.18;
+  }
+
+  .vg-card-badge {
+    position: absolute;
+    top: -10px;
+    right: 8px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--gold);
+    color: #161410;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  .vg-node-ic {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.04);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 18px;
-    font-size: 10px;
-    font-weight: 700;
+    flex-shrink: 0;
     color: var(--gold);
-    border: 1px solid var(--l-2);
-    background: var(--bg-0);
-    flex-shrink: 0;
   }
-  .gm-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex-shrink: 0;
+  .vg-node-txt {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
   }
-  .gm-dot.taint, .gm-dot.conflict { background: var(--err); }
-  .gm-dot.shadow { background: var(--warn); }
-  .gm-name {
+  .vg-node-title {
     font-size: 12px;
     font-weight: 600;
-    color: var(--t-1);
+    color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .gm-meta {
-    font-size: 10.5px;
-    color: var(--t-3);
+  .vg-node-sub {
+    font-size: 10px;
+    color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .gm-acts {
-    display: flex;
+
+  .vg-focus-bar {
+    position: absolute;
+    left: 18px;
+    bottom: 16px;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    margin-top: 2px;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid rgba(201, 162, 75, 0.35);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+    font-size: 11.5px;
+    z-index: 10;
   }
-  .gm-acts .cp {
+  :global([data-theme="light"]) .vg-focus-bar {
+    background: #FBF8F1;
+    box-shadow: 0 4px 14px rgba(26, 25, 23, 0.12);
+  }
+  .vg-fb-name { font-weight: 600; color: var(--ink); }
+  .vg-fb-sep { color: var(--muted); opacity: 0.5; }
+  .vg-fb-meta { color: var(--ink-2); }
+  .vg-fb-gold { color: var(--gold); font-weight: 600; }
+  .vg-fb-sso { color: #60A5FA; }
+  .vg-fb-btn, .vg-fb-close {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--ink);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .vg-fb-btn {
+    border-color: rgba(201, 162, 75, 0.4);
+    color: var(--gold);
+  }
+
+  .vg-controls {
+    position: absolute;
+    right: 18px;
+    bottom: 16px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 8px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
     font-size: 11px;
+    color: var(--ink-2);
+    z-index: 10;
   }
-  .gm-acts .gm-open { padding: 0 7px; }
-  .cp-lease {
-    position: relative;
-    overflow: hidden;
-    font-variant-numeric: tabular-nums;
+  .vg-controls button {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
   }
-  .cp-lease.is-copied {
-    border-color: var(--ok);
-    color: var(--ok);
+  .vg-controls button:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--gold);
   }
-  .lease-tick {
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
+  .vg-controls .vg-reset {
+    font-size: 11px;
+    color: var(--gold);
   }
-  .ov-copy-bar {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 2px;
-    background: var(--ok);
-    transform-origin: left center;
-    animation: av-lease-drain 30s linear forwards;
-  }
-  @keyframes av-lease-drain {
-    from { transform: scaleX(1); }
-    to { transform: scaleX(0); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .ov-copy-bar { animation: none; }
-  }
-
 </style>

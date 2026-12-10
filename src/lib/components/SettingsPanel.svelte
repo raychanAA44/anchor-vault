@@ -3,7 +3,7 @@
 -->
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { appState, setTheme, showToast } from "../stores/appState.svelte";
+  import { appState, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
 import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
@@ -117,13 +117,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
   function lockVault() {
     clearRotationInputs();
     clearPhase3ASecrets();
-    if (hasTauriRuntime()) {
-      void lockVaultIpc().catch(() => {});
-    }
-    resetVaultStore();
-    appState.locked = true;
     closeDrawer(false);
-    showToast(t("lock_locked_toast"));
+    void requestVaultLock();
   }
 
   // ── 3B-FE-UX-ROUTE-A · 顶部 4 等高分段 Tab（0px 抖动 / 1px 发丝线） ──
@@ -1435,7 +1430,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         </div>
         <div class="st-row">
           <span class="st-label">{t("settings_lock")}</span>
-          <button class="btn btn-xs btn-gold" onclick={() => { close(); appState.locked = true; }}>{appState.lang === "zh" ? "立即锁定金库" : "Lock Vault Now"}</button>
+          <button class="btn btn-xs btn-gold" onclick={lockVault} data-settings-lock-btn="true">{appState.lang === "zh" ? "立即锁定金库" : "Lock Vault Now"}</button>
         </div>
         <div class="st-row">
           <span class="st-label">{t("settings_replay_boot")}</span>
@@ -1479,6 +1474,49 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <span class="st-label">{appState.lang === "zh" ? "系统挂起自动锁定" : "Lock on suspend"}</span>
           <button class="st-toggle" class:on={prefs?.lock_on_suspend === true} onclick={() => void toggleSuspendLock()} disabled={isPreview || savingPrefs} aria-pressed={prefs?.lock_on_suspend === true}>
             {prefs?.lock_on_suspend ? "ON" : "OFF"}
+          </button>
+        </div>
+        <div class="st-sub-title f-mono">{appState.lang === "zh" ? "窗口生命周期安全" : "Window Lifecycle Security"}</div>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "关闭按钮行为" : "Close button action"}</span>
+          <button
+            type="button"
+            class="st-toggle"
+            class:on={appState.closeAction === "lock_quit"}
+            data-pref-close-action={appState.closeAction}
+            onclick={() => {
+              appState.closeAction = appState.closeAction === "tray" ? "lock_quit" : "tray";
+            }}
+          >
+            {appState.closeAction === "tray"
+              ? (appState.lang === "zh" ? "退至托盘" : "Minimize to Tray")
+              : (appState.lang === "zh" ? "锁定并退出" : "Lock & Quit")}
+          </button>
+        </div>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "切后台防窥幕布" : "Background privacy shield"}</span>
+          <button
+            type="button"
+            class="st-toggle"
+            class:on={appState.backgroundBlurShield}
+            aria-pressed={appState.backgroundBlurShield}
+            data-pref-blur-shield={appState.backgroundBlurShield ? "on" : "off"}
+            onclick={() => { appState.backgroundBlurShield = !appState.backgroundBlurShield; }}
+          >
+            {appState.backgroundBlurShield ? "ON" : "OFF"}
+          </button>
+        </div>
+        <div class="st-row">
+          <span class="st-label">{appState.lang === "zh" ? "最小化自动锁定" : "Lock on minimize"}</span>
+          <button
+            type="button"
+            class="st-toggle"
+            class:on={appState.lockOnMinimize}
+            aria-pressed={appState.lockOnMinimize}
+            data-pref-lock-minimize={appState.lockOnMinimize ? "on" : "off"}
+            onclick={() => { appState.lockOnMinimize = !appState.lockOnMinimize; }}
+          >
+            {appState.lockOnMinimize ? "ON" : "OFF"}
           </button>
         </div>
         {#if isPreview}

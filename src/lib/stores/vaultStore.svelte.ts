@@ -10,6 +10,11 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { normalizeEntityType } from "../i18n";
+import { mapLegacyCategoryToDomain } from "../registry/categoryTaxonomy";
+import { getPlatformSpec, resolvePlatformByDomainOrName } from "../registry/platformRegistry";
+import { runSecurityAudit } from "../vault/securityAudit";
+import { buildBillingLedger } from "../vault/billingLedger";
+import { clearClipboardLease } from "./clipboardLease.svelte";
 import type {
   AddressFingerprintRequest,
   AddressFingerprintResponse,
@@ -28,7 +33,23 @@ import type {
   EdgeQuery,
   EntityDetail,
   EntityQuery,
+  AccountDomainBridge,
+  AccountLifecycleStatus,
+  BillingLedgerReport,
+  CurrencyCode,
+  ServiceDomain,
+  ServiceSubcategory,
   EntitySummary,
+  EssentialCredential,
+  ProfileMeta,
+  PhoneLineType,
+  RegisterFieldKey,
+  RegistrationTemplate,
+  QuickAddAccountInput,
+  QuickAddAccountRecord,
+  QuickSetupPayload,
+  SecurityAuditReport,
+  SubscriptionBilling,
   FieldHistoryEntry,
   FieldHistoryQuery,
   GraphProjectionResponse,
@@ -1381,6 +1402,44 @@ class VaultStoreState {
       return res;
     });
   }
+
+  // === R6.1 v6.0 Foundation State & CRUD ===
+  profiles: ProfileMeta[] = $state(createSeedProfiles());
+  activeProfileId: string = $state("prof_main");
+  essentials: EssentialCredential[] = $state(createSeedEssentials());
+  subscriptions: SubscriptionBilling[] = $state(createSeedSubscriptions());
+  registrationTemplates: RegistrationTemplate[] = $state(createSeedRegistrationTemplates());
+  quickAccounts: QuickAddAccountRecord[] = $state(createSeedQuickAccounts());
+  vaultSubView: "directory" | "ledger" | "graph" = $state("directory");
+  quickFieldHistory: QuickFieldHistoryRecord[] = $state(createSeedQuickFieldHistory());
+  recoveryNotes: Record<string, string> = $state(createSeedRecoveryNotes());
+  paymentPins: Record<string, string> = $state({});
+  syncedMailIds: string[] = $state([]);
+  seedPhones: {
+    id: string;
+    profile_id: string;
+    label: string;
+    number_masked: string;
+    carrier: string;
+    phone_line_type: PhoneLineType;
+  }[] = $state([
+    {
+      id: "phone_sim_main",
+      profile_id: "prof_main",
+      label: "主实体 SIM · +86 138••••8000",
+      number_masked: "+86 138••••8000",
+      carrier: "China Mobile",
+      phone_line_type: "physical_sim",
+    },
+    {
+      id: "phone_voip_gv",
+      profile_id: "prof_biz",
+      label: "Google Voice · +1 415••••6021",
+      number_masked: "+1 415••••6021",
+      carrier: "Google Voice",
+      phone_line_type: "voip",
+    },
+  ]);
 }
 
 export const vaultStore = new VaultStoreState();
@@ -1531,8 +1590,9 @@ export async function listMailMessages(
 export async function listMailChannels(): Promise<MailChannelView[]> {
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
-    vaultStore.mailChannels = [];
-    return [];
+    const seeds = createPreviewMailChannels();
+    vaultStore.mailChannels = seeds;
+    return seeds;
   }
   return withLoading(async () => {
     const epoch = sessionEpoch;
@@ -1602,9 +1662,20 @@ export async function importEml(request: ImportEmlRequest): Promise<ImportEmlRes
 export async function searchMailMessages(query: MailSearchQuery): Promise<Page<MailMessageListItem>> {
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
-    vaultStore.mailMessages = [];
-    vaultStore.mailTotal = 0;
-    return emptyPage<MailMessageListItem>();
+    const all = createPreviewMailMessages();
+    const filtered = all.filter((item) => {
+      if (query.mailbox_entity_id && item.message.mailbox_entity_id !== query.mailbox_entity_id) return false;
+      if (query.event_class && item.message.event_class !== query.event_class) return false;
+      if (query.search_text && query.search_text.trim()) {
+        const kw = query.search_text.trim().toLowerCase();
+        const hay = `${item.message.subject} ${item.message.from?.address ?? ""} ${item.message.from?.name ?? ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+    vaultStore.mailMessages = filtered;
+    vaultStore.mailTotal = filtered.length;
+    return { items: filtered, total: filtered.length, next_cursor: undefined };
   }
   return withLoading(async () => {
     const epoch = sessionEpoch;
@@ -1619,8 +1690,9 @@ export async function searchMailMessages(query: MailSearchQuery): Promise<Page<M
 export async function getMailSanitizedBody(message_id: string): Promise<MailSanitizedBodyResponse | null> {
   if (!hasTauriRuntime()) {
     notePreviewEmpty();
-    vaultStore.mailSelectedBody = null;
-    return null;
+    const body = getPreviewMailBody(message_id);
+    vaultStore.mailSelectedBody = body;
+    return body;
   }
   return withLoading(async () => {
     const epoch = sessionEpoch;
@@ -2695,6 +2767,16 @@ function doResetStore(): void {
   vaultStore.syncConfig = null;
   vaultStore.syncPeers = [];
   vaultStore.syncConflictEntityIds = [];
+  // R6.6 彻底擦除全部 v6.0 内存资产数组与剪贴板租约
+  clearClipboardLease();
+  vaultStore.profiles = [];
+  vaultStore.essentials = [];
+  vaultStore.subscriptions = [];
+  vaultStore.registrationTemplates = [];
+  vaultStore.quickAccounts = [];
+  vaultStore.quickFieldHistory = [];
+  vaultStore.recoveryNotes = {};
+  vaultStore.syncedMailIds = [];
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
@@ -2705,10 +2787,29 @@ function doResetStore(): void {
   appState.importWizardOpen = false;
   appState.paletteOpen = false;
   appState.keymapOpen = false;
+  appState.quickAddContext = { open: false };
+  appState.securityAuditOpen = false;
+  appState.consoleOpen = false;
+  appState.toastVisible = false;
+  appState.privacyCurtainActive = false;
   appState.focusVaultId = null;
   appState.consoleDraft = "";
   syncPending(0);
   setSecurityStatus(null);
+}
+
+/** R6.6 纯浏览器预览态重新解锁后重播种子数据，保证锁屏-解锁闭环可反复演示 */
+export function restorePreviewSeedsIfNeeded(): void {
+  if (hasTauriRuntime()) return;
+  if (vaultStore.profiles.length === 0) vaultStore.profiles = createSeedProfiles();
+  if (vaultStore.essentials.length === 0) vaultStore.essentials = createSeedEssentials();
+  if (vaultStore.subscriptions.length === 0) vaultStore.subscriptions = createSeedSubscriptions();
+  if (vaultStore.registrationTemplates.length === 0) vaultStore.registrationTemplates = createSeedRegistrationTemplates();
+  if (vaultStore.quickAccounts.length === 0) vaultStore.quickAccounts = createSeedQuickAccounts();
+  if (vaultStore.quickFieldHistory.length === 0) vaultStore.quickFieldHistory = createSeedQuickFieldHistory();
+  if (Object.keys(vaultStore.recoveryNotes).length === 0) vaultStore.recoveryNotes = createSeedRecoveryNotes();
+  if (vaultStore.mailChannels.length === 0) vaultStore.mailChannels = createPreviewMailChannels();
+  if (vaultStore.mailMessages.length === 0) vaultStore.mailMessages = createPreviewMailMessages();
 }
 
 export function reset(): void {
@@ -3050,4 +3151,1765 @@ function looksLikePrefillPrompt(prompt: string): boolean {
   if (!text) return false;
   if (/(注册|注入|平台|新建)/.test(text)) return true;
   return /\b(prefill|register|platform|oracle|cloud|aws|azure|gcp)\b/i.test(text);
+}
+
+
+// === R6.1 v6.0 Seed Factories, CRUD & Legacy Account Bridge ===
+
+function isoDaysFromNow(days: number): string {
+  const d = new Date(Date.now() + days * 86_400_000);
+  return d.toISOString();
+}
+
+function createSeedProfiles(): ProfileMeta[] {
+  return [
+    {
+      id: "prof_main",
+      name: "主档案",
+      is_default: true,
+      default_currency: "CNY",
+      accent_color: "#D4B476",
+      ext_fields: { region: "CN" },
+    },
+    {
+      id: "prof_biz",
+      name: "独立业务档案",
+      is_default: false,
+      default_currency: "USD",
+      accent_color: "#226260",
+      ext_fields: { region: "US" },
+    },
+  ];
+}
+
+function createSeedEssentials(): EssentialCredential[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: "ess_wifi_home",
+      profile_id: "prof_main",
+      kind: "wifi",
+      label: "家庭 5G Wi-Fi",
+      ssid: "Anchor-Home-5G",
+      wifi_security: "WPA",
+      secret_value: "Cedar#Harbor2026",
+      pinned_home: true,
+      updated_at: now,
+    },
+    {
+      id: "ess_mac_login",
+      profile_id: "prof_main",
+      kind: "device",
+      label: "MacBook Pro 开机密码",
+      secret_value: "Vault@Studio88",
+      pinned_home: true,
+      updated_at: now,
+    },
+    {
+      id: "ess_nas_admin",
+      profile_id: "prof_biz",
+      kind: "router",
+      label: "Synology NAS 管理员",
+      secret_value: "Nas!Core9410",
+      pinned_home: false,
+      updated_at: now,
+      ext_fields: { lan_ip: "192.168.10.20" },
+    },
+    {
+      id: "ess_door_pin",
+      profile_id: "prof_main",
+      kind: "pin",
+      label: "工作室门禁 PIN",
+      secret_value: "482916",
+      pinned_home: false,
+      updated_at: now,
+    },
+  ];
+}
+
+function createSeedSubscriptions(): SubscriptionBilling[] {
+  return [
+    {
+      id: "sub_openai_plus",
+      account_id: "acc_openai",
+      payment_method_id: "card_1",
+      platform_id: "openai",
+      service_domain: "workspace",
+      service_subcategory: "ai",
+      label: "OpenAI Plus",
+      cycle: "monthly",
+      amount_minor: 2000,
+      currency: "USD",
+      next_renewal_at: isoDaysFromNow(6),
+      auto_renew: true,
+      status: "active",
+    },
+    {
+      id: "sub_claude_pro",
+      account_id: "acc_claude",
+      payment_method_id: "card_1",
+      platform_id: "claude",
+      service_domain: "workspace",
+      service_subcategory: "ai",
+      label: "Claude Pro",
+      cycle: "monthly",
+      amount_minor: 2000,
+      currency: "USD",
+      next_renewal_at: isoDaysFromNow(14),
+      auto_renew: true,
+      status: "active",
+    },
+    {
+      id: "sub_cursor_pro",
+      account_id: "acc_cursor",
+      payment_method_id: "card_1",
+      platform_id: "cursor",
+      service_domain: "infrastructure",
+      service_subcategory: "code",
+      label: "Cursor Pro",
+      cycle: "yearly",
+      amount_minor: 19200,
+      currency: "USD",
+      next_renewal_at: isoDaysFromNow(21),
+      auto_renew: true,
+      status: "active",
+    },
+    {
+      id: "sub_cf_pro",
+      account_id: "acc_cf",
+      payment_method_id: "card_2",
+      platform_id: "cloudflare",
+      service_domain: "infrastructure",
+      service_subcategory: "network_domain",
+      label: "Cloudflare Pro",
+      cycle: "monthly",
+      amount_minor: 2000,
+      currency: "USD",
+      next_renewal_at: isoDaysFromNow(28),
+      auto_renew: true,
+      status: "active",
+    },
+    {
+      id: "sub_bili_vip",
+      account_id: "acc_bili",
+      payment_method_id: "card_2",
+      platform_id: "bilibili",
+      service_domain: "media",
+      service_subcategory: "video",
+      label: "Bilibili 大会员",
+      cycle: "yearly",
+      amount_minor: 14800,
+      currency: "CNY",
+      next_renewal_at: isoDaysFromNow(19),
+      auto_renew: true,
+      status: "active",
+    },
+    {
+      id: "sub_yt_jp",
+      account_id: "acc_yt_jp",
+      payment_method_id: "card_2",
+      platform_id: "youtube",
+      service_domain: "media",
+      service_subcategory: "video",
+      label: "YouTube Premium JP",
+      cycle: "monthly",
+      amount_minor: 128000,
+      currency: "JPY",
+      next_renewal_at: isoDaysFromNow(9),
+      auto_renew: true,
+      status: "active",
+    },
+  ];
+}
+
+function createSeedRegistrationTemplates(): RegistrationTemplate[] {
+  const now = new Date().toISOString();
+  return [
+    {
+      id: "tpl_cn_life",
+      name: "国内生活标准",
+      profile_id: "prof_main",
+      enabled_fields: ["phone", "password"],
+      preset_bindings: {},
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: "tpl_global_sub",
+      name: "海外订阅标准",
+      profile_id: "prof_biz",
+      enabled_fields: ["email", "password", "card", "billing"],
+      preset_bindings: { card_id: "card_1" },
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      id: "tpl_dev_iso",
+      name: "开发隔离配置",
+      profile_id: "prof_biz",
+      enabled_fields: ["email", "username", "password", "totp", "proxy"],
+      preset_bindings: { proxy_id: "px_1" },
+      created_at: now,
+      updated_at: now,
+    },
+  ];
+}
+
+export function setActiveProfile(profileId: string): void {
+  if (vaultStore.profiles.some((p) => p.id === profileId)) {
+    vaultStore.activeProfileId = profileId;
+  }
+}
+
+export function upsertProfile(profile: ProfileMeta): ProfileMeta {
+  const list = [...vaultStore.profiles];
+  const idx = list.findIndex((p) => p.id === profile.id);
+  const next = profile.is_default
+    ? list.map((p) => ({ ...p, is_default: p.id === profile.id }))
+    : list;
+  if (idx >= 0) next[idx] = { ...profile };
+  else next.push({ ...profile });
+  vaultStore.profiles = next;
+  return profile;
+}
+
+export function deleteProfile(profileId: string): boolean {
+  if (vaultStore.profiles.length <= 1) return false;
+  const next = vaultStore.profiles.filter((p) => p.id !== profileId);
+  if (next.length === vaultStore.profiles.length) return false;
+  if (!next.some((p) => p.is_default) && next[0]) {
+    next[0] = { ...next[0], is_default: true };
+  }
+  vaultStore.profiles = next;
+  if (vaultStore.activeProfileId === profileId && next[0]) {
+    vaultStore.activeProfileId = next[0].id;
+  }
+  return true;
+}
+
+export function upsertEssential(cred: EssentialCredential): EssentialCredential {
+  const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
+  const idx = vaultStore.essentials.findIndex((e) => e.id === stamped.id);
+  if (idx >= 0) {
+    vaultStore.essentials = vaultStore.essentials.map((e, i) => (i === idx ? stamped : e));
+  } else {
+    vaultStore.essentials = [stamped, ...vaultStore.essentials];
+  }
+  return stamped;
+}
+
+export function deleteEssential(id: string): boolean {
+  const before = vaultStore.essentials.length;
+  vaultStore.essentials = vaultStore.essentials.filter((e) => e.id !== id);
+  return vaultStore.essentials.length < before;
+}
+
+export function upsertSubscription(sub: SubscriptionBilling): SubscriptionBilling {
+  const idx = vaultStore.subscriptions.findIndex((s) => s.id === sub.id);
+  if (idx >= 0) {
+    vaultStore.subscriptions = vaultStore.subscriptions.map((s, i) => (i === idx ? { ...sub } : s));
+  } else {
+    vaultStore.subscriptions = [{ ...sub }, ...vaultStore.subscriptions];
+  }
+  return sub;
+}
+
+export function deleteSubscription(id: string): boolean {
+  const before = vaultStore.subscriptions.length;
+  vaultStore.subscriptions = vaultStore.subscriptions.filter((s) => s.id !== id);
+  return vaultStore.subscriptions.length < before;
+}
+
+export function upsertRegistrationTemplate(tpl: RegistrationTemplate): RegistrationTemplate {
+  const now = new Date().toISOString();
+  const stamped: RegistrationTemplate = {
+    ...tpl,
+    created_at: tpl.created_at ?? now,
+    updated_at: now,
+  };
+  const idx = vaultStore.registrationTemplates.findIndex((t) => t.id === stamped.id);
+  if (idx >= 0) {
+    vaultStore.registrationTemplates = vaultStore.registrationTemplates.map((t, i) =>
+      i === idx ? stamped : t,
+    );
+  } else {
+    vaultStore.registrationTemplates = [stamped, ...vaultStore.registrationTemplates];
+  }
+  return stamped;
+}
+
+export function deleteRegistrationTemplate(id: string): boolean {
+  const before = vaultStore.registrationTemplates.length;
+  vaultStore.registrationTemplates = vaultStore.registrationTemplates.filter((t) => t.id !== id);
+  return vaultStore.registrationTemplates.length < before;
+}
+
+/** 既有账号向后兼容桥接：无损补全 platform_id / service_domain / service_subcategory */
+export function resolveAccountDomainBridge(input: {
+  entity_type?: string | null;
+  display_name?: string | null;
+  platform_id?: string | null;
+  domain?: string | null;
+}): AccountDomainBridge {
+  const spec =
+    resolvePlatformByDomainOrName(input.platform_id) ??
+    resolvePlatformByDomainOrName(input.domain) ??
+    resolvePlatformByDomainOrName(input.display_name);
+  if (spec) {
+    return {
+      platform_id: spec.id,
+      service_domain: spec.domain,
+      service_subcategory: spec.subcategory,
+    };
+  }
+  return mapLegacyCategoryToDomain(input.entity_type, input.platform_id ?? input.display_name);
+}
+
+
+// === R6.2 QuickAdd Accounts, SSO Seed & Security Audit Bridge ===
+
+function createSeedQuickAccounts(): QuickAddAccountRecord[] {
+  const now = Date.now();
+  const ago = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+  return [
+    {
+      id: "acc_gh",
+      profile_id: "prof_biz",
+      platform_id: "github",
+      display_name: "GitHub Enterprise",
+      domain: "github.com",
+      service_domain: "infrastructure",
+      service_subcategory: "code",
+      auth_method: "password",
+      login_identifier: "ops@us-core.io",
+      original_login_id: "alex_gh_root",
+      password_value: "K9x#AnchorVault!82",
+      backup_codes: [
+        { code: "GH9A-4K2M", used: true, used_at: "2026-08-12T10:20:00.000Z" },
+        { code: "GH7P-8N3Q", used: true, used_at: "2026-10-04T16:45:00.000Z" },
+        { code: "GH2W-5X9V", used: false },
+        { code: "GH6T-1R4B", used: false },
+        { code: "GH8C-3Z7L", used: false },
+        { code: "GH4D-9F2H", used: false },
+        { code: "GH5J-6M8K", used: false },
+        { code: "GH3S-7V1N", used: false },
+      ],
+      password_hmac: "hmac_gh_unique_1",
+      lifecycle_status: "active",
+      payment_method_id: "card_1",
+      linked_payment_profile_id: "prof_biz",
+      totp_code: "482 910",
+      last_used_at: ago(1),
+      use_count: 42,
+      created_at: ago(720),
+    },
+    {
+      id: "acc_gh_oss",
+      profile_id: "prof_main",
+      platform_id: "github",
+      display_name: "GitHub Personal OSS",
+      domain: "github.com",
+      service_domain: "infrastructure",
+      service_subcategory: "code",
+      auth_method: "passkey",
+      login_identifier: "alex@personal.dev",
+      original_login_id: "alex_oss",
+      password_value: "P4ss#OssKey!99",
+      password_hmac: "hmac_gh_oss_unique",
+      lifecycle_status: "active",
+      last_used_at: ago(5),
+      use_count: 19,
+      created_at: ago(540),
+    },
+    {
+      id: "acc_gh_archived",
+      profile_id: "prof_biz",
+      platform_id: "github",
+      display_name: "GitHub Legacy Archive",
+      domain: "github.com",
+      service_domain: "infrastructure",
+      service_subcategory: "code",
+      auth_method: "password",
+      login_identifier: "legacy@us-core.io",
+      original_login_id: "legacy_root_2023",
+      password_value: "Old#Legacy!77",
+      password_hmac: "hmac_gh_legacy",
+      lifecycle_status: "archived",
+      last_used_at: ago(4800),
+      use_count: 4,
+      created_at: ago(9000),
+    },
+    {
+      id: "acc_openai_api",
+      profile_id: "prof_biz",
+      platform_id: "openai",
+      display_name: "OpenAI API Sandbox",
+      domain: "platform.openai.com",
+      service_domain: "workspace",
+      service_subcategory: "ai",
+      auth_method: "password",
+      login_identifier: "api@us-core.io",
+      password_value: "Sk#OpenAiLab!44",
+      password_hmac: "hmac_oai_api_unique",
+      lifecycle_status: "active",
+      payment_method_id: "card_3",
+      linked_payment_profile_id: "prof_biz",
+      last_used_at: ago(8),
+      use_count: 14,
+      created_at: ago(300),
+    },
+    {
+      id: "acc_openai",
+      profile_id: "prof_biz",
+      platform_id: "openai",
+      display_name: "OpenAI Plus",
+      domain: "openai.com",
+      service_domain: "workspace",
+      service_subcategory: "ai",
+      auth_method: "password",
+      login_identifier: "lab-relay@sandbox-node.dev",
+      password_value: "Oai$Studio2026#9Q",
+      password_hmac: "hmac_shared_demo",
+      lifecycle_status: "active",
+      payment_method_id: "card_1",
+      linked_payment_profile_id: "prof_biz",
+      totp_code: "731 044",
+      last_used_at: ago(2),
+      use_count: 37,
+      created_at: ago(600),
+    },
+    {
+      id: "acc_notion_sso",
+      profile_id: "prof_biz",
+      platform_id: "notion",
+      display_name: "Notion Workspace",
+      domain: "notion.so",
+      service_domain: "workspace",
+      service_subcategory: "docs",
+      auth_method: "sso",
+      auth_provider_account_id: "acc_gh",
+      login_identifier: "ops@us-core.io",
+      lifecycle_status: "active",
+      last_used_at: ago(3),
+      use_count: 29,
+      created_at: ago(500),
+    },
+    {
+      id: "acc_cf",
+      profile_id: "prof_biz",
+      platform_id: "cloudflare",
+      display_name: "Cloudflare Edge",
+      domain: "cloudflare.com",
+      service_domain: "infrastructure",
+      service_subcategory: "network_domain",
+      auth_method: "password",
+      login_identifier: "ops@us-core.io",
+      password_value: "Cf!Edge9410#Zero",
+      password_hmac: "hmac_cf_unique_2",
+      lifecycle_status: "active",
+      payment_method_id: "card_2",
+      linked_payment_profile_id: "prof_biz",
+      totp_code: "190 628",
+      last_used_at: ago(5),
+      use_count: 24,
+      created_at: ago(480),
+    },
+    {
+      id: "acc_stripe",
+      profile_id: "prof_biz",
+      platform_id: "stripe",
+      display_name: "Stripe Billing",
+      domain: "stripe.com",
+      service_domain: "finance",
+      service_subcategory: "billing",
+      auth_method: "password",
+      login_identifier: "billing-alert@acme-infra.io",
+      password_value: "Oai$Studio2026#9Q",
+      password_hmac: "hmac_shared_demo",
+      lifecycle_status: "active",
+      payment_method_id: "card_2",
+      linked_payment_profile_id: "prof_main",
+      totp_code: "854 219",
+      last_used_at: ago(8),
+      use_count: 19,
+      created_at: ago(420),
+    },
+    {
+      id: "acc_wechat",
+      profile_id: "prof_main",
+      platform_id: "wechat",
+      display_name: "微信主号",
+      domain: "wechat.com",
+      service_domain: "social",
+      service_subcategory: "messaging",
+      auth_method: "phone_otp",
+      login_identifier: "+86 13800138000",
+      password_value: "Wx#Home8821!",
+      password_hmac: "hmac_wx_unique_3",
+      lifecycle_status: "active",
+      last_used_at: ago(4),
+      use_count: 34,
+      created_at: ago(900),
+    },
+    {
+      id: "acc_bili",
+      profile_id: "prof_main",
+      platform_id: "bilibili",
+      display_name: "Bilibili 大会员",
+      domain: "bilibili.com",
+      service_domain: "media",
+      service_subcategory: "video",
+      auth_method: "password",
+      login_identifier: "+86 13800138000",
+      password_value: "Bili2026@9",
+      password_hmac: "hmac_bili_unique_4",
+      lifecycle_status: "active",
+      payment_method_id: "card_2",
+      linked_payment_profile_id: "prof_main",
+      last_used_at: ago(12),
+      use_count: 16,
+      created_at: ago(360),
+    },
+    {
+      id: "acc_claude",
+      profile_id: "prof_biz",
+      platform_id: "claude",
+      display_name: "Claude Pro",
+      domain: "claude.ai",
+      service_domain: "workspace",
+      service_subcategory: "ai",
+      auth_method: "email_otp",
+      login_identifier: "ops@us-core.io",
+      lifecycle_status: "active",
+      payment_method_id: "card_1",
+      linked_payment_profile_id: "prof_biz",
+      last_used_at: ago(6),
+      use_count: 22,
+      created_at: ago(300),
+    },
+    {
+      id: "acc_taobao",
+      profile_id: "prof_main",
+      platform_id: "taobao",
+      display_name: "淘宝 88VIP",
+      domain: "taobao.com",
+      service_domain: "commerce",
+      service_subcategory: "shopping",
+      auth_method: "phone_otp",
+      login_identifier: "+86 13800138000",
+      original_login_id: "tb_alex_2018",
+      lifecycle_status: "active",
+      payment_method_id: "card_1",
+      linked_payment_profile_id: "prof_main",
+      last_used_at: ago(7),
+      use_count: 14,
+      created_at: ago(820),
+    },
+  ];
+}
+
+export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRecord {
+  const now = new Date().toISOString();
+  const spec = getPlatformSpec(input.platform_id) ?? resolvePlatformByDomainOrName(input.display_name);
+  const bridged = mapLegacyCategoryToDomain("platform_account", input.platform_id || input.display_name);
+  const id = `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pwd = input.auth_method === "sso" ? undefined : input.password_value?.trim() || undefined;
+
+  const rec: QuickAddAccountRecord = {
+    id,
+    profile_id: input.profile_id || vaultStore.profiles[0]?.id || "prof_main",
+    platform_id: spec?.id ?? (input.platform_id || input.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
+    display_name: input.display_name.trim() || spec?.display_name || "New Account",
+    domain: input.domain?.trim() || spec?.domains[0] || "",
+    service_domain: input.service_domain ?? spec?.domain ?? bridged.service_domain,
+    service_subcategory: input.service_subcategory ?? spec?.subcategory ?? bridged.service_subcategory,
+    auth_method: input.auth_method,
+    auth_provider_account_id: input.auth_method === "sso" ? input.auth_provider_account_id : undefined,
+    login_identifier: input.login_identifier?.trim() || undefined,
+    password_value: pwd,
+    password_hmac: pwd ? `hmac_${pwd}` : undefined,
+    original_login_id: input.original_login_id?.trim() || undefined,
+    lifecycle_status: "active",
+    backup_codes: input.backup_codes,
+    payment_method_id: input.payment_method_id || undefined,
+    linked_payment_profile_id: input.profile_id || "prof_main",
+    account_region: input.account_region?.trim() || undefined,
+    kyc_identity_id: input.kyc_identity_id?.trim() || undefined,
+    platform_uid: input.platform_uid?.trim() || undefined,
+    org_workspace_id: input.org_workspace_id?.trim() || undefined,
+    passkey_device: input.passkey_device?.trim() || undefined,
+    recovery_key_single: input.recovery_key_single?.trim() || undefined,
+    needs_credentials: input.needs_credentials,
+    last_used_at: now,
+    use_count: 1,
+    created_at: now,
+  };
+
+  vaultStore.quickAccounts = [rec, ...vaultStore.quickAccounts];
+
+  if (input.billing && input.billing.amount_minor > 0) {
+    upsertSubscription({
+      id: `sub_${id}`,
+      account_id: id,
+      payment_method_id: input.payment_method_id,
+      platform_id: rec.platform_id,
+      service_domain: rec.service_domain,
+      service_subcategory: rec.service_subcategory,
+      label: rec.display_name,
+      cycle: input.billing.cycle,
+      amount_minor: input.billing.amount_minor,
+      currency: input.billing.currency,
+      next_renewal_at: isoDaysFromNow(input.billing.cycle === "yearly" ? 365 : 30),
+      auto_renew: input.billing.auto_renew ?? true,
+      status: "active",
+    });
+  }
+
+  return rec;
+}
+
+export function completeQuickSetup(payload: QuickSetupPayload): void {
+  const main = vaultStore.profiles.find((p) => p.is_default) ?? vaultStore.profiles[0];
+  const profileId = main?.id ?? "prof_main";
+  upsertProfile({
+    id: profileId,
+    name: payload.profile_name.trim() || "主档案",
+    is_default: true,
+    default_currency: payload.default_currency,
+    accent_color: main?.accent_color ?? "#D4B476",
+    ext_fields: {
+      ...(main?.ext_fields ?? {}),
+      ...(payload.primary_contact ? { primary_contact: payload.primary_contact.trim() } : {}),
+    },
+  });
+
+  for (const pid of payload.selected_platform_ids) {
+    const exists = vaultStore.quickAccounts.some(
+      (a) => a.platform_id === pid && a.profile_id === profileId,
+    );
+    if (exists) continue;
+    const spec = getPlatformSpec(pid);
+    if (!spec) continue;
+    quickAddAccount({
+      profile_id: profileId,
+      platform_id: spec.id,
+      display_name: spec.display_name,
+      domain: spec.domains[0],
+      auth_method: spec.auth_methods.includes("phone_otp") && spec.identifier_type === "phone" ? "phone_otp" : "password",
+      login_identifier: payload.primary_contact?.trim() || undefined,
+    });
+  }
+  vaultStore.initialized = true;
+}
+
+export function getScopedQuickAccounts(profileId: "all" | string): QuickAddAccountRecord[] {
+  const nowMs = Date.now();
+  return vaultStore.quickAccounts
+    .filter((a) => a.lifecycle_status !== "archived" && a.lifecycle_status !== "deleted_upstream")
+    .filter((a) => profileId === "all" || a.profile_id === profileId)
+    .sort((a, b) => {
+      const da = Math.max(0, (nowMs - Date.parse(a.last_used_at)) / 86_400_000);
+      const db = Math.max(0, (nowMs - Date.parse(b.last_used_at)) / 86_400_000);
+      const sa = a.use_count * Math.pow(0.5, da / 14);
+      const sb = b.use_count * Math.pow(0.5, db / 14);
+      return sb - sa;
+    });
+}
+
+export function getScopedEssentials(profileId: "all" | string): EssentialCredential[] {
+  return vaultStore.essentials.filter((e) => profileId === "all" || e.profile_id === profileId);
+}
+
+export function computeVaultSecurityAudit(
+  profileId: "all" | string = "all",
+  lang: "zh" | "en" = "zh",
+): SecurityAuditReport {
+  const scopedAccounts = vaultStore.quickAccounts.filter(
+    (a) =>
+      a.lifecycle_status !== "archived" &&
+      a.lifecycle_status !== "deleted_upstream" &&
+      (profileId === "all" || a.profile_id === profileId),
+  );
+  const cardEntities = vaultStore.entities.filter(
+    (e) => normalizeEntityType(e.entity_type) === "card",
+  );
+  const cards =
+    cardEntities.length > 0
+      ? cardEntities.map((c) => ({
+          id: c.id,
+          display_name: c.display_name,
+          status: c.status === "archived" || c.status === "banned" ? "expired" : c.status,
+        }))
+      : [
+          { id: "card_1", display_name: "Mercury Visa •••• 4821", exp_year: 2028, exp_month: 8, status: "active" },
+          { id: "card_2", display_name: "Brex MC •••• 9104", exp_year: 2025, exp_month: 8, status: "expired" },
+        ];
+
+  return runSecurityAudit({
+    accounts: scopedAccounts.map((a) => ({
+      id: a.id,
+      display_name: a.display_name,
+      platform_id: a.platform_id,
+      profile_id: a.profile_id,
+      password_value: a.password_value,
+      password_hmac: a.password_hmac,
+      linked_payment_profile_id: a.linked_payment_profile_id,
+      linked_contact_profile_id: a.linked_contact_profile_id,
+    })),
+    cards,
+    lang,
+  });
+}
+
+
+// === Anchor Vault v0.8 R6.3 · 资产三态视角、拖放换绑历史、恢复码核销与账本聚合 ===
+
+export interface QuickFieldHistoryRecord {
+  id: string;
+  account_id: string;
+  field_label: string;
+  old_value: string;
+  new_value: string;
+  changed_at: string;
+  kind: "password" | "rebind" | "lifecycle" | "note";
+}
+
+function createSeedQuickFieldHistory(): QuickFieldHistoryRecord[] {
+  return [
+    {
+      id: "qfh_1",
+      account_id: "acc_gh",
+      field_label: "登录密码",
+      old_value: "Gh#Legacy2025!41",
+      new_value: "K9x#Vault2026!82",
+      changed_at: "2026-09-18T08:30:00Z",
+      kind: "password",
+    },
+    {
+      id: "qfh_2",
+      account_id: "acc_gh",
+      field_label: "登录密码",
+      old_value: "Root@2024Git99",
+      new_value: "Gh#Legacy2025!41",
+      changed_at: "2025-11-04T14:12:00Z",
+      kind: "password",
+    },
+    {
+      id: "qfh_3",
+      account_id: "acc_openai",
+      field_label: "扣款支付卡",
+      old_value: "Brex MC •••• 9104",
+      new_value: "Mercury Visa •••• 4821",
+      changed_at: "2026-11-01T09:00:00Z",
+      kind: "rebind",
+    },
+  ];
+}
+
+function createSeedRecoveryNotes(): Record<string, string> {
+  return {
+    acc_gh: "2024-03 企业席位首单尾号 4821 · 原始绑定邮箱 ops@us-core.io · 启用硬件 YubiKey 备援",
+    acc_openai: "2025-01 首笔 Plus 账单尾号 4821 · 账单邮编 94107",
+  };
+}
+
+export function setVaultSubView(view: "directory" | "ledger" | "graph"): void {
+  vaultStore.vaultSubView = view;
+}
+
+export function getAccountFieldHistory(accountId: string): QuickFieldHistoryRecord[] {
+  return vaultStore.quickFieldHistory
+    .filter((h) => h.account_id === accountId)
+    .sort((a, b) => Date.parse(b.changed_at) - Date.parse(a.changed_at));
+}
+
+export function updateRecoveryNote(accountId: string, note: string): void {
+  vaultStore.recoveryNotes = {
+    ...vaultStore.recoveryNotes,
+    [accountId]: note,
+  };
+}
+
+export function rebindQuickAccount(
+  accountId: string,
+  target: { profileId?: string; paymentMethodId?: string },
+): { undo: () => void; summary: string } | null {
+  const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) return null;
+  const prev = vaultStore.quickAccounts[idx];
+  const next: QuickAddAccountRecord = { ...prev };
+  const changes: string[] = [];
+  const histEntries: QuickFieldHistoryRecord[] = [];
+  const now = new Date().toISOString();
+
+  if (target.profileId && target.profileId !== prev.profile_id) {
+    const oldProf = vaultStore.profiles.find((p) => p.id === prev.profile_id)?.name ?? prev.profile_id;
+    const newProf = vaultStore.profiles.find((p) => p.id === target.profileId)?.name ?? target.profileId;
+    next.profile_id = target.profileId;
+    changes.push(`档案 → ${newProf}`);
+    histEntries.push({
+      id: `qfh_${Date.now().toString(36)}_p`,
+      account_id: accountId,
+      field_label: "归属档案",
+      old_value: oldProf,
+      new_value: newProf,
+      changed_at: now,
+      kind: "rebind",
+    });
+  }
+
+  if (target.paymentMethodId && target.paymentMethodId !== prev.payment_method_id) {
+    const oldCard = prev.payment_method_id || "未绑定";
+    next.payment_method_id = target.paymentMethodId;
+    changes.push(`扣款卡 → ${target.paymentMethodId}`);
+    histEntries.push({
+      id: `qfh_${Date.now().toString(36)}_c`,
+      account_id: accountId,
+      field_label: "扣款支付卡",
+      old_value: oldCard,
+      new_value: target.paymentMethodId,
+      changed_at: now,
+      kind: "rebind",
+    });
+  }
+
+  if (changes.length === 0) return null;
+
+  const updatedList = [...vaultStore.quickAccounts];
+  updatedList[idx] = next;
+  vaultStore.quickAccounts = updatedList;
+  vaultStore.quickFieldHistory = [...histEntries, ...vaultStore.quickFieldHistory];
+
+  // Sync subscription payment_method_id if present
+  const prevSubs = vaultStore.subscriptions.map((s) => ({ ...s }));
+  if (target.paymentMethodId) {
+    vaultStore.subscriptions = vaultStore.subscriptions.map((s) =>
+      s.account_id === accountId ? { ...s, payment_method_id: target.paymentMethodId } : s,
+    );
+  }
+
+  const histIds = new Set(histEntries.map((h) => h.id));
+  const undo = () => {
+    vaultStore.quickAccounts = vaultStore.quickAccounts.map((a) => (a.id === accountId ? prev : a));
+    vaultStore.quickFieldHistory = vaultStore.quickFieldHistory.filter((h) => !histIds.has(h.id));
+    vaultStore.subscriptions = prevSubs;
+  };
+
+  return {
+    undo,
+    summary: `${prev.display_name} · ${changes.join(" / ")}`,
+  };
+}
+
+export function toggleBackupCodeUsed(
+  accountId: string,
+  codeIndex: number,
+): { remaining: number; total: number } | null {
+  const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) return null;
+  const acc = vaultStore.quickAccounts[idx];
+  const codes = [...(acc.backup_codes ?? [])];
+  if (codeIndex < 0 || codeIndex >= codes.length) return null;
+  const cur = codes[codeIndex];
+  codes[codeIndex] = {
+    ...cur,
+    used: !cur.used,
+    used_at: !cur.used ? new Date().toISOString() : undefined,
+  };
+  const updated = [...vaultStore.quickAccounts];
+  updated[idx] = { ...acc, backup_codes: codes };
+  vaultStore.quickAccounts = updated;
+  const remaining = codes.filter((c) => !c.used).length;
+  return { remaining, total: codes.length };
+}
+
+export function addBackupCodes(accountId: string, rawText: string): number {
+  const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) return 0;
+  const lines = rawText
+    .split(/[\r\n,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+  if (lines.length === 0) return 0;
+  const acc = vaultStore.quickAccounts[idx];
+  const existing = acc.backup_codes ?? [];
+  const existingSet = new Set(existing.map((c) => c.code));
+  const added = lines
+    .filter((code) => !existingSet.has(code))
+    .map((code) => ({ code, used: false }));
+  if (added.length === 0) return 0;
+  const updated = [...vaultStore.quickAccounts];
+  updated[idx] = { ...acc, backup_codes: [...existing, ...added] };
+  vaultStore.quickAccounts = updated;
+  return added.length;
+}
+
+export function setLifecycleStatus(
+  accountId: string,
+  status: AccountLifecycleStatus,
+  appealCooldownUntil?: string,
+): void {
+  const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) return;
+  const prev = vaultStore.quickAccounts[idx];
+  const updated = [...vaultStore.quickAccounts];
+  updated[idx] = {
+    ...prev,
+    lifecycle_status: status,
+    appeal_cooldown_until: status === "appealing" ? (appealCooldownUntil ?? prev.appeal_cooldown_until) : undefined,
+  };
+  vaultStore.quickAccounts = updated;
+  vaultStore.quickFieldHistory = [
+    {
+      id: `qfh_${Date.now().toString(36)}_lc`,
+      account_id: accountId,
+      field_label: "生命周期状态",
+      old_value: prev.lifecycle_status,
+      new_value: status,
+      changed_at: new Date().toISOString(),
+      kind: "lifecycle",
+    },
+    ...vaultStore.quickFieldHistory,
+  ];
+}
+
+export function getArchivedOrTrashedAccounts(
+  profileId: "all" | string,
+  bucket: "archived" | "trash",
+): QuickAddAccountRecord[] {
+  return vaultStore.quickAccounts
+    .filter((a) => profileId === "all" || a.profile_id === profileId)
+    .filter((a) =>
+      bucket === "archived"
+        ? a.lifecycle_status === "archived"
+        : a.lifecycle_status === "deleted_upstream",
+    );
+}
+
+export function getAccountSubscription(accountId: string): SubscriptionBilling | undefined {
+  return vaultStore.subscriptions.find((s) => s.account_id === accountId);
+}
+
+export function getScopedLedgerReport(
+  profileId: "all" | string = "all",
+  targetCurrency: CurrencyCode = "CNY",
+): BillingLedgerReport {
+  const scopedIds = new Set(
+    vaultStore.quickAccounts
+      .filter((a) => profileId === "all" || a.profile_id === profileId)
+      .map((a) => a.id),
+  );
+  const subs =
+    profileId === "all"
+      ? vaultStore.subscriptions
+      : vaultStore.subscriptions.filter((s) => scopedIds.has(s.account_id));
+
+  const accountMetaById: Record<string, { display_name?: string; platform_id?: string; service_domain?: ServiceDomain; service_subcategory?: ServiceSubcategory }> = {};
+  for (const a of vaultStore.quickAccounts) {
+    accountMetaById[a.id] = {
+      display_name: a.display_name,
+      platform_id: a.platform_id,
+      service_domain: a.service_domain,
+      service_subcategory: a.service_subcategory,
+    };
+  }
+  return buildBillingLedger(subs, { targetCurrency, accountMetaById });
+}
+
+
+// === R6.3b 同平台多账号查询 + 轻量原地编辑（自动落盘 field_history）===
+
+export type EditableAccountField =
+  | "display_name"
+  | "login_identifier"
+  | "password_value"
+  | "original_login_id"
+  | "recovery_key_single"
+  | "account_region"
+  | "kyc_identity_id"
+  | "platform_uid"
+  | "org_workspace_id"
+  | "passkey_device"
+  | "note";
+
+export function getSiblingAccounts(
+  accountId: string,
+  profileId: "all" | string = "all",
+): QuickAddAccountRecord[] {
+  const target = vaultStore.quickAccounts.find((a) => a.id === accountId);
+  if (!target) return [];
+  const key = (target.platform_id || target.domain || "").toLowerCase();
+  return vaultStore.quickAccounts.filter((a) => {
+    if (a.lifecycle_status === "archived" || a.lifecycle_status === "deleted_upstream") return false;
+    if (profileId !== "all" && a.profile_id !== profileId) return false;
+    const k = (a.platform_id || a.domain || "").toLowerCase();
+    return Boolean(key) && k === key;
+  });
+}
+
+export function updateEntityField(
+  accountId: string,
+  field: EditableAccountField,
+  nextValue: string,
+): boolean {
+  const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) return false;
+  const prev = vaultStore.quickAccounts[idx];
+
+  if (field === "note") {
+    const oldNote = vaultStore.recoveryNotes[accountId] ?? "";
+    if (oldNote === nextValue) return false;
+    vaultStore.recoveryNotes = { ...vaultStore.recoveryNotes, [accountId]: nextValue };
+    vaultStore.quickFieldHistory = [
+      {
+        id: `qfh_${Date.now().toString(36)}_note`,
+        account_id: accountId,
+        field_label: "运维备注",
+        old_value: oldNote,
+        new_value: nextValue,
+        changed_at: new Date().toISOString(),
+        kind: "note",
+      },
+      ...vaultStore.quickFieldHistory,
+    ];
+    return true;
+  }
+
+  const oldVal = String(prev[field] ?? "");
+  if (oldVal === nextValue) return false;
+
+  const updated = [...vaultStore.quickAccounts];
+  updated[idx] = { ...prev, [field]: nextValue };
+  vaultStore.quickAccounts = updated;
+
+  const labelMap: Record<Exclude<EditableAccountField, "note">, string> = {
+    display_name: "账号称呼",
+    login_identifier: "登录标识",
+    password_value: "主密码",
+    original_login_id: "原始登录名",
+    recovery_key_single: "恢复密钥",
+    account_region: "账号地区",
+    kyc_identity_id: "实名档案",
+    platform_uid: "平台 UID",
+    org_workspace_id: "组织 ID",
+    passkey_device: "Passkey 设备",
+  };
+  vaultStore.quickFieldHistory = [
+    {
+      id: `qfh_${Date.now().toString(36)}_${field}`,
+      account_id: accountId,
+      field_label: labelMap[field],
+      old_value: oldVal,
+      new_value: nextValue,
+      changed_at: new Date().toISOString(),
+      kind: field === "password_value" ? "password" : "note",
+    },
+    ...vaultStore.quickFieldHistory,
+  ];
+  return true;
+}
+
+export function updateRecoveryKeySingle(accountId: string, nextKey: string): boolean {
+  return updateEntityField(accountId, "recovery_key_single", nextKey.trim());
+}
+
+
+// === R6.4 注册中心防撞车、模板保存、旧账号克隆、入库与邮箱账单同步 ===
+
+export interface RegistrationDraftInput {
+  platformId: string;
+  platformName: string;
+  domain: string;
+  serviceDomain: ServiceDomain;
+  serviceSubcategory: ServiceSubcategory;
+  profileId: string;
+  authMethod: "password" | "sso" | "phone_otp" | "email_otp" | "passkey";
+  authProviderAccountId?: string;
+  loginIdentifier: string;
+  originalLoginId?: string;
+  passwordValue: string;
+  paymentMethodId?: string;
+  billingCycle?: "monthly" | "quarterly" | "yearly" | "one_time";
+  billingAmountMinor?: number;
+  billingCurrency?: CurrencyCode;
+  nextRenewalAt?: string;
+  proxyNodeLabel?: string;
+  billingAddress?: string;
+  backupCodesRaw?: string;
+  note?: string;
+  clonedFromAccountId?: string;
+  phoneLineType?: PhoneLineType;
+  phoneEntityId?: string;
+  kycIdentityId?: string;
+  accountRegion?: string;
+  platformUid?: string;
+  orgWorkspaceId?: string;
+  passkeyDevice?: string;
+  recoveryKeySingle?: string;
+  paymentPin?: string;
+}
+
+export interface RegistrationCollisionItem {
+  id: string;
+  level: "block" | "warn";
+  kind:
+    | "same_platform_duplicate"
+    | "cross_profile"
+    | "expired_card"
+    | "password_reuse"
+    | "voip_phone_blocked"
+    | "kyc_identity_missing";
+  title_zh: string;
+  title_en: string;
+  detail_zh: string;
+  detail_en: string;
+  sourceEntityId?: string;
+  sourceLifecycle?: AccountLifecycleStatus;
+}
+
+const CARD_PROFILE_MAP: Record<string, { profileId: string; label: string; expired?: boolean; platformId?: string }> = {
+  card_1: { profileId: "prof_main", label: "Mercury Visa •••• 4821", platformId: "mercury" },
+  card_2: { profileId: "prof_main", label: "Brex Corporate MC •••• 9104", expired: true },
+  card_3: { profileId: "prof_biz", label: "Wise Business •••• 3309" },
+};
+
+export function checkRegistrationCollisions(
+  draft: RegistrationDraftInput,
+): RegistrationCollisionItem[] {
+  const issues: RegistrationCollisionItem[] = [];
+  const login = draft.loginIdentifier.trim().toLowerCase();
+  const pKey = (draft.platformId || draft.domain || "").toLowerCase();
+
+  if (login && pKey) {
+    const dup = vaultStore.quickAccounts.find((a) => {
+      const ak = (a.platform_id || a.domain || "").toLowerCase();
+      return ak === pKey && (a.login_identifier ?? "").trim().toLowerCase() === login;
+    });
+    if (dup) {
+      const stateZh =
+        dup.lifecycle_status === "archived"
+          ? "已归档"
+          : dup.lifecycle_status === "deleted_upstream"
+            ? "已注销"
+            : dup.lifecycle_status === "appealing"
+              ? "申诉中"
+              : "活跃";
+      issues.push({
+        id: `col_dup_${dup.id}`,
+        level: "block",
+        kind: "same_platform_duplicate",
+        title_zh: `同平台${stateZh} · ${dup.display_name.slice(0, 10)}`,
+        title_en: `Duplicate (${dup.lifecycle_status}) · ${dup.display_name.slice(0, 12)}`,
+        detail_zh: `同平台${stateZh} · ${dup.display_name}`,
+        detail_en: `Duplicate on platform (${dup.display_name}).`,
+        sourceEntityId: dup.id,
+        sourceLifecycle: dup.lifecycle_status,
+      });
+    }
+  }
+
+  if (draft.paymentMethodId) {
+    const card = CARD_PROFILE_MAP[draft.paymentMethodId];
+    if (card?.expired) {
+      issues.push({
+        id: `col_exp_${draft.paymentMethodId}`,
+        level: "block",
+        kind: "expired_card",
+        title_zh: `扣款卡已过期 · ${card.label.slice(-9)}`,
+        title_en: `Card expired · ${card.label.slice(-9)}`,
+        detail_zh: `扣款卡已过期 · ${card.label}`,
+        detail_en: `${card.label} expired.`,
+        sourceEntityId: draft.paymentMethodId,
+      });
+    }
+    if (card && draft.profileId && card.profileId !== draft.profileId) {
+      issues.push({
+        id: `col_xprof_${draft.paymentMethodId}`,
+        level: "block",
+        kind: "cross_profile",
+        title_zh: `跨档案冲突 · 归属「${(vaultStore.profiles.find((p) => p.id === card.profileId)?.name ?? "主档案").slice(0, 6)}」`,
+        title_en: `Cross-profile card conflict`,
+        detail_zh: `${card.label} 归属其他档案`,
+        detail_en: `${card.label} belongs to another profile.`,
+        sourceEntityId: draft.paymentMethodId,
+      });
+    }
+  }
+
+  if (draft.authMethod === "password" && draft.passwordValue.trim().length >= 6) {
+    const pwdMatch = vaultStore.quickAccounts.find(
+      (a) => a.password_value && a.password_value === draft.passwordValue.trim(),
+    );
+    if (pwdMatch) {
+      issues.push({
+        id: `col_pwd_${pwdMatch.id}`,
+        level: "warn",
+        kind: "password_reuse",
+        title_zh: `密码跨站复用 · ${pwdMatch.display_name.slice(0, 8)}`,
+        title_en: `Reused password · ${pwdMatch.display_name.slice(0, 10)}`,
+        detail_zh: `与「${pwdMatch.display_name}」同密`,
+        detail_en: `Matches ${pwdMatch.display_name}.`,
+        sourceEntityId: pwdMatch.id,
+      });
+    }
+  }
+
+  const spec = getPlatformSpec(draft.platformId) ?? resolvePlatformByDomainOrName(draft.domain);
+  const constraints = spec?.verification_constraints;
+  if (constraints?.non_voip_phone) {
+    let resolvedLineType: PhoneLineType | undefined = draft.phoneLineType;
+    if (!resolvedLineType && draft.phoneEntityId) {
+      const hitSeed = vaultStore.seedPhones.find((ph) => ph.id === draft.phoneEntityId);
+      if (hitSeed) resolvedLineType = hitSeed.phone_line_type;
+    }
+    if (resolvedLineType === "voip") {
+      issues.push({
+        id: `col_voip_${draft.platformId || "plat"}`,
+        level: "block",
+        kind: "voip_phone_blocked",
+        title_zh: "禁止虚拟号 · 须换实体 SIM",
+        title_en: "VoIP blocked · use SIM",
+        detail_zh: "该平台拒收 VoIP 号，请改用实体 SIM",
+        detail_en: "Platform rejects VoIP numbers; use physical SIM.",
+      });
+    }
+  }
+
+  if (constraints?.real_name_kyc && !draft.kycIdentityId) {
+    issues.push({
+      id: `col_kyc_${draft.platformId || "plat"}`,
+      level: "warn",
+      kind: "kyc_identity_missing",
+      title_zh: "建议关联实名身份档案",
+      title_en: "Link KYC identity profile",
+      detail_zh: "该平台涉及实名核验，建议绑定身份档案",
+      detail_en: "Platform requires real-name KYC; link an identity.",
+    });
+  }
+
+  return issues;
+}
+
+export function deriveDraftFromAccount(accountId: string): Partial<RegistrationDraftInput> | null {
+  const src = vaultStore.quickAccounts.find((a) => a.id === accountId);
+  if (!src) return null;
+  return {
+    profileId: src.profile_id,
+    loginIdentifier: src.login_identifier,
+    paymentMethodId: src.payment_method_id,
+    authMethod: src.auth_method === "sso" ? "password" : src.auth_method,
+    passwordValue: "",
+    clonedFromAccountId: src.id,
+  };
+}
+
+export function saveRegistrationTemplate(input: {
+  name: string;
+  profile_id: string;
+  enabled_fields?: RegisterFieldKey[];
+  card_id?: string;
+  proxy_id?: string;
+}): RegistrationTemplate {
+  const now = new Date().toISOString();
+  return upsertRegistrationTemplate({
+    id: `tpl_${Date.now().toString(36)}`,
+    name: input.name.trim(),
+    profile_id: input.profile_id,
+    enabled_fields: input.enabled_fields ?? ["email", "password"],
+    preset_bindings: {
+      card_id: input.card_id,
+      proxy_id: input.proxy_id,
+    },
+    created_at: now,
+    updated_at: now,
+  });
+}
+
+export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAddAccountRecord {
+  const now = new Date().toISOString();
+  const id = `acc_reg_${Date.now().toString(36)}`;
+  const backupCodes = (draft.backupCodesRaw ?? "")
+    .split(/[\r\n,;]+/)
+    .map((x) => x.trim())
+    .filter((x) => x.length >= 4)
+    .map((code) => ({ code, used: false }));
+
+  const record: QuickAddAccountRecord = {
+    id,
+    profile_id: draft.profileId || "prof_main",
+    platform_id: draft.platformId || "custom",
+    display_name: draft.platformName.trim() || draft.domain || "New Account",
+    domain: draft.domain.trim(),
+    service_domain: draft.serviceDomain,
+    service_subcategory: draft.serviceSubcategory,
+    auth_method: draft.authMethod,
+    auth_provider_account_id: draft.authMethod === "sso" ? draft.authProviderAccountId : undefined,
+    login_identifier: draft.loginIdentifier.trim(),
+    original_login_id: draft.originalLoginId?.trim() || undefined,
+    password_value: draft.authMethod === "password" ? draft.passwordValue : undefined,
+    password_hmac: draft.authMethod === "password" ? `hmac_${id}` : undefined,
+    lifecycle_status: "active",
+    payment_method_id: draft.paymentMethodId || undefined,
+    linked_payment_profile_id: draft.paymentMethodId ? CARD_PROFILE_MAP[draft.paymentMethodId]?.profileId : undefined,
+    backup_codes: backupCodes.length > 0 ? backupCodes : undefined,
+    account_region: draft.accountRegion?.trim() || undefined,
+    kyc_identity_id: draft.kycIdentityId?.trim() || undefined,
+    platform_uid: draft.platformUid?.trim() || undefined,
+    org_workspace_id: draft.orgWorkspaceId?.trim() || undefined,
+    passkey_device: draft.passkeyDevice?.trim() || undefined,
+    recovery_key_single: draft.recoveryKeySingle?.trim() || undefined,
+    last_used_at: now,
+    use_count: 1,
+    created_at: now,
+  };
+
+  vaultStore.quickAccounts = [record, ...vaultStore.quickAccounts];
+  if (draft.note?.trim()) {
+    vaultStore.recoveryNotes = { ...vaultStore.recoveryNotes, [id]: draft.note.trim() };
+  }
+  if (draft.paymentPin?.trim()) {
+    vaultStore.paymentPins = { ...vaultStore.paymentPins, [id]: draft.paymentPin.trim() };
+  }
+
+  if (draft.billingAmountMinor && draft.billingAmountMinor > 0) {
+    upsertSubscription({
+      id: `sub_${id}`,
+      account_id: id,
+      platform_id: record.platform_id,
+      service_domain: record.service_domain,
+      service_subcategory: record.service_subcategory,
+      label: record.display_name,
+      cycle: draft.billingCycle ?? "monthly",
+      amount_minor: draft.billingAmountMinor,
+      currency: draft.billingCurrency ?? "USD",
+      payment_method_id: draft.paymentMethodId || "card_1",
+      next_renewal_at: draft.nextRenewalAt ? `${draft.nextRenewalAt}T00:00:00.000Z` : new Date(Date.now() + 30 * 86400_000).toISOString(),
+      auto_renew: true,
+      status: "active",
+    });
+  }
+
+  return record;
+}
+
+export interface MailBillingMetadata {
+  mailId: string;
+  platformId: string;
+  platformName: string;
+  domain: string;
+  serviceDomain: ServiceDomain;
+  serviceSubcategory: ServiceSubcategory;
+  amountMinor: number;
+  currency: CurrencyCode;
+  cycle: "monthly" | "quarterly" | "yearly" | "one_time";
+  nextRenewalAt: string;
+  paymentMethodId: string;
+}
+
+const PREVIEW_MAIL_BILLING: Record<string, MailBillingMetadata> = {
+  mail_spotify_bill: {
+    mailId: "mail_spotify_bill",
+    platformId: "spotify",
+    platformName: "Spotify Premium",
+    domain: "spotify.com",
+    serviceDomain: "media",
+    serviceSubcategory: "music",
+    amountMinor: 1199,
+    currency: "USD",
+    cycle: "monthly",
+    nextRenewalAt: "2027-01-09T00:00:00.000Z",
+    paymentMethodId: "card_1",
+  },
+};
+
+export function getMailBillingMetadata(mailId: string): MailBillingMetadata | null {
+  return PREVIEW_MAIL_BILLING[mailId] ?? null;
+}
+
+export function syncMailBillingToLedger(mailId: string): { undo: () => void; label: string } | null {
+  const meta = PREVIEW_MAIL_BILLING[mailId];
+  if (!meta) return null;
+
+  const prevSubs = [...vaultStore.subscriptions];
+  const prevSynced = [...vaultStore.syncedMailIds];
+
+  const existingAcc = vaultStore.quickAccounts.find(
+    (a) => a.platform_id === meta.platformId || a.domain === meta.domain,
+  );
+  const accountId = existingAcc?.id ?? `acc_mail_${meta.platformId}`;
+
+  upsertSubscription({
+    id: `sub_mail_${meta.platformId}`,
+    account_id: accountId,
+    platform_id: meta.platformId,
+    service_domain: meta.serviceDomain,
+    service_subcategory: meta.serviceSubcategory,
+    label: meta.platformName,
+    cycle: meta.cycle,
+    amount_minor: meta.amountMinor,
+    currency: meta.currency,
+    payment_method_id: meta.paymentMethodId,
+    next_renewal_at: meta.nextRenewalAt,
+    auto_renew: true,
+    status: "active",
+  });
+
+  if (!vaultStore.syncedMailIds.includes(mailId)) {
+    vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
+  }
+
+  return {
+    label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
+    undo: () => {
+      vaultStore.subscriptions = prevSubs;
+      vaultStore.syncedMailIds = prevSynced;
+    },
+  };
+}
+
+function extractSenderHost(fromAddr: string): string {
+  const raw = (fromAddr || "").trim().toLowerCase();
+  const at = raw.lastIndexOf("@");
+  if (at < 0) return "";
+  const host = raw.slice(at + 1).replace(/>.*$/, "").trim();
+  const parts = host.split(".");
+  return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+}
+
+/** R6.5a 邮箱未纳管漏录单一事实源（供左栏待审计数与右侧 MailAssetBridge 共同消费） */
+export function getUnmanagedMailSummary(): { count: number; items: MailMessage[] } {
+  const pool =
+    vaultStore.mailMessages.length > 0
+      ? vaultStore.mailMessages
+      : !hasTauriRuntime()
+        ? createPreviewMailMessages()
+        : [];
+  const managedKeys = new Set<string>();
+  for (const acc of vaultStore.quickAccounts) {
+    if (acc.lifecycle_status === "deleted_upstream") continue;
+    if (acc.platform_id) managedKeys.add(acc.platform_id.toLowerCase());
+    if (acc.domain) managedKeys.add(acc.domain.toLowerCase());
+  }
+
+  const seenPlatform = new Set<string>();
+  const items: MailMessage[] = [];
+  for (const row of pool) {
+    const msg = row.message;
+    const fromAddr =
+      msg.from && typeof msg.from === "object"
+        ? String((msg.from as { address?: unknown }).address ?? "")
+        : "";
+    const host = extractSenderHost(fromAddr);
+    if (!host) continue;
+    const spec = resolvePlatformByDomainOrName(host) ?? resolvePlatformByDomainOrName(msg.subject);
+    const pid = spec?.id?.toLowerCase() ?? "";
+    const dom = (spec?.domains[0] ?? host).toLowerCase();
+    const isManaged = (pid && managedKeys.has(pid)) || (dom && managedKeys.has(dom));
+    const dedupeKey = pid || dom;
+    if (!isManaged && dedupeKey && !seenPlatform.has(dedupeKey)) {
+      seenPlatform.add(dedupeKey);
+      items.push(msg);
+    }
+  }
+  return { count: items.length, items };
+}
+
+export interface AtomicMailBillingSyncResult {
+  account: QuickAddAccountRecord;
+  subscription: SubscriptionBilling;
+  createdAccount: boolean;
+  label: string;
+  undo: () => void;
+}
+
+/** R6.5a 账单邮件原子入库记账：若平台尚未入库，单次原子创建账号壳（needs_credentials=true）+ 订阅账单，支持 100% 原子 Undo */
+export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBillingSyncResult | null {
+  const meta = PREVIEW_MAIL_BILLING[mailId];
+  if (!meta) return null;
+
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const prevEntities = [...vaultStore.entities];
+  const prevSubs = [...vaultStore.subscriptions];
+  const prevSynced = [...vaultStore.syncedMailIds];
+
+  let existingAcc = vaultStore.quickAccounts.find(
+    (a) =>
+      a.lifecycle_status !== "deleted_upstream" &&
+      (a.platform_id.toLowerCase() === meta.platformId.toLowerCase() ||
+        a.domain.toLowerCase() === meta.domain.toLowerCase()),
+  );
+  let createdAccount = false;
+
+  if (!existingAcc) {
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const accId = `acc_mail_${meta.platformId}`;
+    existingAcc = {
+      id: accId,
+      profile_id: "prof_main",
+      platform_id: meta.platformId,
+      display_name: meta.platformName,
+      domain: meta.domain,
+      service_domain: meta.serviceDomain,
+      service_subcategory: meta.serviceSubcategory,
+      auth_method: "password",
+      login_identifier: "ops@us-core.io",
+      lifecycle_status: "active",
+      payment_method_id: meta.paymentMethodId,
+      needs_credentials: true,
+      last_used_at: nowIso,
+      use_count: 1,
+      created_at: nowIso,
+    };
+    vaultStore.quickAccounts = [existingAcc, ...vaultStore.quickAccounts];
+    vaultStore.entities = [
+      {
+        id: accId,
+        entity_type: "platform_account",
+        display_name: meta.platformName,
+        status: "normal",
+        risk_weight_max: 0,
+        updated_at: nowMs,
+      },
+      ...vaultStore.entities,
+    ];
+    createdAccount = true;
+  }
+
+  const subscription = upsertSubscription({
+    id: `sub_mail_${meta.platformId}`,
+    account_id: existingAcc.id,
+    platform_id: meta.platformId,
+    service_domain: meta.serviceDomain,
+    service_subcategory: meta.serviceSubcategory,
+    label: meta.platformName,
+    cycle: meta.cycle,
+    amount_minor: meta.amountMinor,
+    currency: meta.currency,
+    payment_method_id: meta.paymentMethodId,
+    next_renewal_at: meta.nextRenewalAt,
+    auto_renew: true,
+    status: "active",
+  });
+
+  if (!vaultStore.syncedMailIds.includes(mailId)) {
+    vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
+  }
+
+  return {
+    account: existingAcc,
+    subscription,
+    createdAccount,
+    label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
+    undo: () => {
+      vaultStore.quickAccounts = prevAccounts;
+      vaultStore.entities = prevEntities;
+      vaultStore.subscriptions = prevSubs;
+      vaultStore.syncedMailIds = prevSynced;
+    },
+  };
+}
+
+function createPreviewMailChannels(): MailChannelView[] {
+  const now = Date.now();
+  return [
+    {
+      channel: {
+        id: "ch_ops",
+        mailbox_entity_id: "mb_ops",
+        protocol: "imap_readonly",
+        host: "imap.us-core.io",
+        port: 993,
+        tls_mode: "implicit_tls",
+        username: "ops@us-core.io",
+        folder: "INBOX",
+        last_uid: 412,
+        sync_status: "idle",
+        last_sync_at: now - 120_000,
+        cache_days: 90,
+        channel_version: 1,
+        cred_format_version: 1,
+        cred_version: 1,
+        reauth_required: false,
+        created_at: now - 86_400_000,
+        updated_at: now - 60_000,
+      },
+      mailbox_address: "ops@us-core.io",
+      mailbox_group_ids: ["prof_biz"],
+      proxy_name: "LA-01 Direct",
+      proxy_missing_warning: false,
+      proxy_egress_private_ip_blocked: false,
+      bound_account_count: 6,
+    },
+    {
+      channel: {
+        id: "ch_personal",
+        mailbox_entity_id: "mb_personal",
+        protocol: "gmail_oauth2",
+        tls_mode: "implicit_tls",
+        username: "alex@personal.dev",
+        folder: "INBOX",
+        last_uid: 188,
+        sync_status: "idle",
+        last_sync_at: now - 300_000,
+        cache_days: 90,
+        channel_version: 1,
+        cred_format_version: 1,
+        cred_version: 1,
+        reauth_required: false,
+        created_at: now - 86_400_000,
+        updated_at: now - 60_000,
+      },
+      mailbox_address: "alex@personal.dev",
+      mailbox_group_ids: ["prof_main"],
+      proxy_missing_warning: false,
+      proxy_egress_private_ip_blocked: false,
+      bound_account_count: 3,
+    },
+  ];
+}
+
+function createPreviewMailMessages(): MailMessageListItem[] {
+  const now = Date.now();
+  return [
+    {
+      message: {
+        id: "mail_figma_otp",
+        mailbox_entity_id: "mb_ops",
+        remote_uid: "u412",
+        folder: "INBOX",
+        from: { name: "Figma", address: "no-reply@figma.com" },
+        to_addresses: ["ops@us-core.io"],
+        subject: "Verify your Figma workspace · Code 649218",
+        received_at: now - 180_000,
+        event_class: "verification_code",
+        extracted_summary: { summary_text: "OTP 649 218" },
+        verification_expires_at: now + 600_000,
+        link_status: "unmatched",
+        is_read: false,
+        created_at: now - 180_000,
+      },
+      channel_id: "ch_ops",
+      blocked_resource_count: 0,
+      otp_active: true,
+      otp_masked_hint: "649 218",
+    },
+    {
+      message: {
+        id: "mail_spotify_bill",
+        mailbox_entity_id: "mb_ops",
+        remote_uid: "u411",
+        folder: "INBOX",
+        from: { name: "Spotify Billing", address: "billing@spotify.com" },
+        to_addresses: ["ops@us-core.io"],
+        subject: "Your Spotify Premium receipt · $11.99 / mo",
+        received_at: now - 3_600_000,
+        event_class: "billing_receipt",
+        link_status: "unmatched",
+        is_read: false,
+        created_at: now - 3_600_000,
+      },
+      channel_id: "ch_ops",
+      blocked_resource_count: 1,
+      otp_active: false,
+    },
+    {
+      message: {
+        id: "mail_gh_otp",
+        mailbox_entity_id: "mb_ops",
+        remote_uid: "u410",
+        folder: "INBOX",
+        from: { name: "GitHub", address: "noreply@github.com" },
+        to_addresses: ["ops@us-core.io"],
+        subject: "[GitHub] Sudo verification code 482910",
+        received_at: now - 7_200_000,
+        event_class: "verification_code",
+        extracted_summary: { summary_text: "OTP 482 910" },
+        link_status: "linked",
+        linked_platform_ids: ["acc_gh"],
+        is_read: true,
+        created_at: now - 7_200_000,
+      },
+      channel_id: "ch_ops",
+      blocked_resource_count: 0,
+      otp_active: true,
+      otp_masked_hint: "482 910",
+    },
+    {
+      message: {
+        id: "mail_cf_appeal",
+        mailbox_entity_id: "mb_ops",
+        remote_uid: "u409",
+        folder: "INBOX",
+        from: { name: "Cloudflare Trust & Safety", address: "support@cloudflare.com" },
+        to_addresses: ["ops@us-core.io"],
+        subject: "Ticket #CF-99214: Edge zone ownership verification update",
+        received_at: now - 28_800_000,
+        event_class: "appeal_update",
+        link_status: "linked",
+        linked_platform_ids: ["acc_cf"],
+        is_read: true,
+        created_at: now - 28_800_000,
+      },
+      channel_id: "ch_ops",
+      blocked_resource_count: 0,
+      otp_active: false,
+    },
+    {
+      message: {
+        id: "mail_oai_notice",
+        mailbox_entity_id: "mb_personal",
+        remote_uid: "u188",
+        folder: "INBOX",
+        from: { name: "OpenAI", address: "noreply@openai.com" },
+        to_addresses: ["alex@personal.dev"],
+        subject: "New API key created in your OpenAI organization",
+        received_at: now - 43_200_000,
+        event_class: "account_notice",
+        link_status: "linked",
+        linked_platform_ids: ["acc_openai"],
+        is_read: true,
+        created_at: now - 43_200_000,
+      },
+      channel_id: "ch_personal",
+      blocked_resource_count: 0,
+      otp_active: false,
+    },
+  ];
+}
+
+function getPreviewMailBody(messageId: string): MailSanitizedBodyResponse {
+  const bodies: Record<string, { html: string; plain: string }> = {
+    mail_figma_otp: {
+      html: `<div style="font-family:sans-serif;line-height:1.6"><p>Hi there,</p><p>Use the verification code below to finish setting up your <b>Figma</b> workspace for <code>ops@us-core.io</code>:</p><p style="font-size:22px;font-weight:700;letter-spacing:4px">649 218</p><p>This code expires in 10 minutes.</p></div>`,
+      plain: "Use verification code 649 218 to finish setting up your Figma workspace for ops@us-core.io.",
+    },
+    mail_spotify_bill: {
+      html: `<div style="font-family:sans-serif;line-height:1.6"><p><b>Spotify Premium Individual</b></p><p>Amount paid: <b>$11.99 USD</b> (Monthly recurring)</p><p>Payment method: Mercury Visa •••• 4821</p><p>Next renewal date: <b>2027-01-09</b></p></div>`,
+      plain: "Spotify Premium Individual receipt: $11.99 / mo on Mercury Visa 4821, next renewal 2027-01-09.",
+    },
+    mail_gh_otp: {
+      html: `<div style="font-family:sans-serif;line-height:1.6"><p>Your GitHub Enterprise sudo verification code is <b>482 910</b>.</p></div>`,
+      plain: "Your GitHub Enterprise sudo verification code is 482 910.",
+    },
+    mail_cf_appeal: {
+      html: `<div style="font-family:sans-serif;line-height:1.6"><p>Your Cloudflare Enterprise zone verification ticket #CF-99214 has been received and assigned to Trust &amp; Safety.</p></div>`,
+      plain: "Cloudflare ticket #CF-99214 received.",
+    },
+    mail_oai_notice: {
+      html: `<div style="font-family:sans-serif;line-height:1.6"><p>A new scoped API key was created in your OpenAI organization.</p></div>`,
+      plain: "A new scoped API key was created in your OpenAI organization.",
+    },
+  };
+  const hit = bodies[messageId] ?? { html: "<p>Message preview</p>", plain: "Message preview" };
+  return {
+    message_id: messageId,
+    sanitized_html: hit.html,
+    plain_preview: hit.plain,
+    blocked_resource_count: messageId === "mail_spotify_bill" ? 1 : 0,
+    blocked_items: messageId === "mail_spotify_bill" ? [{ kind: "remote_image", count: 1 }] : [],
+    extracted_signals: { otp_present: messageId.includes("otp"), confirm_links_redacted: [], ticket_numbers: [], error_codes: [] },
+    sanitized_html_sha256: "preview_sha256",
+    remote_image_count: messageId === "mail_spotify_bill" ? 1 : 0,
+  };
 }

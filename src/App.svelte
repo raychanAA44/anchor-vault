@@ -27,15 +27,19 @@
   import ImportWizard    from "./lib/components/ImportWizard.svelte";
   import ColdStart       from "./lib/components/ColdStart.svelte";
   import LockScreen      from "./lib/components/LockScreen.svelte";
+  import QuickAddModal   from "./lib/components/QuickAddModal.svelte";
+  import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, showNotice, showToast } from "./lib/stores/appState.svelte";
+  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, registerVaultLockHandler, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import {
     navigationStore,
     openDrawer,
     closeDrawer,
     returnToOrigin,
     handleTopmostEsc,
+    openImportWizard,
   } from "./lib/stores/navigationStore.svelte";
   import { entityTypeLabel, t } from "./lib/i18n";
   import {
@@ -54,10 +58,17 @@
     requestPasteRegisterPrefill,
     reset as resetVaultStore,
     setActiveMailOtp,
+    setVaultSubView,
   } from "./lib/stores/vaultStore.svelte";
   import type { MailOtpBannerDto } from "./lib/types";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { enterLockMode, enterMainMode } from "./lib/windowMode";
+  import { enterLockMode, enterMainMode, getWindowMode, subscribeCloseRequested, subscribeVisibilityBlur } from "./lib/windowMode";
+  import {
+    disposeLifecycleGuard,
+    handleBeforeWindowClose,
+    handleVisibilityOrBlurChange,
+    type CloseGuardPromptState,
+  } from "./lib/lifecycle/lifecycleGuard";
 
   let isMac = false;
 
@@ -82,6 +93,14 @@
     document.documentElement.setAttribute("data-lang", appState.lang);
   });
 
+  // R6.3 · 原独立图谱路由无缝重定向至「资产 → 关联」视角，统一 4 主导航心智
+  $effect(() => {
+    if (appState.page === "graph") {
+      setVaultSubView("graph");
+      appState.page = "vault";
+    }
+  });
+
   // P3B-FE-A · 导入向导双向桥接：抽屉态与 appState 镜像互锁（Esc 退栈走统一栈）。
   $effect(() => {
     const open = navigationStore.activeDrawer === "import_wizard";
@@ -90,18 +109,52 @@
   let lastHeartbeat = 0;
 
   /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层，并缩回单窗口透明启动器。 */
+  let closeGuardPrompt = $state<CloseGuardPromptState>({ open: false, dirtyLabels: [] });
+
   function handleVaultLocked(morphWindow = true): void {
     appState.locked = true;
     appState.settingsOpen = false;
+    appState.importWizardOpen = false;
     appState.paletteOpen = false;
     appState.keymapOpen = false;
+    appState.quickAddContext = { open: false };
+    appState.securityAuditOpen = false;
+    appState.consoleOpen = false;
+    appState.toastVisible = false;
+    appState.privacyCurtainActive = false;
+    closeGuardPrompt = { open: false, dirtyLabels: [] };
     appState.focusVaultId = null;
     appState.consoleDraft = "";
+    clearClipboardLease();
     clearNotice();
     vaultReset();
     if (morphWindow) {
       void enterLockMode();
     }
+  }
+
+  const lifecycleHandlers = {
+    onLockAndErase: async (morphWindow: boolean) => {
+      if (hasTauriRuntime()) {
+        await lockVault().catch(() => null);
+      }
+      handleVaultLocked(morphWindow);
+    },
+    onPromptCloseConfirm: (dirtyLabels: string[]) => {
+      closeGuardPrompt = { open: true, dirtyLabels };
+    },
+    onTouchActivity: () => {
+      if (hasTauriRuntime() && !appState.locked && !appState.coldStartOpen) {
+        void touchActivity().then((res) => {
+          if (res?.locked) handleVaultLocked();
+        }).catch(() => {});
+      }
+    },
+  };
+
+  async function confirmDiscardAndClose(): Promise<void> {
+    closeGuardPrompt = { open: false, dirtyLabels: [] };
+    await handleBeforeWindowClose(lifecycleHandlers, { forceDiscard: true });
   }
 
   function vaultReset(): void {
@@ -120,7 +173,6 @@
       if (!hasTauriRuntime()) {
         // 纯浏览器预览：无后端可调，沿用前端落锁擦除 + 既有提示键。
         handleVaultLocked();
-        showToast(t("lock_locked_toast"));
         return;
       }
       let failure = "";
@@ -128,7 +180,6 @@
         const res = await lockVault();
         if (res?.locked === true) {
           handleVaultLocked();
-          showToast(t("lock_locked_toast"));
           return;
         }
         failure = res
@@ -155,6 +206,7 @@
 
   let unlistenLocked: UnlistenFn | null = null;
   let unlistenMailOtp: UnlistenFn | null = null;
+  let unlistenTrayRestore: UnlistenFn | null = null;
 
   /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
   function handleMailOtpEvent(payload: MailOtpBannerDto): void {
@@ -167,6 +219,21 @@
 
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    registerVaultLockHandler(triggerManualLock);
+    const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
+      void handleVisibilityOrBlurChange(hidden, lifecycleHandlers);
+    });
+    const unsubCloseReq = subscribeCloseRequested(() => {
+      void handleBeforeWindowClose(lifecycleHandlers);
+    });
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => {
+      clearClipboardLease();
+      if (!appState.locked && closeGuardPrompt.open) {
+        ev.preventDefault();
+        ev.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
     if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       showBootSplash = false;
     } else {
@@ -186,6 +253,13 @@
       handleMailOtpEvent(event.payload);
     }).then((fn) => {
       unlistenMailOtp = fn;
+    }).catch(() => {});
+    void listen("vault://tray-restore", () => {
+      if (appState.locked && getWindowMode() !== "lock") {
+        void enterLockMode();
+      }
+    }).then((fn) => {
+      unlistenTrayRestore = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
@@ -237,10 +311,17 @@
       });
     });
     return () => {
+      registerVaultLockHandler(null);
+      unsubVisBlur();
+      unsubCloseReq();
+      disposeLifecycleGuard();
+      window.removeEventListener("beforeunload", onBeforeUnload);
       unlistenLocked?.();
       unlistenLocked = null;
       unlistenMailOtp?.();
       unlistenMailOtp = null;
+      unlistenTrayRestore?.();
+      unlistenTrayRestore = null;
     };
   });
 
@@ -432,15 +513,23 @@
 
   function closeTopmost(): boolean {
     if (appState.locked) return true;            // 锁定态不可用 Esc 绕过
+    if (closeGuardPrompt.open) {
+      closeGuardPrompt = { open: false, dirtyLabels: [] };
+      return true;
+    }
     if (appState.coldStartOpen) {
       if (hasTauriRuntime() && !vaultStore.initialized) return true; // 强制冷启动完成前禁止 Esc 绕过
       appState.coldStartOpen = false;
       return true;
     }
+    if (appState.quickAddContext.open) { closeQuickAdd(); return true; }
+    if (appState.securityAuditOpen) { closeSecurityAudit(); return true; }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
     if (appState.keymapOpen) { appState.keymapOpen = false; return true; }
     if (appState.notice) { clearNotice(); return true; }
-    return handleTopmostEsc();
+    if (handleTopmostEsc()) return true;
+    if (appState.consoleOpen) { appState.consoleOpen = false; return true; }
+    return false;
   }
 
   /** 读取当前活跃被动验证码（零明文）：仅用 store 横幅的 cold_blob 私拷。 */
@@ -513,10 +602,10 @@
       return;
     }
 
-    // 隐私遮蔽
+    // 隐私遮蔽（同步分级掩码 maskingMode ↔ appState.mask，触发翻转卡自动回正）
     if (isMaskCombo(e)) {
       e.preventDefault();
-      appState.mask = !appState.mask;
+      togglePrivacyMask();
       return;
     }
 
@@ -554,9 +643,46 @@
       return;
     }
   }
+
+  // R6.2 · 全局拖拽导入（.csv / .json / .1pux）
+  let fileDragOver = $state(false);
+  function hasDraggedFiles(e: DragEvent): boolean {
+    const types = e.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  }
+  function handleGlobalDragOver(e: DragEvent): void {
+    if (appState.locked || appState.coldStartOpen) return;
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    fileDragOver = true;
+  }
+  function handleGlobalDragLeave(e: DragEvent): void {
+    if (e.relatedTarget === null) {
+      fileDragOver = false;
+    }
+  }
+  function handleGlobalDrop(e: DragEvent): void {
+    if (!fileDragOver && !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    fileDragOver = false;
+    if (appState.locked || appState.coldStartOpen) return;
+    const f = e.dataTransfer?.files?.[0];
+    const name = f?.name ?? "";
+    if (!name || /\.(csv|json|1pux)$/i.test(name)) {
+      openImportWizard();
+      showToast(
+        name
+          ? (appState.lang === "zh" ? `已接管导入文件：${name}` : `Ready to import: ${name}`)
+          : (appState.lang === "zh" ? "已打开本地导入向导" : "Import wizard opened"),
+      );
+    } else {
+      showToast(appState.lang === "zh" ? "支持拖入 .csv / .json / .1pux 密码库文件" : "Drop .csv / .json / .1pux vault files");
+    }
+  }
 </script>
 
-<svelte:window onkeydown={handleKeydown} onpointerdown={noteActivity} onwheel={noteActivity} onpaste={handleGlobalPaste} oncontextmenu={handleContextMenu} />
+<svelte:window onkeydown={handleKeydown} onpointerdown={noteActivity} onwheel={noteActivity} onpaste={handleGlobalPaste} oncontextmenu={handleContextMenu} ondragover={handleGlobalDragOver} ondragleave={handleGlobalDragLeave} ondrop={handleGlobalDrop} />
 
 <!-- 四段骨架: 44px / 1fr / auto / 28px -->
 <div
@@ -679,15 +805,90 @@
   <BottomBar />
   {/if}
 
-  <Toast />
+  <Toast otpDockActive={appState.page === "register" && (Boolean(vaultStore.activeMailOtp) || !hasTauriRuntime())} consoleOpen={appState.consoleOpen} consoleHeight={appState.consoleH} />
 
   <!-- S6 浮层 -->
   <SettingsPanel />
   <ImportWizard />
   <CommandPalette />
   <KeymapOverlay />
+  <QuickAddModal />
+  <SecurityAuditDrawer />
   <ColdStart />
   <LockScreen />
+
+  <!-- R6.6 切后台纯色防窥幕布（零业务信息、零模糊滤镜） -->
+  {#if appState.privacyCurtainActive && !appState.locked}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <div
+      class="av-privacy-curtain"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      aria-label={appState.lang === "zh" ? "后台防窥幕布" : "Background privacy shield"}
+      data-privacy-curtain="active"
+      onclick={() => { appState.privacyCurtainActive = false; }}
+    >
+      <div class="av-curtain-core">
+        <span class="av-curtain-ico"><VaultIcon name="shield" size={28} /></span>
+        <div class="av-curtain-title">Anchor Vault</div>
+        <div class="av-curtain-sub">
+          {appState.lang === "zh" ? "已启用后台防窥 · 点击返回" : "Background Privacy Active · Click to Resume"}
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- R6.6 窗口关闭前未保存草稿拦截确认浮卡 -->
+  {#if closeGuardPrompt.open}
+    <div class="av-close-guard-bg" role="presentation">
+      <div
+        class="av-close-guard-card"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={appState.lang === "zh" ? "未保存更改确认" : "Unsaved changes"}
+        data-close-guard-modal="true"
+      >
+        <div class="av-cg-head">
+          <VaultIcon name="warn" size={16} />
+          <span>{appState.lang === "zh" ? "存在未保存更改" : "Unsaved Changes Detected"}</span>
+        </div>
+        <p class="av-cg-body">
+          {appState.lang === "zh"
+            ? `以下表单尚有未提交内容：${closeGuardPrompt.dirtyLabels.join("、")}。关闭或隐藏窗口可能丢失当前编辑。`
+            : `Unsaved input in: ${closeGuardPrompt.dirtyLabels.join(", ")}. Closing may discard your edits.`}
+        </p>
+        <div class="av-cg-acts">
+          <button
+            type="button"
+            class="btn btn-xs btn-gold"
+            data-close-guard-stay="true"
+            onclick={() => { closeGuardPrompt = { open: false, dirtyLabels: [] }; }}
+          >
+            {appState.lang === "zh" ? "保留返回" : "Keep Editing"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            data-close-guard-discard="true"
+            onclick={() => void confirmDiscardAndClose()}
+          >
+            {appState.lang === "zh" ? "放弃并继续" : "Discard & Continue"}
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if fileDragOver}
+    <div class="av-drop-overlay" role="status" aria-live="polite">
+      <div class="av-drop-card">
+        <VaultIcon name="upload" size={26} />
+        <div class="av-drop-title">{appState.lang === "zh" ? "松开以导入密码库文件" : "Drop to import vault file"}</div>
+        <div class="av-drop-sub f-mono">.csv · .json · .1pux</div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -760,4 +961,110 @@
   .return-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); flex-shrink: 0; }
   .return-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .return-btn { flex-shrink: 0; }
+
+  .av-drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 230;
+    background: rgba(12, 11, 10, 0.78);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .av-drop-card {
+    padding: 24px 36px;
+    border: 1.5px dashed var(--gold);
+    border-radius: 6px;
+    background: var(--bg-1);
+    color: var(--t-1);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+  .av-drop-title { font-size: 15px; font-weight: 600; }
+  .av-drop-sub { font-size: 12px; color: var(--t-3); }
+
+  .av-privacy-curtain {
+    position: fixed;
+    inset: 0;
+    z-index: 235;
+    background: #0A0908;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    user-select: none;
+  }
+  :global([data-theme="light"]) .av-privacy-curtain {
+    background: #ECE7DC;
+  }
+  .av-curtain-core {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+  }
+  .av-curtain-ico {
+    color: var(--gold);
+    display: inline-flex;
+  }
+  .av-curtain-title {
+    font-family: var(--font-serif);
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--t-1);
+  }
+  .av-curtain-sub {
+    font-size: 12.5px;
+    color: var(--t-3);
+  }
+
+  .av-close-guard-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 238;
+    background: rgba(10, 9, 8, 0.64);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  :global([data-theme="light"]) .av-close-guard-bg {
+    background: rgba(24, 22, 18, 0.42);
+  }
+  .av-close-guard-card {
+    width: min(420px, 90vw);
+    padding: 16px 18px;
+    border-radius: 6px;
+    border: 1px solid var(--gold);
+    background: var(--bg-1);
+    color: var(--t-1);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  }
+  .av-cg-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--gold);
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .av-cg-body {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--t-2);
+  }
+  .av-cg-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
 </style>

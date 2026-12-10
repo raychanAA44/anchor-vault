@@ -1,14 +1,16 @@
 <!-- Anchor Vault v0.7 · R4.1 透明悬浮机械锁 HUD -->
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
   import { appState, showToast } from "../stores/appState.svelte";
   import { t } from "../i18n";
   import {
     closeLauncherWindow,
     enterMainMode,
+    minimizeWindow,
     subscribeWindowFocus,
   } from "../windowMode";
+  import { isMac } from "../platform";
   import VaultIcon from "./VaultIcon.svelte";
   import {
     bootstrap,
@@ -17,6 +19,7 @@
     pickFile,
     probeEnvelope,
     restoreAvBackup,
+    restorePreviewSeedsIfNeeded,
     unlockVault,
     unlockWithRecovery,
     vaultStore,
@@ -431,6 +434,40 @@
     resetSettledSlots();
   }
 
+  let biometricBusy = $state(false);
+  let biometricHint = $state<string | null>(null);
+
+  function handleHudEscape(): void {
+    if (mode !== "hud") {
+      mode = "hud";
+      errorMsg = null;
+      tick().then(() => focusHudInput());
+      return;
+    }
+    if (password.length > 0) {
+      password = "";
+      errorMsg = null;
+      biometricHint = null;
+      railPhys = createPhysics();
+      tick().then(() => {
+        applyRailTransforms();
+        focusHudInput();
+      });
+      return;
+    }
+    void minimizeWindow();
+    if (!hasTauriRuntime()) {
+      biometricHint = zh ? "已最小化至后台（保持锁定）" : "Minimized (locked)";
+    }
+  }
+
+  function handleMinimizeLauncher(): void {
+    void minimizeWindow();
+    if (!hasTauriRuntime()) {
+      biometricHint = zh ? "已最小化至后台（保持锁定）" : "Minimized (locked)";
+    }
+  }
+
   function dismissLauncher(): void {
     if (mode !== "hud") {
       mode = "hud";
@@ -439,10 +476,26 @@
       return;
     }
     clearAllSecrets();
-    if (hasTauriRuntime()) {
-      void closeLauncherWindow();
-    } else {
-      appState.locked = false;
+    void closeLauncherWindow();
+  }
+
+  async function unlockWithBiometric(): Promise<void> {
+    if (biometricBusy || unlocking || stage !== "hud") return;
+    biometricBusy = true;
+    errorMsg = null;
+    biometricHint = null;
+    try {
+      if (!hasTauriRuntime()) {
+        restorePreviewSeedsIfNeeded();
+        await completeUnlockSequence();
+        return;
+      }
+      biometricHint = zh
+        ? `${isMac ? "Touch ID" : "Windows Hello"} 不可用或已取消，请键入主口令`
+        : `${isMac ? "Touch ID" : "Windows Hello"} unavailable · enter passphrase`;
+      tick().then(() => focusHudInput());
+    } finally {
+      biometricBusy = false;
     }
   }
 
@@ -453,7 +506,9 @@
   }
 
   $effect(() => {
-    if (appState.locked) {
+    const isLocked = appState.locked;
+    untrack(() => {
+    if (isLocked) {
       document.documentElement.classList.add("av-launcher");
       reducedMotion =
         typeof window !== "undefined" &&
@@ -510,6 +565,7 @@
       hudExiting = false;
       clearAllSecrets();
     }
+    });
   });
 
   onDestroy(() => {
@@ -542,6 +598,7 @@
       hudExiting = true;
     }
 
+    restorePreviewSeedsIfNeeded();
     await enterMainMode();
     appState.unlockAnimSeq += 1;
     appState.locked = false;
@@ -733,11 +790,22 @@
     onclick={focusHudInput}
   >
     <div class="hud-canvas" data-tauri-drag-region>
-      <!-- 右上角独立关闭角标（不参与拖拽） -->
+      <!-- 右上角独立最小化与关闭角标（不参与拖拽） -->
       {#if stage === "hud"}
         <button
           type="button"
+          class="hud-min"
+          data-lock-minimize="true"
+          onclick={(e) => { e.stopPropagation(); handleMinimizeLauncher(); }}
+          title={zh ? "最小化" : "Minimize"}
+          aria-label={zh ? "最小化" : "Minimize"}
+        >
+          <VaultIcon name="minimize" size={13} />
+        </button>
+        <button
+          type="button"
           class="hud-close"
+          data-lock-close="true"
           onclick={(e) => { e.stopPropagation(); dismissLauncher(); }}
           title={mode === "hud" ? (zh ? "退出" : "Quit") : (zh ? "返回" : "Back")}
           aria-label={mode === "hud" ? (zh ? "退出" : "Quit") : (zh ? "返回" : "Back")}
@@ -815,7 +883,7 @@
               oninput={(e) => handlePassInput(e.currentTarget.value)}
               onkeydown={(e) => {
                 if (e.key === "Enter") { e.preventDefault(); void unlock(); }
-                else if (e.key === "Escape") { e.preventDefault(); dismissLauncher(); }
+                else if (e.key === "Escape") { e.preventDefault(); handleHudEscape(); }
               }}
             />
 
@@ -873,10 +941,31 @@
             {/if}
           </div>
 
+          <!-- R6.6 紧凑生物识别秒开入口 -->
+          {#if stage === "hud"}
+            <div class="hud-bio-wrap" role="presentation" onclick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                class="hud-bio-btn"
+                data-lock-biometric="true"
+                disabled={biometricBusy || unlocking}
+                onclick={() => void unlockWithBiometric()}
+              >
+                <VaultIcon name="shield" size={12} />
+                <span>{isMac ? "Touch ID" : "Windows Hello"}</span>
+                {#if !hasTauriRuntime()}
+                  <span class="hud-bio-sim f-mono">{zh ? "本地模拟" : "Sim"}</span>
+                {/if}
+              </button>
+            </div>
+          {/if}
+
           <!-- 中轴下方极简状态行（tabular-nums 精确计数） -->
           <div class="hud-subbar">
             {#if errorMsg}
               <span class="hud-err f-mono" role="alert">{errorMsg}</span>
+            {:else if biometricHint}
+              <span class="hud-warn f-mono" data-lock-hint="true">{biometricHint}</span>
             {:else if cooldownSecs > 0}
               <span class="hud-warn f-mono">{zh ? `限流冷却 ${cooldownSecs}s` : `COOLDOWN ${cooldownSecs}s`}</span>
             {:else if showRealInput && password.length > 0}
@@ -1054,6 +1143,59 @@
     justify-content: center;
     background: transparent;
     padding: 12px 20px;
+  }
+
+  .hud-min {
+    position: absolute;
+    top: 8px;
+    right: 42px;
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid rgba(202, 168, 98, 0.42);
+    border-radius: 2px;
+    background: rgba(14, 13, 11, 0.36);
+    color: var(--t-2);
+    cursor: pointer;
+    z-index: 10;
+    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .hud-min:hover {
+    color: var(--gold);
+    border-color: var(--gold);
+  }
+  .hud-bio-wrap {
+    margin-top: 6px;
+    display: flex;
+    justify-content: center;
+    z-index: 10;
+  }
+  .hud-bio-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(202, 168, 98, 0.48);
+    background: rgba(14, 13, 11, 0.72);
+    color: #e6dcc6;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+  .hud-bio-btn:hover {
+    border-color: var(--gold);
+    color: var(--gold);
+  }
+  .hud-bio-sim {
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 3px;
+    border: 1px solid rgba(202, 168, 98, 0.36);
+    color: var(--gold);
   }
 
   .hud-close {

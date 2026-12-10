@@ -26,6 +26,8 @@ pub(crate) mod password_pattern;
 
 use std::time::Duration;
 
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
 use crate::core::storage::envelope;
@@ -37,6 +39,78 @@ fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
     // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
     let result = runtime.lock();
     let _ = app.emit("vault://locked", result);
+}
+
+/// 唤起并聚焦主窗口；若处于系统最小化或隐藏至托盘态则恢复显示，并通知前端同步锁屏形态。
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("vault://tray-restore", ());
+}
+
+/// 注册系统托盘图标与右键菜单：支持左键点击呼出 `main` 窗口、立即锁定与彻底退出。
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示 Anchor Vault / Show", true, None::<&str>)?;
+    let lock_item = MenuItem::with_id(app, "tray_lock", "立即锁定 / Lock Vault", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 / Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &lock_item, &quit_item])?;
+
+    let icon = app.default_window_icon().cloned().unwrap_or_else(|| {
+        // 兜底 16x16 暗金徽标 RGBA，避免极端环境下无默认图标导致托盘构建失败。
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                let border = x <= 1 || x >= 14 || y <= 1 || y >= 14;
+                if border {
+                    rgba.extend_from_slice(&[202, 168, 98, 255]);
+                } else {
+                    rgba.extend_from_slice(&[14, 13, 11, 255]);
+                }
+            }
+        }
+        tauri::image::Image::new_owned(rgba, 16, 16)
+    });
+
+    TrayIconBuilder::with_id("anchor-vault-tray")
+        .icon(icon)
+        .menu(&menu)
+        .tooltip("Anchor Vault")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_lock" => {
+                if let Some(runtime) = app.try_state::<VaultRuntime>() {
+                    lock_and_emit(app, runtime.inner());
+                }
+            }
+            "tray_quit" => {
+                if let Some(runtime) = app.try_state::<VaultRuntime>() {
+                    let _ = runtime.lock();
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => show_main_window(tray.app_handle()),
+            _ => {}
+        })
+        .build(app)?;
+
+    Ok(())
 }
 
 fn spawn_idle_watcher(app: tauri::AppHandle) {
@@ -263,6 +337,7 @@ pub fn run() {
             spawn_idle_watcher(handle.clone());
             #[cfg(windows)]
             spawn_windows_session_watcher(handle);
+            setup_tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

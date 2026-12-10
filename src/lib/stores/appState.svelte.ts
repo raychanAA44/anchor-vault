@@ -1,16 +1,17 @@
 /**
- * Anchor Vault v4.4 · 全局共享状态（Svelte 5 Runes）
+ * Anchor Vault v0.8 · 全局共享状态（Svelte 5 Runes）
  *
  * 严禁在此文件写入任何加密逻辑或调用浏览器本地明文存储。
  * 所有持久化走 Tauri IPC → Rust 层。
  */
 
-import type { VaultSecurityStatus } from "../types";
+import type { MaskingMode, VaultSecurityStatus } from "../types";
 
 export type Page = "overview" | "vault" | "register" | "mail" | "graph";
 export type Theme = "dark" | "light";
 export type Lang = "zh" | "en";
 export type ConsoleTab = "cmd" | "tools" | "mcp";
+export type CloseAction = "tray" | "lock_quit";
 
 export interface AppNotice {
   id: number;
@@ -19,6 +20,20 @@ export interface AppNotice {
   message: string;
   retry?: boolean;
   switchProxy?: boolean;
+}
+
+export interface QuickAddContextState {
+  open: boolean;
+  prefillProfileId?: string;
+  prefillPlatformId?: string;
+  prefillEmail?: string;
+}
+
+export interface RegisterContextState {
+  prefillPlatformId?: string;
+  prefillEmail?: string;
+  prefillProfileId?: string;
+  focusPulseSeq: number;
 }
 
 /** 浏览器预览哨兵：桌面 Tauri 宿主内永远 false，纯浏览器为 true。 */
@@ -34,6 +49,30 @@ const appState = $state({
   theme: "dark" as Theme,
   lang: "zh" as Lang,
   mask: false,
+
+  // ---- R6.2 全局档案作用域、分级掩码与速录/体检浮层 ----
+  activeProfileId: "all" as "all" | string,
+  maskingMode: "head_tail" as MaskingMode,
+  quickAddContext: {
+    open: false,
+    prefillProfileId: undefined,
+    prefillPlatformId: undefined,
+    prefillEmail: undefined,
+  } as QuickAddContextState,
+  registerContext: {
+    prefillPlatformId: undefined,
+    prefillEmail: undefined,
+    prefillProfileId: undefined,
+    focusPulseSeq: 0,
+  } as RegisterContextState,
+  securityAuditOpen: false,
+  onboardingHintDismissed: true,
+
+  // ---- R6.6 生命周期安全偏好与切后台防窥幕布 ----
+  closeAction: "tray" as CloseAction,
+  backgroundBlurShield: true,
+  lockOnMinimize: false,
+  privacyCurtainActive: false,
 
   // ---- 底部 IDE 控制台（P1-02：默认收起为 28px 底条，按需展开） ----
   consoleOpen: false,
@@ -73,10 +112,89 @@ const appState = $state({
   securityStatus: null as VaultSecurityStatus | null,
 });
 
+/** R6.6 全局唯一锁定总线（由 App.svelte 注册 triggerManualLock，供 TopBar/SettingsPanel/lifecycleGuard 统一调用） */
+let _vaultLockHandler: (() => Promise<void> | void) | null = null;
+
+function registerVaultLockHandler(fn: (() => Promise<void> | void) | null) {
+  _vaultLockHandler = fn;
+}
+
+async function requestVaultLock(): Promise<void> {
+  if (_vaultLockHandler) {
+    await _vaultLockHandler();
+  }
+}
+
 /** 便捷函数：切换主题并同步到 html[data-theme] */
 function setTheme(t: Theme) {
   appState.theme = t;
   document.documentElement.setAttribute("data-theme", t);
+}
+
+/** 切换分级掩码模式：进入 full 公共防窥态瞬间同步 appState.mask = true 触发全站翻转卡回正 */
+function setMaskingMode(mode: MaskingMode) {
+  appState.maskingMode = mode;
+  const isFull = mode === "full";
+  appState.mask = isFull;
+  if (typeof document !== "undefined") {
+    document.body.classList.toggle("masked", isFull);
+  }
+  if (isFull) {
+    appState.maskPulseSeq += 1;
+  }
+}
+
+/** 一键在私人露头尾态（head_tail）与公共全防窥态（full）间切换 */
+function togglePrivacyMask() {
+  setMaskingMode(appState.maskingMode === "full" ? "head_tail" : "full");
+}
+
+function setActiveProfileScope(profileId: "all" | string) {
+  appState.activeProfileId = profileId || "all";
+}
+
+function openQuickAdd(options?: {
+  prefillProfileId?: string;
+  prefillPlatformId?: string;
+  prefillEmail?: string;
+}) {
+  appState.quickAddContext = {
+    open: true,
+    prefillProfileId: options?.prefillProfileId,
+    prefillPlatformId: options?.prefillPlatformId,
+    prefillEmail: options?.prefillEmail,
+  };
+}
+
+function openRegisterWithPrefill(options?: {
+  prefillPlatformId?: string;
+  prefillEmail?: string;
+  prefillProfileId?: string;
+}) {
+  appState.registerContext = {
+    prefillPlatformId: options?.prefillPlatformId,
+    prefillEmail: options?.prefillEmail,
+    prefillProfileId: options?.prefillProfileId,
+    focusPulseSeq: appState.registerContext.focusPulseSeq + 1,
+  };
+  appState.page = "register";
+}
+
+function closeQuickAdd() {
+  appState.quickAddContext = {
+    open: false,
+    prefillProfileId: undefined,
+    prefillPlatformId: undefined,
+    prefillEmail: undefined,
+  };
+}
+
+function openSecurityAudit() {
+  appState.securityAuditOpen = true;
+}
+
+function closeSecurityAudit() {
+  appState.securityAuditOpen = false;
 }
 
 /** 便捷函数：Toast 轻提示（1.9s 自动消失） */
@@ -117,6 +235,11 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
       appState.importWizardOpen = false;
       appState.paletteOpen = false;
       appState.keymapOpen = false;
+      appState.securityAuditOpen = false;
+      appState.quickAddContext = { open: false };
+      appState.consoleOpen = false;
+      appState.toastVisible = false;
+      appState.privacyCurtainActive = false;
       appState.focusVaultId = null;
       appState.consoleDraft = "";
     }
@@ -125,7 +248,17 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
 
 export {
   appState,
+  registerVaultLockHandler,
+  requestVaultLock,
   setTheme,
+  setMaskingMode,
+  togglePrivacyMask,
+  setActiveProfileScope,
+  openQuickAdd,
+  openRegisterWithPrefill,
+  closeQuickAdd,
+  openSecurityAudit,
+  closeSecurityAudit,
   showToast,
   showNotice,
   clearNotice,

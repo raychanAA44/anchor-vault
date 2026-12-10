@@ -238,6 +238,8 @@ export interface CardAttributes {
   notes?: string;
 }
 
+export type PhoneLineType = "physical_sim" | "esim" | "voip";
+
 export type LineType =
   "physical_sim" |
   "esim" |
@@ -255,6 +257,7 @@ export interface PhoneAttributes {
   number_formatted?: string;
   carrier?: string;
   line_type?: LineType;
+  phone_line_type?: PhoneLineType;
   monthly_fee?: Money;
   owner_identity_id?: string;
   notes?: string;
@@ -3011,4 +3014,468 @@ export interface SyncScanApplyResponse {
 
 export interface SyncConflictEntityIdsResponse {
   entity_ids: string[];
+}
+
+
+// === Anchor Vault v0.8 R6.1 (v6.0 Foundation Types) ===
+
+export type CurrencyCode = "CNY" | "USD" | "JPY" | "EUR" | "HKD";
+
+export type ExtFieldsMap = Record<string, string | number | boolean>;
+
+export type BaseAssetCategory = "profiles" | "payments" | "contacts" | "essentials";
+
+export type ServiceDomain =
+  | "workspace"
+  | "commerce"
+  | "media"
+  | "finance"
+  | "social"
+  | "infrastructure";
+
+export type BuiltinServiceSubcategory =
+  | "ai"
+  | "productivity"
+  | "learning"
+  | "docs"
+  | "shopping"
+  | "local_life"
+  | "travel"
+  | "ticketing"
+  | "video"
+  | "music"
+  | "games"
+  | "reading"
+  | "banking"
+  | "payments_app"
+  | "investing"
+  | "billing"
+  | "messaging"
+  | "social_network"
+  | "community"
+  | "code"
+  | "cloud_host"
+  | "network_domain"
+  | "tools";
+
+export type ServiceSubcategory = BuiltinServiceSubcategory | (string & {});
+
+export interface BaseAssetCategoryMeta {
+  id: BaseAssetCategory;
+  label_zh: string;
+  label_en: string;
+  order: number;
+}
+
+export interface ServiceDomainMeta {
+  id: ServiceDomain;
+  label_zh: string;
+  label_en: string;
+  order: number;
+}
+
+export interface SubcategoryMeta {
+  id: ServiceSubcategory;
+  domain: ServiceDomain;
+  label_zh: string;
+  label_en: string;
+  custom?: boolean;
+}
+
+export type RegisterFieldKey =
+  | "email"
+  | "phone"
+  | "username"
+  | "password"
+  | "card"
+  | "billing"
+  | "proxy"
+  | "address"
+  | "totp"
+  | "backup_email"
+  | "notes";
+
+export type PlatformAuthMethod = "password" | "phone_otp" | "email_otp" | "passkey" | "oauth";
+
+export type PlatformIdentifierType = "email" | "phone" | "username" | "email_or_phone";
+
+export interface PlatformPasswordPolicy {
+  min_length: number;
+  max_length?: number;
+  require_upper: boolean;
+  require_lower: boolean;
+  require_digit: boolean;
+  require_symbol: boolean;
+  allowed_symbols?: string;
+  forbid_spaces?: boolean;
+}
+
+// === Anchor Vault v0.8 R6.5a (2026 平台认证与风控政策维度) ===
+
+export type AuthParadigm =
+  | "password_first"
+  | "passwordless_code"
+  | "phone_sms_first"
+  | "passkey_default"
+  | "sso_preferred";
+
+export type MfaPolicy = "none" | "optional" | "mandatory";
+
+export type RecoveryArtifactType =
+  | "backup_codes_16"
+  | "backup_codes_8"
+  | "recovery_key_28"
+  | "steam_r_code"
+  | "recovery_contact"
+  | "kyc_appeal";
+
+export interface VerificationConstraints {
+  non_voip_phone?: boolean;
+  real_name_kyc?: boolean;
+  immutable_login_id?: boolean;
+  region_locked?: boolean;
+  biometric_id_risk?: boolean;
+  separate_payment_pin?: boolean;
+}
+
+export type DomainExtraFieldKey =
+  | "account_region"
+  | "kyc_identity_id"
+  | "platform_uid"
+  | "org_workspace_id"
+  | "passkey_device"
+  | "payment_pin";
+
+export interface PlatformSpec {
+  id: string;
+  display_name: string;
+  aliases: string[];
+  domain: ServiceDomain;
+  subcategory: ServiceSubcategory;
+  brand_color: string;
+  logo_svg_path: string;
+  logo_viewbox?: string;
+  popularity_rank: number;
+  domains: string[];
+  signup_url: string;
+  auth_methods: PlatformAuthMethod[];
+  identifier_type: PlatformIdentifierType;
+  password_policy: PlatformPasswordPolicy;
+  default_fields: RegisterFieldKey[];
+  optional_fields: RegisterFieldKey[];
+  custom?: boolean;
+  /** R6.5a 2026 平台政策属性（内置 48 平台全量必填，自定义平台自动补默认） */
+  primary_auth_paradigm?: AuthParadigm;
+  mfa_policy?: MfaPolicy;
+  recovery_artifact?: RecoveryArtifactType;
+  verification_constraints?: VerificationConstraints;
+  domain_extra_fields?: DomainExtraFieldKey[];
+  policy_redline?: string;
+}
+
+export interface ResolvedPlatformSpec extends PlatformSpec {
+  primary_auth_paradigm: AuthParadigm;
+  mfa_policy: MfaPolicy;
+  recovery_artifact: RecoveryArtifactType;
+  verification_constraints: VerificationConstraints;
+  domain_extra_fields: DomainExtraFieldKey[];
+  policy_redline: string;
+}
+
+export interface ProfileMeta {
+  id: string;
+  name: string;
+  is_default: boolean;
+  default_currency: CurrencyCode;
+  accent_color: string;
+  ext_fields?: ExtFieldsMap;
+}
+
+export type EssentialCredentialKind = "wifi" | "device" | "pin" | "router";
+
+export type WifiSecurityType = "WPA" | "WEP" | "nopass";
+
+export interface EssentialCredential {
+  id: string;
+  profile_id: string;
+  kind: EssentialCredentialKind;
+  label: string;
+  secret_value: string;
+  pinned_home: boolean;
+  updated_at: string;
+  ssid?: string;
+  wifi_security?: WifiSecurityType;
+  hidden?: boolean;
+  ext_fields?: ExtFieldsMap;
+}
+
+export type BillingCycle = "monthly" | "quarterly" | "yearly" | "one_time";
+
+export type SubscriptionStatus = "active" | "trial" | "paused" | "canceled";
+
+export interface SubscriptionBilling {
+  id: string;
+  account_id: string;
+  payment_method_id?: string;
+  cycle: BillingCycle;
+  amount_minor: number;
+  currency: CurrencyCode;
+  next_renewal_at?: string;
+  auto_renew: boolean;
+  status: SubscriptionStatus;
+  platform_id?: string;
+  service_domain?: ServiceDomain;
+  service_subcategory?: ServiceSubcategory;
+  label?: string;
+  ext_fields?: ExtFieldsMap;
+}
+
+export interface RegistrationTemplatePresetBindings {
+  email_id?: string;
+  phone_id?: string;
+  card_id?: string;
+  address_id?: string;
+  proxy_id?: string;
+}
+
+export interface RegistrationTemplate {
+  id: string;
+  name: string;
+  profile_id?: string;
+  enabled_fields: RegisterFieldKey[];
+  preset_bindings: RegistrationTemplatePresetBindings;
+  source_account_id?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AccountDomainBridge {
+  platform_id?: string;
+  service_domain: ServiceDomain;
+  service_subcategory: ServiceSubcategory;
+}
+
+export type SecurityAuditLevel = "healthy" | "attention" | "critical";
+
+export type SecurityAuditSeverity = "high" | "medium" | "low";
+
+export interface SecurityAuditSignal {
+  score: number;
+  level: SecurityAuditLevel;
+  urgent_count: number;
+  top_issue_label: string;
+}
+
+export interface SecurityAuditItem {
+  id: string;
+  rule_id: string;
+  severity: SecurityAuditSeverity;
+  title: string;
+  detail: string;
+  entity_id?: string;
+  entity_name?: string;
+  action_label?: string;
+}
+
+export interface SecurityAuditAccountInput {
+  id: string;
+  display_name: string;
+  platform_id?: string;
+  profile_id?: string;
+  password_value?: string;
+  password_hmac?: string;
+  linked_payment_profile_id?: string;
+  linked_contact_profile_id?: string;
+}
+
+export interface SecurityAuditCardInput {
+  id: string;
+  display_name: string;
+  profile_id?: string;
+  exp_year?: number;
+  exp_month?: number;
+  status?: string;
+}
+
+export interface SecurityAuditContext {
+  accounts: SecurityAuditAccountInput[];
+  cards: SecurityAuditCardInput[];
+  now?: Date;
+  lang?: "zh" | "en";
+}
+
+export interface SecurityAuditRule {
+  id: string;
+  name: string;
+  evaluate: (ctx: SecurityAuditContext) => SecurityAuditItem[];
+}
+
+export interface SecurityAuditReport {
+  signal: SecurityAuditSignal;
+  items: SecurityAuditItem[];
+  evaluated_rules: string[];
+  generated_at: string;
+}
+
+export interface SubcategorySpendSummary {
+  domain: ServiceDomain;
+  subcategory: ServiceSubcategory;
+  label_zh: string;
+  label_en: string;
+  monthly_minor: number;
+  yearly_minor: number;
+  subscription_count: number;
+  share_ratio: number;
+}
+
+export interface DomainSpendSummary {
+  domain: ServiceDomain;
+  label_zh: string;
+  label_en: string;
+  monthly_minor: number;
+  yearly_minor: number;
+  subscription_count: number;
+  share_ratio: number;
+  subcategories: SubcategorySpendSummary[];
+}
+
+export interface UpcomingRenewalItem {
+  subscription_id: string;
+  account_id: string;
+  label: string;
+  platform_id?: string;
+  domain: ServiceDomain;
+  subcategory: ServiceSubcategory;
+  payment_method_id?: string;
+  next_renewal_at: string;
+  days_until: number;
+  original_amount_minor: number;
+  original_currency: CurrencyCode;
+  converted_amount_minor: number;
+  target_currency: CurrencyCode;
+  auto_renew: boolean;
+}
+
+export interface CardMonthlyLoad {
+  payment_method_id: string;
+  subscription_count: number;
+  monthly_minor: number;
+  yearly_minor: number;
+  currency: CurrencyCode;
+  subscription_ids: string[];
+}
+
+export interface BillingLedgerReport {
+  target_currency: CurrencyCode;
+  monthly_total_minor: number;
+  yearly_total_minor: number;
+  active_count: number;
+  domains: DomainSpendSummary[];
+  upcoming_30d: UpcomingRenewalItem[];
+  card_loads: CardMonthlyLoad[];
+}
+
+
+// === Anchor Vault v0.8 R6.2 (SSO, Lifecycle, Masking & QuickAdd) ===
+
+export type MaskingMode = "head_tail" | "head_only" | "full";
+
+export type MaskFieldKind =
+  | "password"
+  | "cvv"
+  | "pin"
+  | "email"
+  | "phone"
+  | "card"
+  | (string & {});
+
+export type MaskFormatter = (value: string, mode: MaskingMode) => string;
+
+export type AccountAuthMethod =
+  | "password"
+  | "sso"
+  | "phone_otp"
+  | "email_otp"
+  | "passkey";
+
+export type AccountLifecycleStatus =
+  | "active"
+  | "appealing"
+  | "archived"
+  | "deleted_upstream";
+
+export interface BackupRecoveryCode {
+  code: string;
+  used: boolean;
+  used_at?: string;
+}
+
+export interface QuickAddAccountRecord {
+  id: string;
+  profile_id: string;
+  platform_id: string;
+  display_name: string;
+  domain: string;
+  service_domain: ServiceDomain;
+  service_subcategory: ServiceSubcategory;
+  auth_method: AccountAuthMethod;
+  auth_provider_account_id?: string;
+  login_identifier?: string;
+  password_value?: string;
+  password_hmac?: string;
+  original_login_id?: string;
+  lifecycle_status: AccountLifecycleStatus;
+  appeal_cooldown_until?: string;
+  backup_codes?: BackupRecoveryCode[];
+  payment_method_id?: string;
+  linked_payment_profile_id?: string;
+  linked_contact_profile_id?: string;
+  totp_code?: string;
+  account_region?: string;
+  kyc_identity_id?: string;
+  platform_uid?: string;
+  org_workspace_id?: string;
+  passkey_device?: string;
+  recovery_key_single?: string;
+  needs_credentials?: boolean;
+  last_used_at: string;
+  use_count: number;
+  created_at: string;
+}
+
+export interface QuickAddAccountInput {
+  profile_id: string;
+  platform_id: string;
+  display_name: string;
+  domain?: string;
+  service_domain?: ServiceDomain;
+  service_subcategory?: ServiceSubcategory;
+  auth_method: AccountAuthMethod;
+  auth_provider_account_id?: string;
+  login_identifier?: string;
+  password_value?: string;
+  original_login_id?: string;
+  backup_codes?: BackupRecoveryCode[];
+  payment_method_id?: string;
+  account_region?: string;
+  kyc_identity_id?: string;
+  platform_uid?: string;
+  org_workspace_id?: string;
+  passkey_device?: string;
+  recovery_key_single?: string;
+  needs_credentials?: boolean;
+  billing?: {
+    cycle: BillingCycle;
+    amount_minor: number;
+    currency: CurrencyCode;
+    auto_renew?: boolean;
+  };
+}
+
+export interface QuickSetupPayload {
+  profile_name: string;
+  default_currency: CurrencyCode;
+  primary_contact?: string;
+  masking_mode: MaskingMode;
+  selected_platform_ids: string[];
 }

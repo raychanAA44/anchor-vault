@@ -403,3 +403,73 @@ export function formatDisplayPath(raw: string | null | undefined): string {
   if (!raw) return "";
   return raw.replace(/\\\\+/g, "\\");
 }
+
+
+// === Anchor Vault v0.8 R6.1 Bilingual Taxonomy & Engine Terms ===
+import {
+  getBaseCategoryLabel,
+  getServiceDomainLabel,
+  getSubcategoryLabel,
+} from "./registry/categoryTaxonomy";
+import type {
+  BaseAssetCategory,
+  BillingCycle,
+  EssentialCredentialKind,
+  SecurityAuditLevel,
+  ServiceDomain,
+  ServiceSubcategory,
+} from "./types";
+
+export function baseAssetCategoryLabel(
+  category: BaseAssetCategory,
+  lang: "zh" | "en" = appState.lang,
+): string {
+  return getBaseCategoryLabel(category, lang);
+}
+
+export function serviceDomainLabel(
+  domain: ServiceDomain,
+  lang: "zh" | "en" = appState.lang,
+): string {
+  return getServiceDomainLabel(domain, lang);
+}
+
+export function serviceSubcategoryLabel(
+  subcategory: ServiceSubcategory,
+  lang: "zh" | "en" = appState.lang,
+  domain?: ServiceDomain,
+): string {
+  return getSubcategoryLabel(subcategory, lang, domain);
+}
+
+export function essentialKindLabel(
+  kind: EssentialCredentialKind,
+  lang: "zh" | "en" = appState.lang,
+): string {
+  const zh = lang === "zh";
+  if (kind === "wifi") return zh ? "Wi-Fi 网络" : "Wi-Fi";
+  if (kind === "device") return zh ? "设备登录" : "Device Login";
+  if (kind === "pin") return zh ? "门禁 PIN" : "Access PIN";
+  return zh ? "路由器 / NAS" : "Router / NAS";
+}
+
+export function billingCycleLabel(
+  cycle: BillingCycle,
+  lang: "zh" | "en" = appState.lang,
+): string {
+  const zh = lang === "zh";
+  if (cycle === "monthly") return zh ? "按月" : "Monthly";
+  if (cycle === "quarterly") return zh ? "按季" : "Quarterly";
+  if (cycle === "yearly") return zh ? "按年" : "Yearly";
+  return zh ? "买断" : "One-time";
+}
+
+export function securityAuditLevelLabel(
+  level: SecurityAuditLevel,
+  lang: "zh" | "en" = appState.lang,
+): string {
+  const zh = lang === "zh";
+  if (level === "critical") return zh ? "需立即处理" : "Action Needed";
+  if (level === "attention") return zh ? "建议关注" : "Attention";
+  return zh ? "安全良好" : "Healthy";
+}

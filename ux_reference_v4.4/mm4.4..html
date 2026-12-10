@@ -1,0 +1,960 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Anchor Vault v4.4 · Bilingual Unified Prototype</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Serif+SC:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --f-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+    --f-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+
+    --bg-0: #0A0908;
+    --bg-1: #100F0D;
+    --bg-2: #161411;
+    --bg-3: #1D1A16;
+    --bg-in: #080706;
+    --hov: rgba(202, 168, 98, 0.055);
+    --act: rgba(202, 168, 98, 0.115);
+
+    --l-1: rgba(240, 235, 226, 0.075);
+    --l-2: rgba(240, 235, 226, 0.15);
+    --l-g: rgba(202, 168, 98, 0.45);
+
+    --t-1: #F0ECE3;
+    --t-2: #C8C2B6;
+    --t-3: #8D877B;
+    --t-4: #5C574E;
+
+    --gold: #CAA862;
+    --ivory: #DCD5C7;
+    --err: #D45B5B;
+    --warn: #DDA03B;
+    --ok: #4AA678;
+
+    --pocket-bg: #12110F;
+    --pocket-edge: rgba(202, 168, 98, 0.28);
+    --pocket-stitch: rgba(202, 168, 98, 0.22);
+  }
+
+  html[data-theme="light"] {
+    --bg-0: #F4F0E7;
+    --bg-1: #ECE7DC;
+    --bg-2: #FAF7F1;
+    --bg-3: #FFFFFF;
+    --bg-in: #EAE3D5;
+    --hov: rgba(140, 102, 32, 0.055);
+    --act: rgba(140, 102, 32, 0.11);
+    --l-1: rgba(28, 24, 18, 0.09);
+    --l-2: rgba(28, 24, 18, 0.17);
+    --l-g: rgba(140, 102, 32, 0.48);
+    --t-1: #1C1A16;
+    --t-2: #433E35;
+    --t-3: #736C5F;
+    --t-4: #9E9689;
+    --gold: #8F6922;
+    --ivory: #3E3931;
+    --err: #BA3A3A;
+    --warn: #B57816;
+    --ok: #207F50;
+
+    --pocket-bg: #DFD8C8;
+    --pocket-edge: rgba(140, 102, 32, 0.35);
+    --pocket-stitch: rgba(140, 102, 32, 0.3);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100vh; width: 100vw; overflow: hidden;
+    background: var(--bg-0); color: var(--t-2);
+    font-family: var(--f-serif); font-size: 13px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+  ::-webkit-scrollbar { width: 4px; height: 4px; }
+  ::-webkit-scrollbar-thumb { background: var(--l-2); border-radius: 2px; }
+
+  /* 统一全局四段骨架：44px 顶栏 + 1fr 主舞台 + 底部 IDE 控制台 + 28px 底栏 */
+  #app { display: grid; grid-template-rows: 44px 1fr auto 28px; height: 100vh; width: 100vw; }
+  body.masked #top { border-bottom-color: var(--gold); }
+
+  #pulseLine {
+    position: fixed; top: 0; left: 0; height: 1.5px; width: 0; z-index: 99;
+    background: var(--gold); opacity: 0; pointer-events: none; transition: width 0.3s ease, opacity 0.25s;
+  }
+
+  /* 顶栏 44px 锁死 */
+  #top {
+    height: 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px; background: var(--bg-0); border-bottom: 1px solid var(--l-1); user-select: none;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--t-1); letter-spacing: 0.08em; }
+  .nav { display: flex; gap: 4px; margin-left: 24px; }
+  .nav-b {
+    position: relative; border: none; background: transparent; color: var(--t-3);
+    font-family: var(--f-serif); font-size: 13px; padding: 6px 12px; cursor: pointer; letter-spacing: 0.06em;
+  }
+  .nav-b:hover { color: var(--t-1); }
+  .nav-b.on { color: var(--gold); font-weight: 600; }
+  .nav-b.on::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: -8px; height: 1.5px; background: var(--gold); }
+
+  /* 统一基础微控件（2px 圆角） */
+  .lnk { border: none; background: transparent; color: var(--t-3); font-family: var(--f-serif); font-size: 12px; padding: 3px 8px; border-radius: 2px; cursor: pointer; transition: all 0.13s; }
+  .lnk:hover { color: var(--t-1); background: var(--hov); }
+  .btn {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+    border-radius: 2px; border: 1px solid var(--l-2); background: var(--bg-2);
+    color: var(--t-2); font-family: var(--f-serif); font-size: 12px; cursor: pointer; transition: all 0.13s; white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .btn-gold { background: var(--gold); border-color: var(--gold); color: #12100C; font-weight: 600; }
+  .btn-gold:hover { background: #D8B975; border-color: #D8B975; color: #12100C; }
+  .btn-xs { padding: 2px 7px; font-size: 11.5px; }
+  .cp {
+    display: inline-flex; align-items: center; gap: 3px;
+    border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
+    font-family: var(--f-serif); font-size: 11px; height: 22px; padding: 0 7px; border-radius: 2px;
+    cursor: pointer; transition: all 0.13s; white-space: nowrap; user-select: none;
+  }
+  .cp:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .cp.ok { border-color: var(--ok); color: var(--ok); }
+  .cp.gold { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px;
+    border-radius: 2px; border: 1px solid var(--l-1); font-size: 10.5px; color: var(--t-3); white-space: nowrap;
+  }
+  .tag-g { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .tag-r { border-color: rgba(212,91,91,0.45); color: var(--err); background: rgba(212,91,91,0.08); }
+  .tag-w { border-color: rgba(221,160,59,0.45); color: var(--warn); background: rgba(221,160,59,0.08); }
+  .tag-ok { border-color: rgba(74,166,120,0.4); color: var(--ok); background: rgba(74,166,120,0.08); }
+
+  .dot-ok { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); display: inline-block; flex-shrink: 0; }
+  .dot-warn { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); display: inline-block; flex-shrink: 0; }
+  .dot-err { width: 6px; height: 6px; border-radius: 50%; background: var(--err); display: inline-block; flex-shrink: 0; }
+
+  .seg { display: inline-flex; padding: 2px; background: var(--bg-0); border: 1px solid var(--l-2); border-radius: 2px; }
+  .seg-b {
+    border: none; background: transparent; color: var(--t-3); font-family: var(--f-serif);
+    font-size: 11.5px; padding: 2px 9px; border-radius: 2px; cursor: pointer; transition: all 0.13s;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .seg-b:hover { color: var(--t-1); }
+  .seg-b.on { background: var(--act); color: var(--gold); font-weight: 600; box-shadow: inset 0 0 0 1px var(--l-g); }
+
+  input[type="text"], select {
+    background: var(--bg-in); border: 1px solid var(--l-2); color: var(--t-1);
+    border-radius: 2px; padding: 3px 8px; font-family: var(--f-serif); font-size: 12px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--gold); }
+
+  /* 统一次级工具栏：40px 锁死 */
+  .sub-bar {
+    height: 40px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 22px; background: var(--bg-1); border-bottom: 1px solid var(--l-1); position: relative;
+  }
+
+  .main-stage { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+
+  /* ================= 1. 总览 (Overview) ================= */
+  .ov { display: grid; grid-template-rows: 1fr 158px; height: 100%; overflow: hidden; }
+  .ov-up { display: grid; grid-template-columns: 1.15fr 1.05fr; min-height: 0; border-bottom: 1px solid var(--l-1); }
+  .ov-left { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--l-1); }
+  .ledger { flex: 1; overflow-y: auto; }
+  .l-row {
+    display: grid; grid-template-columns: 26px 1fr auto auto; align-items: center; gap: 10px;
+    padding: 9px 14px; border-bottom: 1px solid var(--l-1); cursor: pointer; transition: background 0.13s;
+  }
+  .l-row:hover { background: var(--hov); }
+  .l-row.hit { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+  .monogram {
+    width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+    font-family: var(--f-mono); font-size: 10px; color: var(--t-3); border: 1px solid var(--l-1); border-radius: 2px;
+  }
+
+  /* 拟态卡包 */
+  .wallet-wing { display: grid; grid-template-rows: 40px 1fr; min-height: 0; background: var(--bg-1); overflow: hidden; }
+  .wallet-stage { display: grid; grid-template-columns: 256px 1fr; min-height: 0; overflow: hidden; }
+  .pocket-zone { padding: 10px 14px 10px 18px; border-right: 1px solid var(--l-1); display: flex; flex-direction: column; min-height: 0; }
+  .card-stack { position: relative; width: 100%; flex: 1; min-height: 0; }
+  .phys-card {
+    position: absolute; left: 0; right: 0; height: 132px; border-radius: 10px; padding: 11px 13px;
+    cursor: pointer; user-select: none; display: flex; flex-direction: column; justify-content: space-between;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 -4px 14px rgba(0,0,0,0.55), 0 6px 16px rgba(0,0,0,0.4);
+    transition: transform 0.24s ease, top 0.24s ease; overflow: hidden;
+  }
+  .phys-card.tucked:hover { transform: translateY(-7px); }
+  .mat-obsidian { background: linear-gradient(135deg, #1E1C18 0%, #11100E 65%, #1A1712 100%); border: 1px solid rgba(202,168,98,0.42); color: #F2EDE2; }
+  .mat-carbon   { background: linear-gradient(135deg, #222226 0%, #121215 65%, #1D1D22 100%); border: 1px solid rgba(180,180,195,0.28); color: #ECECEF; }
+  .mat-forest   { background: linear-gradient(135deg, #172B24 0%, #0E1B16 68%, #1D352C 100%); border: 1px solid rgba(110,185,150,0.32); color: #E6F2EC; }
+  .pocket-lip { position: relative; z-index: 20; height: 42px; margin-top: -22px; pointer-events: none; flex-shrink: 0; }
+  .card-ins { padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+  .copy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .cm-btn { padding: 5px 8px; border-radius: 2px; border: 1px solid var(--l-1); background: var(--bg-2); text-align: left; cursor: pointer; }
+  .cm-btn:hover { border-color: var(--l-g); background: var(--act); }
+
+  /* 底部三联行为遥测 */
+  .telemetry { display: grid; grid-template-columns: 1.35fr 0.95fr 1fr; background: var(--bg-0); min-height: 0; }
+  .t-cell { padding: 9px 18px 8px; border-right: 1px solid var(--l-1); display: flex; flex-direction: column; min-height: 0; }
+  .t-cell:last-child { border-right: none; }
+  .t-head { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 4px; }
+
+  /* ================= 2. 资产库 (Vault) ================= */
+  .vault-grid { display: grid; grid-template-columns: 210px 300px 1fr; height: 100%; overflow: hidden; }
+  .v-col { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-right: 1px solid var(--l-1); }
+  .v-col:last-child { border-right: none; }
+  .v-body { flex: 1; overflow-y: auto; padding: 8px 10px; }
+  .v-item { padding: 8px 10px; border-radius: 2px; cursor: pointer; margin-bottom: 2px; border: 1px solid transparent; }
+  .v-item:hover { background: var(--hov); }
+  .v-item.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+
+  /* ================= 3. 注册台 (Registration) ================= */
+  .reg-split { display: grid; grid-template-columns: 1.04fr 1fr; flex: 1; min-height: 0; overflow: hidden; }
+  .compose-pane { display: flex; flex-direction: column; overflow-y: auto; padding: 10px 22px; border-right: 1px solid var(--l-1); }
+  .block { position: relative; padding: 8px 0 9px 10px; margin-left: -10px; border-bottom: 1px solid var(--l-1); transition: background 0.2s, box-shadow 0.2s, opacity 0.15s; }
+  .block.unchecked { opacity: 0.45; }
+  .block.unchecked:hover { opacity: 0.85; }
+  .block.flash { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+  .blk-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+  .blk-title { font-size: 12px; font-weight: 600; color: var(--t-2); display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .blk-title input { accent-color: var(--gold); }
+  .pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 2px; border: 1px solid var(--l-1); background: var(--bg-1); color: var(--t-3); font-size: 11.5px; cursor: pointer; }
+  .pill:hover { border-color: var(--l-2); color: var(--t-1); }
+  .pill.on { border-color: var(--gold); background: var(--act); color: var(--t-1); font-weight: 500; }
+
+  .sheet-pane { display: flex; flex-direction: column; min-height: 0; padding: 10px 20px; background: var(--bg-1); }
+  .sheet-list { flex: 1; overflow-y: auto; }
+  .sh-group { font-size: 10px; font-family: var(--f-mono); color: var(--t-4); letter-spacing: 0.08em; padding: 7px 2px 3px; border-bottom: 1px solid var(--l-1); display: flex; justify-content: space-between; align-items: center; }
+  .sh-row { display: grid; grid-template-columns: 92px 1fr auto; align-items: center; gap: 8px; height: 32px; padding: 0 2px; border-bottom: 1px solid var(--l-1); }
+  .sh-k { font-size: 11px; color: var(--t-4); white-space: nowrap; }
+  .sh-cell { min-width: 0; height: 24px; display: flex; align-items: center; }
+  .sh-val, .sh-input, .sh-select { width: 100%; height: 24px; line-height: 22px; padding: 0 6px; font-family: var(--f-mono); font-size: 12px; color: var(--t-1); border-radius: 2px; border: 1px solid transparent; background: transparent; box-sizing: border-box; outline: none; }
+  .sh-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+  .sh-val:hover { background: var(--hov); border-color: var(--l-1); }
+  .sh-input { background: var(--bg-in); border-color: var(--gold); }
+  .sh-select { font-family: var(--f-serif); padding: 0 4px; cursor: pointer; }
+  .sh-select option { background: var(--bg-2); color: var(--t-1); }
+  .otp-hint { margin-top: 6px; padding: 5px 10px; border: 1px solid var(--l-g); background: var(--act); border-radius: 2px; display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; flex-shrink: 0; }
+
+  /* ================= 4. 邮箱中枢 (Mail Hub) ================= */
+  .mail-hub { display: grid; grid-template-columns: 230px 1fr 370px; flex: 1; min-height: 0; overflow: hidden; }
+  .mh-col { display: flex; flex-direction: column; min-height: 0; overflow: hidden; border-right: 1px solid var(--l-1); }
+  .mh-col:last-child { border-right: none; }
+  .msg-row { padding: 9px 14px; border-bottom: 1px solid var(--l-1); cursor: pointer; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; }
+  .msg-row:hover { background: var(--hov); }
+  .msg-row.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); }
+  .privacy-bar { padding: 6px 10px; border: 1px solid var(--l-2); background: var(--bg-0); border-radius: 2px; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; color: var(--t-3); }
+
+  /* ================= 5. 关联图谱 (Relation Graph) ================= */
+  .g-body { display: flex; flex: 1; min-height: 0; overflow: hidden; position: relative; }
+  .canvas-wrap { flex: 1; position: relative; overflow: hidden; background: var(--bg-0); cursor: grab; }
+  .inspector { width: 0; overflow: hidden; flex-shrink: 0; background: var(--bg-1); border-left: 0 solid var(--l-1); transition: width 0.18s ease; }
+  .inspector.open { width: 310px; border-left-width: 1px; }
+
+  /* ================= 底部 IDE 指令台 ================= */
+  .ide-console { display: flex; flex-direction: column; background: var(--bg-1); border-top: 1px solid var(--l-g); overflow: hidden; position: relative; transition: height 0.16s ease; }
+  .ide-console.closed { height: 0 !important; border-top-width: 0; }
+  .ide-console.resizing { transition: none; }
+  .ide-resizer { position: absolute; top: 0; left: 0; right: 0; height: 5px; cursor: ns-resize; z-index: 15; }
+  .ide-bar { height: 31px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; background: var(--bg-0); border-bottom: 1px solid var(--l-1); user-select: none; }
+  .ide-tabs { display: flex; align-items: center; gap: 16px; }
+  .ide-tab { position: relative; border: none; background: transparent; color: var(--t-3); font-family: var(--f-serif); font-size: 12px; padding: 5px 2px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+  .ide-tab.on { color: var(--gold); font-weight: 600; }
+  .ide-tab.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1.5px; background: var(--gold); }
+  .ide-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 0.92fr 1.18fr; overflow: hidden; }
+  .ide-left { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--l-1); background: var(--bg-in); }
+  .prompt-line { display: flex; align-items: center; gap: 8px; padding: 5px 14px; border-bottom: 1px solid var(--l-1); flex-shrink: 0; }
+  .prompt-in { flex: 1; border: none !important; background: transparent !important; padding: 0 !important; height: 22px; font-family: var(--f-mono) !important; font-size: 12px !important; color: var(--t-1) !important; }
+  .trace-pane { flex: 1; overflow-y: auto; padding: 7px 14px; font-family: var(--f-mono); font-size: 11px; display: flex; flex-direction: column; gap: 4px; }
+  .ide-right, .ide-full { flex: 1; min-height: 0; overflow-y: auto; padding: 9px 18px; background: var(--bg-1); }
+  .art-cell { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 9px; background: var(--bg-0); border: 1px solid var(--l-1); border-radius: 2px; font-size: 11.5px; margin-bottom: 5px; }
+
+  #foot { height: 28px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; background: var(--bg-0); border-top: 1px solid var(--l-1); font-size: 11px; color: var(--t-4); user-select: none; }
+  .f-btn { border: none; background: transparent; color: var(--t-3); font-family: var(--f-serif); font-size: 11px; cursor: pointer; padding: 2px 7px; border-radius: 2px; }
+  .f-btn.on { color: var(--gold); background: var(--act); font-weight: 500; }
+
+  #toast { position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%) translateY(6px); background: var(--bg-3); border: 1px solid var(--gold); color: var(--t-1); padding: 5px 14px; border-radius: 2px; font-size: 12px; opacity: 0; pointer-events: none; transition: all 0.15s; z-index: 99; }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<div id="pulseLine"></div>
+
+<div id="app">
+  <header id="top">
+    <div style="display:flex;align-items:center;">
+      <div class="brand">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/><circle cx="12" cy="12" r="2.6" stroke="var(--t-1)" stroke-width="1.3"/></svg>
+        <span>Anchor Vault</span>
+      </div>
+      <nav class="nav" id="topNav"></nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;" id="topRight"></div>
+  </header>
+
+  <main class="main-stage" id="mainStage"></main>
+
+  <section class="ide-console" id="ideConsole" style="height:196px;">
+    <div class="ide-resizer" id="ideResizer"></div>
+    <div class="ide-bar" id="ideBar"></div>
+    <div id="ideContent" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;"></div>
+  </section>
+
+  <footer id="foot">
+    <div style="display:flex;align-items:center;gap:8px;" id="footLeft"></div>
+    <div style="display:flex;align-items:center;gap:10px;" id="footRight"></div>
+  </footer>
+</div>
+
+<div id="toast"></div>
+
+<script>
+/* ================= 1. 中英双语专业术语词典 (zh / en) ================= */
+const I18N = {
+  zh: {
+    nav_ov: '总览', nav_va: '资产库', nav_re: '注册台', nav_ma: '邮箱中枢', nav_gr: '关联图谱',
+    theme_l: '宣纸亮色', theme_d: '深渊墨金', mask_off: '隐私遮蔽 ⌘.', mask_on: '遮蔽已开',
+    sim_otp: '模拟收码', lang_btn: 'EN',
+    cmd_tab: '指令台', tool_tab: '本地工具', mcp_tab: '外部协议', collapse: '收起',
+    pending: '待审变更', console_btn: '指令台 ⌘J',
+    // Overview
+    qa_title: '快捷访问', qa_sub: '隐私复制实时计入行为遥测', copy_pwd: '密码', copy_key: '密钥',
+    all_cards: '全部卡包', hold_reveal: '按住显露', reveal: '显露',
+    c_num: '1 · 卡号', c_exp: '2 · 效期', c_cvv: '3 · CVV', c_zip: '4 · 邮编',
+    tel_pulse: '60 日取用脉冲标尺', tel_quad: '频次 × 关联象限仪', tel_hub: '枢纽承重弦流',
+    // Vault
+    va_dirs: '资产目录', va_list: '档案清单', va_detail: '凭据本体与历史',
+    va_history: '历史版本栈', va_copy: '隐私复制',
+    // Registration
+    reg_plat: '目标平台', reg_grp: '归属分组', reg_basic: '基础注册', reg_full: '完整档案',
+    src_manual: '手动', src_rule: '规则', src_ai: '助手',
+    auth_pwd: '账密', pwd_habit: '习惯公式', pwd_phrase: '易记词组', pwd_rand: '随机强密',
+    card_bill: '随卡账单', custom_addr: '独立地址', commit_reg: '确认入库',
+    // Mail Hub
+    mh_boxes: '纳管邮箱', mh_all: '全部收件', mh_disc: '发现未纳管账号', mh_scan: '扫描未纳管',
+    mh_draft: '创建档案草案', mh_blocked: '已拦截远程图片与追踪像素，保护当前出口 IP',
+    mh_bound: '资产库已绑账号反查',
+    // Graph
+    gr_all: '全部脉络', gr_taint: '风险传导', gr_shadow: '隐性关联', gr_conf: '跨组冲突',
+    gr_force: '物理星图', gr_layer: '分层拓扑', gr_adv: '隔离整改建议',
+    // Toast
+    copied: '已隐私复制'
+  },
+  en: {
+    nav_ov: 'Overview', nav_va: 'Vault', nav_re: 'Registration', nav_ma: 'Mail Hub', nav_gr: 'Relation Graph',
+    theme_l: 'Paper Light', theme_d: 'Obsidian Dark', mask_off: 'Privacy Mask ⌘.', mask_on: 'Masked',
+    sim_otp: 'Sim OTP', lang_btn: '中文',
+    cmd_tab: 'Command Console', tool_tab: 'Local Tools', mcp_tab: 'External MCP', collapse: 'Hide',
+    pending: 'Pending Changes', console_btn: 'Console ⌘J',
+    // Overview
+    qa_title: 'Quick Access', qa_sub: 'Masked copy updates local telemetry live', copy_pwd: 'Pass', copy_key: 'Key',
+    all_cards: 'All Cards', hold_reveal: 'Hold to Reveal', reveal: 'Reveal',
+    c_num: '1 · Number', c_exp: '2 · Expiry', c_cvv: '3 · CVV', c_zip: '4 · ZIP',
+    tel_pulse: '60D Usage Pulse', tel_quad: 'Usage × Degree', tel_hub: 'Hub Load Threads',
+    // Vault
+    va_dirs: 'Categories', va_list: 'Records', va_detail: 'Record & Version History',
+    va_history: 'Field History', va_copy: 'Masked Copy',
+    // Registration
+    reg_plat: 'Platform', reg_grp: 'Group', reg_basic: 'Basic', reg_full: 'Full Profile',
+    src_manual: 'Manual', src_rule: 'Rule-Based', src_ai: 'Assisted',
+    auth_pwd: 'Password', pwd_habit: 'Pattern', pwd_phrase: 'Passphrase', pwd_rand: 'Random',
+    card_bill: 'Card Billing', custom_addr: 'Custom Address', commit_reg: 'Commit to Vault',
+    // Mail Hub
+    mh_boxes: 'Mailboxes', mh_all: 'All Mail', mh_disc: 'Unmanaged Accounts', mh_scan: 'Discover Unmanaged',
+    mh_draft: 'Draft Record', mh_blocked: 'Remote images & trackers blocked to protect IP',
+    mh_bound: 'Linked Vault Records',
+    // Graph
+    gr_all: 'All Relations', gr_taint: 'Risk Propagation', gr_shadow: 'Implicit Linkage', gr_conf: 'Cross-Group Conflict',
+    gr_force: 'Force Graph', gr_layer: 'Layered', gr_adv: 'Isolation Advisory',
+    // Toast
+    copied: 'Masked Copied'
+  }
+};
+const t = (k) => I18N[st.lang][k] || k;
+
+/* ================= 2. 统一全局共享状态库 ================= */
+const DB = {
+  identities: [
+    { id: 'id-3', name: 'Anchor LLC', first: 'Ray', last: 'Chen', region: 'US-DE', addr: '8 The Green, Ste A, Dover, DE', zip: '19901' },
+    { id: 'id-1', name: 'Ray Chen',   first: 'Ray', last: 'Chen', region: 'US-CA', addr: '5056 Marlin Way, Oxnard, CA', zip: '93035' },
+    { id: 'id-2', name: 'Kenji Sato', first: 'Kenji', last: 'Sato', region: 'JP-TYO', addr: '2-14-8 Dogenzaka, Tokyo', zip: '150-0043' }
+  ],
+  cards: [
+    { id: 'c-6', owner: 'id-3', bank: 'Brex Corporate', last4: '1185', num: '5412 7534 9081 1185', exp: '07/29', cvv: '921', zip: '19901', mat: 'mat-carbon', status: 'ok' },
+    { id: 'c-1', owner: 'id-1', bank: 'Mercury Visa',   last4: '4829', num: '4532 8810 4920 4829', exp: '12/26', cvv: '842', zip: '93035', mat: 'mat-obsidian', status: 'err' },
+    { id: 'c-4', owner: 'id-2', bank: 'Wise Japan',     last4: '9910', num: '5289 3014 7721 9910', exp: '01/28', cvv: '319', zip: '150-0043', mat: 'mat-forest', status: 'ok' }
+  ],
+  mailboxes: [
+    { id: 'em-3', addr: 'ops@anchor.studio', proto: 'Cloudflare Worker', net: 'Direct', status: 'ok' },
+    { id: 'em-1', addr: 'rayyy@gmail.com',   proto: 'Gmail OAuth 2.0',   net: 'US-CA Proxy', status: 'ok' },
+    { id: 'em-2', addr: 'jinnan@outlook.jp', proto: 'Outlook Modern',    net: 'JP-TYO Proxy', status: 'warn' }
+  ],
+  accounts: [
+    { id: 'a-1', code: 'ST', name: 'Stripe · DE',      cat: 'Finance', region: 'US-DE',  group: 'Overseas A', emailId: 'em-3', cardId: 'c-6', status: 'ok',   uses: 29, deg: 5, val: 'Anchor_Stri#2026', key: 'rk_live_51Pq', history: ['2026-06-10: Anchor_Stri#2025'] },
+    { id: 'a-2', code: 'AW', name: 'AWS · us-east-1',  cat: 'Cloud',   region: 'US-CA',  group: 'Overseas A', emailId: 'em-1', cardId: 'c-1', status: 'ok',   uses: 34, deg: 6, val: 'Anchor_Aws#2026',  key: 'AKIAIOSFODNN7', history: ['2026-07-14: Aws_Init2025#88'] },
+    { id: 'a-3', code: 'OA', name: 'OpenAI · Main',    cat: 'AI',      region: 'US-CA',  group: 'Daily',      emailId: 'em-1', cardId: 'c-1', status: 'err',  uses: 42, deg: 5, val: 'Anchor_Open#2026', key: 'sk-proj-9aK4', history: ['2026-05-02: Op_Legacy#99'] },
+    { id: 'a-4', code: 'OC', name: 'Oracle · Tokyo',   cat: 'Cloud',   region: 'JP-TYO', group: 'APAC Node',  emailId: 'em-2', cardId: 'c-4', status: 'warn', uses: 18, deg: 4, val: 'Anchor_Orac#2026', key: '138.2.44.19',  history: [] },
+    { id: 'a-5', code: 'OB', name: 'Oracle · Old-US',  cat: 'Cloud',   region: 'US-CA',  group: 'Overseas A', emailId: 'em-1', cardId: 'c-1', status: 'banned', uses: 0, deg: 4, val: 'Old_Banned#24',  key: '', history: [] }
+  ],
+  mails: [
+    { id: 'm-1', box: 'em-3', ts: '22:38', from: 'noreply@oracle.com', platform: 'Oracle Cloud', to: 'ops@anchor.studio', kind: 'OTP', subject: 'Oracle Cloud Verification Code', otp: '749208', trackers: 1, discovered: false, actioned: false, extracted: 'OTP 749208', body: 'Use code 749208 to verify your registration.' },
+    { id: 'm-2', box: 'em-3', ts: '22:15', from: 'billing@vercel.com', platform: 'Vercel',       to: 'ops@anchor.studio', kind: 'Receipt', subject: 'Welcome to Vercel Team Pro', otp: null, trackers: 3, discovered: true, actioned: false, extracted: 'Vercel Team Pro · $20/m · team_9aK2mZ', body: 'Your Vercel Team Pro workspace is now active.' },
+    { id: 'm-3', box: 'em-2', ts: '21:14', from: 'support@oracle.com', platform: 'Oracle Cloud', to: 'jinnan@outlook.jp', kind: 'Ticket', subject: 'Re: Case SR-3-38819204', otp: null, trackers: 2, discovered: false, actioned: true, extracted: 'Ticket SR-3-38819204 · Billing ZIP verification', body: 'Please confirm your billing postal code 150-0043.' }
+  ],
+  pending: [
+    { id: 'p-1', src: 'External MCP (Claude Code)', kind: 'Isolation', title: 'Rebind OpenAI *4829 -> *1185', desc: 'Resolve cross-group conflict via vault://soul.', checked: true }
+  ],
+  pulse60: Array.from({ length: 60 }, (_, i) => (i === 59 ? 12 : Math.round(3 + (Math.sin(i * 0.45) + 1) * 4 + ((i * 13) % 6))))
+};
+
+const st = {
+  lang: 'zh',
+  theme: 'dark',
+  mask: false,
+  page: 'overview',       // overview | vault | register | mail | graph
+
+  // Overview
+  activeOwner: 'all',
+  activeCardId: 'c-6',
+
+  // Vault
+  vaultCat: 'All',
+  vaultSelId: 'a-1',
+
+  // Registration
+  regPlat: 'Oracle Cloud',
+  regSource: 'manual',    // manual | rule | ai
+  regAuth: 'password',
+  regPwdMode: 'habit',
+  regChecked: { email: true, phone: true, proxy: true, id: true, card: true, addr: true },
+  regSlots: { id: 'id-3', email: 'em-3', card: 'c-6' },
+  regAddrLocked: true,
+  liveOtp: { code: '749208', from: 'noreply@oracle.com' },
+
+  // Mail Hub
+  mailBox: 'all',
+  mailSelId: 'm-1',
+
+  // Graph
+  graphFilter: 'all',
+  graphLayout: 'force',
+  graphSelId: null,
+
+  // Bottom Console
+  consoleOpen: true,
+  consoleH: 196,
+  consoleTab: 'cmd',
+  smState: 'IDLE',
+  route: 'ollama',
+  trace: [],
+  artifact: null
+};
+
+const $ = (id) => document.getElementById(id);
+const m = (v) => st.mask ? '••••••' : v;
+function pulse() { const p = $('pulseLine'); p.style.opacity = '1'; p.style.width = '80%'; setTimeout(() => p.style.width = '100%', 120); setTimeout(() => { p.style.opacity = '0'; p.style.width = '0'; }, 380); }
+function toast(s) { const el = $('toast'); el.textContent = s; el.classList.add('show'); clearTimeout(window._t); window._t = setTimeout(() => el.classList.remove('show'), 1900); }
+function cp(val, lbl, btn) {
+  if (st.mask) return toast(st.lang === 'zh' ? '隐私遮蔽已开，禁止复制' : 'Privacy Mask active');
+  navigator.clipboard?.writeText(String(val)).catch(() => {});
+  DB.pulse60[59] += 1;
+  if (btn) { const o = btn.textContent; btn.classList.add('ok'); btn.textContent = 'OK'; setTimeout(() => { btn.classList.remove('ok'); btn.textContent = o; }, 700); }
+  toast(`${t('copied')}: ${lbl}`);
+  if (st.page === 'overview') renderOverview();
+}
+
+/* 局部 DOM 按住显露（0 重绘、绝不卡死） */
+const peeks = new Map();
+function holdShow(id, real, masked) { if (st.mask) return; const el = $(id); if (el) { peeks.set(id, masked); el.textContent = real; } }
+function holdHide(id) { const el = $(id); if (el && peeks.has(id)) el.textContent = peeks.get(id); peeks.delete(id); }
+window.addEventListener('mouseup', () => { peeks.forEach((mv, id) => { const el = $(id); if (el) el.textContent = mv; }); peeks.clear(); });
+
+/* ================= 3. 顶栏与底栏 ================= */
+function renderChrome() {
+  const discCnt = DB.mails.filter(x => x.discovered && !x.actioned).length;
+  const navs = [
+    ['overview', t('nav_ov')],
+    ['vault',    t('nav_va')],
+    ['register', t('nav_re')],
+    ['mail',     t('nav_ma') + (discCnt ? ` (${discCnt})` : '')],
+    ['graph',    t('nav_gr')]
+  ];
+  $('topNav').innerHTML = navs.map(([k, l]) =>
+    `<button class="nav-b ${st.page===k?'on':''}" onclick="switchPage('${k}')">${l}</button>`
+  ).join('');
+
+  $('topRight').innerHTML = `
+    <button class="lnk" onclick="simOtp()">${t('sim_otp')}</button>
+    <button class="cp" onclick="toggleLang()">${t('lang_btn')}</button>
+    <button class="lnk" onclick="toggleTheme()">${st.theme==='dark'?t('theme_l'):t('theme_d')}</button>
+    <button class="lnk" onclick="toggleMask()">${st.mask?t('mask_on'):t('mask_off')}</button>`;
+
+  const pCnt = DB.pending.filter(p => p.checked).length;
+  $('footLeft').innerHTML = `<button class="f-btn ${st.consoleOpen?'on':''}" onclick="toggleConsole()">${t('console_btn')}</button><span>SQLCipher · 0px Shift · Bilingual SSOT</span>`;
+  $('footRight').innerHTML = `
+    ${pCnt ? `<button class="f-btn on" onclick="toggleConsole(true);st.consoleTab='mcp';renderConsole();">${t('pending')} · ${pCnt}</button>` : ''}
+    <span class="mono">v4.4</span>`;
+}
+
+function switchPage(p) {
+  st.page = p;
+  renderChrome();
+  renderMain();
+}
+
+/* ================= 4. 视图 1：总览 (Overview) ================= */
+function renderOverview() {
+  const cards = st.activeOwner === 'all' ? DB.cards : DB.cards.filter(c => c.owner === st.activeOwner);
+  const activeCard = cards.find(c => c.id === st.activeCardId) || cards[0];
+  st.activeCardId = activeCard.id;
+  const stack = [...cards.filter(c => c.id !== activeCard.id), activeCard];
+  const maxP = Math.max(16, ...DB.pulse60);
+
+  $('mainStage').innerHTML = `
+  <div class="ov">
+    <div class="ov-up">
+      <section class="ov-left">
+        <div class="sub-bar">
+          <span style="font-weight:600;color:var(--t-1);">${t('qa_title')}</span>
+          <span style="font-size:11px;color:var(--t-4);">${t('qa_sub')}</span>
+        </div>
+        <div class="ledger">
+          ${DB.accounts.map(a => `
+            <div class="l-row ${a.cardId===activeCard.id?'hit':''}">
+              <span class="monogram">${a.code}</span>
+              <div style="min-width:0;">
+                <div style="color:var(--t-1);font-weight:500;display:flex;align-items:center;gap:6px;">
+                  <span>${m(a.name)}</span>
+                  <span class="mono" style="font-size:10px;color:var(--t-4);">${a.region}</span>
+                  ${a.status==='err'||a.status==='banned'?'<span class="dot-err"></span>':a.status==='warn'?'<span class="dot-warn"></span>':''}
+                </div>
+                <div style="font-size:11px;color:var(--t-4);">${a.cat} · ${a.group}</div>
+              </div>
+              <span class="mono" style="font-size:11px;color:var(--t-4);">${a.uses}x</span>
+              <div style="display:flex;gap:4px;">
+                <button class="cp" onclick="cp('${a.val}','${a.name} ${t('copy_pwd')}',this)">${t('copy_pwd')}</button>
+                ${a.key ? `<button class="cp" onclick="cp('${a.key}','${a.name} ${t('copy_key')}',this)">${t('copy_key')}</button>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+
+      <section class="wallet-wing">
+        <div class="sub-bar">
+          <div class="seg">
+            <button class="seg-b ${st.activeOwner==='all'?'on':''}" onclick="st.activeOwner='all';renderOverview();">${t('all_cards')} (${DB.cards.length})</button>
+            ${DB.identities.map(id => `<button class="seg-b ${st.activeOwner===id.id?'on':''}" onclick="st.activeOwner='${id.id}';renderOverview();">${m(id.name)}</button>`).join('')}
+          </div>
+          <button class="cp gold" onmousedown="holdShow('ov-cnum','${activeCard.num}','•••• •••• •••• ${activeCard.last4}');holdShow('ov-cvv','${activeCard.cvv}','•••')" onmouseup="holdHide('ov-cnum');holdHide('ov-cvv')">${t('hold_reveal')}</button>
+        </div>
+
+        <div class="wallet-stage">
+          <div class="pocket-zone">
+            <div class="card-stack">
+              ${stack.map((c, idx) => {
+                const front = c.id === activeCard.id;
+                return `<div class="phys-card ${c.mat} ${front?'':'tucked'}" style="top:${idx*24}px;z-index:${idx+1};" onclick="st.activeCardId='${c.id}';renderOverview();">
+                  <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;">
+                    <span>${c.bank}</span><span class="mono" style="font-size:10.5px;opacity:0.8;">*${c.last4}</span>
+                  </div>
+                  ${front ? `<div class="mono" id="ov-cnum" style="font-size:12.5px;letter-spacing:0.1em;">•••• •••• •••• ${c.last4}</div>
+                    <div class="mono" style="display:flex;justify-content:space-between;font-size:10px;opacity:0.85;"><span>EXP ${c.exp}</span><span>CVV <span id="ov-cvv">•••</span></span></div>` : ''}
+                </div>`;
+              }).join('')}
+            </div>
+            <div class="pocket-lip">
+              <svg width="100%" height="42" viewBox="0 0 240 42" preserveAspectRatio="none" style="display:block;">
+                <path d="M0 8 Q0 2 6 2 L84 2 C98 2 102 18 120 18 C138 18 142 2 156 2 L234 2 Q240 2 240 8 L240 36 Q240 42 234 42 L6 42 Q0 42 0 36 Z" fill="var(--pocket-bg)" stroke="var(--pocket-edge)"/>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card-ins">
+            <div style="font-size:13px;font-weight:600;color:var(--t-1);">${activeCard.bank} · ${activeCard.last4}</div>
+            <div class="copy-grid">
+              <button class="cm-btn" onclick="cp('${activeCard.num.replace(/\s+/g,'')}','Card Number')"><div style="font-size:10px;color:var(--t-4);">${t('c_num')}</div><div class="mono" style="font-size:11.5px;color:var(--t-1);">•••• ${activeCard.last4}</div></button>
+              <button class="cm-btn" onclick="cp('${activeCard.exp}','Expiry')"><div style="font-size:10px;color:var(--t-4);">${t('c_exp')}</div><div class="mono" style="font-size:11.5px;color:var(--t-1);">••/••</div></button>
+              <button class="cm-btn" onclick="cp('${activeCard.cvv}','CVV')"><div style="font-size:10px;color:var(--t-4);">${t('c_cvv')}</div><div class="mono" style="font-size:11.5px;color:var(--t-1);">•••</div></button>
+              <button class="cm-btn" onclick="cp('${activeCard.zip}','ZIP')"><div style="font-size:10px;color:var(--t-4);">${t('c_zip')}</div><div class="mono" style="font-size:11.5px;color:var(--t-1);">${m(activeCard.zip)}</div></button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="telemetry">
+      <div class="t-cell">
+        <div class="t-head"><strong style="color:var(--t-1);">${t('tel_pulse')}</strong><span class="mono" style="color:var(--gold);">TODAY ${DB.pulse60[59]}x</span></div>
+        <svg width="100%" height="100%" viewBox="0 0 420 96" preserveAspectRatio="none">
+          <line x1="6" y1="84" x2="414" y2="84" stroke="var(--l-2)"/>
+          ${DB.pulse60.map((v, i) => {
+            const x = 6 + (i / 59) * 408, h = Math.max(4, (v / maxP) * 68);
+            return `<line x1="${x.toFixed(1)}" y1="84" x2="${x.toFixed(1)}" y2="${(84 - h).toFixed(1)}" stroke="${i===59?'var(--gold)':'var(--t-4)'}" stroke-width="${i===59?2:1.4}"/>`;
+          }).join('')}
+        </svg>
+      </div>
+      <div class="t-cell">
+        <div class="t-head"><strong style="color:var(--t-1);">${t('tel_quad')}</strong><span class="mono" style="color:var(--t-4);">30D</span></div>
+        <svg width="100%" height="100%" viewBox="0 0 280 96">
+          <line x1="18" y1="82" x2="268" y2="82" stroke="var(--l-2)"/><line x1="18" y1="10" x2="18" y2="82" stroke="var(--l-2)"/>
+          ${DB.accounts.map(a => `<circle cx="${24 + Math.min(230, a.uses * 5)}" cy="${78 - a.deg * 10}" r="3.6" fill="${a.status==='err'||a.status==='banned'?'var(--err)':'var(--gold)'}"/>`).join('')}
+        </svg>
+      </div>
+      <div class="t-cell">
+        <div class="t-head"><strong style="color:var(--t-1);">${t('tel_hub')}</strong><span class="mono" style="color:var(--err);">1 Conflict</span></div>
+        <svg width="100%" height="100%" viewBox="0 0 300 96">
+          <path d="M 88 24 C 150 24, 150 24, 212 24" fill="none" stroke="var(--err)" stroke-width="1.4" stroke-dasharray="4 3"/>
+          <path d="M 88 24 C 150 24, 150 54, 212 54" fill="none" stroke="var(--gold)" stroke-opacity="0.7" stroke-width="1.3"/>
+          <path d="M 88 64 C 150 64, 150 78, 212 78" fill="none" stroke="var(--gold)" stroke-opacity="0.5" stroke-width="1.1"/>
+          <text x="82" y="28" text-anchor="end" fill="var(--t-2)" font-size="10.5" font-family="JetBrains Mono">Mercury *4829</text>
+          <text x="82" y="68" text-anchor="end" fill="var(--t-2)" font-size="10.5" font-family="JetBrains Mono">Brex *1185</text>
+          <text x="218" y="28" fill="var(--t-3)" font-size="10.5">AI</text>
+          <text x="218" y="58" fill="var(--t-3)" font-size="10.5">Cloud</text>
+          <text x="218" y="82" fill="var(--t-3)" font-size="10.5">Finance</text>
+        </svg>
+      </div>
+    </section>
+  </div>`;
+}
+
+/* ================= 5. 视图 2：资产库 (Vault) ================= */
+function renderVault() {
+  const cats = ['All', 'Cloud', 'AI', 'Finance'];
+  const list = st.vaultCat === 'All' ? DB.accounts : DB.accounts.filter(a => a.cat === st.vaultCat);
+  const sel = list.find(a => a.id === st.vaultSelId) || list[0];
+  st.vaultSelId = sel.id;
+
+  $('mainStage').innerHTML = `
+  <div class="vault-grid">
+    <aside class="v-col" style="background:var(--bg-1);">
+      <div class="sub-bar"><strong>${t('va_dirs')}</strong></div>
+      <div class="v-body">
+        ${cats.map(c => `<div class="v-item ${st.vaultCat===c?'on':''}" onclick="st.vaultCat='${c}';renderVault();">${c} <span class="mono" style="float:right;color:var(--t-4);">${c==='All'?DB.accounts.length:DB.accounts.filter(a=>a.cat===c).length}</span></div>`).join('')}
+      </div>
+    </aside>
+    <section class="v-col">
+      <div class="sub-bar"><strong>${t('va_list')} (${list.length})</strong></div>
+      <div class="v-body">
+        ${list.map(a => `<div class="v-item ${sel.id===a.id?'on':''}" onclick="st.vaultSelId='${a.id}';renderVault();">
+          <div style="color:var(--t-1);font-weight:500;">${m(a.name)}</div>
+          <div class="mono" style="font-size:10.5px;color:var(--t-4);">${a.region} · ${a.group}</div>
+        </div>`).join('')}
+      </div>
+    </section>
+    <section class="v-col" style="background:var(--bg-1);">
+      <div class="sub-bar"><strong>${t('va_detail')}</strong><span class="tag">${sel.group}</span></div>
+      <div class="v-body" style="padding:14px 20px;">
+        <div style="font-size:17px;font-weight:600;color:var(--t-1);margin-bottom:12px;">${m(sel.name)}</div>
+        <div class="sh-row"><span class="sh-k">${t('copy_pwd')}</span><div class="sh-cell"><span class="sh-val" id="va-pwd">••••••••••••</span></div><div style="display:flex;gap:4px;"><button class="cp" onmousedown="holdShow('va-pwd','${sel.val}','••••••••••••')" onmouseup="holdHide('va-pwd')">${t('reveal')}</button><button class="cp gold" onclick="cp('${sel.val}','${sel.name}',this)">${t('va_copy')}</button></div></div>
+        ${sel.key ? `<div class="sh-row"><span class="sh-k">${t('copy_key')}</span><div class="sh-cell"><span class="sh-val">••••••••••••</span></div><button class="cp" onclick="cp('${sel.key}','API Key',this)">${t('va_copy')}</button></div>` : ''}
+        <div style="margin-top:16px;font-size:11px;font-family:var(--f-mono);color:var(--t-4);margin-bottom:6px;">${t('va_history')}</div>
+        ${sel.history.length ? sel.history.map(h => `<div class="art-cell"><span class="mono">${m(h)}</span><button class="cp" onclick="cp('${h.split(': ')[1]||h}','History',this)">${t('va_copy')}</button></div>`).join('') : '<div style="font-size:11.5px;color:var(--t-4);">—</div>'}
+      </div>
+    </section>
+  </div>`;
+}
+
+/* ================= 6. 视图 3：注册台 (Registration) ================= */
+function genPwd(plat, mode) {
+  const c = plat.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4);
+  const cap = c.charAt(0).toUpperCase() + c.slice(1).toLowerCase();
+  return mode === 'habit' ? `Anchor_${cap}#2026` : mode === 'phrase' ? `Cedar-${cap}-84` : `k9$M2p!xQ7@${cap.slice(0,2)}`;
+}
+function renderRegistration() {
+  const full = st.regChecked.id || st.regChecked.card || st.regChecked.addr;
+  const cd = DB.cards.find(c => c.id === st.regSlots.card) || DB.cards[0];
+  const em = DB.mailboxes.find(e => e.id === st.regSlots.email) || DB.mailboxes[0];
+  const idO = DB.identities.find(i => i.id === st.regSlots.id) || DB.identities[0];
+  const pwd = genPwd(st.regPlat, st.regPwdMode);
+
+  const blk = (k, label, list, fn) => `
+    <div class="block ${st.regChecked[k]?'':'unchecked'}">
+      <div class="blk-head">
+        <label class="blk-title"><input type="checkbox" ${st.regChecked[k]?'checked':''} onchange="st.regChecked['${k}']=this.checked;renderRegistration();"/><span>${label}</span></label>
+        ${k==='addr' && st.regChecked.card ? `<button class="cp" onclick="st.regAddrLocked=!st.regAddrLocked;renderRegistration();">${st.regAddrLocked?t('custom_addr'):t('card_bill')}</button>` : ''}
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;padding-left:20px;">
+        ${list.map(x => `<button class="pill ${st.regSlots[k]===x.id&&st.regChecked[k]?'on':''}" onclick="st.regSlots['${k}']='${x.id}';st.regChecked['${k}']=true;st.regSource='manual';renderRegistration();">${fn(x)}</button>`).join('')}
+      </div>
+    </div>`;
+
+  $('mainStage').innerHTML = `
+  <div class="sub-bar">
+    <div style="display:flex;align-items:center;gap:8px;">
+      <span style="font-size:12px;color:var(--t-3);">${t('reg_plat')}</span>
+      <input type="text" value="${st.regPlat}" style="width:140px;" onchange="st.regPlat=this.value;renderRegistration();" />
+      <span class="tag">${t('reg_grp')}: Overseas A</span>
+    </div>
+  </div>
+  <div class="reg-split">
+    <section class="compose-pane">
+      ${blk('email', 'Email', DB.mailboxes, x => m(x.addr))}
+      ${blk('id', 'Identity', DB.identities, x => `${m(x.name)} (${x.region})`)}
+      ${blk('card', 'Payment Card', DB.cards, x => `${x.bank.split(' ')[0]} *${x.last4}`)}
+      <div class="block ${st.regChecked.addr?'':'unchecked'}">
+        <div class="blk-head">
+          <label class="blk-title"><input type="checkbox" ${st.regChecked.addr?'checked':''} onchange="st.regChecked.addr=this.checked;renderRegistration();"/><span>Billing Address</span>${st.regChecked.card && st.regAddrLocked ? `<span class="tag tag-g">${t('card_bill')}</span>` : ''}</label>
+          ${st.regChecked.card ? `<button class="cp" onclick="st.regAddrLocked=!st.regAddrLocked;renderRegistration();">${st.regAddrLocked?t('custom_addr'):t('card_bill')}</button>` : ''}
+        </div>
+        <div class="mono" style="font-size:11.5px;color:var(--t-3);padding-left:20px;">${m(idO.addr)} · ${m(cd.zip)}</div>
+      </div>
+    </section>
+
+    <section class="sheet-pane">
+      <div style="display:flex;justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--l-1);flex-shrink:0;">
+        <div class="seg">
+          <button class="seg-b ${!full?'on':''}" onclick="st.regChecked={email:true,phone:true,proxy:true,id:false,card:false,addr:false};renderRegistration();">${t('reg_basic')}</button>
+          <button class="seg-b ${full?'on':''}" onclick="st.regChecked={email:true,phone:true,proxy:true,id:true,card:true,addr:true};renderRegistration();">${t('reg_full')}</button>
+        </div>
+        <div class="seg">
+          <button class="seg-b ${st.regSource==='manual'?'on':''}" onclick="st.regSource='manual';renderRegistration();">${t('src_manual')}</button>
+          <button class="seg-b ${st.regSource==='rule'?'on':''}" onclick="st.regSource='rule';st.regSlots={id:'id-3',email:'em-3',card:'c-6'};renderRegistration();">${t('src_rule')}</button>
+          <button class="seg-b ${st.regSource==='ai'?'on':''}" onclick="st.regSource='ai';execCmd('Recommend clean profile for '+st.regPlat);renderRegistration();">${t('src_ai')}</button>
+        </div>
+      </div>
+
+      <div class="sheet-list">
+        <div class="sh-group">
+          <span>Auth</span>
+          <div style="display:flex;gap:4px;">
+            ${[['password',t('auth_pwd')],['google','Google'],['github','GitHub'],['passkey','Passkey']].map(([k,l])=>`<button class="cp ${st.regAuth===k?'gold':''}" style="height:18px;font-size:10px;" onclick="st.regAuth='${k}';renderRegistration();">${l}</button>`).join('')}
+          </div>
+        </div>
+        ${st.regChecked.email ? `<div class="sh-row"><span class="sh-k">Email</span><div class="sh-cell"><span class="sh-val">${m(em.addr)}</span></div><button class="cp" onclick="cp('${em.addr}','Email',this)">${t('va_copy')}</button></div>` : ''}
+        ${st.regAuth === 'password' ? `<div class="sh-row"><span class="sh-k">${t('copy_pwd')}</span><div class="sh-cell"><span class="sh-val" id="rg-pwd">••••••••••••</span></div><div style="display:flex;gap:3px;"><select class="cp" style="background:var(--bg-0);" onchange="st.regPwdMode=this.value;renderRegistration();"><option value="habit" ${st.regPwdMode==='habit'?'selected':''}>${t('pwd_habit')}</option><option value="phrase" ${st.regPwdMode==='phrase'?'selected':''}>${t('pwd_phrase')}</option><option value="random" ${st.regPwdMode==='random'?'selected':''}>${t('pwd_rand')}</option></select><button class="cp" onmousedown="holdShow('rg-pwd','${pwd}','••••••••••••')" onmouseup="holdHide('rg-pwd')">${t('reveal')}</button><button class="cp" onclick="cp('${pwd}','Password',this)">${t('va_copy')}</button></div></div>` : ''}
+        ${st.regChecked.card ? `<div class="sh-row"><span class="sh-k">Card</span><div class="sh-cell"><span class="sh-val">•••• •••• •••• ${cd.last4}</span></div><button class="cp" onclick="cp('${cd.num.replace(/\s+/g,'')}','Card Digits',this)">${t('va_copy')}</button></div>` : ''}
+        ${st.regChecked.addr ? `<div class="sh-row"><span class="sh-k">ZIP</span><div class="sh-cell"><span class="sh-val">${m(cd.zip)}</span></div><button class="cp" onclick="cp('${cd.zip}','ZIP',this)">${t('va_copy')}</button></div>` : ''}
+      </div>
+
+      ${st.liveOtp ? `<div class="otp-hint"><span>OTP: <strong class="mono" style="color:var(--t-1);">${st.mask?'••••••':st.liveOtp.code}</strong> (${st.liveOtp.from})</span><button class="cp gold" onclick="cp('${st.liveOtp.code}','OTP',this)">${t('va_copy')}</button></div>` : ''}
+      <div style="margin-top:8px;"><button class="btn btn-gold" style="width:100%;justify-content:center;" onclick="commitReg()">${t('commit_reg')}</button></div>
+    </section>
+  </div>`;
+}
+function commitReg() {
+  const id = 'a-' + Date.now();
+  DB.accounts.unshift({ id, code: st.regPlat.slice(0,2).toUpperCase(), name: `${st.regPlat} · New`, cat: 'Cloud', region: 'US-DE', group: 'Overseas A', emailId: st.regSlots.email, cardId: st.regSlots.card, status: 'ok', uses: 1, deg: 3, val: genPwd(st.regPlat, st.regPwdMode), key: '', history: [] });
+  toast(`${st.regPlat} -> Vault`);
+}
+
+/* ================= 7. 视图 4：邮箱中枢 (Mail Hub) ================= */
+function renderMailHub() {
+  const list = st.mailBox === 'all' ? DB.mails : DB.mails.filter(x => x.box === st.mailBox);
+  const sel = list.find(x => x.id === st.mailSelId) || list[0];
+  const bound = sel ? DB.accounts.filter(a => a.emailId === sel.box) : DB.accounts;
+
+  $('mainStage').innerHTML = `
+  <div class="sub-bar">
+    <strong>${t('nav_ma')}</strong>
+    <button class="cp gold" onclick="toast('${t('mh_scan')}: OK')">${t('mh_scan')}</button>
+  </div>
+  <div class="mail-hub">
+    <aside class="mh-col" style="background:var(--bg-1);">
+      <div class="v-body">
+        <div class="v-item ${st.mailBox==='all'?'on':''}" onclick="st.mailBox='all';renderMailHub();">${t('mh_all')} (${DB.mails.length})</div>
+        ${DB.mailboxes.map(b => `<div class="v-item ${st.mailBox===b.id?'on':''}" onclick="st.mailBox='${b.id}';renderMailHub();">
+          <div class="mono" style="font-size:12px;color:var(--t-1);display:flex;align-items:center;gap:6px;"><span class="${b.status==='ok'?'dot-ok':'dot-warn'}"></span><span>${m(b.addr)}</span></div>
+          <div style="font-size:10.5px;color:var(--t-4);">${b.proto} · ${b.net}</div>
+        </div>`).join('')}
+      </div>
+    </aside>
+    <section class="mh-col">
+      <div style="flex:1;overflow-y:auto;">
+        ${list.map(x => `<div class="msg-row ${sel&&sel.id===x.id?'on':''}" onclick="st.mailSelId='${x.id}';renderMailHub();">
+          <div style="min-width:0;">
+            <div><span class="tag ${x.otp?'tag-g':x.discovered&&!x.actioned?'tag-w':''}">${x.kind}</span> <strong style="color:var(--t-1);margin-left:5px;">${x.subject}</strong></div>
+            <div class="mono" style="font-size:10.5px;color:var(--t-4);margin-top:2px;">${x.platform} · ${m(x.to)} · ${x.ts}</div>
+          </div>
+          ${x.otp ? `<button class="cp gold" onclick="event.stopPropagation();cp('${x.otp}','OTP',this)">${st.mask?'••••••':x.otp}</button>`
+          : x.discovered && !x.actioned ? `<button class="cp gold" onclick="event.stopPropagation();draftFromMail('${x.id}')">${t('mh_draft')}</button>` : ''}
+        </div>`).join('')}
+      </div>
+    </section>
+    <aside class="mh-col" style="background:var(--bg-1);display:grid;grid-template-rows:1fr 180px;">
+      <div style="overflow-y:auto;padding:12px 15px;border-bottom:1px solid var(--l-1);">
+        ${sel ? `
+          <div style="font-size:13.5px;font-weight:600;color:var(--t-1);margin-bottom:8px;">${sel.subject}</div>
+          <div class="privacy-bar" style="margin-bottom:8px;"><span>${t('mh_blocked')} (${sel.trackers})</span></div>
+          <div style="font-size:12px;color:var(--t-2);line-height:1.65;">${sel.body}</div>
+        ` : ''}
+      </div>
+      <div style="overflow-y:auto;padding:10px 15px;background:var(--bg-0);">
+        <div style="font-size:11px;font-weight:600;color:var(--gold);margin-bottom:6px;">${t('mh_bound')} (${bound.length})</div>
+        ${bound.map(a => `<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--l-1);font-size:11.5px;"><span>${m(a.name)}</span><span class="tag">${a.group}</span></div>`).join('')}
+      </div>
+    </aside>
+  </div>`;
+}
+function draftFromMail(mid) {
+  const x = DB.mails.find(i => i.id === mid); if (!x) return;
+  x.actioned = true;
+  DB.pending.unshift({ id: 'p-' + Date.now(), src: 'Mail Hub', kind: 'Draft', title: x.platform, desc: x.extracted, checked: true });
+  renderChrome(); renderMailHub(); renderConsole();
+  toast(`${x.platform} -> ${t('pending')}`);
+}
+
+/* ================= 8. 视图 5：关联图谱 (Relation Graph) ================= */
+let graphAnim = null;
+function renderGraphView() {
+  $('mainStage').innerHTML = `
+  <div class="sub-bar">
+    <div style="display:flex;gap:8px;">
+      <div class="seg">
+        <button class="seg-b ${st.graphFilter==='all'?'on':''}" onclick="st.graphFilter='all';renderGraphView();">${t('gr_all')}</button>
+        <button class="seg-b ${st.graphFilter==='taint'?'on':''}" onclick="st.graphFilter='taint';renderGraphView();">${t('gr_taint')}</button>
+        <button class="seg-b ${st.graphFilter==='shadow'?'on':''}" onclick="st.graphFilter='shadow';renderGraphView();">${t('gr_shadow')}</button>
+        <button class="seg-b ${st.graphFilter==='conflict'?'on':''}" onclick="st.graphFilter='conflict';renderGraphView();">${t('gr_conf')}</button>
+      </div>
+      <div class="seg">
+        <button class="seg-b ${st.graphLayout==='force'?'on':''}" onclick="st.graphLayout='force';renderGraphView();">${t('gr_force')}</button>
+        <button class="seg-b ${st.graphLayout==='layered'?'on':''}" onclick="st.graphLayout='layered';renderGraphView();">${t('gr_layer')}</button>
+      </div>
+    </div>
+    <button class="cp gold" onclick="execCmd('${t('gr_adv')}')">${t('gr_adv')}</button>
+  </div>
+  <div class="g-body">
+    <div class="canvas-wrap" id="gWrap"><canvas id="gCanvas"></canvas></div>
+  </div>`;
+  drawSimpleGraph();
+}
+
+function drawSimpleGraph() {
+  const c = $('gCanvas'), w = $('gWrap'); if (!c || !w) return;
+  const r = w.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  c.width = r.width * dpr; c.height = r.height * dpr;
+  const ctx = c.getContext('2d');
+  const gs = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const pts = [
+    { id: 'id1', x: -240, y: -70, lbl: 'Ray Chen (CA)', kind: 'taint' },
+    { id: 'id3', x: -240, y: 70,  lbl: 'Anchor LLC (DE)', kind: 'ok' },
+    { id: 'sh1', x: -240, y: 0,   lbl: 'backup.ray@proton', kind: 'shadow' },
+    { id: 'c1',  x: 0,    y: -60, lbl: 'Mercury *4829', kind: 'conflict' },
+    { id: 'c6',  x: 0,    y: 70,  lbl: 'Brex *1185', kind: 'ok' },
+    { id: 'a1',  x: 240,  y: -90, lbl: 'Oracle · Old-US', kind: 'taint' },
+    { id: 'a3',  x: 240,  y: -20, lbl: 'OpenAI · Main', kind: 'conflict' },
+    { id: 'a5',  x: 240,  y: 70,  lbl: 'Stripe · DE', kind: 'ok' }
+  ];
+  const edges = [
+    ['id1','c1','taint'], ['a1','c1','taint'], ['a3','c1','conflict'],
+    ['sh1','c1','shadow'], ['sh1','c6','shadow'], ['id3','c6','ok'], ['a5','c6','ok']
+  ];
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = gs('--bg-0'); ctx.fillRect(0, 0, r.width, r.height);
+  ctx.translate(r.width / 2, r.height / 2);
+  edges.forEach(([s, tId, k]) => {
+    const a = pts.find(p => p.id === s), b = pts.find(p => p.id === tId);
+    const active = st.graphFilter === 'all' || st.graphFilter === k;
+    ctx.save();
+    ctx.globalAlpha = active ? 0.85 : 0.1;
+    ctx.strokeStyle = k === 'taint' || k === 'conflict' ? gs('--err') : k === 'shadow' ? gs('--warn') : gs('--gold');
+    ctx.lineWidth = active ? 1.5 : 1;
+    if (k === 'shadow') ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.restore();
+  });
+  pts.forEach(p => {
+    const col = p.kind === 'taint' || p.kind === 'conflict' ? gs('--err') : p.kind === 'shadow' ? gs('--warn') : gs('--gold');
+    ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill();
+    ctx.font = '11px "Noto Serif SC", serif'; ctx.fillStyle = gs('--t-2'); ctx.textAlign = 'center';
+    ctx.fillText(st.mask ? p.id.toUpperCase() : p.lbl, p.x, p.y + 18);
+  });
+}
+
+/* ================= 9. 底部 IDE 控制台 ================= */
+function toggleConsole(force) {
+  st.consoleOpen = force !== undefined ? force : !st.consoleOpen;
+  const el = $('ideConsole');
+  el.classList.toggle('closed', !st.consoleOpen);
+  if (st.consoleOpen) el.style.height = st.consoleH + 'px';
+  renderChrome();
+  if (st.page === 'graph') setTimeout(drawSimpleGraph, 180);
+}
+function execCmd(raw) {
+  const q = (raw || '').trim(); if (!q) return;
+  st.consoleTab = 'cmd'; st.smState = 'ARTIFACT_READY';
+  st.trace = [
+    `INTENT  ${q.slice(0, 36)}`,
+    'AIRGAP  0 plaintext secrets exported',
+    'SYNTH   Artifact ready'
+  ];
+  st.artifact = `${q} -> Ready (Local / Masked)`;
+  renderConsole();
+}
+function renderConsole() {
+  const pCnt = DB.pending.filter(p => p.checked).length;
+  $('ideBar').innerHTML = `
+    <div class="ide-tabs">
+      <button class="ide-tab ${st.consoleTab==='cmd'?'on':''}" onclick="st.consoleTab='cmd';renderConsole();">${t('cmd_tab')}</button>
+      <button class="ide-tab ${st.consoleTab==='tools'?'on':''}" onclick="st.consoleTab='tools';renderConsole();">${t('tool_tab')}</button>
+      <button class="ide-tab ${st.consoleTab==='mcp'?'on':''}" onclick="st.consoleTab='mcp';renderConsole();">${t('mcp_tab')} ${pCnt?`<span class="tag tag-g mono">${pCnt}</span>`:''}</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;font-size:11px;">
+      <span class="tag tag-g mono">${st.smState}</span>
+      <button class="lnk" onclick="toggleConsole(false)">${t('collapse')}</button>
+    </div>`;
+
+  const box = $('ideContent');
+  if (st.consoleTab === 'cmd') {
+    box.innerHTML = `<div class="ide-body">
+      <div class="ide-left">
+        <div class="prompt-line"><span class="mono" style="color:var(--gold);">&gt;</span><input type="text" id="pIn" class="prompt-in" placeholder="Type intent or /audit ..." onkeydown="if(event.key==='Enter') execCmd(this.value)"/></div>
+        <div class="trace-pane">${st.trace.map(x => `<div>${x}</div>`).join('') || '<div style="color:var(--t-4);">Airgap ready. Zero plaintext leaves device.</div>'}</div>
+      </div>
+      <div class="ide-right">${st.artifact ? `<div class="art-cell"><span>${st.artifact}</span></div>` : '<div style="color:var(--t-4);font-size:12px;">Artifact Viewport</div>'}</div>
+    </div>`;
+  } else if (st.consoleTab === 'tools') {
+    box.innerHTML = `<div class="ide-full" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+      <div class="art-cell" style="cursor:pointer;" onclick="execCmd('/audit')"><span>6-Dim Security Audit</span><span class="mono" style="color:var(--gold);">/audit</span></div>
+      <div class="art-cell" style="cursor:pointer;" onclick="execCmd('/ip')"><span>IP Health Check</span><span class="mono" style="color:var(--gold);">/ip</span></div>
+      <div class="art-cell" style="cursor:pointer;" onclick="execCmd('/history')"><span>5-Table History Lookup</span><span class="mono" style="color:var(--gold);">/history</span></div>
+    </div>`;
+  } else {
+    box.innerHTML = `<div class="ide-full">
+      ${DB.pending.map((p,i)=>`<div class="art-cell"><div><span class="tag tag-g">${p.kind}</span> <strong style="color:var(--t-1);margin-left:5px;">${p.title}</strong><div style="font-size:10.5px;color:var(--t-4);">${p.src} · ${p.desc}</div></div><button class="cp gold" onclick="DB.pending.splice(${i},1);renderConsole();renderChrome();toast('Committed')">Commit</button></div>`).join('') || '<div style="color:var(--t-4);">No pending changes</div>'}
+    </div>`;
+  }
+}
+
+function simOtp() {
+  pulse();
+  const code = String(Math.floor(100000 + Math.random() * 899999));
+  st.liveOtp = { code, from: 'noreply@oracle.com' };
+  DB.mails.unshift({ id: 'm-' + Date.now(), box: 'em-3', ts: 'Now', from: 'noreply@oracle.com', platform: 'Oracle Cloud', to: 'ops@anchor.studio', kind: 'OTP', subject: `Verification Code ${code}`, otp: code, trackers: 1, discovered: false, actioned: false, extracted: `OTP ${code}`, body: `Code: ${code}` });
+  renderChrome(); renderMain();
+  toast(`OTP ${code} -> Mail Hub & Registration`);
+}
+
+function toggleLang() { st.lang = st.lang === 'zh' ? 'en' : 'zh'; renderChrome(); renderMain(); renderConsole(); }
+function toggleTheme() { st.theme = st.theme === 'dark' ? 'light' : 'dark'; document.documentElement.setAttribute('data-theme', st.theme); renderChrome(); if (st.page === 'graph') drawSimpleGraph(); }
+function toggleMask() { st.mask = !st.mask; document.body.classList.toggle('masked', st.mask); renderChrome(); renderMain(); }
+
+function renderMain() {
+  if (st.page === 'overview') renderOverview();
+  else if (st.page === 'vault') renderVault();
+  else if (st.page === 'register') renderRegistration();
+  else if (st.page === 'mail') renderMailHub();
+  else renderGraphView();
+}
+
+(function bindResize() {
+  const h = $('ideResizer'), b = $('ideConsole');
+  let drag = false, sy = 0, sh = 0;
+  h.addEventListener('mousedown', e => { drag = true; sy = e.clientY; sh = b.getBoundingClientRect().height; b.classList.add('resizing'); document.body.style.cursor = 'ns-resize'; });
+  window.addEventListener('mousemove', e => { if (!drag) return; st.consoleH = Math.round(Math.min(window.innerHeight * 0.6, Math.max(120, sh + (sy - e.clientY)))); b.style.height = st.consoleH + 'px'; if (st.page === 'graph') drawSimpleGraph(); });
+  window.addEventListener('mouseup', () => { if (!drag) return; drag = false; b.classList.remove('resizing'); document.body.style.cursor = ''; });
+})();
+
+window.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); toggleConsole(); }
+  else if ((e.metaKey || e.ctrlKey) && e.key === '.') { e.preventDefault(); toggleMask(); }
+});
+
+renderChrome();
+renderMain();
+renderConsole();
+</script>
+</body>
+</html>

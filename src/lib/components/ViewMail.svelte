@@ -1,12 +1,11 @@
-<!-- Anchor Vault v4.4 · 邮箱中枢三栏（P2A-FE-MAIL）
-     左 236px / 中 1fr / 右 386px · 次级栏 40px · 行 32px · 行内控件 24px
-     零脚本阅读器 sandbox="" + 零明文 OTP 行内直拷（privateCopy cold_blob）
--->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
   import VaultIcon from "./VaultIcon.svelte";
+  import BrandLogo from "./shared/BrandLogo.svelte";
+  import MailAssetBridge from "./mail/MailAssetBridge.svelte";
+  import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import AnchoredPopover from "./shared/AnchoredPopover.svelte";
   import { clipboardLease, claimClipboardLease, clearClipboardLease } from "../stores/clipboardLease.svelte";
@@ -24,6 +23,7 @@
     syncMailChannel,
     importEml,
     createAppealFromMail,
+    getUnmanagedMailSummary,
     discoverUnmanagedAccounts,
     getActiveMailOtp,
     listMailboxAccounts,
@@ -130,7 +130,44 @@
   const candidates = $derived(vaultStore.unmanagedMailCandidates ?? []);
   const activeOtp: MailOtpBannerDto | null = $derived(vaultStore.activeMailOtp ?? null);
   const body = $derived(vaultStore.mailSelectedBody);
-  const boundAccounts = $derived(vaultStore.mailboxAccounts ?? []);
+  const boundAccounts = $derived.by(() => {
+    const base = [...(vaultStore.mailboxAccounts ?? [])];
+    if (!selectedItem) return base;
+    const seen = new Set(base.map((b) => b.entity_id));
+    const fromObj = selectedItem.message.from;
+    const fromAddr =
+      fromObj && typeof fromObj === "object" && "address" in fromObj
+        ? String((fromObj as { address?: unknown }).address ?? "").toLowerCase()
+        : "";
+    const at = fromAddr.lastIndexOf("@");
+    const host = at >= 0 ? fromAddr.slice(at + 1).replace(/>.*$/, "").trim() : "";
+    const parts = host.split(".");
+    const senderDom = parts.length >= 2 ? parts.slice(-2).join(".") : host;
+    const matchedSpec = resolvePlatformByDomainOrName(senderDom) ?? resolvePlatformByDomainOrName(selectedItem.message.subject || "");
+    const targetPid = matchedSpec?.id?.toLowerCase() ?? "";
+    const targetDom = (matchedSpec?.domains[0] ?? senderDom).toLowerCase();
+
+    for (const acc of vaultStore.quickAccounts) {
+      if (acc.lifecycle_status === "deleted_upstream") continue;
+      if (seen.has(acc.id)) continue;
+      const pid = (acc.platform_id || "").toLowerCase();
+      const dom = (acc.domain || "").toLowerCase();
+      if ((targetPid && pid === targetPid) || (targetDom && dom === targetDom)) {
+        seen.add(acc.id);
+        base.push({
+          entity_id: acc.id,
+          display_name: acc.display_name,
+          status: acc.lifecycle_status === "archived" ? "archived" : "normal",
+          entity_type: "platform_account",
+          group_ids: [],
+          risk_weight_max: 0,
+          updated_at: Date.now(),
+          relation_kind: "billing_sync",
+        });
+      }
+    }
+    return base;
+  });
   const emailEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "email"));
   const proxyEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "proxy_node"));
   const proxyEgressById: Record<string, boolean> = $derived(
@@ -172,11 +209,17 @@
   );
 
   const otp24Count = $derived(messages.filter((m) => m.otp_active).length);
+  const unmanagedSummary = $derived(getUnmanagedMailSummary());
+  const unmanagedIdSet = $derived(new Set(unmanagedSummary.items.map((m) => m.id)));
   const selectedMailId = $derived(selectedMessageId);
   const marketingItems = $derived(messages.filter((m) => m.message.event_class === "marketing"));
-  const visibleItems = $derived(
-    marketingOpen ? messages : messages.filter((m) => m.message.event_class !== "marketing"),
-  );
+  const visibleItems = $derived.by(() => {
+    const base = marketingOpen ? messages : messages.filter((m) => m.message.event_class !== "marketing");
+    if (selectedBox === "pending") {
+      return base.filter((m) => unmanagedIdSet.has(m.message.id));
+    }
+    return base;
+  });
   const selectedItem: MailMessageListItem | null = $derived(
     messages.find((m) => m.message.id === selectedMessageId) ?? null,
   );
@@ -202,6 +245,20 @@
       ? selectedChannelView.proxy_egress_private_ip_blocked
       : egressBlockedForProxy(selectedBoundProxyId),
   );
+
+  function senderDomainOf(addr: string): string {
+    const raw = (addr || "").trim().toLowerCase();
+    const at = raw.lastIndexOf("@");
+    if (at < 0) return "";
+    const host = raw.slice(at + 1).replace(/>.*$/, "").trim();
+    const parts = host.split(".");
+    return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  }
+  const selectedFromAddr = $derived.by(() => {
+    const m = selectedItem?.message;
+    return m?.from && typeof m.from === "object" ? String((m.from as { address?: unknown }).address ?? "") : "";
+  });
+  const selectedMailboxAddr = $derived(selectedChannelView?.mailbox_address ?? "ops@us-core.io");
 
   function maskedAddr(addr: string): string {
     if (!appState.mask) return addr || "—";
@@ -269,16 +326,20 @@
   }
   .proto-card:hover { border-color: var(--l-g); color: var(--t-1); background: var(--hov); }
   .proto-card.on { border-color: var(--gold); color: var(--gold); background: var(--act); font-weight: 600; }
+  .row-brand-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
+  .row-text-col { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .reader-brand-head { display: flex; align-items: center; gap: 9px; padding: 6px 2px 8px; }
+  .rbh-text { display: flex; flex-direction: column; min-width: 0; }
+  .rbh-subj { font-size: 12.5px; font-weight: 600; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rbh-from { font-size: 10.5px; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>` +
       (sanitizedHtml || "")
     );
   }
-
   const DATA_URI_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   function isOAuthProto(p: MailChannelProtocol): boolean {
     return p === "gmail_oauth2" || p === "outlook_oauth2";
   }
-
   function mailProtoLabel(p: string): string {
     const zh = appState.lang === "zh";
     if (p === "proton_bridge" || p === "proton_bridge_local") return "Proton Bridge";
@@ -355,7 +416,6 @@
     ((body?.remote_image_count ?? 0) > 0) ||
       blockedItems.some((b) => b.kind === "remote_image" && b.count > 0),
   );
-
   function clearOAuthPollTimer(): void {
     if (oauthPollTimer) {
       clearInterval(oauthPollTimer);
@@ -465,18 +525,14 @@
         const a = (list[0].attributes ?? {}) as unknown as Record<string, unknown>;
         if (a.egress_private_ip_blocked === true) remoteProxyPick = list[0].id;
       }
-    } catch { /* keep previous proxy details */ }
+    } catch { }
   }
-
   async function reloadChannels(): Promise<void> {
-    if (!hasTauriRuntime()) return;
     try {
       await listMailChannels();
-    } catch { /* 保持空态 */ }
+    } catch { }
   }
-
   async function reloadMessages(): Promise<void> {
-    if (!hasTauriRuntime()) return;
     const seq = ++searchSeq;
     const qMailbox =
       selectedBox === "all" || selectedBox === "pending" || selectedBox === "otp24" ? undefined : selectedBox;
@@ -495,27 +551,25 @@
         const first = visibleItems[0];
         if (first) void selectMessage(first.message.id);
       }
-    } catch { /* 保持空态 */ }
+    } catch { }
   }
-
   async function selectMessage(id: string): Promise<void> {
     clearRemoteImages();
     selectedMessageId = id;
-    if (!hasTauriRuntime()) return;
     try {
       await getMailSanitizedBody(id);
-    } catch { /* 正文保持空态 */ }
+    } catch { }
+    if (!hasTauriRuntime()) return;
     const item = messages.find((m) => m.message.id === id);
     if (item) {
       try {
         await markMailRead({ message_id: id, is_read: true });
-      } catch { /* 已读标记失败不阻断阅读 */ }
+      } catch { }
       try {
         await listMailboxAccounts(item.message.mailbox_entity_id);
-      } catch { /* 反查保持空态 */ }
+      } catch { }
     }
   }
-
   async function copyRowOtp(item: MailMessageListItem): Promise<void> {
     if (appState.mask) {
       showToast(t("mask_blocked"));
@@ -536,7 +590,6 @@
     );
     claimClipboardLease(`mail:row:${item.message.id}`, 30_000);
   }
-
   async function copySignalOtp(): Promise<void> {
     if (appState.mask) {
       showToast(t("mask_blocked"));
@@ -557,7 +610,6 @@
     );
     claimClipboardLease(`mail:sig:${selectedItem.message.id}`, 30_000);
   }
-
   async function copyText(text: string, label: string): Promise<void> {
     if (!text) return;
     if (appState.mask && label !== "link") {
@@ -577,7 +629,6 @@
     );
     claimClipboardLease(`mail:txt:${label}:${text.slice(0, 16)}`, 30_000);
   }
-
   function mailboxAddressFor(item: MailMessageListItem | null): string {
     if (!item) return "";
     const hit = channels.find(
@@ -603,7 +654,6 @@
       },
     });
   }
-
   async function appealFromMail(ticket?: string, code?: string): Promise<void> {
     if (!selectedItem || !hasTauriRuntime()) return;
     try {
@@ -618,19 +668,17 @@
       showToast(msg || t("err_retry"));
     }
   }
-
   async function scanLeaks(): Promise<void> {
     if (!hasTauriRuntime() || scanBusy) return;
     scanBusy = true;
     try {
       await discoverUnmanagedAccounts({ create_proposals: true });
       showToast(t("pending"));
-    } catch { /* 保持空态 */ }
+    } catch { }
     finally {
       scanBusy = false;
     }
   }
-
   async function saveChannel(): Promise<void> {
     if (!hasTauriRuntime() || drawerBusy) return;
     if (isOAuthProto(drawerProto)) {
@@ -691,7 +739,6 @@
       drawerBusy = false;
     }
   }
-
   function openReauthDrawer(view: MailChannelView): void {
     const ch = view.channel;
     const draft = navigationStore.mailChannelDraft;
@@ -720,7 +767,6 @@
     openDrawer("mail_channel");
     void refreshProxyDetails();
   }
-
   async function startOAuth(): Promise<void> {
     if (!hasTauriRuntime() || oauthBusy) return;
     oauthError = null;
@@ -789,7 +835,7 @@
                 oauthNotice = appState.lang === "zh" ? "已收到本地回调，可直接完成授权" : "Loopback callback received; complete authorization";
                 clearOAuthPollTimer();
               }
-            } catch { /* poll keeps going */ }
+            } catch { }
           })();
         }, 1000);
       }
@@ -800,7 +846,6 @@
       oauthBusy = false;
     }
   }
-
   async function completeOAuth(): Promise<void> {
     if (!hasTauriRuntime() || oauthBusy) return;
     oauthError = null;
@@ -843,7 +888,6 @@
       oauthBusy = false;
     }
   }
-
   async function refreshChannelToken(channelId: string): Promise<void> {
     if (!hasTauriRuntime() || syncBusyId) return;
     syncBusyId = channelId;
@@ -866,7 +910,6 @@
       syncBusyId = null;
     }
   }
-
   async function loadRemoteImages(): Promise<void> {
     if (!hasTauriRuntime() || remoteLoading) return;
     const targetMsg = selectedMessageId;
@@ -937,7 +980,6 @@
       if (seq === remoteSeq) remoteLoading = false;
     }
   }
-
   async function removeChannel(channelId: string): Promise<void> {
     if (!hasTauriRuntime()) return;
     try {
@@ -948,7 +990,6 @@
       showToast(msg || t("err_retry"));
     }
   }
-
   async function syncChannel(channelId: string): Promise<void> {
     if (!hasTauriRuntime() || syncBusyId) return;
     clearRemoteImages();
@@ -963,7 +1004,6 @@
       syncBusyId = null;
     }
   }
-
   async function importEmlFiles(files: FileList | null): Promise<void> {
     if (!files || files.length === 0 || !hasTauriRuntime()) return;
     if (!drawerMailbox && !selectedItem && channels.length === 0) {
@@ -991,21 +1031,18 @@
     }
     await reloadMessages();
   }
-
   async function deleteMessage(id: string): Promise<void> {
     if (!hasTauriRuntime()) return;
     try {
       await softDeleteMail({ message_id: id, deleted: true });
       if (selectedMessageId === id) selectedMessageId = null;
       await reloadMessages();
-    } catch { /* 保持列表 */ }
+    } catch { }
   }
-
   function jumpVault(entityId: string): void {
     appState.focusVaultId = entityId;
     appState.page = "vault";
   }
-
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   function onSearchInput(): void {
     if (searchTimer) clearTimeout(searchTimer);
@@ -1013,7 +1050,6 @@
       void reloadMessages();
     }, 300);
   }
-
   onMount(() => {
     const unregister = registerEscHandler("mail-channel-drawer", () => {
       if (!drawerOpen || drawerBusy || oauthBusy) return false;
@@ -1031,13 +1067,12 @@
       window.removeEventListener("keydown", onKey, true);
     };
   });
-
   onMount(() => {
+    void reloadChannels();
+    void reloadMessages();
     if (!hasTauriRuntime()) return;
     void listEntities({}).catch(() => {});
     void refreshProxyDetails();
-    void reloadChannels();
-    void reloadMessages();
     void getActiveMailOtp().catch(() => {});
     void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
       const otp = event.payload;
@@ -1066,7 +1101,6 @@
       clearRemoteImages();
     };
   });
-
   $effect(() => {
     const locked = appState.locked;
     if (locked) {
@@ -1080,7 +1114,6 @@
       });
     }
   });
-
   $effect(() => {
     if (drawerOpen) {
       untrack(() => {
@@ -1093,7 +1126,6 @@
       });
     }
   });
-
   // 非密表单双向同步至 mailChannelDraft（绝不写入密文）
   $effect(() => {
     void drawerMailbox;
@@ -1112,23 +1144,19 @@
       persistMailDraft();
     });
   });
-
   $effect(() => {
     void selectedBox;
     void eventFilter;
     void reloadMessages();
   });
-
   onDestroy(() => {
     if (searchTimer) clearTimeout(searchTimer);
     clearOAuthPollTimer();
     clearRemoteImages();
   });
 </script>
-
 <div class="mail-hub" aria-label={t("nav_ma")}>
-  <!-- 左栏 236px -->
-  <section class="mh-left" aria-label={t("mail_channels")}>
+    <section class="mh-left" aria-label={t("mail_channels")}>
     <div class="mh-head">
       <span class="mh-title">{t("mail_channels")}</span>
       <span class="mono mh-count">{channels.length}</span>
@@ -1138,17 +1166,16 @@
       <button class="agg" class:on={selectedBox === "all"} onclick={() => { selectedBox = "all"; }}>
         <span>{t("mail_all")}</span><span class="mono">{vaultStore.mailTotal || messages.length}</span>
       </button>
-      <button class="agg" class:on={selectedBox === "pending"} onclick={() => { selectedBox = "pending"; }}>
-        <span>{t("mail_pending_leak")}</span><span class="mono">{candidates.length}</span>
+      <button class="agg" class:on={selectedBox === "pending"} onclick={() => { selectedBox = "pending"; }} data-mail-pending-btn="true">
+        <span>{t("mail_pending_leak")}</span><span class="mono" data-mail-unmanaged-count>{unmanagedSummary.count}</span>
       </button>
       <button class="agg" class:on={selectedBox === "otp24"} onclick={() => { selectedBox = "otp24"; }}>
         <span>{t("mail_otp24")}</span><span class="mono">{otp24Count}</span>
       </button>
-
-      {#if selectedBox === "pending"}
+      {#if selectedBox === "pending" && candidates.length > 0}
         <div class="mb-sec">{t("mail_unmanaged_found")} · <span class="mono">{candidates.length}</span></div>
-        {#if candidates.length === 0}
-          <div class="mh-empty">{appState.lang === "zh" ? "暂无漏录候选" : "No candidates"}</div>
+        {#if false}
+          <div class="mh-empty"></div>
         {:else}
           {#each candidates.slice(0, 20) as c (c.message_id + c.detected_domain)}
             <div class="cand-row">
@@ -1164,7 +1191,6 @@
           {/each}
         {/if}
       {/if}
-
       <div class="mb-sec">{appState.lang === "zh" ? "已纳管邮箱" : "Mailboxes"}</div>
       {#if channels.length === 0}
         <div class="mh-empty">{isPreview ? (appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent") : t("mail_empty_desc")}</div>
@@ -1179,22 +1205,13 @@
             title={view.mailbox_address}
           >
             <span class="dot" style={`background:${statusColor(ch.sync_status)}`} aria-hidden="true"></span>
-            <span class="mb-addr f-mono">{maskedAddr(view.mailbox_address)}</span>
-            {#if warnProxy}
-              <span class="stat-ico" title={t("mail_proxy_missing")} aria-label={t("mail_proxy_missing")}>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M12 3 22 20H2L12 3Z" stroke={ch.sync_status === "error" ? "var(--err)" : "var(--warn)"} stroke-width="1.25" stroke-linejoin="round" />
-                  <path d="M12 9v5" stroke={ch.sync_status === "error" ? "var(--err)" : "var(--warn)"} stroke-width="1.25" stroke-linecap="round" />
-                  <circle cx="12" cy="17" r="0.9" fill={ch.sync_status === "error" ? "var(--err)" : "var(--warn)"} />
-                </svg>
-              </span>
-            {/if}
+            <span class="mb-addr f-mono" data-mail-mb-addr>{maskedAddr(view.mailbox_address)}</span>
             <span class="tag">{t("mail_bound")} {view.bound_account_count}</span>
           </button>
-          <div class="mb-sub">
-            <span>{mailProtoLabel(ch.protocol)}{view.proxy_name ? ` · ${view.proxy_name}` : ""}</span>
-            {#if warnProxy}<span class="warn-t">{t("mail_proxy_missing")}</span>{/if}
-            {#if ch.reauth_required}<span class="warn-t">{appState.lang === "zh" ? "需要重新授权" : "Re-auth required"}</span>{/if}
+          <div class="mb-sub" data-mail-mb-sub>
+            {#if warnProxy}<span class="sub-warn-dot" title={t("mail_proxy_missing")} aria-hidden="true"></span>{/if}
+            <span class="mb-sub-text">{mailProtoLabel(ch.protocol)}{ch.proxy_node_id && view.proxy_name ? ` · ${view.proxy_name}` : warnProxy ? (appState.lang === "zh" ? " · 无代理" : " · No proxy") : ""}</span>
+            {#if ch.reauth_required}<span class="warn-t">{appState.lang === "zh" ? "重授权" : "Re-auth"}</span>{/if}
           </div>
           {#if ch.reauth_required}
             <div class="reauth-strip" role="note">
@@ -1216,9 +1233,7 @@
       <button class="btn btn-xs btn-gold" onclick={() => { drawerEditChannelId = null; openMailDrawer(); }}>{t("mail_add_channel")}</button>
     </div>
   </section>
-
-  <!-- 中栏 1fr -->
-  <section class="mh-mid" aria-label={t("mail_all")}>
+    <section class="mh-mid" aria-label={t("mail_all")}>
     <div class="sub-bar">
       <VernierTabs
         items={eventTabItems}
@@ -1246,7 +1261,6 @@
         <span>{scanBusy ? (appState.lang === "zh" ? "扫描中" : "Scanning") : t("mail_scan_leaks")}</span>
       </button>
     </div>
-
     <div class="msg-list" role="list">
       {#if visibleItems.length === 0}
         <div class="mh-empty pad">{isPreview ? (appState.lang === "zh" ? "预览模式 · 非持久化" : "Preview · non-persistent") : (appState.lang === "zh" ? "暂无邮件" : "No mail")}</div>
@@ -1263,9 +1277,15 @@
               class="row-main"
               onclick={() => void selectMessage(m.id)}
               aria-label={m.subject}
+              data-mail-row={m.id}
             >
-              <span class="row-subj">{m.subject || "(no subject)"}</span>
-              <span class="row-meta f-mono">{maskedAddr(fromAddr)} · {fmtTime(m.received_at)} · {eventLabel(m.event_class)}</span>
+              <span class="row-brand-wrap">
+                <BrandLogo domain={senderDomainOf(fromAddr)} name={resolvePlatformByDomainOrName(senderDomainOf(fromAddr))?.display_name ?? senderDomainOf(fromAddr)} size="xs" />
+                <span class="row-text-col">
+                  <span class="row-subj">{m.subject || "(no subject)"}</span>
+                  <span class="row-meta f-mono">{maskedAddr(fromAddr)} · {fmtTime(m.received_at)} · {eventLabel(m.event_class)}</span>
+                </span>
+              </span>
             </button>
             {#if item.otp_active && m.verification_code_ref}
               {@const rowOtpCopied = isLeaseActive(`mail:row:${m.id}`)}
@@ -1314,9 +1334,7 @@
       {/if}
     </div>
   </section>
-
-  <!-- 右栏 386px -->
-  <section class="mh-right" aria-label={t("mail_rules_title")}>
+    <section class="mh-right" aria-label={t("mail_rules_title")}>
     <div class="reader">
       {#if !selectedItem}
         <div class="mh-empty pad">{appState.lang === "zh" ? "选择左侧邮件" : "Select a message"}</div>
@@ -1334,7 +1352,6 @@
             </span>
           </div>
         {/if}
-
         <div class="sec-bar" role="note" title={appState.lang === "zh" ? "追踪像素与远程资源默认硬拦截" : "Tracking pixels & remote resources blocked by default"}>
           <span class="sec-chip">
             <VaultIcon name="shield" size={13} />
@@ -1381,7 +1398,6 @@
             </AnchoredPopover>
           {/if}
         </div>
-
         {#if signals?.detected_domain}
           <div class="unmanaged-bar" role="status">
             <span class="sig-lbl">{appState.lang === "zh" ? "未纳管" : "Unmanaged"} · <span class="f-mono">{signals.detected_domain}</span></span>
@@ -1397,8 +1413,25 @@
             </span>
           </div>
         {/if}
-
-        <div class="rules-card">
+        <div class="reader-brand-head">
+          <BrandLogo
+            domain={senderDomainOf(selectedFromAddr)}
+            name={resolvePlatformByDomainOrName(senderDomainOf(selectedFromAddr))?.display_name ?? senderDomainOf(selectedFromAddr)}
+            size="sm"
+          />
+          <div class="rbh-text">
+            <div class="rbh-subj">{selectedItem.message.subject || "(no subject)"}</div>
+            <div class="rbh-from f-mono">{maskedAddr(selectedFromAddr)}</div>
+          </div>
+        </div>
+        <MailAssetBridge
+          mailId={selectedItem.message.id}
+          senderAddress={selectedFromAddr}
+          recipientEmail={selectedMailboxAddr}
+          subject={selectedItem.message.subject || ""}
+        />
+        {#if blockedCount > 0}
+        <div class="rules-card" data-mail-rules-card="true">
           <button class="rules-head" onclick={() => { rulesOpen = !rulesOpen; }} aria-expanded={rulesOpen}>
             <span>{t("mail_rules_title")} · <span class="mono">{blockedCount}</span></span>
             <span class="fold-state">{rulesOpen ? (appState.lang === "zh" ? "收起" : "Hide") : (appState.lang === "zh" ? "展开" : "Show")}</span>
@@ -1463,7 +1496,7 @@
           {/if}
           {/if}
         </div>
-
+        {/if}
         <div class="sandbox-wrap">
           {#if hasRemoteImages && (!selectedBoundProxyId || selectedProxyEgress !== true)}
             <div class="remote-bar" role="note">
@@ -1559,10 +1592,9 @@
         </div>
       {/if}
     </div>
-
     <div class="lookup">
       <div class="lookup-head">
-        <span>{t("mail_asset_lookup")}{#if selectedItem} · <span class="mono">{boundAccounts.length}</span>{/if}</span>
+        <span>{t("mail_asset_lookup")}{#if selectedItem} · <span class="mono" data-mail-bound-count>{boundAccounts.length}</span>{/if}</span>
       </div>
       <div class="lookup-list">
         {#if !selectedItem}
@@ -1584,7 +1616,6 @@
       </div>
     </div>
   </section>
-
   {#if drawerOpen}
     <div class="drawer-bg" role="presentation" onclick={() => { if (!drawerBusy && !oauthBusy) closeDrawerReset(); }}>
       <div
@@ -1610,7 +1641,6 @@
               <option value={c.channel.mailbox_entity_id}>{c.mailbox_address}</option>
             {/each}
           </select>
-
           <div class="f-lbl">{appState.lang === "zh" ? "通道协议" : "Protocol"}</div>
           <div class="proto-grid-3x2">
             <button class="proto-card" class:on={drawerProto === "imap_readonly"} onclick={() => { drawerProto = "imap_readonly"; }}>
@@ -1638,7 +1668,6 @@
               <strong>Cloudflare</strong>
             </button>
           </div>
-
           {#if drawerProto === "gmail_oauth2" || drawerProto === "outlook_oauth2"}
             {@const drawerProxyEgress = egressBlockedForProxy(drawerProxy.trim() || undefined)}
             <div class="f-lbl">{t("mail_proxy")} · {drawerProxy.trim() ? (appState.lang === "zh" ? "受信出口" : "Trusted egress") : (appState.lang === "zh" ? "未设受信出口" : "No trusted egress")}</div>
@@ -1780,7 +1809,6 @@
               onchange={() => void importEmlFiles(emlInput?.files ?? null)}
             />
           {/if}
-
           <div class="drawer-actions">
             {#if drawerProto !== "gmail_oauth2" && drawerProto !== "outlook_oauth2"}
               <button class="btn btn-xs btn-gold" disabled={drawerBusy} onclick={() => void saveChannel()}>
@@ -1801,10 +1829,9 @@
     </div>
   {/if}
 </div>
-
 <style>
   .mail-hub {
-    display: grid; grid-template-columns: 204px minmax(0, 1fr) 356px;
+    display: grid; grid-template-columns: 208px minmax(340px, 1fr) minmax(420px, 1.15fr);
     height: 100%; min-height: 0; overflow: hidden;
     background: var(--bg-0); color: var(--t-1);
   }
@@ -1830,16 +1857,19 @@
   .agg.on { background: var(--act); color: var(--gold); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
   .agg .mono { font-size: 12px; color: var(--t-2); }
   .mb-row {
-    display: flex; align-items: center; gap: 6px; width: 100%;
-    min-height: 32px; padding: 4px 8px; background: transparent;
+    display: flex; align-items: center; gap: 5px; width: 100%;
+    min-height: 30px; padding: 4px 6px; background: transparent;
     border: none; border-left: 2px solid transparent; cursor: pointer;
-    color: var(--t-2); font-size: 12px; text-align: left;
+    color: var(--t-2); font-size: 11.5px; text-align: left;
   }
   .mb-row:hover { background: var(--hov); }
   .mb-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .mb-addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-family: var(--font-mono); }
-  .mb-sub { display: flex; align-items: center; gap: 6px; padding: 0 8px 6px 21px; font-size: 12px; color: var(--t-3); font-family: var(--font-serif); }
+  .mb-row .tag { flex-shrink: 0; font-size: 10px; padding: 1px 4px; white-space: nowrap; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .mb-addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; font-family: var(--font-mono); }
+  .mb-sub { display: flex; align-items: center; gap: 5px; padding: 0 6px 6px 17px; font-size: 11px; line-height: 1.3; color: var(--t-3); font-family: var(--font-serif); white-space: nowrap; overflow: hidden; }
+  .mb-sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub-warn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
   .warn-t { color: var(--warn); font-size: 12px; }
   .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
   .cand-dom { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }
@@ -1847,7 +1877,6 @@
   .mh-empty.pad { padding: 22px 14px; }
   .mh-foot { flex-shrink: 0; padding: 8px 10px; border-top: 1px solid var(--l-1); }
   .mh-foot .btn { width: 100%; height: 24px; }
-
   .sub-bar {
     height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
     padding: 0 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
@@ -1881,7 +1910,6 @@
   }
   .fold-bar:hover { color: var(--gold); }
   .fold-state { margin-left: auto; font-size: 12px; color: var(--t-4); }
-
   .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; border-bottom: 1px solid var(--l-1); }
   .rules-card { border-bottom: 1px solid var(--l-1); background: transparent; padding: 8px 2px; margin-bottom: 10px; }
   .rules-head {
@@ -1907,7 +1935,6 @@
   .lookup-list { flex: 1; overflow-y: auto; padding: 4px 8px; min-height: 0; }
   .acc-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 4px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
   .acc-name { color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
-
   .drawer-bg { position: fixed; inset: 0; z-index: 160; background: rgba(0, 0, 0, 0.55); display: flex; justify-content: flex-end; }
   .drawer {
     width: 360px; max-width: 92vw; height: 100%; background: var(--bg-1);
@@ -1940,8 +1967,6 @@
   .st-toggle { border: 1px solid var(--l-1); background: transparent; color: var(--t-3); font-size: 12px; padding: 1px 8px; min-height: 24px; cursor: pointer; }
   .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .st-hint { font-size: 12px; color: var(--t-4); line-height: 1.45; }
-
-  /* R5.2 · 单一剪贴板倒计时与低频危险动作二级确认 */
   .btn-ico-txt { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); }
   .cp-ico:hover { color: var(--t-1); border-color: var(--l-2); }
