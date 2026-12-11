@@ -4,7 +4,7 @@
      - 右栏：物理翻转卡严格守界 + FocusCardDeck/ServicePassCard 多态通行卡 + CompactTagCluster + VaultInlineEditor + 融合订阅账单 + 历史/找回/归档
 -->
 <script lang="ts">
-  import { appState, openQuickAdd } from "../stores/appState.svelte";
+  import { appState, openQuickAdd, openSshWorkshop } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
     vaultStore,
@@ -37,6 +37,7 @@
   import BillingEditorSection from "./vault/BillingEditorSection.svelte";
   import VaultLedgerView from "./vault/VaultLedgerView.svelte";
   import RecoveryKitDrawer from "./vault/RecoveryKitDrawer.svelte";
+  import SshWorkshopDrawer from "./vault/SshWorkshopDrawer.svelte";
   import ViewGraph from "./ViewGraph.svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
@@ -535,8 +536,17 @@
           {/each}
         </div>
 
-        <!-- 底部折叠：已归档 / 回收站 -->
+        <!-- 底部折叠：无盘 SSH 工坊 + 已归档 / 回收站 -->
         <div class="vv-left-foot">
+          <button
+            type="button"
+            class="vv-arch-toggle"
+            data-open-ssh-workshop
+            onclick={openSshWorkshop}
+          >
+            <VaultIcon name="key" size={11} />
+            <span>{zh ? "无盘 SSH 工坊" : "SSH Workshop"}</span>
+          </button>
           <button
             type="button"
             class="vv-arch-toggle"
@@ -895,6 +905,9 @@
     onClose={() => { recoveryOpen = false; }}
     onSelectAccount={jumpToAccount}
   />
+
+  <!-- 无盘 SSH 工坊独立抽屉 -->
+  <SshWorkshopDrawer />
 
   <!-- Toast + 撤销按钮 -->
   {#if toastMsg}

@@ -31,7 +31,7 @@
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
   import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
   import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import {
@@ -121,6 +121,7 @@
     appState.keymapOpen = false;
     appState.quickAddContext = { open: false };
     appState.securityAuditOpen = false;
+    appState.sshWorkshopOpen = false;
     appState.consoleOpen = false;
     appState.toastVisible = false;
     appState.privacyCurtainActive = false;
@@ -557,6 +558,7 @@
       return true;
     }
     if (appState.quickAddContext.open) { closeQuickAdd(); return true; }
+    if (appState.sshWorkshopOpen) { closeSshWorkshop(); return true; }
     if (appState.securityAuditOpen) { closeSecurityAudit(); return true; }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
     if (appState.keymapOpen) { appState.keymapOpen = false; return true; }

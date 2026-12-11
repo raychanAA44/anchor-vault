@@ -22,6 +22,7 @@ pub mod native_messaging;
 pub mod paste_compiler;
 pub mod risk;
 pub mod shred_scanner;
+pub mod ssh_agent;
 pub mod ssh_workshop;
 pub mod staging;
 pub mod storage;

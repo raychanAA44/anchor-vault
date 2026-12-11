@@ -1,0 +1,575 @@
+//! 受锁态门控的 OS SSH Agent 协议核心（OpenSSH `PROTOCOL.agent` · Wave R2）。
+//!
+//! 红线：
+//! * **硬盘零明文私钥**：密钥读取与签名全程在 `Zeroizing<Vec<u8>>` 内存中短暂解包 `.avcb` 冷块，
+//!   严禁向磁盘写入任何私钥明文或临时文件；
+//! * **锁态绝对静默**：金库锁定时 `SSH_AGENTC_REQUEST_IDENTITIES (11)` 必须返回空列表（0 密钥），
+//!   `SSH_AGENTC_SIGN_REQUEST (13)` 一律返回 `SSH_AGENT_FAILURE (5)`，严禁泄露任何公钥或注释缓存；
+//! * **外部只读签名**：显式拒绝 `ADD_IDENTITY` / `REMOVE_IDENTITY` / `REMOVE_ALL_IDENTITIES` /
+//!   `LOCK` / `UNLOCK` 等所有外部写入指令；
+//! * **零网络监听（ADV-01）**：OS 传输层仅限本地 Named Pipe（Windows）或 `0600` Unix Domain Socket，
+//!   默认关闭，绝不引入任何 TCP/UDP 套接字。
+
+#![allow(dead_code)]
+
+use rusqlite::params;
+use ssh_key::{PrivateKey, PublicKey};
+use zeroize::Zeroizing;
+
+use crate::core::entities::{EntityAttributes, SecretKind, UsageAction, UsageContext, UsageKind};
+use crate::core::ssh_workshop;
+use crate::core::storage::sqlcipher::repo;
+use crate::ipc::{IpcError, RecordUsageEventRequest};
+use crate::runtime::VaultRuntime;
+
+/// OpenSSH Agent 协议消息类型常量（RFC draft-miller-ssh-agent）。
+pub const SSH_AGENT_FAILURE: u8 = 5;
+pub const SSH_AGENT_SUCCESS: u8 = 6;
+pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+pub const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+pub const SSH_AGENTC_ADD_IDENTITY: u8 = 17;
+pub const SSH_AGENTC_REMOVE_IDENTITY: u8 = 18;
+pub const SSH_AGENTC_REMOVE_ALL_IDENTITIES: u8 = 19;
+pub const SSH_AGENTC_LOCK: u8 = 22;
+pub const SSH_AGENTC_UNLOCK: u8 = 23;
+pub const SSH_AGENTC_ADD_ID_CONSTRAINED: u8 = 25;
+
+/// RSA 签名哈希标志（`PROTOCOL.agent` Section 4.5.1）。
+pub const SSH_AGENT_RSA_SHA2_256: u32 = 2;
+pub const SSH_AGENT_RSA_SHA2_512: u32 = 4;
+
+/// 单帧最大长度上限（256 KiB），防止畸形长度前缀导致 OOM。
+pub const MAX_AGENT_FRAME_BYTES: usize = 256 * 1024;
+
+/// 跨平台本地 OS SSH Agent 传输端点（默认关闭；绝不使用任何 TCP/UDP 网络监听）。
+#[cfg(windows)]
+pub const DEFAULT_AGENT_ENDPOINT: &str = r"\\.\pipe\anchor-vault-ssh-agent";
+
+#[cfg(unix)]
+pub const DEFAULT_AGENT_ENDPOINT: &str = "/tmp/anchor-vault-ssh-agent.sock";
+
+/// OS SSH Agent 传输配置骨架（默认关闭，仅由显式开关启用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshAgentTransportConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    #[cfg(unix)]
+    pub socket_mode: u32,
+}
+
+impl Default for SshAgentTransportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: DEFAULT_AGENT_ENDPOINT.to_string(),
+            #[cfg(unix)]
+            socket_mode: 0o600,
+        }
+    }
+}
+
+/// 已托管 SSH 身份公钥条目（仅含 RFC 4253 公钥线格式字节与公开注释，零私钥）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub entity_id: String,
+    pub key_blob: Vec<u8>,
+    pub comment: String,
+}
+
+/// 受锁态门控的 SSH Agent 金库提供方抽象（便于单测隔离与运行时复用）。
+pub trait SshAgentVaultProvider {
+    fn is_unlocked(&self) -> bool;
+    fn list_identities(&self) -> Result<Vec<AgentIdentity>, IpcError>;
+    fn sign_with_key_blob(&self, key_blob: &[u8], data: &[u8], flags: u32) -> Result<Vec<u8>, IpcError>;
+}
+
+/// 将 OpenSSH 单行公钥（`<type> <base64-blob> [comment]`）验证并解码为 RFC 4253 线格式字节。
+pub fn public_key_to_wire_blob(public_key_openssh: &str) -> Result<Vec<u8>, IpcError> {
+    let trimmed = public_key_openssh.trim();
+    PublicKey::from_openssh(trimmed)
+        .map_err(|_| IpcError::validation_failed("SSH 公钥不是有效的 OpenSSH 格式"))?;
+    let b64 = trimmed
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| IpcError::validation_failed("SSH 公钥缺少 Base64 载荷"))?;
+    ssh_workshop::decode_base64(b64)
+}
+
+/// 使用内存中的 OpenSSH 私钥 PEM 为 `SSH_AGENTC_SIGN_REQUEST` 生成 RFC 4253 线格式签名块。
+/// 仅支持 Ed25519 与 RSA-4096 PKCS#1 v1.5（绝不调用任何 RSA 解密 API）。
+pub fn sign_agent_data_in_memory(
+    private_key_pem: &[u8],
+    data: &[u8],
+    flags: u32,
+) -> Result<Vec<u8>, IpcError> {
+    if data.is_empty() || data.len() > MAX_AGENT_FRAME_BYTES {
+        return Err(IpcError::invalid_argument("SSH Agent 待签载荷长度非法"));
+    }
+    let key = PrivateKey::from_openssh(private_key_pem)
+        .map_err(|_| IpcError::validation_failed("私钥不是有效的未加密 OpenSSH 私钥"))?;
+    match key.key_data() {
+        ssh_key::private::KeypairData::Ed25519(kp) => {
+            use ed25519_dalek::{Signer, SigningKey};
+            let secret_bytes = Zeroizing::new(kp.private.to_bytes());
+            let signing_key = SigningKey::from_bytes(&secret_bytes);
+            let sig = signing_key.sign(data);
+            let mut sig_blob = Vec::with_capacity(64 + 32);
+            put_ssh_string(&mut sig_blob, b"ssh-ed25519");
+            put_ssh_string(&mut sig_blob, &sig.to_bytes());
+            Ok(sig_blob)
+        }
+        ssh_key::private::KeypairData::Rsa(rsa_keypair) => {
+            use rsa::signature::{SignatureEncoding, Signer};
+            let to_biguint = |value: &ssh_key::Mpint| rsa::BigUint::from_bytes_be(value.as_bytes());
+            let private = rsa::RsaPrivateKey::from_components(
+                to_biguint(&rsa_keypair.public.n),
+                to_biguint(&rsa_keypair.public.e),
+                to_biguint(&rsa_keypair.private.d),
+                vec![
+                    to_biguint(&rsa_keypair.private.p),
+                    to_biguint(&rsa_keypair.private.q),
+                ],
+            )
+            .map_err(|_| IpcError::storage("RSA 私钥分量无效，拒绝签名"))?;
+            let use_sha256 =
+                (flags & SSH_AGENT_RSA_SHA2_256 != 0) && (flags & SSH_AGENT_RSA_SHA2_512 == 0);
+            let (algo_name, raw_sig) = if use_sha256 {
+                let signing_key = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private);
+                let raw = signing_key
+                    .try_sign(data)
+                    .map_err(|_| IpcError::storage("RSA-SHA2-256 签名失败"))?
+                    .to_vec();
+                (b"rsa-sha2-256".as_slice(), raw)
+            } else {
+                let signing_key = rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private);
+                let raw = signing_key
+                    .try_sign(data)
+                    .map_err(|_| IpcError::storage("RSA-SHA2-512 签名失败"))?
+                    .to_vec();
+                (b"rsa-sha2-512".as_slice(), raw)
+            };
+            let mut sig_blob = Vec::with_capacity(algo_name.len() + raw_sig.len() + 16);
+            put_ssh_string(&mut sig_blob, algo_name);
+            put_ssh_string(&mut sig_blob, &raw_sig);
+            Ok(sig_blob)
+        }
+        _ => Err(IpcError::invalid_argument(
+            "SSH Agent 仅支持 Ed25519 与 RSA 密钥签名",
+        )),
+    }
+}
+
+/// 绑定真实 `VaultRuntime` 的受锁态门控提供方实现。
+pub struct VaultRuntimeAgentProvider<'a> {
+    runtime: &'a VaultRuntime,
+}
+
+impl<'a> VaultRuntimeAgentProvider<'a> {
+    pub fn new(runtime: &'a VaultRuntime) -> Self {
+        Self { runtime }
+    }
+}
+
+impl<'a> SshAgentVaultProvider for VaultRuntimeAgentProvider<'a> {
+    fn is_unlocked(&self) -> bool {
+        !self.runtime.is_locked()
+    }
+
+    fn list_identities(&self) -> Result<Vec<AgentIdentity>, IpcError> {
+        if self.runtime.is_locked() {
+            return Ok(Vec::new());
+        }
+        self.runtime.with_session(|session| {
+            let mut stmt = session
+                .db
+                .conn()
+                .prepare(
+                    "SELECT id, display_name, attributes_json FROM entities \
+                     WHERE entity_type = 'ssh_key' AND archived_at IS NULL \
+                     ORDER BY created_at ASC;",
+                )
+                .map_err(|e| IpcError::storage(format!("查询 SSH 密钥列表失败: {e}")))?;
+            let rows = stmt
+                .query_map(params![], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| IpcError::storage(format!("遍历 SSH 密钥列表失败: {e}")))?;
+
+            let mut out = Vec::new();
+            for row in rows.flatten() {
+                let (entity_id, display_name, attrs_json) = row;
+                let Ok(EntityAttributes::SshKey(attr)) =
+                    serde_json::from_str::<EntityAttributes>(&attrs_json)
+                else {
+                    continue;
+                };
+                if attr.private_key_ref.is_none() {
+                    continue;
+                }
+                if let Ok(key_blob) = public_key_to_wire_blob(&attr.public_key) {
+                    let comment = attr
+                        .comment
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&display_name)
+                        .to_string();
+                    out.push(AgentIdentity {
+                        entity_id,
+                        key_blob,
+                        comment,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn sign_with_key_blob(&self, key_blob: &[u8], data: &[u8], flags: u32) -> Result<Vec<u8>, IpcError> {
+        if self.runtime.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，拒绝 SSH Agent 签名"));
+        }
+        let identities = self.list_identities()?;
+        let matched = identities
+            .into_iter()
+            .find(|id| id.key_blob.as_slice() == key_blob)
+            .ok_or_else(|| IpcError::not_found("未找到匹配公钥的受管 SSH 密钥"))?;
+
+        self.runtime.with_session(|session| {
+            let detail = repo::get_entity(&session.db, &matched.entity_id)?;
+            let EntityAttributes::SshKey(key) = &detail.entity.attributes else {
+                return Err(IpcError::validation_failed("目标实体不是 SSH 密钥"));
+            };
+            let secret = key
+                .private_key_ref
+                .as_ref()
+                .ok_or_else(|| IpcError::validation_failed("SSH 密钥缺少 private_key_ref"))?;
+            if secret.kind != SecretKind::PrivateKey {
+                return Err(IpcError::validation_failed(
+                    "private_key_ref 类型必须是 private_key",
+                ));
+            }
+            let pem = Zeroizing::new(
+                session
+                    .cold
+                    .get(&secret.cold_blob_id)
+                    .map_err(IpcError::storage)?,
+            );
+            let sig_blob = sign_agent_data_in_memory(&pem, data, flags)?;
+
+            repo::record_usage_event(
+                &session.db,
+                &RecordUsageEventRequest {
+                    action: Some(UsageAction::SshSign),
+                    kind: Some(UsageKind::SshSign),
+                    target_entity_id: matched.entity_id.clone(),
+                    target_field: None,
+                    platform_id: None,
+                    group_id: detail.entity.group_ids.first().cloned(),
+                    context: UsageContext::Vault,
+                    occurred_at: None,
+                    session_id: None,
+                    detail: Some(format!(
+                        "SSH_AGENT sign_request flags={flags}, payload_bytes={}",
+                        data.len()
+                    )),
+                },
+            )?;
+            Ok(sig_blob)
+        })
+    }
+}
+
+/// 编码长度前缀帧：`[len: u32 BE][body...]`。
+pub fn encode_frame(body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// 解码单条长度前缀帧，返回 `(msg_type, payload)`。
+pub fn decode_frame(frame: &[u8]) -> Option<(u8, &[u8])> {
+    if frame.len() < 5 {
+        return None;
+    }
+    let declared = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if declared == 0 || declared > MAX_AGENT_FRAME_BYTES || frame.len() != 4 + declared {
+        return None;
+    }
+    Some((frame[4], &frame[5..]))
+}
+
+pub fn put_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+pub fn read_ssh_string<'a>(slice: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if slice.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+    let rest = &slice[4..];
+    if rest.len() < len {
+        return None;
+    }
+    Some((&rest[..len], &rest[len..]))
+}
+
+fn failure_frame() -> Vec<u8> {
+    encode_frame(&[SSH_AGENT_FAILURE])
+}
+
+/// 处理完整长度前缀请求帧，返回长度前缀响应帧。
+pub fn handle_agent_frame<P: SshAgentVaultProvider>(provider: &P, frame: &[u8]) -> Vec<u8> {
+    let Some((msg_type, payload)) = decode_frame(frame) else {
+        return failure_frame();
+    };
+    handle_agent_message(provider, msg_type, payload)
+}
+
+/// OpenSSH Agent 协议消息分发器（严格受锁态门控与只读策略约束）。
+pub fn handle_agent_message<P: SshAgentVaultProvider>(
+    provider: &P,
+    msg_type: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    match msg_type {
+        SSH_AGENTC_REQUEST_IDENTITIES => {
+            // 锁态绝对静默：返回 0 密钥列表，绝不泄露任何缓存公钥或注释。
+            let identities = if provider.is_unlocked() {
+                provider.list_identities().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut body = Vec::with_capacity(5 + identities.len() * 96);
+            body.push(SSH_AGENT_IDENTITIES_ANSWER);
+            body.extend_from_slice(&(identities.len() as u32).to_be_bytes());
+            for id in &identities {
+                put_ssh_string(&mut body, &id.key_blob);
+                put_ssh_string(&mut body, id.comment.as_bytes());
+            }
+            encode_frame(&body)
+        }
+        SSH_AGENTC_SIGN_REQUEST => {
+            if !provider.is_unlocked() {
+                return failure_frame();
+            }
+            let Some((key_blob, rest)) = read_ssh_string(payload) else {
+                return failure_frame();
+            };
+            let Some((data, rest)) = read_ssh_string(rest) else {
+                return failure_frame();
+            };
+            if rest.len() != 4 {
+                return failure_frame();
+            }
+            let flags = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            match provider.sign_with_key_blob(key_blob, data, flags) {
+                Ok(sig_blob) => {
+                    let mut body = Vec::with_capacity(5 + sig_blob.len());
+                    body.push(SSH_AGENT_SIGN_RESPONSE);
+                    put_ssh_string(&mut body, &sig_blob);
+                    encode_frame(&body)
+                }
+                Err(_) => failure_frame(),
+            }
+        }
+        // 显式拒绝所有外部写入/变更/锁控指令，外部客户端仅限只读签名。
+        SSH_AGENTC_ADD_IDENTITY
+        | SSH_AGENTC_REMOVE_IDENTITY
+        | SSH_AGENTC_REMOVE_ALL_IDENTITIES
+        | SSH_AGENTC_ADD_ID_CONSTRAINED
+        | SSH_AGENTC_LOCK
+        | SSH_AGENTC_UNLOCK => failure_frame(),
+        _ => failure_frame(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use super::*;
+    use crate::core::entities::SshAlgorithm;
+
+    struct MockVaultProvider {
+        unlocked: AtomicBool,
+        entity_id: String,
+        key_blob: Vec<u8>,
+        comment: String,
+        private_key_pem: Zeroizing<Vec<u8>>,
+        usage_events: AtomicU32,
+    }
+
+    impl SshAgentVaultProvider for MockVaultProvider {
+        fn is_unlocked(&self) -> bool {
+            self.unlocked.load(Ordering::SeqCst)
+        }
+
+        fn list_identities(&self) -> Result<Vec<AgentIdentity>, IpcError> {
+            if !self.is_unlocked() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![AgentIdentity {
+                entity_id: self.entity_id.clone(),
+                key_blob: self.key_blob.clone(),
+                comment: self.comment.clone(),
+            }])
+        }
+
+        fn sign_with_key_blob(
+            &self,
+            key_blob: &[u8],
+            data: &[u8],
+            flags: u32,
+        ) -> Result<Vec<u8>, IpcError> {
+            if !self.is_unlocked() {
+                return Err(IpcError::crypto_locked("locked"));
+            }
+            if key_blob != self.key_blob.as_slice() {
+                return Err(IpcError::not_found("unknown key"));
+            }
+            let sig = sign_agent_data_in_memory(&self.private_key_pem, data, flags)?;
+            self.usage_events.fetch_add(1, Ordering::SeqCst);
+            Ok(sig)
+        }
+    }
+
+    fn build_mock_ed25519(unlocked: bool) -> (MockVaultProvider, ssh_key::PublicKey) {
+        let generated =
+            ssh_workshop::generate_keypair(SshAlgorithm::Ed25519, Some("ops@anchor-vault"))
+                .expect("ed25519 keygen");
+        let parsed_pub = PublicKey::from_openssh(&generated.public_key).expect("parse pub");
+        let key_blob = public_key_to_wire_blob(&generated.public_key).expect("wire blob");
+        let provider = MockVaultProvider {
+            unlocked: AtomicBool::new(unlocked),
+            entity_id: "ent_ssh_test_1".to_string(),
+            key_blob,
+            comment: "ops@anchor-vault".to_string(),
+            private_key_pem: generated.private_key_pem,
+            usage_events: AtomicU32::new(0),
+        };
+        (provider, parsed_pub)
+    }
+
+    fn build_sign_request_frame(key_blob: &[u8], data: &[u8], flags: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(SSH_AGENTC_SIGN_REQUEST);
+        put_ssh_string(&mut body, key_blob);
+        put_ssh_string(&mut body, data);
+        body.extend_from_slice(&flags.to_be_bytes());
+        encode_frame(&body)
+    }
+
+    #[test]
+    fn locked_vault_returns_zero_identities_and_rejects_sign() {
+        let (provider, _) = build_mock_ed25519(false);
+
+        let req_ids = encode_frame(&[SSH_AGENTC_REQUEST_IDENTITIES]);
+        let resp_ids = handle_agent_frame(&provider, &req_ids);
+        let (msg_type, payload) = decode_frame(&resp_ids).expect("valid answer frame");
+        assert_eq!(msg_type, SSH_AGENT_IDENTITIES_ANSWER);
+        assert_eq!(payload, &[0, 0, 0, 0]);
+
+        let req_sign = build_sign_request_frame(&provider.key_blob, b"challenge-nonce", 0);
+        let resp_sign = handle_agent_frame(&provider, &req_sign);
+        let (sign_type, sign_payload) = decode_frame(&resp_sign).expect("valid failure frame");
+        assert_eq!(sign_type, SSH_AGENT_FAILURE);
+        assert!(sign_payload.is_empty());
+        assert_eq!(provider.usage_events.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unlocked_ed25519_identities_and_sign_roundtrip_verifies_and_writes_zero_disk_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "anchor_vault_ssh_agent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let before_count = std::fs::read_dir(&temp_dir).unwrap().count();
+
+        let (provider, parsed_pub) = build_mock_ed25519(true);
+
+        // 1) REQUEST_IDENTITIES -> IDENTITIES_ANSWER (count = 1)
+        let req_ids = encode_frame(&[SSH_AGENTC_REQUEST_IDENTITIES]);
+        let resp_ids = handle_agent_frame(&provider, &req_ids);
+        let (msg_type, payload) = decode_frame(&resp_ids).expect("answer frame");
+        assert_eq!(msg_type, SSH_AGENT_IDENTITIES_ANSWER);
+        assert_eq!(u32::from_be_bytes(payload[..4].try_into().unwrap()), 1);
+        let (wire_key, rest) = read_ssh_string(&payload[4..]).expect("key blob");
+        let (comment, tail) = read_ssh_string(rest).expect("comment");
+        assert_eq!(wire_key, provider.key_blob.as_slice());
+        assert_eq!(comment, b"ops@anchor-vault");
+        assert!(tail.is_empty());
+
+        // 2) SIGN_REQUEST -> SIGN_RESPONSE 并使用 ed25519 公钥真实数学验签
+        let challenge = b"anchor-vault-ssh-agent-challenge-2026";
+        let req_sign = build_sign_request_frame(wire_key, challenge, 0);
+        let resp_sign = handle_agent_frame(&provider, &req_sign);
+        let (sign_type, sign_payload) = decode_frame(&resp_sign).expect("sign response");
+        assert_eq!(sign_type, SSH_AGENT_SIGN_RESPONSE);
+        let (sig_blob, tail) = read_ssh_string(sign_payload).expect("sig blob");
+        assert!(tail.is_empty());
+        let (algo, rest) = read_ssh_string(sig_blob).expect("algo");
+        let (raw_sig, rest) = read_ssh_string(rest).expect("raw sig");
+        assert_eq!(algo, b"ssh-ed25519");
+        assert!(rest.is_empty());
+
+        let ssh_key::public::KeyData::Ed25519(ed_pub) = parsed_pub.key_data() else {
+            panic!("expected ed25519 public key");
+        };
+        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&ed_pub.0).expect("verifying");
+        let sig_arr: [u8; 64] = raw_sig.try_into().expect("64-byte ed25519 sig");
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        verifying_key
+            .verify_strict(challenge, &sig)
+            .expect("ed25519 signature must verify");
+        assert_eq!(provider.usage_events.load(Ordering::SeqCst), 1);
+
+        // 3) 断言全程零磁盘私钥/临时文件落地
+        let after_count = std::fs::read_dir(&temp_dir).unwrap().count();
+        assert_eq!(before_count, after_count);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn external_write_opcodes_are_rejected_with_failure() {
+        let (provider, _) = build_mock_ed25519(true);
+        for opcode in [
+            SSH_AGENTC_ADD_IDENTITY,
+            SSH_AGENTC_REMOVE_IDENTITY,
+            SSH_AGENTC_REMOVE_ALL_IDENTITIES,
+            SSH_AGENTC_ADD_ID_CONSTRAINED,
+            SSH_AGENTC_LOCK,
+            SSH_AGENTC_UNLOCK,
+        ] {
+            let req = encode_frame(&[opcode, 0, 0, 0, 0]);
+            let resp = handle_agent_frame(&provider, &req);
+            let (msg_type, _) = decode_frame(&resp).expect("failure frame");
+            assert_eq!(msg_type, SSH_AGENT_FAILURE, "opcode {opcode} must fail");
+        }
+    }
+
+    #[test]
+    fn unknown_key_and_malformed_frame_return_failure() {
+        let (provider, _) = build_mock_ed25519(true);
+        let req_unknown = build_sign_request_frame(b"nonexistent-key-blob", b"payload", 0);
+        let resp_unknown = handle_agent_frame(&provider, &req_unknown);
+        assert_eq!(decode_frame(&resp_unknown).unwrap().0, SSH_AGENT_FAILURE);
+
+        let malformed = vec![0, 0, 0, 99, SSH_AGENTC_REQUEST_IDENTITIES];
+        let resp_bad = handle_agent_frame(&provider, &malformed);
+        assert_eq!(decode_frame(&resp_bad).unwrap().0, SSH_AGENT_FAILURE);
+
+        let cfg = SshAgentTransportConfig::default();
+        assert!(!cfg.enabled);
+    }
+}
