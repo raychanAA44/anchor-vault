@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Anchor Vault Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1116;
+      --surface: #161b22;
+      --border: #262c36;
+      --ink: #e6edf3;
+      --muted: #9aa4b2;
+      --gold: #d4a94e;
+      --gold-dim: #3d3119;
+      --danger: #e5534b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 320px;
+      background: var(--bg);
+      color: var(--ink);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 12px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+    }
+    .brand { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; color: var(--gold); }
+    .badge {
+      font-size: 11px;
+      padding: 2px 6px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--muted);
+    }
+    .domain-row {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+      word-break: break-all;
+    }
+    .banner {
+      display: none;
+      font-size: 12px;
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      margin-bottom: 10px;
+    }
+    .banner.show { display: block; }
+    .banner.err { border-color: var(--danger); color: var(--danger); }
+    .banner.ok { border-color: var(--gold); color: var(--gold); }
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .meta { min-width: 0; flex: 1; }
+    .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    button.fill-btn {
+      flex-shrink: 0;
+      padding: 5px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #0e1116;
+      background: var(--gold);
+      border: 1px solid var(--gold);
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    button.fill-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .empty { font-size: 12px; color: var(--muted); padding: 10px 0; text-align: center; }
+    footer {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">ANCHOR VAULT BRIDGE</span>
+    <span id="statusBadge" class="badge">CHECKING</span>
+  </header>
+  <div id="domainRow" class="domain-row">-</div>
+  <div id="banner" class="banner" role="status"></div>
+  <div id="list" class="list"></div>
+  <footer>Zero-network Native Messaging · On-click only</footer>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Anchor Vault Bridge",
+  "version": "0.9.0",
+  "description": "Zero-network local Native Messaging companion for Anchor Vault",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Anchor Vault Bridge"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; img-src 'self' data:;"
+  }
+}

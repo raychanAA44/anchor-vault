@@ -1,0 +1,9 @@
+{
+  "name": "local.anchor_vault.bridge",
+  "description": "Anchor Vault zero-network local Native Messaging host",
+  "path": "<INSTALL_DIR>/anchor-vault-native-host.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://<EXTENSION_ID>/"
+  ]
+}

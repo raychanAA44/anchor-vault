@@ -47,6 +47,14 @@ fn masking_slot() -> &'static Mutex<V6MaskingMode> {
     MASKING_MODE.get_or_init(|| Mutex::new(V6MaskingMode::Balanced))
 }
 
+/// 读取当前进程内 V6 防窥掩码模式（只读，供内部模块如 Native Messaging 门控复用）。
+pub(crate) fn current_masking_mode() -> V6MaskingMode {
+    masking_slot()
+        .lock()
+        .map(|guard| *guard)
+        .unwrap_or(V6MaskingMode::Full)
+}
+
 /// Rust 权威硬阻断。full 掩码模式下敏感明文动作返回 `ValidationFailed` + `PRIVACY_MASK_BLOCKED`。
 /// `kind` 取 "private_copy" / "reveal_secret" / 其他敏感动作标识。
 pub(crate) fn assert_sensitive_action_allowed(
