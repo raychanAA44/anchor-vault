@@ -472,6 +472,7 @@ fn execute(
         return Err(BridgeError::Http("HTTP 请求截止时间已过".to_string()));
     }
 
+    // # ALLOW_V4_NET: mail_bridge_https_via_proxy
     let stream = connect_via_proxy(proxy, &parts.host, 443, limits.deadline)?;
     let tls = wrap_tls(stream, &parts.host)?;
     let mut reader = BufReader::new(tls);

@@ -8,6 +8,8 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { mapLegacyCategoryToDomain } from "../registry/categoryTaxonomy";
+import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
 import type {
   AccountLifecycleStatus,
   CurrencyCode,
@@ -15,11 +17,15 @@ import type {
   EssentialCredentialKind,
   IpcError,
   IpcErrorCode,
+  MailMessage,
+  MailSanitizedBodyResponse,
   MaskingMode,
   ProfileMeta,
   RegisterFieldKey,
   RegistrationTemplate,
   RiskStatus,
+  ServiceDomain,
+  ServiceSubcategory,
   SubscriptionBilling,
   VaultSecurityStatus,
 } from "../types";
@@ -681,3 +687,145 @@ export async function unlockWithBiometricV6(): Promise<V6BiometricResponse> {
   }
   return v6UnlockWithBiometric();
 }
+
+export interface MailBillingMetadata {
+  mailId: string;
+  platformId: string;
+  platformName: string;
+  domain: string;
+  serviceDomain: ServiceDomain;
+  serviceSubcategory: ServiceSubcategory;
+  amountMinor: number;
+  currency: CurrencyCode;
+  cycle: "monthly" | "quarterly" | "yearly" | "one_time";
+  nextRenewalAt: string;
+  paymentMethodId: string;
+}
+
+const BILLING_KEYWORD_RE =
+  /\b(invoice|receipt|billing|subscription|renewal|charged|payment|plan)\b|账单|发票|续费|扣款|收据/i;
+const VALID_CURRENCIES: readonly CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
+
+function normalizeBillingCurrency(raw?: string | null): CurrencyCode {
+  const upper = (raw || "").trim().toUpperCase();
+  if ((VALID_CURRENCIES as readonly string[]).includes(upper)) {
+    return upper as CurrencyCode;
+  }
+  if (upper === "RMB") return "CNY";
+  return "USD";
+}
+
+function extractRootDomainFromAddress(addr?: string | null): string {
+  const raw = (addr || "").trim().toLowerCase();
+  const at = raw.lastIndexOf("@");
+  if (at < 0) return "";
+  const host = raw.slice(at + 1).replace(/>.*$/, "").trim();
+  const parts = host.split(".").filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+}
+
+function parseAmountAndCurrencyFromText(text: string): { amountMinor: number; currency: CurrencyCode } | null {
+  const m = text.match(/(?:(US\$|HK\$|USD|CNY|RMB|EUR|JPY|HKD)|([$¥￥€]))\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
+  if (!m) return null;
+  const numStr = (m[3] || "").replace(/,/g, "");
+  const val = Number.parseFloat(numStr);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const token = (m[1] || m[2] || "$").toUpperCase();
+  let currency: CurrencyCode = "USD";
+  if (token === "CNY" || token === "RMB" || token === "¥" || token === "￥") currency = "CNY";
+  else if (token === "EUR" || token === "€") currency = "EUR";
+  else if (token === "JPY") currency = "JPY";
+  else if (token === "HKD" || token === "HK$") currency = "HKD";
+  return { amountMinor: Math.round(val * 100), currency };
+}
+
+function inferBillingCycleFromText(text: string): "monthly" | "quarterly" | "yearly" | "one_time" {
+  const lower = text.toLowerCase();
+  if (/\b(yearly|annual|annually|per year|\/yr|\/year)\b|年付|按年|每年/.test(lower)) return "yearly";
+  if (/\b(quarterly|every 3 months|\/qtr)\b|季付|按季|每季度/.test(lower)) return "quarterly";
+  if (/\b(one[- ]time|lifetime)\b|买断|一次性/.test(lower)) return "one_time";
+  return "monthly";
+}
+
+function inferNextRenewalIso(
+  text: string,
+  receivedAtMs: number,
+  cycle: "monthly" | "quarterly" | "yearly" | "one_time",
+): string {
+  const cueRe = /(?:renew(?:s|al)?|next billing|next charge|due date|下次扣款|续费日期|有效期至)[^0-9]{0,36}(\d{4}-\d{2}-\d{2})/i;
+  const cueHit = text.match(cueRe);
+  if (cueHit?.[1]) {
+    return `${cueHit[1]}T00:00:00.000Z`;
+  }
+  const baseMs = Number.isFinite(receivedAtMs) && receivedAtMs > 0 ? receivedAtMs : Date.now();
+  const base = new Date(baseMs);
+  if (cycle === "yearly") base.setUTCFullYear(base.getUTCFullYear() + 1);
+  else if (cycle === "quarterly") base.setUTCMonth(base.getUTCMonth() + 3);
+  else if (cycle === "monthly") base.setUTCMonth(base.getUTCMonth() + 1);
+  return base.toISOString();
+}
+
+/**
+ * R2-1：从真实 MailMessage + MailSanitizedBodyResponse 确定性派生账单元数据，
+ * 解除 Tauri 运行态对 PREVIEW_MAIL_BILLING 的硬依赖。
+ */
+export function deriveMailBillingMetadataFromMessage(
+  msg: MailMessage,
+  body?: MailSanitizedBodyResponse | null,
+): MailBillingMetadata | null {
+  const summary = msg.extracted_summary;
+  const signals = body?.extracted_signals;
+  const combined = [
+    msg.subject || "",
+    summary?.summary_text || "",
+    summary?.merchant || "",
+    body?.plain_preview || "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const parsedTextAmount = parseAmountAndCurrencyFromText(combined);
+  const amountMinor =
+    (typeof summary?.amount_minor === "number" && summary.amount_minor > 0 ? summary.amount_minor : null) ??
+    (typeof signals?.amount_minor === "number" && signals.amount_minor > 0 ? signals.amount_minor : null) ??
+    parsedTextAmount?.amountMinor ??
+    null;
+
+  const isBillingSignal = msg.event_class === "billing_receipt" || BILLING_KEYWORD_RE.test(combined);
+  if (!isBillingSignal || amountMinor == null || amountMinor <= 0) {
+    return null;
+  }
+
+  const currency = normalizeBillingCurrency(
+    summary?.currency ?? signals?.currency ?? parsedTextAmount?.currency ?? "USD",
+  );
+  const senderHost = extractRootDomainFromAddress(msg.from?.address) || (signals?.detected_domain || "").trim().toLowerCase();
+  const merchantHint = (summary?.merchant || signals?.merchant || "").trim();
+  const spec =
+    resolvePlatformByDomainOrName(senderHost) ??
+    resolvePlatformByDomainOrName(merchantHint) ??
+    resolvePlatformByDomainOrName(msg.subject);
+
+  const domain = spec?.domains[0] ?? senderHost ?? "unknown.local";
+  const fallbackSlug = domain.split(".")[0]?.replace(/[^a-z0-9_-]/gi, "_").toLowerCase() || "mail_service";
+  const platformId = spec?.id ?? fallbackSlug;
+  const platformName = merchantHint || spec?.display_name || msg.from?.name || domain;
+  const bridged = mapLegacyCategoryToDomain("platform_account", spec?.id ?? platformName);
+  const cycle = inferBillingCycleFromText(combined);
+  const nextRenewalAt = inferNextRenewalIso(combined, msg.received_at, cycle);
+
+  return {
+    mailId: msg.id,
+    platformId,
+    platformName,
+    domain,
+    serviceDomain: spec?.domain ?? bridged.service_domain,
+    serviceSubcategory: spec?.subcategory ?? bridged.service_subcategory,
+    amountMinor,
+    currency,
+    cycle,
+    nextRenewalAt,
+    paymentMethodId: "",
+  };
+}
+

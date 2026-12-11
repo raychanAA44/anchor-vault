@@ -274,6 +274,8 @@ import {
   type V6SubscriptionListResponse,
   type V6TemplateListResponse,
   type VaultSecurityStatusWithLifecycle,
+  deriveMailBillingMetadataFromMessage,
+  type MailBillingMetadata,
 } from "../ipc/v6Bridge";
 export * from "../ipc/v6Bridge";
 
@@ -4780,20 +4782,6 @@ export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAdd
   return record;
 }
 
-export interface MailBillingMetadata {
-  mailId: string;
-  platformId: string;
-  platformName: string;
-  domain: string;
-  serviceDomain: ServiceDomain;
-  serviceSubcategory: ServiceSubcategory;
-  amountMinor: number;
-  currency: CurrencyCode;
-  cycle: "monthly" | "quarterly" | "yearly" | "one_time";
-  nextRenewalAt: string;
-  paymentMethodId: string;
-}
-
 const PREVIEW_MAIL_BILLING: Record<string, MailBillingMetadata> = {
   mail_spotify_bill: {
     mailId: "mail_spotify_bill",
@@ -4811,7 +4799,14 @@ const PREVIEW_MAIL_BILLING: Record<string, MailBillingMetadata> = {
 };
 
 export function getMailBillingMetadata(mailId: string): MailBillingMetadata | null {
-  return PREVIEW_MAIL_BILLING[mailId] ?? null;
+  const row = vaultStore.mailMessages.find((m) => m.message.id === mailId);
+  if (row) {
+    const body =
+      vaultStore.mailSelectedBody?.message_id === mailId ? vaultStore.mailSelectedBody : null;
+    const derived = deriveMailBillingMetadataFromMessage(row.message, body);
+    if (derived) return derived;
+  }
+  return !hasTauriRuntime() ? (PREVIEW_MAIL_BILLING[mailId] ?? null) : null;
 }
 
 /** 向 Rust 单事务写入邮箱账单建壳并绑定可逆批次 Undo 句柄。 */
@@ -4865,7 +4860,7 @@ function createMailBillingSyncUndo(
 }
 
 export function syncMailBillingToLedger(mailId: string): { undo: () => void; label: string } | null {
-  const meta = PREVIEW_MAIL_BILLING[mailId];
+  const meta = getMailBillingMetadata(mailId);
   if (!meta) return null;
 
   const prevSubs = [...vaultStore.subscriptions];
@@ -4963,7 +4958,7 @@ export interface AtomicMailBillingSyncResult {
 
 /** R6.5a 账单邮件原子入库记账：若平台尚未入库，单次原子创建账号壳（needs_credentials=true）+ 订阅账单，支持 100% 原子 Undo */
 export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBillingSyncResult | null {
-  const meta = PREVIEW_MAIL_BILLING[mailId];
+  const meta = getMailBillingMetadata(mailId);
   if (!meta) return null;
 
   const prevAccounts = [...vaultStore.quickAccounts];
@@ -4985,14 +4980,16 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
     const accId = `acc_mail_${meta.platformId}`;
     existingAcc = {
       id: accId,
-      profile_id: "prof_main",
+      profile_id: vaultStore.activeProfileId !== "all" ? vaultStore.activeProfileId : "prof_main",
       platform_id: meta.platformId,
       display_name: meta.platformName,
       domain: meta.domain,
       service_domain: meta.serviceDomain,
       service_subcategory: meta.serviceSubcategory,
       auth_method: "password",
-      login_identifier: "ops@us-core.io",
+      login_identifier:
+        vaultStore.mailMessages.find((m) => m.message.id === mailId)?.message.to_addresses?.[0] ??
+        (!hasTauriRuntime() ? "ops@us-core.io" : ""),
       lifecycle_status: "active",
       payment_method_id: meta.paymentMethodId,
       needs_credentials: true,

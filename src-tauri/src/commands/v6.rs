@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use zeroize::ZeroizeOnDrop;
 
 use crate::core::clipboard;
@@ -1056,41 +1056,118 @@ pub(crate) fn sync_mail_billing_inner(
             "mail_message_id 不得为空且不得超过 256 字符",
         ));
     }
-    let account_name = request
-        .account_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("mail-billing-{message_id}"));
-    let plan = repo::import_batches::MailBillingShellPlan {
-        mail_message_id: message_id.to_string(),
-        account_name,
-        platform_id: request.platform_id.clone(),
-        domain: request.domain.clone(),
-        service_domain: request.service_domain.clone(),
-        service_subcategory: request.service_subcategory.clone(),
-        cycle: request
-            .cycle
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("monthly")
-            .to_string(),
-        amount_minor: request.amount_minor.unwrap_or(0),
-        currency: request
-            .currency
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("CNY")
-            .to_string(),
-        next_renewal_at: request.next_renewal_at.clone(),
-        payment_method_id: request.payment_method_id.clone(),
-        auto_renew: request.auto_renew.unwrap_or(true),
-        profile_id: request.profile_id.clone(),
-    };
     state.with_session(|session| {
+        // R2-1：若本地 mail_messages 存在对应真实邮件行，优先结合确定性提取器补齐未显式传入的账单字段；
+        // 保持对既有仅传字段调用与 DB-18/IPC-15 测试 100% 向后兼容。
+        let mail_row: Option<(String, Option<String>, Option<String>, Option<String>)> = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT subject, from_address, from_name, extracted_summary_json                  FROM mail_messages WHERE id = ?1 AND deleted_at IS NULL LIMIT 1;",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("查询 mail_messages 失败: {e}")))?;
+
+        let mut derived_account_name: Option<String> = None;
+        let mut derived_domain: Option<String> = None;
+        let mut derived_platform_id: Option<String> = None;
+        let mut derived_cycle: Option<String> = None;
+        let mut derived_amount_minor: Option<i64> = None;
+        let mut derived_currency: Option<String> = None;
+        let mut derived_next_renewal_at: Option<String> = None;
+
+        if let Some((subject, from_address, from_name, summary_json)) = mail_row {
+            let summary_val: Option<serde_json::Value> = summary_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let summary_text = summary_val
+                .as_ref()
+                .and_then(|v| v.get("summary_text").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let summary_merchant = summary_val
+                .as_ref()
+                .and_then(|v| v.get("merchant").and_then(|x| x.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let summary_amount = summary_val
+                .as_ref()
+                .and_then(|v| v.get("amount_minor").and_then(|x| x.as_u64()))
+                .and_then(|v| i64::try_from(v).ok());
+            let summary_currency = summary_val
+                .as_ref()
+                .and_then(|v| v.get("currency").and_then(|x| x.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let combined = format!("{subject}\n{summary_text}");
+            let (parsed_amount, parsed_currency, parsed_merchant) =
+                crate::mail::extract::extract_amount_and_currency(&combined);
+            derived_domain = crate::mail::extract::extract_domain_from_address(from_address.as_deref());
+            derived_platform_id = derived_domain
+                .as_deref()
+                .and_then(crate::mail::extract::infer_platform_from_domain);
+            derived_cycle = crate::mail::extract::extract_billing_cycle(&combined);
+            derived_next_renewal_at = crate::mail::extract::extract_next_renewal_at(&combined);
+            derived_amount_minor = summary_amount
+                .or_else(|| parsed_amount.and_then(|v| i64::try_from(v).ok()));
+            derived_currency = summary_currency.or(parsed_currency);
+            derived_account_name = summary_merchant
+                .or(parsed_merchant)
+                .or_else(|| {
+                    from_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| derived_platform_id.clone());
+        }
+
+        let account_name = request
+            .account_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(derived_account_name)
+            .unwrap_or_else(|| format!("mail-billing-{message_id}"));
+        let plan = repo::import_batches::MailBillingShellPlan {
+            mail_message_id: message_id.to_string(),
+            account_name,
+            platform_id: request.platform_id.clone().or(derived_platform_id),
+            domain: request.domain.clone().or(derived_domain),
+            service_domain: request.service_domain.clone(),
+            service_subcategory: request.service_subcategory.clone(),
+            cycle: request
+                .cycle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(derived_cycle)
+                .unwrap_or_else(|| "monthly".to_string()),
+            amount_minor: request
+                .amount_minor
+                .or(derived_amount_minor)
+                .unwrap_or(0),
+            currency: request
+                .currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(derived_currency)
+                .unwrap_or_else(|| "CNY".to_string()),
+            next_renewal_at: request.next_renewal_at.clone().or(derived_next_renewal_at),
+            payment_method_id: request.payment_method_id.clone(),
+            auto_renew: request.auto_renew.unwrap_or(true),
+            profile_id: request.profile_id.clone(),
+        };
+
         let outcome = repo::import_batches::commit_mail_billing_shell_tx(&session.db, &plan)?;
         super::refresh_index(session)?;
         Ok(V6SyncMailBillingResponse {
@@ -1446,10 +1523,20 @@ pub(crate) fn set_masking_mode_inner(mode: V6MaskingMode) -> Result<V6MaskingMod
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_set_masking_mode(
+    app: AppHandle,
     _state: State<'_, VaultRuntime>,
     request: V6MaskingModeRequest,
 ) -> Result<V6MaskingModeResponse, IpcError> {
-    set_masking_mode_inner(request.mode)
+    let res = set_masking_mode_inner(request.mode)?;
+    let _ = app.emit(
+        "vault://privacy-mask-changed",
+        serde_json::json!({
+            "mode": res.mode,
+            "masking_mode": res.mode,
+            "enabled": res.mode == V6MaskingMode::Full,
+        }),
+    );
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,11 +1561,19 @@ pub struct V6ClearClipboardResponse {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_clear_clipboard_now(
+    app: AppHandle,
     _state: State<'_, VaultRuntime>,
 ) -> Result<V6ClearClipboardResponse, IpcError> {
-    Ok(V6ClearClipboardResponse {
-        cleared: clipboard::clear_if_owned(),
-    })
+    let cleared = clipboard::clear_if_owned();
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": false,
+            "cleared": true,
+            "ttl_secs": 0,
+        }),
+    );
+    Ok(V6ClearClipboardResponse { cleared })
 }
 
 // ---------------------------------------------------------------------------

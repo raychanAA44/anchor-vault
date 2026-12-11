@@ -304,6 +304,15 @@ fn sync_channel_frame(
         let port = record
             .port
             .ok_or_else(|| IpcError::validation_failed("邮箱通道缺少 port"))?;
+        // Proton Bridge 仅连本地 127.0.0.1 回环，不出宿主机公网，豁免外部代理硬阻断；
+        // 其余全部联网协议在跨隔离组（cross_group_isolation = 1）下强制要求独立代理。
+        if !matches!(record.protocol, MailChannelProtocol::ProtonBridge) {
+            ensure_proxy_for_isolated_group(
+                session.db.conn(),
+                &record.mailbox_entity_id,
+                record.proxy_node_id.as_deref(),
+            )?;
+        }
         let proxy = match record.proxy_node_id.as_deref() {
             Some(proxy_id) => {
                 repo::validate_mail_proxy(&session.db, proxy_id, false)?;
@@ -376,6 +385,11 @@ fn worker_channel_frame(
         if !matches!(record.protocol, MailChannelProtocol::CloudflareWorker) {
             return Err(IpcError::invalid_argument("通道不是 cloudflare_worker"));
         }
+        ensure_proxy_for_isolated_group(
+            session.db.conn(),
+            &record.mailbox_entity_id,
+            record.proxy_node_id.as_deref(),
+        )?;
         let proxy_id = record
             .proxy_node_id
             .as_deref()
@@ -917,6 +931,11 @@ pub fn vault_mail_oauth_start(
                     redirect_uri = record.oauth_redirect_uri.clone();
                 }
             }
+            ensure_proxy_for_isolated_group(
+                session.db.conn(),
+                &mailbox_entity_id,
+                proxy_node_id.as_deref(),
+            )?;
             let proxy_id = proxy_node_id.as_deref().ok_or_else(|| {
                 IpcError::validation_failed("OAuth2 通道必须绑定 SOCKS5 代理节点")
             })?;
@@ -1274,6 +1293,11 @@ fn oauth_refresh_blocking(
         ) {
             return Err(IpcError::invalid_argument("通道不是 OAuth2 邮箱通道"));
         }
+        ensure_proxy_for_isolated_group(
+            session.db.conn(),
+            &record.mailbox_entity_id,
+            record.proxy_node_id.as_deref(),
+        )?;
         let proxy_id = record
             .proxy_node_id
             .as_deref()
@@ -1440,6 +1464,11 @@ async fn oauth_refresh_with_state(
         ) {
             return Err(IpcError::invalid_argument("通道不是 OAuth2 邮箱通道"));
         }
+        ensure_proxy_for_isolated_group(
+            session.db.conn(),
+            &record.mailbox_entity_id,
+            record.proxy_node_id.as_deref(),
+        )?;
         let proxy_id = record
             .proxy_node_id
             .as_deref()
@@ -1559,13 +1588,20 @@ async fn fetch_remote_images_with_state(
             &request.message_id,
             request.expected_sanitized_html_sha256.as_deref(),
         )?;
-        let bound_proxy = match plan.channel_id.as_deref() {
+        let (bound_proxy, mailbox_entity_id) = match plan.channel_id.as_deref() {
             Some(channel_id) => {
                 let record = repo::get_mail_channel_record(&session.db, channel_id)?;
-                record.proxy_node_id
+                (record.proxy_node_id, Some(record.mailbox_entity_id))
             }
-            None => None,
+            None => (None, None),
         };
+        if let Some(mb_id) = mailbox_entity_id.as_deref() {
+            ensure_proxy_for_isolated_group(
+                session.db.conn(),
+                mb_id,
+                bound_proxy.as_deref().or(request.proxy_node_id.as_deref()),
+            )?;
+        }
         let effective_proxy =
             choose_remote_image_proxy(bound_proxy.as_deref(), request.proxy_node_id.as_deref())?;
         repo::validate_mail_proxy(&session.db, &effective_proxy, true)?;
@@ -1792,4 +1828,54 @@ pub fn vault_list_mailbox_accounts(
         repo::list_mailbox_accounts(&session.db, request.mailbox_entity_id.as_deref())
             .map_err(Into::into)
     })
+}
+
+/// ADV-07：跨隔离组（cross_group_isolation = 1）邮箱未配置独立代理时，硬阻断一切联网同步/授权。
+pub(crate) fn ensure_proxy_for_isolated_group(
+    conn: &rusqlite::Connection,
+    mailbox_entity_id: &str,
+    proxy_node_id: Option<&str>,
+) -> Result<(), IpcError> {
+    if proxy_node_id.is_some_and(|p| !p.trim().is_empty()) {
+        return Ok(());
+    }
+    use rusqlite::OptionalExtension;
+    let isolated: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM entity_groups eg              JOIN groups g ON g.id = eg.group_id              WHERE eg.entity_id = ?1 AND g.cross_group_isolation = 1              LIMIT 1;",
+            rusqlite::params![mailbox_entity_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(format!("查询邮箱隔离组策略失败: {err}")))?;
+    if isolated.is_some() {
+        return Err(IpcError {
+            code: crate::ipc::IpcErrorCode::Forbidden,
+            message: "跨隔离组邮箱必须配置独立代理后才允许联网同步".to_string(),
+            detail: Some("PROXY_REQUIRED_FOR_ISOLATED_GROUP".to_string()),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod adv07_isolation_tests {
+    use super::ensure_proxy_for_isolated_group;
+    use crate::ipc::IpcErrorCode;
+
+    #[test]
+    fn blocks_isolated_group_mailbox_without_proxy() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE groups (id TEXT PRIMARY KEY, cross_group_isolation INTEGER NOT NULL);              CREATE TABLE entity_groups (entity_id TEXT NOT NULL, group_id TEXT NOT NULL);              INSERT INTO groups (id, cross_group_isolation) VALUES ('grp_iso', 1), ('grp_open', 0);              INSERT INTO entity_groups (entity_id, group_id) VALUES ('mb_iso', 'grp_iso'), ('mb_open', 'grp_open');",
+        )
+        .unwrap();
+
+        let err = ensure_proxy_for_isolated_group(&conn, "mb_iso", None).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(err.detail.as_deref(), Some("PROXY_REQUIRED_FOR_ISOLATED_GROUP"));
+
+        assert!(ensure_proxy_for_isolated_group(&conn, "mb_iso", Some("prx_1")).is_ok());
+        assert!(ensure_proxy_for_isolated_group(&conn, "mb_open", None).is_ok());
+    }
 }

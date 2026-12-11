@@ -222,6 +222,14 @@ pub fn vault_lock(
 ) -> Result<LockVaultResult, IpcError> {
     let result = state.lock();
     let _ = app.emit("vault://locked", result.clone());
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": false,
+            "cleared": true,
+            "ttl_secs": 0,
+        }),
+    );
     Ok(result)
 }
 
@@ -564,13 +572,23 @@ where
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_private_copy(
+    app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: PrivateCopyRequest,
 ) -> Result<PrivateCopyResponse, IpcError> {
-    execute_private_copy(state.inner(), request, now_unix_secs(), |text, ttl| {
+    let res = execute_private_copy(state.inner(), request, now_unix_secs(), |text, ttl| {
         clipboard::copy_private(text, ttl)
             .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))
-    })
+    })?;
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": true,
+            "cleared": false,
+            "ttl_secs": res.ttl_secs,
+        }),
+    );
+    Ok(res)
 }
 
 #[tauri::command(rename_all = "snake_case")]

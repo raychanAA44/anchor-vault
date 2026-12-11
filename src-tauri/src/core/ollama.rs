@@ -40,6 +40,7 @@ fn probe_port(port: u16) -> ProbeOllamaResponse {
     // 严禁 DNS：直接构造 loopback IPv4 SocketAddr。
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
+    // # ALLOW_V4_NET: local_ollama_loopback_probe
     let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_BUDGET) {
         Ok(stream) => stream,
         Err(err) => {

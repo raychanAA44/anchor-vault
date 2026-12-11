@@ -173,6 +173,7 @@ impl ImapFetcher {
             _ => {}
         }
 
+        // # ALLOW_V4_NET: mail_bridge_imap_connect_and_login
         let plain = open_plain_stream(frame)?;
         let transport = match frame.tls_mode {
             BridgeTlsMode::ImplicitTls => Transport::Tls(wrap_tls(plain, frame.host.as_str())?),

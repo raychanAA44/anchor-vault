@@ -157,6 +157,7 @@ fn connect_tcp(host: &str, port: u16, deadline: Deadline) -> Result<TcpStream, B
             Ok(remaining) => remaining,
             Err(err) => return Err(BridgeError::Io(err)),
         };
+        // # ALLOW_V4_NET: mail_bridge_socks5_tcp_connect
         match TcpStream::connect_timeout(&address, remaining.max(MIN_POLL_TIMEOUT)) {
             Ok(stream) => {
                 stream
@@ -279,6 +280,7 @@ pub fn connect_via_proxy(
     deadline: Deadline,
 ) -> Result<DeadlineStream, BridgeError> {
     proxy.validate_present().map_err(BridgeError::Proxy)?;
+    // # ALLOW_V4_NET: mail_bridge_socks5_proxy_tunnel
     let stream = connect_tcp(proxy.host.as_str(), proxy.port, deadline)?;
     let mut stream = DeadlineStream::new(stream, deadline);
 
@@ -309,6 +311,7 @@ pub fn connect_via_proxy(
 pub fn open_plain_stream(frame: &SyncChannelParams) -> Result<DeadlineStream, BridgeError> {
     let deadline = Deadline::after(frame.timeout_ms);
     if frame.is_proton_bridge && is_proton_loopback(&frame.host) {
+        // # ALLOW_V4_NET: mail_bridge_proton_loopback_connect
         let stream = connect_tcp(&frame.host, frame.port, deadline)?;
         return Ok(DeadlineStream::new(stream, deadline));
     }
