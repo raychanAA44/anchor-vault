@@ -34,6 +34,16 @@ pub fn probe_ollama_port(port: u16) -> ProbeOllamaResponse {
     probe_port(port)
 }
 
+/// 组装本地 Ollama 外发推理提示词前的强制脱敏气闸入口（Wave R2 仅发送静态 `/api/tags` 探活，
+/// 任何后续本地推理载荷均须经本函数调用 `local_engine::airlock::sanitize_outbound`，严禁旁路）。
+pub fn sanitize_local_prompt_for_ollama<S1: AsRef<str>, S2: AsRef<str>>(
+    prompt: &str,
+    active_mail_otps: &[S1],
+    context_secrets: &[S2],
+) -> crate::local_engine::airlock::AirlockSanitizeResult {
+    crate::local_engine::airlock::sanitize_outbound(prompt, active_mail_otps, context_secrets)
+}
+
 fn probe_port(port: u16) -> ProbeOllamaResponse {
     let started = Instant::now();
     let endpoint = format!("127.0.0.1:{port}");

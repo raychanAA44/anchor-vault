@@ -28,6 +28,7 @@
     runConsoleCommand,
     applyConsoleInjection,
     undoConsoleInjection,
+    parseAirlockPreviewMeta,
     refreshSyncConflictEntityIds,
   } from "../stores/vaultStore.svelte";
   import {
@@ -126,6 +127,8 @@
   let payloadOpen = $state(false);
   let airgapPreview = $state("");
   let redactedCount = $state(0);
+  let redactedCategories = $state<string[]>([]);
+  let blockedOtp = $state(false);
   let degradeTier = $state<ConsoleDegradeTier>("local_rules");
   let cmdOtp = $state<MailOtpBannerDto | null>(null);
   let probeInFlight = false;
@@ -274,6 +277,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
     trace = [];
@@ -332,6 +337,9 @@
     degradeTier = res.degrade_tier;
     airgapPreview = res.airgap_payload_preview;
     redactedCount = res.redacted_count;
+    const airMeta = parseAirlockPreviewMeta(res.airgap_payload_preview);
+    redactedCategories = airMeta.categories;
+    blockedOtp = airMeta.blockedOtp;
     // OTP 指令：只拉取服务端掩码横幅（masked_code / sender / TTL），绝不触达明文。
     if (/otp|验证码/i.test(q)) {
       try {
@@ -455,6 +463,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
     payloadOpen = false;
@@ -491,6 +501,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
   }
@@ -1310,11 +1322,21 @@
                 </svg>
               </span>
               <span class="ag-mode f-mono">{airgapMode === "local" ? t("cmd_airgap_local") : t("cmd_airgap_cloud")}</span>
+              {#if blockedOtp}
+                <span class="ag-badge ag-badge-otp f-mono" data-airlock-otp-blocked>
+                  {appState.lang === "zh" ? "MAIL_OTP 已拦截" : "MAIL_OTP BLOCKED"}
+                </span>
+              {/if}
+              {#if redactedCount > 0}
+                <span class="ag-badge f-mono" data-airlock-redacted-count>
+                  {appState.lang === "zh" ? `${redactedCount} 项脱敏` : `${redactedCount} redacted`}
+                </span>
+              {/if}
               <span class="ag-note">{airgapMode === "local" ? t("cmd_offline") : t("cmd_cloud_warn")}</span>
             </div>
             <div class="ag-right">
               <button class="ag-btn" class:on={payloadOpen} onclick={() => { payloadOpen = !payloadOpen; }}>
-                {airgapMode === "local" ? (appState.lang === "zh" ? "检视外文报文" : "Inspect local payload") : t("cmd_inspect")}
+                {airgapMode === "local" ? (appState.lang === "zh" ? "检视脱敏报文" : "Inspect sanitized payload") : t("cmd_inspect")}
               </button>
               <div class="ag-toggle" role="group" aria-label="airgap mode">
                 <button class:on={airgapMode === "local"} onclick={() => { airgapMode = "local"; }}>LOCAL</button>
@@ -1326,7 +1348,15 @@
           {#if payloadOpen}
             <div class="payload-panel" role="region" aria-label={t("cmd_payload_title")}>
               <div class="pp-head">
-                <strong class="f-mono">{t("cmd_payload_title")} · {redactedCount} redacted</strong>
+                <div class="pp-head-left">
+                  <strong class="f-mono">{t("cmd_payload_title")} · {redactedCount} redacted</strong>
+                  {#if blockedOtp}
+                    <span class="ag-badge ag-badge-otp f-mono">MAIL_OTP BLOCKED</span>
+                  {/if}
+                  {#each redactedCategories as cat (cat)}
+                    <span class="ag-cat f-mono">{cat}</span>
+                  {/each}
+                </div>
                 <button class="lnk btn-xs" onclick={() => { payloadOpen = false; }}>{t("err_dismiss")}</button>
               </div>
               <pre class="pp-code f-mono">{airgapPreview || "—"}</pre>
@@ -1810,7 +1840,18 @@
     padding: 7px 12px 8px;
     max-height: calc(100% - 24px); overflow-y: auto;
   }
-  .pp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+  .ag-badge {
+    padding: 0 5px; height: 16px; line-height: 15px;
+    border: 1px solid var(--l-g); color: var(--gold); background: var(--act);
+    font-size: 10.5px; white-space: nowrap; flex-shrink: 0;
+  }
+  .ag-badge-otp { border-color: var(--err); color: var(--err); background: transparent; }
+  .ag-cat {
+    padding: 0 4px; height: 15px; line-height: 14px;
+    border: 1px solid var(--l-1); color: var(--t-3); font-size: 10.5px;
+  }
+  .pp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .pp-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
   .pp-head strong { font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
   .pp-code {
     font-size: 11.5px; line-height: 1.5; color: var(--t-2);

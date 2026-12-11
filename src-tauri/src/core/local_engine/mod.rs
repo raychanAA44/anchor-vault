@@ -6,6 +6,8 @@
 //! * 指令台降级链：本地规则 → 模板兜底 → 人工澄清 → 拒绝；
 //! * Ollama 探活永远只碰 `127.0.0.1`，且总预算 `<= 500ms`。
 
+pub mod airlock;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -1763,220 +1765,53 @@ pub fn run_local_tool(
 }
 
 // ---------------------------------------------------------------------------
-// 指令台：脱敏、意图与 4 级降级
+// 指令台：脱敏（统一收口至 airlock）、意图与 4 级降级
 // ---------------------------------------------------------------------------
 
 fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.to_lowercase().find(&needle.to_lowercase())
+    haystack
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
 }
 
-fn mask_long_digit_runs(input: &str, counter: &mut u32) -> String {
-    let chars: Vec<(usize, char)> = input.char_indices().collect();
-    let mut output = String::with_capacity(input.len());
-    let mut last = 0usize;
-    let mut index = 0usize;
-    while index < chars.len() {
-        if !chars[index].1.is_ascii_digit() {
-            index += 1;
-            continue;
-        }
-        let start = chars[index].0;
-        let mut cursor = index;
-        let mut digits = 0usize;
-        let mut last_digit_end = start;
-        while cursor < chars.len() {
-            let (offset, ch) = chars[cursor];
-            if ch.is_ascii_digit() {
-                digits += 1;
-                cursor += 1;
-                last_digit_end = offset + ch.len_utf8();
-            } else if (ch == ' ' || ch == '-')
-                && cursor + 1 < chars.len()
-                && chars[cursor + 1].1.is_ascii_digit()
-            {
-                cursor += 1;
-            } else {
-                break;
-            }
-        }
-        if (13..=19).contains(&digits) {
-            output.push_str(&input[last..start]);
-            output.push_str("[BLOCKED]");
-            *counter += 1;
-        } else {
-            output.push_str(&input[last..last_digit_end]);
-        }
-        last = last_digit_end;
-        index = cursor.max(index + 1);
-    }
-    output.push_str(&input[last..]);
-    output
-}
-
+/// 兼容既有单测与内部日志脱敏入口，统一委派至独立强制脱敏气闸 `airlock::sanitize_outbound`。
 fn redact_sensitive_text(input: &str, counter: &mut u32) -> String {
-    let mut text = input.to_string();
-
-    // 1) PEM 私钥整块替换。
-    if let Some(begin) = text.find("-----BEGIN") {
-        if let Some(end_rel) = text[begin..].find("-----END") {
-            let end_start = begin + end_rel;
-            let end = text[end_start..]
-                .find('\n')
-                .map(|offset| end_start + offset + 1)
-                .unwrap_or(text.len());
-            text.replace_range(begin..end, "[BLOCKED]");
-            *counter += 1;
-        }
-    }
-
-    // 2) 裸 13-19 位数字串（银行卡号/长证件号，兼容空格/短横线分组）。
-    text = mask_long_digit_runs(&text, counter);
-
-    // 3) 敏感键值对（密码 / 卡号 / CVV / OTP / TOTP / 私钥 / Token）。
-    const KEYWORDS: &[&str] = &[
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "密码",
-        "卡号",
-        "pan",
-        "cvv",
-        "cvc",
-        "otp",
-        "验证码",
-        "totp",
-        "secret",
-        "private key",
-        "私钥",
-        "token",
-        "credential",
-        "凭据",
-    ];
-    for keyword in KEYWORDS {
-        let mut search_from = 0usize;
-        while let Some(relative) = find_case_insensitive(&text[search_from..], keyword) {
-            let keyword_start = search_from + relative;
-            let keyword_end = keyword_start + keyword.len();
-            if keyword_end > text.len() {
-                break;
-            }
-            let rest = &text[keyword_end..];
-            let mut consumed = 0usize;
-            let mut separator_seen = false;
-            for ch in rest.chars() {
-                if ch.is_whitespace() {
-                    consumed += ch.len_utf8();
-                    continue;
-                }
-                if matches!(ch, ':' | '：' | '=' | '＝') {
-                    separator_seen = true;
-                    consumed += ch.len_utf8();
-                    continue;
-                }
-                break;
-            }
-            // 允许 "password is xxx" / "密码是 xxx" / "密码用 xxx"。
-            let rest_after = &text[keyword_end + consumed..];
-            for word in ["is ", "是", "为", "為", "用"] {
-                if rest_after.to_lowercase().starts_with(word) {
-                    consumed += word.len();
-                    separator_seen = true;
-                    break;
-                }
-            }
-            if let Some(ch) = text[keyword_end + consumed..].chars().next() {
-                if ch.is_whitespace() {
-                    consumed += ch.len_utf8();
-                }
-            }
-            if !separator_seen {
-                let candidate = rest_after.split_whitespace().next().unwrap_or("");
-                let chinese_keyword = keyword.chars().any(|ch| !ch.is_ascii());
-                let secret_shaped = candidate.chars().count() >= 8
-                    || candidate.chars().any(|ch| ch.is_ascii_digit())
-                    || candidate.chars().any(|ch| !ch.is_alphanumeric());
-                if !chinese_keyword && !secret_shaped {
-                    search_from = keyword_end;
-                    continue;
-                }
-            }
-            let value_start = keyword_end + consumed;
-            if value_start >= text.len() {
-                search_from = keyword_end;
-                continue;
-            }
-            let mut value_end = value_start;
-            for ch in text[value_start..].chars() {
-                if ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；' | '。' | '\n' | ')' | ']' | '}')
-                {
-                    break;
-                }
-                value_end += ch.len_utf8();
-            }
-            if value_end <= value_start {
-                search_from = keyword_end;
-                continue;
-            }
-            let value = &text[value_start..value_end];
-            if value.starts_with('[') && value.contains("BLOCKED") {
-                search_from = value_end;
-                continue;
-            }
-            text.replace_range(value_start..value_end, "[BLOCKED]");
-            *counter += 1;
-            search_from = value_start + "[BLOCKED]".len();
-        }
-    }
-
-    text
+    let res = airlock::sanitize_outbound(input, &[] as &[&str], &[] as &[&str]);
+    *counter += res.redacted_count;
+    res.sanitized_text
 }
 
 fn slot_key_is_sensitive(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "otp",
-        "cvv",
-        "cvc",
-        "pan",
-        "card_number",
-        "secret",
-        "private_key",
-        "token",
-        "totp",
-        "验证码",
-        "密码",
-        "私钥",
-    ]
-    .iter()
-    .any(|fragment| lower.contains(fragment))
+    airlock::slot_key_is_sensitive(key)
 }
 
-fn redact_payload(
+struct RedactedConsolePayload {
+    prompt: String,
+    slots: BTreeMap<String, String>,
+    redacted_count: u32,
+    categories: Vec<String>,
+    blocked_otp: bool,
+}
+
+fn redact_payload_with_airlock(
+    session: &VaultSession,
     prompt: &str,
     current_slots: Option<&BTreeMap<String, String>>,
-) -> (String, BTreeMap<String, String>, u32) {
-    let mut count = 0u32;
-    let redacted_prompt = redact_sensitive_text(prompt, &mut count);
-    let mut slots = BTreeMap::new();
-    if let Some(current) = current_slots {
-        for (key, value) in current {
-            if slot_key_is_sensitive(key) {
-                if !value.trim().is_empty() {
-                    count += 1;
-                }
-                slots.insert(key.clone(), "[BLOCKED]".to_string());
-            } else {
-                let redacted = redact_sensitive_text(value, &mut count);
-                slots.insert(key.clone(), redacted);
-            }
-        }
+) -> RedactedConsolePayload {
+    let active_otps = airlock::collect_active_mail_otps(session, now_millis());
+    let prompt_res = airlock::sanitize_outbound(prompt, &active_otps, &[] as &[&str]);
+    let (slots, slot_count, mut categories, slot_blocked_otp) =
+        airlock::sanitize_slots(current_slots, &active_otps, &[] as &[&str]);
+    for cat in prompt_res.categories {
+        categories.insert(cat);
     }
-    (redacted_prompt, slots, count)
+    RedactedConsolePayload {
+        prompt: prompt_res.sanitized_text,
+        slots,
+        redacted_count: prompt_res.redacted_count + slot_count,
+        categories: categories.into_iter().collect(),
+        blocked_otp: prompt_res.blocked_otp || slot_blocked_otp,
+    }
 }
 
 fn policy_refusal(prompt: &str) -> Option<String> {
@@ -2330,8 +2165,7 @@ fn prefill_console_response(
     session: &VaultSession,
     request: &ConsoleRunRequest,
     probe_status: OllamaProbeStatus,
-    redacted_prompt: &str,
-    redacted_slots: &BTreeMap<String, String>,
+    preview: &str,
     redacted_count: u32,
     platform: Option<String>,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
@@ -2346,7 +2180,7 @@ fn prefill_console_response(
                 degrade_tier: ConsoleDegradeTier::HitlGuided,
                 ollama_status: probe_status,
                 redacted_count,
-                airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+                airgap_payload_preview: preview.to_string(),
                 trace_steps: vec![
                     format!("01 PROBE ollama={probe_status:?}"),
                     format!("02 REDACT blocked={redacted_count}"),
@@ -2366,7 +2200,7 @@ fn prefill_console_response(
             degrade_tier: ConsoleDegradeTier::HitlGuided,
             ollama_status: probe_status,
             redacted_count,
-            airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+            airgap_payload_preview: preview.to_string(),
             trace_steps: vec![
                 format!("01 PROBE ollama={probe_status:?}"),
                 format!("02 REDACT blocked={redacted_count}"),
@@ -2536,7 +2370,7 @@ fn prefill_console_response(
             degrade_tier: ConsoleDegradeTier::TemplateFallback,
             ollama_status: probe_status,
             redacted_count,
-            airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+            airgap_payload_preview: preview.to_string(),
             trace_steps: vec![
                 format!("01 PROBE ollama={probe_status:?}"),
                 format!("02 REDACT blocked={redacted_count}"),
@@ -2566,7 +2400,7 @@ fn prefill_console_response(
         degrade_tier: ConsoleDegradeTier::LocalRules,
         ollama_status: probe_status,
         redacted_count,
-        airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+        airgap_payload_preview: preview.to_string(),
         trace_steps,
         summary,
         diffs,
@@ -2574,11 +2408,16 @@ fn prefill_console_response(
     })
 }
 
-fn airgap_preview(prompt: &str, slots: &BTreeMap<String, String>) -> String {
+fn airgap_preview(payload: &RedactedConsolePayload) -> String {
     let value = serde_json::json!({
-        "prompt": prompt,
-        "slots": slots,
         "mode": "local_rules",
+        "airlock": {
+            "redacted_count": payload.redacted_count,
+            "categories": payload.categories,
+            "blocked_otp": payload.blocked_otp,
+        },
+        "prompt": payload.prompt,
+        "slots": payload.slots,
     });
     value
         .to_string()
@@ -2592,9 +2431,10 @@ pub fn run_console_command(
     request: &ConsoleRunRequest,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
     let probe = ollama::probe_default();
-    let (redacted_prompt, redacted_slots, redacted_count) =
-        redact_payload(&request.prompt, request.current_slots.as_ref());
-    let preview = airgap_preview(&redacted_prompt, &redacted_slots);
+    let redacted =
+        redact_payload_with_airlock(session, &request.prompt, request.current_slots.as_ref());
+    let redacted_count = redacted.redacted_count;
+    let preview = airgap_preview(&redacted);
     let prompt = request.prompt.trim();
 
     if prompt.is_empty() {
@@ -2669,8 +2509,7 @@ pub fn run_console_command(
             session,
             request,
             probe.status,
-            &redacted_prompt,
-            &redacted_slots,
+            &preview,
             redacted_count,
             platform,
         );

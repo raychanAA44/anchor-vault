@@ -829,3 +829,30 @@ export function deriveMailBillingMetadataFromMessage(
   };
 }
 
+export interface AirlockPreviewMeta {
+  categories: string[];
+  blockedOtp: boolean;
+}
+
+/** R2-2：从 airgap_payload_preview JSON 提取独立脱敏气闸审计分类与 MAIL_OTP 拦截态（零原文回显）。 */
+export function parseAirlockPreviewMeta(preview: string | null | undefined): AirlockPreviewMeta {
+  if (!preview || typeof preview !== "string") {
+    return { categories: [], blockedOtp: false };
+  }
+  try {
+    const parsed = JSON.parse(preview) as {
+      airlock?: { categories?: unknown; blocked_otp?: unknown };
+    };
+    const rawCats = Array.isArray(parsed?.airlock?.categories)
+      ? parsed.airlock.categories.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+    const blockedOtp = Boolean(parsed?.airlock?.blocked_otp);
+    return { categories: rawCats, blockedOtp };
+  } catch {
+    return {
+      categories: [],
+      blockedOtp: preview.includes("[REDACTED:MAIL_OTP]"),
+    };
+  }
+}
+

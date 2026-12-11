@@ -11,7 +11,20 @@ pub fn vault_run_local_tool(
     state: State<'_, VaultRuntime>,
     request: LocalToolRequest,
 ) -> Result<LocalToolResponse, IpcError> {
-    state.with_session(|session| local_engine::run_local_tool(session, &request))
+    state.with_session(|session| {
+        // 统一强制经独立脱敏气闸（airlock）净化本地工具参数，防止活跃 mail_otp 或密料回显至诊断输出。
+        let mut sanitized_req = request.clone();
+        if let Some(arg) = sanitized_req.argument.as_deref() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let active_otps = local_engine::airlock::collect_active_mail_otps(session, now_ms);
+            let air = local_engine::airlock::sanitize_outbound(arg, &active_otps, &[] as &[&str]);
+            sanitized_req.argument = Some(air.sanitized_text);
+        }
+        local_engine::run_local_tool(session, &sanitized_req)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
