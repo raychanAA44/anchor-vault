@@ -31,7 +31,8 @@
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, registerVaultLockHandler, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
   import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import {
     navigationStore,
@@ -208,6 +209,8 @@
   let unlistenLocked: UnlistenFn | null = null;
   let unlistenMailOtp: UnlistenFn | null = null;
   let unlistenTrayRestore: UnlistenFn | null = null;
+  let unlistenClipboardLease: UnlistenFn | null = null;
+  let unlistenPrivacyMask: UnlistenFn | null = null;
 
   /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
   function handleMailOtpEvent(payload: MailOtpBannerDto): void {
@@ -240,10 +243,27 @@
     } else {
       window.setTimeout(() => { showBootSplash = false; }, 520);
     }
+    const cleanupAll = () => {
+      registerVaultLockHandler(null);
+      unsubVisBlur();
+      unsubCloseReq();
+      disposeLifecycleGuard();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unlistenLocked?.();
+      unlistenLocked = null;
+      unlistenMailOtp?.();
+      unlistenMailOtp = null;
+      unlistenTrayRestore?.();
+      unlistenTrayRestore = null;
+      unlistenClipboardLease?.();
+      unlistenClipboardLease = null;
+      unlistenPrivacyMask?.();
+      unlistenPrivacyMask = null;
+    };
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
       appState.locked = false;
-      return;
+      return cleanupAll;
     }
     void listen("vault://locked", () => {
       handleVaultLocked();
@@ -261,6 +281,28 @@
       }
     }).then((fn) => {
       unlistenTrayRestore = fn;
+    }).catch(() => {});
+    void listen<{ active?: boolean; cleared?: boolean; ttl_secs?: number }>(
+      "vault://clipboard-lease-changed",
+      (event) => {
+        const payload = event.payload;
+        if (!payload || payload.cleared === true || payload.active === false) {
+          clearClipboardLease();
+        }
+      },
+    ).then((fn) => {
+      unlistenClipboardLease = fn;
+    }).catch(() => {});
+    void listen<{ mode?: string; masking_mode?: string }>(
+      "vault://privacy-mask-changed",
+      (event) => {
+        const rawMode = event.payload?.masking_mode ?? event.payload?.mode;
+        if (typeof rawMode === "string") {
+          setMaskingMode(fromRustV6MaskingMode(rawMode), { skipIpc: true });
+        }
+      },
+    ).then((fn) => {
+      unlistenPrivacyMask = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
@@ -311,19 +353,7 @@
         retry: true,
       });
     });
-    return () => {
-      registerVaultLockHandler(null);
-      unsubVisBlur();
-      unsubCloseReq();
-      disposeLifecycleGuard();
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      unlistenLocked?.();
-      unlistenLocked = null;
-      unlistenMailOtp?.();
-      unlistenMailOtp = null;
-      unlistenTrayRestore?.();
-      unlistenTrayRestore = null;
-    };
+    return cleanupAll;
   });
 
   // 节流用户活跃心跳：Tauri 内、未锁定、非冷启动时每 ~10s 上报一次。

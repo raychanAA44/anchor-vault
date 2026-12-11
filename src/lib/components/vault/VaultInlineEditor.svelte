@@ -44,7 +44,7 @@
 
   onMount(() =>
     registerDirtyGuard(
-      "vault-inline-editor",
+      "inline-editor",
       zh ? "原地编辑" : "Inline edit",
       () => editingField !== null,
     ),

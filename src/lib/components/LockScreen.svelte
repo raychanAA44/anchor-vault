@@ -20,6 +20,7 @@
     probeEnvelope,
     restoreAvBackup,
     restorePreviewSeedsIfNeeded,
+  unlockWithBiometricV6,
     unlockVault,
     unlockWithRecovery,
     vaultStore,
@@ -488,6 +489,23 @@
       if (!hasTauriRuntime()) {
         restorePreviewSeedsIfNeeded();
         await completeUnlockSequence();
+        return;
+      }
+      try {
+        const res = await unlockWithBiometricV6();
+        if (res.unlocked) {
+          await completeUnlockSequence();
+          return;
+        }
+      } catch (raw) {
+        const detail =
+          raw && typeof raw === "object" && "detail" in raw && typeof (raw as { detail?: unknown }).detail === "string"
+            ? (raw as { detail: string }).detail
+            : "";
+        biometricHint = zh
+          ? `${isMac ? "Touch ID" : "Windows Hello"} 诚实降级（${detail || "LOCAL ONLY — no DPAPI/CNG"}），请键入主口令`
+          : `${isMac ? "Touch ID" : "Windows Hello"} unavailable (${detail || "LOCAL ONLY — no DPAPI/CNG"}) · enter passphrase`;
+        tick().then(() => focusHudInput());
         return;
       }
       biometricHint = zh

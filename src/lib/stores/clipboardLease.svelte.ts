@@ -68,13 +68,34 @@ export function claimClipboardLease(id: string, durationMs = 30_000): number {
   return clipboardLease.seq;
 }
 
+let _nativeClipboardClearHandler: (() => Promise<void> | void) | null = null;
+
+/** 注册宿主原生剪贴板清空处理器（由 vaultStore 绑定 vault_clear_clipboard_now） */
+export function registerNativeClipboardClearHandler(
+  fn: (() => Promise<void> | void) | null,
+): void {
+  _nativeClipboardClearHandler = fn;
+}
+
+/** 显式等待原生剪贴板立即擦除（关闭/退至托盘前调用） */
+export async function clearNativeClipboardNow(): Promise<void> {
+  if (_nativeClipboardClearHandler) {
+    await _nativeClipboardClearHandler();
+  }
+}
+
 /**
  * 释放剪贴板租约。若传入 id，则仅当该 id 为当前持有者时释放；省略则无条件清空（如锁屏）。
+ * 同步触发宿主 vault_clear_clipboard_now（浏览器预览态安全降级为空操作）。
  */
 export function clearClipboardLease(id?: string): void {
   if (id !== undefined && clipboardLease.activeId !== id) return;
+  const hadActive = clipboardLease.activeId !== null || id === undefined;
   stopTimers();
   expiresAt = 0;
   clipboardLease.activeId = null;
   clipboardLease.remainingSec = 0;
+  if (hadActive && _nativeClipboardClearHandler) {
+    void _nativeClipboardClearHandler();
+  }
 }

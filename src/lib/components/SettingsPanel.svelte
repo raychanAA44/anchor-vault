@@ -48,7 +48,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     setMailPolicy,
     setProxyEgressPolicy,
     stageScannedFiles,
-    updateSecurityPrefs,
+    updateLifecyclePrefsV6,
+  updateSecurityPrefs,
     upsertMailChannel,
     upsertPasswordPattern,
     vaultStore,
@@ -1485,7 +1486,13 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.closeAction === "lock_quit"}
             data-pref-close-action={appState.closeAction}
             onclick={() => {
-              appState.closeAction = appState.closeAction === "tray" ? "lock_quit" : "tray";
+              const nextClose = appState.closeAction === "tray" ? "lock_quit" : "tray";
+              appState.closeAction = nextClose;
+              void updateLifecyclePrefsV6({
+                close_action: nextClose,
+                background_blur_shield: appState.backgroundBlurShield,
+                lock_on_minimize: appState.lockOnMinimize,
+              }).catch(() => {});
             }}
           >
             {appState.closeAction === "tray"
@@ -1501,7 +1508,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.backgroundBlurShield}
             aria-pressed={appState.backgroundBlurShield}
             data-pref-blur-shield={appState.backgroundBlurShield ? "on" : "off"}
-            onclick={() => { appState.backgroundBlurShield = !appState.backgroundBlurShield; }}
+            onclick={() => {
+              const nextShield = !appState.backgroundBlurShield;
+              appState.backgroundBlurShield = nextShield;
+              void updateLifecyclePrefsV6({
+                close_action: appState.closeAction,
+                background_blur_shield: nextShield,
+                lock_on_minimize: appState.lockOnMinimize,
+              }).catch(() => {});
+            }}
           >
             {appState.backgroundBlurShield ? "ON" : "OFF"}
           </button>
@@ -1514,7 +1529,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.lockOnMinimize}
             aria-pressed={appState.lockOnMinimize}
             data-pref-lock-minimize={appState.lockOnMinimize ? "on" : "off"}
-            onclick={() => { appState.lockOnMinimize = !appState.lockOnMinimize; }}
+            onclick={() => {
+              const nextMin = !appState.lockOnMinimize;
+              appState.lockOnMinimize = nextMin;
+              void updateLifecyclePrefsV6({
+                close_action: appState.closeAction,
+                background_blur_shield: appState.backgroundBlurShield,
+                lock_on_minimize: nextMin,
+              }).catch(() => {});
+            }}
           >
             {appState.lockOnMinimize ? "ON" : "OFF"}
           </button>

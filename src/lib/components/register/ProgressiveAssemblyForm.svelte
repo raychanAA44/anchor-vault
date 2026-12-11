@@ -103,7 +103,7 @@
 
   onMount(() =>
     registerDirtyGuard(
-      "progressive-assembly-form",
+      "register-form",
       zh ? "注册草稿" : "Registration draft",
       () =>
         Boolean(

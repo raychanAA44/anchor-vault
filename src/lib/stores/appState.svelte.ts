@@ -131,8 +131,14 @@ function setTheme(t: Theme) {
   document.documentElement.setAttribute("data-theme", t);
 }
 
-/** 切换分级掩码模式：进入 full 公共防窥态瞬间同步 appState.mask = true 触发全站翻转卡回正 */
-function setMaskingMode(mode: MaskingMode) {
+let _maskingModeSyncHandler: ((mode: MaskingMode) => void) | null = null;
+
+function registerMaskingModeSyncHandler(fn: ((mode: MaskingMode) => void) | null) {
+  _maskingModeSyncHandler = fn;
+}
+
+/** 切换分级掩码模式：进入 full 公共防窥态瞬间同步 appState.mask = true 触发全站翻转卡回正，并通知 Rust 硬阻断槽 */
+function setMaskingMode(mode: MaskingMode, options?: { skipIpc?: boolean }) {
   appState.maskingMode = mode;
   const isFull = mode === "full";
   appState.mask = isFull;
@@ -141,6 +147,9 @@ function setMaskingMode(mode: MaskingMode) {
   }
   if (isFull) {
     appState.maskPulseSeq += 1;
+  }
+  if (!options?.skipIpc && _maskingModeSyncHandler) {
+    _maskingModeSyncHandler(mode);
   }
 }
 
@@ -251,6 +260,7 @@ export {
   registerVaultLockHandler,
   requestVaultLock,
   setTheme,
+  registerMaskingModeSyncHandler,
   setMaskingMode,
   togglePrivacyMask,
   setActiveProfileScope,

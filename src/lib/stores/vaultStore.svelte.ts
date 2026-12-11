@@ -14,7 +14,7 @@ import { mapLegacyCategoryToDomain } from "../registry/categoryTaxonomy";
 import { getPlatformSpec, resolvePlatformByDomainOrName } from "../registry/platformRegistry";
 import { runSecurityAudit } from "../vault/securityAudit";
 import { buildBillingLedger } from "../vault/billingLedger";
-import { clearClipboardLease } from "./clipboardLease.svelte";
+import { clearClipboardLease, registerNativeClipboardClearHandler } from "./clipboardLease.svelte";
 import type {
   AddressFingerprintRequest,
   AddressFingerprintResponse,
@@ -35,6 +35,7 @@ import type {
   EntityQuery,
   AccountDomainBridge,
   AccountLifecycleStatus,
+  RiskStatus,
   BillingLedgerReport,
   CurrencyCode,
   ServiceDomain,
@@ -228,9 +229,53 @@ import type {
   SyncScanApplyResponse,
   SyncConflictEntityIdsResponse,
 } from "../types";
-import { appState, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
+import { appState, registerMaskingModeSyncHandler, setMaskingMode, setPendingCount, setSecurityStatus, showToast } from "./appState.svelte";
 import { navigationStore, resetNavigationStore } from "./navigationStore.svelte";
 import { clearConsoleStreamStore } from "./consoleStreamStore.svelte";
+import {
+  clearClipboardNowV6,
+  completeQuickSetupV6,
+  deleteEssentialV6,
+  deleteRegistrationTemplateV6,
+  deleteSubscriptionV6,
+  fromRustV6MaskingMode,
+  mapLifecycleToRiskStatus,
+  mapV6EssentialItem,
+  mapV6ProfileItem,
+  mapV6SubscriptionItem,
+  mapV6TemplateItem,
+  quickAddAccountV6,
+  registerV6CryptoLockedHook,
+  saveRegistrationTemplateV6,
+  setLifecycleStatusV6,
+  syncMailBillingAndCreateAccountV6,
+  toggleBackupCodeUsedV6,
+  toRustV6MaskingMode,
+  updateEntityFieldV6,
+  updateRecoveryKeySingleV6,
+  upsertEssentialV6,
+  upsertProfileV6,
+  upsertSubscriptionV6,
+  v6ListEssentials,
+  v6ListProfiles,
+  v6ListRegistrationTemplates,
+  v6ListSubscriptions,
+  v6RunSecurityAudit,
+  v6SetCustomFxRates,
+  v6SetMaskingMode,
+  v6UpdateLifecyclePrefs,
+  type V6CapabilityAck,
+  type V6EssentialListResponse,
+  type V6LifecyclePrefsRequest,
+  type V6LifecyclePrefsResponse,
+  type V6MaskingModeResponse,
+  type V6ProfileListResponse,
+  type V6RustMaskingMode,
+  type V6SubscriptionListResponse,
+  type V6TemplateListResponse,
+  type VaultSecurityStatusWithLifecycle,
+} from "../ipc/v6Bridge";
+export * from "../ipc/v6Bridge";
 
 /** 运行时哨兵：桌面 Tauri 宿主内为 true，纯浏览器为 false。 */
 export function hasTauriRuntime(): boolean {
@@ -272,6 +317,22 @@ function toIpcError(err: unknown): IpcError {
   return { code: "internal", message: appState.lang === "zh" ? "未知 IPC 错误" : "Unknown IPC error" };
 }
 
+function isPrivacyMaskBlocked(err: IpcError): boolean {
+  return (
+    err.code === "forbidden" ||
+    (err.code === "validation_failed" && Boolean(err.detail?.includes("PRIVACY_MASK_BLOCKED")))
+  );
+}
+
+/** 关键写/高敏 IPC 失败时统一回滚前端乐观状态并透出真实错误，杜绝前后端脑裂。 */
+function reportV6WriteFailure(raw: unknown, rollback?: () => void): IpcError {
+  const ipcErr = toIpcError(raw);
+  rollback?.();
+  vaultStore.error = ipcErr;
+  showToast(ipcErr.detail ? `${ipcErr.message} (${ipcErr.detail})` : ipcErr.message);
+  return ipcErr;
+}
+
 function previewRejected(): IpcError {
   return {
     code: "not_implemented",
@@ -310,6 +371,7 @@ function startClipboardCountdown(ttlSecs: number): void {
     if (left <= 0) {
       clearClipboardTimer();
       vaultStore.clipboardLastSha256 = null;
+      void clearClipboardNowV6().catch(() => undefined);
     }
   }, 1000);
 }
@@ -1102,17 +1164,26 @@ class VaultStoreState {
       return null;
     }
     const epoch = sessionEpoch;
-    const res = await invokeCommand<PrivateCopyResponse>("vault_private_copy", { request });
-    if (epoch !== sessionEpoch) return null;
-    vaultStore.clipboardLastSha256 = res.sha256;
-    startClipboardCountdown(res.ttl_secs);
-    appState.copyPulseTtlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
-    appState.copyPulseSeq += 1;
-    if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
-    if (res.usage_event_id && vaultStore.initialized) {
-      void refreshOverview().catch(() => {});
+    try {
+      const res = await invokeCommand<PrivateCopyResponse>("vault_private_copy", { request });
+      if (epoch !== sessionEpoch) return null;
+      vaultStore.clipboardLastSha256 = res.sha256;
+      startClipboardCountdown(res.ttl_secs);
+      appState.copyPulseTtlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+      appState.copyPulseSeq += 1;
+      if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
+      if (res.usage_event_id && vaultStore.initialized) {
+        void refreshOverview().catch(() => {});
+      }
+      return res;
+    } catch (raw) {
+      const ipcErr = toIpcError(raw);
+      vaultStore.error = ipcErr;
+      if (isPrivacyMaskBlocked(ipcErr)) {
+        showToast(ipcErr.detail ? `${ipcErr.message} (${ipcErr.detail})` : ipcErr.message);
+      }
+      throw ipcErr;
     }
-    return res;
   }
 
   reset(): void {
@@ -1415,6 +1486,9 @@ class VaultStoreState {
   recoveryNotes: Record<string, string> = $state(createSeedRecoveryNotes());
   paymentPins: Record<string, string> = $state({});
   syncedMailIds: string[] = $state([]);
+  customFxRates: Record<string, string> = $state({});
+  v6MaskingPrivateCopyBlocked: boolean = $state(false);
+  v6MaskingRevealBlocked: boolean = $state(false);
   seedPhones: {
     id: string;
     profile_id: string;
@@ -2236,9 +2310,18 @@ export async function sealSecret(request: SealSecretRequest): Promise<SecretRef>
 export async function revealSecret(
   request: RevealSecretRequest,
 ): Promise<RevealSecretResponse> {
-  return withLoading(async () =>
-    invokeCommand<RevealSecretResponse>("vault_reveal_secret", { request }),
-  );
+  return withLoading(async () => {
+    try {
+      return await invokeCommand<RevealSecretResponse>("vault_reveal_secret", { request });
+    } catch (raw) {
+      const ipcErr = toIpcError(raw);
+      vaultStore.error = ipcErr;
+      if (isPrivacyMaskBlocked(ipcErr)) {
+        showToast(ipcErr.detail ? `${ipcErr.message} (${ipcErr.detail})` : ipcErr.message);
+      }
+      throw ipcErr;
+    }
+  });
 }
 
 /* --------------------------- 暂存 / 风险 / 图谱 --------------------------- */
@@ -2667,7 +2750,18 @@ export async function bootstrap(): Promise<void> {
   const epoch = sessionEpoch;
   vaultStore.loading = true;
   try {
-    const [securityStatus, overview, entitiesPage, groups, stagingPage] = await Promise.all([
+    const [
+      securityStatus,
+      overview,
+      entitiesPage,
+      groups,
+      stagingPage,
+      v6ProfilesRes,
+      v6EssentialsRes,
+      v6SubscriptionsRes,
+      v6TemplatesRes,
+      v6MaskRes,
+    ] = await Promise.all([
       invokeCommand<VaultSecurityStatus>("vault_security_status"),
       invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot"),
       invokeCommand<Page<EntitySummary>>("vault_list_entities", { query: {} }),
@@ -2675,6 +2769,11 @@ export async function bootstrap(): Promise<void> {
       invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
         query: { status: "pending", page: { limit: 50 } },
       }),
+      v6ListProfiles(200),
+      v6ListEssentials(200),
+      v6ListSubscriptions(200),
+      v6ListRegistrationTemplates(200),
+      v6SetMaskingMode(toRustV6MaskingMode(appState.maskingMode)),
     ]);
     // 聚合结果仅在会话纪元未变时落库，锁屏/重置后一律丢弃陈旧快照。
     if (epoch !== sessionEpoch) return;
@@ -2688,6 +2787,28 @@ export async function bootstrap(): Promise<void> {
     vaultStore.stagingProposals = stagingPage.items ?? [];
     vaultStore.stagingTotal = stagingPage.total ?? vaultStore.stagingProposals.length;
     vaultStore.stagingNextCursor = stagingPage.next_cursor ?? null;
+
+    // Phase 3 · 一次性水合 v6.1 实体集合与安全掩码/生命周期默认基线
+    vaultStore.profiles = (v6ProfilesRes.profiles ?? []).map(mapV6ProfileItem);
+    const defaultProf = vaultStore.profiles.find((p) => p.is_default) ?? vaultStore.profiles[0];
+    if (defaultProf) {
+      vaultStore.activeProfileId = defaultProf.id;
+    }
+    vaultStore.essentials = (v6EssentialsRes.essentials ?? []).map(mapV6EssentialItem);
+    vaultStore.subscriptions = (v6SubscriptionsRes.subscriptions ?? []).map(mapV6SubscriptionItem);
+    vaultStore.registrationTemplates = (v6TemplatesRes.templates ?? []).map(mapV6TemplateItem);
+    vaultStore.v6MaskingPrivateCopyBlocked = v6MaskRes.private_copy_blocked;
+    vaultStore.v6MaskingRevealBlocked = v6MaskRes.reveal_blocked;
+    setMaskingMode(fromRustV6MaskingMode(v6MaskRes.mode), { skipIpc: true });
+
+    // 生命周期 3 开关兼容读取（若 7a28f2b 未透出则回退安全默认：tray / true / false）
+    const secExt = securityStatus as VaultSecurityStatusWithLifecycle;
+    appState.closeAction = secExt.close_action === "lock_quit" ? "lock_quit" : "tray";
+    appState.backgroundBlurShield =
+      typeof secExt.background_blur_shield === "boolean" ? secExt.background_blur_shield : true;
+    appState.lockOnMinimize =
+      typeof secExt.lock_on_minimize === "boolean" ? secExt.lock_on_minimize : false;
+
     vaultStore.initialized = true;
     vaultStore.error = null;
     setSecurityStatus(securityStatus);
@@ -2776,7 +2897,15 @@ function doResetStore(): void {
   vaultStore.quickAccounts = [];
   vaultStore.quickFieldHistory = [];
   vaultStore.recoveryNotes = {};
+  vaultStore.paymentPins = {};
   vaultStore.syncedMailIds = [];
+  vaultStore.customFxRates = {};
+  vaultStore.activeProfileId = "all";
+  vaultStore.v6MaskingPrivateCopyBlocked = false;
+  vaultStore.v6MaskingRevealBlocked = false;
+  appState.activeProfileId = "all";
+  // 锁屏重置严格绕过 registerMaskingModeSyncHandler，严禁反向调用 vault_set_masking_mode
+  setMaskingMode("head_tail", { skipIpc: true });
   vaultStore.error = null;
   vaultStore.initialized = false;
   vaultStore.loading = false;
@@ -3362,6 +3491,7 @@ export function setActiveProfile(profileId: string): void {
 }
 
 export function upsertProfile(profile: ProfileMeta): ProfileMeta {
+  const prevProfiles = [...vaultStore.profiles];
   const list = [...vaultStore.profiles];
   const idx = list.findIndex((p) => p.id === profile.id);
   const next = profile.is_default
@@ -3370,6 +3500,17 @@ export function upsertProfile(profile: ProfileMeta): ProfileMeta {
   if (idx >= 0) next[idx] = { ...profile };
   else next.push({ ...profile });
   vaultStore.profiles = next;
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void upsertProfileV6({
+      display_name: profile.name,
+      note: typeof profile.ext_fields?.note === "string" ? profile.ext_fields.note : undefined,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.profiles = prevProfiles;
+      });
+    });
+  }
   return profile;
 }
 
@@ -3388,6 +3529,7 @@ export function deleteProfile(profileId: string): boolean {
 }
 
 export function upsertEssential(cred: EssentialCredential): EssentialCredential {
+  const prevEssentials = [...vaultStore.essentials];
   const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
   const idx = vaultStore.essentials.findIndex((e) => e.id === stamped.id);
   if (idx >= 0) {
@@ -3395,32 +3537,74 @@ export function upsertEssential(cred: EssentialCredential): EssentialCredential 
   } else {
     vaultStore.essentials = [stamped, ...vaultStore.essentials];
   }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void upsertEssentialV6({
+      display_name: stamped.label,
+      note: typeof stamped.ext_fields?.note === "string" ? stamped.ext_fields.note : undefined,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;
+      });
+    });
+  }
   return stamped;
 }
 
 export function deleteEssential(id: string): boolean {
+  const prevEssentials = [...vaultStore.essentials];
   const before = vaultStore.essentials.length;
   vaultStore.essentials = vaultStore.essentials.filter((e) => e.id !== id);
+  if (hasTauriRuntime() && vaultStore.essentials.length < before) {
+    const epoch = sessionEpoch;
+    void deleteEssentialV6(id).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;
+      });
+    });
+  }
   return vaultStore.essentials.length < before;
 }
 
 export function upsertSubscription(sub: SubscriptionBilling): SubscriptionBilling {
+  const prevSubs = [...vaultStore.subscriptions];
   const idx = vaultStore.subscriptions.findIndex((s) => s.id === sub.id);
   if (idx >= 0) {
     vaultStore.subscriptions = vaultStore.subscriptions.map((s, i) => (i === idx ? { ...sub } : s));
   } else {
     vaultStore.subscriptions = [{ ...sub }, ...vaultStore.subscriptions];
   }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void upsertSubscriptionV6({
+      display_name: sub.label || sub.platform_id || sub.account_id,
+      card_ref: sub.payment_method_id,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.subscriptions = prevSubs;
+      });
+    });
+  }
   return sub;
 }
 
 export function deleteSubscription(id: string): boolean {
+  const prevSubs = [...vaultStore.subscriptions];
   const before = vaultStore.subscriptions.length;
   vaultStore.subscriptions = vaultStore.subscriptions.filter((s) => s.id !== id);
+  if (hasTauriRuntime() && vaultStore.subscriptions.length < before) {
+    const epoch = sessionEpoch;
+    void deleteSubscriptionV6(id).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.subscriptions = prevSubs;
+      });
+    });
+  }
   return vaultStore.subscriptions.length < before;
 }
 
 export function upsertRegistrationTemplate(tpl: RegistrationTemplate): RegistrationTemplate {
+  const prevTemplates = [...vaultStore.registrationTemplates];
   const now = new Date().toISOString();
   const stamped: RegistrationTemplate = {
     ...tpl,
@@ -3435,12 +3619,31 @@ export function upsertRegistrationTemplate(tpl: RegistrationTemplate): Registrat
   } else {
     vaultStore.registrationTemplates = [stamped, ...vaultStore.registrationTemplates];
   }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void saveRegistrationTemplateV6({
+      template_name: stamped.name,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.registrationTemplates = prevTemplates;
+      });
+    });
+  }
   return stamped;
 }
 
 export function deleteRegistrationTemplate(id: string): boolean {
+  const prevTemplates = [...vaultStore.registrationTemplates];
   const before = vaultStore.registrationTemplates.length;
   vaultStore.registrationTemplates = vaultStore.registrationTemplates.filter((t) => t.id !== id);
+  if (hasTauriRuntime() && vaultStore.registrationTemplates.length < before) {
+    const epoch = sessionEpoch;
+    void deleteRegistrationTemplateV6(id).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.registrationTemplates = prevTemplates;
+      });
+    });
+  }
   return vaultStore.registrationTemplates.length < before;
 }
 
@@ -3745,6 +3948,8 @@ export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRec
     created_at: now,
   };
 
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const prevSubs = [...vaultStore.subscriptions];
   vaultStore.quickAccounts = [rec, ...vaultStore.quickAccounts];
 
   if (input.billing && input.billing.amount_minor > 0) {
@@ -3765,6 +3970,19 @@ export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRec
     });
   }
 
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void quickAddAccountV6({
+      display_name: rec.display_name,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.quickAccounts = prevAccounts;
+          vaultStore.subscriptions = prevSubs;
+        }
+      });
+    });
+  }
   return rec;
 }
 
@@ -3797,6 +4015,13 @@ export function completeQuickSetup(payload: QuickSetupPayload): void {
       domain: spec.domains[0],
       auth_method: spec.auth_methods.includes("phone_otp") && spec.identifier_type === "phone" ? "phone_otp" : "password",
       login_identifier: payload.primary_contact?.trim() || undefined,
+    });
+  }
+  if (hasTauriRuntime()) {
+    void completeQuickSetupV6({
+      display_name: payload.profile_name.trim() || "主档案",
+    }).catch((err) => {
+      reportV6WriteFailure(err);
     });
   }
   vaultStore.initialized = true;
@@ -4016,10 +4241,22 @@ export function toggleBackupCodeUsed(
     used: !cur.used,
     used_at: !cur.used ? new Date().toISOString() : undefined,
   };
+  const prevAccounts = [...vaultStore.quickAccounts];
   const updated = [...vaultStore.quickAccounts];
   updated[idx] = { ...acc, backup_codes: codes };
   vaultStore.quickAccounts = updated;
   const remaining = codes.filter((c) => !c.used).length;
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void toggleBackupCodeUsedV6({
+      backup_code_ref: `${accountId}:${codeIndex}`,
+      used: codes[codeIndex].used,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.quickAccounts = prevAccounts;
+      });
+    });
+  }
   return { remaining, total: codes.length };
 }
 
@@ -4051,6 +4288,8 @@ export function setLifecycleStatus(
 ): void {
   const idx = vaultStore.quickAccounts.findIndex((a) => a.id === accountId);
   if (idx < 0) return;
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const prevHistory = [...vaultStore.quickFieldHistory];
   const prev = vaultStore.quickAccounts[idx];
   const updated = [...vaultStore.quickAccounts];
   updated[idx] = {
@@ -4071,6 +4310,20 @@ export function setLifecycleStatus(
     },
     ...vaultStore.quickFieldHistory,
   ];
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void setLifecycleStatusV6({
+      entity_id: accountId,
+      status: mapLifecycleToRiskStatus(status),
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.quickAccounts = prevAccounts;
+          vaultStore.quickFieldHistory = prevHistory;
+        }
+      });
+    });
+  }
 }
 
 export function getArchivedOrTrashedAccounts(
@@ -4178,6 +4431,8 @@ export function updateEntityField(
   const oldVal = String(prev[field] ?? "");
   if (oldVal === nextValue) return false;
 
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const prevHistory = [...vaultStore.quickFieldHistory];
   const updated = [...vaultStore.quickAccounts];
   updated[idx] = { ...prev, [field]: nextValue };
   vaultStore.quickAccounts = updated;
@@ -4206,11 +4461,44 @@ export function updateEntityField(
     },
     ...vaultStore.quickFieldHistory,
   ];
+  if (hasTauriRuntime() && (field === "display_name" || field === "account_region")) {
+    const epoch = sessionEpoch;
+    void updateEntityFieldV6({
+      entity_id: accountId,
+      field_path: field === "account_region" ? "region_code" : "display_name",
+      new_value: nextValue,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.quickAccounts = prevAccounts;
+          vaultStore.quickFieldHistory = prevHistory;
+        }
+      });
+    });
+  }
   return true;
 }
 
 export function updateRecoveryKeySingle(accountId: string, nextKey: string): boolean {
-  return updateEntityField(accountId, "recovery_key_single", nextKey.trim());
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const prevHistory = [...vaultStore.quickFieldHistory];
+  const trimmed = nextKey.trim();
+  const ok = updateEntityField(accountId, "recovery_key_single", trimmed);
+  if (ok && hasTauriRuntime() && trimmed.length > 0) {
+    const epoch = sessionEpoch;
+    void updateRecoveryKeySingleV6({
+      entity_id: accountId,
+      recovery_key: trimmed,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.quickAccounts = prevAccounts;
+          vaultStore.quickFieldHistory = prevHistory;
+        }
+      });
+    });
+  }
+  return ok;
 }
 
 
@@ -4557,6 +4845,17 @@ export function syncMailBillingToLedger(mailId: string): { undo: () => void; lab
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
   }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void syncMailBillingAndCreateAccountV6(mailId).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.subscriptions = prevSubs;
+          vaultStore.syncedMailIds = prevSynced;
+        }
+      });
+    });
+  }
 
   return {
     label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
@@ -4694,6 +4993,19 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
 
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
+  }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void syncMailBillingAndCreateAccountV6(mailId).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.quickAccounts = prevAccounts;
+          vaultStore.entities = prevEntities;
+          vaultStore.subscriptions = prevSubs;
+          vaultStore.syncedMailIds = prevSynced;
+        }
+      });
+    });
   }
 
   return {
@@ -4913,3 +5225,137 @@ function getPreviewMailBody(messageId: string): MailSanitizedBodyResponse {
     remote_image_count: messageId === "mail_spotify_bill" ? 1 : 0,
   };
 }
+
+
+// ============================================================================
+// Phase 3 · v6.1 状态编排层（其余纯 IPC 桥接与类型均由 ../ipc/v6Bridge 透出）
+// ============================================================================
+
+export async function listProfilesV6(limit = 200): Promise<V6ProfileListResponse> {
+  if (!hasTauriRuntime()) {
+    return {
+      profiles: vaultStore.profiles.map((p) => ({
+        id: p.id, name: p.name, is_default: p.is_default,
+        default_currency: p.default_currency, accent_color: p.accent_color ?? null,
+        updated_at: new Date().toISOString(),
+      })),
+    };
+  }
+  const epoch = sessionEpoch;
+  const res = await v6ListProfiles(limit);
+  if (epoch === sessionEpoch) vaultStore.profiles = (res.profiles ?? []).map(mapV6ProfileItem);
+  return res;
+}
+
+export async function listEssentialsV6(limit = 200): Promise<V6EssentialListResponse> {
+  if (!hasTauriRuntime()) {
+    return {
+      essentials: vaultStore.essentials.map((e) => ({
+        id: e.id, profile_id: e.profile_id, kind: e.kind, label: e.label, pinned_home: e.pinned_home,
+      })),
+    };
+  }
+  const epoch = sessionEpoch;
+  const res = await v6ListEssentials(limit);
+  if (epoch === sessionEpoch) vaultStore.essentials = (res.essentials ?? []).map(mapV6EssentialItem);
+  return res;
+}
+
+export async function listSubscriptionsV6(limit = 200): Promise<V6SubscriptionListResponse> {
+  if (!hasTauriRuntime()) {
+    return {
+      subscriptions: vaultStore.subscriptions.map((s) => ({
+        id: s.id, account_id: s.account_id, payment_method_id: s.payment_method_id ?? null,
+        cycle: s.cycle, amount_minor: s.amount_minor, currency: s.currency,
+        next_renewal_at: s.next_renewal_at ?? null, auto_renew: s.auto_renew,
+        status: s.status, source_mail_id: null,
+      })),
+    };
+  }
+  const epoch = sessionEpoch;
+  const res = await v6ListSubscriptions(limit);
+  if (epoch === sessionEpoch) vaultStore.subscriptions = (res.subscriptions ?? []).map(mapV6SubscriptionItem);
+  return res;
+}
+
+export async function listRegistrationTemplatesV6(limit = 200): Promise<V6TemplateListResponse> {
+  if (!hasTauriRuntime()) {
+    return {
+      templates: vaultStore.registrationTemplates.map((t) => ({
+        id: t.id, name: t.name, profile_id: t.profile_id ?? null,
+        enabled_fields_json: JSON.stringify(t.enabled_fields ?? []),
+        preset_bindings_json: JSON.stringify(t.preset_bindings ?? {}),
+        source_account_id: t.source_account_id ?? null,
+      })),
+    };
+  }
+  const epoch = sessionEpoch;
+  const res = await v6ListRegistrationTemplates(limit);
+  if (epoch === sessionEpoch) vaultStore.registrationTemplates = (res.templates ?? []).map(mapV6TemplateItem);
+  return res;
+}
+
+export async function setCustomFxRatesV6(rates: Record<string, string>): Promise<V6CapabilityAck> {
+  if (!hasTauriRuntime()) {
+    vaultStore.customFxRates = { ...rates };
+    return { capability: "vault_set_custom_fx_rates", implemented: true };
+  }
+  const res = await v6SetCustomFxRates(rates);
+  vaultStore.customFxRates = { ...rates };
+  return res;
+}
+
+export async function setMaskingModeV6(mode: V6RustMaskingMode): Promise<V6MaskingModeResponse> {
+  if (!hasTauriRuntime()) {
+    const blocked = mode === "full";
+    vaultStore.v6MaskingPrivateCopyBlocked = blocked;
+    vaultStore.v6MaskingRevealBlocked = blocked;
+    return { mode, private_copy_blocked: blocked, reveal_blocked: blocked };
+  }
+  const res = await v6SetMaskingMode(mode);
+  vaultStore.v6MaskingPrivateCopyBlocked = res.private_copy_blocked;
+  vaultStore.v6MaskingRevealBlocked = res.reveal_blocked;
+  return res;
+}
+
+export async function runSecurityAuditV6(): Promise<VaultSecurityStatus | null> {
+  if (!hasTauriRuntime()) return vaultStore.securityStatus;
+  const status = await v6RunSecurityAudit();
+  vaultStore.securityStatus = status;
+  setSecurityStatus(status);
+  return status;
+}
+
+export async function updateLifecyclePrefsV6(
+  request: V6LifecyclePrefsRequest,
+): Promise<V6LifecyclePrefsResponse> {
+  if (!hasTauriRuntime()) {
+    appState.closeAction = request.close_action;
+    appState.backgroundBlurShield = request.background_blur_shield;
+    appState.lockOnMinimize = request.lock_on_minimize;
+    return { ...request };
+  }
+  const res = await v6UpdateLifecyclePrefs(request);
+  appState.closeAction = res.close_action === "lock_quit" ? "lock_quit" : "tray";
+  appState.backgroundBlurShield = res.background_blur_shield;
+  appState.lockOnMinimize = res.lock_on_minimize;
+  return res;
+}
+
+registerV6CryptoLockedHook(() => {
+  doResetStore();
+});
+
+registerMaskingModeSyncHandler((mode) => {
+  if (!hasTauriRuntime()) return;
+  void setMaskingModeV6(toRustV6MaskingMode(mode)).catch((err) => {
+    reportV6WriteFailure(err, () => {
+      setMaskingMode(mode === "full" ? "head_tail" : "full", { skipIpc: true });
+    });
+  });
+});
+
+registerNativeClipboardClearHandler(async () => {
+  if (!hasTauriRuntime()) return;
+  await clearClipboardNowV6().catch(() => undefined);
+});
