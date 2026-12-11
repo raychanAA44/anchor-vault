@@ -61,7 +61,7 @@ use crate::ipc::{
     PreflightCandidateScore, PreflightScoreResponse, PrepareRotationChallengeResponse,
     PrivateCopyRequest, PrivateCopyResponse,
     ProbeOllamaResponse, RebindEdgeRequest, RecoveryPhraseChallenge, RecoveryPhraseWordAnswer,
-    RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
+    RecoverySlot, RegistrationWaiverToken, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
     ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RestoreAvBackupRequest,
     RestoreAvBackupResponse, RiskSeverityTier, RollbackSnapshotRequest, RollbackSnapshotResponse,
     RotatePassphraseRequest, RotatePassphraseResponse, RunColdGcResponse, ScanCredentialFinding,
@@ -1230,6 +1230,11 @@ fn p1a_and_p1b_dtos_roundtrip() {
         group_id: Some("grp_primary".to_string()),
         ip_snapshot: None,
         note: Some("commit".to_string()),
+        waiver_tokens: vec![RegistrationWaiverToken {
+            kind: "cross_group".to_string(),
+            hold_ms: 650,
+            confirmed_at: Some(1_710_000_000_000),
+        }],
     };
     assert_roundtrip(&commit);
 
@@ -1437,6 +1442,9 @@ fn p1a_and_p1b_dtos_roundtrip() {
         envelope_status: EnvelopeStatus::Unlocked,
         csp_connect_src: "none".to_string(),
         network_policy: "zero_outbound".to_string(),
+        close_action: None,
+        background_blur_shield: None,
+        lock_on_minimize: None,
     };
     assert_roundtrip(&security_unlocked);
 

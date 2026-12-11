@@ -47,7 +47,7 @@ fn masking_slot() -> &'static Mutex<V6MaskingMode> {
     MASKING_MODE.get_or_init(|| Mutex::new(V6MaskingMode::Balanced))
 }
 
-/// Rust 权威硬阻断。本模块提供，明文分支一律 `Forbidden`。
+/// Rust 权威硬阻断。full 掩码模式下敏感明文动作返回 `ValidationFailed` + `PRIVACY_MASK_BLOCKED`。
 /// `kind` 取 "private_copy" / "reveal_secret" / 其他敏感动作标识。
 pub(crate) fn assert_sensitive_action_allowed(
     _state: &VaultRuntime,
@@ -58,9 +58,11 @@ pub(crate) fn assert_sensitive_action_allowed(
         .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
     if *mode == V6MaskingMode::Full {
         return Err(IpcError {
-            code: IpcErrorCode::Forbidden,
+            code: IpcErrorCode::ValidationFailed,
             message: format!("full 掩码模式下禁止明文操作: {kind}"),
-            detail: Some(format!("sensitive_action={kind}; masking_mode=full")),
+            detail: Some(format!(
+                "PRIVACY_MASK_BLOCKED; sensitive_action={kind}; masking_mode=full"
+            )),
         });
     }
     Ok(())
@@ -832,6 +834,30 @@ pub struct V6UpsertSubscriptionRequest {
 #[serde(deny_unknown_fields)]
 pub struct V6SyncMailBillingRequest {
     pub mail_message_id: String,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub platform_id: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub service_domain: Option<String>,
+    #[serde(default)]
+    pub service_subcategory: Option<String>,
+    #[serde(default)]
+    pub cycle: Option<String>,
+    #[serde(default)]
+    pub amount_minor: Option<i64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub next_renewal_at: Option<String>,
+    #[serde(default)]
+    pub payment_method_id: Option<String>,
+    #[serde(default)]
+    pub auto_renew: Option<bool>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1020,47 +1046,66 @@ pub fn vault_delete_subscription(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_sync_mail_billing_and_create_account(
-    _state: State<'_, VaultRuntime>,
-    _request: V6SyncMailBillingRequest,
+pub(crate) fn sync_mail_billing_inner(
+    state: &VaultRuntime,
+    request: V6SyncMailBillingRequest,
 ) -> Result<V6SyncMailBillingResponse, IpcError> {
-    let message_id = _request.mail_message_id.trim();
+    let message_id = request.mail_message_id.trim();
     if message_id.is_empty() || message_id.chars().count() > 256 {
         return Err(IpcError::validation_failed(
             "mail_message_id 不得为空且不得超过 256 字符",
         ));
     }
-    _state.with_session(|session| {
-        let entity_id = create_shell_entity(session, &format!("mail-billing-{message_id}"))?;
-        let undo_handle = new_id("imp")?;
-        // 诚实记账：邮件源未接入，只做本地建壳 + 可回滚批次，不假报同步成功。
-        let summary = serde_json::json!({
-            "source": "mail_billing_local_shell",
-            "mail_message_id": message_id,
-            "mail_source_connected": false,
-            "detail": "邮件源未接入；仅完成本地建壳、记账与 Undo 句柄，未读取邮件正文，未执行真实同步",
-            "created_entity_ids": [&entity_id],
-        })
-        .to_string();
-        let tx = session
-            .db
-            .conn()
-            .unchecked_transaction()
-            .map_err(|e| IpcError::storage(format!("邮件账单记账事务开启失败: {e}")))?;
-        tx.execute(
-            "INSERT INTO import_batches (id, source_format, created_at, status, summary_json) \
-             VALUES (?1, 'mail_billing_shell_offline', ?2, 'committed', ?3);",
-            params![undo_handle, now_ms(), summary],
-        )
-        .map_err(|e| IpcError::storage(format!("写入 import_batches 失败: {e}")))?;
-        tx.commit()
-            .map_err(|e| IpcError::storage(format!("邮件账单记账事务提交失败: {e}")))?;
+    let account_name = request
+        .account_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("mail-billing-{message_id}"));
+    let plan = repo::import_batches::MailBillingShellPlan {
+        mail_message_id: message_id.to_string(),
+        account_name,
+        platform_id: request.platform_id.clone(),
+        domain: request.domain.clone(),
+        service_domain: request.service_domain.clone(),
+        service_subcategory: request.service_subcategory.clone(),
+        cycle: request
+            .cycle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("monthly")
+            .to_string(),
+        amount_minor: request.amount_minor.unwrap_or(0),
+        currency: request
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CNY")
+            .to_string(),
+        next_renewal_at: request.next_renewal_at.clone(),
+        payment_method_id: request.payment_method_id.clone(),
+        auto_renew: request.auto_renew.unwrap_or(true),
+        profile_id: request.profile_id.clone(),
+    };
+    state.with_session(|session| {
+        let outcome = repo::import_batches::commit_mail_billing_shell_tx(&session.db, &plan)?;
+        super::refresh_index(session)?;
         Ok(V6SyncMailBillingResponse {
-            undo_handle,
-            created_entity_ids: vec![entity_id],
+            undo_handle: outcome.undo_handle,
+            created_entity_ids: vec![outcome.entity_id],
         })
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_sync_mail_billing_and_create_account(
+    _state: State<'_, VaultRuntime>,
+    _request: V6SyncMailBillingRequest,
+) -> Result<V6SyncMailBillingResponse, IpcError> {
+    sync_mail_billing_inner(_state.inner(), _request)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1386,21 +1431,25 @@ pub struct V6MaskingModeResponse {
     pub reveal_blocked: bool,
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_set_masking_mode(
-    _state: State<'_, VaultRuntime>,
-    request: V6MaskingModeRequest,
-) -> Result<V6MaskingModeResponse, IpcError> {
+pub(crate) fn set_masking_mode_inner(mode: V6MaskingMode) -> Result<V6MaskingModeResponse, IpcError> {
     let mut guard = masking_slot()
         .lock()
         .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
-    *guard = request.mode;
+    *guard = mode;
     let blocked = *guard == V6MaskingMode::Full;
     Ok(V6MaskingModeResponse {
         mode: *guard,
         private_copy_blocked: blocked,
         reveal_blocked: blocked,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_set_masking_mode(
+    _state: State<'_, VaultRuntime>,
+    request: V6MaskingModeRequest,
+) -> Result<V6MaskingModeResponse, IpcError> {
+    set_masking_mode_inner(request.mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1473,9 +1522,8 @@ pub struct V6LifecyclePrefsResponse {
     pub lock_on_minimize: bool,
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_update_lifecycle_prefs(
-    state: State<'_, VaultRuntime>,
+pub(crate) fn update_lifecycle_prefs_inner(
+    state: &VaultRuntime,
     request: V6LifecyclePrefsRequest,
 ) -> Result<V6LifecyclePrefsResponse, IpcError> {
     if request.close_action != "tray" && request.close_action != "lock_quit" {
@@ -1500,4 +1548,12 @@ pub fn vault_update_lifecycle_prefs(
             lock_on_minimize: request.lock_on_minimize,
         })
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_lifecycle_prefs(
+    state: State<'_, VaultRuntime>,
+    request: V6LifecyclePrefsRequest,
+) -> Result<V6LifecyclePrefsResponse, IpcError> {
+    update_lifecycle_prefs_inner(state.inner(), request)
 }

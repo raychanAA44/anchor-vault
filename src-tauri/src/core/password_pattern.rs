@@ -1218,6 +1218,7 @@ mod tests {
                 group_id: None,
                 ip_snapshot: None,
                 note: None,
+                waiver_tokens: Vec::new(),
             },
             &h.key,
         )

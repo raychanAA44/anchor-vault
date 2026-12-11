@@ -91,6 +91,22 @@ export interface V6TemplateListResponse {
   templates: V6TemplateItem[];
 }
 
+export interface V6SyncMailBillingRequest {
+  mail_message_id: string;
+  account_name?: string;
+  platform_id?: string;
+  domain?: string;
+  service_domain?: string;
+  service_subcategory?: string;
+  cycle?: string;
+  amount_minor?: number;
+  currency?: string;
+  next_renewal_at?: string;
+  payment_method_id?: string;
+  auto_renew?: boolean;
+  profile_id?: string;
+}
+
 export interface V6SyncMailBillingResponse {
   undo_handle: string;
   created_entity_ids: string[];
@@ -450,13 +466,15 @@ export function v6DeleteSubscription(id: string, reason?: string): Promise<V6Cap
   });
 }
 
-/** 15. vault_sync_mail_billing_and_create_account（诚实本地建壳 + Undo 句柄，邮件源未接入） */
+/** 15. vault_sync_mail_billing_and_create_account（诚实本地建壳 + 订阅记账 + Undo 句柄） */
 export function v6SyncMailBillingAndCreateAccount(
-  mail_message_id: string,
+  input: string | V6SyncMailBillingRequest,
 ): Promise<V6SyncMailBillingResponse> {
+  const request: V6SyncMailBillingRequest =
+    typeof input === "string" ? { mail_message_id: input } : input;
   return invokeV6Command<V6SyncMailBillingResponse>(
     "vault_sync_mail_billing_and_create_account",
-    { request: { mail_message_id } },
+    { request },
   );
 }
 
@@ -603,9 +621,11 @@ export async function deleteSubscriptionV6(id: string, reason?: string): Promise
   return v6DeleteSubscription(id, reason);
 }
 
-export async function syncMailBillingAndCreateAccountV6(mail_message_id: string): Promise<V6SyncMailBillingResponse> {
+export async function syncMailBillingAndCreateAccountV6(
+  input: string | V6SyncMailBillingRequest,
+): Promise<V6SyncMailBillingResponse> {
   if (!hasTauriBridgeRuntime()) return { undo_handle: `imp_preview_${Date.now().toString(36)}`, created_entity_ids: [] };
-  return v6SyncMailBillingAndCreateAccount(mail_message_id);
+  return v6SyncMailBillingAndCreateAccount(input);
 }
 
 export async function saveRegistrationTemplateV6(request: { template_name: string; payload_ref?: string }): Promise<V6MutationAck> {

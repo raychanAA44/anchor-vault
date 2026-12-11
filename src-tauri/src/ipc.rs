@@ -356,6 +356,12 @@ pub struct VaultSecurityStatus {
     pub envelope_status: EnvelopeStatus,
     pub csp_connect_src: String,
     pub network_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur_shield: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_on_minimize: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +539,15 @@ pub struct SaveRegistrationDraftRequest {
     pub risk_tier: Option<RiskTier>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationWaiverToken {
+    pub kind: String,
+    pub hold_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitRegistrationRequest {
@@ -546,6 +561,8 @@ pub struct CommitRegistrationRequest {
     pub ip_snapshot: Option<IpSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiver_tokens: Vec<RegistrationWaiverToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

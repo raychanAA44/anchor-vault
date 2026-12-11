@@ -338,7 +338,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn execute_private_copy<F>(
+pub(crate) fn execute_private_copy<F>(
     state: &VaultRuntime,
     mut request: PrivateCopyRequest,
     unix_secs: u64,
@@ -622,6 +622,9 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             envelope_status: EnvelopeStatus::IntegrityUnchecked,
             csp_connect_src: "none".to_string(),
             network_policy: "zero_outbound".to_string(),
+            close_action: None,
+            background_blur_shield: None,
+            lock_on_minimize: None,
         });
     }
     state.with_session(|session| {
@@ -643,6 +646,28 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             .db
             .query_text("PRAGMA journal_mode;")
             .map_err(|err| IpcError::storage(err.to_string()))?;
+        let lifecycle_prefs: Option<(String, bool, bool)> = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT close_action, background_blur_shield, lock_on_minimize \
+                 FROM vault_settings WHERE id = 1;",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .ok();
+        let (close_action, background_blur_shield, lock_on_minimize) = match lifecycle_prefs {
+            Some((close_action, blur_shield, lock_min)) => {
+                (Some(close_action), Some(blur_shield), Some(lock_min))
+            }
+            None => (None, None, None),
+        };
         Ok(VaultSecurityStatus {
             contract_version: CONTRACT_VERSION.to_string(),
             schema_version: Some(schema_version),
@@ -660,6 +685,9 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             envelope_status: EnvelopeStatus::Unlocked,
             csp_connect_src: "none".to_string(),
             network_policy: "zero_outbound".to_string(),
+            close_action,
+            background_blur_shield,
+            lock_on_minimize,
         })
     })
 }

@@ -837,6 +837,7 @@ fn card_billing_ssot_and_registration_address_snapshot_is_immutable() {
                 created_at: now(),
             }),
             note: Some("commit".to_string()),
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap();
@@ -1469,6 +1470,7 @@ fn commit_registration_promotes_password_ref_and_only_checked_slots_create_edges
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap();
@@ -1539,6 +1541,7 @@ fn commit_registration_promotes_password_ref_and_only_checked_slots_create_edges
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap();
@@ -1590,6 +1593,7 @@ fn commit_registration_rejects_temp_asset_impersonating_existing_entity() {
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap_err();
@@ -1633,6 +1637,7 @@ fn commit_registration_hard_rejects_cross_group_duplicate_and_banned_risk() {
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap_err();
@@ -1688,6 +1693,7 @@ fn commit_registration_hard_rejects_cross_group_duplicate_and_banned_risk() {
             group_id: Some(target_group.id),
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap_err();
@@ -1746,6 +1752,7 @@ fn commit_registration_hard_rejects_cross_group_duplicate_and_banned_risk() {
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
     )
     .unwrap_err();

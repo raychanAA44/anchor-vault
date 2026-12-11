@@ -1026,6 +1026,7 @@ fn commit_registration_transaction_collision_rolls_back() {
             group_id: None,
             ip_snapshot: None,
             note: None,
+            waiver_tokens: Vec::new(),
         },
         &h.session.pwd_hmac,
     )

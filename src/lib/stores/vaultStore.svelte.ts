@@ -4814,6 +4814,56 @@ export function getMailBillingMetadata(mailId: string): MailBillingMetadata | nu
   return PREVIEW_MAIL_BILLING[mailId] ?? null;
 }
 
+/** 向 Rust 单事务写入邮箱账单建壳并绑定可逆批次 Undo 句柄。 */
+function createMailBillingSyncUndo(
+  mailId: string,
+  meta: MailBillingMetadata,
+  revertLocal: () => void,
+): () => void {
+  let undone = false;
+  let syncPromise: Promise<{ undo_handle: string } | null> | null = null;
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    const hasPm = vaultStore.entities.some((e) => e.id === meta.paymentMethodId);
+    const activeProf = vaultStore.activeProfileId !== "all" ? vaultStore.activeProfileId : undefined;
+    syncPromise = syncMailBillingAndCreateAccountV6({
+      mail_message_id: mailId,
+      account_name: meta.platformName,
+      platform_id: meta.platformId,
+      domain: meta.domain,
+      service_domain: meta.serviceDomain,
+      service_subcategory: meta.serviceSubcategory,
+      cycle: meta.cycle,
+      amount_minor: meta.amountMinor,
+      currency: meta.currency,
+      next_renewal_at: meta.nextRenewalAt,
+      auto_renew: true,
+      ...(hasPm ? { payment_method_id: meta.paymentMethodId } : {}),
+      ...(activeProf ? { profile_id: activeProf } : {}),
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch && !undone) revertLocal();
+      });
+      return null;
+    });
+  }
+  return () => {
+    undone = true;
+    revertLocal();
+    if (hasTauriRuntime() && syncPromise) {
+      const epoch = sessionEpoch;
+      void syncPromise.then(async (res) => {
+        if (!res?.undo_handle || epoch !== sessionEpoch) return;
+        await invokeCommand<ImportRollbackBatchResponse>("vault_import_rollback_batch", {
+          request: { batch_id: res.undo_handle },
+        });
+      }).catch((err) => {
+        reportV6WriteFailure(err);
+      });
+    }
+  };
+}
+
 export function syncMailBillingToLedger(mailId: string): { undo: () => void; label: string } | null {
   const meta = PREVIEW_MAIL_BILLING[mailId];
   if (!meta) return null;
@@ -4845,24 +4895,14 @@ export function syncMailBillingToLedger(mailId: string): { undo: () => void; lab
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
   }
-  if (hasTauriRuntime()) {
-    const epoch = sessionEpoch;
-    void syncMailBillingAndCreateAccountV6(mailId).catch((err) => {
-      reportV6WriteFailure(err, () => {
-        if (epoch === sessionEpoch) {
-          vaultStore.subscriptions = prevSubs;
-          vaultStore.syncedMailIds = prevSynced;
-        }
-      });
-    });
-  }
+  const undo = createMailBillingSyncUndo(mailId, meta, () => {
+    vaultStore.subscriptions = prevSubs;
+    vaultStore.syncedMailIds = prevSynced;
+  });
 
   return {
     label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
-    undo: () => {
-      vaultStore.subscriptions = prevSubs;
-      vaultStore.syncedMailIds = prevSynced;
-    },
+    undo,
   };
 }
 
@@ -4994,31 +5034,19 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
   }
-  if (hasTauriRuntime()) {
-    const epoch = sessionEpoch;
-    void syncMailBillingAndCreateAccountV6(mailId).catch((err) => {
-      reportV6WriteFailure(err, () => {
-        if (epoch === sessionEpoch) {
-          vaultStore.quickAccounts = prevAccounts;
-          vaultStore.entities = prevEntities;
-          vaultStore.subscriptions = prevSubs;
-          vaultStore.syncedMailIds = prevSynced;
-        }
-      });
-    });
-  }
+  const undo = createMailBillingSyncUndo(mailId, meta, () => {
+    vaultStore.quickAccounts = prevAccounts;
+    vaultStore.entities = prevEntities;
+    vaultStore.subscriptions = prevSubs;
+    vaultStore.syncedMailIds = prevSynced;
+  });
 
   return {
     account: existingAcc,
     subscription,
     createdAccount,
     label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
-    undo: () => {
-      vaultStore.quickAccounts = prevAccounts;
-      vaultStore.entities = prevEntities;
-      vaultStore.subscriptions = prevSubs;
-      vaultStore.syncedMailIds = prevSynced;
-    },
+    undo,
   };
 }
 

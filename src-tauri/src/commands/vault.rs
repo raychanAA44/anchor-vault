@@ -230,13 +230,12 @@ pub fn vault_save_registration_draft(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_commit_registration(
-    state: State<'_, VaultRuntime>,
+pub(crate) fn commit_registration_command_inner(
+    state: &VaultRuntime,
     request: CommitRegistrationRequest,
 ) -> Result<CommitRegistrationResponse, IpcError> {
     state.with_session(|session| {
-        let mut response = repo::commit_registration_with_pwd_hmac(
+        let mut response = repo::commit_registration_for_ipc(
             &session.db,
             &session.cold,
             &request,
@@ -267,6 +266,14 @@ pub fn vault_commit_registration(
     })
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_commit_registration(
+    state: State<'_, VaultRuntime>,
+    request: CommitRegistrationRequest,
+) -> Result<CommitRegistrationResponse, IpcError> {
+    commit_registration_command_inner(state.inner(), request)
+}
+
 // ---------------------------------------------------------------------------
 // 增量命令：取用事件 / 密料 / 分组
 // ---------------------------------------------------------------------------
@@ -288,15 +295,31 @@ pub fn vault_seal_secret(
     state.with_session(|session| repo::seal_secret(&session.cold, &request).map_err(Into::into))
 }
 
+pub(crate) fn reveal_secret_session_inner(
+    state: &VaultRuntime,
+    request: RevealSecretRequest,
+) -> Result<RevealSecretResponse, IpcError> {
+    state.with_session(|session| {
+        repo::reveal_secret(&session.db, &session.cold, &request).map_err(Into::into)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reveal_secret_command_inner(
+    state: &VaultRuntime,
+    request: RevealSecretRequest,
+) -> Result<RevealSecretResponse, IpcError> {
+    super::v6::assert_sensitive_action_allowed(state, "reveal_secret")?;
+    reveal_secret_session_inner(state, request)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_reveal_secret(
     state: State<'_, VaultRuntime>,
     request: RevealSecretRequest,
 ) -> Result<RevealSecretResponse, IpcError> {
     super::v6::assert_sensitive_action_allowed(state.inner(), "reveal_secret")?;
-    state.with_session(|session| {
-        repo::reveal_secret(&session.db, &session.cold, &request).map_err(Into::into)
-    })
+    reveal_secret_session_inner(state.inner(), request)
 }
 
 #[tauri::command(rename_all = "snake_case")]

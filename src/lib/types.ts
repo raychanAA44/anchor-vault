@@ -1145,6 +1145,12 @@ export interface SaveRegistrationDraftRequest {
   risk_tier?: RiskTier;
 }
 
+export interface RegistrationWaiverToken {
+  kind: string;
+  hold_ms: number;
+  confirmed_at?: number;
+}
+
 export interface CommitRegistrationRequest {
   draft_id: string;
   promote_temp_asset_ids?: string[];
@@ -1152,6 +1158,7 @@ export interface CommitRegistrationRequest {
   group_id?: string;
   ip_snapshot?: IpSnapshot;
   note?: string;
+  waiver_tokens?: RegistrationWaiverToken[];
 }
 
 export interface CommitRegistrationResponse {

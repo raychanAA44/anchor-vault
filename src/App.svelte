@@ -293,12 +293,15 @@
     ).then((fn) => {
       unlistenClipboardLease = fn;
     }).catch(() => {});
-    void listen<{ mode?: string; masking_mode?: string }>(
+    void listen<{ mode?: string; masking_mode?: string; enabled?: boolean }>(
       "vault://privacy-mask-changed",
       (event) => {
-        const rawMode = event.payload?.masking_mode ?? event.payload?.mode;
+        const payload = event.payload;
+        const rawMode = payload?.masking_mode ?? payload?.mode;
         if (typeof rawMode === "string") {
           setMaskingMode(fromRustV6MaskingMode(rawMode), { skipIpc: true });
+        } else if (typeof payload?.enabled === "boolean") {
+          setMaskingMode(payload.enabled ? "full" : "head_tail", { skipIpc: true });
         }
       },
     ).then((fn) => {

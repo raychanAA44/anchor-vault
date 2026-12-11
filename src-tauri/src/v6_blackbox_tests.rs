@@ -463,3 +463,701 @@ fn ipc_18_existing_112_commands_frozen() {
         );
     }
 }
+
+// ---------------- B4 P0 运行时闭环黑盒测试 ----------------
+
+fn b4_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "anchor-vault-b4-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn db_18_mail_billing_atomic_tx_and_rollback_zero_residue() {
+    use crate::commands_ch02::{sync_mail_billing_inner, V6SyncMailBillingRequest};
+    use crate::core::storage::keys::VaultKeys;
+    use crate::core::storage::sqlcipher::repo::import_batches::set_test_mail_billing_fail_before_commit;
+    use crate::runtime::VaultRuntime;
+
+    let dir = b4_temp_dir("db18_mail_tx");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+    // 1) 故障注入：订阅写入后、批次落盘前中断，单事务 100% 回滚零残留。
+    set_test_mail_billing_fail_before_commit(true);
+    let err = sync_mail_billing_inner(
+        &runtime,
+        V6SyncMailBillingRequest {
+            mail_message_id: "mail_spotify_fail".to_string(),
+            account_name: Some("Spotify Fail".to_string()),
+            platform_id: Some("spotify".to_string()),
+            domain: Some("spotify.com".to_string()),
+            service_domain: Some("media".to_string()),
+            service_subcategory: Some("music".to_string()),
+            cycle: Some("monthly".to_string()),
+            amount_minor: Some(1199),
+            currency: Some("USD".to_string()),
+            next_renewal_at: Some("2027-01-09T00:00:00.000Z".to_string()),
+            payment_method_id: None,
+            auto_renew: Some(true),
+            profile_id: None,
+        },
+    )
+    .unwrap_err();
+    set_test_mail_billing_fail_before_commit(false);
+    assert_eq!(err.code, IpcErrorCode::Storage);
+
+    runtime
+        .with_session(|session| {
+            let conn = session.db.conn();
+            let ent_count: i64 = conn.query_row("SELECT COUNT(*) FROM entities;", [], |r| r.get(0)).unwrap();
+            let sub_count: i64 = conn.query_row("SELECT COUNT(*) FROM subscriptions;", [], |r| r.get(0)).unwrap();
+            let imp_count: i64 = conn.query_row("SELECT COUNT(*) FROM import_batches;", [], |r| r.get(0)).unwrap();
+            assert_eq!(ent_count, 0, "失败回滚后 entities 必须为 0");
+            assert_eq!(sub_count, 0, "失败回滚后 subscriptions 必须为 0");
+            assert_eq!(imp_count, 0, "失败回滚后 import_batches 必须为 0");
+            Ok(())
+        })
+        .unwrap();
+
+    // 2) 正常路径：同事务落盘 entities(needs_credentials=1) + subscriptions + import_batches。
+    let res = sync_mail_billing_inner(
+        &runtime,
+        V6SyncMailBillingRequest {
+            mail_message_id: "mail_spotify_bill".to_string(),
+            account_name: Some("Spotify Premium".to_string()),
+            platform_id: Some("spotify".to_string()),
+            domain: Some("spotify.com".to_string()),
+            service_domain: Some("media".to_string()),
+            service_subcategory: Some("music".to_string()),
+            cycle: Some("monthly".to_string()),
+            amount_minor: Some(1199),
+            currency: Some("USD".to_string()),
+            next_renewal_at: Some("2027-01-09T00:00:00.000Z".to_string()),
+            payment_method_id: None,
+            auto_renew: Some(true),
+            profile_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.created_entity_ids.len(), 1);
+    assert!(res.undo_handle.starts_with("imp_"));
+    let created_ent = &res.created_entity_ids[0];
+
+    runtime
+        .with_session(|session| {
+            let conn = session.db.conn();
+            let needs_cred: i64 = conn
+                .query_row(
+                    "SELECT needs_credentials FROM entities WHERE id = ?1;",
+                    rusqlite::params![created_ent],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(needs_cred, 1, "账号壳必须标记 needs_credentials = 1");
+
+            let (acc_id, cycle, amount_minor, currency, source_mail_id): (
+                String,
+                String,
+                i64,
+                String,
+                Option<String>,
+            ) = conn
+                .query_row(
+                    "SELECT account_id, cycle, amount_minor, currency, source_mail_id \
+                     FROM subscriptions LIMIT 1;",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(acc_id, *created_ent);
+            assert_eq!(cycle, "monthly");
+            assert_eq!(amount_minor, 1199);
+            assert_eq!(currency, "USD");
+            assert_eq!(source_mail_id.as_deref(), Some("mail_spotify_bill"));
+            Ok(())
+        })
+        .unwrap();
+
+    runtime.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_15_mail_billing_sync_and_undo_restores_counts() {
+    use crate::commands_ch02::{sync_mail_billing_inner, V6SyncMailBillingRequest};
+    use crate::core::import::commit_rollback::rollback_import_batch;
+    use crate::core::storage::keys::VaultKeys;
+    use crate::ipc::ImportBatchStatus;
+    use crate::runtime::VaultRuntime;
+
+    let dir = b4_temp_dir("ipc15_undo");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+    // 初始计数为 0
+    runtime
+        .with_session(|session| {
+            let conn = session.db.conn();
+            let ent_count: i64 = conn.query_row("SELECT COUNT(*) FROM entities;", [], |r| r.get(0)).unwrap();
+            let sub_count: i64 = conn.query_row("SELECT COUNT(*) FROM subscriptions;", [], |r| r.get(0)).unwrap();
+            assert_eq!((ent_count, sub_count), (0, 0));
+            Ok(())
+        })
+        .unwrap();
+
+    // 同步建壳 + 记账 (0 -> 1)
+    let res = sync_mail_billing_inner(
+        &runtime,
+        V6SyncMailBillingRequest {
+            mail_message_id: "mail_spotify_bill".to_string(),
+            account_name: Some("Spotify Premium".to_string()),
+            platform_id: Some("spotify".to_string()),
+            domain: Some("spotify.com".to_string()),
+            service_domain: Some("media".to_string()),
+            service_subcategory: Some("music".to_string()),
+            cycle: Some("monthly".to_string()),
+            amount_minor: Some(1199),
+            currency: Some("USD".to_string()),
+            next_renewal_at: None,
+            payment_method_id: None,
+            auto_renew: Some(true),
+            profile_id: None,
+        },
+    )
+    .unwrap();
+
+    // 单事务 Undo (1 -> 0)
+    let undo_res = runtime
+        .with_session(|session| {
+            rollback_import_batch(&session.db, &session.cold, &res.undo_handle, 1_760_000_001_000)
+        })
+        .unwrap();
+    assert_eq!(undo_res.status, ImportBatchStatus::RolledBack);
+    assert_eq!(undo_res.reverted_created, 1);
+
+    runtime.lock();
+    drop(runtime);
+
+    // 重开会话确认无残留（重启后仍为 0）
+    let reopened_keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let reopened = VaultRuntime::open_dev(&dir, reopened_keys).unwrap();
+    reopened
+        .with_session(|session| {
+            let conn = session.db.conn();
+            let ent_count: i64 = conn.query_row("SELECT COUNT(*) FROM entities;", [], |r| r.get(0)).unwrap();
+            let sub_count: i64 = conn.query_row("SELECT COUNT(*) FROM subscriptions;", [], |r| r.get(0)).unwrap();
+            let sum_minor: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(amount_minor), 0) FROM subscriptions;",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ent_count, 0, "Undo 后重开库 entities 必须为 0");
+            assert_eq!(sub_count, 0, "Undo 后重开库 subscriptions 必须为 0");
+            assert_eq!(sum_minor, 0, "Undo 后月均支出必须归零");
+            Ok(())
+        })
+        .unwrap();
+
+    reopened.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p0_2_lifecycle_prefs_persist_across_reopen() {
+    use crate::commands_ch02::{
+        security_status, update_lifecycle_prefs_inner, V6LifecyclePrefsRequest,
+    };
+    use crate::core::storage::keys::VaultKeys;
+    use crate::runtime::VaultRuntime;
+
+    let dir = b4_temp_dir("p0_2_lifecycle");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+    // 锁定态不泄露且不开库
+    let updated = update_lifecycle_prefs_inner(
+        &runtime,
+        V6LifecyclePrefsRequest {
+            close_action: "lock_quit".to_string(),
+            background_blur_shield: false,
+            lock_on_minimize: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.close_action, "lock_quit");
+    assert!(!updated.background_blur_shield);
+    assert!(updated.lock_on_minimize);
+
+    runtime.lock();
+    let locked_status = security_status(&runtime).unwrap();
+    assert_eq!(locked_status.close_action, None);
+    assert_eq!(locked_status.background_blur_shield, None);
+    assert_eq!(locked_status.lock_on_minimize, None);
+    drop(runtime);
+
+    // 重新打开会话后通过 vault_security_status 精确回读 3 项开关
+    let reopened_keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let reopened = VaultRuntime::open_dev(&dir, reopened_keys).unwrap();
+    let reopened_status = security_status(&reopened).unwrap();
+    assert_eq!(reopened_status.close_action.as_deref(), Some("lock_quit"));
+    assert_eq!(reopened_status.background_blur_shield, Some(false));
+    assert_eq!(reopened_status.lock_on_minimize, Some(true));
+
+    reopened.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_03_privacy_mask_full_blocks_with_validation_failed() {
+    use crate::commands_ch02::{
+        assert_sensitive_action_allowed, execute_private_copy, reveal_secret_command_inner,
+        set_masking_mode_inner, V6MaskingMode,
+    };
+    use crate::core::entities::{UsageAction, UsageContext, UsageKind};
+    use crate::core::storage::keys::VaultKeys;
+    use crate::ipc::{PrivateCopyRequest, RevealSecretRequest};
+    use crate::runtime::VaultRuntime;
+
+    struct MaskGuard;
+    impl Drop for MaskGuard {
+        fn drop(&mut self) {
+            let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        }
+    }
+
+    let _guard = MaskGuard;
+    let dir = b4_temp_dir("ipc_03_mask");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+    let mode_res = set_masking_mode_inner(V6MaskingMode::Full).unwrap();
+    assert!(mode_res.private_copy_blocked);
+    assert!(mode_res.reveal_blocked);
+
+    for action in ["private_copy", "reveal_secret"] {
+        let err = assert_sensitive_action_allowed(&runtime, action).unwrap_err();
+        assert_eq!(
+            err.code,
+            IpcErrorCode::ValidationFailed,
+            "full 掩码阻断 {action} 必须返回 validation_failed"
+        );
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("PRIVACY_MASK_BLOCKED"),
+            "full 掩码阻断 {action} detail 必须包含 PRIVACY_MASK_BLOCKED，实际: {:?}",
+            err.detail
+        );
+    }
+
+    let copy_err = execute_private_copy(
+        &runtime,
+        PrivateCopyRequest {
+            text: None,
+            cold_blob_id: Some("blob_dummy".to_string()),
+            target_entity_id: Some("ent_dummy".to_string()),
+            target_field: Some("attributes.password_ref".to_string()),
+            action: Some(UsageAction::PrivateCopy),
+            kind: Some(UsageKind::PrivateCopy),
+            context: Some(UsageContext::Vault),
+            ttl_secs: Some(30),
+        },
+        1_760_000_000,
+        |_, _| panic!("full 掩码阻断时绝不能写入剪贴板"),
+    )
+    .unwrap_err();
+    assert_eq!(copy_err.code, IpcErrorCode::ValidationFailed);
+    assert!(
+        copy_err
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("PRIVACY_MASK_BLOCKED")
+    );
+
+    let reveal_err = reveal_secret_command_inner(
+        &runtime,
+        RevealSecretRequest {
+            cold_blob_id: "blob_dummy".to_string(),
+            target_entity_id: None,
+            target_field: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(reveal_err.code, IpcErrorCode::ValidationFailed);
+    assert!(
+        reveal_err
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("PRIVACY_MASK_BLOCKED")
+    );
+
+    let reset_res = set_masking_mode_inner(V6MaskingMode::Balanced).unwrap();
+    assert!(!reset_res.private_copy_blocked);
+    assert!(!reset_res.reveal_blocked);
+    assert!(assert_sensitive_action_allowed(&runtime, "private_copy").is_ok());
+
+    runtime.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipc_05_commit_registration_enforces_waiver_hold_ms_650() {
+    use crate::commands_ch02::commit_registration_command_inner;
+    use crate::core::entities::{
+        AddressAttributes, CardAttributes, CardBrand, CardStatus, Checklist, DraftStatus,
+        EmailAttributes, EntityAttributes, FormMode, LineType, PhoneAttributes,
+        PlatformAccountAttributes, PlatformAccountStatus, RiskStatus, ServiceType,
+    };
+    use crate::core::storage::keys::VaultKeys;
+    use crate::core::storage::sqlcipher::repo;
+    use crate::ipc::{
+        CommitRegistrationRequest, RegistrationWaiverToken, SaveRegistrationDraftRequest,
+        UpsertEntityRequest, UpsertGroupRequest,
+    };
+    use crate::runtime::VaultRuntime;
+
+    let dir = b4_temp_dir("ipc_05_hold_ms");
+    let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+    let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+    let save_draft = |platform: &str, checklist: Checklist| -> String {
+        runtime
+            .with_session(|session| {
+                let draft = repo::save_registration_draft(
+                    &session.db,
+                    &session.cold,
+                    &SaveRegistrationDraftRequest {
+                        id: None,
+                        title: format!("Register {platform}"),
+                        target_platform_name: platform.to_string(),
+                        platform_entity_id: None,
+                        status: Some(DraftStatus::Ready),
+                        checklist,
+                        form_mode: FormMode::Full,
+                        fields: Vec::new(),
+                        password_policy: None,
+                        temp_assets: Vec::new(),
+                        receipt: None,
+                        risk_tier: None,
+                    },
+                )?;
+                Ok(draft.id)
+            })
+            .unwrap()
+    };
+
+    let commit_with_waiver =
+        |draft_id: &str, group_id: Option<String>, waiver: Option<(&str, u64)>| {
+            let waiver_tokens = match waiver {
+                Some((kind, hold_ms)) => vec![RegistrationWaiverToken {
+                    kind: kind.to_string(),
+                    hold_ms,
+                    confirmed_at: Some(1_760_000_000_000),
+                }],
+                None => Vec::new(),
+            };
+            commit_registration_command_inner(
+                &runtime,
+                CommitRegistrationRequest {
+                    draft_id: draft_id.to_string(),
+                    promote_temp_asset_ids: Vec::new(),
+                    archive_remaining_temp_assets: false,
+                    group_id,
+                    ip_snapshot: None,
+                    note: None,
+                    waiver_tokens,
+                },
+            )
+        };
+
+    // 1) 同平台撞车：缺豁免 / hold_ms=649 必返 Forbidden；hold_ms=650 放行
+    runtime
+        .with_session(|session| {
+            repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "Acme Existing".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: Some(RiskStatus::Normal),
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                        platform_name: "AcmeDupTest".to_string(),
+                        service_type: ServiceType::SocialCustom,
+                        login_url: None,
+                        login_method: None,
+                        primary_email_id: None,
+                        handle: None,
+                        password_ref: None,
+                        password_hint: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        security_questions: Vec::new(),
+                        registration_identity_id: None,
+                        registration_address_snapshot: None,
+                        registration_postal_code: None,
+                        registration_ip_snapshot_id: None,
+                        registered_at: None,
+                        container_id: None,
+                        status: Some(PlatformAccountStatus::Active),
+                        subscription: None,
+                        session_state_ref: None,
+                        cookie_ttl_summary: None,
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+                &session.pwd_hmac,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let dup_draft = save_draft("AcmeDupTest", Checklist::empty());
+    assert_eq!(
+        commit_with_waiver(&dup_draft, None, None).unwrap_err().code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&dup_draft, None, Some(("same_platform_duplicate", 649)))
+            .unwrap_err()
+            .code,
+        IpcErrorCode::Forbidden
+    );
+    let dup_ok = commit_with_waiver(&dup_draft, None, Some(("same_platform_duplicate", 650))).unwrap();
+    assert_eq!(dup_ok.draft.status, DraftStatus::Promoted);
+
+    // 2) 过期卡：缺豁免 / hold_ms=649 必返 Forbidden；hold_ms=650 放行
+    let expired_card_id = runtime
+        .with_session(|session| {
+            let addr = repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "Card Billing Addr".to_string(),
+                    region_code: Some("US-CA".to_string()),
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::Address(AddressAttributes {
+                        label: Some("billing".to_string()),
+                        country_code: "US".to_string(),
+                        region_code: Some("US-CA".to_string()),
+                        admin_area: None,
+                        city: Some("San Francisco".to_string()),
+                        line1: Some("100 Market St".to_string()),
+                        line2: None,
+                        postal_code: "94105".to_string(),
+                        fingerprint: None,
+                        fingerprint_algo: None,
+                        is_default_billing: None,
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+                &session.pwd_hmac,
+            )?;
+            let card = repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "Expired Visa 1111".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::Card(CardAttributes {
+                        label: Some("Expired Visa".to_string()),
+                        holder_identity_id: None,
+                        brand: CardBrand::Visa,
+                        last4: "1111".to_string(),
+                        pan_ref: None,
+                        expiry_month: Some(1),
+                        expiry_year: Some(2020),
+                        cvv_ref: None,
+                        billing_address_id: addr.id,
+                        bin_country: None,
+                        currency: Some("USD".to_string()),
+                        status: Some(CardStatus::Active),
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+                &session.pwd_hmac,
+            )?;
+            Ok(card.id)
+        })
+        .unwrap();
+    let mut card_checklist = Checklist::empty();
+    card_checklist.card.asset_id = Some(expired_card_id);
+    card_checklist.card.checked = true;
+    let card_draft = save_draft("ExpiredCardPlatform", card_checklist);
+    assert_eq!(
+        commit_with_waiver(&card_draft, None, None).unwrap_err().code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&card_draft, None, Some(("expired_card", 649)))
+            .unwrap_err()
+            .code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&card_draft, None, Some(("expired_card", 650)))
+            .unwrap()
+            .draft
+            .status,
+        DraftStatus::Promoted
+    );
+
+    // 3) 跨组冲突：缺豁免 / hold_ms=649 必返 Forbidden；hold_ms=650 放行
+    let (target_group_id, cross_email_id) = runtime
+        .with_session(|session| {
+            let iso = repo::upsert_group(
+                &session.db,
+                &UpsertGroupRequest {
+                    id: Some("grp_ipc05_iso".to_string()),
+                    name: "Iso Group".to_string(),
+                    cross_group_isolation: true,
+                    sort_order: None,
+                },
+            )?;
+            let target = repo::upsert_group(
+                &session.db,
+                &UpsertGroupRequest {
+                    id: Some("grp_ipc05_target".to_string()),
+                    name: "Target Group".to_string(),
+                    cross_group_isolation: false,
+                    sort_order: None,
+                },
+            )?;
+            let email = repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "iso@example.com".to_string(),
+                    region_code: None,
+                    group_ids: vec![iso.id],
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::Email(EmailAttributes {
+                        address: "iso@example.com".to_string(),
+                        provider: None,
+                        login_method: None,
+                        recovery_email: None,
+                        recovery_phone: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        session_state_ref: None,
+                        owner_identity_id: None,
+                        mail_channel: None,
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+                &session.pwd_hmac,
+            )?;
+            Ok((target.id, email.id))
+        })
+        .unwrap();
+    let mut cross_checklist = Checklist::empty();
+    cross_checklist.email.asset_id = Some(cross_email_id);
+    cross_checklist.email.checked = true;
+    let cross_draft = save_draft("CrossGroupPlatform", cross_checklist);
+    assert_eq!(
+        commit_with_waiver(&cross_draft, Some(target_group_id.clone()), None)
+            .unwrap_err()
+            .code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&cross_draft, Some(target_group_id.clone()), Some(("cross_group", 649)))
+            .unwrap_err()
+            .code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&cross_draft, Some(target_group_id), Some(("cross_group", 650)))
+            .unwrap()
+            .draft
+            .status,
+        DraftStatus::Promoted
+    );
+
+    // 4) VoIP 硬阻断：缺豁免 / hold_ms=649 必返 Forbidden；hold_ms=650 放行
+    let voip_phone_id = runtime
+        .with_session(|session| {
+            let phone = repo::upsert_entity_with_pwd_hmac(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "+1-415-555-0199".to_string(),
+                    region_code: Some("US".to_string()),
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: EntityAttributes::Phone(PhoneAttributes {
+                        country_code: "+1".to_string(),
+                        number_digits: "4155550199".to_string(),
+                        number_formatted: Some("+1 415-555-0199".to_string()),
+                        carrier: Some("Google Voice".to_string()),
+                        line_type: Some(LineType::Voip),
+                        monthly_fee: None,
+                        owner_identity_id: None,
+                        notes: None,
+                    }),
+                    change_source: None,
+                    note: None,
+                },
+                &session.pwd_hmac,
+            )?;
+            Ok(phone.id)
+        })
+        .unwrap();
+    let mut voip_checklist = Checklist::empty();
+    voip_checklist.phone.asset_id = Some(voip_phone_id);
+    voip_checklist.phone.checked = true;
+    let voip_draft = save_draft("VoipGatePlatform", voip_checklist);
+    assert_eq!(
+        commit_with_waiver(&voip_draft, None, None).unwrap_err().code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&voip_draft, None, Some(("voip_phone_blocked", 649)))
+            .unwrap_err()
+            .code,
+        IpcErrorCode::Forbidden
+    );
+    assert_eq!(
+        commit_with_waiver(&voip_draft, None, Some(("voip_phone_blocked", 650)))
+            .unwrap()
+            .draft
+            .status,
+        DraftStatus::Promoted
+    );
+
+    runtime.lock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
