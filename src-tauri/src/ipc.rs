@@ -4045,3 +4045,201 @@ pub struct ExportDiagnosticBundleResponse {
     pub schema_version: i64,
     pub entity_count: u64,
 }
+
+/// Wave R4-2 · 外向 MCP Server 内存审计日志条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuditEntryDto {
+    pub timestamp_ms: i64,
+    pub client_id: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Wave R4-2 · 信任 MCP 客户端白名单项（仅暴露指纹，绝不回显明文握手令牌）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpClientWhitelistItemDto {
+    pub client_id: String,
+    pub client_name: String,
+    pub token_fingerprint: String,
+    pub added_at_ms: i64,
+}
+
+/// Wave R4-2 · 挂起的人工盲句柄授权请求（供 R4-3 38px 授权条与管理面板消费）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPendingAuthDto {
+    pub request_id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub entity_id: String,
+    pub target_entity_label: String,
+    pub secret_kind: SecretKind,
+    pub env_var_name: String,
+    pub allowed_program: String,
+    pub action_summary: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-2 · `vault://mcp-auth-requested` 事件载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuthRequestedEvent {
+    pub request_id: String,
+    pub client_name: String,
+    pub action_summary: String,
+    pub target_entity_label: String,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-2 · 外向 MCP Server 宿主状态 DTO（亦作 `vault://mcp-status-changed` 事件载荷）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpHostStatusDto {
+    pub enabled: bool,
+    pub transport: String,
+    pub vault_locked: bool,
+    pub whitelisted_clients_count: u32,
+    pub pending_auth_count: u32,
+    pub active_blind_handles_count: u32,
+    #[serde(default)]
+    pub recent_audit: Vec<McpAuditEntryDto>,
+}
+
+/// Wave R4-2 · 显式启停外向 MCP Server 宿主请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMcpEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-2 · MCP 白名单管理操作枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpWhitelistAction {
+    List,
+    Add,
+    Remove,
+}
+
+/// Wave R4-2 · 管理信任 MCP 客户端白名单请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageMcpWhitelistRequest {
+    pub action: McpWhitelistAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+}
+
+/// Wave R4-2 · 管理信任 MCP 客户端白名单响应（新增时一次性返回握手令牌，Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageMcpWhitelistResponse {
+    pub clients: Vec<McpClientWhitelistItemDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_handshake_token: Option<String>,
+}
+
+impl std::fmt::Debug for ManageMcpWhitelistResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManageMcpWhitelistResponse")
+            .field("clients", &self.clients)
+            .field(
+                "issued_handshake_token",
+                &self
+                    .issued_handshake_token
+                    .as_ref()
+                    .map(|_| "[REDACTED:MCP_HANDSHAKE_TOKEN]"),
+            )
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 桌面端人工审批/拒绝挂起授权请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveMcpAuthRequest {
+    pub request_id: String,
+    pub approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Wave R4-2 · 批准后签发的 60s 一次性盲句柄回执（Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlindHandleReceiptDto {
+    pub handle_token: String,
+    pub client_id: String,
+    pub entity_id: String,
+    pub secret_kind: SecretKind,
+    pub env_var_name: String,
+    pub allowed_program: String,
+    pub expires_at_ms: i64,
+}
+
+impl std::fmt::Debug for BlindHandleReceiptDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlindHandleReceiptDto")
+            .field("handle_token", &"[REDACTED:BLIND_HANDLE]")
+            .field("client_id", &self.client_id)
+            .field("entity_id", &self.entity_id)
+            .field("secret_kind", &self.secret_kind)
+            .field("env_var_name", &self.env_var_name)
+            .field("allowed_program", &self.allowed_program)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 人工审批授权响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveMcpAuthResponse {
+    pub request_id: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_handle: Option<BlindHandleReceiptDto>,
+}
+
+/// Wave R4-2 · 执行 60s 一次性盲句柄请求（Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecBlindHandleRequest {
+    pub handle_token: String,
+    pub client_id: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for ExecBlindHandleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecBlindHandleRequest")
+            .field("handle_token", &"[REDACTED:BLIND_HANDLE]")
+            .field("client_id", &self.client_id)
+            .field("program", &self.program)
+            .field("args_len", &self.args.len())
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 执行 60s 一次性盲句柄后的脱敏输出回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecBlindHandleResponse {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub redacted_count: u32,
+    pub timed_out: bool,
+    pub executed_at_ms: i64,
+}

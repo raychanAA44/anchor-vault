@@ -627,8 +627,9 @@ impl VaultRuntime {
                 *secrets = None;
             }
         }
-        // 必须在释放 self.state 锁之后再停止 SSH Agent，防止工作线程签名/列举时与 lock() 发生 AB-BA 死锁。
+        // 必须在释放 self.state 锁之后再停止 SSH Agent 与 MCP Server，防止工作线程与 lock() 发生 AB-BA 死锁。
         crate::core::ssh_agent::stop_global_ssh_agent();
+        crate::core::mcp_server::stop_global_mcp_server();
         for bridge in to_reap {
             bridge.terminate_and_wait();
         }

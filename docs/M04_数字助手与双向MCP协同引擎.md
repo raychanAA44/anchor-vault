@@ -69,3 +69,32 @@ pub struct AirlockSanitizeResult {
 2. **动态 `mail_otp` 断言**：即使输入文本中不包含“验证码 / otp”关键字（例如裸串 `"帮我记一下 739104"`），只要 `739104` 处于当前活跃 `mail_otp` 槽内，`sanitize_outbound` 必须将其替换为 `[REDACTED:MAIL_OTP]`，且 `blocked_otp == true`、`categories` 含 `"mail_otp"`；
 3. **正常文本零误杀断言**：空字符串或普通业务指令（如 `"帮我检查 Cloudflare 分组邮箱状态"`）经 `airlock::sanitize_outbound` 后原文保持不变，`redacted_count == 0`、`blocked_otp == false`、`categories.is_empty()`；
 4. **前端闭环断言**：`IdeConsole.svelte` 报文检视区与 24px 气闸条清晰回显脱敏计数、分类标签与 `MAIL_OTP 已拦截` 徽标；`⌘Z` 撤销注入与 `Esc` 逐层退栈无回归。
+
+---
+
+## 4. Wave R4-2 外向 MCP Server 内核、`mail_messages` 零权限硬墙与 `av exec` 60s 盲句柄（已实装）
+
+### 4.1 传输隔离与宿主生命周期（`core/mcp_server/mod.rs` + `main.rs` + `lib.rs` + `runtime.rs`）
+- **零网络监听**：仅支持本地 `stdio`（显式 `--mcp-server [--vault-dir <path>]` CLI 入口）与进程内受控调用，**零 TCP / 零 UDP / 零 HTTP / 零 SSE 端口监听**，全仓 `# ALLOW_V4_NET:` 保持 `7/7`。
+- **默认关闭与显式白名单**：宿主默认 `enabled = false`（未启用一律返 `Forbidden` / `MCP_HOST_DISABLED`）；客户端必须登记 `(client_id, handshake_token)` 并在 `initialize` 经常量时间校验通过（未登记返 `Forbidden` / `MCP_CLIENT_NOT_WHITELISTED`）；列表接口仅暴露 SHA-256 指纹前缀，绝不回显明文令牌。
+- **双门控与锁屏即时销毁**：启用宿主、批准授权及执行盲句柄均受 `VaultRuntime` 解锁态（`crypto_locked`）与 `V6MaskingMode::Full`（`validation_failed` + `PRIVACY_MASK_BLOCKED`）强拦截；停服无条件放行；`VaultRuntime::lock()` 在释放 `self.state.lock()` 之后立即调用 `stop_global_mcp_server()` 停服并清空全部挂起授权与活跃 60s 盲句柄。
+
+### 4.2 5 工具白名单、单队列写提案与 `mail_messages` 零权限硬墙（`core/mcp_server/protocol.rs`）
+- **JSON-RPC 2.0 帧约束**：单行/单帧硬上限 `128 KiB`，未知工具返回 `-32601` / `Forbidden`。
+- **唯一开放的 5 个白名单工具**：
+  1. `vault.list_entities_summary`：只读非敏实体摘要，排除 `mail_messages` 与任何密料字段；
+  2. `vault.get_entity_metadata`：单实体非敏结构化摘要，剥离全部 `SecretRef` / `ColdBlobRef` 字段并递归经 `airlock::sanitize_outbound(..., &active_mail_otps, &[])` 清洗；
+  3. `vault.check_risk_propagation`：复用 `core::risk::compute_risk_propagation`；
+  4. `vault.propose_change`：经模块级串行 `Mutex` 单队列调用 `core::staging::create_staging_proposal`（强制 `source = StagingSource::Mcp`），绝不直写 `entities` / `entity_edges` / `subscriptions`；
+  5. `vault.request_blind_handle`：写入挂起人工授权队列并返回 `pending_approval`，绝不直接签发盲句柄或返回密料。
+- **`mail_messages` 零权限硬墙**：工具名、参数键或参数值命中 `mail_messages` / `mail_channels` / `mail_message` / `mail_otp` / `verification_code` / `raw_mime` / `raw_eml`，或目标实体为 `Mailbox`，直接拦截返回 `IpcErrorCode::Forbidden`（`detail: "MCP_MAIL_ZERO_PERMISSION"`）。
+
+### 4.3 `av exec` 60s 一次性盲句柄与防回显泄密（`core/mcp_server/blind_exec.rs`）
+- **句柄形态与单次消费**：256-bit `getrandom` 不透明令牌 `avh_<64hex>`，强绑定 `(client_id, entity_id, secret_kind, env_var_name, allowed_program, expires_at_ms)`；TTL 硬上限 `60s`（`MAX_BLIND_HANDLE_TTL_SECS = 60`）；仅白名单 `SecretKind`（`Password` / `ApiKey` / `OauthToken`）；`env_var_name` 限 `[A-Z][A-Z0-9_]{1,63}` 且禁止系统关键变量；校验后立即原子移除防重放。
+- **零 Shell 注入与回显二次抹除**：严禁 `cmd` / `powershell` / `pwsh` / `sh` / `bash` / `zsh` / `wsl` 等 Shell 解释器，直走 `std::process::Command::new(program).args(args)`；密料以 `Zeroizing<String>` 瞬时注入单一环境变量；硬超时 `<= 30s`、单流输出上限 `<= 256 KiB`；子进程 `stdout`/`stderr` 在返回前强制以当前注入密料作为 `context_secrets` 经 `airlock::sanitize_outbound` 清洗，故意打印环境变量亦仅回显 `[REDACTED:SECRET]`。
+
+### 4.4 预留给 Slice R4-3 前端的 6 条加性 IPC 与 2 项事件载荷（`commands/mcp.rs` + `ipc.rs`）
+- **加性 IPC 命令**：`vault_mcp_status`、`vault_mcp_set_enabled`、`vault_mcp_manage_whitelist`、`vault_mcp_list_pending_auth`、`vault_mcp_resolve_auth`、`vault_mcp_exec_blind_handle`。
+- **事件载荷**：
+  - `vault://mcp-auth-requested`：`{ request_id, client_name, action_summary, target_entity_label, expires_at_ms }`（供 R4-3 38px 顶沿授权条消费）；
+  - `vault://mcp-status-changed`：`McpHostStatusDto`（供 R4-3 `McpHostPanel.svelte` 实时刷新）。

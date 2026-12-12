@@ -1,0 +1,1219 @@
+//! Wave R4-2 · 纯本地 JSON-RPC 2.0 + MCP 协议路由、单队列写提案与 `mail_messages` 零权限隔离。
+//!
+//! 严格 5 工具白名单：
+//! 1. `vault.list_entities_summary`
+//! 2. `vault.get_entity_metadata`
+//! 3. `vault.check_risk_propagation`
+//! 4. `vault.propose_change`（模块级单队列 Mutex -> `core::staging::create_staging_proposal`，强制 `source = StagingSource::Mcp`）
+//! 5. `vault.request_blind_handle`（挂起人工审批队列，绝不直接返回密料）
+
+use std::io::{BufRead, Write};
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use crate::core::entities::{EntityType, SecretKind};
+use crate::core::mcp_server::{blind_exec, McpHostManager};
+use crate::core::risk;
+use crate::core::staging;
+use crate::core::storage::sqlcipher::repo;
+use crate::ipc::{
+    CreateStagingProposalRequest, IpcError, IpcErrorCode, McpPendingAuthDto, StagingSource,
+};
+use crate::local_engine::airlock;
+use crate::runtime::VaultRuntime;
+
+pub const MAX_MCP_FRAME_BYTES: usize = 128 * 1024;
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+const MAIL_ZERO_PERMISSION_TOKENS: &[&str] = &[
+    "mail_messages",
+    "mail_channels",
+    "mail_message",
+    "mail_otp",
+    "verification_code",
+    "raw_mime",
+    "raw_eml",
+];
+
+const SENSITIVE_FIELD_SUBSTRINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "totp",
+    "cvv",
+    "cvc",
+    "pan_ref",
+    "payment_pin",
+    "private_key",
+    "backup_code",
+    "recovery_key",
+    "session_state",
+    "credential",
+    "oauth_token",
+    "access_token",
+    "refresh_token",
+    "api_export",
+    "verification_code",
+    "cold_blob_id",
+    "blob_id",
+    "mail_channel",
+];
+
+static PROPOSE_CHANGE_QUEUE_MUTEX: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedMcpClient {
+    pub client_id: String,
+    pub client_name: String,
+}
+
+pub trait McpVaultProvider {
+    fn is_unlocked(&self) -> bool;
+    fn assert_not_full_masking(&self) -> Result<(), IpcError>;
+    fn list_entities_summary(&self, limit: u32) -> Result<Value, IpcError>;
+    fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, IpcError>;
+    fn check_risk_propagation(&self, entity_id: &str) -> Result<Value, IpcError>;
+    fn propose_change(&self, request: CreateStagingProposalRequest) -> Result<Value, IpcError>;
+    fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError>;
+    fn active_mail_otps(&self) -> Vec<Zeroizing<String>>;
+    fn on_auth_requested(&self, _pending: &McpPendingAuthDto) {}
+}
+
+pub struct VaultRuntimeMcpProvider<'a> {
+    runtime: &'a VaultRuntime,
+}
+
+impl<'a> VaultRuntimeMcpProvider<'a> {
+    pub fn new(runtime: &'a VaultRuntime) -> Self {
+        Self { runtime }
+    }
+}
+
+impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
+    fn is_unlocked(&self) -> bool {
+        !self.runtime.is_locked()
+    }
+
+    fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+        crate::commands_ch02::assert_sensitive_action_allowed(self.runtime, "mcp_server_access")
+    }
+
+    fn list_entities_summary(&self, limit: u32) -> Result<Value, IpcError> {
+        let capped = limit.clamp(1, 200) as i64;
+        self.runtime.with_session(|session| {
+            let mut stmt = session
+                .db
+                .conn()
+                .prepare(
+                    "SELECT id, entity_type, display_name, tags_json, lifecycle_status, updated_at \
+                     FROM entities \
+                     WHERE archived_at IS NULL \
+                     ORDER BY updated_at DESC LIMIT ?1;",
+                )
+                .map_err(|e| IpcError::storage(format!("查询实体摘要失败: {e}")))?;
+            let rows = stmt
+                .query_map([capped], |row| {
+                    let tags_raw: String = row.get(3)?;
+                    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                    Ok(json!({
+                        "id": row.get::<_, String>(0)?,
+                        "entity_type": row.get::<_, String>(1)?,
+                        "display_name": row.get::<_, String>(2)?,
+                        "tags": tags,
+                        "lifecycle_status": row.get::<_, String>(4)?,
+                        "updated_at": row.get::<_, i64>(5)?,
+                    }))
+                })
+                .map_err(|e| IpcError::storage(format!("读取实体摘要行失败: {e}")))?;
+            let mut items = Vec::new();
+            for item in rows.flatten() {
+                items.push(item);
+            }
+            Ok(json!({ "items": items, "count": items.len() }))
+        })
+    }
+
+    fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, IpcError> {
+        let trimmed = entity_id.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_argument("entity_id 不能为空"));
+        }
+        self.runtime.with_session(|session| {
+            let detail = repo::get_entity(&session.db, trimmed)?;
+            let mut attr_val = serde_json::to_value(&detail.entity.attributes)
+                .map_err(|e| IpcError::storage(format!("序列化实体元数据失败: {e}")))?;
+            strip_sensitive_fields(&mut attr_val);
+            Ok(json!({
+                "id": detail.entity.id,
+                "entity_type": detail.entity.entity_type,
+                "display_name": detail.entity.display_name,
+                "region_code": detail.entity.region_code,
+                "status": detail.entity.status,
+                "tags": detail.entity.tags,
+                "group_ids": detail.entity.group_ids,
+                "updated_at": detail.entity.updated_at,
+                "attributes": attr_val,
+                "edge_count": detail.edges.len(),
+                "risk_max_weight": detail.risk.max_weight,
+            }))
+        })
+    }
+
+    fn check_risk_propagation(&self, entity_id: &str) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            let report = risk::compute_risk_propagation(&session.db, entity_id)?;
+            serde_json::to_value(&report)
+                .map_err(|e| IpcError::storage(format!("序列化风险传导报告失败: {e}")))
+        })
+    }
+
+    fn propose_change(&self, mut request: CreateStagingProposalRequest) -> Result<Value, IpcError> {
+        // 单队列互斥锁：确保外部 MCP 写提案严格串行落入 staging_proposals，绝不直写业务表。
+        let _queue_guard = PROPOSE_CHANGE_QUEUE_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        request.source = StagingSource::Mcp;
+        self.runtime.with_session(|session| {
+            let proposal = staging::create_staging_proposal(&session.db, &session.cold, &request)?;
+            Ok(json!({
+                "proposal_id": proposal.id,
+                "source": proposal.source,
+                "status": proposal.status,
+                "action": proposal.action,
+                "created_at": proposal.created_at,
+            }))
+        })
+    }
+
+    fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError> {
+        let trimmed = entity_id.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_argument("entity_id 不能为空"));
+        }
+        self.runtime.with_session(|session| {
+            let detail = repo::get_entity(&session.db, trimmed)?;
+            if detail.entity.entity_type == EntityType::Email {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "禁止对邮箱实体申请 MCP 盲句柄".to_string(),
+                    detail: Some("MCP_MAIL_ZERO_PERMISSION".to_string()),
+                });
+            }
+            Ok(detail.entity.display_name)
+        })
+    }
+
+    fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+        let now_ms = crate::mail::parser::now_millis();
+        self.runtime
+            .with_session(|session| Ok(airlock::collect_active_mail_otps(session, now_ms)))
+            .unwrap_or_default()
+    }
+}
+
+/// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
+pub fn contains_mail_zero_permission_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    MAIL_ZERO_PERMISSION_TOKENS
+        .iter()
+        .any(|tok| lower.contains(tok))
+}
+
+/// 递归检查工具名与参数对象，命中邮件零权限禁区直接返回 `Forbidden(MCP_MAIL_ZERO_PERMISSION)`。
+pub fn assert_no_mail_zero_permission(tool_name: &str, args: &Value) -> Result<(), IpcError> {
+    if contains_mail_zero_permission_token(tool_name) || json_contains_mail_forbidden(args) {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "外部 MCP 对 mail_messages、mail_channels 与动态 mail_otp 零权限隔离".to_string(),
+            detail: Some("MCP_MAIL_ZERO_PERMISSION".to_string()),
+        });
+    }
+    Ok(())
+}
+
+fn json_contains_mail_forbidden(node: &Value) -> bool {
+    match node {
+        Value::String(s) => contains_mail_zero_permission_token(s),
+        Value::Array(arr) => arr.iter().any(json_contains_mail_forbidden),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| contains_mail_zero_permission_token(k) || json_contains_mail_forbidden(v)),
+        _ => false,
+    }
+}
+
+fn strip_sensitive_fields(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            if map.contains_key("cold_blob_id") || map.contains_key("blob_id") {
+                *node = Value::String("[REDACTED:SECRET_REF]".to_string());
+                return;
+            }
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                let lower = k.to_ascii_lowercase();
+                if SENSITIVE_FIELD_SUBSTRINGS
+                    .iter()
+                    .any(|bad| lower.contains(bad))
+                {
+                    map.remove(&k);
+                } else if let Some(v) = map.get_mut(&k) {
+                    strip_sensitive_fields(v);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_sensitive_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_json_with_airlock(node: &mut Value, active_mail_otps: &[Zeroizing<String>]) {
+    match node {
+        Value::String(s) => {
+            let air = airlock::sanitize_outbound(s, active_mail_otps, &[] as &[&str]);
+            if air.redacted_count > 0 || air.blocked_otp {
+                *s = air.sanitized_text;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json_with_airlock(item, active_mail_otps);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                sanitize_json_with_airlock(v, active_mail_otps);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(id: Value, code: i32, ipc_err: &IpcError) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": ipc_err.message,
+            "data": {
+                "ipc_code": ipc_err.code,
+                "detail": ipc_err.detail,
+            }
+        }
+    })
+}
+
+fn map_ipc_error_to_rpc_code(err: &IpcError) -> i32 {
+    match err.code {
+        IpcErrorCode::InvalidArgument | IpcErrorCode::ValidationFailed => -32602,
+        IpcErrorCode::NotFound => -32601,
+        IpcErrorCode::Forbidden | IpcErrorCode::CryptoLocked => -32001,
+        _ => -32000,
+    }
+}
+
+fn mcp_tools_catalog() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "vault.list_entities_summary",
+                "description": "只读列出非敏实体摘要（零密料、排除 mail_messages）",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }
+                }
+            },
+            {
+                "name": "vault.get_entity_metadata",
+                "description": "只读获取单实体脱敏元数据（经 airlock 过滤动态 OTP 与静态密料）",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["entity_id"],
+                    "properties": { "entity_id": { "type": "string" } }
+                }
+            },
+            {
+                "name": "vault.check_risk_propagation",
+                "description": "只读分析单实体关联风险传导报告",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["entity_id"],
+                    "properties": { "entity_id": { "type": "string" } }
+                }
+            },
+            {
+                "name": "vault.propose_change",
+                "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["proposal"],
+                    "properties": { "proposal": { "type": "object" } }
+                }
+            },
+            {
+                "name": "vault.request_blind_handle",
+                "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["entity_id", "secret_kind", "env_var_name", "allowed_program"],
+                    "properties": {
+                        "entity_id": { "type": "string" },
+                        "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                        "env_var_name": { "type": "string" },
+                        "allowed_program": { "type": "string" },
+                        "action_summary": { "type": "string" }
+                    }
+                }
+            }
+        ]
+    })
+}
+
+/// 处理单条本地 JSON-RPC 2.0 + MCP 请求帧（硬上限 128 KiB）。
+pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    session_client: &mut Option<AuthenticatedMcpClient>,
+    line: &str,
+    now_ms: i64,
+) -> Value {
+    if line.len() > MAX_MCP_FRAME_BYTES {
+        return jsonrpc_err(
+            Value::Null,
+            -32600,
+            &IpcError::validation_failed("MCP 请求帧超过 128 KiB 上限"),
+        );
+    }
+    let req: Value = match serde_json::from_str::<Value>(line) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return jsonrpc_err(
+                Value::Null,
+                -32700,
+                &IpcError::invalid_argument("MCP 请求不是有效的 JSON-RPC 2.0 对象"),
+            );
+        }
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = req.get("method").and_then(|v| v.as_str()) else {
+        return jsonrpc_err(id, -32600, &IpcError::invalid_argument("缺少 method 字段"));
+    };
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // 默认关闭门禁：宿主未启用时一律拒连。
+    if !manager.is_enabled() {
+        return jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "外向 MCP Server 默认关闭，请先在桌面端显式启用".to_string(),
+                detail: Some("MCP_HOST_DISABLED".to_string()),
+            },
+        );
+    }
+    if !provider.is_unlocked() {
+        return jsonrpc_err(
+            id,
+            -32001,
+            &IpcError::crypto_locked("金库已锁定，拒绝 MCP 请求"),
+        );
+    }
+    if let Err(err) = provider.assert_not_full_masking() {
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+
+    match method {
+        "initialize" => {
+            let client_id = params
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let handshake_token = params
+                .get("handshake_token")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match manager.authenticate_client(client_id, handshake_token, now_ms) {
+                Ok(client_name) => {
+                    *session_client = Some(AuthenticatedMcpClient {
+                        client_id: client_id.trim().to_string(),
+                        client_name: client_name.clone(),
+                    });
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "serverInfo": {
+                                "name": "anchor-vault-mcp",
+                                "version": env!("CARGO_PKG_VERSION"),
+                            },
+                            "capabilities": {
+                                "tools": { "listChanged": false }
+                            },
+                            "authenticatedClient": {
+                                "client_id": client_id.trim(),
+                                "client_name": client_name,
+                            }
+                        }),
+                    )
+                }
+                Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            }
+        }
+        "tools/list" => {
+            if session_client.is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            jsonrpc_ok(id, mcp_tools_catalog())
+        }
+        "tools/call" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
+                return jsonrpc_err(
+                    id,
+                    -32602,
+                    &IpcError::invalid_argument("tools/call 缺少 name 字段"),
+                );
+            };
+            let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            if let Err(err) = assert_no_mail_zero_permission(tool_name, &tool_args) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    tool_name,
+                    "blocked",
+                    "MCP_MAIL_ZERO_PERMISSION",
+                );
+                return jsonrpc_err(id, -32001, &err);
+            }
+
+            let active_otps = provider.active_mail_otps();
+            let result = match tool_name {
+                "vault.list_entities_summary" => {
+                    let limit = tool_args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(50) as u32;
+                    provider.list_entities_summary(limit).map(|mut val| {
+                        sanitize_json_with_airlock(&mut val, &active_otps);
+                        val
+                    })
+                }
+                "vault.get_entity_metadata" => {
+                    let entity_id = tool_args
+                        .get("entity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    provider.get_entity_metadata(entity_id).map(|mut val| {
+                        sanitize_json_with_airlock(&mut val, &active_otps);
+                        val
+                    })
+                }
+                "vault.check_risk_propagation" => {
+                    let entity_id = tool_args
+                        .get("entity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    provider.check_risk_propagation(entity_id).map(|mut val| {
+                        sanitize_json_with_airlock(&mut val, &active_otps);
+                        val
+                    })
+                }
+                "vault.propose_change" => {
+                    let proposal_val = tool_args
+                        .get("proposal")
+                        .cloned()
+                        .unwrap_or(tool_args.clone());
+                    serde_json::from_value::<CreateStagingProposalRequest>(proposal_val)
+                        .map_err(|e| {
+                            IpcError::invalid_argument(format!("proposal 载荷解析失败: {e}"))
+                        })
+                        .and_then(|req| provider.propose_change(req))
+                }
+                "vault.request_blind_handle" => {
+                    let entity_id = tool_args
+                        .get("entity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let env_var_name = tool_args
+                        .get("env_var_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let allowed_program = tool_args
+                        .get("allowed_program")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let action_summary = tool_args
+                        .get("action_summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("请求 60s 一次性盲句柄注入");
+                    let secret_kind_val = tool_args
+                        .get("secret_kind")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    serde_json::from_value::<SecretKind>(secret_kind_val)
+                        .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
+                        .and_then(|kind| {
+                            blind_exec::validate_blind_secret_kind(&kind)?;
+                            let label = provider.resolve_entity_label_for_blind_handle(entity_id)?;
+                            let pending = manager.enqueue_pending_auth(
+                                &client.client_id,
+                                &client.client_name,
+                                entity_id,
+                                &label,
+                                kind,
+                                env_var_name,
+                                allowed_program,
+                                action_summary,
+                                now_ms,
+                            )?;
+                            provider.on_auth_requested(&pending);
+                            Ok(json!({
+                                "request_id": pending.request_id,
+                                "status": "pending_approval",
+                                "expires_at_ms": pending.expires_at_ms,
+                            }))
+                        })
+                }
+                _ => {
+                    return jsonrpc_err(
+                        id,
+                        -32601,
+                        &IpcError {
+                            code: IpcErrorCode::Forbidden,
+                            message: format!("未知或未授权的 MCP 工具: {tool_name}"),
+                            detail: Some("MCP_TOOL_NOT_ALLOWED".to_string()),
+                        },
+                    );
+                }
+            };
+
+            match result {
+                Ok(payload) => {
+                    manager.record_audit(now_ms, &client.client_id, tool_name, "ok", "工具调用完成");
+                    jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [{
+                                "type": "json",
+                                "json": payload,
+                            }],
+                            "isError": false,
+                        }),
+                    )
+                }
+                Err(err) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        tool_name,
+                        "error",
+                        err.detail.as_deref().unwrap_or(&err.message),
+                    );
+                    jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err)
+                }
+            }
+        }
+        _ => jsonrpc_err(
+            id,
+            -32601,
+            &IpcError::invalid_argument(format!("不支持的 MCP 方法: {method}")),
+        ),
+    }
+}
+
+/// 纯本地 `stdin`/`stdout` NDJSON（JSON-RPC 2.0）循环，单行硬上限 128 KiB，干净 EOF 返回 `Ok(count)`。
+pub fn run_mcp_stdio_loop<R: BufRead, W: Write, P: McpVaultProvider>(
+    reader: &mut R,
+    writer: &mut W,
+    manager: &McpHostManager,
+    provider: &P,
+) -> Result<usize, IpcError> {
+    let mut processed = 0usize;
+    let mut session_client: Option<AuthenticatedMcpClient> = None;
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        let bytes_read = read_bounded_line(reader, &mut buf, MAX_MCP_FRAME_BYTES + 1)
+            .map_err(|e| IpcError::storage(format!("读取 MCP stdio 帧失败: {e}")))?;
+        if bytes_read == 0 {
+            break;
+        }
+        let now_ms = crate::mail::parser::now_millis();
+        let response = if buf.len() > MAX_MCP_FRAME_BYTES {
+            jsonrpc_err(
+                Value::Null,
+                -32600,
+                &IpcError::validation_failed("MCP 请求帧超过 128 KiB 上限"),
+            )
+        } else {
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            handle_mcp_jsonrpc_line(manager, provider, &mut session_client, trimmed, now_ms)
+        };
+
+        let mut encoded = serde_json::to_string(&response)
+            .map_err(|e| IpcError::storage(format!("编码 MCP JSON-RPC 响应失败: {e}")))?;
+        encoded.push('\n');
+        writer
+            .write_all(encoded.as_bytes())
+            .map_err(|e| IpcError::storage(format!("写入 MCP stdio 响应失败: {e}")))?;
+        writer
+            .flush()
+            .map_err(|e| IpcError::storage(format!("刷新 MCP stdio 输出流失败: {e}")))?;
+        processed = processed.saturating_add(1);
+    }
+
+    Ok(processed)
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(max_bytes.saturating_sub(out.len()));
+            out.extend_from_slice(&available[..take]);
+            reader.consume(pos + 1);
+            total += pos + 1;
+            return Ok(total);
+        } else {
+            let len = available.len();
+            let take = len.min(max_bytes.saturating_sub(out.len()));
+            out.extend_from_slice(&available[..take]);
+            reader.consume(len);
+            total += len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::entities::{
+        Actor, EntityAttributes, PlatformAccountAttributes, PlatformAccountStatus, SecretRef,
+        ServiceType,
+    };
+    use crate::core::storage::keys::VaultKeys;
+    use crate::ipc::{
+        AllowedMetadataFieldPath, MetadataPatchValue, StagingAction, StagingEntityItem,
+        StagingFieldPatch, StagingFieldPatchOp, StagingPayload, UpsertEntityRequest,
+    };
+
+    struct MaskingResetGuard;
+    impl Drop for MaskingResetGuard {
+        fn drop(&mut self) {
+            let _ = crate::commands_ch02::set_masking_mode_inner(
+                crate::commands_ch02::V6MaskingMode::Balanced,
+            );
+        }
+    }
+
+    fn temp_vault_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_mcp_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn seed_platform_account(runtime: &VaultRuntime, display_name: &str, password_plain: &str) -> String {
+        runtime
+            .with_session(|session| {
+                let pwd_blob = session
+                    .cold
+                    .put(password_plain.as_bytes(), Some("text/plain"))
+                    .map_err(IpcError::storage)?;
+                let ent = repo::upsert_entity_with_pwd_hmac(
+                    &session.db,
+                    &session.cold,
+                    &UpsertEntityRequest {
+                        id: None,
+                        display_name: display_name.to_string(),
+                        region_code: None,
+                        group_ids: Vec::new(),
+                        status: None,
+                        tags: vec!["prod".to_string()],
+                        attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                            platform_name: "ExampleCloud".to_string(),
+                            service_type: ServiceType::SocialCustom,
+                            login_url: Some("https://login.example.com".to_string()),
+                            login_method: None,
+                            primary_email_id: None,
+                            handle: Some("ops@example.com".to_string()),
+                            password_ref: Some(SecretRef {
+                                kind: SecretKind::Password,
+                                cold_blob_id: pwd_blob.blob_id,
+                                hint: Some("prod".to_string()),
+                            }),
+                            password_hint: Some("prod".to_string()),
+                            totp_secret_ref: None,
+                            backup_codes_ref: None,
+                            security_questions: Vec::new(),
+                            registration_identity_id: None,
+                            registration_address_snapshot: None,
+                            registration_postal_code: None,
+                            registration_ip_snapshot_id: None,
+                            registered_at: None,
+                            container_id: None,
+                            status: Some(PlatformAccountStatus::Active),
+                            subscription: None,
+                            session_state_ref: None,
+                            cookie_ttl_summary: None,
+                            notes: Some("password is InlineLeakSecret#99 and otp 618294".to_string()),
+                        }),
+                        change_source: None,
+                        note: None,
+                    },
+                    &session.pwd_hmac,
+                )?;
+                Ok(ent.id)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn mcp_default_disabled_whitelist_locked_and_full_masking_gates() {
+        let dir = temp_vault_dir("gates");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let mgr = McpHostManager::new();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let now_ms = 1_762_000_000_000;
+
+        // 1) 默认关闭态拒绝 initialize
+        let mut session = None;
+        let disabled_resp = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client_id":"c1","handshake_token":"bad"}}"#,
+            now_ms,
+        );
+        assert_eq!(disabled_resp["error"]["data"]["detail"], "MCP_HOST_DISABLED");
+
+        // 2) 启用后未白名单客户端返 MCP_CLIENT_NOT_WHITELISTED
+        mgr.set_enabled(true, now_ms);
+        let unauth_resp = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"client_id":"rogue","handshake_token":"nope"}}"#,
+            now_ms,
+        );
+        assert_eq!(
+            unauth_resp["error"]["data"]["detail"],
+            "MCP_CLIENT_NOT_WHITELISTED"
+        );
+
+        // 3) V6MaskingMode::Full 下拦截并返 PRIVACY_MASK_BLOCKED
+        let (_, token) = mgr
+            .add_whitelisted_client("claude-code", "Claude Code Local", now_ms)
+            .unwrap();
+        {
+            let _reset = MaskingResetGuard;
+            crate::commands_ch02::set_masking_mode_inner(
+                crate::commands_ch02::V6MaskingMode::Full,
+            )
+            .unwrap();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "client_id": "claude-code", "handshake_token": token.as_str() }
+            })
+            .to_string();
+            let mask_resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &req, now_ms);
+            assert_eq!(mask_resp["error"]["data"]["ipc_code"], "validation_failed");
+            assert!(mask_resp["error"]["data"]["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("PRIVACY_MASK_BLOCKED"));
+        }
+
+        // 4) 锁态返 crypto_locked
+        runtime.lock();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "initialize",
+            "params": { "client_id": "claude-code", "handshake_token": token.as_str() }
+        })
+        .to_string();
+        let locked_resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &req, now_ms);
+        assert_eq!(locked_resp["error"]["data"]["ipc_code"], "crypto_locked");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_mail_zero_permission_and_propose_change_single_queue_and_stdio_loop() {
+        let dir = temp_vault_dir("mail_and_propose");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "ProdCloud", "VaultMasterSecret!2026");
+
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_000_000_000;
+        mgr.set_enabled(true, now_ms);
+        let (_, token) = mgr
+            .add_whitelisted_client("local-agent", "Local Agent", now_ms)
+            .unwrap();
+
+        struct OtpInjectingProvider<'a> {
+            inner: VaultRuntimeMcpProvider<'a>,
+        }
+        impl<'a> McpVaultProvider for OtpInjectingProvider<'a> {
+            fn is_unlocked(&self) -> bool {
+                self.inner.is_unlocked()
+            }
+            fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+                self.inner.assert_not_full_masking()
+            }
+            fn list_entities_summary(&self, limit: u32) -> Result<Value, IpcError> {
+                self.inner.list_entities_summary(limit)
+            }
+            fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, IpcError> {
+                self.inner.get_entity_metadata(entity_id)
+            }
+            fn check_risk_propagation(&self, entity_id: &str) -> Result<Value, IpcError> {
+                self.inner.check_risk_propagation(entity_id)
+            }
+            fn propose_change(&self, request: CreateStagingProposalRequest) -> Result<Value, IpcError> {
+                self.inner.propose_change(request)
+            }
+            fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError> {
+                self.inner.resolve_entity_label_for_blind_handle(entity_id)
+            }
+            fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+                vec![Zeroizing::new("618294".to_string())]
+            }
+        }
+
+        let provider = OtpInjectingProvider {
+            inner: VaultRuntimeMcpProvider::new(&runtime),
+        };
+
+        // 通过 run_mcp_stdio_loop 执行多帧往返（initialize + tools/list + mail 零权限拦截 + get_entity_metadata + propose_change）
+        let proposal = CreateStagingProposalRequest {
+            source: StagingSource::Ide, // 故意传 Ide，内核必须强制覆盖为 Mcp
+            actor: Actor::Agent,
+            action: StagingAction::Update,
+            target_entity_id: None,
+            expected_target_revision: None,
+            diff_summary: None,
+            payload: StagingPayload {
+                entity_items: vec![StagingEntityItem {
+                    item_id: "mcp_item_1".to_string(),
+                    action: StagingAction::Update,
+                    target_entity_id: Some(entity_id.clone()),
+                    expected_target_revision: Some("rev_1".to_string()),
+                    entity_type: EntityType::PlatformAccount,
+                    display_name: None,
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: None,
+                    field_patches: vec![StagingFieldPatch {
+                        field_path: AllowedMetadataFieldPath::AttributesNotes,
+                        op: StagingFieldPatchOp::Set,
+                        value: Some(MetadataPatchValue::Text(
+                            "Updated via staging queue only".to_string(),
+                        )),
+                    }],
+                    cold_blob_refs: Vec::new(),
+                }],
+                edge_items: Vec::new(),
+                note: Some("MCP 建议更新备注".to_string()),
+            },
+        };
+
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "local-agent", "handshake_token": token.as_str() }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "vault.get_entity_metadata", "arguments": { "table": "mail_messages", "entity_id": "m1" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "vault.get_entity_metadata", "arguments": { "entity_id": entity_id } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "vault.propose_change", "arguments": { "proposal": proposal } }
+            }),
+        ];
+        let mut input = String::new();
+        for f in &frames {
+            input.push_str(&f.to_string());
+            input.push('\n');
+        }
+        let mut cursor = std::io::Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        let count = run_mcp_stdio_loop(&mut cursor, &mut out, &mgr, &provider).unwrap();
+        assert_eq!(count, 5);
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+        // 帧 3：mail_messages 零权限硬拦截
+        assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
+        // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
+        let meta_str = lines[3]["result"].to_string();
+        assert!(!meta_str.contains("618294"));
+        assert!(!meta_str.contains("InlineLeakSecret#99"));
+        assert!(!meta_str.contains("VaultMasterSecret!2026"));
+        assert!(meta_str.contains("[REDACTED:MAIL_OTP]"));
+        // 帧 5：propose_change 强制 source = "mcp" 入队，且主表 entities 未被直改
+        assert_eq!(lines[4]["result"]["content"][0]["json"]["source"], "mcp");
+        assert_eq!(lines[4]["result"]["content"][0]["json"]["status"], "pending");
+
+        let detail = runtime
+            .with_session(|session| Ok(repo::get_entity(&session.db, &entity_id)?))
+            .unwrap();
+        assert_eq!(detail.entity.display_name, "ProdCloud");
+        let detail_json = serde_json::to_string(&detail.entity.attributes).unwrap();
+        assert!(!detail_json.contains("Updated via staging queue only"));
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_blind_handle_lifecycle_airlock_redaction_replay_expiry_lock_and_shell_block() {
+        let dir = temp_vault_dir("blind_exec");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let secret_plain = "SuperBlindSecret-Token-778899!";
+        let entity_id = seed_platform_account(&runtime, "ApiTarget", secret_plain);
+
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_000_000_000;
+        mgr.set_enabled(true, now_ms);
+        let (_, client_token) = mgr
+            .add_whitelisted_client("cli-agent", "CLI Agent", now_ms)
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+
+        // 1) Shell 解释器（cmd.exe / powershell / sh）必被硬拒
+        for shell in ["cmd.exe", "powershell.exe", "/bin/sh", "C:\\Windows\\System32\\cmd.exe"] {
+            let err = blind_exec::validate_allowed_program(shell).unwrap_err();
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+            assert_eq!(err.detail.as_deref(), Some("MCP_BLIND_EXEC_SHELL_FORBIDDEN"));
+        }
+
+        // 2) 未经人工批准的伪造句柄必被拒
+        let fake_handle = format!("avh_{}", "a".repeat(64));
+        let unapproved = mgr.consume_blind_handle(&fake_handle, "cli-agent", "node", now_ms);
+        assert_eq!(unapproved.unwrap_err().code, IpcErrorCode::Forbidden);
+
+        // 3) 经 MCP 协议申请盲句柄 -> 桌面端人工批准 -> 执行非 Shell 子进程故意打印环境变量 -> 回显被 airlock 抹除
+        let mut session = None;
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "client_id": "cli-agent", "handshake_token": client_token.as_str() }
+        })
+        .to_string();
+        let init_resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &init_req, now_ms);
+        assert!(init_resp.get("result").is_some());
+
+        let req_blind = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.request_blind_handle",
+                "arguments": {
+                    "entity_id": entity_id,
+                    "secret_kind": "password",
+                    "env_var_name": "AV_TEST_BLIND_SECRET",
+                    "allowed_program": "node",
+                    "action_summary": "测试盲句柄环境变量注入"
+                }
+            }
+        })
+        .to_string();
+        let pending_resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &req_blind, now_ms);
+        let request_id = pending_resp["result"]["content"][0]["json"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            pending_resp["result"]["content"][0]["json"]["status"],
+            "pending_approval"
+        );
+
+        let approved = mgr
+            .resolve_pending_auth(&request_id, true, Some(60), now_ms)
+            .unwrap();
+        assert!(approved.approved);
+        let receipt = approved.blind_handle.unwrap();
+        assert!(receipt.handle_token.starts_with("avh_"));
+
+        // 消费并执行 node 子进程故意回显环境变量
+        let record = mgr
+            .consume_blind_handle(&receipt.handle_token, "cli-agent", "node", now_ms + 1_000)
+            .unwrap();
+        let secret_val = runtime
+            .with_session(|session| {
+                blind_exec::resolve_entity_secret_for_blind_exec(
+                    &session.db,
+                    &session.cold,
+                    &record.entity_id,
+                    &record.secret_kind,
+                )
+            })
+            .unwrap();
+        let exec_res = blind_exec::execute_blind_command(
+            &record.allowed_program,
+            &[
+                "-e".to_string(),
+                "process.stdout.write('LEAK=' + process.env.AV_TEST_BLIND_SECRET)".to_string(),
+            ],
+            &record.env_var_name,
+            &secret_val,
+            &[],
+            10,
+            now_ms + 1_000,
+        )
+        .unwrap();
+        assert_eq!(exec_res.exit_code, 0);
+        assert!(!exec_res.stdout.contains(secret_plain));
+        assert!(
+            exec_res.stdout.contains("[REDACTED:SECRET]"),
+            "stdout 应把故意打印的密料抹除为 [REDACTED:SECRET]，实际: {}",
+            exec_res.stdout
+        );
+        assert!(exec_res.redacted_count >= 1);
+
+        // 4) 二次重放必拒
+        let replay_err = mgr
+            .consume_blind_handle(&receipt.handle_token, "cli-agent", "node", now_ms + 2_000)
+            .unwrap_err();
+        assert_eq!(replay_err.code, IpcErrorCode::Forbidden);
+
+        // 5) 超 60s 过期必拒
+        let pending2 = mgr
+            .enqueue_pending_auth(
+                "cli-agent",
+                "CLI Agent",
+                &entity_id,
+                "ApiTarget",
+                SecretKind::Password,
+                "AV_TEST_BLIND_SECRET",
+                "node",
+                "测试过期",
+                now_ms,
+            )
+            .unwrap();
+        let approved2 = mgr
+            .resolve_pending_auth(&pending2.request_id, true, Some(60), now_ms)
+            .unwrap();
+        let handle2 = approved2.blind_handle.unwrap().handle_token;
+        let expired_err = mgr
+            .consume_blind_handle(&handle2, "cli-agent", "node", now_ms + 61_000)
+            .unwrap_err();
+        assert_eq!(expired_err.code, IpcErrorCode::Forbidden);
+
+        // 6) VaultRuntime::lock() 联动全局停止后句柄即刻失效
+        let global_mgr = crate::core::mcp_server::global_mcp_host_manager();
+        global_mgr.set_enabled(true, now_ms);
+        let pending3 = global_mgr
+            .enqueue_pending_auth(
+                "cli-agent",
+                "CLI Agent",
+                &entity_id,
+                "ApiTarget",
+                SecretKind::Password,
+                "AV_TEST_BLIND_SECRET",
+                "node",
+                "测试锁屏销毁",
+                now_ms,
+            )
+            .unwrap();
+        let handle3 = global_mgr
+            .resolve_pending_auth(&pending3.request_id, true, Some(60), now_ms)
+            .unwrap()
+            .blind_handle
+            .unwrap()
+            .handle_token;
+        runtime.lock();
+        assert!(!global_mgr.is_enabled());
+        let after_lock_err = global_mgr
+            .consume_blind_handle(&handle3, "cli-agent", "node", now_ms + 1_000)
+            .unwrap_err();
+        assert_eq!(after_lock_err.code, IpcErrorCode::Forbidden);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

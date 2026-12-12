@@ -487,6 +487,12 @@ pub fn run() {
             commands_ch02::vault_ssh_agent_status,
             commands_ch02::vault_ssh_agent_set_enabled,
             commands_ch02::vault_export_diagnostic_bundle,
+            commands_ch02::vault_mcp_status,
+            commands_ch02::vault_mcp_set_enabled,
+            commands_ch02::vault_mcp_manage_whitelist,
+            commands_ch02::vault_mcp_list_pending_auth,
+            commands_ch02::vault_mcp_resolve_auth,
+            commands_ch02::vault_mcp_exec_blind_handle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");
@@ -495,13 +501,7 @@ pub fn run() {
 /// 伴生浏览器扩展 Native Messaging 宿主模式入口（`--native-messaging-host`）。
 /// 严格零网络监听，经由 `stdin`/`stdout` 处理 `u32 LE` JSON 帧；默认以锁态启动。
 pub fn run_native_messaging_host(vault_dir: Option<std::path::PathBuf>) -> i32 {
-    let resolved_dir = vault_dir.unwrap_or_else(|| {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("AnchorVault")
-    });
+    let resolved_dir = resolve_cli_vault_dir(vault_dir);
     let runtime = VaultRuntime::new_locked(&resolved_dir, false);
     let provider = crate::core::native_messaging::VaultRuntimeNativeProvider::new(&runtime);
     let stdin = std::io::stdin();
@@ -512,4 +512,36 @@ pub fn run_native_messaging_host(vault_dir: Option<std::path::PathBuf>) -> i32 {
         Ok(_) => 0,
         Err(_) => 1,
     }
+}
+
+/// 外向 MCP Server 本地 stdio 宿主模式入口（`--mcp-server`）。
+/// 严格零 TCP/UDP/HTTP/SSE 端口监听，经由 `stdin`/`stdout` 处理 JSON-RPC 2.0 帧；默认关闭且锁态启动。
+pub fn run_mcp_stdio_server(vault_dir: Option<std::path::PathBuf>) -> i32 {
+    let resolved_dir = resolve_cli_vault_dir(vault_dir);
+    let runtime = VaultRuntime::new_locked(&resolved_dir, false);
+    let provider = crate::core::mcp_server::protocol::VaultRuntimeMcpProvider::new(&runtime);
+    let manager = crate::core::mcp_server::global_mcp_host_manager();
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    match crate::core::mcp_server::protocol::run_mcp_stdio_loop(
+        &mut reader,
+        &mut writer,
+        manager,
+        &provider,
+    ) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
+fn resolve_cli_vault_dir(vault_dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    vault_dir.unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AnchorVault")
+    })
 }
