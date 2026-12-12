@@ -7,6 +7,7 @@
 pub mod delta;
 pub mod engine;
 pub mod identity;
+pub mod lan_pair;
 pub mod webdav;
 #[cfg(test)]
 mod tests;

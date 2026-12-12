@@ -96,9 +96,11 @@
       return;
     }
     try {
+      const prefTtl = vaultStore.securityPrefs?.clipboard_ttl_secs;
+      const ttlSecs = prefTtl && prefTtl > 0 ? prefTtl : (appState.copyPulseTtlSecs > 0 ? appState.copyPulseTtlSecs : 30);
       await navigator.clipboard.writeText(value);
-      claimClipboardLease(leaseId, 20_000);
-      showToast(zh ? `已复制 ${label}（20s 单租约）` : `Copied ${label} (20s lease)`);
+      claimClipboardLease(leaseId, ttlSecs * 1000);
+      showToast(zh ? `已复制 ${label}（${ttlSecs}s 单租约）` : `Copied ${label} (${ttlSecs}s lease)`);
     } catch {
       showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
     }

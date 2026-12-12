@@ -1,0 +1,900 @@
+<!-- Anchor Vault Wave R3-3 · 跨端同步通道、局域网扫码配对与移动端 AutoFill 索引独立抽屉
+     - 独立解耦于 SettingsPanel 与 vaultStore；
+     - 严守零外网请求、零浏览器持久化写入、零装饰动效与零 Emoji 红线；
+     - 接入 Esc 退栈、未保存脏态守卫与锁屏/防窥态瞬态擦除。
+-->
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import {
+    appState,
+    closeSyncChannelDrawer,
+    showToast,
+  } from "../../stores/appState.svelte";
+  import {
+    focusSyncConflict,
+    registerEscHandler,
+  } from "../../stores/navigationStore.svelte";
+  import {
+    getSyncConfig,
+    hasTauriRuntime,
+    listSyncPeers,
+    vaultStore,
+  } from "../../stores/vaultStore.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
+  import {
+    confirmLanPair,
+    createLanPairSession,
+    exportAutofillIndex,
+    extractSyncIpcError,
+    isPrivacyMaskBlockedError,
+    updateSyncChannelConfig,
+  } from "../../ipc/syncBridge";
+  import type {
+    ExportAutofillIndexResponse,
+    LanPairSessionDto,
+  } from "../../types";
+  import VaultIcon from "../VaultIcon.svelte";
+
+  const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.maskingMode === "full");
+  const conflictIds = $derived(vaultStore.syncConflictEntityIds);
+
+  // ---- 1. 受控 WebDAV 加密通道状态 ----
+  let webdavEnabled = $state(false);
+  let webdavEndpoint = $state("");
+  let webdavUsername = $state("");
+  let webdavPassword = $state("");
+  let webdavTlsPin = $state("");
+  let webdavHasPassword = $state(false);
+  let webdavSaving = $state(false);
+  let webdavError = $state<string | null>(null);
+  let baselineSnapshot = $state("");
+
+  // ---- 2. 局域网扫码配对状态 ----
+  let pairSession = $state<LanPairSessionDto | null>(null);
+  let pairNowMs = $state(Date.now());
+  let pairBusy = $state(false);
+  let pairError = $state<string | null>(null);
+  let peerDeviceId = $state("");
+  let peerDeviceName = $state("");
+  let peerPublicKey = $state("");
+  let peerFingerprint = $state("");
+  let confirmBusy = $state(false);
+  let pairTimer: ReturnType<typeof setInterval> | null = null;
+
+  // ---- 3. 移动端 autofill_index.enc 导出状态 ----
+  let autofillOutputPath = $state("");
+  let autofillBusy = $state(false);
+  let autofillError = $state<string | null>(null);
+  let autofillReceipt = $state<ExportAutofillIndexResponse | null>(null);
+
+  function computeDraftKey(): string {
+    return JSON.stringify({
+      e: webdavEnabled,
+      ep: webdavEndpoint.trim(),
+      u: webdavUsername.trim(),
+      p: webdavPassword.length > 0,
+      pin: webdavTlsPin.trim().toLowerCase(),
+    });
+  }
+
+  const isWebdavDirty = $derived(
+    appState.syncChannelDrawerOpen &&
+      baselineSnapshot !== "" &&
+      computeDraftKey() !== baselineSnapshot,
+  );
+
+  const pairRemainingSecs = $derived.by(() => {
+    if (!pairSession) return 0;
+    const diff = Math.ceil((pairSession.expires_at_ms - pairNowMs) / 1000);
+    return diff > 0 ? diff : 0;
+  });
+
+  const autofillBudgetPct = $derived.by(() => {
+    if (!autofillReceipt || autofillReceipt.max_bytes <= 0) return 0;
+    return Math.min(
+      100,
+      Math.max(1, Math.round((autofillReceipt.size_bytes / autofillReceipt.max_bytes) * 1000) / 10),
+    );
+  });
+
+  function syncFormFromStore(): void {
+    const cfg = vaultStore.syncConfig;
+    webdavEnabled = cfg?.webdav_enabled === true;
+    webdavEndpoint = cfg?.webdav_endpoint ?? "";
+    webdavUsername = cfg?.webdav_username ?? "";
+    webdavTlsPin = cfg?.webdav_tls_pinned_sha256 ?? "";
+    webdavHasPassword = cfg?.webdav_has_password === true;
+    webdavPassword = "";
+    webdavError = null;
+    baselineSnapshot = computeDraftKey();
+  }
+
+  function wipeTransientSensitiveState(): void {
+    webdavPassword = "";
+    webdavError = null;
+    pairSession = null;
+    pairError = null;
+    peerDeviceId = "";
+    peerDeviceName = "";
+    peerPublicKey = "";
+    peerFingerprint = "";
+    autofillError = null;
+    if (pairTimer) {
+      clearInterval(pairTimer);
+      pairTimer = null;
+    }
+  }
+
+  /** 纯离线确定性 21x21 视觉矩阵（含三定位角，用于配对 URI 本地可视指纹与扫码占位，零外网依赖）。 */
+  function buildOfflineMatrixCells(payload: string): { x: number; y: number }[] {
+    const size = 21;
+    const cells: { x: number; y: number }[] = [];
+    const inFinder = (x: number, y: number, ox: number, oy: number) => {
+      const dx = x - ox;
+      const dy = y - oy;
+      if (dx < 0 || dy < 0 || dx >= 7 || dy >= 7) return null;
+      if (dx === 0 || dx === 6 || dy === 0 || dy === 6) return true;
+      if (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4) return true;
+      return false;
+    };
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < payload.length; i += 1) {
+      h ^= payload.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const f1 = inFinder(x, y, 0, 0);
+        const f2 = inFinder(x, y, size - 7, 0);
+        const f3 = inFinder(x, y, 0, size - 7);
+        const finder = f1 ?? f2 ?? f3;
+        if (finder !== null) {
+          if (finder) cells.push({ x, y });
+          continue;
+        }
+        const idx = y * size + x;
+        const ch = payload.charCodeAt(idx % Math.max(1, payload.length)) || 0x5a;
+        const bit = ((h ^ Math.imul(idx + 17, 2654435761) ^ (ch * 31)) >>> ((idx % 16))) & 1;
+        if (bit === 1) cells.push({ x, y });
+      }
+    }
+    return cells;
+  }
+
+  const qrCells = $derived(pairSession ? buildOfflineMatrixCells(pairSession.pairing_uri) : []);
+
+  $effect(() => {
+    if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
+      syncFormFromStore();
+    } else {
+      wipeTransientSensitiveState();
+    }
+  });
+
+  $effect(() => {
+    if (pairSession && appState.syncChannelDrawerOpen) {
+      if (!pairTimer) {
+        pairNowMs = Date.now();
+        pairTimer = setInterval(() => {
+          pairNowMs = Date.now();
+          if (pairSession && pairNowMs > pairSession.expires_at_ms) {
+            pairSession = null;
+            if (pairTimer) {
+              clearInterval(pairTimer);
+              pairTimer = null;
+            }
+          }
+        }, 1000);
+      }
+    } else if (pairTimer) {
+      clearInterval(pairTimer);
+      pairTimer = null;
+    }
+  });
+
+  async function saveWebdavConfig(): Promise<void> {
+    webdavError = null;
+    const ep = webdavEndpoint.trim();
+    if (webdavEnabled && !ep.toLowerCase().startsWith("https://")) {
+      webdavError = zh
+        ? "启用 WebDAV 必须使用 HTTPS 端点（严禁明文 HTTP）"
+        : "HTTPS endpoint is required when WebDAV is enabled";
+      return;
+    }
+    const pin = webdavTlsPin.trim().toLowerCase();
+    if (pin && !/^[0-9a-f]{64}$/.test(pin)) {
+      webdavError = zh
+        ? "TLS 证书指纹 Pin 必须为 64 位小写十六进制 SHA-256"
+        : "TLS SHA-256 pin must be 64 lowercase hex characters";
+      return;
+    }
+    webdavSaving = true;
+    try {
+      const updated = await updateSyncChannelConfig({
+        webdav_enabled: webdavEnabled,
+        webdav_endpoint: ep,
+        webdav_username: webdavUsername.trim(),
+        webdav_password: webdavPassword.length > 0 ? webdavPassword : undefined,
+        webdav_tls_pinned_sha256: pin,
+      });
+      if (hasTauriRuntime()) {
+        await getSyncConfig().catch(() => {});
+      }
+      webdavHasPassword = updated.webdav_has_password === true;
+      webdavPassword = "";
+      baselineSnapshot = computeDraftKey();
+      showToast(zh ? "WebDAV 加密通道配置已保存" : "WebDAV channel config saved");
+    } catch (err) {
+      webdavError = extractSyncIpcError(
+        err,
+        zh ? "保存 WebDAV 通道配置失败" : "Failed to save WebDAV config",
+      );
+    } finally {
+      webdavSaving = false;
+    }
+  }
+
+  async function clearWebdavPassword(): Promise<void> {
+    webdavError = null;
+    webdavSaving = true;
+    try {
+      await updateSyncChannelConfig({ clear_webdav_password: true });
+      if (hasTauriRuntime()) {
+        await getSyncConfig().catch(() => {});
+      }
+      webdavHasPassword = false;
+      webdavPassword = "";
+      baselineSnapshot = computeDraftKey();
+      showToast(zh ? "已清除已加密保存的 WebDAV 口令" : "Stored WebDAV password cleared");
+    } catch (err) {
+      webdavError = extractSyncIpcError(
+        err,
+        zh ? "清除 WebDAV 口令失败" : "Failed to clear WebDAV password",
+      );
+    } finally {
+      webdavSaving = false;
+    }
+  }
+
+  async function handleGeneratePairCode(): Promise<void> {
+    pairError = null;
+    if (fullMaskBlocked) {
+      pairError = zh
+        ? "当前处于全防窥遮蔽模式（PRIVACY_MASK_BLOCKED），请先切回标准掩码再生成配对码"
+        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
+    pairBusy = true;
+    try {
+      pairSession = await createLanPairSession(180);
+      pairNowMs = Date.now();
+    } catch (err) {
+      pairError = isPrivacyMaskBlockedError(err)
+        ? (zh ? "全防窥遮蔽模式已阻断配对码生成（PRIVACY_MASK_BLOCKED）" : "Blocked by full privacy mask")
+        : extractSyncIpcError(err, zh ? "生成配对码失败" : "Failed to generate pair session");
+    } finally {
+      pairBusy = false;
+    }
+  }
+
+  async function copyPairingUri(): Promise<void> {
+    if (!pairSession) return;
+    try {
+      await navigator.clipboard.writeText(pairSession.pairing_uri);
+      showToast(zh ? "已复制一次性配对 URI（不含主密钥）" : "Copied single-use pairing URI");
+    } catch {
+      showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
+    }
+  }
+
+  async function handleConfirmPair(): Promise<void> {
+    pairError = null;
+    if (!pairSession) {
+      pairError = zh ? "请先生成一次性配对码" : "Generate a pairing session first";
+      return;
+    }
+    if (!peerDeviceId.trim() || !peerDeviceName.trim() || !peerPublicKey.trim() || !peerFingerprint.trim()) {
+      pairError = zh ? "请完整填写对端设备 ID、名称、Ed25519 公钥与核对指纹" : "Complete all peer fields";
+      return;
+    }
+    confirmBusy = true;
+    try {
+      const peer = await confirmLanPair({
+        pair_token: pairSession.pair_token,
+        peer_device_id: peerDeviceId.trim(),
+        peer_device_name: peerDeviceName.trim(),
+        peer_public_key_b64: peerPublicKey.trim(),
+        verified_fingerprint: peerFingerprint.trim(),
+      });
+      pairSession = null;
+      peerDeviceId = "";
+      peerDeviceName = "";
+      peerPublicKey = "";
+      peerFingerprint = "";
+      if (hasTauriRuntime()) {
+        await listSyncPeers().catch(() => {});
+      }
+      showToast(
+        zh
+          ? `已核对指纹并信任设备：${peer.device_name}`
+          : `Verified and trusted peer: ${peer.device_name}`,
+      );
+    } catch (err) {
+      pairError = extractSyncIpcError(
+        err,
+        zh ? "对端指纹核对或配对确认失败" : "Peer pairing confirmation failed",
+      );
+    } finally {
+      confirmBusy = false;
+    }
+  }
+
+  async function handleExportAutofill(): Promise<void> {
+    autofillError = null;
+    if (fullMaskBlocked) {
+      autofillError = zh
+        ? "当前处于全防窥遮蔽模式（PRIVACY_MASK_BLOCKED），已阻断移动端索引导出"
+        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
+    autofillBusy = true;
+    try {
+      const req = autofillOutputPath.trim() ? { output_path: autofillOutputPath.trim() } : {};
+      autofillReceipt = await exportAutofillIndex(req);
+      showToast(
+        zh
+          ? `已导出移动端索引（${autofillReceipt.entry_count} 条）`
+          : `Exported mobile autofill index (${autofillReceipt.entry_count} entries)`,
+      );
+    } catch (err) {
+      autofillError = isPrivacyMaskBlockedError(err)
+        ? (zh ? "全防窥遮蔽模式已阻断索引导出（PRIVACY_MASK_BLOCKED）" : "Blocked by full privacy mask")
+        : extractSyncIpcError(err, zh ? "导出移动端索引失败" : "Failed to export autofill index");
+    } finally {
+      autofillBusy = false;
+    }
+  }
+
+  function jumpToConflictDiff(): void {
+    closeSyncChannelDrawer();
+    appState.settingsOpen = false;
+    appState.consoleTab = "mcp";
+    appState.consoleOpen = true;
+    if (conflictIds.length > 0) {
+      focusSyncConflict(conflictIds[0]);
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  onMount(() => {
+    const unregisterEsc = registerEscHandler("sync-channel-drawer", () => {
+      if (!appState.syncChannelDrawerOpen) return false;
+      closeSyncChannelDrawer();
+      return true;
+    });
+    const unregisterDirty = registerDirtyGuard(
+      "sync-channel-drawer",
+      zh ? "跨端同步通道配置" : "Sync Channel Settings",
+      () => isWebdavDirty,
+    );
+    return () => {
+      unregisterEsc();
+      unregisterDirty();
+    };
+  });
+
+  onDestroy(() => {
+    wipeTransientSensitiveState();
+  });
+</script>
+
+{#if appState.syncChannelDrawerOpen && !appState.locked}
+  <div
+    class="sc-backdrop"
+    role="presentation"
+    onclick={(e) => { if (e.target === e.currentTarget) closeSyncChannelDrawer(); }}
+  >
+    <div
+      class="sc-drawer"
+      data-sync-channel-drawer="true"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      aria-label={zh ? "跨端同步通道、扫码配对与移动端索引" : "Sync Channels, LAN Pairing and Mobile Index"}
+    >
+      <header class="sc-head">
+        <div class="sc-head-l">
+          <VaultIcon name="shield" size={16} />
+          <div>
+            <h3>{zh ? "跨端同步通道与移动端索引" : "Sync Channels & Mobile Index"}</h3>
+            <div class="sc-sub f-mono">
+              {zh ? "WebDAV 密文通道 · 一次性扫码配对 · 零 Argon2id 移动索引" : "Encrypted WebDAV · Single-Use LAN Pair · Mobile Index"}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="sc-close"
+          onclick={closeSyncChannelDrawer}
+          aria-label={zh ? "关闭跨端同步抽屉" : "Close sync channel drawer"}
+        >
+          <VaultIcon name="close" size={14} />
+        </button>
+      </header>
+
+      <div class="sc-body">
+        {#if conflictIds.length > 0}
+          <div class="sc-conflict-banner" role="alert">
+            <span class="f-mono">
+              {zh
+                ? `检测到 ${conflictIds.length} 项待裁决的多端同步冲突`
+                : `${conflictIds.length} pending sync conflict(s) require resolution`}
+            </span>
+            <button type="button" class="btn btn-xs btn-gold" onclick={jumpToConflictDiff}>
+              {zh ? "前往逐字段 Diff 裁决" : "Open Field Diff"}
+            </button>
+          </div>
+        {/if}
+
+        <!-- 区块一：受控 WebDAV 加密通道 -->
+        <section class="sc-card">
+          <div class="sc-card-head">
+            <span class="sc-card-title">{zh ? "1. 受控 WebDAV 加密通道" : "1. Controlled WebDAV Channel"}</span>
+            <button
+              type="button"
+              class="sc-toggle f-mono"
+              class:on={webdavEnabled}
+              aria-pressed={webdavEnabled}
+              onclick={() => { webdavEnabled = !webdavEnabled; }}
+            >
+              {webdavEnabled ? "ON" : "OFF"}
+            </button>
+          </div>
+          <p class="sc-note">
+            {zh
+              ? "默认关闭。开启后仅通过 HTTPS 传输加密的 .avdelta / .avblob 分片，绝不上传明文数据库或主密钥。"
+              : "Disabled by default. Transmits only encrypted .avdelta / .avblob chunks over HTTPS."}
+          </p>
+          {#if webdavError}
+            <div class="sc-err f-mono" role="alert">{webdavError}</div>
+          {/if}
+          <label class="sc-field">
+            <span>{zh ? "HTTPS 端点 URL" : "HTTPS Endpoint"}</span>
+            <input
+              class="sc-input f-mono"
+              type="url"
+              bind:value={webdavEndpoint}
+              placeholder="https://webdav.local/anchor-vault"
+              autocomplete="off"
+              spellcheck={false}
+            />
+          </label>
+          <div class="sc-grid-2">
+            <label class="sc-field">
+              <span>{zh ? "用户名" : "Username"}</span>
+              <input
+                class="sc-input f-mono"
+                type="text"
+                bind:value={webdavUsername}
+                placeholder="anchor-sync"
+                autocomplete="off"
+                spellcheck={false}
+              />
+            </label>
+            <label class="sc-field">
+              <span>
+                {zh ? "访问口令（仅写入）" : "Password (write-only)"}
+                {#if webdavHasPassword}
+                  <em class="sc-badge f-mono">{zh ? "已加密保存" : "Encrypted"}</em>
+                {/if}
+              </span>
+              <input
+                class="sc-input f-mono"
+                type="password"
+                bind:value={webdavPassword}
+                placeholder={webdavHasPassword
+                  ? (zh ? "留空保持原口令不变" : "Leave blank to keep stored")
+                  : (zh ? "输入 WebDAV 应用专用密码" : "App-specific password")}
+                autocomplete="new-password"
+              />
+            </label>
+          </div>
+          <label class="sc-field">
+            <span>{zh ? "可选 TLS 证书 SHA-256 指纹 Pin（64 位小写 hex）" : "Optional TLS SHA-256 Pin (64 hex)"}</span>
+            <input
+              class="sc-input f-mono"
+              type="text"
+              bind:value={webdavTlsPin}
+              placeholder={zh ? "留空则使用系统根证书校验" : "Leave empty for system CA"}
+              autocomplete="off"
+              spellcheck={false}
+            />
+          </label>
+          <div class="sc-actions">
+            <button type="button" class="btn btn-xs btn-gold" disabled={webdavSaving} onclick={() => void saveWebdavConfig()}>
+              {webdavSaving ? (zh ? "保存中" : "Saving") : (zh ? "保存通道配置" : "Save Channel")}
+            </button>
+            {#if webdavHasPassword}
+              <button type="button" class="btn btn-xs" disabled={webdavSaving} onclick={() => void clearWebdavPassword()}>
+                {zh ? "清除口令" : "Clear Password"}
+              </button>
+            {/if}
+          </div>
+        </section>
+
+        <!-- 区块二：局域网扫码配对 -->
+        <section class="sc-card">
+          <div class="sc-card-head">
+            <span class="sc-card-title">{zh ? "2. 局域网设备配对" : "2. LAN Device Pairing"}</span>
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={pairBusy}
+              onclick={() => void handleGeneratePairCode()}
+            >
+              {pairBusy ? (zh ? "生成中" : "Generating") : (zh ? "生成一次性配对码" : "Generate Pair Code")}
+            </button>
+          </div>
+          <p class="sc-note">
+            {zh
+              ? "纯离线短期令牌（180s 过期、单次消费防重放），不含任何主口令或主密钥；需双方人工核对 Ed25519 公钥指纹。"
+              : "Offline single-use token (180s TTL, zero master keys). Verify Ed25519 fingerprints manually."}
+          </p>
+          {#if pairError}
+            <div class="sc-err f-mono" role="alert">{pairError}</div>
+          {/if}
+          {#if pairSession}
+            <div class="sc-pair-box">
+              <svg
+                class="sc-qr"
+                viewBox="0 0 21 21"
+                width="108"
+                height="108"
+                role="img"
+                aria-label={zh ? "离线一次性配对视觉矩阵" : "Offline pairing visual matrix"}
+              >
+                <rect x="0" y="0" width="21" height="21" fill="var(--bg-canvas, #ffffff)" />
+                {#each qrCells as cell (`${cell.x}-${cell.y}`)}
+                  <rect x={cell.x} y={cell.y} width="1" height="1" fill="var(--text-1, #111827)" />
+                {/each}
+              </svg>
+              <div class="sc-pair-meta">
+                <div class="sc-fp-row f-mono">
+                  <span>{zh ? "本机指纹" : "Local FP"}</span>
+                  <strong>{pairSession.public_key_fingerprint}</strong>
+                </div>
+                <div class="sc-ttl f-mono">
+                  {zh ? `剩余有效期 ${pairRemainingSecs}s · 单次消费` : `Expires in ${pairRemainingSecs}s · Single-use`}
+                </div>
+                <input class="sc-input f-mono" type="text" readonly value={pairSession.pairing_uri} aria-label="Pairing URI" />
+                <button type="button" class="btn btn-xs" onclick={() => void copyPairingUri()}>
+                  {zh ? "复制配对 URI" : "Copy Pairing URI"}
+                </button>
+              </div>
+            </div>
+
+            <div class="sc-sub-head f-mono">{zh ? "核对对端指纹并完成信任绑定" : "Verify Peer Fingerprint & Trust"}</div>
+            <div class="sc-grid-2">
+              <label class="sc-field">
+                <span>{zh ? "对端 Device ID" : "Peer Device ID"}</span>
+                <input class="sc-input f-mono" type="text" bind:value={peerDeviceId} placeholder="mobile-device-01" autocomplete="off" spellcheck={false} />
+              </label>
+              <label class="sc-field">
+                <span>{zh ? "对端设备名称" : "Peer Device Name"}</span>
+                <input class="sc-input f-mono" type="text" bind:value={peerDeviceName} placeholder="Pixel / iPhone" autocomplete="off" spellcheck={false} />
+              </label>
+            </div>
+            <label class="sc-field">
+              <span>{zh ? "对端 Ed25519 公钥（Base64）" : "Peer Ed25519 Public Key (Base64)"}</span>
+              <input class="sc-input f-mono" type="text" bind:value={peerPublicKey} autocomplete="off" spellcheck={false} />
+            </label>
+            <label class="sc-field">
+              <span>{zh ? "人工核对的对端指纹（如 A1B2-C3D4-E5F6-7890）" : "Verified Peer Fingerprint"}</span>
+              <input class="sc-input f-mono" type="text" bind:value={peerFingerprint} placeholder="A1B2-C3D4-E5F6-7890" autocomplete="off" spellcheck={false} />
+            </label>
+            <div class="sc-actions">
+              <button type="button" class="btn btn-xs btn-gold" disabled={confirmBusy} onclick={() => void handleConfirmPair()}>
+                {confirmBusy ? (zh ? "核对中" : "Verifying") : (zh ? "核对指纹并信任设备" : "Verify & Trust Peer")}
+              </button>
+            </div>
+          {/if}
+        </section>
+
+        <!-- 区块三：移动端 autofill_index.enc 导出 -->
+        <section class="sc-card">
+          <div class="sc-card-head">
+            <span class="sc-card-title">{zh ? "3. 移动端 AutoFill 加密索引" : "3. Mobile AutoFill Index"}</span>
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={autofillBusy}
+              onclick={() => void handleExportAutofill()}
+            >
+              {autofillBusy ? (zh ? "导出中" : "Exporting") : (zh ? "导出 autofill_index.enc" : "Export autofill_index.enc")}
+            </button>
+          </div>
+          <p class="sc-note">
+            {zh
+              ? "采用独立 HKDF_DOMAIN_AUTOFILL 密钥加密，严格小于 10 MiB，仅含活跃账号密码与可选 TOTP，排除恢复码/CVV/邮件正文。"
+              : "Encrypted with HKDF_DOMAIN_AUTOFILL, strictly under 10 MiB, active logins & optional TOTP only."}
+          </p>
+          {#if fullMaskBlocked}
+            <div class="sc-warn f-mono" role="alert">
+              {zh
+                ? "当前处于全防窥遮蔽态，移动端索引导出已自动锁定（PRIVACY_MASK_BLOCKED）。"
+                : "Full privacy mask active: mobile index export is blocked."}
+            </div>
+          {/if}
+          {#if autofillError}
+            <div class="sc-err f-mono" role="alert">{autofillError}</div>
+          {/if}
+          <label class="sc-field">
+            <span>{zh ? "自定义输出路径（留空默认写入数据目录 mobile/autofill_index.enc）" : "Custom Output Path (blank for default)"}</span>
+            <input
+              class="sc-input f-mono"
+              type="text"
+              bind:value={autofillOutputPath}
+              placeholder={zh ? "留空使用默认安全路径" : "Leave blank for default safe path"}
+              autocomplete="off"
+              spellcheck={false}
+            />
+          </label>
+          {#if autofillReceipt}
+            <div class="sc-receipt">
+              <div class="sc-receipt-row f-mono">
+                <VaultIcon name="check" size={13} />
+                <span>
+                  {zh
+                    ? `活跃凭据 ${autofillReceipt.entry_count} 条 · ${formatBytes(autofillReceipt.size_bytes)} / ${formatBytes(autofillReceipt.max_bytes)}`
+                    : `${autofillReceipt.entry_count} active entries · ${formatBytes(autofillReceipt.size_bytes)} / ${formatBytes(autofillReceipt.max_bytes)}`}
+                </span>
+              </div>
+              <div class="sc-bar-track" aria-label="10 MiB budget">
+                <div class="sc-bar-fill" style={`width: ${autofillBudgetPct}%`}></div>
+              </div>
+              <div class="sc-path f-mono" title={autofillReceipt.output_path}>{autofillReceipt.output_path}</div>
+            </div>
+          {/if}
+        </section>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .sc-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 940;
+    background: rgba(8, 10, 15, 0.48);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .sc-drawer {
+    width: min(520px, 94vw);
+    height: 100%;
+    background: var(--bg-panel, #14171f);
+    border-left: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+    display: flex;
+    flex-direction: column;
+    color: var(--text-1, #eef1f7);
+  }
+  .sc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  }
+  .sc-head-l {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sc-head h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .sc-sub {
+    font-size: 11px;
+    color: var(--text-3, #8f98a8);
+    margin-top: 2px;
+  }
+  .sc-close {
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    background: transparent;
+    color: var(--text-2, #c5ccd8);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .sc-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .sc-conflict-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--warn, #d99b26);
+    background: rgba(217, 155, 38, 0.1);
+    font-size: 11px;
+  }
+  .sc-card {
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
+    background: var(--bg-card, rgba(255, 255, 255, 0.02));
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sc-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .sc-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-3, #8f98a8);
+  }
+  .sc-toggle {
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.16));
+    background: transparent;
+    color: var(--text-2, #c5ccd8);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .sc-toggle.on {
+    border-color: var(--accent, #d8a648);
+    background: rgba(216, 166, 72, 0.16);
+    color: var(--accent, #d8a648);
+  }
+  .sc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-2, #c5ccd8);
+  }
+  .sc-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    background: var(--bg-input, rgba(0, 0, 0, 0.2));
+    color: var(--text-1, #eef1f7);
+    font-size: 11.5px;
+  }
+  .sc-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .sc-badge {
+    font-style: normal;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    background: rgba(46, 184, 114, 0.16);
+    color: var(--ok, #38c172);
+  }
+  .sc-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .sc-err {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(220, 68, 68, 0.12);
+    border: 1px solid rgba(220, 68, 68, 0.35);
+    color: var(--danger, #f26d6d);
+    font-size: 11px;
+  }
+  .sc-warn {
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(217, 155, 38, 0.12);
+    border: 1px solid rgba(217, 155, 38, 0.35);
+    color: var(--warn, #e5b34b);
+    font-size: 11px;
+  }
+  .sc-pair-box {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  }
+  .sc-qr {
+    flex-shrink: 0;
+    border-radius: 4px;
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  }
+  .sc-pair-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sc-fp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+  }
+  .sc-ttl {
+    font-size: 10.5px;
+    color: var(--accent, #d8a648);
+  }
+  .sc-sub-head {
+    font-size: 11px;
+    color: var(--text-2, #c5ccd8);
+    margin-top: 4px;
+  }
+  .sc-receipt {
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sc-receipt-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--ok, #38c172);
+  }
+  .sc-bar-track {
+    height: 5px;
+    border-radius: 999px;
+    background: var(--border, rgba(255, 255, 255, 0.1));
+    overflow: hidden;
+  }
+  .sc-bar-fill {
+    height: 100%;
+    background: var(--accent, #d8a648);
+  }
+  .sc-path {
+    font-size: 10.5px;
+    color: var(--text-3, #8f98a8);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>

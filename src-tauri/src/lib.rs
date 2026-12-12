@@ -481,6 +481,9 @@ pub fn run() {
             commands_ch02::vault_clear_clipboard_now,
             commands_ch02::vault_unlock_with_biometric,
             commands_ch02::vault_update_lifecycle_prefs,
+            commands_ch02::vault_sync_create_lan_pair_session,
+            commands_ch02::vault_sync_confirm_lan_pair,
+            commands_ch02::vault_export_autofill_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

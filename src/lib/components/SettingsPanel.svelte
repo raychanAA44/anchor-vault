@@ -3,8 +3,8 @@
 -->
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { appState, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
-import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
+  import { appState, openSyncChannelDrawer, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
+import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
     backfillPasswordHmac,
@@ -2163,6 +2163,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <button class="btn btn-xs" onclick={() => void refreshSync()} disabled={syncLoading}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
           <button class="btn btn-xs btn-gold" onclick={() => void doExportSyncDelta()} disabled={syncExportBusy}>{syncExportBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : t("sync_export")}</button>
           <button class="btn btn-xs btn-gold" onclick={() => void doScanApplySync()} disabled={syncScanBusy}>{syncScanBusy ? (appState.lang === "zh" ? "合并中" : "Merging") : t("sync_scan")}</button>
+          <button class="btn btn-xs" onclick={() => openSyncChannelDrawer()}>{appState.lang === "zh" ? "通道 / 扫码配对 / 移动索引" : "Channels / Pair / Mobile"}</button>
         </div>
         {#if syncExportResult}
           <div class="st-snap-meta f-mono">exported seq {syncExportResult.exported_seq} · {syncExportResult.op_count} ops · {syncExportResult.blob_count} blobs</div>
@@ -2170,7 +2171,16 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {#if syncScanResult}
           <div class="st-snap-meta f-mono">applied {syncScanResult.applied_deltas} deltas · {syncScanResult.applied_ops} ops · conflicts {syncScanResult.conflicts_staged}</div>
           {#if syncScanResult.conflicts_staged > 0}
-            <div class="st-warn f-mono" role="alert"><span>{t("sync_conflicts_hint", { n: syncScanResult.conflicts_staged })}</span></div>
+            <div class="st-warn f-mono" role="alert">
+              <span>{t("sync_conflicts_hint", { n: syncScanResult.conflicts_staged })}</span>
+              <button class="btn btn-xs btn-gold" onclick={() => {
+                appState.settingsOpen = false;
+                appState.consoleTab = "mcp";
+                appState.consoleOpen = true;
+                const firstId = vaultStore.syncConflictEntityIds[0];
+                if (firstId) focusSyncConflict(firstId);
+              }}>{appState.lang === "zh" ? "前往逐字段 Diff 裁决" : "Open Field Diff"}</button>
+            </div>
           {/if}
         {/if}
       </section>

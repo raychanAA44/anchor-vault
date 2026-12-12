@@ -619,6 +619,7 @@ impl VaultRuntime {
             if let Ok(mut slots) = self.paste_slots.lock() {
                 slots.clear();
             }
+            crate::core::sync::lan_pair::global_registry().clear_all();
             if let Ok(mut challenge) = self.rotation_challenge.lock() {
                 *challenge = None;
             }
@@ -2227,6 +2228,21 @@ impl VaultRuntime {
             }
         };
         Ok((sync_key, vault_id))
+    }
+
+    /// 供 Wave R3 移动端 `< 10 MiB` AutoFill 加密索引派生 `HKDF_DOMAIN_AUTOFILL` 密钥与金库稳定 ID；
+    /// 必须仅在持有 `with_session` 时调用以保持 `state -> session_secrets` 锁序。
+    pub fn derive_autofill_context(
+        &self,
+        db: &SqlCipherDb,
+    ) -> Result<(Zeroizing<[u8; KEY_LEN]>, String), IpcError> {
+        let secrets = self.session_key_snapshot()?;
+        let autofill_key = secrets
+            .master_keys()
+            .derive_autofill_key(&secrets.hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("派生 AutoFill 索引密钥失败: {err}")))?;
+        let (_, vault_id) = self.derive_sync_context(db)?;
+        Ok((autofill_key, vault_id))
     }
 
     #[allow(dead_code)]

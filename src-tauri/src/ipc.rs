@@ -3959,3 +3959,50 @@ pub struct SyncConflictEntityIdsResponse {
     #[serde(default)]
     pub entity_ids: Vec<String>,
 }
+
+/// Wave R3-3 · 局域网离线扫码配对一次性会话 DTO（严禁携带主口令/MasterKey/db_key/cold_root_key/sync_key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanPairSessionDto {
+    pub pair_token: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub public_key_b64: String,
+    pub public_key_fingerprint: String,
+    pub pairing_uri: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub ttl_secs: u64,
+}
+
+/// Wave R3-3 · 局域网扫码配对人工核对指纹并建立信任请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmLanPairRequest {
+    pub pair_token: String,
+    pub peer_device_id: String,
+    pub peer_device_name: String,
+    pub peer_public_key_b64: String,
+    pub verified_fingerprint: String,
+}
+
+/// Wave R3-3 · 移动端 `< 10 MiB` 零 Argon2id AutoFill 加密增量索引导出请求。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAutofillIndexRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+}
+
+/// Wave R3-3 · 移动端 AutoFill 加密增量索引导出回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAutofillIndexResponse {
+    pub output_path: String,
+    pub vault_id: String,
+    pub generation: u64,
+    pub entry_count: u64,
+    pub size_bytes: u64,
+    pub max_bytes: u64,
+    pub exported_at_ms: i64,
+}

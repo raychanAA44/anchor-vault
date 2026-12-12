@@ -29,9 +29,10 @@
   import LockScreen      from "./lib/components/LockScreen.svelte";
   import QuickAddModal   from "./lib/components/QuickAddModal.svelte";
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
+  import SyncChannelDrawer from "./lib/components/settings/SyncChannelDrawer.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, closeSyncChannelDrawer, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
   import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
   import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import {
@@ -122,6 +123,7 @@
     appState.quickAddContext = { open: false };
     appState.securityAuditOpen = false;
     appState.sshWorkshopOpen = false;
+    appState.syncChannelDrawerOpen = false;
     appState.consoleOpen = false;
     appState.toastVisible = false;
     appState.privacyCurtainActive = false;
@@ -558,6 +560,7 @@
       return true;
     }
     if (appState.quickAddContext.open) { closeQuickAdd(); return true; }
+    if (appState.syncChannelDrawerOpen) { closeSyncChannelDrawer(); return true; }
     if (appState.sshWorkshopOpen) { closeSshWorkshop(); return true; }
     if (appState.securityAuditOpen) { closeSecurityAudit(); return true; }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
@@ -850,6 +853,7 @@
   <KeymapOverlay />
   <QuickAddModal />
   <SecurityAuditDrawer />
+  <SyncChannelDrawer />
   <ColdStart />
   <LockScreen />
 

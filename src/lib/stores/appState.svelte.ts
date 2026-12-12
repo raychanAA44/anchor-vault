@@ -67,6 +67,7 @@ const appState = $state({
   } as RegisterContextState,
   securityAuditOpen: false,
   sshWorkshopOpen: false,
+  syncChannelDrawerOpen: false,
   onboardingHintDismissed: true,
 
   // ---- R6.6 生命周期安全偏好与切后台防窥幕布 ----
@@ -215,6 +216,14 @@ function closeSshWorkshop() {
   appState.sshWorkshopOpen = false;
 }
 
+function openSyncChannelDrawer() {
+  appState.syncChannelDrawerOpen = true;
+}
+
+function closeSyncChannelDrawer() {
+  appState.syncChannelDrawerOpen = false;
+}
+
 /** 便捷函数：Toast 轻提示（1.9s 自动消失） */
 let _toastTimer: ReturnType<typeof setTimeout> | null = null;
 function showToast(text: string) {
@@ -255,6 +264,7 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
       appState.keymapOpen = false;
       appState.securityAuditOpen = false;
       appState.sshWorkshopOpen = false;
+      appState.syncChannelDrawerOpen = false;
       appState.quickAddContext = { open: false };
       appState.consoleOpen = false;
       appState.toastVisible = false;
@@ -281,6 +291,8 @@ export {
   closeSecurityAudit,
   openSshWorkshop,
   closeSshWorkshop,
+  openSyncChannelDrawer,
+  closeSyncChannelDrawer,
   showToast,
   showNotice,
   clearNotice,

@@ -2966,6 +2966,11 @@ export interface SyncConfigDto {
   exclude_mail_messages: boolean;
   last_export_seq: number;
   last_sync_at_ms?: number;
+  webdav_enabled?: boolean;
+  webdav_endpoint?: string;
+  webdav_username?: string;
+  webdav_has_password?: boolean;
+  webdav_tls_pinned_sha256?: string;
 }
 
 export interface UpdateSyncConfigRequest {
@@ -2974,6 +2979,46 @@ export interface UpdateSyncConfigRequest {
   clear_sync_folder?: boolean;
   device_name?: string;
   exclude_mail_messages?: boolean;
+  webdav_enabled?: boolean;
+  webdav_endpoint?: string;
+  webdav_username?: string;
+  webdav_password?: string;
+  clear_webdav_password?: boolean;
+  webdav_tls_pinned_sha256?: string;
+}
+
+export interface LanPairSessionDto {
+  pair_token: string;
+  device_id: string;
+  device_name: string;
+  public_key_b64: string;
+  public_key_fingerprint: string;
+  pairing_uri: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+  ttl_secs: number;
+}
+
+export interface ConfirmLanPairRequest {
+  pair_token: string;
+  peer_device_id: string;
+  peer_device_name: string;
+  peer_public_key_b64: string;
+  verified_fingerprint: string;
+}
+
+export interface ExportAutofillIndexRequest {
+  output_path?: string;
+}
+
+export interface ExportAutofillIndexResponse {
+  output_path: string;
+  vault_id: string;
+  generation: number;
+  entry_count: number;
+  size_bytes: number;
+  max_bytes: number;
+  exported_at_ms: number;
 }
 
 export interface SyncPeerDto {
