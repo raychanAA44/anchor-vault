@@ -3637,6 +3637,7 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
         clear_sync_folder: false,
         device_name: Some("Workstation-A".to_string()),
         exclude_mail_messages: Some(true),
+        ..Default::default()
     });
     assert_roundtrip(&ListSyncPeersResponse {
         peers: vec![SyncPeerDto {

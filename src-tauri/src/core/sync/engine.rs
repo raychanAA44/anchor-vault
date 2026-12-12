@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,12 +42,15 @@ use super::delta::{
 use super::identity::{
     self, DeviceIdentity, META_CONFIG_JSON, META_EXPORT_STATE_JSON, META_VERIFIED_HISTORY_JSON,
 };
+use super::webdav::{self, WebDavClient, WebDavCredentials};
 use super::{
-    collect_cold_blob_ids, delta_file_name, ensure_sync_subdir, is_lower_hex_64,
+    blob_file_name, collect_cold_blob_ids, delta_file_name, ensure_sync_subdir, is_lower_hex_64,
     mask_json_for_history, parse_delta_file_name, read_file_checked, resolve_sync_root,
     status_is_archived, unflatten_json_fields, validate_device_id, validate_entity_id,
     write_file_atomic_checked, MAX_DELTA_BYTES, MAX_PEER_BYTES,
 };
+
+const META_WEBDAV_PASSWORD_ENC: &str = "sync_webdav_password_enc";
 
 pub struct SyncEnvironment<'a> {
     pub db: &'a SqlCipherDb,
@@ -135,6 +140,69 @@ pub fn update_config(
         }
         config.enabled = enabled;
     }
+
+    if let Some(raw_ep) = request.webdav_endpoint {
+        let trimmed = raw_ep.trim();
+        if trimmed.is_empty() {
+            config.webdav_endpoint = None;
+            config.webdav_enabled = false;
+        } else {
+            webdav::parse_webdav_endpoint(trimmed)?;
+            config.webdav_endpoint = Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw_user) = request.webdav_username {
+        let trimmed = raw_user.trim();
+        if trimmed.is_empty() {
+            config.webdav_username = None;
+        } else if trimmed.chars().count() > 256
+            || trimmed.contains('\r')
+            || trimmed.contains('\n')
+            || trimmed.contains(':')
+        {
+            return Err(IpcError::invalid_argument("webdav_username 长度或字符非法"));
+        } else {
+            config.webdav_username = Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw_pin) = request.webdav_tls_pinned_sha256 {
+        let trimmed = raw_pin.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            config.webdav_tls_pinned_sha256 = None;
+        } else if !is_lower_hex_64(&trimmed) {
+            return Err(IpcError::invalid_argument(
+                "webdav_tls_pinned_sha256 必须为 64 位小写 hex",
+            ));
+        } else {
+            config.webdav_tls_pinned_sha256 = Some(trimmed);
+        }
+    }
+    if request.clear_webdav_password {
+        identity::delete_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?;
+        config.webdav_has_password = false;
+    } else if let Some(raw_password) = request.webdav_password {
+        let password = Zeroizing::new(raw_password);
+        if password.is_empty() {
+            identity::delete_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?;
+            config.webdav_has_password = false;
+        } else {
+            let sealed = seal_webdav_password(env.sync_key, env.vault_id, &password)?;
+            identity::upsert_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC, &sealed)?;
+            config.webdav_has_password = true;
+        }
+    }
+    if let Some(webdav_enabled) = request.webdav_enabled {
+        if webdav_enabled {
+            let Some(ep) = config.webdav_endpoint.as_deref() else {
+                return Err(IpcError::invalid_argument(
+                    "启用 WebDAV 同步前必须配置合法的 HTTPS 端点",
+                ));
+            };
+            webdav::parse_webdav_endpoint(ep)?;
+        }
+        config.webdav_enabled = webdav_enabled;
+    }
+
     if folder_changed {
         identity::delete_meta(env.db.conn(), META_EXPORT_STATE_JSON)?;
         config.last_export_seq = 0;
@@ -208,6 +276,11 @@ fn default_config(identity: &DeviceIdentity) -> SyncConfigDto {
         exclude_mail_messages: true,
         last_export_seq: 0,
         last_sync_at_ms: None,
+        webdav_enabled: false,
+        webdav_endpoint: None,
+        webdav_username: None,
+        webdav_has_password: false,
+        webdav_tls_pinned_sha256: None,
     }
 }
 
@@ -231,10 +304,147 @@ fn load_config(env: &SyncEnvironment<'_>) -> Result<SyncConfigDto, IpcError> {
         config.device_name = "Anchor Vault Device".to_string();
         dirty = true;
     }
+    let has_enc_password = identity::read_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?
+        .is_some_and(|v| !v.trim().is_empty());
+    if config.webdav_has_password != has_enc_password {
+        config.webdav_has_password = has_enc_password;
+        dirty = true;
+    }
     if dirty {
         persist_config(env.db.conn(), &config)?;
     }
     Ok(config)
+}
+
+fn seal_webdav_password(
+    sync_key: &[u8; KEY_LEN],
+    vault_id: &str,
+    plaintext: &str,
+) -> Result<String, IpcError> {
+    let nonce = crypto::random_bytes::<24>()
+        .map_err(|err| IpcError::storage(format!("生成 WebDAV 凭据随机数失败: {err}")))?;
+    let cipher = XChaCha20Poly1305::new_from_slice(sync_key)
+        .map_err(|_| IpcError::storage("初始化 WebDAV 凭据加密器失败"))?;
+    let aad = format!("anchor-vault:webdav-cred:v1:{vault_id}");
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| IpcError::storage("加密 WebDAV 凭据失败"))?;
+    let mut combined = Vec::with_capacity(24 + ciphertext.len());
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ciphertext);
+    Ok(crate::core::storage::envelope::base64_encode(&combined))
+}
+
+fn open_webdav_password(
+    sync_key: &[u8; KEY_LEN],
+    vault_id: &str,
+    encoded: &str,
+) -> Result<Zeroizing<String>, IpcError> {
+    let raw = crate::core::storage::envelope::base64_decode(encoded)
+        .map_err(|err| IpcError::storage(format!("解码 WebDAV 密文凭据失败: {err}")))?;
+    if raw.len() <= 24 + 16 {
+        return Err(IpcError::storage("WebDAV 密文凭据长度非法"));
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(sync_key)
+        .map_err(|_| IpcError::storage("初始化 WebDAV 凭据解密器失败"))?;
+    let aad = format!("anchor-vault:webdav-cred:v1:{vault_id}");
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&raw[..24]),
+                Payload {
+                    msg: &raw[24..],
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| IpcError::storage("解密 WebDAV 凭据失败（密钥或 vault_id 不匹配）"))?,
+    );
+    let text = String::from_utf8(plaintext.to_vec())
+        .map_err(|_| IpcError::storage("WebDAV 凭据非合法 UTF-8"))?;
+    Ok(Zeroizing::new(text))
+}
+
+fn build_webdav_client_if_enabled(
+    env: &SyncEnvironment<'_>,
+    config: &SyncConfigDto,
+) -> Result<Option<WebDavClient>, IpcError> {
+    if !config.webdav_enabled {
+        return Ok(None);
+    }
+    let Some(endpoint) = config.webdav_endpoint.as_deref() else {
+        return Err(IpcError::validation_failed(
+            "WebDAV 已启用但未配置端点 URL",
+        ));
+    };
+    let credentials = match (
+        config.webdav_username.as_deref(),
+        identity::read_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?,
+    ) {
+        (Some(username), Some(enc)) => {
+            let password = open_webdav_password(env.sync_key, env.vault_id, &enc)?;
+            Some(WebDavCredentials {
+                username: username.to_string(),
+                password: password.as_str().to_string(),
+            })
+        }
+        (Some(username), None) => Some(WebDavCredentials {
+            username: username.to_string(),
+            password: String::new(),
+        }),
+        _ => None,
+    };
+    let client = WebDavClient::new(
+        endpoint,
+        credentials,
+        config.webdav_tls_pinned_sha256.clone(),
+    )?;
+    Ok(Some(client))
+}
+
+fn pull_from_webdav(
+    client: &WebDavClient,
+    identity: &DeviceIdentity,
+    root: &Path,
+) -> Result<(), IpcError> {
+    client.ensure_collections()?;
+    let peers_dir = ensure_sync_subdir(root, "peers")?;
+    let blobs_dir = ensure_sync_subdir(root, "blobs")?;
+    let deltas_dir = ensure_sync_subdir(root, "deltas")?;
+
+    let self_peer_file = format!("{}.peer.json", identity.device_id);
+    for file_name in client.list_collection("peers")? {
+        if file_name == self_peer_file {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("peers/{file_name}"))? {
+            write_file_atomic_checked(&peers_dir.join(&file_name), &bytes)?;
+        }
+    }
+    for file_name in client.list_collection("blobs")? {
+        let local_path = blobs_dir.join(&file_name);
+        if local_path.exists() {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("blobs/{file_name}"))? {
+            write_file_atomic_checked(&local_path, &bytes)?;
+        }
+    }
+    for file_name in client.list_collection("deltas")? {
+        let local_path = deltas_dir.join(&file_name);
+        if local_path.exists() {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("deltas/{file_name}"))? {
+            write_file_atomic_checked(&local_path, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_config(conn: &Connection, config: &SyncConfigDto) -> Result<(), IpcError> {
@@ -455,6 +665,7 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
 
     let blob_ids = collect_export_blob_ids(&ops);
     let mut transfers = Vec::new();
+    let mut sealed_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     for blob_id in blob_ids {
         let plaintext = env
             .cold
@@ -462,6 +673,8 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
             .map_err(|err| IpcError::storage(format!("读取待同步冷块失败: {err}")))?;
         let (ciphertext_sha256, bytes) = delta::seal_blob(env.sync_key, &blob_id, &plaintext)?;
         delta::write_blob_ciphertext(&blobs_dir, &ciphertext_sha256, &bytes)?;
+        let blob_name = blob_file_name(&ciphertext_sha256)?;
+        sealed_blobs.push((blob_name, bytes));
         transfers.push(BlobTransfer {
             blob_id,
             ciphertext_sha256,
@@ -499,6 +712,19 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|err| IpcError::storage(format!("序列化 delta 失败: {err}")))?;
     write_file_atomic_checked(&deltas_dir.join(&file_name), &bytes)?;
+
+    // 若启用了 WebDAV 通道：严格按先 peer/blob 后 delta 的顺序推送密文分片，保证远端一致性。
+    if let Some(client) = build_webdav_client_if_enabled(env, &config)? {
+        client.ensure_collections()?;
+        let peer_file_name = format!("{}.peer.json", identity.device_id);
+        let peer_path = ensure_sync_subdir(&root, "peers")?.join(&peer_file_name);
+        let peer_bytes = read_file_checked(&peer_path, MAX_PEER_BYTES)?;
+        client.put_file(&format!("peers/{peer_file_name}"), &peer_bytes)?;
+        for (blob_name, blob_bytes) in &sealed_blobs {
+            client.put_file(&format!("blobs/{blob_name}"), blob_bytes)?;
+        }
+        client.put_file(&format!("deltas/{file_name}"), &bytes)?;
+    }
 
     state.vault_id = env.vault_id.to_string();
     state.device_id = identity.device_id.clone();
@@ -601,6 +827,10 @@ pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse
     ensure_sync_subdir(&root, "peers")?;
     ensure_sync_subdir(&root, "deltas")?;
     ensure_sync_subdir(&root, "blobs")?;
+
+    if let Some(client) = build_webdav_client_if_enabled(env, &config)? {
+        pull_from_webdav(&client, &identity, &root)?;
+    }
 
     scan_peer_announcements(env, &identity, &root, &mut response)?;
 

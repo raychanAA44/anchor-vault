@@ -1,7 +1,7 @@
-//! Phase 3B · 零外连 `.avdelta` 同步 IPC 命令。
+//! Phase 3B / Wave R3-2 · `.avdelta` 增量同步 IPC 命令（本地目录默认，可选受控 WebDAV 密文传输）。
 //!
-//! 所有命令都从当前已解锁会话派生 `HKDF_DOMAIN_SYNC` 子密钥与 `vault_id`，
-//! 仅操作本地目录与 SQLCipher；不发起任何网络请求。
+//! 所有命令均经 `state.with_session` 锁态门控，从当前已解锁会话派生 `HKDF_DOMAIN_SYNC` 子密钥与 `vault_id`。
+//! 默认 `webdav_enabled = false` 时仅操作本地目录与 SQLCipher，不发起任何网络请求；启用 WebDAV 后仅通过白名单通道传输密文分片。
 
 use super::*;
 

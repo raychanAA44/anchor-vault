@@ -7,6 +7,7 @@
 pub mod delta;
 pub mod engine;
 pub mod identity;
+pub mod webdav;
 #[cfg(test)]
 mod tests;
 
@@ -287,7 +288,6 @@ pub(crate) fn delta_file_name(device_id: &str, seq_no: u64) -> Result<String, Ip
     Ok(format!("{device_id}_{seq_no:08}.avdelta"))
 }
 
-#[cfg(test)]
 pub(crate) fn parse_blob_file_name(file_name: &str) -> Result<String, IpcError> {
     validate_flat_file_name(file_name)?;
     let stem = file_name

@@ -3834,9 +3834,19 @@ pub struct SyncConfigDto {
     pub last_export_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at_ms: Option<i64>,
+    #[serde(default)]
+    pub webdav_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_username: Option<String>,
+    #[serde(default)]
+    pub webdav_has_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_tls_pinned_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSyncConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3849,6 +3859,39 @@ pub struct UpdateSyncConfigRequest {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_mail_messages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_password: Option<String>,
+    #[serde(default)]
+    pub clear_webdav_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_tls_pinned_sha256: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateSyncConfigRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateSyncConfigRequest")
+            .field("enabled", &self.enabled)
+            .field("sync_folder_path", &self.sync_folder_path)
+            .field("clear_sync_folder", &self.clear_sync_folder)
+            .field("device_name", &self.device_name)
+            .field("exclude_mail_messages", &self.exclude_mail_messages)
+            .field("webdav_enabled", &self.webdav_enabled)
+            .field("webdav_endpoint", &self.webdav_endpoint)
+            .field("webdav_username", &self.webdav_username)
+            .field(
+                "webdav_password",
+                &self.webdav_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("clear_webdav_password", &self.clear_webdav_password)
+            .field("webdav_tls_pinned_sha256", &self.webdav_tls_pinned_sha256)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
