@@ -413,14 +413,87 @@ pub fn handle_native_frame<P: NativeMessagingVaultProvider>(
     provider: &P,
     frame: &[u8],
 ) -> Vec<u8> {
-    let response = match decode_native_frame(frame) {
-        Ok(value) => handle_native_request_value(provider, &value),
+    let mut cursor = std::io::Cursor::new(frame);
+    let response = match read_native_frame(&mut cursor) {
+        Ok(value) if cursor.position() as usize == frame.len() => {
+            handle_native_request_value(provider, &value)
+        }
+        Ok(_) => NativeResponse::err(
+            None,
+            IpcError::invalid_argument("Native Messaging 帧存在多余尾部字节"),
+        ),
         Err(err) => NativeResponse::err(None, err),
     };
     encode_native_frame(&response).unwrap_or_else(|_| {
         let fallback = NativeResponse::err(None, IpcError::storage("响应帧超出 64 KiB 上限"));
         encode_native_frame(&fallback).expect("fallback frame fits")
     })
+}
+
+/// 持续消费浏览器 Native Messaging `stdin`/`stdout` 字节流，直至对端正常 EOF 关闭。
+///
+/// * 帧边界读到 0 字节（干净 EOF）立即返回 `Ok(processed_frames)`；
+/// * 单帧格式错误或超限写回标准错误响应帧后安全退出，防止恶意字节流导致死循环或 OOM。
+pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
+    reader: &mut R,
+    writer: &mut W,
+    provider: &P,
+) -> Result<usize, IpcError> {
+    let mut processed = 0usize;
+    loop {
+        let mut first = [0u8; 1];
+        match reader.read(&mut first) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(IpcError::storage(format!(
+                    "读取 Native Messaging 帧头失败: {err}"
+                )))
+            }
+        }
+        let mut header = [0u8; 4];
+        header[0] = first[0];
+        if let Err(err) = reader.read_exact(&mut header[1..]) {
+            let resp = NativeResponse::err(
+                None,
+                IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")),
+            );
+            let _ = write_native_frame(writer, &resp);
+            return Err(IpcError::invalid_argument(format!(
+                "Native Messaging 帧头截断: {err}"
+            )));
+        }
+
+        let declared = u32::from_le_bytes(header) as usize;
+        if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
+            let err = IpcError::validation_failed(format!(
+                "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
+            ));
+            let resp = NativeResponse::err(None, err.clone());
+            let _ = write_native_frame(writer, &resp);
+            return Err(err);
+        }
+
+        let mut buf = vec![0u8; 4 + declared];
+        buf[..4].copy_from_slice(&header);
+        if let Err(err) = reader.read_exact(&mut buf[4..]) {
+            let ipc_err = IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}"));
+            let resp = NativeResponse::err(None, ipc_err.clone());
+            let _ = write_native_frame(writer, &resp);
+            return Err(ipc_err);
+        }
+
+        let response_frame = handle_native_frame(provider, &buf);
+        writer
+            .write_all(&response_frame)
+            .map_err(|e| IpcError::storage(format!("写入 Native Messaging 帧失败: {e}")))?;
+        writer
+            .flush()
+            .map_err(|e| IpcError::storage(format!("刷新 Native Messaging 输出流失败: {e}")))?;
+        processed = processed.saturating_add(1);
+    }
+    Ok(processed)
 }
 
 /// 绑定真实 `VaultRuntime` 的受锁态与防窥态门控提供方。
@@ -943,7 +1016,49 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entity_id, active_id);
 
+        // stdio 宿主循环：空 EOF 正常返回 0
+        let mut empty_in = std::io::Cursor::new(Vec::<u8>::new());
+        let mut empty_out = Vec::<u8>::new();
+        let zero = run_stdio_host_loop(&mut empty_in, &mut empty_out, &provider).unwrap();
+        assert_eq!(zero, 0);
+        assert!(empty_out.is_empty());
+
+        // stdio 宿主循环：解锁态多帧顺序往返（ping + query_domain）
+        let mut multi_in = Vec::new();
+        multi_in.extend_from_slice(&encode_native_frame(&serde_json::json!({ "op": "ping" })).unwrap());
+        multi_in.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "query_domain", "domain": "app.example.com" }))
+                .unwrap(),
+        );
+        let mut cursor_in = std::io::Cursor::new(multi_in);
+        let mut out_bytes = Vec::new();
+        let count = run_stdio_host_loop(&mut cursor_in, &mut out_bytes, &provider).unwrap();
+        assert_eq!(count, 2);
+
+        let mut resp_cursor = std::io::Cursor::new(out_bytes);
+        let r1 = read_native_frame(&mut resp_cursor).unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["locked"], false);
+        let r2 = read_native_frame(&mut resp_cursor).unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["items"].as_array().unwrap().len(), 1);
+
+        // 锁态下 stdio 宿主循环：ping 报 locked，query_domain 返回 CRYPTO_LOCKED
         runtime.lock();
+        let mut locked_in = Vec::new();
+        locked_in.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "query_domain", "domain": "app.example.com" }))
+                .unwrap(),
+        );
+        let mut locked_cursor = std::io::Cursor::new(locked_in);
+        let mut locked_out = Vec::new();
+        let locked_count =
+            run_stdio_host_loop(&mut locked_cursor, &mut locked_out, &provider).unwrap();
+        assert_eq!(locked_count, 1);
+        let locked_resp = read_native_frame(&mut std::io::Cursor::new(locked_out)).unwrap();
+        assert_eq!(locked_resp["ok"], false);
+        assert_eq!(locked_resp["error"]["code"], "crypto_locked");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3531,3 +3531,29 @@ export interface QuickSetupPayload {
   masking_mode: MaskingMode;
   selected_platform_ids: string[];
 }
+
+export interface SshAgentStatusDto {
+  enabled: boolean;
+  endpoint: string;
+  transport: string;
+  vault_locked: boolean;
+  active_connections: number;
+}
+
+export interface SetSshAgentEnabledRequest {
+  enabled: boolean;
+}
+
+export interface ExportDiagnosticBundleRequest {
+  output_path?: string;
+}
+
+export interface ExportDiagnosticBundleResponse {
+  output_path: string;
+  size_bytes: number;
+  redacted_items_count: number;
+  zero_secret_verified: boolean;
+  exported_at_ms: number;
+  schema_version: number;
+  entity_count: number;
+}

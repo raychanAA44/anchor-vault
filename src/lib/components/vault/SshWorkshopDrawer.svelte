@@ -14,8 +14,14 @@
     clipboardLease,
     claimClipboardLease,
   } from "../../stores/clipboardLease.svelte";
+  import {
+    extractCompanionIpcError,
+    getSshAgentStatus,
+    setSshAgentEnabled,
+  } from "../../ipc/companionBridge";
   import type {
     GenerateSshKeyResponse,
+    SshAgentStatusDto,
     SshAlgorithm,
     SshSignResponse,
   } from "../../types";
@@ -42,6 +48,52 @@
   let signResult = $state<SshSignResponse | null>(null);
 
   let errorText = $state<string | null>(null);
+
+  // ---- 本地 OS SSH Agent 传输服务态（默认关闭，锁屏自动复位） ----
+  let agentStatus = $state<SshAgentStatusDto | null>(null);
+  let agentBusy = $state(false);
+
+  async function refreshAgentStatus(): Promise<void> {
+    try {
+      agentStatus = await getSshAgentStatus(appState.locked);
+    } catch {
+      agentStatus = null;
+    }
+  }
+
+  async function toggleSshAgent(): Promise<void> {
+    if (agentBusy) return;
+    errorText = null;
+    const nextEnabled = !(agentStatus?.enabled ?? false);
+    if (nextEnabled && appState.locked) {
+      errorText = zh ? "金库已锁定，禁止启用本地 OS SSH Agent" : "Unlock vault before enabling OS SSH Agent";
+      return;
+    }
+    agentBusy = true;
+    try {
+      agentStatus = await setSshAgentEnabled({ enabled: nextEnabled }, appState.locked);
+      showToast(
+        agentStatus.enabled
+          ? (zh ? "本地 OS SSH Agent 已启用（仅本机管道/Socket）" : "Local OS SSH Agent enabled")
+          : (zh ? "本地 OS SSH Agent 已停止" : "Local OS SSH Agent stopped"),
+      );
+    } catch (err) {
+      errorText = extractCompanionIpcError(
+        err,
+        zh ? "切换本地 SSH Agent 状态失败" : "Failed to toggle OS SSH Agent",
+      );
+    } finally {
+      agentBusy = false;
+    }
+  }
+
+  $effect(() => {
+    if (open && !appState.locked) {
+      void refreshAgentStatus();
+    } else if (appState.locked && agentStatus?.enabled) {
+      agentStatus = { ...agentStatus, enabled: false, vault_locked: true, active_connections: 0 };
+    }
+  });
 
   const sshEntities = $derived(
     vaultStore.entities.filter((e) => e.entity_type === "ssh_key"),
@@ -211,6 +263,35 @@
       {zh
         ? "私钥全程在 Rust Zeroizing 内存中生成与签名并直封 .avcb 冷块，硬盘零明文落地。"
         : "Private keys stay in Rust Zeroizing memory and encrypted .avcb blobs only; zero disk plaintext."}
+    </div>
+
+    <div class="ssh-agent-bar" data-ssh-agent-panel>
+      <div class="ssh-agent-meta">
+        <div class="ssh-agent-head">
+          <span class="ssh-agent-title">{zh ? "本地 OS SSH Agent（默认关闭）" : "Local OS SSH Agent (Off by default)"}</span>
+          <span class="ssh-agent-state f-mono" class:on={agentStatus?.enabled === true}>
+            {agentStatus?.enabled ? (zh ? "监听中" : "ACTIVE") : (zh ? "已停止" : "STOPPED")}
+          </span>
+        </div>
+        <div class="ssh-agent-ep f-mono">
+          {agentStatus?.endpoint ?? "\\\\.\\pipe\\anchor-vault-ssh-agent"}
+          · {zh ? "锁屏自动断开" : "auto-stops on lock"}
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn btn-xs"
+        class:btn-gold={agentStatus?.enabled !== true}
+        onclick={() => void toggleSshAgent()}
+        disabled={agentBusy || appState.locked}
+        aria-pressed={agentStatus?.enabled === true}
+      >
+        {agentBusy
+          ? (zh ? "切换中" : "Updating")
+          : agentStatus?.enabled
+            ? (zh ? "停止服务" : "Stop")
+            : (zh ? "启用服务" : "Enable")}
+      </button>
     </div>
 
     {#if fullMaskBlocked}
@@ -641,5 +722,43 @@
     word-break: break-all;
     max-height: 150px;
     overflow-y: auto;
+  }
+  .ssh-agent-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--l-1);
+    background: var(--bg-in);
+  }
+  .ssh-agent-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .ssh-agent-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .ssh-agent-title {
+    font-size: 12px;
+    color: var(--t-1);
+  }
+  .ssh-agent-state {
+    font-size: 10.5px;
+    color: var(--t-4);
+  }
+  .ssh-agent-state.on {
+    color: var(--gold);
+  }
+  .ssh-agent-ep {
+    font-size: 11px;
+    color: var(--t-4);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

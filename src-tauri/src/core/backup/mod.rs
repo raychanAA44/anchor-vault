@@ -8,4 +8,5 @@
 pub mod avbackup;
 pub mod capsule_export;
 pub mod capsule_template;
+pub mod diagnostic_bundle;
 pub mod snapshot;

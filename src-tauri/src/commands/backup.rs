@@ -125,3 +125,32 @@ pub async fn vault_export_offline_capsule(
     .await
     .map_err(join_error)?
 }
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_export_diagnostic_bundle(
+    app: tauri::AppHandle,
+    request: crate::ipc::ExportDiagnosticBundleRequest,
+) -> Result<crate::ipc::ExportDiagnosticBundleResponse, IpcError> {
+    let now_ms = envelope::now_millis();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = app.state::<VaultRuntime>();
+        let vault_dir = runtime.inner().data_dir().to_path_buf();
+        let ssh_agent_enabled =
+            crate::core::ssh_agent::global_ssh_agent_manager().is_enabled();
+        runtime.inner().with_session(|session| {
+            let active_otps =
+                crate::local_engine::airlock::collect_active_mail_otps(session, now_ms);
+            crate::core::backup::diagnostic_bundle::export_diagnostic_bundle_atomic(
+                &session.db,
+                &vault_dir,
+                request.output_path.as_deref(),
+                &active_otps,
+                &[] as &[&str],
+                ssh_agent_enabled,
+                now_ms,
+            )
+        })
+    })
+    .await
+    .map_err(join_error)?
+}

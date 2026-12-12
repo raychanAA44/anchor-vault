@@ -3,6 +3,7 @@
 -->
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import DiagnosticExportPanel from "./settings/DiagnosticExportPanel.svelte";
   import { appState, openSyncChannelDrawer, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
 import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
@@ -2099,6 +2100,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
           </details>
         {/if}
       </section>
+      <DiagnosticExportPanel />
       <section class="st-section" data-section="sync">
         <div class="st-sec-title">04 · {t("sync_title")}</div>
         {#if syncLoading}

@@ -1799,7 +1799,8 @@ fn redact_payload_with_airlock(
     current_slots: Option<&BTreeMap<String, String>>,
 ) -> RedactedConsolePayload {
     let active_otps = airlock::collect_active_mail_otps(session, now_millis());
-    let prompt_res = airlock::sanitize_outbound(prompt, &active_otps, &[] as &[&str]);
+    let prompt_res =
+        crate::ollama::sanitize_local_prompt_for_ollama(prompt, &active_otps, &[] as &[&str]);
     let (slots, slot_count, mut categories, slot_blocked_otp) =
         airlock::sanitize_slots(current_slots, &active_otps, &[] as &[&str]);
     for cat in prompt_res.categories {

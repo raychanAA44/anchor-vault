@@ -484,7 +484,32 @@ pub fn run() {
             commands_ch02::vault_sync_create_lan_pair_session,
             commands_ch02::vault_sync_confirm_lan_pair,
             commands_ch02::vault_export_autofill_index,
+            commands_ch02::vault_ssh_agent_status,
+            commands_ch02::vault_ssh_agent_set_enabled,
+            commands_ch02::vault_export_diagnostic_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");
+}
+
+/// 伴生浏览器扩展 Native Messaging 宿主模式入口（`--native-messaging-host`）。
+/// 严格零网络监听，经由 `stdin`/`stdout` 处理 `u32 LE` JSON 帧；默认以锁态启动。
+pub fn run_native_messaging_host(vault_dir: Option<std::path::PathBuf>) -> i32 {
+    let resolved_dir = vault_dir.unwrap_or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AnchorVault")
+    });
+    let runtime = VaultRuntime::new_locked(&resolved_dir, false);
+    let provider = crate::core::native_messaging::VaultRuntimeNativeProvider::new(&runtime);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    match crate::core::native_messaging::run_stdio_host_loop(&mut reader, &mut writer, &provider) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
 }

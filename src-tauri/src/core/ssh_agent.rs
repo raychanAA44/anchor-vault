@@ -360,7 +360,7 @@ fn failure_frame() -> Vec<u8> {
 }
 
 /// 处理完整长度前缀请求帧，返回长度前缀响应帧。
-pub fn handle_agent_frame<P: SshAgentVaultProvider>(provider: &P, frame: &[u8]) -> Vec<u8> {
+pub fn handle_agent_frame<P: SshAgentVaultProvider + ?Sized>(provider: &P, frame: &[u8]) -> Vec<u8> {
     let Some((msg_type, payload)) = decode_frame(frame) else {
         return failure_frame();
     };
@@ -368,7 +368,7 @@ pub fn handle_agent_frame<P: SshAgentVaultProvider>(provider: &P, frame: &[u8]) 
 }
 
 /// OpenSSH Agent 协议消息分发器（严格受锁态门控与只读策略约束）。
-pub fn handle_agent_message<P: SshAgentVaultProvider>(
+pub fn handle_agent_message<P: SshAgentVaultProvider + ?Sized>(
     provider: &P,
     msg_type: u8,
     payload: &[u8],
@@ -422,6 +422,464 @@ pub fn handle_agent_message<P: SshAgentVaultProvider>(
         | SSH_AGENTC_LOCK
         | SSH_AGENTC_UNLOCK => failure_frame(),
         _ => failure_frame(),
+    }
+}
+
+/// 跨平台本地 OS SSH Agent 传输端点名称（零 TCP/UDP）。
+pub fn default_os_agent_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        DEFAULT_AGENT_ENDPOINT.to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let home = std::env::var("HOME").ok();
+        resolve_unix_agent_endpoint(xdg.as_deref(), home.as_deref())
+    }
+}
+
+pub fn default_os_agent_transport_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "windows_named_pipe"
+    }
+    #[cfg(not(windows))]
+    {
+        "unix_domain_socket"
+    }
+}
+
+fn serve_agent_stream<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    provider: &(dyn SshAgentVaultProvider + Send + Sync),
+    running: &std::sync::atomic::AtomicBool,
+) {
+    while running.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut len_buf = [0u8; 4];
+        if reader.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let body_len = u32::from_be_bytes(len_buf) as usize;
+        if body_len == 0 || body_len > MAX_AGENT_FRAME_BYTES {
+            let _ = writer.write_all(&failure_frame());
+            let _ = writer.flush();
+            break;
+        }
+        let mut frame = vec![0u8; 4 + body_len];
+        frame[..4].copy_from_slice(&len_buf);
+        if reader.read_exact(&mut frame[4..]).is_err() {
+            break;
+        }
+        let resp = handle_agent_frame(provider, &frame);
+        if writer.write_all(&resp).is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::ffi::OsStr;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+        ) -> Handle;
+        fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut std::ffi::c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn FlushFileBuffers(h_file: Handle) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub struct PipeHandle(Handle);
+
+    impl PipeHandle {
+        pub fn create_server(name: &str) -> io::Result<Self> {
+            let wide = to_wide(name);
+            let h = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    65_536,
+                    65_536,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+
+        pub fn connect_client(&self) -> io::Result<()> {
+            let ok = unsafe { ConnectNamedPipe(self.0, ptr::null_mut()) };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_PIPE_CONNECTED {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+        }
+
+        pub fn disconnect(&self) {
+            unsafe {
+                let _ = DisconnectNamedPipe(self.0);
+            }
+        }
+
+        pub fn open_client(name: &str) -> io::Result<Self> {
+            let wide = to_wide(name);
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+    }
+
+    impl Read for &PipeHandle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut read_bytes: u32 = 0;
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.0,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut read_bytes,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(read_bytes as usize)
+        }
+    }
+
+    impl Write for &PipeHandle {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut written: u32 = 0;
+            let to_write = buf.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.0,
+                    buf.as_ptr(),
+                    to_write,
+                    &mut written,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(written as usize)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let ok = unsafe { FlushFileBuffers(self.0) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for PipeHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
+                }
+            }
+        }
+    }
+
+    /// 向阻塞在 `ConnectNamedPipe` 的服务端发送一次本地自连接唤醒，以便优雅停服。
+    pub fn wake_server(name: &str) {
+        let _ = PipeHandle::open_client(name);
+    }
+}
+
+struct ActiveAgentHandle {
+    endpoint: String,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    active_connections: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 默认关闭的本地 OS SSH Agent 传输服务管理器（Windows Named Pipe / Unix `0o600` Socket，零 TCP/UDP）。
+pub struct SshAgentHostManager {
+    inner: std::sync::Mutex<Option<ActiveAgentHandle>>,
+}
+
+impl Default for SshAgentHostManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SshAgentHostManager {
+    pub const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.running.load(std::sync::atomic::Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+
+    pub fn status(&self, vault_locked: bool) -> crate::ipc::SshAgentStatusDto {
+        let (enabled, endpoint, active_connections) = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|h| {
+                    (
+                        h.running.load(std::sync::atomic::Ordering::SeqCst),
+                        h.endpoint.clone(),
+                        h.active_connections.load(std::sync::atomic::Ordering::SeqCst),
+                    )
+                })
+            })
+            .unwrap_or_else(|| (false, default_os_agent_endpoint(), 0));
+        crate::ipc::SshAgentStatusDto {
+            enabled,
+            endpoint,
+            transport: default_os_agent_transport_name().to_string(),
+            vault_locked,
+            active_connections,
+        }
+    }
+
+    pub fn start_with_endpoint(
+        &self,
+        endpoint: String,
+        provider: std::sync::Arc<dyn SshAgentVaultProvider + Send + Sync>,
+    ) -> Result<(), IpcError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            if existing.running.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        #[cfg(windows)]
+        let thread = {
+            let first_pipe = win_pipe::PipeHandle::create_server(&endpoint)
+                .map_err(|e| IpcError::storage(format!("创建 Windows SSH Agent 命名管道失败: {e}")))?;
+            let ep = endpoint.clone();
+            let run_flag = std::sync::Arc::clone(&running);
+            let conn_cnt = std::sync::Arc::clone(&active_connections);
+            std::thread::Builder::new()
+                .name("anchor-ssh-agent".to_string())
+                .spawn(move || {
+                    let mut next_pipe = Some(first_pipe);
+                    while run_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        let pipe = match next_pipe.take() {
+                            Some(p) => p,
+                            None => match win_pipe::PipeHandle::create_server(&ep) {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
+                        };
+                        if pipe.connect_client().is_err() {
+                            continue;
+                        }
+                        if !run_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            pipe.disconnect();
+                            break;
+                        }
+                        conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut reader = &pipe;
+                        let mut writer = &pipe;
+                        serve_agent_stream(&mut reader, &mut writer, provider.as_ref(), &run_flag);
+                        pipe.disconnect();
+                        conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+                .map_err(|e| IpcError::storage(format!("启动 SSH Agent 线程失败: {e}")))?
+        };
+
+        #[cfg(not(windows))]
+        let thread = {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+
+            let sock_path = std::path::PathBuf::from(&endpoint);
+            if let Some(parent) = sock_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| IpcError::storage(format!("创建 SSH Agent Socket 目录失败: {e}")))?;
+            }
+            if sock_path.exists() {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+            let listener = UnixListener::bind(&sock_path)
+                .map_err(|e| IpcError::storage(format!("绑定 Unix SSH Agent Socket 失败: {e}")))?;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| IpcError::storage(format!("设置 Socket 0600 权限失败: {e}")))?;
+
+            let run_flag = std::sync::Arc::clone(&running);
+            let conn_cnt = std::sync::Arc::clone(&active_connections);
+            std::thread::Builder::new()
+                .name("anchor-ssh-agent".to_string())
+                .spawn(move || {
+                    for incoming in listener.incoming() {
+                        if !run_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(stream) = incoming {
+                            conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if let Ok(mut writer) = stream.try_clone() {
+                                let mut reader = stream;
+                                serve_agent_stream(
+                                    &mut reader,
+                                    &mut writer,
+                                    provider.as_ref(),
+                                    &run_flag,
+                                );
+                            }
+                            conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    let _ = std::fs::remove_file(&sock_path);
+                })
+                .map_err(|e| IpcError::storage(format!("启动 SSH Agent 线程失败: {e}")))?
+        };
+
+        *guard = Some(ActiveAgentHandle {
+            endpoint,
+            running,
+            active_connections,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let mut handle = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(ref mut active) = handle {
+            active.running.store(false, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(windows)]
+            {
+                win_pipe::wake_server(&active.endpoint);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::os::unix::net::UnixStream::connect(&active.endpoint);
+                let _ = std::fs::remove_file(&active.endpoint);
+            }
+            if active
+                .active_connections
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                if let Some(join) = active.thread.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+}
+
+static GLOBAL_SSH_AGENT: std::sync::OnceLock<SshAgentHostManager> = std::sync::OnceLock::new();
+
+pub fn global_ssh_agent_manager() -> &'static SshAgentHostManager {
+    GLOBAL_SSH_AGENT.get_or_init(SshAgentHostManager::new)
+}
+
+/// 锁屏 / 退出时强制停止本地 SSH Agent 监听，确保零常驻暴露。
+pub fn stop_global_ssh_agent() {
+    if let Some(mgr) = GLOBAL_SSH_AGENT.get() {
+        mgr.stop();
     }
 }
 
@@ -621,5 +1079,88 @@ mod tests {
         let fallback_none = resolve_unix_agent_endpoint(None, None);
         assert_eq!(fallback_none, ".local/state/anchor-vault/ssh-agent.sock");
         assert!(!fallback_none.starts_with("/tmp/"));
+    }
+
+    #[test]
+    fn ssh_agent_host_manager_real_ipc_roundtrip_and_stop_disconnects() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        let (provider, _) = build_mock_ed25519(true);
+        let expected_blob = provider.key_blob.clone();
+        let manager = SshAgentHostManager::new();
+        assert!(!manager.is_enabled());
+
+        #[cfg(windows)]
+        let endpoint = format!(
+            r"\\.\pipe\anchor-vault-ssh-agent-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        #[cfg(not(windows))]
+        let endpoint = std::env::temp_dir()
+            .join(format!(
+                "anchor_vault_ssh_agent_sock_{}_{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+            .to_string_lossy()
+            .to_string();
+
+        manager
+            .start_with_endpoint(endpoint.clone(), Arc::new(provider))
+            .expect("启动本地 SSH Agent 传输服务失败");
+        assert!(manager.is_enabled());
+
+        // 真实管道/套接字读写往返：REQUEST_IDENTITIES
+        let req = encode_frame(&[SSH_AGENTC_REQUEST_IDENTITIES]);
+
+        #[cfg(windows)]
+        let resp = {
+            let client = win_pipe::PipeHandle::open_client(&endpoint)
+                .expect("连接 Windows Named Pipe 失败");
+            let mut w = &client;
+            w.write_all(&req).unwrap();
+            w.flush().unwrap();
+            let mut r = &client;
+            let mut len_buf = [0u8; 4];
+            r.read_exact(&mut len_buf).unwrap();
+            let body_len = u32::from_be_bytes(len_buf) as usize;
+            let mut full = vec![0u8; 4 + body_len];
+            full[..4].copy_from_slice(&len_buf);
+            r.read_exact(&mut full[4..]).unwrap();
+            full
+        };
+
+        #[cfg(not(windows))]
+        let resp = {
+            let mut stream = std::os::unix::net::UnixStream::connect(&endpoint)
+                .expect("连接 Unix Domain Socket 失败");
+            stream.write_all(&req).unwrap();
+            stream.flush().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let body_len = u32::from_be_bytes(len_buf) as usize;
+            let mut full = vec![0u8; 4 + body_len];
+            full[..4].copy_from_slice(&len_buf);
+            stream.read_exact(&mut full[4..]).unwrap();
+            full
+        };
+
+        let (msg_type, payload) = decode_frame(&resp).expect("应返回合法 OpenSSH Agent 响应帧");
+        assert_eq!(msg_type, SSH_AGENT_IDENTITIES_ANSWER);
+        let count = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        assert_eq!(count, 1);
+        assert!(payload.windows(expected_blob.len()).any(|w| w == expected_blob.as_slice()));
+
+        // 显式停服后状态复位，禁止继续接入
+        manager.stop();
+        assert!(!manager.is_enabled());
     }
 }

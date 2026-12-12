@@ -797,3 +797,112 @@ pub(crate) fn commit_paste_slot_with_state(
         Ok(response)
     })
 }
+
+struct AppHandleSshAgentProvider {
+    app: tauri::AppHandle,
+}
+
+impl crate::core::ssh_agent::SshAgentVaultProvider for AppHandleSshAgentProvider {
+    fn is_unlocked(&self) -> bool {
+        !self.app.state::<VaultRuntime>().is_locked()
+    }
+
+    fn list_identities(&self) -> Result<Vec<crate::core::ssh_agent::AgentIdentity>, IpcError> {
+        let runtime = self.app.state::<VaultRuntime>();
+        let provider = crate::core::ssh_agent::VaultRuntimeAgentProvider::new(runtime.inner());
+        provider.list_identities()
+    }
+
+    fn sign_with_key_blob(
+        &self,
+        key_blob: &[u8],
+        data: &[u8],
+        flags: u32,
+    ) -> Result<Vec<u8>, IpcError> {
+        let runtime = self.app.state::<VaultRuntime>();
+        super::assert_sensitive_action_allowed(runtime.inner(), "ssh_agent_sign")?;
+        let provider = crate::core::ssh_agent::VaultRuntimeAgentProvider::new(runtime.inner());
+        provider.sign_with_key_blob(key_blob, data, flags)
+    }
+}
+
+fn validate_ssh_agent_enable_preconditions(runtime: &VaultRuntime) -> Result<(), IpcError> {
+    if runtime.is_locked() {
+        return Err(IpcError::crypto_locked(
+            "金库已锁定，禁止启用本地 OS SSH Agent 服务",
+        ));
+    }
+    super::assert_sensitive_action_allowed(runtime, "ssh_agent_enable")?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_ssh_agent_status(state: State<'_, VaultRuntime>) -> crate::ipc::SshAgentStatusDto {
+    crate::core::ssh_agent::global_ssh_agent_manager().status(state.is_locked())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_ssh_agent_set_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    request: crate::ipc::SetSshAgentEnabledRequest,
+) -> Result<crate::ipc::SshAgentStatusDto, IpcError> {
+    let mgr = crate::core::ssh_agent::global_ssh_agent_manager();
+    if request.enabled {
+        validate_ssh_agent_enable_preconditions(state.inner())?;
+        let provider = std::sync::Arc::new(AppHandleSshAgentProvider { app });
+        mgr.start_with_endpoint(
+            crate::core::ssh_agent::default_os_agent_endpoint(),
+            provider,
+        )?;
+    } else {
+        mgr.stop();
+    }
+    Ok(mgr.status(state.is_locked()))
+}
+
+#[cfg(test)]
+mod ssh_agent_guard_tests {
+    use super::*;
+    use crate::core::storage::keys::VaultKeys;
+
+    struct MaskingModeResetGuard;
+    impl Drop for MaskingModeResetGuard {
+        fn drop(&mut self) {
+            let _ = super::super::set_masking_mode_inner(super::super::V6MaskingMode::Balanced);
+        }
+    }
+
+    #[test]
+    fn ssh_agent_enable_is_blocked_under_full_masking_mode() {
+        let base = std::env::temp_dir().join(format!(
+            "anchor_vault_ssh_guard_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let keys = VaultKeys::load_or_create_dev(&base).unwrap();
+        let runtime = VaultRuntime::open_dev(&base, keys).unwrap();
+
+        let _reset_guard = MaskingModeResetGuard;
+        super::super::set_masking_mode_inner(super::super::V6MaskingMode::Full)
+            .expect("切换全防窥模式应成功");
+
+        let err = validate_ssh_agent_enable_preconditions(&runtime).unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("PRIVACY_MASK_BLOCKED"),
+            "detail 应包含 PRIVACY_MASK_BLOCKED，实际: {:?}",
+            err.detail
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -4006,3 +4006,42 @@ pub struct ExportAutofillIndexResponse {
     pub max_bytes: u64,
     pub exported_at_ms: i64,
 }
+
+/// Wave R4-1 · 本地 OS SSH Agent 传输服务状态 DTO（默认关闭，锁屏自动停止）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshAgentStatusDto {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub transport: String,
+    pub vault_locked: bool,
+    pub active_connections: u32,
+}
+
+/// Wave R4-1 · 显式启停本地 OS SSH Agent 传输服务请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSshAgentEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-1 · 脱敏诊断包导出请求（output_path 留空时走默认安全路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDiagnosticBundleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+}
+
+/// Wave R4-1 · 脱敏诊断包导出回执（零明文凭据与路径脱敏校验）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDiagnosticBundleResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub redacted_items_count: u32,
+    pub zero_secret_verified: bool,
+    pub exported_at_ms: i64,
+    pub schema_version: i64,
+    pub entity_count: u64,
+}
