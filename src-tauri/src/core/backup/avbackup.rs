@@ -221,6 +221,13 @@ fn export_database_with_backup_key(
     if target.exists() {
         let _ = fs::remove_file(target);
     }
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|err| format!("创建临时导出库文件失败: {err}"))?;
+    }
     let key_hex = Zeroizing::new(crypto::hex_encode(backup_key));
     let attach = Zeroizing::new(format!(
         "ATTACH DATABASE {} AS avb KEY \"x'{}'\";",

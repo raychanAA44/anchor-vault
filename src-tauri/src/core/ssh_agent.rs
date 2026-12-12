@@ -47,8 +47,40 @@ pub const MAX_AGENT_FRAME_BYTES: usize = 256 * 1024;
 #[cfg(windows)]
 pub const DEFAULT_AGENT_ENDPOINT: &str = r"\\.\pipe\anchor-vault-ssh-agent";
 
-#[cfg(unix)]
-pub const DEFAULT_AGENT_ENDPOINT: &str = "/tmp/anchor-vault-ssh-agent.sock";
+/// 解析 Unix 平台用户私有 SSH Agent Socket 路径：
+/// 优先 `$XDG_RUNTIME_DIR/anchor-vault/ssh-agent.sock`，
+/// 否则回退 `$HOME/.local/state/anchor-vault/ssh-agent.sock`，严禁硬编码全局共享 `/tmp/`。
+pub fn resolve_unix_agent_endpoint(
+    xdg_runtime_dir: Option<&str>,
+    home_dir: Option<&str>,
+) -> String {
+    if let Some(dir) = xdg_runtime_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base = dir.trim_end_matches('/');
+        return format!("{base}/anchor-vault/ssh-agent.sock");
+    }
+    if let Some(home) = home_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = home.trim_end_matches('/');
+        return format!("{base}/.local/state/anchor-vault/ssh-agent.sock");
+    }
+    ".local/state/anchor-vault/ssh-agent.sock".to_string()
+}
+
+/// 返回当前平台的默认本地 SSH Agent 传输端点。
+pub fn default_agent_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        DEFAULT_AGENT_ENDPOINT.to_string()
+    }
+    #[cfg(unix)]
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let home = std::env::var("HOME").ok();
+        resolve_unix_agent_endpoint(xdg.as_deref(), home.as_deref())
+    }
+}
 
 /// OS SSH Agent 传输配置骨架（默认关闭，仅由显式开关启用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +95,7 @@ impl Default for SshAgentTransportConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            endpoint: DEFAULT_AGENT_ENDPOINT.to_string(),
+            endpoint: default_agent_endpoint(),
             #[cfg(unix)]
             socket_mode: 0o600,
         }
@@ -571,5 +603,23 @@ mod tests {
 
         let cfg = SshAgentTransportConfig::default();
         assert!(!cfg.enabled);
+    }
+
+    #[test]
+    fn unix_agent_endpoint_prefers_xdg_runtime_dir_and_never_hardcodes_tmp() {
+        let with_xdg = resolve_unix_agent_endpoint(Some("/run/user/1000/"), Some("/home/alice"));
+        assert_eq!(with_xdg, "/run/user/1000/anchor-vault/ssh-agent.sock");
+        assert!(!with_xdg.starts_with("/tmp/"));
+
+        let fallback_home = resolve_unix_agent_endpoint(Some("   "), Some("/home/alice/"));
+        assert_eq!(
+            fallback_home,
+            "/home/alice/.local/state/anchor-vault/ssh-agent.sock"
+        );
+        assert!(!fallback_home.starts_with("/tmp/"));
+
+        let fallback_none = resolve_unix_agent_endpoint(None, None);
+        assert_eq!(fallback_none, ".local/state/anchor-vault/ssh-agent.sock");
+        assert!(!fallback_none.starts_with("/tmp/"));
     }
 }

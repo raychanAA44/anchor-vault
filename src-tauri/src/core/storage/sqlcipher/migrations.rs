@@ -68,11 +68,15 @@ where
     if version < 5 {
         version = apply_v5_migration(db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST)?;
     }
+    let mut pre_migration_hook = Some(on_v6_before_commit);
     if version < 6 {
-        version = apply_migration_0006(db, MIGRATION_0006_PHASE3, on_v6_before_commit)?;
+        let hook = pre_migration_hook
+            .take()
+            .expect("pre_migration_hook must be present before 0006");
+        version = apply_migration_0006(db, MIGRATION_0006_PHASE3, hook)?;
     }
     if version < 7 {
-        version = apply_migration_0007(db, MIGRATION_0007_V6_SCHEMA)?;
+        version = apply_migration_0007(db, MIGRATION_0007_V6_SCHEMA, pre_migration_hook.take())?;
     }
     Ok(version)
 }
@@ -456,7 +460,14 @@ where
 /// custom_registry_items / vault_settings + entities 16 扩展列与无损回填 + SSO 部分索引）。
 /// 不重建表、不动 FTS、不改旧 status CHECK，无需关闭 foreign_keys；
 /// DDL 与 `_meta.schema_version = 7` 同事务提交，任一失败整事务回滚。
-fn apply_migration_0007(db: &mut SqlCipherDb, v7_sql: &str) -> Result<i64, DbError> {
+fn apply_migration_0007<F>(
+    db: &mut SqlCipherDb,
+    v7_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
     begin_immediate_with_retry(db)?;
 
     let outcome: Result<i64, DbError> = (|| {
@@ -480,6 +491,10 @@ fn apply_migration_0007(db: &mut SqlCipherDb, v7_sql: &str) -> Result<i64, DbErr
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
         )
         .map_err(|err| DbError::Migration(format!("写入迁移 v7 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
 
         Ok(7)
     })();

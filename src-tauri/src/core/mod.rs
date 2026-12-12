@@ -4,6 +4,7 @@
 //! `risk` 与 `staging`。`graph` / `ingest` / `models` 是 V0.1 冻结夹具，仅保留
 //! 确定性图谱与表格导入解析回归，生产启动路径不引用其任何类型。
 
+pub mod autofill_index;
 pub mod backup;
 pub mod bip39;
 pub mod clipboard;

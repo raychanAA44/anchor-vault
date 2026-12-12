@@ -458,6 +458,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                     "SELECT id, display_name, attributes_json FROM entities \
                      WHERE entity_type IN ('platform_account', 'cloud_account') \
                        AND archived_at IS NULL \
+                       AND COALESCE(lifecycle_status, 'active') NOT IN ('archived', 'deleted_upstream') \
                      ORDER BY updated_at DESC, created_at DESC;",
                 )
                 .map_err(|e| IpcError::storage(format!("查询账号实体失败: {e}")))?;
@@ -843,5 +844,106 @@ mod tests {
             assert!(!resp.ok, "op {op} must be rejected");
             assert_eq!(resp.error.unwrap().code, IpcErrorCode::Forbidden);
         }
+    }
+
+    #[test]
+    fn vault_runtime_query_domain_excludes_archived_and_deleted_upstream() {
+        use crate::core::entities::{
+            PlatformAccountAttributes, PlatformAccountStatus, ServiceType,
+        };
+        use crate::core::storage::keys::VaultKeys;
+        use crate::ipc::UpsertEntityRequest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_native_lifecycle_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+        let active_id = runtime
+            .with_session(|session| {
+                let make_acct = |name: &str| -> String {
+                    let ent = repo::upsert_entity_with_pwd_hmac(
+                        &session.db,
+                        &session.cold,
+                        &UpsertEntityRequest {
+                            id: None,
+                            display_name: name.to_string(),
+                            region_code: None,
+                            group_ids: Vec::new(),
+                            status: None,
+                            tags: Vec::new(),
+                            attributes: EntityAttributes::PlatformAccount(
+                                PlatformAccountAttributes {
+                                    platform_name: name.to_string(),
+                                    service_type: ServiceType::SocialCustom,
+                                    login_url: Some("https://login.example.com".to_string()),
+                                    login_method: None,
+                                    primary_email_id: None,
+                                    handle: Some(format!("{name}@example.com")),
+                                    password_ref: None,
+                                    password_hint: None,
+                                    totp_secret_ref: None,
+                                    backup_codes_ref: None,
+                                    security_questions: Vec::new(),
+                                    registration_identity_id: None,
+                                    registration_address_snapshot: None,
+                                    registration_postal_code: None,
+                                    registration_ip_snapshot_id: None,
+                                    registered_at: None,
+                                    container_id: None,
+                                    status: Some(PlatformAccountStatus::Active),
+                                    subscription: None,
+                                    session_state_ref: None,
+                                    cookie_ttl_summary: None,
+                                    notes: None,
+                                },
+                            ),
+                            change_source: None,
+                            note: None,
+                        },
+                        &session.pwd_hmac,
+                    )
+                    .unwrap();
+                    ent.id
+                };
+
+                let active = make_acct("ActiveAcct");
+                let archived = make_acct("ArchivedAcct");
+                let deleted = make_acct("DeletedUpstreamAcct");
+
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "UPDATE entities SET lifecycle_status = 'archived' WHERE id = ?1;",
+                        params![archived],
+                    )
+                    .unwrap();
+                session
+                    .db
+                    .conn()
+                    .execute(
+                        "UPDATE entities SET lifecycle_status = 'deleted_upstream' WHERE id = ?1;",
+                        params![deleted],
+                    )
+                    .unwrap();
+                Ok(active)
+            })
+            .unwrap();
+
+        let provider = VaultRuntimeNativeProvider::new(&runtime);
+        let hits = provider.query_domain("app.example.com").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entity_id, active_id);
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
