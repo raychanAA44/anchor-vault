@@ -59,6 +59,9 @@ scrypt = "0.11"
 # Wave R3-2 · 受控 WebDAV 加密分片传输通道（复用 Cargo.lock 既有 0.2.18，零重型 HTTP/异步依赖）。
 native-tls = "0.2"
 
+# Wave R3-4 · 移动端零 Argon2id AutoFill 索引编解码与 .avdelta 验签共享内核（单真源 SSOT）。
+anchor-mobile-ffi = { path = "../crates/anchor-mobile-ffi" }
+
 [dev-dependencies]
 # 仅测试期校验 JSON Schema；关闭默认特性以避免把 reqwest/TLS 引入依赖图。
 jsonschema = { version = "0.63", default-features = false, features = ["resolve-file"] }

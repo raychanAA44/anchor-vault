@@ -75,10 +75,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "anchor-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "anchor-vault"
 version = "0.1.0"
 dependencies = [
  "ammonia",
+ "anchor-mobile-ffi",
  "argon2",
  "calamine",
  "chacha20poly1305",

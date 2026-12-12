@@ -1,7 +1,7 @@
-//! 移动端 `< 10 MiB` 零 Argon2id AutoFill 加密增量索引（Wave R3 · Slice R3-1）。
+//! 移动端 `< 10 MiB` 零 Argon2id AutoFill 加密增量索引（Wave R3 · Slice R3-1 / R3-4 单真源收口）。
 //!
-//! 架构分层（为 Slice R3-4 `crates/anchor-mobile-ffi` 单真源下沉预留零复制边界）：
-//! * [`codec`]：纯 Rust 零 Tauri / 零 SQLite 编解码与域名安全边界匹配层；
+//! 架构分层：
+//! * [`codec`]：薄适配层，直接透传 `anchor_mobile_ffi::autofill` 唯一真源（SSOT），零平行拷贝；
 //! * 顶层适配函数：从 SQLCipher + `ColdStore` 采集活跃可填充凭据，以及防符号链接/重解析点的原子落盘。
 //!
 //! 二进制布局：
@@ -33,349 +33,39 @@ pub use codec::{
     AUTOFILL_INDEX_VERSION, MAX_AUTOFILL_INDEX_BYTES,
 };
 
-/// 纯 Rust 零 Tauri / 零 SQLite 的 AutoFill 索引编解码与域名匹配层。
+/// 透传 `anchor_mobile_ffi::autofill` 单真源（SSOT）并统一映射错误至 [`IpcError`]。
 pub mod codec {
-    use std::io::Read;
-
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-    use serde::{Deserialize, Serialize};
-    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+    use anchor_mobile_ffi::MobileFfiError;
 
     use crate::ipc::IpcError;
 
-    pub const AUTOFILL_INDEX_MAGIC: &[u8; 4] = b"AVAF";
-    pub const AUTOFILL_INDEX_VERSION: u8 = 1;
-    pub const AUTOFILL_FLAG_ZSTD: u32 = 1 << 0;
-    pub const MAX_AUTOFILL_INDEX_BYTES: usize = 10 * 1024 * 1024;
-    const NONCE_LEN: usize = 24;
-    const TAG_LEN: usize = 16;
-    /// 解压后明文 JSON 硬上限，防恶意压缩炸弹导致移动端扩展 OOM。
-    const MAX_DECOMPRESSED_JSON_BYTES: u64 = (MAX_AUTOFILL_INDEX_BYTES as u64) * 4;
+    pub use anchor_mobile_ffi::autofill::{
+        match_domain, normalize_autofill_domain, AutofillEntry, AutofillIndexPayload,
+        AUTOFILL_FLAG_ZSTD, AUTOFILL_INDEX_MAGIC, AUTOFILL_INDEX_VERSION,
+        MAX_AUTOFILL_INDEX_BYTES,
+    };
 
-    /// 单条移动端自动填充凭据（零恢复码/PIN/CVV/邮件正文；Debug 全脱敏）。
-    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-    #[serde(deny_unknown_fields)]
-    pub struct AutofillEntry {
-        pub entity_id: String,
-        pub domain: String,
-        pub title: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub username: Option<String>,
-        pub password: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub totp_secret: Option<String>,
-        pub updated_at: i64,
+    fn map_mobile_ffi_err(err: MobileFfiError) -> IpcError {
+        IpcError::validation_failed(err.to_string())
     }
 
-    impl std::fmt::Debug for AutofillEntry {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("AutofillEntry")
-                .field("entity_id", &self.entity_id)
-                .field("domain", &self.domain)
-                .field("title", &self.title)
-                .field("username", &self.username)
-                .field("password", &"<redacted>")
-                .field(
-                    "totp_secret",
-                    &self.totp_secret.as_ref().map(|_| "<redacted>"),
-                )
-                .field("updated_at", &self.updated_at)
-                .finish()
-        }
-    }
-
-    /// 移动端 AutoFill 加密增量索引明文负载（离开作用域自动清零）。
-    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-    #[serde(deny_unknown_fields)]
-    pub struct AutofillIndexPayload {
-        pub vault_id: String,
-        pub generation: u64,
-        pub exported_at_ms: i64,
-        #[serde(default)]
-        pub entries: Vec<AutofillEntry>,
-    }
-
-    impl std::fmt::Debug for AutofillIndexPayload {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("AutofillIndexPayload")
-                .field("vault_id", &self.vault_id)
-                .field("generation", &self.generation)
-                .field("exported_at_ms", &self.exported_at_ms)
-                .field("entry_count", &self.entries.len())
-                .field("entries", &self.entries)
-                .finish()
-        }
-    }
-
-    fn build_header(vault_id: &str, generation: u64, flags: u32) -> Result<Vec<u8>, IpcError> {
-        let vault_id_bytes = vault_id.as_bytes();
-        if vault_id_bytes.is_empty() || vault_id_bytes.len() > u16::MAX as usize {
-            return Err(IpcError::validation_failed(
-                "autofill_index vault_id 长度非法",
-            ));
-        }
-        let mut header = Vec::with_capacity(4 + 1 + 4 + 2 + vault_id_bytes.len() + 8);
-        header.extend_from_slice(AUTOFILL_INDEX_MAGIC);
-        header.push(AUTOFILL_INDEX_VERSION);
-        header.extend_from_slice(&flags.to_le_bytes());
-        header.extend_from_slice(&(vault_id_bytes.len() as u16).to_le_bytes());
-        header.extend_from_slice(vault_id_bytes);
-        header.extend_from_slice(&generation.to_le_bytes());
-        Ok(header)
-    }
-
-    /// 编码并加密 `autofill_index.enc`（zstd 压缩 + XChaCha20-Poly1305 + 头部 AAD）。
-    /// 总输出严格 `<= 10 MiB`（`MAX_AUTOFILL_INDEX_BYTES`），超限直接拒绝。
+    /// 编码并加密 `autofill_index.enc`（委托 `anchor_mobile_ffi::autofill` 单真源实现）。
     pub fn encode_autofill_index(
         payload: &AutofillIndexPayload,
         key: &[u8; 32],
     ) -> Result<Vec<u8>, IpcError> {
-        let header = build_header(&payload.vault_id, payload.generation, AUTOFILL_FLAG_ZSTD)?;
-        let raw_json = Zeroizing::new(
-            serde_json::to_vec(payload)
-                .map_err(|e| IpcError::storage(format!("autofill_index JSON 序列化失败: {e}")))?,
-        );
-        let compressed = Zeroizing::new(
-            zstd::bulk::compress(&raw_json, 3)
-                .map_err(|e| IpcError::storage(format!("autofill_index zstd 压缩失败: {e}")))?,
-        );
-
-        let total_len = header
-            .len()
-            .saturating_add(NONCE_LEN)
-            .saturating_add(compressed.len())
-            .saturating_add(TAG_LEN);
-        if total_len > MAX_AUTOFILL_INDEX_BYTES {
-            return Err(IpcError::validation_failed(format!(
-                "autofill_index.enc 封装体积超限: {total_len} bytes > {MAX_AUTOFILL_INDEX_BYTES} bytes (10 MiB)"
-            )));
-        }
-
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        getrandom::getrandom(&mut nonce_bytes)
-            .map_err(|e| IpcError::storage(format!("随机 XNonce 生成失败: {e}")))?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key)
-            .map_err(|_| IpcError::storage("XChaCha20-Poly1305 初始化失败"))?;
-        let ciphertext = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: compressed.as_slice(),
-                    aad: header.as_slice(),
-                },
-            )
-            .map_err(|_| IpcError::storage("autofill_index AEAD 加密失败"))?;
-
-        let mut out = Vec::with_capacity(header.len() + NONCE_LEN + ciphertext.len());
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
-        if out.len() > MAX_AUTOFILL_INDEX_BYTES {
-            return Err(IpcError::validation_failed(
-                "autofill_index.enc 实际输出超过 10 MiB 硬上限",
-            ));
-        }
-        Ok(out)
+        anchor_mobile_ffi::autofill::encode_autofill_index(payload, key)
+            .map_err(map_mobile_ffi_err)
     }
 
-    /// 零 Argon2id 直接校验并解密 `autofill_index.enc`。
-    /// 任何体积越界、魔数/版本异常、密文翻 bit、错密钥或错 `vault_id` AAD 均统一拒绝。
+    /// 零 Argon2id 直接校验并解密 `autofill_index.enc`（委托 `anchor_mobile_ffi::autofill` 单真源实现）。
     pub fn decode_autofill_index(
         blob: &[u8],
         expected_vault_id: &str,
         key: &[u8; 32],
     ) -> Result<AutofillIndexPayload, IpcError> {
-        if blob.len() > MAX_AUTOFILL_INDEX_BYTES {
-            return Err(IpcError::validation_failed(format!(
-                "autofill_index.enc 体积超过 10 MiB 硬上限: {} bytes",
-                blob.len()
-            )));
-        }
-        // 最小长度：magic(4) + ver(1) + flags(4) + id_len(2) + id(>=1) + gen(8) + nonce(24) + tag(16)
-        if blob.len() < 4 + 1 + 4 + 2 + 1 + 8 + NONCE_LEN + TAG_LEN {
-            return Err(IpcError::validation_failed("autofill_index.enc 长度不足"));
-        }
-        if &blob[..4] != AUTOFILL_INDEX_MAGIC {
-            return Err(IpcError::validation_failed("autofill_index.enc 魔数不匹配"));
-        }
-        if blob[4] != AUTOFILL_INDEX_VERSION {
-            return Err(IpcError::validation_failed(format!(
-                "不支持的 autofill_index.enc 版本: {}",
-                blob[4]
-            )));
-        }
-        let flags = u32::from_le_bytes([blob[5], blob[6], blob[7], blob[8]]);
-        if (flags & !AUTOFILL_FLAG_ZSTD) != 0 {
-            return Err(IpcError::validation_failed(format!(
-                "未知的 autofill_index.enc 标志位: {flags:#x}"
-            )));
-        }
-        let vault_id_len = u16::from_le_bytes([blob[9], blob[10]]) as usize;
-        let header_len = 11usize.saturating_add(vault_id_len).saturating_add(8);
-        if vault_id_len == 0 || blob.len() < header_len + NONCE_LEN + TAG_LEN {
-            return Err(IpcError::validation_failed("autofill_index.enc 头部截断"));
-        }
-        let vault_id_str = std::str::from_utf8(&blob[11..11 + vault_id_len])
-            .map_err(|_| IpcError::validation_failed("autofill_index.enc vault_id 非法 UTF-8"))?;
-        if vault_id_str != expected_vault_id {
-            return Err(IpcError::validation_failed(
-                "autofill_index.enc vault_id 与目标金库不匹配",
-            ));
-        }
-        let gen_offset = 11 + vault_id_len;
-        let header_generation = u64::from_le_bytes(
-            blob[gen_offset..gen_offset + 8]
-                .try_into()
-                .map_err(|_| IpcError::validation_failed("autofill_index.enc generation 截断"))?,
-        );
-
-        let header = &blob[..header_len];
-        let nonce_bytes = &blob[header_len..header_len + NONCE_LEN];
-        let ciphertext = &blob[header_len + NONCE_LEN..];
-
-        let cipher = XChaCha20Poly1305::new_from_slice(key)
-            .map_err(|_| IpcError::validation_failed("autofill_index 解密密钥非法"))?;
-        let decrypted = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(nonce_bytes),
-                    Payload {
-                        msg: ciphertext,
-                        aad: header,
-                    },
-                )
-                .map_err(|_| {
-                    IpcError::validation_failed("autofill_index.enc 验签解密失败（密钥错误或数据已篡改）")
-                })?,
-        );
-
-        let json_bytes = if (flags & AUTOFILL_FLAG_ZSTD) != 0 {
-            let decoder = zstd::stream::read::Decoder::new(decrypted.as_slice())
-                .map_err(|e| IpcError::validation_failed(format!("zstd 解压器初始化失败: {e}")))?;
-            let mut limited = decoder.take(MAX_DECOMPRESSED_JSON_BYTES + 1);
-            let mut out = Zeroizing::new(Vec::new());
-            limited
-                .read_to_end(&mut out)
-                .map_err(|e| IpcError::validation_failed(format!("autofill_index 解压失败: {e}")))?;
-            if out.len() as u64 > MAX_DECOMPRESSED_JSON_BYTES {
-                return Err(IpcError::validation_failed(
-                    "autofill_index 解压后体积超过安全上限",
-                ));
-            }
-            out
-        } else {
-            decrypted
-        };
-
-        let payload: AutofillIndexPayload = serde_json::from_slice(&json_bytes)
-            .map_err(|e| IpcError::validation_failed(format!("autofill_index JSON 解析失败: {e}")))?;
-        if payload.vault_id != expected_vault_id || payload.generation != header_generation {
-            return Err(IpcError::validation_failed(
-                "autofill_index 头部元数据与密文负载不一致",
-            ));
-        }
-        Ok(payload)
-    }
-
-    /// 规范化域名或 URL：小写化、剥离 scheme/凭据/端口/路径/query/fragment，拒绝 IP 与非法主机名。
-    pub fn normalize_autofill_domain(raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > 2048 {
-            return None;
-        }
-        let after_scheme = if let Some(idx) = trimmed.find("://") {
-            let scheme = &trimmed[..idx];
-            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                return None;
-            }
-            &trimmed[idx + 3..]
-        } else if trimmed.contains(':') && !trimmed.contains('/') {
-            let prefix = trimmed.split(':').next().unwrap_or("");
-            let rest = trimmed.split(':').nth(1).unwrap_or("");
-            if prefix.is_empty() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            trimmed
-        } else {
-            trimmed
-        };
-
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or("");
-        if host_port.starts_with('[') {
-            return None;
-        }
-        let host = host_port
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-
-        if host.is_empty() || host.len() > 253 || !host.contains('.') {
-            return None;
-        }
-        if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return None;
-        }
-        for label in host.split('.') {
-            if label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
-                return None;
-            }
-        }
-        Some(host)
-    }
-
-    /// 严格按标签边界判断域名是否匹配：
-    /// * 精确一致：`github.com` == `github.com`；
-    /// * 注册子域边界：`app.github.com` 命中 `github.com`（`.` 边界，严禁 `evilgithub.com` 误命中 `github.com`）。
-    fn host_matches_boundary(entry_host: &str, query_host: &str) -> bool {
-        if entry_host == query_host {
-            return true;
-        }
-        if query_host.len() > entry_host.len()
-            && query_host.ends_with(entry_host)
-            && query_host.as_bytes()[query_host.len() - entry_host.len() - 1] == b'.'
-        {
-            return true;
-        }
-        if entry_host.len() > query_host.len()
-            && entry_host.ends_with(query_host)
-            && entry_host.as_bytes()[entry_host.len() - query_host.len() - 1] == b'.'
-        {
-            return true;
-        }
-        false
-    }
-
-    /// 在已解密的索引负载中按域名检索匹配凭据（精确匹配优先于子域匹配）。
-    pub fn match_domain<'a>(
-        payload: &'a AutofillIndexPayload,
-        query_domain: &str,
-    ) -> Vec<&'a AutofillEntry> {
-        let Some(query_host) = normalize_autofill_domain(query_domain) else {
-            return Vec::new();
-        };
-        let mut exact = Vec::new();
-        let mut subdomain = Vec::new();
-        for entry in &payload.entries {
-            let Some(entry_host) = normalize_autofill_domain(&entry.domain) else {
-                continue;
-            };
-            if entry_host == query_host {
-                exact.push(entry);
-            } else if host_matches_boundary(&entry_host, &query_host) {
-                subdomain.push(entry);
-            }
-        }
-        exact.extend(subdomain);
-        exact
+        anchor_mobile_ffi::autofill::decode_autofill_index(blob, expected_vault_id, key)
+            .map_err(map_mobile_ffi_err)
     }
 }
 
@@ -926,6 +616,225 @@ mod tests {
         assert_eq!(disk_bytes, blob);
         let decoded = decode_autofill_index(&disk_bytes, "vault_sql_test", &key).unwrap();
         assert_eq!(decoded, payload);
+
+        runtime.lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_crate_desktop_autofill_index_roundtrip_and_ffi_query() {
+        let payload = AutofillIndexPayload {
+            vault_id: "vault_cross_crate_01".to_string(),
+            generation: 11,
+            exported_at_ms: 1_761_000_000_000,
+            entries: vec![
+                AutofillEntry {
+                    entity_id: "ent_gh".to_string(),
+                    domain: "github.com".to_string(),
+                    title: "GitHub".to_string(),
+                    username: Some("octocat".to_string()),
+                    password: "GH-CrossCrate-Pwd!".to_string(),
+                    totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+                    updated_at: 1_761_000_000_000,
+                },
+                AutofillEntry {
+                    entity_id: "ent_uk".to_string(),
+                    domain: "bank.co.uk".to_string(),
+                    title: "UK Bank".to_string(),
+                    username: Some("alice".to_string()),
+                    password: "UK-Bank-Pwd!".to_string(),
+                    totp_secret: None,
+                    updated_at: 1_761_000_000_000,
+                },
+            ],
+        };
+        let key = [0x42u8; 32];
+
+        // 桌面端编码 -> anchor-mobile-ffi 原生解码
+        let blob = encode_autofill_index(&payload, &key).expect("桌面端编码应成功");
+        let mobile_decoded = anchor_mobile_ffi::autofill::decode_autofill_index(
+            &blob,
+            "vault_cross_crate_01",
+            &key,
+        )
+        .expect("anchor-mobile-ffi 应零 Argon2id 解码成功");
+        assert_eq!(mobile_decoded, payload);
+
+        // 桌面端编码 -> anchor-mobile-ffi C-ABI 查询与安全释放
+        let vault_id = b"vault_cross_crate_01";
+        let query = b"https://app.github.com/login";
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            anchor_mobile_ffi::ffi::av_autofill_query_domain_json(
+                blob.as_ptr(),
+                blob.len(),
+                vault_id.as_ptr(),
+                vault_id.len(),
+                key.as_ptr(),
+                key.len(),
+                query.as_ptr(),
+                query.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, anchor_mobile_ffi::ffi::AV_FFI_OK);
+        assert!(!out_ptr.is_null());
+        let json_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        let matched: Vec<AutofillEntry> =
+            serde_json::from_slice(json_slice).expect("FFI 返回应为合法 JSON");
+        unsafe { anchor_mobile_ffi::ffi::av_mobile_free_buffer(out_ptr, out_len) };
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].entity_id, "ent_gh");
+        assert_eq!(matched[0].password, "GH-CrossCrate-Pwd!");
+
+        // 多级公共后缀防穿透：查询 co.uk 不得误命中 bank.co.uk
+        let mut uk_out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut uk_out_len: usize = 0;
+        let uk_query = b"co.uk";
+        let uk_rc = unsafe {
+            anchor_mobile_ffi::ffi::av_autofill_query_domain_json(
+                blob.as_ptr(),
+                blob.len(),
+                vault_id.as_ptr(),
+                vault_id.len(),
+                key.as_ptr(),
+                key.len(),
+                uk_query.as_ptr(),
+                uk_query.len(),
+                &mut uk_out_ptr,
+                &mut uk_out_len,
+            )
+        };
+        assert_eq!(uk_rc, anchor_mobile_ffi::ffi::AV_FFI_OK);
+        let uk_slice = unsafe { std::slice::from_raw_parts(uk_out_ptr, uk_out_len) };
+        let uk_matched: Vec<AutofillEntry> = serde_json::from_slice(uk_slice).unwrap();
+        unsafe { anchor_mobile_ffi::ffi::av_mobile_free_buffer(uk_out_ptr, uk_out_len) };
+        assert!(uk_matched.is_empty(), "公共后缀 co.uk 严禁误命中 bank.co.uk");
+    }
+
+    #[test]
+    fn cross_crate_desktop_avdelta_envelope_verified_and_decrypted_by_mobile_ffi() {
+        use crate::core::sync::delta::{
+            build_delta_envelope, DeltaPayload, DELTA_FORMAT_VERSION, GENESIS_HASH,
+        };
+        use crate::core::sync::identity::ensure_device_identity;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_cross_crate_delta_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+        let sync_key = [0x99u8; 32];
+        let vault_id = "vault_delta_interop";
+        let (envelope_json, expected_pub_b64, expected_device_id) = runtime
+            .with_session(|session| {
+                let identity = ensure_device_identity(&session.db, &session.cold)?;
+                let payload = DeltaPayload {
+                    format_version: DELTA_FORMAT_VERSION,
+                    vault_id: vault_id.to_string(),
+                    device_id: identity.device_id.clone(),
+                    device_name: "Desktop-Win11".to_string(),
+                    seq_no: 1,
+                    created_at: 1_761_000_123_000,
+                    ops: Vec::new(),
+                    blobs: Vec::new(),
+                };
+                let envelope = build_delta_envelope(
+                    &sync_key,
+                    1,
+                    GENESIS_HASH,
+                    1_761_000_123_000,
+                    &payload,
+                    &identity,
+                )?;
+                let json = serde_json::to_vec(&envelope)
+                    .map_err(|e| IpcError::storage(format!("序列化测试 envelope 失败: {e}")))?;
+                Ok((json, identity.public_key_b64, identity.device_id))
+            })
+            .expect("构建桌面端 .avdelta 失败");
+
+        // 1) Rust 侧跨 crate 验签与解密双向对齐
+        let verified = anchor_mobile_ffi::delta_verify::verify_delta_envelope_json(
+            &envelope_json,
+            vault_id,
+            &expected_device_id,
+            1,
+            &expected_pub_b64,
+        )
+        .expect("mobile-ffi 应通过桌面端 .avdelta 验签");
+        assert_eq!(verified.vault_id, vault_id);
+        assert_eq!(verified.device_id, expected_device_id);
+        assert_eq!(verified.seq_no, 1);
+
+        let plaintext = anchor_mobile_ffi::delta_verify::decrypt_verified_delta_json(
+            &envelope_json,
+            &sync_key,
+            vault_id,
+            &expected_device_id,
+            1,
+            GENESIS_HASH,
+            &expected_pub_b64,
+        )
+        .expect("mobile-ffi 应正确解密桌面端 .avdelta 载荷");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&plaintext).expect("解密载荷应为合法 JSON");
+        assert_eq!(parsed["vault_id"], vault_id);
+        assert_eq!(parsed["device_name"], "Desktop-Win11");
+
+        // 2) C-ABI av_delta_verify_envelope 互操作验收
+        let rc = unsafe {
+            anchor_mobile_ffi::ffi::av_delta_verify_envelope(
+                envelope_json.as_ptr(),
+                envelope_json.len(),
+                vault_id.as_ptr(),
+                vault_id.len(),
+                expected_device_id.as_ptr(),
+                expected_device_id.len(),
+                1,
+                expected_pub_b64.as_ptr(),
+                expected_pub_b64.len(),
+            )
+        };
+        assert_eq!(rc, anchor_mobile_ffi::ffi::AV_FFI_OK);
+
+        // 3) 篡改信封头部字段后必须拒绝（Rust API 与 C-ABI 双重拦截）
+        let mut tampered: serde_json::Value = serde_json::from_slice(&envelope_json).unwrap();
+        tampered["device_name"] = serde_json::Value::String("Tampered-Device".to_string());
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        assert!(
+            anchor_mobile_ffi::delta_verify::verify_delta_envelope_json(
+                &tampered_bytes,
+                vault_id,
+                &expected_device_id,
+                1,
+                &expected_pub_b64,
+            )
+            .is_err(),
+            "篡改 envelope 头部字段后必须验签失败"
+        );
+        let tampered_rc = unsafe {
+            anchor_mobile_ffi::ffi::av_delta_verify_envelope(
+                tampered_bytes.as_ptr(),
+                tampered_bytes.len(),
+                vault_id.as_ptr(),
+                vault_id.len(),
+                expected_device_id.as_ptr(),
+                expected_device_id.len(),
+                1,
+                expected_pub_b64.as_ptr(),
+                expected_pub_b64.len(),
+            )
+        };
+        assert_ne!(tampered_rc, anchor_mobile_ffi::ffi::AV_FFI_OK);
 
         runtime.lock();
         let _ = fs::remove_dir_all(&dir);
