@@ -115,11 +115,11 @@ export interface ExecBlindHandleResponse {
 }
 
 export const MCP_OUTWARD_TOOL_WHITELIST: readonly string[] = [
-  "vault_search_metadata",
-  "vault_get_metadata",
-  "vault_request_blind_handle",
-  "vault_exec_blind_handle",
-  "vault_list_pending_auth",
+  "vault.list_entities_summary",
+  "vault.get_entity_metadata",
+  "vault.check_risk_propagation",
+  "vault.propose_change",
+  "vault.request_blind_handle",
 ];
 
 function previewDefaultStatus(enabled = false): McpHostStatusDto {
@@ -198,7 +198,19 @@ export async function manageMcpWhitelist(
 
 export async function listMcpPendingAuth(): Promise<McpPendingAuthDto[]> {
   if (!hasTauriRuntime()) {
-    return [];
+    return getMcpTransientSnapshot().authRequests.map((r) => ({
+      request_id: r.request_id,
+      client_id: "preview-client",
+      client_name: r.client_name,
+      entity_id: "preview-entity",
+      target_entity_label: r.target_entity_label,
+      secret_kind: "ssh_key",
+      env_var_name: "AV_BLIND_HANDLE",
+      allowed_program: "ssh-keygen",
+      action_summary: r.action_summary,
+      created_at_ms: Math.max(0, r.expires_at_ms - 60_000),
+      expires_at_ms: r.expires_at_ms,
+    }));
   }
   return await invoke<McpPendingAuthDto[]>("vault_mcp_list_pending_auth");
 }
@@ -207,14 +219,24 @@ export async function resolveMcpAuth(
   request: ResolveMcpAuthRequest,
 ): Promise<ResolveMcpAuthResponse> {
   if (!hasTauriRuntime()) {
+    const prevSeq = resolveSeq;
     removeMcpAuthRequest(request.request_id);
+    if (resolveSeq === prevSeq) {
+      resolveSeq += 1;
+      emitSnapshot();
+    }
     return {
       request_id: request.request_id,
       approved: request.approve,
     };
   }
   const resp = await invoke<ResolveMcpAuthResponse>("vault_mcp_resolve_auth", { request });
+  const prevSeq = resolveSeq;
   removeMcpAuthRequest(request.request_id);
+  if (resolveSeq === prevSeq) {
+    resolveSeq += 1;
+    emitSnapshot();
+  }
   return resp;
 }
 
@@ -240,6 +262,7 @@ export interface McpTransientSnapshot {
   authRequests: McpAuthRequestedEvent[];
   status: McpHostStatusDto | null;
   clearSeq: number;
+  resolveSeq: number;
 }
 
 type McpEventListener = (snapshot: McpTransientSnapshot) => void;
@@ -248,12 +271,14 @@ const listeners = new Set<McpEventListener>();
 let authRequests: McpAuthRequestedEvent[] = [];
 let latestStatus: McpHostStatusDto | null = null;
 let clearSeq = 0;
+let resolveSeq = 0;
 
 function emitSnapshot(): void {
   const snap: McpTransientSnapshot = {
     authRequests: [...authRequests],
     status: latestStatus ? { ...latestStatus, recent_audit: [...latestStatus.recent_audit] } : null,
     clearSeq,
+    resolveSeq,
   };
   for (const fn of listeners) {
     fn(snap);
@@ -267,6 +292,7 @@ export function getMcpTransientSnapshot(): McpTransientSnapshot {
     authRequests: [...authRequests],
     status: latestStatus ? { ...latestStatus, recent_audit: [...latestStatus.recent_audit] } : null,
     clearSeq,
+    resolveSeq,
   };
 }
 
@@ -286,6 +312,7 @@ export function removeMcpAuthRequest(requestId: string): void {
   const next = authRequests.filter((x) => x.request_id !== requestId);
   if (next.length !== authRequests.length) {
     authRequests = next;
+    resolveSeq += 1;
     emitSnapshot();
   }
 }

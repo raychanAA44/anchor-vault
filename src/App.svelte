@@ -41,7 +41,7 @@
     type McpAuthRequestedEvent,
     type McpHostStatusDto,
   } from "./lib/ipc/mcpBridge";
-  import { clearClipboardLease, sharedClipboardLease } from "./lib/stores/clipboardLease.svelte";
+  import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import { applyPhysicsCssVars } from "./lib/shared-ux/shared-tokens";
   import {
     dispatchBehavior,
@@ -323,7 +323,7 @@
     registerVaultLockHandler(triggerManualLock);
     const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
       if (hidden) {
-        sharedClipboardLease.wipeAll();
+        clearClipboardLease();
       }
       void handleVisibilityOrBlurChange(hidden, lifecycleHandlers);
     });
@@ -528,7 +528,7 @@
       if (appState.mask) {
         privacyWaveSeq += 1;
         privacyWaveActive = true;
-        sharedClipboardLease.wipeAll();
+        clearClipboardLease();
         dispatchBehavior("lock", { target: "privacy-shield" });
       } else {
         dispatchBehavior("restore", { target: "privacy-shield" });

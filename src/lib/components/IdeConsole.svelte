@@ -1515,6 +1515,9 @@
             {/if}
             <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
           </div>
+          {#if stagingError}
+            <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
+          {/if}
           {#if scannerApprovedIds.length > 0}
             <div class="scanner-direct">
               {#each scannerApprovedIds as sid (sid)}

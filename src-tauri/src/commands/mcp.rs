@@ -5,13 +5,12 @@ use tauri::{Emitter, State};
 use crate::core::mcp_server::{blind_exec, global_mcp_host_manager};
 use crate::ipc::{
     ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError, ManageMcpWhitelistRequest,
-    ManageMcpWhitelistResponse, McpAuthRequestedEvent, McpHostStatusDto, McpPendingAuthDto,
-    McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse, SetMcpEnabledRequest,
+    ManageMcpWhitelistResponse, McpHostStatusDto, McpPendingAuthDto, McpWhitelistAction,
+    ResolveMcpAuthRequest, ResolveMcpAuthResponse, SetMcpEnabledRequest,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
 
-pub const EVENT_MCP_AUTH_REQUESTED: &str = "vault://mcp-auth-requested";
 pub const EVENT_MCP_STATUS_CHANGED: &str = "vault://mcp-status-changed";
 
 fn validate_mcp_sensitive_preconditions(
@@ -29,17 +28,6 @@ fn validate_mcp_sensitive_preconditions(
 
 fn emit_mcp_status_changed(app: &tauri::AppHandle, status: &McpHostStatusDto) {
     let _ = app.emit(EVENT_MCP_STATUS_CHANGED, status);
-}
-
-pub(crate) fn emit_mcp_auth_requested(app: &tauri::AppHandle, pending: &McpPendingAuthDto) {
-    let payload = McpAuthRequestedEvent {
-        request_id: pending.request_id.clone(),
-        client_name: pending.client_name.clone(),
-        action_summary: pending.action_summary.clone(),
-        target_entity_label: pending.target_entity_label.clone(),
-        expires_at_ms: pending.expires_at_ms,
-    };
-    let _ = app.emit(EVENT_MCP_AUTH_REQUESTED, payload);
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -110,17 +98,14 @@ pub fn vault_mcp_manage_whitelist(
     })
 }
 
+fn list_pending_auth_readonly(now_ms: i64) -> Vec<McpPendingAuthDto> {
+    global_mcp_host_manager().list_pending_auth(now_ms)
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_mcp_list_pending_auth(
-    app: tauri::AppHandle,
-    _state: State<'_, VaultRuntime>,
-) -> Vec<McpPendingAuthDto> {
+pub fn vault_mcp_list_pending_auth(_state: State<'_, VaultRuntime>) -> Vec<McpPendingAuthDto> {
     let now_ms = crate::mail::parser::now_millis();
-    let items = global_mcp_host_manager().list_pending_auth(now_ms);
-    if let Some(first) = items.first() {
-        emit_mcp_auth_requested(&app, first);
-    }
-    items
+    list_pending_auth_readonly(now_ms)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -140,8 +125,32 @@ pub fn vault_mcp_resolve_auth(
     Ok(resp)
 }
 
+async fn run_blind_command_blocking(
+    program: String,
+    args: Vec<String>,
+    env_var_name: String,
+    secret: zeroize::Zeroizing<String>,
+    active_mail_otps: Vec<zeroize::Zeroizing<String>>,
+    timeout_secs: u64,
+    now_ms: i64,
+) -> Result<ExecBlindHandleResponse, IpcError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        blind_exec::execute_blind_command(
+            &program,
+            &args,
+            &env_var_name,
+            &secret,
+            &active_mail_otps,
+            timeout_secs,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|e| IpcError::new(crate::ipc::IpcErrorCode::Internal, format!("盲句柄执行任务调度失败: {e}")))?
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_mcp_exec_blind_handle(
+pub async fn vault_mcp_exec_blind_handle(
     app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: ExecBlindHandleRequest,
@@ -171,15 +180,16 @@ pub fn vault_mcp_exec_blind_handle(
     let timeout = request
         .timeout_secs
         .unwrap_or(blind_exec::MAX_BLIND_EXEC_TIMEOUT_SECS);
-    let exec_result = blind_exec::execute_blind_command(
-        &request.program,
-        &request.args,
-        &record.env_var_name,
-        &secret,
-        &active_mail_otps,
+    let exec_result = run_blind_command_blocking(
+        request.program,
+        request.args,
+        record.env_var_name,
+        secret,
+        active_mail_otps,
         timeout,
         now_ms,
-    )?;
+    )
+    .await?;
 
     let status = mgr.status(state.is_locked(), now_ms);
     emit_mcp_status_changed(&app, &status);
@@ -229,5 +239,31 @@ mod tests {
         assert_eq!(err.code, crate::ipc::IpcErrorCode::CryptoLocked);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_pending_auth_readonly_is_pure_and_idempotent() {
+        let now_ms = crate::mail::parser::now_millis();
+        let first = list_pending_auth_readonly(now_ms);
+        let second = list_pending_auth_readonly(now_ms);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn run_blind_command_blocking_dispatches_via_spawn_blocking() {
+        let now_ms = crate::mail::parser::now_millis();
+        let secret = zeroize::Zeroizing::new("secret_probe_value_9988".to_string());
+        let otps = vec![zeroize::Zeroizing::new("123456".to_string())];
+        let err = tauri::async_runtime::block_on(run_blind_command_blocking(
+            "".to_string(),
+            vec![],
+            "AV_TEST_SECRET".to_string(),
+            secret,
+            otps,
+            5,
+            now_ms,
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
     }
 }

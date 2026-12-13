@@ -559,9 +559,9 @@
                 role="img"
                 aria-label={zh ? "离线一次性配对视觉矩阵" : "Offline pairing visual matrix"}
               >
-                <rect x="0" y="0" width="21" height="21" fill="var(--bg-canvas, #ffffff)" />
+                <rect x="0" y="0" width="21" height="21" fill="#FAF7F0" />
                 {#each qrCells as cell (`${cell.x}-${cell.y}`)}
-                  <rect x={cell.x} y={cell.y} width="1" height="1" fill="var(--text-1, #111827)" />
+                  <rect x={cell.x} y={cell.y} width="1" height="1" fill="#1A1917" />
                 {/each}
               </svg>
               <div class="sc-pair-meta">
@@ -690,7 +690,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 14px 16px;
-    border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    border-bottom: 1px solid var(--l-1);
   }
   .sc-head-l {
     display: flex;
@@ -704,13 +704,13 @@
   }
   .sc-sub {
     font-size: 11px;
-    color: var(--text-3, #8f98a8);
+    color: var(--t-3);
     margin-top: 2px;
   }
   .sc-close {
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    border: 1px solid var(--l-2);
     background: transparent;
-    color: var(--text-2, #c5ccd8);
+    color: var(--t-2);
     width: 28px;
     height: 28px;
     border-radius: 6px;
@@ -734,13 +734,13 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: 8px;
-    border: 1px solid var(--warn, #d99b26);
-    background: rgba(217, 155, 38, 0.1);
+    border: 1px solid var(--warn);
+    background: var(--act);
     font-size: 11px;
   }
   .sc-card {
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.09));
-    background: var(--bg-card, rgba(255, 255, 255, 0.02));
+    border: 1px solid var(--l-1);
+    background: var(--bg-0);
     border-radius: 8px;
     padding: 12px;
     display: flex;
@@ -761,37 +761,37 @@
     margin: 0;
     font-size: 11.5px;
     line-height: 1.45;
-    color: var(--text-3, #8f98a8);
+    color: var(--t-3);
   }
   .sc-toggle {
     padding: 2px 10px;
     border-radius: 999px;
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.16));
+    border: 1px solid var(--l-2);
     background: transparent;
-    color: var(--text-2, #c5ccd8);
+    color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
   }
   .sc-toggle.on {
-    border-color: var(--accent, #d8a648);
-    background: rgba(216, 166, 72, 0.16);
-    color: var(--accent, #d8a648);
+    border-color: var(--gold);
+    background: var(--act);
+    color: var(--gold);
   }
   .sc-field {
     display: flex;
     flex-direction: column;
     gap: 4px;
     font-size: 11px;
-    color: var(--text-2, #c5ccd8);
+    color: var(--t-2);
   }
   .sc-input {
     width: 100%;
     box-sizing: border-box;
     padding: 6px 8px;
     border-radius: 6px;
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-    background: var(--bg-input, rgba(0, 0, 0, 0.2));
-    color: var(--text-1, #eef1f7);
+    border: 1px solid var(--l-2);
+    background: var(--bg-in);
+    color: var(--t-1);
     font-size: 11.5px;
   }
   .sc-grid-2 {
@@ -805,8 +805,8 @@
     padding: 1px 6px;
     border-radius: 4px;
     font-size: 10px;
-    background: rgba(46, 184, 114, 0.16);
-    color: var(--ok, #38c172);
+    background: var(--act);
+    color: var(--ok);
   }
   .sc-actions {
     display: flex;
@@ -817,17 +817,17 @@
   .sc-err {
     padding: 6px 8px;
     border-radius: 6px;
-    background: rgba(220, 68, 68, 0.12);
-    border: 1px solid rgba(220, 68, 68, 0.35);
-    color: var(--danger, #f26d6d);
+    background: var(--bg-0);
+    border: 1px solid var(--err);
+    color: var(--err);
     font-size: 11px;
   }
   .sc-warn {
     padding: 6px 8px;
     border-radius: 6px;
-    background: rgba(217, 155, 38, 0.12);
-    border: 1px solid rgba(217, 155, 38, 0.35);
-    color: var(--warn, #e5b34b);
+    background: var(--bg-0);
+    border: 1px solid var(--warn);
+    color: var(--warn);
     font-size: 11px;
   }
   .sc-pair-box {
@@ -836,12 +836,12 @@
     align-items: flex-start;
     padding: 8px;
     border-radius: 6px;
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    border: 1px solid var(--l-1);
   }
   .sc-qr {
     flex-shrink: 0;
     border-radius: 4px;
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    border: 1px solid var(--l-2);
   }
   .sc-pair-meta {
     flex: 1;
@@ -858,17 +858,17 @@
   }
   .sc-ttl {
     font-size: 10.5px;
-    color: var(--accent, #d8a648);
+    color: var(--gold);
   }
   .sc-sub-head {
     font-size: 11px;
-    color: var(--text-2, #c5ccd8);
+    color: var(--t-2);
     margin-top: 4px;
   }
   .sc-receipt {
     padding: 8px;
     border-radius: 6px;
-    border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+    border: 1px solid var(--l-1);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -878,21 +878,21 @@
     align-items: center;
     gap: 6px;
     font-size: 11px;
-    color: var(--ok, #38c172);
+    color: var(--ok);
   }
   .sc-bar-track {
     height: 5px;
     border-radius: 999px;
-    background: var(--border, rgba(255, 255, 255, 0.1));
+    background: var(--l-1);
     overflow: hidden;
   }
   .sc-bar-fill {
     height: 100%;
-    background: var(--accent, #d8a648);
+    background: var(--gold);
   }
   .sc-path {
     font-size: 10.5px;
-    color: var(--text-3, #8f98a8);
+    color: var(--t-3);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

@@ -161,7 +161,11 @@
     <div class="nb-copy">
       <strong>{activeMcpAuth.client_name}</strong>
       <span>
-        {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
+        {#if appState.mask}
+          •••••• · ••••••
+        {:else}
+          {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
+        {/if}
       </span>
       <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
       {#if appState.mask}
@@ -230,7 +234,7 @@
   .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
   .mcp-auth-bar.stacked { top: calc(var(--h-topbar) + 38px); }
   .nb-icon.mcp { color: var(--gold); }
-  .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; }
+  .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .nb-mask { color: var(--warn); font-size: 10.5px; flex-shrink: 0; }
   .nb-close {
     border: none; background: transparent; color: var(--t-4); display: inline-flex;

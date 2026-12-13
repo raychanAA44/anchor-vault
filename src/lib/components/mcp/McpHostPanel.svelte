@@ -2,6 +2,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { claimClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     extractMcpErrorMessage,
     getMcpStatus,
@@ -24,6 +25,7 @@
   let clients = $state<McpClientWhitelistItemDto[]>([]);
   let pendingAuths = $state<McpPendingAuthDto[]>([]);
   let nowMs = $state(Date.now());
+  const activePendingAuths = $derived(pendingAuths.filter((r) => r.expires_at_ms > nowMs));
 
   let newClientId = $state("");
   let newClientName = $state("");
@@ -34,6 +36,7 @@
   let panelError = $state<string | null>(null);
 
   let lastClearSeq = -1;
+  let lastResolveSeq = -1;
   let unsubEvents: (() => void) | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -164,13 +167,20 @@
   }
 
   async function copyHandshakeToken(): Promise<void> {
-    if (!issuedHandshakeToken) return;
+    if (!issuedHandshakeToken || appState.locked) return;
+    if (fullMaskBlocked) {
+      panelError = zh
+        ? "全防窥遮蔽模式已阻断复制握手令牌（PRIVACY_MASK_BLOCKED）"
+        : "Clipboard copy blocked (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
     try {
       await navigator.clipboard.writeText(issuedHandshakeToken);
+      claimClipboardLease("mcp:handshake-token", 30_000, zh ? "MCP 握手令牌" : "MCP handshake token");
       showToast(
         zh
-          ? "已复制一次性握手令牌（请立即保存，收起后不可再查看）"
-          : "Copied one-time handshake token",
+          ? "已复制一次性握手令牌（30s 后自动清空剪贴板）"
+          : "Copied one-time handshake token (30s clipboard lease)",
       );
     } catch {
       showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
@@ -225,11 +235,24 @@
       if (snap.status) {
         hostStatus = snap.status;
       }
-      if (!appState.locked && snap.authRequests.length > 0) {
+      const resolveChanged = lastResolveSeq !== -1 && snap.resolveSeq !== lastResolveSeq;
+      lastResolveSeq = snap.resolveSeq;
+      const activeIds = new Set(snap.authRequests.map((r) => r.request_id));
+      if (snap.authRequests.length === 0) {
+        pendingAuths = [];
+      } else {
+        pendingAuths = pendingAuths.filter((r) => activeIds.has(r.request_id));
+      }
+      if (!appState.locked && (snap.authRequests.length > 0 || resolveChanged)) {
         void listMcpPendingAuth().then((items) => {
           pendingAuths = items;
           nowMs = Date.now();
         }).catch(() => {});
+        if (resolveChanged) {
+          void getMcpStatus().then((st) => {
+            hostStatus = st;
+          }).catch(() => {});
+        }
       }
     });
     tickTimer = setInterval(() => {
@@ -287,7 +310,7 @@
     <span>·</span>
     <span>{zh ? `白名单 ${hostStatus?.whitelisted_clients_count ?? clients.length}` : `clients ${hostStatus?.whitelisted_clients_count ?? clients.length}`}</span>
     <span>·</span>
-    <span>{zh ? `待审 ${pendingAuths.length}` : `pending ${pendingAuths.length}`}</span>
+    <span>{zh ? `待审 ${activePendingAuths.length}` : `pending ${activePendingAuths.length}`}</span>
     <span>·</span>
     <span>{zh ? `活跃句柄 ${hostStatus?.active_blind_handles_count ?? 0}` : `handles ${hostStatus?.active_blind_handles_count ?? 0}`}</span>
   </div>
@@ -358,15 +381,24 @@
               : "One-time handshake token (shown once)"}
           </span>
           <div class="mhp-token-acts">
-            <button type="button" class="btn btn-xs btn-gold" onclick={() => { void copyHandshakeToken(); }}>
-              {zh ? "复制" : "Copy"}
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={fullMaskBlocked}
+              onclick={() => { void copyHandshakeToken(); }}
+            >
+              {#if clipboardLease.activeId === "mcp:handshake-token" && clipboardLease.remainingSec > 0}
+                <span class="f-mono" style="font-variant-numeric: tabular-nums;">✓ {clipboardLease.remainingSec}s</span>
+              {:else}
+                {zh ? "复制" : "Copy"}
+              {/if}
             </button>
             <button type="button" class="btn btn-xs" onclick={() => { issuedHandshakeToken = null; }}>
               {zh ? "收起" : "Hide"}
             </button>
           </div>
         </div>
-        <code class="mhp-token-val">{issuedHandshakeToken}</code>
+        <code class="mhp-token-val">{fullMaskBlocked ? "••••••••••••••••••••" : issuedHandshakeToken}</code>
       </div>
     {/if}
 
@@ -401,22 +433,26 @@
     <div class="mhp-sec-title f-mono">
       {zh ? "待审 60s 盲句柄授权" : "Pending 60s Blind-Handle Requests"}
     </div>
-    {#if pendingAuths.length === 0}
+    {#if activePendingAuths.length === 0}
       <div class="mhp-empty f-mono">
         {zh ? "当前无待审外向盲句柄请求" : "No pending blind-handle requests"}
       </div>
     {:else}
       <div class="mhp-list">
-        {#each pendingAuths as req (req.request_id)}
+        {#each activePendingAuths as req (req.request_id)}
           {@const secs = remainingSecs(req.expires_at_ms)}
           {#if secs > 0}
             <div class="mhp-row mhp-auth-row">
               <div class="mhp-row-meta">
                 <span class="mhp-row-name">
-                  {req.client_name} · {req.target_entity_label}
+                  {req.client_name} · {fullMaskBlocked ? "••••••" : req.target_entity_label}
                 </span>
                 <span class="mhp-row-sub f-mono">
-                  {req.action_summary} · {req.allowed_program} · {secs}s
+                  {#if fullMaskBlocked}
+                    •••••• · •••••• · {secs}s · PRIVACY_MASK_BLOCKED
+                  {:else}
+                    {req.action_summary} · {req.allowed_program} · {secs}s
+                  {/if}
                 </span>
               </div>
               <div class="mhp-auth-acts">
@@ -478,6 +514,7 @@
     padding: 5px 8px;
     border: 1px solid var(--l-1);
     background: var(--bg-0);
+    border-radius: 7px;
     font-size: 11px;
     color: var(--t-3);
   }
@@ -530,7 +567,7 @@
     border: 1px solid var(--l-1);
     background: var(--bg-0);
     color: var(--t-3);
-    border-radius: 3px;
+    border-radius: 5px;
   }
   .mhp-badge.wall {
     border-color: var(--err);
@@ -548,12 +585,13 @@
     background: var(--bg-0);
     color: var(--t-1);
     font-size: 11.5px;
-    border-radius: 4px;
+    border-radius: 7px;
   }
   .mhp-token-box {
     padding: 6px 8px;
     border: 1px solid var(--l-g);
     background: var(--bg-0);
+    border-radius: 7px;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -595,7 +633,7 @@
     padding: 5px 8px;
     border: 1px solid var(--l-1);
     background: var(--bg-0);
-    border-radius: 4px;
+    border-radius: 7px;
   }
   .mhp-auth-row {
     border-color: var(--l-g);
@@ -620,6 +658,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
   .mhp-auth-acts {
     display: flex;
