@@ -9,11 +9,12 @@
     vaultStore,
     getScopedLedgerReport,
   } from "../stores/vaultStore.svelte";
-  import { formatMinorCurrency } from "../vault/billingLedger";
+  import { formatDisambiguatedCurrency } from "../vault/currencyDisplay";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VaultIcon from "./VaultIcon.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import type { QuickAddAccountRecord } from "../types";
+  import { dispatchBehavior } from "../shared-ux/shared-ui";
 
   let {
     embedded = true,
@@ -28,6 +29,7 @@
   let filterMode = $state<FilterMode>("all");
   let searchQuery = $state("");
   let focusedNodeId = $state<string | null>(null);
+  let pulseSeq = $state(0);
 
   // 平移与缩放状态
   let panX = $state(0);
@@ -54,6 +56,8 @@
     domain?: string;
     profileId: string;
     risk?: boolean;
+    expired?: boolean;
+    hasConflict?: boolean;
     badge?: string;
     account?: QuickAddAccountRecord;
   }
@@ -65,6 +69,7 @@
     kind: "sso_parent" | "billing_card" | "profile_bind" | "implicit_pwd" | "conflict_cross";
     label: string;
     riskEdge?: boolean;
+    severity?: "expired" | "conflict";
   }
 
   const CARD_META: Array<{ id: string; profileId: string; label: string; expired?: boolean }> = [
@@ -117,17 +122,20 @@
       const load = cardMonthlyMap.get(c.id);
       const badge =
         load && load.monthly > 0
-          ? `${formatMinorCurrency(load.monthly, "CNY")}/${zh ? "月" : "mo"}`
+          ? `${formatDisambiguatedCurrency(load.monthly, "CNY")}/${zh ? "月" : "mo"}`
           : undefined;
+      const hasCrossConflict = !c.expired && accounts.some((a) => a.payment_method_id === c.id && a.profile_id !== c.profileId);
       nodes.push({
         id: c.id,
         kind: "card",
         label: c.label,
-        sub: c.expired ? (zh ? "已过期" : "Expired") : (zh ? "支付卡" : "Card"),
+        sub: c.expired ? (zh ? "已过期" : "Expired") : hasCrossConflict ? (zh ? "跨档混用" : "Cross-Profile") : (zh ? "支付卡" : "Card"),
         x: 345,
         y,
         profileId: c.profileId,
         risk: Boolean(c.expired),
+        expired: Boolean(c.expired),
+        hasConflict: hasCrossConflict,
         badge,
       });
       if (profiles.some((p) => p.id === c.profileId)) {
@@ -162,6 +170,7 @@
             kind: "implicit_pwd",
             label: zh ? "密码复用隐联" : "Reused Password",
             riskEdge: true,
+            severity: "expired",
           });
         }
       }
@@ -230,10 +239,13 @@
           source: a.payment_method_id,
           target: a.id,
           kind: crossProfile ? "conflict_cross" : "billing_card",
-          label: crossProfile
-            ? (zh ? "跨档案扣款冲突" : "Cross-Profile Billing")
-            : (zh ? "扣款卡绑定" : "Billing Card"),
+          label: isExpiredCard
+            ? (zh ? "过期卡续费风险" : "Expired Card Risk")
+            : crossProfile
+              ? (zh ? "跨档案扣款冲突" : "Cross-Profile Billing")
+              : (zh ? "扣款卡绑定" : "Billing Card"),
           riskEdge: Boolean(crossProfile || isExpiredCard),
+          severity: isExpiredCard ? "expired" : crossProfile ? "conflict" : undefined,
         });
       }
     }
@@ -266,12 +278,28 @@
     const directEdges = topology.edges.filter(
       (e) => e.source === focusedNode.id || e.target === focusedNode.id,
     );
+    const accountLinks = directEdges.filter((e) => e.kind !== "profile_bind");
     const ssoChildren = topology.edges.filter(
       (e) => e.kind === "sso_parent" && e.source === focusedNode.id,
     ).length;
+    const expiredLinks = directEdges.filter((e) => e.severity === "expired").length;
+    const conflictLinks = directEdges.filter((e) => e.severity === "conflict").length;
+    let riskKind: "expired" | "conflict" | "normal" = "normal";
+    let riskReason = "";
+    if (focusedNode.expired || expiredLinks > 0) {
+      riskKind = "expired";
+      const n = Math.max(1, expiredLinks || accountLinks.length);
+      riskReason = zh ? `卡片已过期 · ${n} 项续费中断风险` : `Expired card · ${n} renewal risk`;
+    } else if (focusedNode.hasConflict || conflictLinks > 0) {
+      riskKind = "conflict";
+      const n = Math.max(1, accountLinks.length || directEdges.length);
+      riskReason = zh ? `跨档案混用 · 关联 ${n} 个账号` : `Cross-profile card · ${n} accounts`;
+    }
     return {
       linkCount: directEdges.length,
       ssoChildren,
+      riskKind,
+      riskReason,
     };
   });
 
@@ -392,6 +420,20 @@
     zoom = Math.min(1.45, Math.max(0.68, Number((zoom + delta).toFixed(2))));
   }
 
+  function focusNode(n: TopoNode) {
+    if (focusedNodeId === n.id) {
+      focusedNodeId = null;
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    focusedNodeId = n.id;
+    pulseSeq += 1;
+    panX = Math.max(-180, Math.min(180, Math.round((560 - n.x) * 0.35)));
+    panY = Math.max(-110, Math.min(110, Math.round((280 - n.y) * 0.35)));
+    dispatchBehavior("select", { gestureId: `graph:focus:${pulseSeq}`, target: n.id });
+  }
+
   function resetView() {
     panX = 0;
     panY = 0;
@@ -409,9 +451,10 @@
     />
 
     <div class="vg-legend" aria-label={zh ? "边线语义图例" : "Edge legend"}>
-      <span class="vg-leg-item"><i class="vg-leg-line sso"></i>{zh ? "SSO 父子依赖" : "SSO Dependency"}</span>
-      <span class="vg-leg-item"><i class="vg-leg-line bind"></i>{zh ? "正常归属 / 扣款" : "Normal Binding"}</span>
-      <span class="vg-leg-item"><i class="vg-leg-line risk"></i>{zh ? "风险 / 冲突传导" : "Risk / Conflict"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line bind"></i>{zh ? "正常绑定" : "Binding"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line sso"></i>{zh ? "SSO 依赖" : "SSO"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line conflict"></i>{zh ? "跨档冲突" : "Cross-Profile"}</span>
+      <span class="vg-leg-item"><i class="vg-leg-line risk"></i>{zh ? "过期风险" : "Expired Risk"}</span>
     </div>
 
     <div class="vg-search">
@@ -444,25 +487,43 @@
       <svg class="vg-edges-svg" viewBox="0 0 1120 560" width="1120" height="560" aria-hidden="true">
         <defs>
           <marker id="vg-arrow-sso" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 1 1 L 9 5 L 1 9 z" fill="#60A5FA" />
+            <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--steel)" />
           </marker>
         </defs>
 
         {#each topology.edges as e (e.id)}
           {@const dimmed = isEdgeDimmed(e)}
           {@const isFocusedEdge = Boolean(focusNeighbors && !dimmed)}
+          {@const pathD = buildCurvePath(e)}
+          {@const shouldPulse = isFocusedEdge && (e.kind === "sso_parent" || Boolean(e.riskEdge))}
           <path
-            d={buildCurvePath(e)}
+            d={pathD}
             class="vg-edge"
             class:sso={e.kind === "sso_parent"}
             class:normal={!e.riskEdge && e.kind !== "sso_parent"}
-            class:risk={Boolean(e.riskEdge)}
+            class:risk={e.severity === "expired"}
+            class:conflict={e.severity === "conflict"}
             class:focused={isFocusedEdge}
             class:dimmed={dimmed}
             data-edge-kind={e.kind}
+            data-edge-severity={e.severity ?? "normal"}
             data-edge-risk={e.riskEdge ? "true" : "false"}
             marker-end={e.kind === "sso_parent" ? "url(#vg-arrow-sso)" : undefined}
           />
+          {#if shouldPulse}
+            {#key `${pulseSeq}:${e.id}`}
+              <path
+                d={pathD}
+                class="vg-dir-pulse"
+                class:is-risk={e.severity === "expired"}
+                class:is-conflict={e.severity === "conflict"}
+                class:is-sso={e.kind === "sso_parent"}
+                pathLength="100"
+                data-edge-pulse="single-shot"
+                data-edge-pulse-kind={e.kind}
+              />
+            {/key}
+          {/if}
         {/each}
       </svg>
 
@@ -476,6 +537,7 @@
           class:is-card={n.kind === "card"}
           class:is-account={n.kind === "account"}
           class:is-risk={Boolean(n.risk)}
+          class:is-conflict={Boolean(n.hasConflict)}
           class:is-focus={isFocus}
           class:dimmed={dimmed}
           data-node-id={n.id}
@@ -483,12 +545,8 @@
           data-node-dimmed={dimmed ? "true" : "false"}
           style:left={`${n.x}px`}
           style:top={`${n.y}px`}
-          onclick={() => { focusedNodeId = focusedNodeId === n.id ? null : n.id; }}
+          onclick={() => focusNode(n)}
         >
-          {#if n.badge}
-            <span class="vg-card-badge f-mono" data-card-spend={n.id}>{n.badge}</span>
-          {/if}
-
           <div class="vg-node-ic">
             {#if n.kind === "account"}
               <BrandLogo platformId={n.platformId} domain={n.domain} name={n.label} size="sm" />
@@ -501,7 +559,13 @@
 
           <div class="vg-node-txt">
             <span class="vg-node-title">{n.label}</span>
-            <span class="vg-node-sub f-mono">{n.sub}</span>
+            <span class="vg-node-sub f-mono">
+              <span>{n.sub}</span>
+              {#if n.badge}
+                <span class="vg-sub-dot">·</span>
+                <span class="vg-node-spend" data-card-spend={n.id}>{n.badge}</span>
+              {/if}
+            </span>
           </div>
         </button>
       {/each}
@@ -509,12 +573,24 @@
 
     <!-- 焦点摘要胶囊 -->
     {#if focusedNode && focusedStats}
-      <div class="vg-focus-bar" data-graph-focus-bar="true">
+      <div class="vg-focus-bar" data-graph-focus-bar="true" data-focus-risk-kind={focusedStats.riskKind}>
         <span class="vg-fb-name">{focusedNode.label}</span>
-        <span class="vg-fb-sep">·</span>
-        <span class="vg-fb-meta f-mono">
-          {zh ? `${focusedStats.linkCount} 条直连` : `${focusedStats.linkCount} links`}
-        </span>
+        {#if focusedStats.riskReason}
+          <span class="vg-fb-sep">·</span>
+          <span
+            class="vg-fb-risk"
+            class:is-expired={focusedStats.riskKind === "expired"}
+            class:is-conflict={focusedStats.riskKind === "conflict"}
+            data-graph-focus-reason
+          >
+            {focusedStats.riskReason}
+          </span>
+        {:else}
+          <span class="vg-fb-sep">·</span>
+          <span class="vg-fb-meta f-mono">
+            {zh ? `${focusedStats.linkCount} 条直连` : `${focusedStats.linkCount} links`}
+          </span>
+        {/if}
         {#if focusedNode.badge}
           <span class="vg-fb-sep">·</span>
           <span class="vg-fb-gold f-mono">{focusedNode.badge}</span>
@@ -560,11 +636,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 18px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  }
-  :global([data-theme="light"]) .vg-toolbar {
-    border-bottom-color: rgba(26, 25, 23, 0.09);
+    padding: 9px 20px;
+    border-bottom: 1px solid var(--l-1);
   }
 
   .vg-legend {
@@ -584,7 +657,7 @@
     height: 0;
     display: inline-block;
   }
-  .vg-leg-line.sso { border-top: 2px dashed #60A5FA; }
+  .vg-leg-line.sso { border-top: 2px dashed var(--steel); }
   .vg-leg-line.bind { border-top: 1.5px solid #9A9080; }
   .vg-leg-line.risk { border-top: 2px solid #E05252; }
 
@@ -592,11 +665,15 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    padding: 5px 10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid var(--l-1);
+    background: var(--trough, var(--bg-1));
     color: var(--muted);
+  }
+  :global([data-theme="light"]) .vg-search {
+    background: #EFEBE1;
+    border-color: rgba(26, 25, 23, 0.08);
   }
   .vg-search input {
     border: none;
@@ -625,7 +702,7 @@
     height: 560px;
     margin: 12px auto 0;
     transform-origin: center center;
-    transition: transform 90ms ease-out;
+    transition: transform var(--av-t3, 260ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vg-stage.grabbing .vg-world { transition: none; }
 
@@ -640,14 +717,14 @@
     stroke-width: 1.4;
     transition: opacity 220ms ease, stroke 180ms ease, stroke-width 180ms ease;
   }
-  /* 冷静暖灰/古铜正常归属与扣款边 */
+  /* 冷静暖灰/古铜正常归属与扣款边（空闲态柔化降噪） */
   .vg-edge.normal {
     stroke: #7F776A;
-    opacity: 0.48;
+    opacity: 0.34;
   }
   :global([data-theme="light"]) .vg-edge.normal {
     stroke: #8A8070;
-    opacity: 0.55;
+    opacity: 0.40;
   }
   .vg-edge.normal.focused {
     stroke: #C9A24B;
@@ -657,13 +734,10 @@
 
   /* 冷钢蓝 SSO 父子依赖虚线 */
   .vg-edge.sso {
-    stroke: #60A5FA;
+    stroke: var(--steel);
     stroke-width: 1.9;
     stroke-dasharray: 6 4;
     opacity: 0.92;
-  }
-  :global([data-theme="light"]) .vg-edge.sso {
-    stroke: #2563EB;
   }
 
   /* 仅风险/跨档案冲突独占朱砂红 */
@@ -676,26 +750,70 @@
     opacity: 0.14;
   }
 
+  /* 单次定向脉冲（严格 animation-iteration-count: 1，Ambient === 0） */
+  .vg-dir-pulse {
+    fill: none;
+    stroke: var(--steel);
+    stroke-width: 2.8;
+    stroke-linecap: round;
+    stroke-dasharray: 22 100;
+    stroke-dashoffset: 100;
+    opacity: 0;
+    pointer-events: none;
+    animation: vg-dir-shot 420ms var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)) 1 forwards;
+  }
+  .vg-dir-pulse.is-risk {
+    stroke: #E05252;
+  }
+  :global([data-theme="light"]) .vg-dir-pulse.is-sso {
+    stroke: var(--steel);
+  }
+  @keyframes vg-dir-shot {
+    0% {
+      stroke-dashoffset: 100;
+      opacity: 0.95;
+    }
+    75% {
+      opacity: 0.85;
+    }
+    100% {
+      stroke-dashoffset: -22;
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .vg-world {
+      transition: none;
+    }
+    .vg-dir-pulse {
+      animation: none;
+      stroke-dasharray: none;
+      stroke-dashoffset: 0;
+      opacity: 0.55;
+    }
+  }
+
   .vg-node {
     position: absolute;
     transform: translate(-50%, -50%);
-    width: 196px;
-    padding: 9px 11px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: var(--surface);
+    width: 204px;
+    padding: 11px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-2);
+    box-shadow: var(--dark-ridge);
     color: var(--ink);
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     text-align: left;
     cursor: pointer;
     transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease, border-color 180ms ease;
   }
   :global([data-theme="light"]) .vg-node {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.14);
-    box-shadow: 0 2px 8px rgba(26, 25, 23, 0.05);
+    background: #FAF7F0;
+    border-color: rgba(26, 25, 23, 0.10);
+    box-shadow: 0 2px 10px rgba(26, 25, 23, 0.04);
   }
   .vg-node:hover {
     border-color: var(--gold);
@@ -703,29 +821,29 @@
     z-index: 4;
   }
   .vg-node.is-risk {
-    border-color: rgba(224, 82, 82, 0.52);
+    border-color: rgba(212, 91, 91, 0.44);
+  }
+  :global([data-theme="light"]) .vg-node.is-risk {
+    border-color: rgba(185, 28, 28, 0.36);
   }
   .vg-node.is-focus {
     border-color: var(--gold);
-    box-shadow: 0 0 0 2px rgba(201, 162, 75, 0.3);
-    transform: translate(-50%, -50%) scale(1.06);
+    box-shadow: 0 0 0 1.5px rgba(201, 162, 75, 0.28);
+    transform: translate(-50%, -50%) scale(1.05);
     z-index: 6;
   }
   .vg-node.dimmed {
     opacity: 0.18;
   }
 
-  .vg-card-badge {
-    position: absolute;
-    top: -10px;
-    right: 8px;
-    padding: 2px 7px;
-    border-radius: 5px;
-    background: var(--gold);
-    color: #161410;
-    font-size: 10px;
-    font-weight: 700;
-    line-height: 1.25;
+  .vg-sub-dot {
+    margin: 0 4px;
+    opacity: 0.55;
+  }
+  .vg-node-spend {
+    color: var(--gold);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .vg-node-ic {
@@ -754,7 +872,7 @@
     text-overflow: ellipsis;
   }
   .vg-node-sub {
-    font-size: 10px;
+    font-size: 11px;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
@@ -768,34 +886,40 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 12px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    border: 1px solid rgba(201, 162, 75, 0.35);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+    padding: 8px 13px;
+    border-radius: var(--r-surface, 10px);
+    background: var(--bg-2);
+    border: 1px solid var(--l-g);
+    box-shadow: var(--dark-ridge), 0 6px 20px rgba(0, 0, 0, 0.28);
     font-size: 11.5px;
     z-index: 10;
   }
   :global([data-theme="light"]) .vg-focus-bar {
-    background: #FBF8F1;
-    box-shadow: 0 4px 14px rgba(26, 25, 23, 0.12);
+    background: #FAF7F0;
+    border-color: rgba(26, 25, 23, 0.12);
+    box-shadow: 0 4px 16px rgba(26, 25, 23, 0.08);
   }
   .vg-fb-name { font-weight: 600; color: var(--ink); }
   .vg-fb-sep { color: var(--muted); opacity: 0.5; }
   .vg-fb-meta { color: var(--ink-2); }
   .vg-fb-gold { color: var(--gold); font-weight: 600; }
-  .vg-fb-sso { color: #60A5FA; }
+  .vg-fb-sso { color: var(--steel); }
   .vg-fb-btn, .vg-fb-close {
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: transparent;
+    padding: 4px 10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-3);
     color: var(--ink);
     font-size: 11px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .vg-fb-btn {
-    border-color: rgba(201, 162, 75, 0.4);
+    background: var(--act);
+    color: var(--gold);
+  }
+  .vg-fb-btn:hover, .vg-fb-close:hover {
+    background: var(--hov);
     color: var(--gold);
   }
 
@@ -807,22 +931,29 @@
     align-items: center;
     gap: 4px;
     padding: 4px 6px;
-    border-radius: 8px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
+    border-radius: var(--r-surface, 10px);
+    background: var(--bg-2);
+    border: 1px solid var(--l-1);
+    box-shadow: var(--dark-ridge);
     font-size: 11px;
     color: var(--ink-2);
     z-index: 10;
+  }
+  :global([data-theme="light"]) .vg-controls {
+    background: #FAF7F0;
+    border-color: rgba(26, 25, 23, 0.10);
+    box-shadow: 0 3px 12px rgba(26, 25, 23, 0.06);
   }
   .vg-controls button {
     min-width: 24px;
     height: 24px;
     padding: 0 6px;
-    border-radius: 5px;
+    border-radius: var(--r-control, 7px);
     border: none;
     background: transparent;
     color: var(--ink);
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .vg-controls button:hover {
     background: rgba(255, 255, 255, 0.08);
@@ -832,4 +963,30 @@
     font-size: 11px;
     color: var(--gold);
   }
+
+  .vg-leg-line.conflict { border-top: 2px solid var(--warn); }
+  .vg-edge.conflict {
+    stroke: var(--warn);
+    stroke-width: 1.7;
+    opacity: 0.85;
+  }
+  .vg-edge.conflict.focused {
+    stroke: var(--warn);
+    stroke-width: 2.2;
+    opacity: 1;
+  }
+  .vg-dir-pulse.is-conflict {
+    stroke: var(--warn);
+  }
+  .vg-node.is-conflict {
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  }
+  .vg-fb-risk {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .vg-fb-risk.is-expired { color: var(--err); }
+  .vg-fb-risk.is-conflict { color: var(--warn); }
+
 </style>

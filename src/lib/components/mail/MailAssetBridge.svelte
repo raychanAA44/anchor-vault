@@ -9,9 +9,16 @@
   import {
     vaultStore,
     getMailBillingMetadata,
+    getUnmanagedMailSummary,
     syncMailBillingToLedger,
     syncMailBillingAndCreateAccount,
   } from "../../stores/vaultStore.svelte";
+  import {
+    beginGestureBudget,
+    dispatchBehavior,
+    EquilibriumSweep,
+    recordMotionChannel,
+  } from "../../shared-ux/shared-ui";
   import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
@@ -57,6 +64,9 @@
 
   let undoMap = $state<Record<string, () => void>>({});
   let atomicMap = $state<Record<string, boolean>>({});
+  let eqSweepActive = $state(false);
+  let eqSweepKey = $state(0);
+  let lastBudgetGestureId = $state("");
 
   function dispatchToastUndo(toastText: string): void {
     window.dispatchEvent(
@@ -85,13 +95,27 @@
   }
 
   function handleAtomicSyncAndCreate(): void {
+    const gid = beginGestureBudget("mail:atomic-sync");
+    lastBudgetGestureId = gid;
     const res = syncMailBillingAndCreateAccount(mailId);
     if (!res) return;
     undoMap = { ...undoMap, [mailId]: res.undo };
     atomicMap = { ...atomicMap, [mailId]: true };
+    // Primary (<= 1): 卡片收束或末项清零扫光
+    dispatchBehavior("resolve", {
+      gestureId: gid,
+      channel: "primary",
+      target: `mail-bridge:${mailId}`,
+    });
+    if (getUnmanagedMailSummary().count === 0) {
+      eqSweepKey += 1;
+      eqSweepActive = true;
+    }
     const msg = zh
       ? `已入库并记账：${res.label}`
       : `Saved & synced: ${res.label}`;
+    // Secondary (<= 1): 右下角 Undo Toast
+    recordMotionChannel(gid, "secondary", "reveal");
     showToast(msg);
     dispatchToastUndo(msg);
   }
@@ -181,7 +205,9 @@
         class:synced={isBillingSynced}
         data-mail-bridge-billing
         data-mail-bridge-atomic={isAtomicPending ? "true" : "false"}
+        data-mail-budget-gesture={lastBudgetGestureId}
       >
+        <EquilibriumSweep active={eqSweepActive} triggerKey={eqSweepKey} theme={appState.theme} />
         <div class="mb-left">
           <BrandLogo domain={billingMeta.domain} name={billingMeta.platformName} size="sm" />
           <div class="mb-info">
@@ -250,46 +276,53 @@
   .mail-bridge-stack {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin-bottom: 8px;
+    gap: 8px;
+    margin-bottom: 10px;
   }
   .mb-card {
+    position: relative;
+    overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-1);
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: none;
+    background: var(--bg-3);
+    box-shadow: var(--dark-ridge);
+    transition:
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  :global([data-theme="light"]) .mb-card {
+    box-shadow: 0 1px 3px rgba(26, 25, 23, 0.045);
   }
   .mb-card.unmanaged {
-    border-color: color-mix(in srgb, var(--gold) 38%, var(--l-1));
-    background: color-mix(in srgb, var(--gold) 7%, var(--bg-1));
+    background: color-mix(in srgb, var(--gold) 8%, var(--bg-3));
   }
   .mb-card.billing {
-    border-color: color-mix(in srgb, var(--ok) 32%, var(--l-1));
-    background: color-mix(in srgb, var(--ok) 6%, var(--bg-1));
+    background: color-mix(in srgb, var(--ok) 7%, var(--bg-3));
   }
   .mb-card.billing.atomic {
-    border-color: color-mix(in srgb, var(--gold) 44%, var(--l-1));
-    background: color-mix(in srgb, var(--gold) 8%, var(--bg-1));
+    background: color-mix(in srgb, var(--gold) 9%, var(--bg-3));
   }
   .mb-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     min-width: 0;
     flex: 1;
   }
   .mb-info {
     display: flex;
     flex-direction: column;
+    gap: 2px;
     min-width: 0;
     flex: 1;
   }
   .mb-title {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--t-1);
     white-space: nowrap;
@@ -301,7 +334,7 @@
     align-items: baseline;
     gap: 5px;
     min-width: 0;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--t-1);
   }
@@ -322,7 +355,7 @@
     color: var(--t-1);
   }
   .mb-sub {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--t-3);
     white-space: nowrap;
     overflow: hidden;
@@ -335,33 +368,37 @@
     flex-shrink: 0;
   }
   .mb-btn {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
-    font-size: 11px;
+    font-size: 11.5px;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: border-color 140ms ease, color 140ms ease;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .mb-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .mb-btn.gold {
-    border-color: var(--gold);
-    background: var(--gold-dim);
-    color: var(--gold);
-    font-weight: 500;
+    background: var(--gold);
+    color: var(--gold-ink);
+    font-weight: 600;
+  }
+  .mb-btn.gold:hover {
+    opacity: 0.92;
+    color: var(--gold-ink);
   }
   .mb-synced-tag {
     display: inline-flex;
     align-items: center;
     gap: 4px;
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--ok);
     white-space: nowrap;
   }

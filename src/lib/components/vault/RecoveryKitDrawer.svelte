@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import {
     claimClipboardLease,
     clipboardLease,
@@ -71,7 +72,22 @@
   const backupCodes = $derived(liveAccount?.backup_codes ?? []);
   const remainingCodes = $derived(backupCodes.filter((c) => !c.used).length);
 
+  let drawerEl = $state<HTMLElement | null>(null);
   let historyExpanded = $state(true);
+
+  $effect(() => {
+    if (open && liveAccount) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "recovery-kit-drawer",
+        containerEl: drawerEl,
+        triggersStageRetreat: true,
+        onRequestClose: onClose,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("recovery-kit-drawer", tok);
+      };
+    }
+  });
   let addingCodes = $state(false);
   let rawCodesInput = $state("");
   let noteDraft = $state("");
@@ -225,6 +241,7 @@
     onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
   >
     <div
+      bind:this={drawerEl}
       class="rk-drawer"
       role="dialog"
       aria-modal="true"
@@ -268,7 +285,7 @@
             {#if editingSingleKey}
               <div class="rk-key-edit">
                 <input
-                  type="text"
+                  type={isFullMask ? "password" : "text"}
                   class="rk-key-inp f-mono"
                   bind:value={singleKeyDraft}
                   placeholder="ABCD-EFGH-IJKL-MNOP-QRST-UVWX-1234"
@@ -623,38 +640,41 @@
 <style>
   .rk-backdrop {
     position: fixed;
-    inset: 0;
+    top: 44px;
+    left: 0;
+    right: 0;
+    bottom: 28px;
     z-index: 160;
-    background: rgba(10, 9, 8, 0.56);
+    background: rgba(10, 9, 8, 0.52);
     display: flex;
     justify-content: flex-end;
   }
   :global([data-theme="light"]) .rk-backdrop {
-    background: rgba(20, 18, 16, 0.34);
+    background: rgba(26, 25, 23, 0.28);
   }
   .rk-drawer {
     width: 476px;
     max-width: 92vw;
     height: 100%;
-    background: var(--bg-1);
-    border-left: 1px solid var(--l-2);
+    background: #1B1814;
+    border-left: 1px solid var(--l-1);
     display: flex;
     flex-direction: column;
-    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.38);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.42);
   }
   :global([data-theme="light"]) .rk-drawer {
-    background: #F5F1E8;
-    border-left: 1.5px solid #141210;
-    box-shadow: -6px 0 0 rgba(20, 18, 16, 0.14);
+    background: #FAF7F0;
+    border-left: 1px solid rgba(26, 25, 23, 0.10);
+    box-shadow: -8px 0 24px rgba(26, 25, 23, 0.06);
   }
   .rk-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 12px 16px;
+    padding: 13px 18px;
     border-bottom: 1px solid var(--l-1);
-    background: var(--bg-2);
+    background: transparent;
   }
   .rk-head-l {
     display: flex;
@@ -674,51 +694,52 @@
   .rk-close {
     width: 28px;
     height: 28px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
+    border: none;
+    border-radius: 7px;
     background: transparent;
-    color: var(--t-2);
+    color: var(--t-3);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
   .rk-close:hover {
-    border-color: var(--gold);
-    color: var(--gold);
+    background: var(--hov);
+    color: var(--t-1);
   }
   .rk-body {
     flex: 1;
     overflow-y: auto;
-    padding: 12px 16px 18px;
+    padding: 14px 18px 20px;
     display: flex;
     flex-direction: column;
-    gap: 11px;
+    gap: 12px;
   }
   .rk-redline-bar {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 7px 10px;
-    border-radius: 5px;
-    border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--l-1));
-    background: color-mix(in srgb, var(--warn) 10%, var(--bg-2));
+    padding: 8px 11px;
+    border-radius: 10px;
+    border: none;
+    background: color-mix(in srgb, var(--warn) 11%, var(--bg-1));
     color: var(--t-1);
     font-size: 11.5px;
-    line-height: 1.4;
+    line-height: 1.42;
   }
   .rk-card {
-    border: 1px solid var(--l-1);
-    border-radius: 5px;
-    background: var(--bg-2);
-    padding: 11px 12px;
+    border: none;
+    border-radius: 10px;
+    background: #141210;
+    box-shadow: var(--dark-ridge);
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
   :global([data-theme="light"]) .rk-card {
-    background: #FFFFFF;
-    border: 1px solid #141210;
+    background: #F2EDE2;
+    box-shadow: none;
   }
   .rk-sec-row,
   .rk-fold-hd {
@@ -744,21 +765,21 @@
     gap: 6px;
   }
   .rk-irrev-badge {
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 3px;
-    border: 1px solid color-mix(in srgb, var(--err) 50%, transparent);
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: none;
     color: var(--err);
-    background: color-mix(in srgb, var(--err) 10%, var(--bg-1));
+    background: color-mix(in srgb, var(--err) 12%, transparent);
   }
   .rk-region-pill {
     font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 3px;
-    border: 1px solid var(--l-2);
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: none;
     color: var(--gold);
-    background: var(--gold-dim);
+    background: var(--act);
   }
   .rk-key-box {
     display: flex;
@@ -766,9 +787,9 @@
     justify-content: space-between;
     gap: 8px;
     padding: 8px 10px;
-    border-radius: 4px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-1);
+    border-radius: 7px;
+    border: none;
+    background: var(--bg-in);
   }
   .rk-key-val {
     font-size: 12px;
@@ -784,13 +805,14 @@
   .rk-key-inp {
     width: 100%;
     height: 30px;
-    padding: 0 8px;
+    padding: 0 9px;
     border: 1px solid var(--gold);
-    border-radius: 4px;
-    background: var(--bg-1);
+    border-radius: 7px;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 12px;
     box-sizing: border-box;
+    outline: none;
   }
   .rk-warn-hint {
     font-size: 11px;
@@ -801,18 +823,18 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 8px;
-    border-radius: 4px;
-    background: var(--bg-1);
-    border: 1px solid var(--l-1);
+    padding: 7px 9px;
+    border-radius: 7px;
+    background: var(--bg-in);
+    border: none;
   }
   .rk-sso-link {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 9px;
-    border: 1px solid var(--gold);
-    border-radius: 4px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 7px;
     background: var(--act);
     color: var(--t-1);
     font-size: 12px;
@@ -828,10 +850,10 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 6px 8px;
-    border: 1px solid var(--l-1);
-    border-radius: 4px;
-    background: var(--bg-1);
+    padding: 7px 9px;
+    border: none;
+    border-radius: 7px;
+    background: var(--bg-in);
   }
   .rk-k { font-size: 10.5px; color: var(--t-3); }
   .rk-v-row {
@@ -854,14 +876,18 @@
   }
   .rk-textarea {
     width: 100%;
-    padding: 6px 8px;
-    border: 1px solid var(--l-2);
-    border-radius: 4px;
-    background: var(--bg-1);
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 12px;
     resize: vertical;
     box-sizing: border-box;
+    outline: none;
+  }
+  .rk-textarea:focus {
+    border-color: var(--gold);
   }
   .rk-note-actions {
     display: flex;
@@ -870,14 +896,13 @@
   }
   .rk-rem-pill {
     font-size: 11px;
-    padding: 1px 6px;
-    border-radius: 3px;
-    border: 1px solid var(--l-2);
-    color: var(--ok, #4F9A6A);
+    padding: 0;
+    border: none;
+    color: var(--ok);
+    font-variant-numeric: tabular-nums;
   }
   .rk-rem-pill.warn {
-    border-color: var(--err, #D45B5B);
-    color: var(--err, #D45B5B);
+    color: var(--err);
     font-weight: 700;
   }
   .rk-add-codes {
@@ -889,17 +914,17 @@
   .rk-codes-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 5px;
+    gap: 6px;
   }
   .rk-code-tile {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 4px 7px;
-    border: 1px solid var(--l-1);
-    border-radius: 4px;
-    background: var(--bg-1);
+    padding: 5px 8px;
+    border: none;
+    border-radius: 6px;
+    background: var(--bg-in);
   }
   .rk-code-tile.used {
     opacity: 0.52;
@@ -922,6 +947,22 @@
     cursor: pointer;
     min-width: 0;
   }
+  .rk-code-check input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    border: 1px solid var(--l-2);
+    background: var(--bg-0);
+    cursor: pointer;
+    flex-shrink: 0;
+    position: relative;
+  }
+  .rk-code-check input[type="checkbox"]:checked {
+    background: var(--gold);
+    border-color: var(--gold);
+  }
   .rk-code-val {
     font-size: 11.5px;
     color: var(--t-1);
@@ -936,20 +977,20 @@
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
     gap: 10px;
-    padding: 5px 8px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
-    background: var(--bg-1);
+    padding: 6px 9px;
+    border: none;
+    border-radius: 7px;
+    background: var(--bg-in);
     font-size: 11.5px;
   }
   .rk-hist-date { color: var(--t-3); }
   .rk-hist-val { color: var(--t-1); }
   .rk-appeal-pill {
     font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 2px;
-    background: var(--err, #D45B5B);
-    color: #FFFFFF;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--err) 15%, transparent);
+    color: var(--err);
     font-weight: 600;
   }
   .rk-appeal-bar {
@@ -960,35 +1001,39 @@
   .rk-date-inp {
     height: 28px;
     padding: 0 9px;
-    border: 1px solid var(--l-2);
-    border-radius: 6px;
-    background: var(--bg-1);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 11.5px;
     color-scheme: dark;
+    outline: none;
+  }
+  .rk-date-inp:focus {
+    border-color: var(--gold);
   }
   :global([data-theme="light"]) .rk-date-inp {
-    background: #FBF8F1;
-    color: #1A1917;
-    border-color: rgba(26, 25, 23, 0.16);
     color-scheme: light;
   }
   .rk-mini-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 8px;
-    border: 1px solid var(--l-2);
-    border-radius: 3px;
-    background: var(--bg-1);
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: rgba(242, 238, 229, 0.06);
     color: var(--t-1);
     font-size: 11px;
     cursor: pointer;
     white-space: nowrap;
   }
+  :global([data-theme="light"]) .rk-mini-btn {
+    background: rgba(26, 25, 23, 0.06);
+  }
   .rk-mini-btn:hover:not(:disabled) {
-    border-color: var(--gold);
+    background: var(--act);
     color: var(--gold);
   }
   .rk-mini-btn:disabled {
@@ -997,15 +1042,14 @@
   }
   .rk-mini-btn.gold {
     background: var(--gold);
-    border-color: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     font-weight: 600;
   }
   .rk-ico-btn {
-    width: 22px;
-    height: 22px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 6px;
     background: transparent;
     color: var(--t-3);
     cursor: pointer;
@@ -1015,7 +1059,7 @@
     flex-shrink: 0;
   }
   .rk-ico-btn:hover:not(:disabled) {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .rk-ico-btn:disabled {
@@ -1023,8 +1067,7 @@
     cursor: not-allowed;
   }
   .rk-ico-btn.copied {
-    border-color: var(--ok, #4F9A6A);
-    color: var(--ok, #4F9A6A);
+    color: var(--ok);
   }
   .rk-empty-sm {
     font-size: 11.5px;

@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · Phase 0 · 全局快捷键浮层（去重 + 统一术语 + 暗幕遮罩） -->
+<!-- Anchor Vault v0.8 · Phase 0 · 全局快捷键浮层（去重 + 统一术语 + 暗幕遮罩） -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState } from "../stores/appState.svelte";
@@ -157,7 +157,7 @@
   kbd {
     font-family: var(--font-mono); font-size: 0.82rem; color: var(--t-1);
     background: var(--bg-in); border: 1px solid var(--l-2); border-bottom-color: var(--l-g);
-    border-radius: 2px; padding: 1px 6px; min-width: 22px; text-align: center;
+    border-radius: 5px; padding: 1px 6px; min-width: 22px; text-align: center;
     line-height: 18px;
   }
 

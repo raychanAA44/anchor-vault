@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R4.1 透明悬浮机械锁 HUD -->
+<!-- Anchor Vault v0.8 · R4.1 透明悬浮机械锁 HUD -->
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
@@ -20,7 +20,7 @@
     probeEnvelope,
     restoreAvBackup,
     restorePreviewSeedsIfNeeded,
-  unlockWithBiometricV6,
+    unlockWithBiometricV6,
     unlockVault,
     unlockWithRecovery,
     vaultStore,
@@ -1173,7 +1173,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.36);
     color: var(--t-2);
     cursor: pointer;
@@ -1226,7 +1226,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.36);
     color: var(--t-2);
     cursor: pointer;
@@ -1276,7 +1276,7 @@
   .hud-alert-btn {
     pointer-events: auto;
     border: 1px solid var(--err);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(16, 15, 13, 0.88);
     color: var(--err);
     padding: 5px 12px;
@@ -1486,7 +1486,7 @@
     background: rgba(14, 13, 11, 0.55);
     border: 1px solid rgba(202, 168, 98, 0.52);
     padding: 0 4px;
-    border-radius: 2px;
+    border-radius: 7px;
     text-shadow: 0 1px 2px rgba(10, 9, 8, 0.9);
     white-space: nowrap;
   }
@@ -1524,7 +1524,7 @@
     padding: 1px 8px;
     border: 1px solid rgba(202, 168, 98, 0.55);
     background: rgba(14, 13, 11, 0.82);
-    border-radius: 2px;
+    border-radius: 7px;
     max-width: 440px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1547,7 +1547,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.48);
     color: #d6cdb8;
     cursor: pointer;
@@ -1571,7 +1571,7 @@
     z-index: 12;
     padding: 11px 13px;
     border: 1px solid rgba(202, 168, 98, 0.55);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.92);
     display: flex;
     flex-direction: column;
@@ -1603,7 +1603,7 @@
   .mp-area {
     width: 100%;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--bg-in);
     color: var(--t-1);
     padding: 5px 8px;
@@ -1629,7 +1629,7 @@
     height: 24px;
     padding: 0 9px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-3);
     font-size: 11px;
@@ -1645,7 +1645,7 @@
     min-width: 0;
     height: 28px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--bg-in);
     color: var(--t-1);
     padding: 0 8px;
@@ -1673,7 +1673,7 @@
     height: 26px;
     padding: 0 11px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-2);
     font-size: 11.5px;

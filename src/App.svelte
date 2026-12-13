@@ -34,7 +34,21 @@
   // ---- 全局共享状态（Svelte 5 Runes） ----
   import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, closeSyncChannelDrawer, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
   import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
-  import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
+  import { clearClipboardLease, sharedClipboardLease } from "./lib/stores/clipboardLease.svelte";
+  import { applyPhysicsCssVars } from "./lib/shared-ux/shared-tokens";
+  import {
+    dispatchBehavior,
+    getAudioContextCreationCount,
+    getMotionBudgetHistory,
+    getMotionBudgetViolationCount,
+    overlayStackState,
+    sharedOverlayCoordinator,
+  } from "./lib/shared-ux/shared-ui";
+  import {
+    advanceAuditClockDays,
+    auditDispositionState,
+    resetAllAuditDispositions, simulateAuditSnapshotDrift,
+  } from "./lib/stores/auditDispositionStore.svelte";
   import {
     navigationStore,
     openDrawer,
@@ -112,7 +126,74 @@
   let lastHeartbeat = 0;
 
   /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层，并缩回单窗口透明启动器。 */
+  let mainStageEl = $state<HTMLElement | null>(null);
+  let closeGuardEl = $state<HTMLElement | null>(null);
   let closeGuardPrompt = $state<CloseGuardPromptState>({ open: false, dirtyLabels: [] });
+
+  $effect(() => {
+    // SshWorkshopDrawer 挂载于 ViewVault（位于 #main-stage 内），打开时解绑 inert 以防内部控件被锁死
+    sharedOverlayCoordinator.attachBackgroundStage(appState.sshWorkshopOpen ? null : mainStageEl);
+    return () => {
+      sharedOverlayCoordinator.attachBackgroundStage(null);
+    };
+  });
+
+  // P1-1 · 顶层抽屉/门禁同步 OverlayCoordinator，确保 Esc 严格按顶层退栈且不被 SettingsPanel 抢断
+  $effect(() => {
+    if (appState.syncChannelDrawerOpen) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "sync-channel-drawer",
+        triggersStageRetreat: true,
+        onRequestClose: () => { closeSyncChannelDrawer(); },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("sync-channel-drawer", tok);
+      };
+    }
+  });
+
+  $effect(() => {
+    if (appState.sshWorkshopOpen) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "ssh-workshop-drawer",
+        triggersStageRetreat: false,
+        onRequestClose: () => { closeSshWorkshop(); },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("ssh-workshop-drawer", tok);
+      };
+    }
+  });
+
+  $effect(() => {
+    const hardGate = appState.locked || (appState.coldStartOpen && hasTauriRuntime() && !vaultStore.initialized);
+    if (hardGate) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "vault-hard-gate",
+        dismissibleByEsc: false,
+        triggersStageRetreat: false,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("vault-hard-gate", tok);
+      };
+    }
+  });
+
+  $effect(() => {
+    if (closeGuardPrompt.open) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "close-guard-modal",
+        containerEl: closeGuardEl,
+        triggersStageRetreat: true,
+        onRequestClose: () => {
+          closeGuardPrompt = { open: false, dirtyLabels: [] };
+        },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("close-guard-modal", tok);
+      };
+    }
+  });
 
   function handleVaultLocked(morphWindow = true): void {
     appState.locked = true;
@@ -130,7 +211,9 @@
     closeGuardPrompt = { open: false, dirtyLabels: [] };
     appState.focusVaultId = null;
     appState.consoleDraft = "";
-    clearClipboardLease();
+    sharedClipboardLease.wipeAll();
+    sharedOverlayCoordinator.clearAllOverlays();
+    resetAllAuditDispositions();
     clearNotice();
     vaultReset();
     if (morphWindow) {
@@ -226,8 +309,12 @@
 
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    applyPhysicsCssVars(document.documentElement, "desktop");
     registerVaultLockHandler(triggerManualLock);
     const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
+      if (hidden) {
+        sharedClipboardLease.wipeAll();
+      }
       void handleVisibilityOrBlurChange(hidden, lifecycleHandlers);
     });
     const unsubCloseReq = subscribeCloseRequested(() => {
@@ -266,6 +353,28 @@
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
       appState.locked = false;
+      (window as unknown as Record<string, unknown>).__ANCHOR_R7B_DIAG__ = {
+        getMotionBudgetViolationCount,
+        getMotionBudgetHistory,
+        getAudioContextCreationCount,
+        advanceAuditClockDays,
+        resetAllAuditDispositions,
+        getAuditDispositions: () => auditDispositionState.dispositions,
+        simulateAuditSnapshotDrift,
+        getOverlaySnapshot: () => sharedOverlayCoordinator.getSnapshot(),
+        testSessionTokenIsolation: async (windowMs = 120) => {
+          const id = "recovery-reveal:session-token-probe";
+          let staleFired = false;
+          const tok1 = sharedOverlayCoordinator.pushOverlay({ id, triggersStageRetreat: false, dismissibleByEsc: false, onRequestClose: () => {} });
+          sharedOverlayCoordinator.scheduleSessionTimeout(id, tok1, windowMs, () => { staleFired = true; });
+          sharedOverlayCoordinator.popOverlay(id, tok1);
+          const tok2 = sharedOverlayCoordinator.pushOverlay({ id, triggersStageRetreat: false, dismissibleByEsc: false, onRequestClose: () => {} });
+          await new Promise((r) => setTimeout(r, windowMs + 70));
+          const newOverlayStillOpen = sharedOverlayCoordinator.getSnapshot().ids.includes(id);
+          sharedOverlayCoordinator.popOverlay(id, tok2);
+          return { tok1, tok2, staleTimerBlocked: !staleFired, newOverlayStillOpen };
+        },
+      };
       return cleanupAll;
     }
     void listen("vault://locked", () => {
@@ -380,15 +489,29 @@
     if (stage) stage.scrollTop = 0;
   });
 
-  // 隐私遮蔽微动效：切换遮蔽时触发顶沿 1.5px 暗金流光（P2-02）
+  // 隐私遮蔽微动效：切换遮蔽时触发单次 280ms 纯合成层扫描波（R7-A）
   let pulseSweep = $state(false);
+  let privacyWaveSeq = $state(0);
+  let privacyWaveActive = $state(false);
   let _sweepTimer: ReturnType<typeof setTimeout> | null = null;
   function triggerTopSweep(): void {
     pulseSweep = false;
+    privacyWaveActive = false;
     queueMicrotask(() => {
       pulseSweep = true;
+      if (appState.mask) {
+        privacyWaveSeq += 1;
+        privacyWaveActive = true;
+        sharedClipboardLease.wipeAll();
+        dispatchBehavior("lock", { target: "privacy-shield" });
+      } else {
+        dispatchBehavior("restore", { target: "privacy-shield" });
+      }
       if (_sweepTimer) clearTimeout(_sweepTimer);
-      _sweepTimer = setTimeout(() => { pulseSweep = false; }, 420);
+      _sweepTimer = setTimeout(() => {
+        pulseSweep = false;
+        privacyWaveActive = false;
+      }, 300);
     });
   }
 
@@ -588,8 +711,9 @@
     // 用户活跃心跳（节流 ~10s；锁屏/冷启动态由 noteActivity 内部短路）。
     noteActivity();
 
-    // Esc 统一退栈
+    // Esc 统一退栈（若 OverlayCoordinator 已在捕获阶段消费，禁止二次退栈）
     if (e.key === "Escape") {
+      if (e.defaultPrevented) return;
       if (closeTopmost()) { e.preventDefault(); return; }
       if (!inField) { appState.consoleOpen = false; return; }
     }
@@ -741,6 +865,12 @@
   {/if}
   <!-- 进度脉冲条 / 顶沿 1.5px 暗金流光 -->
   <div id="pulse-line" class:active={vaultStore.pasteCompiling} class:sweep={pulseSweep}></div>
+  {#if privacyWaveActive}
+    {#key privacyWaveSeq}
+      <div class="av-privacy-wave" data-privacy-wave="active" aria-hidden="true"></div>
+    {/key}
+  {/if}
+  <span class="av-sr-live" aria-live="polite" aria-atomic="true">{appState.privacyAnnouncement}</span>
   {#if copyBarActive}
     {#key appState.copyPulseSeq}
       <div class="copy-ttl-bar" style={`--copy-ttl:${appState.copyPulseTtlSecs || 30}s`} aria-hidden="true"></div>
@@ -753,7 +883,7 @@
   <NoticeBar />
 
   <!-- 主舞台 1fr（行2）· 顶部含返回沿（行内 24px，不占顶栏预算） -->
-  <main id="main-stage">
+  <main id="main-stage" bind:this={mainStageEl} class:av-stage-retreated={overlayStackState.stageRetreatActive} data-overlay-depth={overlayStackState.depth}>
     {#if navigationStore.returnStack.length > 0 && !appState.locked}
       <div class="return-rail" role="status">
         <span class="return-dot" aria-hidden="true"></span>
@@ -883,6 +1013,7 @@
   {#if closeGuardPrompt.open}
     <div class="av-close-guard-bg" role="presentation">
       <div
+        bind:this={closeGuardEl}
         class="av-close-guard-card"
         role="alertdialog"
         aria-modal="true"
@@ -969,7 +1100,7 @@
   .paste-select {
     height: 24px; max-width: 240px;
     background: var(--bg-1); color: var(--t-2);
-    border: 1px solid var(--l-2); border-radius: 2px;
+    border: 1px solid var(--l-2); border-radius: 5px;
     font-size: 12px; line-height: 1.45;
     padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     flex-shrink: 0;
@@ -1106,5 +1237,66 @@
     justify-content: flex-end;
     gap: 8px;
     margin-top: 4px;
+  }
+
+  /* R7-A · OverlayCoordinator 零模糊舞台退避（纯 transform + opacity，严格 0 零毛玻璃） */
+  :global(#app) {
+    overflow: hidden;
+  }
+  :global(#app > #main-stage) {
+    transform-origin: center center;
+    transition:
+      transform var(--av-t3, 260ms) var(--av-ease-retreat, cubic-bezier(0.24, 0.88, 0.32, 1)),
+      opacity var(--av-t3, 260ms) var(--av-ease-retreat, cubic-bezier(0.24, 0.88, 0.32, 1));
+  }
+  :global(#app > #main-stage.av-stage-retreated) {
+    transform: scale(var(--av-stage-retreat-scale, 0.986));
+    opacity: 0.92;
+  }
+
+  /* R7-A · ⌘. 单次 280ms 公共防窥细光扫描波（纯合成层） */
+  .av-privacy-wave {
+    pointer-events: none;
+    position: fixed;
+    inset: 0;
+    z-index: 234;
+    overflow: hidden;
+  }
+  .av-privacy-wave::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 3px;
+    background: linear-gradient(90deg, transparent 0%, #caa862 50%, transparent 100%);
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
+    animation: av-privacy-sweep 280ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+  :global([data-theme="light"]) .av-privacy-wave::after {
+    background: linear-gradient(90deg, transparent 0%, #73500e 50%, transparent 100%);
+  }
+  @keyframes av-privacy-sweep {
+    0% { transform: translate3d(-100%, 0, 0); opacity: 0; }
+    20% { opacity: 0.95; }
+    85% { opacity: 0.85; }
+    100% { transform: translate3d(100%, 0, 0); opacity: 0; }
+  }
+  .av-sr-live {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(#app > #main-stage) { transition: none; }
+    :global(#app > #main-stage.av-stage-retreated) { transform: none; opacity: 0.96; }
+    .av-privacy-wave::after { animation: none; opacity: 0; }
   }
 </style>

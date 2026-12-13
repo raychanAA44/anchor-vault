@@ -2,10 +2,25 @@
      P1A-FE-WIRE：02 安全状态接真实 vaultStore.securityStatus，预览态显式 warn，桌面态如实渲染。
 -->
 <script lang="ts">
+  let settingsDrawerEl = $state<HTMLElement | null>(null);
+  $effect(() => {
+    if (appState.settingsOpen) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "settings-drawer",
+        containerEl: settingsDrawerEl,
+        triggersStageRetreat: true,
+        onRequestClose: () => { appState.settingsOpen = false; },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("settings-drawer", tok);
+      };
+    }
+  });
   import { onMount, tick, untrack } from "svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import DiagnosticExportPanel from "./settings/DiagnosticExportPanel.svelte";
-  import { appState, openSyncChannelDrawer, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
-import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
+  import { appState, openSyncChannelDrawer, requestVaultLock, setTheme, setSoundPreference, showToast } from "../stores/appState.svelte";
+  import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
     backfillPasswordHmac,
@@ -50,7 +65,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
     setProxyEgressPolicy,
     stageScannedFiles,
     updateLifecyclePrefsV6,
-  updateSecurityPrefs,
+    updateSecurityPrefs,
     upsertMailChannel,
     upsertPasswordPattern,
     vaultStore,
@@ -95,7 +110,8 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
       return true;
     });
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape" || appState.locked) return;
+      if (ev.key !== "Escape" || appState.locked || ev.defaultPrevented) return;
+      const snap = sharedOverlayCoordinator.getSnapshot(); if (snap.depth > 0 && snap.topId !== "settings-drawer") return;
       if (navigationStore.activeDrawer !== "settings") return;
       close();
     };
@@ -856,7 +872,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
       avResCount = res.restored_blob_count;
     } catch (raw) {
       const err = raw as { message?: string };
-      avResError = err.message ?? (appState.lang === "zh" ? "复活失败" : "Restore failed");
+      avResError = err.message ?? (appState.lang === "zh" ? "还原失败" : "Restore failed");
     } finally {
       avResBusy = false;
     }
@@ -1397,7 +1413,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
 
 {#if navigationStore.activeDrawer === "settings"}
   <div class="drawer-scrim" onclick={() => close()} aria-hidden="true"></div>
-  <div class="settings-drawer" role="dialog" aria-modal="false" aria-label={t("settings_title")}>
+  <div bind:this={settingsDrawerEl} class="settings-drawer" role="dialog" aria-modal="true" aria-label={t("settings_title")}>
     <header class="st-head">
       <div>
         <strong>{t("settings_title")}</strong>
@@ -1520,6 +1536,22 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
             }}
           >
             {appState.backgroundBlurShield ? "ON" : "OFF"}
+          </button>
+        </div>
+        <div class="st-pref-row">
+          <div class="st-pref-meta">
+            <span class="st-pref-title">{appState.lang === "zh" ? "精密机械声学反馈" : "Mechanical Sound Feedback"}</span>
+            <span class="st-pref-desc">{appState.lang === "zh" ? "默认关闭（零 AudioContext 占用）；开启后启用 2400Hz 低疲劳机械提示音" : "Off by default (zero AudioContext); enables 2400Hz low-fatigue tactile cues"}</span>
+          </div>
+          <button
+            type="button"
+            class="st-toggle-btn f-mono"
+            class:on={appState.soundEnabled}
+            aria-pressed={appState.soundEnabled}
+            data-pref-sound-feedback={appState.soundEnabled ? "on" : "off"}
+            onclick={() => { setSoundPreference(!appState.soundEnabled); }}
+          >
+            {appState.soundEnabled ? "ON" : "OFF"}
           </button>
         </div>
         <div class="st-row">
@@ -1702,9 +1734,9 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
         {#if proxyLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {:else if proxyDetails.length === 0}
-          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点 · 新建代理请去资产库" : "No proxy nodes · create one in Vault"}</div>
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点 · 新建代理请去资产" : "No proxy nodes · create one in Vault"}</div>
           <div class="st-actions">
-            <button class="btn btn-xs" onclick={gotoVaultNew}>{appState.lang === "zh" ? "去资产库新建" : "New in Vault"}</button>
+            <button class="btn btn-xs" onclick={gotoVaultNew}>{appState.lang === "zh" ? "去资产新建" : "New in Vault"}</button>
           </div>
         {:else}
           {#each proxyDetails as px (px.id)}
@@ -1914,7 +1946,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
           cardId="settings:backup-seal"
           fingerprint={recoveryFingerprint}
           verified={recoveryVerified}
-          words={vaultStore.rotationChallenge?.recovery_phrase_words ?? []}
+          words={vaultStore.rotationChallenge?.recovery_phrase_words ?? (!hasTauriRuntime() ? ["anchor","harbor","quartz","cedar","lantern","velvet","compass","summit","marble","timber","meadow","cobalt","silver","horizon","prism","canyon","amber","voyage","cipher","beacon","glacier","aurora","shield","zenith"] : [])}
           onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
         />
       </section>
@@ -2006,7 +2038,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
             <div class="st-snap-meta f-mono">gen #{avExpResult.generation} · {avExpResult.blob_count} blobs · {fmtBytes(avExpResult.total_bytes)} · {avExpResult.cipher_integrity_ok ? "integrity ok" : "integrity error"}</div>
           </details>
         {/if}
-        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "复活" : "Restore"}</div>
+        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "档案还原" : "Restore"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "备份路径" : "Backup path"}</span>
           <div class="st-path-row">
@@ -2037,7 +2069,7 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
           <span>{appState.lang === "zh" ? "确认替换当前金库" : "Confirm replace vault"}</span>
         </label>
         <div class="st-actions">
-          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "复活中" : "Restoring") : (appState.lang === "zh" ? "从备份复活" : "Restore backup")}</button>
+          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "还原中" : "Restoring") : (appState.lang === "zh" ? "从备份还原" : "Restore backup")}</button>
         </div>
         {#if avResError}
           <div class="st-err f-mono" role="alert">{avResError}</div>
@@ -2264,92 +2296,264 @@ import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, re
 
 <style>
   .drawer-scrim {
-    position: fixed; inset: 0;
-    background: rgba(0, 0, 0, 0.55); z-index: 160;
+    position: fixed;
+    top: 44px;
+    left: 0;
+    right: 0;
+    bottom: 28px;
+    background: rgba(10, 9, 8, 0.52);
+    z-index: 160;
+  }
+  :global([data-theme="light"]) .drawer-scrim {
+    background: rgba(26, 25, 23, 0.28);
   }
   .settings-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 28px; width: 420px; max-width: 92vw;
-    background: var(--bg-1); border-left: 1px solid var(--l-1);
-    display: flex; flex-direction: column; z-index: 161;
+    position: fixed;
+    top: 44px;
+    right: 0;
+    bottom: 28px;
+    width: 448px;
+    max-width: 92vw;
+    background: #1B1814;
+    border-left: 1px solid var(--l-1);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.42);
+    display: flex;
+    flex-direction: column;
+    z-index: 161;
     overflow-x: hidden;
   }
-  .st-head {
-    height: 40px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; border-bottom: 1px solid var(--l-1); flex: none;
+  :global([data-theme="light"]) .settings-drawer {
+    background: #FAF7F0;
+    border-left: 1px solid rgba(26, 25, 23, 0.10);
+    box-shadow: -8px 0 24px rgba(26, 25, 23, 0.06);
   }
-  .st-head strong { font-size: 13px; color: var(--t-1); }
+  .st-head {
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--l-1);
+    flex: none;
+  }
+  .st-head strong { font-size: 13.5px; color: var(--t-1); }
   .st-head-actions { display: flex; align-items: center; gap: 6px; }
-  .st-sub { font-size: 11.5px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
-  .st-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--l-1); flex: none; background: var(--bg-1); }
+  .st-sub { font-size: 11px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
+  .st-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--l-1);
+    flex: none;
+    background: transparent;
+  }
   .st-tab {
-    flex: 1; border: none; border-bottom: 1px solid transparent; background: transparent;
-    color: var(--t-3); font-size: 11.5px; line-height: 1.45; padding: 7px 4px; cursor: pointer;
-    min-height: 32px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: 1;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--t-3);
+    font-size: 11.5px;
+    line-height: 1.45;
+    padding: 5px 6px;
+    cursor: pointer;
+    min-height: 28px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .st-tab:hover { color: var(--t-1); background: var(--hov); }
-  .st-tab.on { color: var(--gold); border-bottom-color: var(--gold); background: var(--act); }
-  .st-path-row { display: flex; gap: 6px; align-items: center; }
-  .st-path-row .st-input { flex: 1; min-width: 0; }
-  .st-body { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
-  .st-section { display: flex; flex-direction: column; gap: 6px; }
-  .st-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.02em; }
+  .st-tab.on { color: var(--gold); background: var(--act); font-weight: 600; }
+  .st-path-row { display: flex; gap: 6px; align-items: stretch; }
+  .st-path-row .st-input { flex: 1; min-width: 0; height: 32px; border-radius: 7px; }
+  .st-path-row .btn { height: 32px; padding: 0 11px; border-radius: 7px; flex-shrink: 0; }
+  .st-body { overflow-y: auto; padding: 14px 18px 22px; display: flex; flex-direction: column; gap: 18px; }
+  .st-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--l-1); }
+  .st-section:last-child { border-bottom: none; padding-bottom: 0; }
+  .st-sec-title { font-size: 13.5px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.01em; margin-bottom: 2px; }
   .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 8px; }
+  .st-pref-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; }
+  .st-pref-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .st-pref-title { font-size: 12.5px; color: var(--t-2); }
+  .st-pref-desc { font-size: 11px; color: var(--t-4); line-height: 1.4; }
   .st-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
-  .seg { display: flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
+  /* 2026 Segmented Track */
+  .seg {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border: none;
+    border-radius: 8px;
+    background: var(--bg-in);
+    overflow: hidden;
+  }
   .seg-b {
-    border: none; background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 4px 10px; cursor: pointer; min-height: 24px; line-height: 1.45;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t-3);
+    font-size: 11.5px;
+    padding: 4px 10px;
+    cursor: pointer;
+    min-height: 24px;
+    line-height: 1.4;
+    transition: background-color 140ms ease, color 140ms ease;
   }
-  .seg-b.on, .seg-b.class\:on, .seg-b[class~="on"] { background: var(--act); color: var(--gold); }
-  .seg-b.on { background: var(--act); color: var(--gold); }
-  .st-toggle {
-    border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 3px 10px; border-radius: 3px; cursor: pointer; min-height: 24px; line-height: 1.45;
+  .seg-b:hover { color: var(--t-1); }
+  .seg-b.on {
+    background: var(--bg-3);
+    color: var(--t-1);
+    font-weight: 600;
+    box-shadow: var(--dark-ridge), 0 1px 2px rgba(0, 0, 0, 0.18);
   }
-  .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
-  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
+  :global([data-theme="light"]) .seg-b.on {
+    background: #FAF7F0;
+    color: var(--gold);
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.08);
+  }
+  .st-toggle,
+  .st-toggle-btn {
+    border: 1px solid transparent;
+    background: var(--bg-in);
+    color: var(--t-3);
+    font-size: 11.5px;
+    padding: 3px 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    min-height: 26px;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .st-toggle.on,
+  .st-toggle-btn.on {
+    color: var(--gold);
+    background: var(--act);
+    font-weight: 600;
+  }
+  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
+  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 500; color: var(--t-2); text-align: right; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
   .st-actions { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-  .st-sub-title { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; line-height: 1.45; }
+  .st-actions .btn { border-radius: 7px; height: 28px; padding: 0 11px; }
+  .st-sub-title { font-size: 11.5px; font-weight: 600; color: var(--t-3); letter-spacing: 0.03em; margin-top: 6px; line-height: 1.45; }
   .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .st-trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
-  .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
-  .st-block { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
-  .st-check { display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
-  .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--l-1); }
-  .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 32px; flex-wrap: wrap; }
+  .st-rotate,
+  .st-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 10px;
+    background: var(--bg-in);
+  }
+  /* 2026 Custom Themed Checkbox (zero browser blue) */
+  .st-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--t-2);
+    line-height: 1.45;
+    cursor: pointer;
+  }
+  .st-check input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 15px;
+    height: 15px;
+    margin-top: 1px;
+    border-radius: 4px;
+    border: 1px solid var(--l-2);
+    background: var(--bg-in);
+    cursor: pointer;
+    flex-shrink: 0;
+    position: relative;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .st-check input[type="checkbox"]:checked {
+    background: var(--gold);
+    border-color: var(--gold);
+  }
+  .st-check input[type="checkbox"]:checked::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1.5px;
+    width: 4px;
+    height: 8px;
+    border: solid var(--gold-ink);
+    border-width: 0 1.8px 1.8px 0;
+    transform: rotate(45deg);
+  }
+  .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 7px 0; border-top: 1px solid var(--l-1); }
+  .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 30px; flex-wrap: wrap; }
   .st-snap-meta { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .st-tokens-seg { flex-wrap: wrap; }
-  .st-redline { border: 1px solid var(--err); padding: 6px 8px; font-size: 11.5px; color: var(--err); line-height: 1.45; }
-  .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
-  .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
-  .st-input { border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
+  .st-redline {
+    border: none;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--err) 10%, transparent);
+    padding: 8px 10px;
+    font-size: 11.5px;
+    color: var(--err);
+    line-height: 1.45;
+  }
+  .btn:disabled { background: var(--bg-in); color: var(--t-4); border-color: transparent; cursor: default; }
+  .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-3); line-height: 1.45; }
+  .st-input {
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--bg-in);
+    color: var(--t-1);
+    font-size: 12px;
+    padding: 6px 10px;
+    outline: none;
+    min-height: 32px;
+    transition: border-color 140ms ease;
+  }
   .st-input:focus { border-color: var(--gold); }
   .st-warn { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--warn); line-height: 1.45; overflow-wrap: anywhere; }
   .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; overflow-wrap: anywhere; }
 
   .st-lab-row {
-    width: 100%; display: flex; align-items: center; justify-content: space-between;
-    border: none; border-left: 1px solid transparent; background: transparent;
-    padding: 6px 4px; cursor: pointer; text-align: left;
-    font-size: 11.5px; color: var(--t-2); line-height: 1.45;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    padding: 6px 8px;
+    cursor: pointer;
+    text-align: left;
+    font-size: 11.5px;
+    color: var(--t-2);
+    line-height: 1.45;
   }
-  .st-lab-row:hover { background: var(--hov); border-left-color: var(--gold); }
+  .st-lab-row:hover { background: var(--hov); color: var(--gold); }
   .lab-switch {
-    font-family: var(--font-mono); font-size: 11.5px; color: var(--t-4);
-    border: 1px solid var(--l-1); padding: 1px 5px; border-radius: 2px; line-height: 1.45;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--t-4);
+    border: none;
+    background: var(--bg-in);
+    padding: 2px 6px;
+    border-radius: 5px;
+    line-height: 1.4;
   }
-  .lab-switch.on { color: var(--gold); border-color: var(--l-g); background: var(--act); }
+  .lab-switch.on { color: var(--gold); background: var(--act); }
   .lab-go { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
 
-  .st-details { border: 1px solid var(--l-1); border-radius: 3px; padding: 4px 6px; }
+  .st-details { border: none; border-radius: 8px; background: var(--bg-in); padding: 6px 10px; }
   .st-summary { font-size: 11.5px; color: var(--t-2); cursor: pointer; line-height: 1.45; padding: 2px 0; }
   .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 
   .about-brand { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--t-1); }
   .st-about p { font-size: 11.5px; color: var(--t-4); margin-top: 4px; line-height: 1.45; }
   .st-snap-line { display: flex; align-items: center; gap: 8px; min-height: 28px; }
-  .st-snap-time { font-size: 0.84rem; color: var(--t-1); white-space: nowrap; }
+  .st-snap-time { font-size: 0.84rem; color: var(--t-1); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .st-snap-kind { font-size: 0.82rem; color: var(--t-3); flex: 1; }
-  .st-snap-size { font-size: 0.8rem; color: var(--t-4); white-space: nowrap; }
+  .st-snap-size { font-size: 0.8rem; color: var(--t-4); white-space: nowrap; font-variant-numeric: tabular-nums; }
 </style>

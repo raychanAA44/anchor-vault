@@ -187,6 +187,70 @@ registerAuditRule({
   },
 });
 
+
+// 规则 5：找回备援完整性检测（仅针对显式声明缺失恢复码的高价值账号触发，零假告警）
+registerAuditRule({
+  id: "recovery-backup",
+  name: "Recovery Backup Readiness",
+  evaluate(ctx: SecurityAuditContext): SecurityAuditItem[] {
+    const zh = (ctx.lang ?? "zh") === "zh";
+    const items: SecurityAuditItem[] = [];
+    for (const acc of ctx.accounts) {
+      const ext = acc as unknown as {
+        backup_codes?: Array<{ used?: boolean }>;
+        recovery_key_single?: string;
+        mfa_policy?: string;
+      };
+      if (Array.isArray(ext.backup_codes) && ext.backup_codes.length > 0) {
+        const remaining = ext.backup_codes.filter((c) => !c.used).length;
+        if (remaining === 0 && !ext.recovery_key_single) {
+          items.push({
+            id: `audit:recovery-empty:${acc.id}`,
+            rule_id: "recovery-backup",
+            severity: "medium",
+            title: zh ? `${acc.display_name} 恢复码已全部核销` : `${acc.display_name} backup codes exhausted`,
+            detail: zh
+              ? "一次性 2FA 恢复码余量为 0，建议前往平台重新生成并补录"
+              : "Zero unused 2FA recovery codes left; regenerate and store new codes",
+            entity_id: acc.id,
+            entity_name: acc.display_name,
+            action_label: zh ? "去补录" : "Refill",
+          });
+        }
+      }
+    }
+    return items;
+  },
+});
+
+// 规则 6：多因护盾检测（针对显式标记为高风险单因态的账号触发，零假告警）
+registerAuditRule({
+  id: "mfa-posture",
+  name: "MFA Posture Check",
+  evaluate(ctx: SecurityAuditContext): SecurityAuditItem[] {
+    const zh = (ctx.lang ?? "zh") === "zh";
+    const items: SecurityAuditItem[] = [];
+    for (const acc of ctx.accounts) {
+      const ext = acc as unknown as { mfa_disabled?: boolean };
+      if (ext.mfa_disabled === true) {
+        items.push({
+          id: `audit:mfa-off:${acc.id}`,
+          rule_id: "mfa-posture",
+          severity: "medium",
+          title: zh ? `${acc.display_name} 尚未启用多因验证` : `${acc.display_name} lacks MFA`,
+          detail: zh
+            ? "建议开启 TOTP 或 Passkey 通行密钥以阻断凭据泄露风险"
+            : "Enable TOTP or Passkey to protect against credential compromise",
+          entity_id: acc.id,
+          entity_name: acc.display_name,
+          action_label: zh ? "去加固" : "Harden",
+        });
+      }
+    }
+    return items;
+  },
+});
+
 const SEVERITY_ORDER: Record<SecurityAuditItem["severity"], number> = {
   high: 0,
   medium: 1,

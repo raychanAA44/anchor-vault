@@ -37,6 +37,8 @@
   } from "../types";
   import PlatformLaunchpad from "./register/PlatformLaunchpad.svelte";
   import ProgressiveAssemblyForm from "./register/ProgressiveAssemblyForm.svelte";
+  import RegisterCartridgePreview from "./register/RegisterCartridgePreview.svelte";
+  import { dispatchBehavior } from "../shared-ux/shared-ui";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VaultIcon from "./VaultIcon.svelte";
 
@@ -97,6 +99,8 @@
   let unlistenOtp: UnlistenFn | null = null;
   let nowMs = $state(Date.now());
   let recentCreated = $state<{ id: string; name: string; domain: string; login: string }[]>([]);
+  let holdProgress = $state(0);
+  let commitPulseSeq = $state(0);
 
   const collisions = $derived(checkRegistrationCollisions(draft));
   const collisionSig = $derived(collisions.map((c) => c.id).join("|"));
@@ -223,6 +227,8 @@
 
   function handleCommit(): void {
     const record = commitQuickRegistration(draft);
+    commitPulseSeq += 1;
+    dispatchBehavior("settle", { gestureId: `register:commit:${commitPulseSeq}`, target: record.id });
     recentCreated = [
       { id: record.id, name: record.display_name, domain: record.domain ?? "", login: record.login_identifier ?? "" },
       ...recentCreated.slice(0, 4),
@@ -329,18 +335,31 @@
 
   <div class="reg-scroll">
     <div class="reg-body">
-      <div class="reg-main-col">
-        <ProgressiveAssemblyForm
-          platform={selectedSpec}
-          {draft}
-          {collisions}
-          {collisionBypassed}
-          {focusPulse}
-          onUpdateDraft={handleUpdateDraft}
-          onBypassConfirmed={() => { collisionBypassed = true; }}
-          onSaveTemplate={handleSaveTemplate}
-          onCommit={handleCommit}
-        />
+      <div class="reg-l2-split">
+        <div class="reg-main-col">
+          <ProgressiveAssemblyForm
+            platform={selectedSpec}
+            {draft}
+            {collisions}
+            {collisionBypassed}
+            {focusPulse}
+            onUpdateDraft={handleUpdateDraft}
+            onBypassConfirmed={() => { collisionBypassed = true; holdProgress = 0; }}
+            onHoldProgress={(p) => { holdProgress = p; }}
+            onSaveTemplate={handleSaveTemplate}
+            onCommit={handleCommit}
+          />
+        </div>
+        <div class="reg-preview-col">
+          <RegisterCartridgePreview
+            platform={selectedSpec}
+            {draft}
+            {collisions}
+            {collisionBypassed}
+            {holdProgress}
+            {commitPulseSeq}
+          />
+        </div>
       </div>
 
       {#if recentCreated.length > 0}
@@ -412,51 +431,70 @@
     flex-direction: column;
   }
   .reg-body {
-    padding: 16px 18px 20px;
+    padding: 16px 20px 22px;
     display: flex;
     flex-direction: column;
     gap: 14px;
-    max-width: 980px;
+    max-width: 1120px;
     width: 100%;
     margin: 0 auto;
     box-sizing: border-box;
   }
-  .reg-main-col {
+  .reg-l2-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 316px;
+    gap: 18px;
+    align-items: start;
+  }
+  .reg-main-col,
+  .reg-preview-col {
     width: 100%;
+    min-width: 0;
+  }
+  @media (max-width: 1040px) {
+    .reg-l2-split {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .reg-recent {
-    padding: 10px 14px;
-    border-radius: 8px;
-    border: 1px solid var(--l-1);
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: none;
     background: var(--bg-1);
+    box-shadow: var(--dark-ridge);
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
+  :global([data-theme="light"]) .reg-recent {
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.04);
+  }
   .rr-head {
     font-size: 11px;
     font-weight: 600;
-    color: var(--t-2);
+    color: var(--t-3);
   }
   .rr-list {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 6px;
   }
   .rr-row {
     display: inline-flex;
     align-items: center;
     gap: 7px;
     padding: 5px 10px;
-    border-radius: 6px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
   .rr-row:hover {
-    border-color: var(--gold);
+    background: var(--hov);
+    border-color: var(--l-1);
   }
   .rr-login {
     font-size: 10.5px;
@@ -465,12 +503,12 @@
   .reg-otp-dock {
     flex-shrink: 0;
     height: 36px;
-    padding: 0 16px;
+    padding: 0 18px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    background: var(--bg-1);
+    background: var(--bg-0);
     border-top: 1px solid var(--l-1);
   }
   .otp-dock-left {
@@ -494,7 +532,7 @@
   }
   .otp-sender {
     font-size: 11.5px;
-    color: var(--t-1);
+    color: var(--t-2);
   }
   .otp-hint {
     font-size: 12px;
@@ -504,6 +542,7 @@
   .otp-ttl {
     font-size: 11px;
     color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .otp-copy-btn {
     display: inline-flex;
@@ -511,9 +550,9 @@
     gap: 5px;
     height: 24px;
     padding: 0 10px;
-    border-radius: 5px;
-    border: 1px solid var(--gold);
-    background: var(--gold-dim);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--act);
     color: var(--gold);
     font-size: 11px;
     font-weight: 500;
@@ -521,8 +560,7 @@
     white-space: nowrap;
   }
   .otp-copy-btn.copied {
-    border-color: var(--ok);
     color: var(--ok);
-    background: color-mix(in srgb, var(--ok) 12%, var(--bg-0));
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
   }
 </style>

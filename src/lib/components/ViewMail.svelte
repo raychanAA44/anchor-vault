@@ -5,6 +5,7 @@
   import VaultIcon from "./VaultIcon.svelte";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import MailAssetBridge from "./mail/MailAssetBridge.svelte";
+  import { StaticNumericTransition } from "../shared-ux/shared-ui";
   import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import AnchoredPopover from "./shared/AnchoredPopover.svelte";
@@ -312,45 +313,26 @@
       `p{margin:0 0 10px;}table{border-collapse:collapse;}td,th{border:1px solid var(--l-1);padding:4px 8px;}`;
     return (
       `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-      `<style>:root{${vars}}${css}  .proto-grid-3x2 {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
-    margin-bottom: 10px;
-  }
-  .proto-card {
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
-    min-height: 54px; padding: 8px 6px;
-    border: 1px solid var(--l-2); border-radius: 2px;
-    background: var(--bg-0); color: var(--t-2);
-    font-family: var(--font-sans); font-size: 0.82rem; cursor: pointer;
-    transition: border-color 0.13s, color 0.13s, background-color 0.13s;
-  }
-  .proto-card:hover { border-color: var(--l-g); color: var(--t-1); background: var(--hov); }
-  .proto-card.on { border-color: var(--gold); color: var(--gold); background: var(--act); font-weight: 600; }
-  .row-brand-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; }
-  .row-text-col { display: flex; flex-direction: column; min-width: 0; flex: 1; }
-  .reader-brand-head { display: flex; align-items: center; gap: 9px; padding: 6px 2px 8px; }
-  .rbh-text { display: flex; flex-direction: column; min-width: 0; }
-  .rbh-subj { font-size: 12.5px; font-weight: 600; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rbh-from { font-size: 10.5px; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      `<style>:root{${vars}}${css}
 </style>` +
       (sanitizedHtml || "")
     );
   }
+
   const DATA_URI_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
   function isOAuthProto(p: MailChannelProtocol): boolean {
     return p === "gmail_oauth2" || p === "outlook_oauth2";
   }
+
   function mailProtoLabel(p: string): string {
     const zh = appState.lang === "zh";
-    if (p === "proton_bridge" || p === "proton_bridge_local") return "Proton Bridge";
-    if (p === "imap_readonly" || p === "imap") return "IMAP";
-    if (p === "pop3") return "POP3";
-    if (p === "jmap") return "JMAP";
+    if (p === "proton_bridge" || p === "proton_bridge_local") return zh ? "本地 Proton Bridge" : "Proton Bridge";
+    if (p === "imap_readonly") return zh ? "只读 IMAP" : "Read-only IMAP";
     if (p === "gmail_oauth2") return "Gmail OAuth";
     if (p === "outlook_oauth2") return "Outlook OAuth";
-    if (p === "cf_worker" || p === "cloudflare_worker") return "CF Worker";
+    if (p === "cloudflare_worker") return zh ? "Cloudflare 代收" : "Cloudflare Relay";
     if (p === "eml_import") return zh ? "离线 .eml" : "Offline .eml";
-    return p.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    return p;
   }
   function buildSafeSrcdocWithImages(
     sanitizedHtml: string,
@@ -416,6 +398,7 @@
     ((body?.remote_image_count ?? 0) > 0) ||
       blockedItems.some((b) => b.kind === "remote_image" && b.count > 0),
   );
+
   function clearOAuthPollTimer(): void {
     if (oauthPollTimer) {
       clearInterval(oauthPollTimer);
@@ -440,9 +423,6 @@
     remoteLoading = false;
     remoteTargetMsg = null;
     remoteImageGen += 1;
-    remoteConfirmOpen = false;
-    rawPreviewOpen = false;
-    rawPreviewUnlocked = false;
   }
   function snapshotMailDraft(): Record<string, unknown> {
     const portNum = drawerPort.trim() ? Number(drawerPort.trim()) : undefined;
@@ -525,13 +505,15 @@
         const a = (list[0].attributes ?? {}) as unknown as Record<string, unknown>;
         if (a.egress_private_ip_blocked === true) remoteProxyPick = list[0].id;
       }
-    } catch { }
+    } catch { /* keep previous proxy details */ }
   }
+
   async function reloadChannels(): Promise<void> {
     try {
       await listMailChannels();
-    } catch { }
+    } catch { /* 保持空态 */ }
   }
+
   async function reloadMessages(): Promise<void> {
     const seq = ++searchSeq;
     const qMailbox =
@@ -551,25 +533,26 @@
         const first = visibleItems[0];
         if (first) void selectMessage(first.message.id);
       }
-    } catch { }
+    } catch { /* 保持空态 */ }
   }
+
   async function selectMessage(id: string): Promise<void> {
     clearRemoteImages();
     selectedMessageId = id;
     try {
       await getMailSanitizedBody(id);
-    } catch { }
-    if (!hasTauriRuntime()) return;
+    } catch { /* 正文保持空态 */ }
     const item = messages.find((m) => m.message.id === id);
     if (item) {
       try {
         await markMailRead({ message_id: id, is_read: true });
-      } catch { }
+      } catch { /* 已读标记失败不阻断阅读 */ }
       try {
         await listMailboxAccounts(item.message.mailbox_entity_id);
-      } catch { }
+      } catch { /* 反查保持空态 */ }
     }
   }
+
   async function copyRowOtp(item: MailMessageListItem): Promise<void> {
     if (appState.mask) {
       showToast(t("mask_blocked"));
@@ -588,8 +571,8 @@
       },
       t("copied"),
     );
-    claimClipboardLease(`mail:row:${item.message.id}`, 30_000);
   }
+
   async function copySignalOtp(): Promise<void> {
     if (appState.mask) {
       showToast(t("mask_blocked"));
@@ -608,8 +591,8 @@
       },
       t("copied"),
     );
-    claimClipboardLease(`mail:sig:${selectedItem.message.id}`, 30_000);
   }
+
   async function copyText(text: string, label: string): Promise<void> {
     if (!text) return;
     if (appState.mask && label !== "link") {
@@ -627,8 +610,8 @@
       },
       t("copied"),
     );
-    claimClipboardLease(`mail:txt:${label}:${text.slice(0, 16)}`, 30_000);
   }
+
   function mailboxAddressFor(item: MailMessageListItem | null): string {
     if (!item) return "";
     const hit = channels.find(
@@ -654,6 +637,7 @@
       },
     });
   }
+
   async function appealFromMail(ticket?: string, code?: string): Promise<void> {
     if (!selectedItem || !hasTauriRuntime()) return;
     try {
@@ -668,17 +652,19 @@
       showToast(msg || t("err_retry"));
     }
   }
+
   async function scanLeaks(): Promise<void> {
-    if (!hasTauriRuntime() || scanBusy) return;
+    if (scanBusy) return;
     scanBusy = true;
     try {
       await discoverUnmanagedAccounts({ create_proposals: true });
       showToast(t("pending"));
-    } catch { }
+    } catch { /* 保持空态 */ }
     finally {
       scanBusy = false;
     }
   }
+
   async function saveChannel(): Promise<void> {
     if (!hasTauriRuntime() || drawerBusy) return;
     if (isOAuthProto(drawerProto)) {
@@ -739,6 +725,7 @@
       drawerBusy = false;
     }
   }
+
   function openReauthDrawer(view: MailChannelView): void {
     const ch = view.channel;
     const draft = navigationStore.mailChannelDraft;
@@ -767,6 +754,7 @@
     openDrawer("mail_channel");
     void refreshProxyDetails();
   }
+
   async function startOAuth(): Promise<void> {
     if (!hasTauriRuntime() || oauthBusy) return;
     oauthError = null;
@@ -835,7 +823,7 @@
                 oauthNotice = appState.lang === "zh" ? "已收到本地回调，可直接完成授权" : "Loopback callback received; complete authorization";
                 clearOAuthPollTimer();
               }
-            } catch { }
+            } catch { /* poll keeps going */ }
           })();
         }, 1000);
       }
@@ -846,6 +834,7 @@
       oauthBusy = false;
     }
   }
+
   async function completeOAuth(): Promise<void> {
     if (!hasTauriRuntime() || oauthBusy) return;
     oauthError = null;
@@ -888,6 +877,7 @@
       oauthBusy = false;
     }
   }
+
   async function refreshChannelToken(channelId: string): Promise<void> {
     if (!hasTauriRuntime() || syncBusyId) return;
     syncBusyId = channelId;
@@ -910,6 +900,7 @@
       syncBusyId = null;
     }
   }
+
   async function loadRemoteImages(): Promise<void> {
     if (!hasTauriRuntime() || remoteLoading) return;
     const targetMsg = selectedMessageId;
@@ -980,6 +971,7 @@
       if (seq === remoteSeq) remoteLoading = false;
     }
   }
+
   async function removeChannel(channelId: string): Promise<void> {
     if (!hasTauriRuntime()) return;
     try {
@@ -990,6 +982,7 @@
       showToast(msg || t("err_retry"));
     }
   }
+
   async function syncChannel(channelId: string): Promise<void> {
     if (!hasTauriRuntime() || syncBusyId) return;
     clearRemoteImages();
@@ -1004,6 +997,7 @@
       syncBusyId = null;
     }
   }
+
   async function importEmlFiles(files: FileList | null): Promise<void> {
     if (!files || files.length === 0 || !hasTauriRuntime()) return;
     if (!drawerMailbox && !selectedItem && channels.length === 0) {
@@ -1031,18 +1025,21 @@
     }
     await reloadMessages();
   }
+
   async function deleteMessage(id: string): Promise<void> {
     if (!hasTauriRuntime()) return;
     try {
       await softDeleteMail({ message_id: id, deleted: true });
       if (selectedMessageId === id) selectedMessageId = null;
       await reloadMessages();
-    } catch { }
+    } catch { /* 保持列表 */ }
   }
+
   function jumpVault(entityId: string): void {
     appState.focusVaultId = entityId;
     appState.page = "vault";
   }
+
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   function onSearchInput(): void {
     if (searchTimer) clearTimeout(searchTimer);
@@ -1050,6 +1047,7 @@
       void reloadMessages();
     }, 300);
   }
+
   onMount(() => {
     const unregister = registerEscHandler("mail-channel-drawer", () => {
       if (!drawerOpen || drawerBusy || oauthBusy) return false;
@@ -1067,14 +1065,14 @@
       window.removeEventListener("keydown", onKey, true);
     };
   });
+
   onMount(() => {
-    void reloadChannels();
-    void reloadMessages();
-    if (!hasTauriRuntime()) return;
     void listEntities({}).catch(() => {});
     void refreshProxyDetails();
+    void reloadChannels();
+    void reloadMessages();
     void getActiveMailOtp().catch(() => {});
-    void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
+    if (hasTauriRuntime()) void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
       const otp = event.payload;
       if (!otp || typeof otp.session_epoch !== "number") return;
       if (appState.locked) return;
@@ -1101,6 +1099,7 @@
       clearRemoteImages();
     };
   });
+
   $effect(() => {
     const locked = appState.locked;
     if (locked) {
@@ -1110,10 +1109,10 @@
         oauthCallbackUrl = "";
         oauthState = "";
         clearRemoteImages();
-        clearClipboardLease();
       });
     }
   });
+
   $effect(() => {
     if (drawerOpen) {
       untrack(() => {
@@ -1126,6 +1125,7 @@
       });
     }
   });
+
   // 非密表单双向同步至 mailChannelDraft（绝不写入密文）
   $effect(() => {
     void drawerMailbox;
@@ -1144,19 +1144,22 @@
       persistMailDraft();
     });
   });
+
   $effect(() => {
     void selectedBox;
     void eventFilter;
     void reloadMessages();
   });
+
   onDestroy(() => {
     if (searchTimer) clearTimeout(searchTimer);
     clearOAuthPollTimer();
     clearRemoteImages();
   });
 </script>
+
 <div class="mail-hub" aria-label={t("nav_ma")}>
-    <section class="mh-left" aria-label={t("mail_channels")}>
+  <section class="mh-left" aria-label={t("mail_channels")}>
     <div class="mh-head">
       <span class="mh-title">{t("mail_channels")}</span>
       <span class="mono mh-count">{channels.length}</span>
@@ -1166,16 +1169,17 @@
       <button class="agg" class:on={selectedBox === "all"} onclick={() => { selectedBox = "all"; }}>
         <span>{t("mail_all")}</span><span class="mono">{vaultStore.mailTotal || messages.length}</span>
       </button>
-      <button class="agg" class:on={selectedBox === "pending"} onclick={() => { selectedBox = "pending"; }} data-mail-pending-btn="true">
-        <span>{t("mail_pending_leak")}</span><span class="mono" data-mail-unmanaged-count>{unmanagedSummary.count}</span>
+      <button class="agg" class:on={selectedBox === "pending"} data-mail-pending-btn="true" onclick={() => { selectedBox = "pending"; }}>
+        <span>{t("mail_pending_leak")}</span><span class="mono" data-mail-unmanaged-count><StaticNumericTransition value={unmanagedSummary.count} /></span>
       </button>
       <button class="agg" class:on={selectedBox === "otp24"} onclick={() => { selectedBox = "otp24"; }}>
         <span>{t("mail_otp24")}</span><span class="mono">{otp24Count}</span>
       </button>
-      {#if selectedBox === "pending" && candidates.length > 0}
+
+      {#if selectedBox === "pending"}
         <div class="mb-sec">{t("mail_unmanaged_found")} · <span class="mono">{candidates.length}</span></div>
-        {#if false}
-          <div class="mh-empty"></div>
+        {#if candidates.length === 0}
+          <div class="mh-empty">{appState.lang === "zh" ? "暂无漏录候选" : "No candidates"}</div>
         {:else}
           {#each candidates.slice(0, 20) as c (c.message_id + c.detected_domain)}
             <div class="cand-row">
@@ -1191,6 +1195,7 @@
           {/each}
         {/if}
       {/if}
+
       <div class="mb-sec">{appState.lang === "zh" ? "已纳管邮箱" : "Mailboxes"}</div>
       {#if channels.length === 0}
         <div class="mh-empty">{isPreview ? (appState.lang === "zh" ? "预览模式·非持久化" : "Preview · non-persistent") : t("mail_empty_desc")}</div>
@@ -1233,7 +1238,7 @@
       <button class="btn btn-xs btn-gold" onclick={() => { drawerEditChannelId = null; openMailDrawer(); }}>{t("mail_add_channel")}</button>
     </div>
   </section>
-    <section class="mh-mid" aria-label={t("mail_all")}>
+  <section class="mh-mid" aria-label={t("mail_all")}>
     <div class="sub-bar">
       <VernierTabs
         items={eventTabItems}
@@ -1334,7 +1339,7 @@
       {/if}
     </div>
   </section>
-    <section class="mh-right" aria-label={t("mail_rules_title")}>
+  <section class="mh-right" aria-label={t("mail_rules_title")}>
     <div class="reader">
       {#if !selectedItem}
         <div class="mh-empty pad">{appState.lang === "zh" ? "选择左侧邮件" : "Select a message"}</div>
@@ -1594,7 +1599,7 @@
     </div>
     <div class="lookup">
       <div class="lookup-head">
-        <span>{t("mail_asset_lookup")}{#if selectedItem} · <span class="mono" data-mail-bound-count>{boundAccounts.length}</span>{/if}</span>
+        <span>{t("mail_asset_lookup")}{#if selectedItem} · <span class="mono" data-mail-bound-count><StaticNumericTransition value={boundAccounts.length} /></span>{/if}</span>
       </div>
       <div class="lookup-list">
         {#if !selectedItem}
@@ -1829,159 +1834,194 @@
     </div>
   {/if}
 </div>
+
 <style>
   .mail-hub {
-    display: grid; grid-template-columns: 208px minmax(340px, 1fr) minmax(420px, 1.15fr);
+    display: grid; grid-template-columns: 212px minmax(340px, 1fr) minmax(420px, 1.15fr);
     height: 100%; min-height: 0; overflow: hidden;
     background: var(--bg-0); color: var(--t-1);
   }
-  .mh-left { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); background: var(--bg-1); }
-  .mh-mid { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); }
+  .mh-left { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); background: var(--bg-0); }
+  .mh-mid { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; border-right: 1px solid var(--l-1); background: var(--bg-0); }
   .mh-right { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg-1); }
   .mh-head {
     height: 40px; flex-shrink: 0; padding: 0 14px; border-bottom: 1px solid var(--l-1);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .mh-title { font-size: 12.5px; font-weight: 600; color: var(--t-1); font-family: var(--font-serif); }
-  .mh-count { font-size: 12px; color: var(--t-2); font-family: var(--font-mono); }
+  .mh-count { font-size: 12px; color: var(--t-3); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .mh-scroll { flex: 1; overflow-y: auto; padding: 8px 10px; min-height: 0; }
-  .mb-sec { font-size: 12px; font-family: var(--font-serif); color: var(--t-4); letter-spacing: 0.08em; padding: 8px 8px 4px; text-transform: uppercase; }
+  .mb-sec { font-size: 11px; font-weight: 600; color: var(--t-4); letter-spacing: 0.06em; padding: 10px 8px 4px; text-transform: uppercase; }
   .agg {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    width: 100%; min-height: 32px; padding: 4px 8px; margin-bottom: 2px;
-    background: transparent; border: none; border-left: 2px solid transparent;
+    width: 100%; min-height: 32px; padding: 5px 9px; margin-bottom: 2px;
+    border-radius: 7px; background: transparent; border: none;
     color: var(--t-2); font-size: 12.5px; cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .agg:hover { background: var(--hov); color: var(--t-1); }
-  .agg.on { background: var(--act); color: var(--gold); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
-  .agg .mono { font-size: 12px; color: var(--t-2); }
+  .agg.on { background: var(--act); color: var(--gold); font-weight: 600; box-shadow: inset 2px 0 0 var(--gold); }
+  .agg .mono { font-size: 11.5px; color: var(--t-3); }
+  .agg.on .mono { color: var(--gold); }
   .mb-row {
-    display: flex; align-items: center; gap: 5px; width: 100%;
-    min-height: 30px; padding: 4px 6px; background: transparent;
-    border: none; border-left: 2px solid transparent; cursor: pointer;
-    color: var(--t-2); font-size: 11.5px; text-align: left;
+    display: flex; align-items: center; gap: 6px; width: 100%;
+    min-height: 30px; padding: 5px 8px; border-radius: 7px; background: transparent;
+    border: none; cursor: pointer; color: var(--t-2); font-size: 11.5px; text-align: left;
+    transition: background-color 140ms ease, color 140ms ease;
   }
-  .mb-row:hover { background: var(--hov); }
-  .mb-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
-  .mb-row .tag { flex-shrink: 0; font-size: 10px; padding: 1px 4px; white-space: nowrap; }
+  .mb-row:hover { background: var(--hov); color: var(--t-1); }
+  .mb-row.on { background: var(--act); box-shadow: inset 2px 0 0 var(--gold); color: var(--t-1); }
+  .mb-row .tag {
+    flex-shrink: 0; font-size: 11px; padding: 0; border: none; background: transparent;
+    color: var(--t-3); white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
   .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
   .mb-addr { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; font-family: var(--font-mono); }
-  .mb-sub { display: flex; align-items: center; gap: 5px; padding: 0 6px 6px 17px; font-size: 11px; line-height: 1.3; color: var(--t-3); font-family: var(--font-serif); white-space: nowrap; overflow: hidden; }
+  .mb-sub { display: flex; align-items: center; gap: 5px; padding: 0 8px 7px 20px; font-size: 11px; line-height: 1.3; color: var(--t-3); white-space: nowrap; overflow: hidden; }
   .mb-sub-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub-warn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
-  .warn-t { color: var(--warn); font-size: 12px; }
-  .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
+  .warn-t { color: var(--warn); font-size: 11.5px; }
+  .cand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; min-height: 32px; border-bottom: 1px solid var(--l-1); }
   .cand-dom { font-size: 12px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; }
   .mh-empty { padding: 10px 8px; font-size: 12px; color: var(--t-3); line-height: 1.5; }
   .mh-empty.pad { padding: 22px 14px; }
-  .mh-foot { flex-shrink: 0; padding: 8px 10px; border-top: 1px solid var(--l-1); }
-  .mh-foot .btn { width: 100%; height: 24px; }
+  .mh-foot { flex-shrink: 0; padding: 10px 10px; border-top: 1px solid var(--l-1); }
+  .mh-foot .btn { width: 100%; height: 28px; border-radius: 7px; }
   .sub-bar {
     height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
     padding: 0 12px; border-bottom: 1px solid var(--l-1); background: var(--bg-0);
   }
   .mail-search {
-    flex: 1; height: 24px; min-width: 120px;
-    background: var(--bg-in); border: 1px solid var(--l-2); color: var(--t-1);
-    border-radius: 2px; padding: 2px 8px; font-size: 12px; outline: none;
+    flex: 1; height: 26px; min-width: 120px;
+    background: var(--bg-in); border: 1px solid transparent; color: var(--t-1);
+    border-radius: 7px; padding: 2px 10px; font-size: 12px; outline: none;
+    transition: border-color 140ms ease;
   }
   .mail-search:focus { border-color: var(--gold); }
-  .msg-list { flex: 1; overflow-y: auto; min-height: 0; padding: 4px 0 12px; }
-  .msg-row {
-    display: flex; align-items: center; gap: 6px; min-height: 32px;
-    padding: 3px 8px 3px 12px; border-bottom: 1px solid var(--l-1); border-left: 2px solid transparent;
+  .sub-bar .btn {
+    height: 26px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid transparent; background: transparent; color: var(--t-2);
   }
-  .msg-row.on { background: var(--act); border-left-color: var(--gold); box-shadow: inset 2px 0 0 var(--gold); }
+  .sub-bar .btn:hover { background: var(--hov); color: var(--t-1); }
+  .msg-list { flex: 1; overflow-y: auto; min-height: 0; padding: 6px 8px 14px; }
+  .msg-row {
+    display: flex; align-items: center; gap: 8px; min-height: 44px;
+    padding: 6px 10px; border-radius: 8px; margin-bottom: 2px;
+    border-bottom: 1px solid var(--l-1);
+    transition: background-color 140ms ease;
+  }
+  .msg-row.on { background: var(--act); border-bottom-color: transparent; box-shadow: inset 2px 0 0 var(--gold); }
   .msg-row:hover { background: var(--hov); }
+  .msg-row.on:hover { background: var(--act); }
   .row-main { flex: 1; min-width: 0; background: none; border: none; text-align: left; cursor: pointer; padding: 0; }
-  .row-subj { display: block; font-size: 12.5px; font-family: var(--font-serif); color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .row-meta { display: block; font-size: 12px; font-family: var(--font-mono); color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-brand-wrap { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .row-text-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .row-subj { display: block; font-size: 12.5px; font-weight: 500; color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-meta { display: block; font-size: 11px; font-family: var(--font-mono); color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .otp-inline { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .otp-mask { letter-spacing: 0.14em; font-size: 13px; font-family: var(--font-mono); color: var(--t-1); }
-  .otp-inline .cp { height: 24px; }
+  .otp-mask { letter-spacing: 0.14em; font-size: 12.5px; font-family: var(--font-mono); color: var(--t-1); }
+  .otp-inline .cp { height: 24px; border-radius: 6px; }
   .row-tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .tag-g2 { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); flex-shrink: 0; }
   .fold-bar {
     display: flex; align-items: center; gap: 8px; width: 100%;
-    min-height: 32px; padding: 4px 12px; margin-top: 4px;
-    background: var(--bg-1); border: none; border-top: 1px solid var(--l-1); border-bottom: 1px solid var(--l-1);
+    min-height: 32px; padding: 5px 10px; margin-top: 6px; border-radius: 7px;
+    background: transparent; border: none; border-top: 1px solid var(--l-1);
     color: var(--t-3); font-size: 12px; cursor: pointer;
   }
-  .fold-bar:hover { color: var(--gold); }
-  .fold-state { margin-left: auto; font-size: 12px; color: var(--t-4); }
-  .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; border-bottom: 1px solid var(--l-1); }
-  .rules-card { border-bottom: 1px solid var(--l-1); background: transparent; padding: 8px 2px; margin-bottom: 10px; }
+  .fold-bar:hover { color: var(--gold); background: var(--hov); }
+  .fold-state { margin-left: auto; font-size: 11.5px; color: var(--t-4); }
+  .reader { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px; border-bottom: 1px solid var(--l-1); }
+  .reader-brand-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .rbh-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .rbh-subj { font-size: 14px; font-weight: 600; color: var(--t-1); line-height: 1.35; }
+  .rbh-from { font-size: 11px; color: var(--t-3); }
+  .rules-card { border-bottom: 1px solid var(--l-1); background: transparent; padding: 8px 0; margin-bottom: 10px; }
   .rules-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
     background: transparent; border: none; cursor: pointer; padding: 0;
-    font-size: 12px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); margin-bottom: 6px; line-height: 1.45;
+    font-size: 12px; font-weight: 600; color: var(--t-2); margin-bottom: 4px; line-height: 1.45;
   }
   .otp-line { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 0; flex-wrap: wrap; }
   .otp-line .hint { font-size: 12px; color: var(--t-3); }
   .otp-line .ttl { font-size: 12px; color: var(--t-2); font-family: var(--font-mono); }
   .sig-sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--l-1); }
-  .sig-lbl { font-size: 12px; color: var(--t-2); margin-bottom: 4px; font-family: var(--font-serif); }
+  .sig-lbl { font-size: 12px; color: var(--t-2); margin-bottom: 4px; }
   .link-row { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 2px 0; }
   .link-t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--t-3); }
-  .sandbox-wrap { border: 1px solid var(--l-1); border-radius: 2px; overflow: hidden; background: var(--bg-0); }
+  .sandbox-wrap {
+    border: none; border-radius: 10px; overflow: hidden; background: var(--bg-0);
+    box-shadow: var(--dark-ridge);
+  }
+  :global([data-theme="light"]) .sandbox-wrap {
+    box-shadow: 0 0 0 1px var(--l-1);
+  }
   .sandbox-wrap iframe { display: block; width: 100%; height: 320px; border: none; background: var(--bg-0); }
   .plain-prev { padding: 8px 10px; font-size: 12px; color: var(--t-3); border-top: 1px solid var(--l-1); white-space: pre-wrap; word-break: break-word; }
-  .lookup { height: 190px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; }
+  .lookup { height: 186px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; background: var(--bg-1); }
   .lookup-head {
-    height: 32px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; font-size: 12px; font-weight: 600; color: var(--t-2); border-bottom: 1px solid var(--l-1);
+    height: 34px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; font-size: 11.5px; font-weight: 600; color: var(--t-3); border-bottom: 1px solid var(--l-1);
   }
-  .lookup-list { flex: 1; overflow-y: auto; padding: 4px 8px; min-height: 0; }
-  .acc-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 4px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
-  .acc-name { color: var(--t-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
-  .drawer-bg { position: fixed; inset: 0; z-index: 160; background: rgba(0, 0, 0, 0.55); display: flex; justify-content: flex-end; }
+  .lookup-list { flex: 1; overflow-y: auto; padding: 4px 12px; min-height: 0; }
+  .acc-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 4px; border-bottom: 1px solid var(--l-1); font-size: 12px; }
+  .acc-row .tag { border: none; background: transparent; color: var(--t-3); padding: 0; font-size: 11px; }
+  .acc-name { color: var(--t-1); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+  .drawer-bg { position: fixed; top: 44px; left: 0; right: 0; bottom: 28px; z-index: 160; background: rgba(10, 9, 8, 0.52); display: flex; justify-content: flex-end; }
   .drawer {
-    width: 360px; max-width: 92vw; height: 100%; background: var(--bg-1);
-    border-left: 1px solid var(--l-2); display: flex; flex-direction: column; min-height: 0;
+    width: 380px; max-width: 92vw; height: 100%; background: var(--bg-1);
+    border-left: 1px solid var(--l-1); display: flex; flex-direction: column; min-height: 0;
     position: relative; z-index: 161;
   }
   .drawer-head {
     height: 40px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 14px; border-bottom: 1px solid var(--l-1); font-size: 13px; color: var(--t-1);
+    padding: 0 16px; border-bottom: 1px solid var(--l-1); font-size: 13px; color: var(--t-1);
   }
-  .drawer-body { flex: 1; overflow-y: auto; padding: 10px 14px 16px; min-height: 0; }
-  .f-lbl { font-size: 12px; color: var(--t-2); margin: 10px 0 4px; }
+  .drawer-body { flex: 1; overflow-y: auto; padding: 12px 16px 18px; min-height: 0; }
+  .proto-grid-3x2 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+  .proto-card {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    padding: 8px 6px; border-radius: 8px; border: 1px solid transparent; background: var(--bg-in);
+    color: var(--t-2); font-size: 11px; cursor: pointer;
+  }
+  .proto-card.on { border-color: var(--l-g); background: var(--act); color: var(--gold); }
+  .f-lbl { font-size: 11.5px; color: var(--t-3); margin: 10px 0 4px; }
   .f-in {
-    width: 100%; height: 24px; background: var(--bg-in); border: 1px solid var(--l-2);
-    color: var(--t-1); border-radius: 2px; padding: 2px 8px; font-size: 12px; outline: none;
+    width: 100%; height: 30px; background: var(--bg-in); border: 1px solid transparent;
+    color: var(--t-1); border-radius: 7px; padding: 2px 9px; font-size: 12px; outline: none;
   }
-  select.f-in { height: 24px; }
-  input[type="file"].f-in { height: auto; padding: 4px; }
+  select.f-in { height: 30px; }
+  input[type="file"].f-in { height: auto; padding: 5px; }
   .f-in:focus { border-color: var(--gold); }
   .f-row { display: grid; grid-template-columns: 1fr 90px; gap: 8px; }
   .drawer-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-  .drawer-actions .btn { height: 24px; }
-  .reauth-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 4px 8px; border-bottom: 1px solid var(--l-1); }
+  .drawer-actions .btn { height: 28px; border-radius: 7px; }
+  .reauth-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 5px 8px; border-bottom: 1px solid var(--l-1); }
   .reauth-btns { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-  .remote-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; padding: 6px 8px; border-bottom: 1px solid var(--l-1); }
-  .remote-bar .f-in { height: 24px; min-width: 140px; }
+  .remote-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; padding: 6px 10px; border-bottom: 1px solid var(--l-1); }
+  .remote-bar .f-in { height: 26px; min-width: 140px; }
   .auth-preview { font-size: 12px; color: var(--t-2); word-break: break-all; border-bottom: 1px solid var(--l-1); padding: 4px 0; line-height: 1.45; }
   .st-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
   .st-label { font-size: 12px; color: var(--t-2); }
-  .st-toggle { border: 1px solid var(--l-1); background: transparent; color: var(--t-3); font-size: 12px; padding: 1px 8px; min-height: 24px; cursor: pointer; }
-  .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-  .st-hint { font-size: 12px; color: var(--t-4); line-height: 1.45; }
+  .st-toggle { border: 1px solid transparent; border-radius: 7px; background: var(--bg-in); color: var(--t-3); font-size: 11.5px; padding: 2px 9px; min-height: 24px; cursor: pointer; }
+  .st-toggle.on { color: var(--gold); background: var(--act); font-weight: 600; }
+  .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .btn-ico-txt { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-  .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); }
-  .cp-ico:hover { color: var(--t-1); border-color: var(--l-2); }
+  .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); border-radius: 6px; }
+  .cp-ico:hover { color: var(--t-1); }
   .sec-bar {
     display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
-    min-height: 32px; padding: 4px 10px; margin-bottom: 8px;
-    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-0);
-    font-size: 11.5px; color: var(--t-2); overflow: hidden;
+    min-height: 28px; padding: 0 0 8px; margin-bottom: 10px;
+    border: none; border-bottom: 1px solid var(--l-1); background: transparent;
+    font-size: 11.5px; color: var(--t-3); overflow: hidden;
   }
   .sec-chip { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .sec-sep { color: var(--t-4); }
   .unmanaged-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 5px 10px; margin-bottom: 8px;
-    border: 1px solid var(--gold); border-radius: 2px; background: var(--act);
+    padding: 7px 11px; margin-bottom: 10px;
+    border: none; border-radius: 10px; background: var(--act);
   }
   .unmanaged-acts { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .raw-foot-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -1989,7 +2029,7 @@
   .sec-confirm-pop { display: flex; flex-direction: column; gap: 7px; }
   .scp-desc { font-size: 11.5px; line-height: 1.45; color: var(--t-3); }
   .scp-acts { display: flex; justify-content: flex-end; gap: 6px; }
-  .raw-foot { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--l-1); }
+  .raw-foot { display: flex; flex-direction: column; gap: 6px; padding: 7px 10px; border-top: 1px solid var(--l-1); }
   .cp-lease { position: relative; overflow: hidden; min-width: 60px; justify-content: center; }
   .cp-lease.is-copied { border-color: var(--ok); color: var(--ok); }
   .lease-tick { color: var(--ok); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -2005,4 +2045,48 @@
   @media (prefers-reduced-motion: reduce) {
     .ov-copy-bar { animation: none !important; }
   }
+
+  /* UX-2026-FP-CLOSURE #8: 正文沙箱与内部按钮统一 10px / 7px 无重描边柔和面块 */
+  .sandbox-wrap {
+    border: none;
+    border-radius: 10px;
+    background: var(--bg-in);
+    box-shadow: inset 0 1px 0 var(--specular-lip, rgba(255, 255, 255, 0.05));
+  }
+  :global([data-theme="light"]) .sandbox-wrap {
+    background: var(--bg-0);
+    box-shadow: none;
+  }
+  .sandbox-wrap .remote-bar,
+  .sandbox-wrap .raw-foot {
+    border: none;
+    background: var(--bg-1);
+    padding: 8px 12px;
+  }
+  .sandbox-wrap .remote-bar {
+    border-bottom: 1px solid var(--l-1);
+  }
+  .sandbox-wrap .raw-foot {
+    border-top: 1px solid var(--l-1);
+  }
+  .sandbox-wrap .cp,
+  .sandbox-wrap :global(.cp) {
+    border: none !important;
+    border-radius: 7px !important;
+    background: var(--bg-2);
+    color: var(--t-1);
+    padding: 0 10px;
+    min-height: 26px;
+  }
+  .sandbox-wrap .cp:hover,
+  .sandbox-wrap :global(.cp:hover) {
+    background: var(--act);
+    color: var(--gold);
+  }
+  .sandbox-wrap .warn-t {
+    color: var(--warn);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+
 </style>

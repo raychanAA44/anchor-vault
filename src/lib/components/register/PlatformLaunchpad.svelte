@@ -373,8 +373,8 @@
     height: 40px;
     min-height: 40px;
     max-height: 40px;
-    padding: 0 16px;
-    background: var(--bg-1);
+    padding: 0 20px;
+    background: var(--bg-0);
     border-bottom: 1px solid var(--l-1);
     display: flex;
     align-items: center;
@@ -404,25 +404,29 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--t-2);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .lpc-btn:hover {
-    border-color: var(--gold);
-    color: var(--gold);
+    background: var(--hov);
+    color: var(--t-1);
   }
   .lpc-btn.switch {
-    border-color: color-mix(in srgb, var(--gold) 45%, var(--l-1));
+    background: var(--act);
     color: var(--gold);
-    background: var(--gold-dim);
+  }
+  .lpc-btn.switch:hover {
+    background: color-mix(in srgb, var(--gold) 18%, transparent);
+    color: var(--gold);
   }
   .lpc-pop {
     display: flex;
@@ -444,7 +448,7 @@
     width: 100%;
     padding: 5px 6px;
     border: 0;
-    border-radius: 5px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-1);
     font-size: 11.5px;
@@ -452,7 +456,7 @@
     text-align: left;
   }
   .lpc-pop-row:hover {
-    background: var(--bg-2);
+    background: var(--hov);
   }
   .lpc-pop-name {
     font-weight: 500;
@@ -474,7 +478,7 @@
   .lpc-tpl-apply {
     flex: 1;
     border: 0;
-    border-radius: 5px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-1);
     font-size: 11.5px;
@@ -483,7 +487,7 @@
     cursor: pointer;
   }
   .lpc-tpl-apply:hover {
-    background: var(--gold-dim);
+    background: var(--act);
     color: var(--gold);
   }
   .lpc-tpl-del {
@@ -501,8 +505,8 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 12px 16px;
-    background: var(--bg-1);
+    padding: 14px 20px;
+    background: var(--bg-0);
     border-bottom: 1px solid var(--l-1);
   }
   .lp-quick-bar {
@@ -523,16 +527,16 @@
     gap: 5px;
     font-size: 11px;
     font-weight: 500;
-    color: var(--t-2);
+    color: var(--t-3);
     white-space: nowrap;
   }
   .lp-select,
   .lp-in {
-    height: 26px;
-    padding: 0 8px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 11.5px;
     outline: none;
@@ -556,21 +560,21 @@
   .tpl-chip {
     display: inline-flex;
     align-items: center;
-    border: 1px solid var(--l-1);
-    border-radius: 999px;
-    background: var(--bg-0);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--bg-in);
     overflow: hidden;
   }
   .tpl-apply {
     border: 0;
     background: transparent;
-    color: var(--t-1);
+    color: var(--t-2);
     font-size: 11px;
-    padding: 3px 9px;
+    padding: 4px 9px;
     cursor: pointer;
   }
   .tpl-apply:hover {
-    background: var(--gold-dim);
+    background: var(--act);
     color: var(--gold);
   }
   .tpl-del {
@@ -578,7 +582,7 @@
     border-left: 1px solid var(--l-1);
     background: transparent;
     color: var(--t-3);
-    padding: 3px 6px;
+    padding: 4px 6px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -587,17 +591,17 @@
     color: var(--err);
   }
   .lp-collapse-btn {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
   }
   .lp-collapse-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .lp-filter-bar {
@@ -610,15 +614,18 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 0 9px;
+    padding: 0 10px;
     height: 28px;
     min-width: 190px;
     flex: 1 1 200px;
     max-width: 280px;
-    border-radius: 6px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-3);
+  }
+  .lp-search-wrap:focus-within {
+    border-color: var(--gold);
   }
   .lp-search {
     border: 0;
@@ -636,9 +643,9 @@
     flex: 1;
   }
   .dom-pill {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 999px;
+    height: 25px;
+    padding: 0 10px;
+    border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--t-2);
@@ -647,20 +654,19 @@
   }
   .dom-pill:hover {
     color: var(--t-1);
-    background: var(--bg-2);
+    background: var(--hov);
   }
   .dom-pill.active {
-    background: var(--gold-dim);
-    border-color: var(--gold);
+    background: var(--act);
     color: var(--gold);
-    font-weight: 500;
+    font-weight: 600;
   }
   .lp-custom-btn {
-    height: 24px;
+    height: 26px;
     padding: 0 10px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
@@ -668,28 +674,29 @@
   }
   .lp-custom-btn.open,
   .lp-custom-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .lp-custom-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 10px;
-    border-radius: 6px;
-    background: var(--bg-0);
-    border: 1px solid var(--l-1);
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-1);
+    border: none;
+    box-shadow: var(--dark-ridge);
     flex-wrap: wrap;
   }
   .lp-ok-btn {
-    height: 26px;
+    height: 28px;
     padding: 0 12px;
-    border-radius: 5px;
-    border: 1px solid var(--gold);
-    background: var(--gold-dim);
-    color: var(--gold);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--gold);
+    color: var(--gold-ink);
     font-size: 11.5px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
   }
   .lp-grid {
@@ -706,23 +713,23 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: var(--bg-1);
+    box-shadow: var(--dark-ridge);
     color: var(--t-1);
     cursor: pointer;
     text-align: left;
     min-width: 0;
-    transition: transform 140ms ease;
+    transition: transform 140ms ease, background-color 140ms ease;
   }
   .plat-tile:hover {
-    border-color: var(--l-2);
-    background: var(--bg-2);
+    background: var(--bg-3);
   }
   .plat-tile.selected {
-    border-color: var(--gold);
-    background: var(--gold-dim);
+    border-color: var(--l-g);
+    background: var(--act);
   }
   .plat-info {
     display: flex;

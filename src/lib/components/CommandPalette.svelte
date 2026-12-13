@@ -627,7 +627,7 @@
   .cp-input::placeholder { color: var(--t-4); }
   .cp-kbd {
     font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 1px 4px; border-radius: 2px; line-height: 1.45;
+    padding: 1px 4px; border-radius: 5px; line-height: 1.45;
   }
 
   .cp-results { overflow-y: auto; padding: 5px 0 8px; }

@@ -945,29 +945,26 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 18px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 9px 20px;
+    border-bottom: 1px solid var(--l-1);
     flex-shrink: 0;
-  }
-  :global([data-theme="light"]) .vv-subbar {
-    border-bottom-color: rgba(26, 25, 23, 0.09);
   }
 
   .vv-ledger-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 11px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink-2);
+    padding: 5px 11px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 150ms ease, color 150ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-ledger-pill:hover {
-    border-color: var(--gold);
+    border-color: var(--l-g);
     color: var(--gold);
   }
   .vv-pill-dot { opacity: 0.45; }
@@ -984,13 +981,13 @@
   .vv-left {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid rgba(255, 255, 255, 0.06);
-    padding: 12px 10px;
-    gap: 14px;
+    border-right: 1px solid var(--l-1);
+    background: var(--bg-1);
+    padding: 14px 10px;
+    gap: 16px;
     overflow-y: auto;
   }
   :global([data-theme="light"]) .vv-left {
-    border-right-color: rgba(26, 25, 23, 0.09);
     background: #EFEBE1;
   }
   .vv-nav-group {
@@ -999,7 +996,7 @@
     gap: 2px;
   }
   .vv-nav-title {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--muted);
     letter-spacing: 0.05em;
     padding: 0 9px 5px;
@@ -1026,8 +1023,8 @@
     background: rgba(26, 25, 23, 0.05);
   }
   .vv-nav-item.active {
-    background: rgba(201, 162, 75, 0.12);
-    border-color: rgba(201, 162, 75, 0.28);
+    background: var(--act);
+    border-color: transparent;
     color: var(--gold);
     font-weight: 600;
   }
@@ -1047,7 +1044,7 @@
     gap: 6px;
   }
   .vv-drag-hd {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--gold);
     font-weight: 600;
   }
@@ -1065,7 +1062,7 @@
     border: 1px solid rgba(201, 162, 75, 0.28);
     background: var(--surface);
     color: var(--ink);
-    font-size: 10.5px;
+    font-size: 11px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1104,28 +1101,25 @@
   .vv-mid {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    border-right: 1px solid var(--l-1);
     padding: 12px;
-    gap: 9px;
+    gap: 10px;
     overflow-y: auto;
-  }
-  :global([data-theme="light"]) .vv-mid {
-    border-right-color: rgba(26, 25, 23, 0.09);
   }
 
   .vv-search-bar {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background: var(--surface);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 7px 10px;
+    border-radius: var(--r-control, 7px);
+    background: var(--trough, var(--bg-1));
+    border: 1px solid var(--l-1);
     color: var(--muted);
   }
   :global([data-theme="light"]) .vv-search-bar {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.12);
+    background: #EFEBE1;
+    border-color: rgba(26, 25, 23, 0.09);
   }
   .vv-search-bar input {
     flex: 1;
@@ -1170,23 +1164,29 @@
   }
   .vv-sub-pill {
     padding: 3px 9px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
+    border-radius: var(--r-micro, 5px);
+    border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .vv-sub-pill:hover {
+    background: var(--hov);
+    color: var(--ink);
   }
   .vv-sub-pill.active {
-    border-color: var(--gold);
+    border-color: transparent;
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.1);
+    background: var(--act);
+    font-weight: 500;
   }
 
   .vv-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
   .vv-empty {
     padding: 24px 12px;
@@ -1199,25 +1199,26 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 9px 10px;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    background: var(--surface);
+    padding: 9px 11px;
+    border-radius: var(--r-surface, 10px);
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--ink);
     cursor: pointer;
     text-align: left;
-    transition: border-color 150ms ease, background-color 150ms ease;
-  }
-  :global([data-theme="light"]) .vv-row {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.09);
+    transition: border-color 140ms ease, background-color 140ms ease;
   }
   .vv-row:hover {
-    border-color: rgba(201, 162, 75, 0.35);
+    background: var(--hov);
   }
   .vv-row.selected {
-    border-color: var(--gold);
-    background: rgba(201, 162, 75, 0.08);
+    border-color: var(--l-g);
+    background: var(--bg-3);
+  }
+  :global([data-theme="light"]) .vv-row.selected {
+    background: #FAF7F0;
+    border-color: rgba(145, 103, 18, 0.28);
+    box-shadow: 0 1px 4px rgba(26, 25, 23, 0.04);
   }
   .vv-row-info {
     flex: 1;
@@ -1254,37 +1255,47 @@
     font-variant-numeric: tabular-nums;
   }
   .vv-row-sso {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    color: #60A5FA;
-    background: rgba(96, 165, 250, 0.12);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: var(--r-micro, 5px);
+    color: var(--steel);
+    background: var(--steel-bg);
+    border: none;
   }
   .vv-row-add {
     width: 22px;
     height: 22px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: transparent;
+    border-radius: var(--r-micro, 5px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
     color: var(--muted);
     font-size: 13px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    opacity: 0;
+    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .vv-row:hover .vv-row-add,
+  .vv-row:focus-within .vv-row-add,
+  .vv-row.selected .vv-row-add {
+    opacity: 1;
   }
   .vv-row-add:hover {
-    border-color: var(--gold);
+    border-color: var(--l-g);
     color: var(--gold);
   }
 
   /* Right detail pane */
   .vv-right {
-    padding: 16px 22px;
+    padding: 16px 24px;
     overflow-y: auto;
   }
   .vv-detail {
-    max-width: 720px;
+    max-width: 920px;
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -1307,22 +1318,27 @@
     align-items: center;
     gap: 5px;
     padding: 5px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--ink-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-act-btn:hover, .vv-act-btn.active {
-    border-color: var(--gold);
+    background: var(--hov);
+    border-color: transparent;
     color: var(--gold);
   }
   .vv-act-btn.gold {
-    border-color: rgba(201, 162, 75, 0.36);
+    border-color: transparent;
+    color: var(--ink-2);
+    background: transparent;
+  }
+  .vv-act-btn.gold:hover {
+    background: var(--hov);
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.08);
   }
 
   .vv-card-box {
@@ -1340,9 +1356,9 @@
   .vv-related-strip {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
+    gap: 7px;
+    padding-top: 10px;
+    border-top: 1px solid var(--l-1);
   }
   .vv-related-lbl {
     font-size: 11px;
@@ -1358,15 +1374,15 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
     color: var(--ink-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-rel-pill:hover {
     border-color: var(--gold);
@@ -1379,7 +1395,7 @@
     white-space: nowrap;
   }
   .vv-rel-meta {
-    font-size: 10px;
+    font-size: 11px;
     color: var(--muted);
     flex-shrink: 0;
   }
@@ -1403,7 +1419,7 @@
   .vv-toast-undo {
     border: none;
     background: var(--gold);
-    color: #161410;
+    color: var(--gold-ink);
     padding: 3px 9px;
     border-radius: 5px;
     font-size: 11px;

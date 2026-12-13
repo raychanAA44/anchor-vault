@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.4 支付银行卡双面实体卡（总览卡包 & 资产库复用）
+<!-- Anchor Vault v0.8 · R5.4 支付银行卡双面实体卡（总览卡包 & 资产库复用）
      正面：发卡行名（严格去重尾号）、EMV 芯片几何纹、脱敏/显露卡号、有效期与状态印章。
      背面：哑光磁条、完整卡号/效期/CVV/随卡邮编直拷，共享全局单一 clipboardLease.svelte.ts 倒计时。
 -->
@@ -346,7 +346,7 @@
     width: 42px;
     height: 18px;
     padding: 0 4px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--fc-border);
     background: transparent;
     color: var(--fc-fg);

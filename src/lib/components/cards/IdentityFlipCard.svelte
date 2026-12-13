@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.4 个人证件/护照双面实体卡（资产库身份详情）
+<!-- Anchor Vault v0.8 · R5.4 个人证件/护照双面实体卡（资产库身份详情）
      正面：雅宋姓名、地区码与证件尾号。
      背面：完整证件号、签发/有效期、多套地址+邮编切换直拷与冷块原图受控入口。
 -->
@@ -229,7 +229,7 @@
     padding: 1px 6px;
     border: 1px solid var(--fc-border);
     color: var(--fc-fg);
-    border-radius: 2px;
+    border-radius: 5px;
   }
   .id-main {
     display: flex;
@@ -316,7 +316,7 @@
     background: transparent;
     color: var(--fc-muted);
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: 5px;
   }
   .id-sw-btn.on {
     border-color: var(--fc-accent);
@@ -351,7 +351,7 @@
     gap: 3px;
     height: 18px;
     padding: 0 5px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--fc-border);
     background: transparent;
     color: var(--fc-fg);

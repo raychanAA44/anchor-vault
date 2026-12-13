@@ -1,5 +1,5 @@
 <!--
-  Anchor Vault v0.7 · R5.1.1 第一梯队原语：VernierTabs（游标卡尺滑轨）
+  Anchor Vault v0.8 · R5.1.1 第一梯队原语：VernierTabs（游标卡尺滑轨）
   - 仅操作 transform (translate3d + scaleX) 与 opacity，严禁 left/width 布局动画
   - 完整响应 prefers-reduced-motion 与容器尺寸变化（ResizeObserver）
   - 支持左右方向键切换焦点与回车激活
@@ -208,17 +208,17 @@
   .vt-tab:focus-visible {
     outline: 1px solid var(--gold);
     outline-offset: -1px;
-    border-radius: 2px;
+    border-radius: 5px;
   }
 
   .vt-badge {
-    font-size: 0.72rem;
+    font-size: 11px;
     line-height: 1;
-    padding: 2px 5px;
-    border-radius: 2px;
+    padding: 2px 6px;
+    border-radius: var(--r-micro, 5px);
     background: var(--bg-3);
     color: var(--t-3);
-    border: 1px solid var(--l-1);
+    border: none;
     font-variant-numeric: tabular-nums;
   }
 

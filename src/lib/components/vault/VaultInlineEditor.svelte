@@ -193,7 +193,7 @@
   <!-- 主密码 -->
   {#if account.auth_method !== "sso"}
     <div class="vie-row" data-field-row="password_value">
-      <span class="vie-k">{zh ? "主密码" : "Password"}</span>
+      <span class="vie-k">{account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password")}</span>
       <div class="vie-v-wrap">
         {#if editingField === "password_value"}
           <input
@@ -201,8 +201,8 @@
             class="vie-input f-mono"
             data-inline-input="password_value"
             bind:value={draftValue}
-            onblur={() => commitEdit("password_value", zh ? "主密码" : "Password")}
-            onkeydown={(e) => onInputKeydown(e, "password_value", zh ? "主密码" : "Password")}
+            onblur={() => commitEdit("password_value", account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password"))}
+            onkeydown={(e) => onInputKeydown(e, "password_value", account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password"))}
           />
         {:else}
           <span
@@ -379,14 +379,9 @@
 
 <style>
   .vie-root {
-    border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    overflow: hidden;
-  }
-  :global([data-theme="light"]) .vie-root {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.11);
+    border-radius: 0;
+    background: transparent;
+    border: none;
   }
 
   .vie-row {
@@ -394,13 +389,17 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 9px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    min-height: 42px;
+    padding: 9px 8px;
+    margin: 0 -8px;
+    border-radius: var(--r-control, 7px);
+    border-bottom: 1px solid var(--l-1);
+    transition: background-color 140ms ease;
+  }
+  .vie-row:hover {
+    background: var(--hov);
   }
   .vie-row:last-child { border-bottom: none; }
-  :global([data-theme="light"]) .vie-row {
-    border-bottom-color: rgba(26, 25, 23, 0.07);
-  }
 
   .vie-k {
     font-size: 12px;
@@ -453,7 +452,7 @@
   .vie-icon-btn {
     width: 24px;
     height: 24px;
-    border-radius: 6px;
+    border-radius: var(--r-micro, 5px);
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
@@ -462,7 +461,14 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+    opacity: 0.28;
+    transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+  }
+  .vie-row:hover .vie-icon-btn,
+  .vie-row:focus-within .vie-icon-btn,
+  .vie-hist-row:hover .vie-icon-btn,
+  .vie-icon-btn.copied {
+    opacity: 1;
   }
   .vie-icon-btn:hover {
     color: var(--ink);
@@ -483,9 +489,11 @@
 
   /* Compact history drawer */
   .vie-history {
-    border-top: 1px solid var(--border);
-    background: var(--surface-2);
-    padding: 10px 14px;
+    margin-top: 8px;
+    border-radius: var(--r-surface, 10px);
+    border: 1px solid var(--l-1);
+    background: var(--bg-2);
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
     gap: 8px;

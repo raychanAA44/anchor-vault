@@ -246,11 +246,11 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
+    height: 28px;
     padding: 0 9px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
-    background: var(--bg-2);
+    border: 1px solid transparent;
+    border-radius: var(--r-control, 7px);
+    background: transparent;
     color: var(--t-1);
     font-size: 12px;
     font-weight: 500;
@@ -260,7 +260,7 @@
   }
   .scope-pill:hover,
   .scope-pill.open {
-    border-color: var(--gold);
+    border-color: transparent;
     background: var(--hov);
   }
   .scope-dot {
@@ -283,15 +283,16 @@
     padding: 4px;
     background: var(--bg-1);
     border: 1px solid var(--l-2);
-    border-radius: 4px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+    border-radius: var(--r-surface, 10px);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
     z-index: 90;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
   :global([data-theme="light"]) .scope-menu {
-    box-shadow: 3px 3px 0 rgba(20, 18, 16, 0.14);
+    background: var(--bg-3);
+    box-shadow: 0 8px 24px rgba(26, 25, 23, 0.08);
   }
   .scope-opt {
     display: flex;
@@ -323,17 +324,17 @@
     white-space: nowrap;
   }
   .scope-tag {
-    font-size: 10px;
+    font-size: 11px;
     padding: 1px 5px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--l-1);
     color: var(--t-3);
   }
 
   .top-ctrl {
     display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    height: 26px; padding: 0 8px;
-    border: 1px solid transparent; border-radius: 3px;
+    height: 28px; padding: 0 9px;
+    border: 1px solid transparent; border-radius: var(--r-control, 7px);
     background: transparent; color: var(--t-1);
     font-family: var(--font-sans); font-size: 12px;
     cursor: pointer; white-space: nowrap; flex-shrink: 0;
@@ -346,18 +347,19 @@
     color: currentColor; stroke: currentColor; flex-shrink: 0;
   }
   .top-ctrl:hover {
-    color: var(--gold); background: var(--hov); border-color: var(--l-1);
+    color: var(--gold); background: var(--hov); border-color: transparent;
   }
   .top-ctrl.quick-add-btn {
     background: var(--gold);
-    color: #141210;
-    border-color: var(--gold);
+    color: var(--gold-ink);
+    border-color: transparent;
     font-weight: 600;
-    padding: 0 10px;
+    padding: 0 12px;
+    border-radius: var(--r-control, 7px);
   }
   .top-ctrl.quick-add-btn:hover {
     background: var(--gold-2, var(--gold));
-    color: #141210;
+    color: var(--gold-ink);
     border-color: var(--gold);
     opacity: 0.92;
   }

@@ -13,9 +13,9 @@ type Dict = Record<string, string>;
 
 const ZH: Dict = {
   // 导航
-  nav_ov: "总览",
-  nav_va: "资产库",
-  nav_re: "注册台",
+  nav_ov: "首页",
+  nav_va: "资产",
+  nav_re: "注册",
   nav_ma: "邮箱中枢",
   nav_gr: "关联图谱",
   // 主题 / 遮蔽

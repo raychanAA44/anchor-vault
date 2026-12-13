@@ -6,6 +6,7 @@
  */
 
 import type { MaskingMode, VaultSecurityStatus } from "../types";
+import { setSoundEnabled } from "../shared-ux/shared-ui";
 
 export type Page = "overview" | "vault" | "register" | "mail" | "graph";
 export type Theme = "dark" | "light";
@@ -75,6 +76,8 @@ const appState = $state({
   backgroundBlurShield: true,
   lockOnMinimize: false,
   privacyCurtainActive: false,
+  soundEnabled: false,
+  privacyAnnouncement: "",
 
   // ---- 底部 IDE 控制台（P1-02：默认收起为 28px 底条，按需展开） ----
   consoleOpen: false,
@@ -133,6 +136,12 @@ function setTheme(t: Theme) {
   document.documentElement.setAttribute("data-theme", t);
 }
 
+/** 2026 UX 声学偏好开关（默认关闭） */
+function setSoundPreference(enabled: boolean) {
+  appState.soundEnabled = Boolean(enabled);
+  setSoundEnabled(appState.soundEnabled);
+}
+
 let _maskingModeSyncHandler: ((mode: MaskingMode) => void) | null = null;
 
 function registerMaskingModeSyncHandler(fn: ((mode: MaskingMode) => void) | null) {
@@ -149,6 +158,15 @@ function setMaskingMode(mode: MaskingMode, options?: { skipIpc?: boolean }) {
   }
   if (isFull) {
     appState.maskPulseSeq += 1;
+    appState.privacyAnnouncement =
+      appState.lang === "zh"
+        ? "已开启公共全防窥态，敏感字段与翻转卡已收拢锁定"
+        : "Full privacy shield enabled; sensitive fields and cards locked";
+  } else {
+    appState.privacyAnnouncement =
+      appState.lang === "zh"
+        ? "已切回私人分级掩码态"
+        : "Switched back to private head-tail masking";
   }
   if (!options?.skipIpc && _maskingModeSyncHandler) {
     _maskingModeSyncHandler(mode);
@@ -280,6 +298,7 @@ export {
   registerVaultLockHandler,
   requestVaultLock,
   setTheme,
+  setSoundPreference,
   registerMaskingModeSyncHandler,
   setMaskingMode,
   togglePrivacyMask,

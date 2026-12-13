@@ -1742,7 +1742,7 @@
   .qt-chip {
     border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
     font-family: var(--font-sans); font-size: 11.5px; padding: 2px 7px;
-    border-radius: 2px; cursor: pointer; transition: color 0.13s, border-color 0.13s, background-color 0.13s, opacity 0.13s, transform 0.13s;
+    border-radius: 7px; cursor: pointer; transition: color 0.13s, border-color 0.13s, background-color 0.13s, opacity 0.13s, transform 0.13s;
   }
   .qt-chip:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
   .qt-clear {
@@ -1765,7 +1765,7 @@
   .prompt-run {
     border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
     font-family: var(--font-sans); font-size: 11.5px; padding: 2px 8px;
-    border-radius: 2px; cursor: pointer; white-space: nowrap;
+    border-radius: 7px; cursor: pointer; white-space: nowrap;
   }
   .prompt-run:disabled {
     background: var(--bg-2); border-color: var(--l-1); color: var(--t-4);
@@ -1773,7 +1773,7 @@
   }
   .sm-pill {
     font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 1px 5px; border-radius: 2px; letter-spacing: 0.04em;
+    padding: 1px 5px; border-radius: 7px; letter-spacing: 0.04em;
     max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .sm-pill.busy { color: var(--gold); border-color: var(--l-g); }
@@ -1841,13 +1841,13 @@
     max-height: calc(100% - 24px); overflow-y: auto;
   }
   .ag-badge {
-    padding: 0 5px; height: 16px; line-height: 15px;
+    padding: 0 5px; height: 16px; line-height: 15px; border-radius: 5px;
     border: 1px solid var(--l-g); color: var(--gold); background: var(--act);
     font-size: 10.5px; white-space: nowrap; flex-shrink: 0;
   }
   .ag-badge-otp { border-color: var(--err); color: var(--err); background: transparent; }
   .ag-cat {
-    padding: 0 4px; height: 15px; line-height: 14px;
+    padding: 0 4px; height: 15px; line-height: 14px; border-radius: 5px;
     border: 1px solid var(--l-1); color: var(--t-3); font-size: 10.5px;
   }
   .pp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
@@ -1949,7 +1949,7 @@
     width: 100%; height: 24px; box-sizing: border-box;
     font-family: var(--font-mono); font-size: 11.5px;
     background: var(--bg-0); color: var(--t-1);
-    border: 1px solid var(--l-1); border-radius: 2px; padding: 0 6px; outline: none;
+    border: 1px solid var(--l-1); border-radius: 7px; padding: 0 6px; outline: none;
   }
   .tool-arg::placeholder { color: var(--t-4); }
   .tool-arg:focus { border-color: var(--l-g); box-shadow: inset 2px 0 0 var(--gold); }
@@ -1997,7 +1997,7 @@
   .f-detail { flex: 1; min-width: 0; font-size: 12px; color: var(--t-3); line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .f-jump {
     flex-shrink: 0; border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-size: 11.5px; line-height: 1.35; padding: 2px 7px; cursor: pointer; border-radius: 2px;
+    font-size: 11.5px; line-height: 1.35; padding: 2px 7px; cursor: pointer; border-radius: 7px;
   }
   .f-jump:hover { box-shadow: inset 2px 0 0 var(--gold); }
   .raw-block {
@@ -2033,7 +2033,7 @@
 
   /* P3B-FE-A · 左右并排同步冲突 Diff 审单卡 */
   .sc-card {
-    border: 1px solid var(--l-g); border-radius: 2px; background: var(--bg-0);
+    border: 1px solid var(--l-g); border-radius: 7px; background: var(--bg-0);
     padding: 8px 10px; margin-top: 6px;
     display: flex; flex-direction: column; gap: 7px; min-width: 0;
   }
@@ -2046,7 +2046,7 @@
   .sc-field-name { font-size: 12px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
   .sc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; min-width: 0; }
   .sc-col {
-    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-1);
+    border: 1px solid var(--l-1); border-radius: 7px; background: var(--bg-1);
     padding: 5px 7px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
   }
   .sc-col-title { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
@@ -2055,7 +2055,7 @@
   .sc-choice { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
   .sc-choice input { accent-color: var(--gold); }
   .sc-input {
-    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-1);
+    border: 1px solid var(--l-2); border-radius: 7px; background: var(--bg-1);
     color: var(--t-1); font-size: 12px; line-height: 1.45; padding: 4px 8px; width: 100%;
   }
   .sc-input:focus { outline: 1px solid var(--gold); outline-offset: -1px; }
@@ -2118,7 +2118,7 @@
     color: var(--gold);
     padding: 2px 8px;
     font-size: 11px;
-    border-radius: 2px;
+    border-radius: 7px;
     cursor: pointer;
     white-space: nowrap;
   }

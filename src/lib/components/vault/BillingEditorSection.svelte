@@ -208,24 +208,19 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 13px;
-    border-radius: 999px;
-    border: 1px solid rgba(201, 162, 75, 0.24);
-    background: rgba(201, 162, 75, 0.06);
+    padding: 6px 10px;
+    margin-left: -10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--gold);
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .be-soft-pill:hover {
-    background: rgba(201, 162, 75, 0.14);
-    border-color: var(--gold);
-    transform: translateY(-1px);
-  }
-  :global([data-theme="light"]) .be-soft-pill {
-    background: rgba(140, 106, 36, 0.08);
-    border-color: rgba(140, 106, 36, 0.28);
-    color: #7A5A1A;
+    background: var(--act);
   }
 
   .be-summary {
@@ -233,14 +228,14 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 14px;
-    border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 11px 14px;
+    border-radius: var(--r-surface, 10px);
+    background: var(--bg-2);
+    border: 1px solid var(--l-1);
   }
   :global([data-theme="light"]) .be-summary {
-    background: #F4EFE3;
-    border-color: rgba(26, 25, 23, 0.1);
+    background: #F6F2EA;
+    border-color: rgba(26, 25, 23, 0.08);
   }
   .be-sum-left {
     display: flex;
@@ -252,7 +247,7 @@
   .be-sum-badge {
     font-size: 10.5px;
     padding: 2px 7px;
-    border-radius: 999px;
+    border-radius: 5px;
     background: rgba(201, 162, 75, 0.12);
     color: var(--gold);
   }
@@ -269,10 +264,10 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: transparent;
+    padding: 5px 10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-3);
     color: var(--ink-2);
     font-size: 11.5px;
     cursor: pointer;

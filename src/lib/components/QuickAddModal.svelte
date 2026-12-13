@@ -7,6 +7,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState, closeQuickAdd, showToast } from "../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { registerEscHandler } from "../stores/navigationStore.svelte";
   import { registerDirtyGuard } from "../lifecycle/lifecycleGuard";
   import { quickAddAccount, vaultStore } from "../stores/vaultStore.svelte";
@@ -33,6 +34,26 @@
 
   const zh = $derived(appState.lang === "zh");
   const isOpen = $derived(appState.quickAddContext.open);
+  const isFullMask = $derived(appState.mask || appState.maskingMode === "full");
+  let dialogEl = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    if (isFullMask && showPwdPlain) showPwdPlain = false;
+  });
+
+  $effect(() => {
+    if (isOpen) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "quick-add-modal",
+        containerEl: dialogEl,
+        triggersStageRetreat: true,
+        onRequestClose: closeQuickAdd,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("quick-add-modal", tok);
+      };
+    }
+  });
 
   let step = $state<1 | 2>(1);
   let domainFilter = $state<"all" | ServiceDomain>("all");
@@ -259,6 +280,7 @@
   <div class="qa-backdrop" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) closeQuickAdd(); }}>
     <div
       class="qa-modal"
+      bind:this={dialogEl}
       role="dialog"
       aria-modal="true"
       tabindex="-1"
@@ -460,7 +482,7 @@
                       <VaultIcon name="sparkles" size={11} />
                       <span>{zh ? "1 键生成合规密码" : "Generate"}</span>
                     </button>
-                    <button type="button" class="qa-mini-chip" onclick={() => { showPwdPlain = !showPwdPlain; }}>
+                    <button type="button" class="qa-mini-chip" disabled={isFullMask} onclick={() => { if (!isFullMask) showPwdPlain = !showPwdPlain; }}>
                       <VaultIcon name={showPwdPlain ? "eye_off" : "eye"} size={11} />
                     </button>
                   </div>
@@ -468,14 +490,14 @@
                 <div class="qa-pwd-preview-wrap">
                   {#if appState.maskingMode === "full" || appState.mask}
                     <input class="qa-input f-mono" type="password" value={passwordValue} readonly data-qa-pwd-input />
-                  {:else if showPwdPlain}
+                  {:else if showPwdPlain && !isFullMask}
                     <input class="qa-input f-mono" type="text" bind:value={passwordValue} data-qa-pwd-input />
                   {:else}
                     <input
                       class="qa-input f-mono"
                       type="text"
                       value={formatMaskedValue(passwordValue, "password", appState.maskingMode)}
-                      onfocus={() => { showPwdPlain = true; }}
+                      onfocus={() => { if (!isFullMask) showPwdPlain = true; }}
                       readonly
                       data-qa-pwd-input
                     />
@@ -578,40 +600,41 @@
   .qa-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 70;
-    background: rgba(10, 9, 8, 0.62);
+    z-index: 180;
+    background: rgba(10, 9, 8, 0.56);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 20px;
   }
   :global([data-theme="light"]) .qa-backdrop {
-    background: rgba(29, 27, 23, 0.38);
+    background: rgba(26, 25, 23, 0.32);
   }
 
   .qa-modal {
     width: 640px;
     max-width: 96vw;
     max-height: 86vh;
-    background: var(--bg-1);
-    border: 1px solid var(--l-1);
-    border-radius: 6px;
+    background: #1B1814;
+    border: none;
+    border-radius: 14px;
+    box-shadow: var(--dark-ridge), 0 18px 48px rgba(0, 0, 0, 0.44);
     display: flex;
     flex-direction: column;
     overflow: hidden;
     color: var(--t-1);
   }
   :global([data-theme="light"]) .qa-modal {
-    background: #f6f2e9;
-    border: 1.5px solid #1d1b17;
-    box-shadow: 4px 4px 0 #1d1b17;
+    background: #FAF7F0;
+    border: 1px solid rgba(26, 25, 23, 0.10);
+    box-shadow: 0 12px 36px rgba(26, 25, 23, 0.12);
   }
 
   .qa-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 16px;
+    padding: 13px 18px;
     border-bottom: 1px solid var(--l-1);
   }
   .qa-head-l {
@@ -621,10 +644,12 @@
   }
   .qa-step-pill {
     font-size: 0.72rem;
-    padding: 2px 6px;
-    border-radius: 3px;
-    border: 1px solid var(--gold);
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: none;
+    background: var(--act);
     color: var(--gold);
+    font-weight: 600;
   }
   .qa-head h3 {
     margin: 0;
@@ -634,18 +659,22 @@
   .qa-close {
     width: 28px;
     height: 28px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
-    color: var(--t-2);
-    border-radius: 3px;
+    border: none;
+    background: transparent;
+    color: var(--t-3);
+    border-radius: 7px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
   }
+  .qa-close:hover {
+    background: var(--hov);
+    color: var(--t-1);
+  }
 
   .qa-body {
-    padding: 14px 16px;
+    padding: 16px 18px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -656,16 +685,15 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
-    border-radius: 4px;
-    padding: 0 10px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
+    border-radius: 7px;
+    padding: 0 11px;
     height: 36px;
     color: var(--t-3);
   }
-  :global([data-theme="light"]) .qa-search-row {
-    background: #fffdf8;
-    border-color: #2a2620;
+  .qa-search-row:focus-within {
+    border-color: var(--gold);
   }
   .qa-search-input {
     flex: 1;
@@ -686,27 +714,26 @@
   .qa-domain-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
   }
   .qa-dom-pill {
-    height: 25px;
-    padding: 0 9px;
-    border-radius: 3px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--t-2);
     font-size: 0.77rem;
     cursor: pointer;
   }
-  .qa-dom-pill.is-active {
-    border-color: var(--gold);
-    color: var(--gold);
-    background: color-mix(in srgb, var(--gold) 14%, var(--bg-2));
+  .qa-dom-pill:hover {
+    background: var(--hov);
+    color: var(--t-1);
   }
-  :global([data-theme="light"]) .qa-dom-pill.is-active {
-    background: #1d1b17;
-    border-color: #1d1b17;
-    color: #f6f2e9;
+  .qa-dom-pill.is-active {
+    color: var(--gold);
+    background: var(--act);
+    font-weight: 600;
   }
 
   .qa-plat-grid {
@@ -718,22 +745,23 @@
     display: flex;
     align-items: center;
     gap: 9px;
-    padding: 8px 9px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: #141210;
+    box-shadow: var(--dark-ridge);
     color: var(--t-1);
     text-align: left;
     cursor: pointer;
-    transition: transform 0.12s, opacity 0.12s;
+    transition: transform 0.12s ease, background-color 0.12s ease;
   }
   .qa-plat-tile:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     transform: translateY(-1px);
   }
   :global([data-theme="light"]) .qa-plat-tile {
-    background: #fffdf8;
-    border-color: #2a2620;
+    background: #F2EDE2;
+    box-shadow: none;
   }
   .qa-plat-meta {
     display: flex;
@@ -757,9 +785,9 @@
     align-items: center;
     gap: 12px;
     padding: 14px;
-    border: 1px dashed var(--gold);
-    border-radius: 5px;
-    background: var(--bg-0);
+    border: 1px dashed var(--l-g);
+    border-radius: 10px;
+    background: var(--bg-in);
   }
   .qa-manual-info { flex: 1; }
   .qa-manual-t { font-size: 0.86rem; font-weight: 600; }
@@ -770,14 +798,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 9px 11px;
-    border: 1px solid var(--l-1);
-    border-radius: 5px;
-    background: var(--bg-0);
-  }
-  :global([data-theme="light"]) .qa-picked-bar {
-    background: #fffdf8;
-    border-color: #2a2620;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 10px;
+    background: var(--bg-in);
   }
   .qa-picked-left {
     display: flex;
@@ -803,41 +827,50 @@
   }
   .qa-select {
     height: 28px;
-    padding: 0 8px;
-    border-radius: 3px;
-    border: 1px solid var(--gold);
-    background: var(--bg-2);
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-3);
     color: var(--t-1);
     font-size: 0.8rem;
   }
 
   .qa-auth-chips {
-    display: flex;
-    gap: 7px;
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-in);
     flex-wrap: wrap;
+    align-self: flex-start;
   }
   .qa-chip {
-    height: 28px;
+    height: 26px;
     padding: 0 11px;
-    border-radius: 3px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    border-radius: 6px;
+    border: none;
+    background: transparent;
     color: var(--t-2);
-    font-size: 0.8rem;
+    font-size: 0.79rem;
     cursor: pointer;
   }
   .qa-chip.is-active {
-    border-color: var(--gold);
-    color: var(--gold);
-    background: color-mix(in srgb, var(--gold) 14%, var(--bg-2));
+    color: var(--t-1);
+    background: var(--bg-3);
     font-weight: 600;
+    box-shadow: var(--dark-ridge);
+  }
+  :global([data-theme="light"]) .qa-chip.is-active {
+    color: var(--gold);
+    background: #FAF7F0;
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.08);
   }
 
   .qa-sso-box {
-    border: 1px solid var(--l-1);
-    border-radius: 5px;
-    padding: 10px 12px;
-    background: var(--bg-0);
+    border: none;
+    border-radius: 10px;
+    padding: 11px 12px;
+    background: var(--bg-in);
   }
   .qa-sso-label {
     font-size: 0.78rem;
@@ -853,17 +886,17 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 9px;
-    border-radius: 4px;
-    border: 1px solid var(--l-1);
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
     background: var(--bg-1);
     color: var(--t-1);
     cursor: pointer;
     text-align: left;
   }
   .qa-sso-item.is-active {
-    border-color: var(--gold);
-    background: color-mix(in srgb, var(--gold) 12%, var(--bg-1));
+    border-color: var(--l-g);
+    background: var(--act);
   }
   .qa-sso-meta { display: flex; flex-direction: column; min-width: 0; }
   .qa-sso-name { font-size: 0.82rem; font-weight: 600; }
@@ -892,33 +925,33 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: 3px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: none;
+    background: var(--bg-in);
     color: var(--t-2);
     font-size: 0.72rem;
     cursor: pointer;
   }
   .qa-mini-chip.is-gold {
-    border-color: var(--gold);
+    background: var(--act);
     color: var(--gold);
   }
   .qa-input {
     height: 34px;
     padding: 0 10px;
-    border-radius: 4px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 0.84rem;
     width: 100%;
     box-sizing: border-box;
+    outline: none;
   }
-  :global([data-theme="light"]) .qa-input {
-    background: #fffdf8;
-    border-color: #2a2620;
+  .qa-input:focus {
+    border-color: var(--gold);
   }
   .qa-policy-row {
     display: flex;
@@ -984,21 +1017,22 @@
   .qa-input-sm {
     height: 28px;
     padding: 0 7px;
-    border-radius: 3px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 0.78rem;
     width: 82px;
+    outline: none;
   }
 
   .qa-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 16px;
+    padding: 11px 18px;
     border-top: 1px solid var(--l-1);
-    background: var(--bg-0);
+    background: transparent;
   }
   .qa-link-btn {
     background: transparent;
@@ -1015,10 +1049,10 @@
   }
   .qa-ghost-btn {
     height: 30px;
-    padding: 0 12px;
-    border-radius: 3px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    padding: 0 13px;
+    border-radius: 7px;
+    border: none;
+    background: var(--bg-in);
     color: var(--t-2);
     font-size: 0.82rem;
     cursor: pointer;
@@ -1028,18 +1062,13 @@
     align-items: center;
     gap: 5px;
     height: 30px;
-    padding: 0 14px;
-    border-radius: 3px;
-    border: 1px solid var(--gold);
+    padding: 0 15px;
+    border-radius: 7px;
+    border: none;
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     font-size: 0.82rem;
-    font-weight: 700;
+    font-weight: 600;
     cursor: pointer;
-  }
-  :global([data-theme="light"]) .qa-primary-btn {
-    background: #1d1b17;
-    border-color: #1d1b17;
-    color: #f6f2e9;
   }
 </style>

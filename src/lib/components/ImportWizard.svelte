@@ -467,7 +467,7 @@
     </header>
 
     {#if isPreview}
-      <div class="iw-note">{zh ? "预览模式 · 未连接 Tauri 内核，操作不会落库" : "Preview mode · Tauri backend unavailable, nothing persists"}</div>
+      <div class="iw-note">{zh ? "离线预览模式 · 当前操作不会写入本地金库" : "Offline preview mode · Changes will not persist"}</div>
     {/if}
 
     {#if view === "history"}
@@ -778,7 +778,7 @@
   }
   .iw-step {
     display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
-    border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
+    border: 1px solid var(--l-1); border-radius: 7px; background: transparent;
     color: var(--t-4); font-size: 11.5px; line-height: 1.45; cursor: pointer; white-space: nowrap;
   }
   .iw-step:disabled { cursor: default; }
@@ -787,7 +787,7 @@
   .iw-body { overflow-y: auto; overflow-x: hidden; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .iw-sec { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
   .iw-sec-title { font-size: 0.95rem; font-weight: 600; font-family: var(--font-sans); color: var(--t-1); }
-  .iw-adv { border: 1px solid var(--l-1); border-radius: 2px; padding: 8px 10px; background: var(--bg-0); }
+  .iw-adv { border: 1px solid var(--l-1); border-radius: 7px; padding: 8px 10px; background: var(--bg-0); }
   .iw-adv summary { font-size: 0.85rem; color: var(--t-3); cursor: pointer; }
   .iw-adv-body { padding-top: 8px; }
   .iw-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
@@ -796,7 +796,7 @@
   .iw-count { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .iw-mono { font-size: 11.5px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
   .iw-err {
-    border: 1px solid var(--err); border-radius: 2px; padding: 6px 9px;
+    border: 1px solid var(--err); border-radius: 7px; padding: 6px 9px;
     font-size: 12px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere;
   }
   .iw-empty { font-size: 12.5px; color: var(--t-4); line-height: 1.45; padding: 12px 0; }
@@ -831,7 +831,7 @@
   .iw-rollback-res { font-size: 11.5px; color: var(--t-2); line-height: 1.55; overflow-wrap: anywhere; }
   .iw-undo {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    border: 1px solid var(--l-g); border-radius: 2px; background: var(--act);
+    border: 1px solid var(--l-g); border-radius: 7px; background: var(--act);
     padding: 7px 9px; font-size: 12.5px; color: var(--t-1); line-height: 1.45;
   }
   .iw-fail { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-top: 1px solid var(--l-1); font-size: 12px; color: var(--t-2); line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }

@@ -686,7 +686,7 @@
   }
   :global([data-theme="light"]) .cs-shell {
     background: #F5F1E8;
-    border: 1.5px solid #141210;
+    border: 1px solid rgba(26, 25, 23, 0.16);
     box-shadow: 6px 6px 0 rgba(20, 18, 16, 0.16);
   }
 
@@ -717,7 +717,7 @@
   .cs-step-pill {
     font-size: 11px;
     padding: 1px 6px;
-    border-radius: 2px;
+    border-radius: 7px;
     border: 1px solid var(--l-1);
     color: var(--t-3);
   }
@@ -885,7 +885,7 @@
   }
   .cs-bar {
     height: 4px;
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--l-1);
   }
   .cs-bar.on {
@@ -944,9 +944,9 @@
     margin-left: auto;
     font-size: 10px;
     padding: 1px 6px;
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     font-weight: 600;
   }
   .cs-mode-sample {
@@ -983,7 +983,7 @@
   .cs-curr-pill.active {
     border-color: var(--gold);
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
   }
 
   .cs-dropzone {
@@ -1068,7 +1068,7 @@
     height: 16px;
     border-radius: 99px;
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1112,7 +1112,7 @@
     border: 1px solid var(--gold);
     border-radius: 4px;
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;

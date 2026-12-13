@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.0 安全微仪式独立组件
+<!-- Anchor Vault v0.8 · R5.0 安全微仪式独立组件
      职责：单击隐私复制（30s 剪贴板倒计时微条）+ 长按充能显露（500ms 蓄力 → 5s 自动复掩）
      红线：零父组件 $state 逐帧联动 / 纯 transform+opacity 合成层 / 切页·失焦·锁屏·遮蔽立即清缓冲 / 零假显露
 -->
@@ -337,7 +337,7 @@
     max-width: 100%;
     padding: 0 6px 0 8px;
     border: 1px solid var(--l-1);
-    border-radius: 2px;
+    border-radius: 5px;
     background: var(--bg-1);
     overflow: hidden;
     vertical-align: middle;
@@ -392,7 +392,7 @@
     height: 22px;
     padding: 0 7px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 5px;
     background: transparent;
     color: var(--t-2);
     font-size: 11px;
