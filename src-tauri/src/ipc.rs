@@ -4243,3 +4243,98 @@ pub struct ExecBlindHandleResponse {
     pub timed_out: bool,
     pub executed_at_ms: i64,
 }
+
+// =============================================================================
+// Wave R4-4 · 独立 IP 健康探测沙盒与内向受控 Search MCP（纯加性 DTO）
+// =============================================================================
+
+/// Wave R4-4 · 独立 IP 健康探测沙盒状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeStatusDto {
+    pub enabled: bool,
+    pub vault_locked: bool,
+    pub last_probe_at_ms: Option<i64>,
+    pub last_status_code: Option<u16>,
+}
+
+/// Wave R4-4 · 开关独立 IP 健康探测沙盒请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetNetProbeEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-4 · 执行单次公网 HTTPS 健康探测请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeRunRequest {
+    pub url: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Wave R4-4 · 单次公网 HTTPS 健康探测结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeRunResponse {
+    pub url: String,
+    pub resolved_ip: String,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub bytes_read: usize,
+    pub tls_protocol: String,
+    pub probed_at_ms: i64,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 客户端状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchStatusDto {
+    pub enabled: bool,
+    pub vault_locked: bool,
+    pub endpoint_url: String,
+    pub last_query_at_ms: Option<i64>,
+}
+
+/// Wave R4-4 · 开关内向受控 Search MCP 客户端请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetInwardSearchEnabledRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 只读查询请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchQueryRequest {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 单条检索结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchHitDto {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 只读查询响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchQueryResponse {
+    pub endpoint_url: String,
+    pub sanitized_query: String,
+    pub redacted_count: u32,
+    pub status_code: u16,
+    pub hits: Vec<InwardSearchHitDto>,
+    pub queried_at_ms: i64,
+}
+

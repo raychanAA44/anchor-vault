@@ -40,6 +40,8 @@ fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
     // 无条件推进 session_epoch 并广播：即使当前已是 Locked，也必须在系统休眠 /
     // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
     let result = runtime.lock();
+    crate::core::net_probe::global_net_probe_manager().stop();
+    crate::core::inward_search::global_inward_search_manager().stop();
     let _ = app.emit("vault://locked", result);
 }
 
@@ -493,6 +495,12 @@ pub fn run() {
             commands_ch02::vault_mcp_list_pending_auth,
             commands_ch02::vault_mcp_resolve_auth,
             commands_ch02::vault_mcp_exec_blind_handle,
+            commands_ch02::vault_net_probe_status,
+            commands_ch02::vault_net_probe_set_enabled,
+            commands_ch02::vault_net_probe_run,
+            commands_ch02::vault_inward_search_status,
+            commands_ch02::vault_inward_search_set_enabled,
+            commands_ch02::vault_inward_search_query,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");
