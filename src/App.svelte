@@ -34,6 +34,13 @@
   // ---- 全局共享状态（Svelte 5 Runes） ----
   import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, closeSyncChannelDrawer, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
   import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
+  import {
+    clearMcpTransientState,
+    notifyMcpStatusChanged,
+    pushMcpAuthRequest,
+    type McpAuthRequestedEvent,
+    type McpHostStatusDto,
+  } from "./lib/ipc/mcpBridge";
   import { clearClipboardLease, sharedClipboardLease } from "./lib/stores/clipboardLease.svelte";
   import { applyPhysicsCssVars } from "./lib/shared-ux/shared-tokens";
   import {
@@ -211,7 +218,8 @@
     closeGuardPrompt = { open: false, dirtyLabels: [] };
     appState.focusVaultId = null;
     appState.consoleDraft = "";
-    sharedClipboardLease.wipeAll();
+    clearClipboardLease();
+    clearMcpTransientState();
     sharedOverlayCoordinator.clearAllOverlays();
     resetAllAuditDispositions();
     clearNotice();
@@ -297,6 +305,8 @@
   let unlistenTrayRestore: UnlistenFn | null = null;
   let unlistenClipboardLease: UnlistenFn | null = null;
   let unlistenPrivacyMask: UnlistenFn | null = null;
+  let unlistenMcpAuth: UnlistenFn | null = null;
+  let unlistenMcpStatus: UnlistenFn | null = null;
 
   /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
   function handleMailOtpEvent(payload: MailOtpBannerDto): void {
@@ -349,6 +359,10 @@
       unlistenClipboardLease = null;
       unlistenPrivacyMask?.();
       unlistenPrivacyMask = null;
+      unlistenMcpAuth?.();
+      unlistenMcpAuth = null;
+      unlistenMcpStatus?.();
+      unlistenMcpStatus = null;
     };
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
@@ -418,6 +432,18 @@
       },
     ).then((fn) => {
       unlistenPrivacyMask = fn;
+    }).catch(() => {});
+    void listen<McpAuthRequestedEvent>("vault://mcp-auth-requested", (event) => {
+      if (appState.locked) return;
+      pushMcpAuthRequest(event.payload);
+    }).then((fn) => {
+      unlistenMcpAuth = fn;
+    }).catch(() => {});
+    void listen<McpHostStatusDto>("vault://mcp-status-changed", (event) => {
+      if (appState.locked) return;
+      notifyMcpStatusChanged(event.payload);
+    }).then((fn) => {
+      unlistenMcpStatus = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {

@@ -58,6 +58,7 @@
   } from "../types";
   import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
   import VernierTabs from "./shared/VernierTabs.svelte";
+  import McpHostPanel from "./mcp/McpHostPanel.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -664,8 +665,6 @@
   }
 
   // ---- MCP ----
-  const bridgeLabel = $derived(appState.lang === "zh" ? "本地安全桥接通道（默认隔离）" : "Local isolated bridge channel");
-
   const proposals = $derived(vaultStore.stagingProposals);
   let selectedEntityItems = $state<Record<string, string[]>>({});
   let selectedEdgeItems = $state<Record<string, string[]>>({});
@@ -1499,30 +1498,7 @@
     {:else}
       <div class="mcp-pane">
         <aside class="mcp-left">
-          <div class="mcp-sec-title f-mono">{t("mcp_pipe")}</div>
-          <div class="pipe-box">
-            <span class="dot-warn"></span>
-            <span class="pipe-path f-mono">{bridgeLabel}</span>
-            <span class="tag tag-w">{appState.lang === "zh" ? "本地隔离模式" : "Local isolation"}</span>
-          </div>
-          <div class="mcp-note">{appState.lang === "zh" ? "外部协议监听默认关闭，仅处理本机同步冲突与导入审单。" : "External listener is off by default; local review queue only."}</div>
-          <div class="mcp-note">{t("mcp_pending_hint")}</div>
-
-          <div class="mcp-sec-title">{t("mcp_clients")}</div>
-          <div class="mcp-note">{appState.lang === "zh" ? "当前无外部客户端接入 · 仅本地待审队列在线" : "No external clients connected · local review queue active"}</div>
-
-          <div class="mcp-note">{t("mcp_handle_note")}</div>
-
-          <div class="mcp-sec-title f-mono">{t("mcp_audit")}</div>
-          <div class="mcp-audit f-mono">
-            <div class="ma-row">
-              <span class="ma-actor">{appState.lang === "zh" ? "本地待审队列" : "local queue"}</span>
-              <span class="ma-res">{appState.lang === "zh" ? `待审 ${vaultStore.stagingTotal} · 已载入 ${proposals.length}` : `${vaultStore.stagingTotal} pending · ${proposals.length} loaded`}</span>
-            </div>
-            {#if stagingError}
-              <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
-            {/if}
-          </div>
+          <McpHostPanel />
         </aside>
 
         <section class="mcp-right">
@@ -2015,19 +1991,6 @@
     background: var(--bg-in); padding: 8px 12px;
   }
   .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 36px; display: flex; flex-direction: column; }
-  .mcp-sec-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
-  .mcp-sec-title:first-child { margin-top: 0; }
-  .pipe-box {
-    display: flex; align-items: center; gap: 7px;
-    border: 1px solid var(--l-1); background: var(--bg-0); padding: 5px 8px;
-  }
-  .pipe-path { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mcp-note { font-size: 11.5px; color: var(--t-4); line-height: 1.45; margin-top: 4px; }
-  .mcp-audit { display: flex; flex-direction: column; gap: 2px; }
-  .ma-row { display: flex; gap: 6px; font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
-  .ma-actor { color: var(--t-3); width: 74px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ma-res { color: var(--ok); flex-shrink: 0; }
-  .ma-res.bad { color: var(--err); }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
 

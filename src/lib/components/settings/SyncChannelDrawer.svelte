@@ -679,11 +679,11 @@
   .sc-drawer {
     width: min(520px, 94vw);
     height: 100%;
-    background: var(--bg-panel, #14171f);
-    border-left: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+    background: var(--bg-1);
+    border-left: 1px solid var(--l-2);
     display: flex;
     flex-direction: column;
-    color: var(--text-1, #eef1f7);
+    color: var(--t-1);
   }
   .sc-head {
     display: flex;

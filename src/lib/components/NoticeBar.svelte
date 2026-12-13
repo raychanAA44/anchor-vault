@@ -2,9 +2,66 @@
      规格书 CH-12 §12.1：本地生成/通道异常使用与外部 MCP 授权条同构的顶沿通知条。
 -->
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
   import { appState, clearNotice, showToast } from "../stores/appState.svelte";
   import { openTarget } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
+  import {
+    extractMcpErrorMessage,
+    isPrivacyMaskBlockedError,
+    removeMcpAuthRequest,
+    resolveMcpAuth,
+    subscribeMcpEvents,
+    type McpAuthRequestedEvent,
+  } from "../ipc/mcpBridge";
+
+  let mcpRequests = $state<McpAuthRequestedEvent[]>([]);
+  let nowMs = $state(Date.now());
+  let busyRequestId = $state<string | null>(null);
+  let unsubMcp: (() => void) | null = null;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+  const zh = $derived(appState.lang === "zh");
+  const activeMcpAuth = $derived.by(() => {
+    if (appState.locked) return null;
+    for (const item of mcpRequests) {
+      if (item.expires_at_ms > nowMs) return item;
+    }
+    return null;
+  });
+  const activeMcpSecs = $derived(
+    activeMcpAuth ? Math.max(0, Math.ceil((activeMcpAuth.expires_at_ms - nowMs) / 1000)) : 0,
+  );
+
+  $effect(() => {
+    if (appState.locked) {
+      mcpRequests = [];
+      busyRequestId = null;
+    }
+  });
+
+  onMount(() => {
+    unsubMcp = subscribeMcpEvents((snap) => {
+      mcpRequests = appState.locked ? [] : snap.authRequests;
+      nowMs = Date.now();
+    });
+    tickTimer = setInterval(() => {
+      nowMs = Date.now();
+      if (mcpRequests.some((r) => r.expires_at_ms <= nowMs)) {
+        mcpRequests = mcpRequests.filter((r) => r.expires_at_ms > nowMs);
+      }
+    }, 1000);
+  });
+
+  onDestroy(() => {
+    unsubMcp?.();
+    unsubMcp = null;
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    mcpRequests = [];
+  });
 
   function retry() {
     clearNotice();
@@ -14,6 +71,43 @@
     clearNotice();
     openTarget({ drawer: "settings", settingsFocusSection: "05" });
     showToast(t("err_switched"));
+  }
+
+  async function resolveAuth(req: McpAuthRequestedEvent, approve: boolean): Promise<void> {
+    if (busyRequestId || appState.locked) return;
+    if (approve && appState.mask) {
+      showToast(
+        zh
+          ? "全防窥遮蔽态已阻断批准（PRIVACY_MASK_BLOCKED）"
+          : "Approval blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+      );
+      return;
+    }
+    busyRequestId = req.request_id;
+    try {
+      await resolveMcpAuth({
+        request_id: req.request_id,
+        approve,
+        ttl_secs: approve ? 60 : undefined,
+      });
+      showToast(
+        approve
+          ? (zh ? "已批准 60s 一次性盲句柄" : "Approved 60s single-use blind handle")
+          : (zh ? "已拒绝 MCP 授权请求" : "Rejected MCP authorization request"),
+      );
+    } catch (err) {
+      showToast(
+        isPrivacyMaskBlockedError(err)
+          ? (zh ? "全防窥遮蔽态已阻断（PRIVACY_MASK_BLOCKED）" : "PRIVACY_MASK_BLOCKED")
+          : extractMcpErrorMessage(err, zh ? "处理 MCP 授权失败" : "Failed to resolve MCP auth"),
+      );
+    } finally {
+      busyRequestId = null;
+    }
+  }
+
+  function dismissAuth(requestId: string): void {
+    removeMcpAuthRequest(requestId);
   }
 </script>
 
@@ -51,6 +145,60 @@
   </div>
 {/if}
 
+{#if activeMcpAuth && activeMcpSecs > 0}
+  <div
+    class="notice-bar mcp-auth-bar"
+    class:stacked={Boolean(appState.notice)}
+    role="alert"
+    aria-live="assertive"
+  >
+    <span class="nb-icon mcp" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+        <path d="M12 3l8 4v5c0 4.8-3.4 8.2-8 9-4.6-.8-8-4.2-8-9V7l8-4Z" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M12 8.5v4.5M12 16h.01" stroke="currentColor" stroke-width="1.5"/>
+      </svg>
+    </span>
+    <div class="nb-copy">
+      <strong>{activeMcpAuth.client_name}</strong>
+      <span>
+        {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
+      </span>
+      <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
+      {#if appState.mask}
+        <span class="nb-mask f-mono">PRIVACY_MASK_BLOCKED</span>
+      {/if}
+    </div>
+    <div class="nb-actions">
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        disabled={busyRequestId === activeMcpAuth.request_id || appState.mask}
+        onclick={() => { void resolveAuth(activeMcpAuth, true); }}
+      >
+        {zh ? "批准（60s）" : "Approve (60s)"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn"
+        disabled={busyRequestId === activeMcpAuth.request_id}
+        onclick={() => { void resolveAuth(activeMcpAuth, false); }}
+      >
+        {zh ? "拒绝" : "Reject"}
+      </button>
+      <button
+        type="button"
+        class="nb-close"
+        onclick={() => dismissAuth(activeMcpAuth.request_id)}
+        aria-label={t("err_dismiss")}
+      >
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+{/if}
+
 <style>
   .notice-bar {
     position: fixed; top: var(--h-topbar); left: 0; right: 0; z-index: var(--z-notice);
@@ -77,6 +225,13 @@
     border-radius: 5px; cursor: pointer;
   }
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .nb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .nb-btn-gold { border-color: var(--l-g); color: var(--gold); }
+  .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
+  .mcp-auth-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .nb-icon.mcp { color: var(--gold); }
+  .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; }
+  .nb-mask { color: var(--warn); font-size: 10.5px; flex-shrink: 0; }
   .nb-close {
     border: none; background: transparent; color: var(--t-4); display: inline-flex;
     align-items: center; justify-content: center; width: 18px; height: 18px;
