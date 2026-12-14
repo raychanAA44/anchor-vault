@@ -19,11 +19,14 @@ export interface McpAuditEntryDto {
   detail: string;
 }
 
+export type McpClientProfile = "readonly_audit" | "dev_blind_exec";
+
 export interface McpClientWhitelistItemDto {
   client_id: string;
   client_name: string;
   token_fingerprint: string;
   added_at_ms: number;
+  profile?: McpClientProfile;
 }
 
 export interface McpPendingAuthDto {
@@ -68,6 +71,7 @@ export interface ManageMcpWhitelistRequest {
   action: McpWhitelistAction;
   client_id?: string;
   client_name?: string;
+  profile?: McpClientProfile;
 }
 
 export interface ManageMcpWhitelistResponse {
@@ -169,6 +173,7 @@ export async function manageMcpWhitelist(
           client_name: cname,
           token_fingerprint: "preview-sha256-0000",
           added_at_ms: Date.now(),
+          profile: request.profile ?? "readonly_audit",
         },
       ];
       previewStatusState = {

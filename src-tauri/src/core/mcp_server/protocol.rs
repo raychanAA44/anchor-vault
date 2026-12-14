@@ -19,7 +19,8 @@ use crate::core::risk;
 use crate::core::staging;
 use crate::core::storage::sqlcipher::repo;
 use crate::ipc::{
-    CreateStagingProposalRequest, IpcError, IpcErrorCode, McpPendingAuthDto, StagingSource,
+    CreateStagingProposalRequest, IpcError, IpcErrorCode, McpClientProfile, McpPendingAuthDto,
+    StagingSource,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
@@ -67,6 +68,7 @@ static PROPOSE_CHANGE_QUEUE_MUTEX: Mutex<()> = Mutex::new(());
 pub struct AuthenticatedMcpClient {
     pub client_id: String,
     pub client_name: String,
+    pub profile: McpClientProfile,
 }
 
 pub trait McpVaultProvider {
@@ -327,61 +329,118 @@ fn map_ipc_error_to_rpc_code(err: &IpcError) -> i32 {
     }
 }
 
-fn mcp_tools_catalog() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "vault.list_entities_summary",
-                "description": "只读列出非敏实体摘要（零密料、排除 mail_messages）",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }
-                }
+fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bool {
+    match profile {
+        McpClientProfile::ReadonlyAudit => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+        ),
+        McpClientProfile::DevBlindExec => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+                | "vault.propose_change"
+                | "vault.request_blind_handle"
+        ),
+    }
+}
+
+fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "vault.list_entities_summary",
+            "description": "只读列出非敏实体摘要（零密料、排除 mail_messages）",
+            "annotations": {
+                "title": "List Vault Entities Summary",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             },
-            {
-                "name": "vault.get_entity_metadata",
-                "description": "只读获取单实体脱敏元数据（经 airlock 过滤动态 OTP 与静态密料）",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["entity_id"],
-                    "properties": { "entity_id": { "type": "string" } }
-                }
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }
+            }
+        }),
+        json!({
+            "name": "vault.get_entity_metadata",
+            "description": "只读获取单实体脱敏元数据（经 airlock 过滤动态 OTP 与静态密料）",
+            "annotations": {
+                "title": "Get Entity Metadata",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             },
-            {
-                "name": "vault.check_risk_propagation",
-                "description": "只读分析单实体关联风险传导报告",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["entity_id"],
-                    "properties": { "entity_id": { "type": "string" } }
-                }
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": { "entity_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "vault.check_risk_propagation",
+            "description": "只读分析单实体关联风险传导报告",
+            "annotations": {
+                "title": "Check Risk Propagation",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             },
-            {
-                "name": "vault.propose_change",
-                "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["proposal"],
-                    "properties": { "proposal": { "type": "object" } }
-                }
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": { "entity_id": { "type": "string" } }
+            }
+        }),
+    ];
+
+    if profile == McpClientProfile::DevBlindExec {
+        tools.push(json!({
+            "name": "vault.propose_change",
+            "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
+            "annotations": {
+                "title": "Propose Vault Change",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
             },
-            {
-                "name": "vault.request_blind_handle",
-                "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["entity_id", "secret_kind", "env_var_name", "allowed_program"],
-                    "properties": {
-                        "entity_id": { "type": "string" },
-                        "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
-                        "env_var_name": { "type": "string" },
-                        "allowed_program": { "type": "string" },
-                        "action_summary": { "type": "string" }
-                    }
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal"],
+                "properties": { "proposal": { "type": "object" } }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.request_blind_handle",
+            "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
+            "annotations": {
+                "title": "Request 60s Blind Exec Handle",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id", "secret_kind", "env_var_name", "allowed_program"],
+                "properties": {
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "env_var_name": { "type": "string" },
+                    "allowed_program": { "type": "string" },
+                    "action_summary": { "type": "string" }
                 }
             }
-        ]
-    })
+        }));
+    }
+
+    json!({ "tools": tools })
 }
 
 /// 处理单条本地 JSON-RPC 2.0 + MCP 请求帧（硬上限 128 KiB）。
@@ -449,10 +508,11 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
             match manager.authenticate_client(client_id, handshake_token, now_ms) {
-                Ok(client_name) => {
+                Ok((client_name, profile)) => {
                     *session_client = Some(AuthenticatedMcpClient {
                         client_id: client_id.trim().to_string(),
                         client_name: client_name.clone(),
+                        profile,
                     });
                     jsonrpc_ok(
                         id,
@@ -468,6 +528,7 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                             "authenticatedClient": {
                                 "client_id": client_id.trim(),
                                 "client_name": client_name,
+                                "profile": profile,
                             }
                         }),
                     )
@@ -476,7 +537,7 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
             }
         }
         "tools/list" => {
-            if session_client.is_none() {
+            let Some(client) = session_client.as_ref() else {
                 return jsonrpc_err(
                     id,
                     -32001,
@@ -486,8 +547,24 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                         detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
                     },
                 );
-            }
-            jsonrpc_ok(id, mcp_tools_catalog())
+            };
+            let Some(active_profile) = manager.client_profile(&client.client_id) else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            let effective_profile = if client.profile == McpClientProfile::ReadonlyAudit {
+                McpClientProfile::ReadonlyAudit
+            } else {
+                active_profile
+            };
+            jsonrpc_ok(id, mcp_tools_catalog(effective_profile))
         }
         "tools/call" => {
             let Some(client) = session_client.as_ref() else {
@@ -500,6 +577,22 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                         detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
                     },
                 );
+            };
+            let Some(active_profile) = manager.client_profile(&client.client_id) else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            let effective_profile = if client.profile == McpClientProfile::ReadonlyAudit {
+                McpClientProfile::ReadonlyAudit
+            } else {
+                active_profile
             };
             let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(
@@ -519,6 +612,31 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                     "MCP_MAIL_ZERO_PERMISSION",
                 );
                 return jsonrpc_err(id, -32001, &err);
+            }
+
+            if matches!(
+                tool_name,
+                "vault.propose_change" | "vault.request_blind_handle"
+            ) && !is_tool_allowed_for_profile(tool_name, effective_profile)
+            {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    tool_name,
+                    "blocked",
+                    "MCP_PROFILE_FORBIDDEN",
+                );
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: format!(
+                            "当前客户端 Profile (readonly_audit) 禁止调用工具: {tool_name}"
+                        ),
+                        detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                    },
+                );
             }
 
             let active_otps = provider.active_mail_otps();
@@ -1215,5 +1333,317 @@ mod tests {
         assert_eq!(after_lock_err.code, IpcErrorCode::Forbidden);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_2026_tool_annotations_and_profile_least_privilege() {
+        let dir = temp_vault_dir("r4_7_annotations_profile");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "AuditTarget", "AuditSecret!2026");
+
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_000_000_000;
+        mgr.set_enabled(true, now_ms);
+
+        let (dev_dto, dev_token) = mgr
+            .add_whitelisted_client_with_profile(
+                "dev-client",
+                "Dev Client",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        assert_eq!(dev_dto.profile, McpClientProfile::DevBlindExec);
+
+        let (ro_dto, ro_token) = mgr
+            .add_whitelisted_client_with_profile(
+                "audit-client",
+                "Audit Client",
+                McpClientProfile::ReadonlyAudit,
+                now_ms,
+            )
+            .unwrap();
+        assert_eq!(ro_dto.profile, McpClientProfile::ReadonlyAudit);
+
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+
+        // 1) DevBlindExec 看到全部 5 工具且精确携带 MCP 2026 ToolAnnotations 四维布尔值
+        let mut dev_session = None;
+        let dev_init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut dev_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "dev-client", "handshake_token": dev_token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            dev_init["result"]["authenticatedClient"]["profile"],
+            "dev_blind_exec"
+        );
+
+        let dev_list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut dev_session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            now_ms,
+        );
+        let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
+        assert_eq!(dev_tools.len(), 5);
+
+        let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
+            ("vault.list_entities_summary", true, false, true, false),
+            ("vault.get_entity_metadata", true, false, true, false),
+            ("vault.check_risk_propagation", true, false, true, false),
+            ("vault.propose_change", false, false, false, false),
+            ("vault.request_blind_handle", false, true, false, true),
+        ];
+        for (idx, (name, ro, destr, idemp, open_w)) in expected_annotations.iter().enumerate() {
+            let tool = &dev_tools[idx];
+            assert_eq!(tool["name"], *name);
+            let ann = &tool["annotations"];
+            assert!(ann["title"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+            assert_eq!(ann["readOnlyHint"], *ro, "readOnlyHint mismatch for {name}");
+            assert_eq!(
+                ann["destructiveHint"], *destr,
+                "destructiveHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann["idempotentHint"], *idemp,
+                "idempotentHint mismatch for {name}"
+            );
+            assert_eq!(
+                ann["openWorldHint"], *open_w,
+                "openWorldHint mismatch for {name}"
+            );
+        }
+
+        // 2) ReadonlyAudit 客户端 tools/list 仅返回前 3 个只读工具
+        let mut ro_session = None;
+        let ro_init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ro_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": { "client_id": "audit-client", "handshake_token": ro_token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            ro_init["result"]["authenticatedClient"]["profile"],
+            "readonly_audit"
+        );
+
+        let ro_list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ro_session,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/list"}"#,
+            now_ms,
+        );
+        let ro_names: Vec<&str> = ro_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            ro_names,
+            vec![
+                "vault.list_entities_summary",
+                "vault.get_entity_metadata",
+                "vault.check_risk_propagation",
+            ]
+        );
+
+        // 3) ReadonlyAudit 强行调用 propose_change / request_blind_handle 均返 Forbidden(MCP_PROFILE_FORBIDDEN)
+        let forbidden_propose = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ro_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "vault.propose_change", "arguments": { "proposal": {} } }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(forbidden_propose["error"]["data"]["ipc_code"], "forbidden");
+        assert_eq!(
+            forbidden_propose["error"]["data"]["detail"],
+            "MCP_PROFILE_FORBIDDEN"
+        );
+
+        let forbidden_blind = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ro_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.request_blind_handle",
+                    "arguments": {
+                        "entity_id": entity_id,
+                        "secret_kind": "password",
+                        "env_var_name": "AV_RO_FORBIDDEN",
+                        "allowed_program": "node"
+                    }
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(forbidden_blind["error"]["data"]["ipc_code"], "forbidden");
+        assert_eq!(
+            forbidden_blind["error"]["data"]["detail"],
+            "MCP_PROFILE_FORBIDDEN"
+        );
+
+        // 4) ReadonlyAudit 正常调用只读工具仍放行
+        let allowed_summary = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ro_session,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"vault.list_entities_summary","arguments":{"limit":10}}}"#,
+            now_ms,
+        );
+        assert!(allowed_summary.get("error").is_none());
+        assert_eq!(allowed_summary["result"]["isError"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_remove_client_revokes_pending_auth_and_active_blind_handles() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_000_000_000;
+        mgr.set_enabled(true, now_ms);
+
+        mgr.add_whitelisted_client_with_profile(
+            "victim-agent",
+            "Victim Agent",
+            McpClientProfile::DevBlindExec,
+            now_ms,
+        )
+        .unwrap();
+        mgr.add_whitelisted_client_with_profile(
+            "survivor-agent",
+            "Survivor Agent",
+            McpClientProfile::DevBlindExec,
+            now_ms,
+        )
+        .unwrap();
+
+        // 为 victim-agent 入队 2 条待审：1 条保持挂起，1 条批准签发 60s 盲句柄
+        let victim_pending_kept = mgr
+            .enqueue_pending_auth(
+                "victim-agent",
+                "Victim Agent",
+                "ent-1",
+                "Target 1",
+                SecretKind::ApiKey,
+                "AV_VICTIM_PENDING",
+                "node",
+                "挂起待吊销",
+                now_ms,
+            )
+            .unwrap();
+        let victim_to_approve = mgr
+            .enqueue_pending_auth(
+                "victim-agent",
+                "Victim Agent",
+                "ent-1",
+                "Target 1",
+                SecretKind::ApiKey,
+                "AV_VICTIM_HANDLE",
+                "node",
+                "活跃句柄待吊销",
+                now_ms,
+            )
+            .unwrap();
+        let victim_handle = mgr
+            .resolve_pending_auth(&victim_to_approve.request_id, true, Some(60), now_ms)
+            .unwrap()
+            .blind_handle
+            .unwrap()
+            .handle_token;
+
+        // 为 survivor-agent 也签发 1 条活跃句柄，确保移除 victim 不会误伤其他客户端
+        let survivor_to_approve = mgr
+            .enqueue_pending_auth(
+                "survivor-agent",
+                "Survivor Agent",
+                "ent-2",
+                "Target 2",
+                SecretKind::ApiKey,
+                "AV_SURVIVOR_HANDLE",
+                "node",
+                "幸存客户端句柄",
+                now_ms,
+            )
+            .unwrap();
+        let survivor_handle = mgr
+            .resolve_pending_auth(&survivor_to_approve.request_id, true, Some(60), now_ms)
+            .unwrap()
+            .blind_handle
+            .unwrap()
+            .handle_token;
+
+        assert_eq!(mgr.list_pending_auth(now_ms).len(), 1);
+        assert_eq!(mgr.status(false, now_ms).active_blind_handles_count, 2);
+
+        // 移除 victim-agent：瞬间同步吊销其挂起授权与活跃盲句柄
+        mgr.remove_whitelisted_client("victim-agent", now_ms + 500)
+            .unwrap();
+
+        assert!(
+            mgr.list_pending_auth(now_ms + 500)
+                .iter()
+                .all(|p| p.request_id != victim_pending_kept.request_id),
+            "victim pending auth must be revoked"
+        );
+        assert_eq!(mgr.status(false, now_ms + 500).active_blind_handles_count, 1);
+
+        let revoked_err = mgr
+            .consume_blind_handle(&victim_handle, "victim-agent", "node", now_ms + 600)
+            .unwrap_err();
+        assert_eq!(revoked_err.code, IpcErrorCode::Forbidden);
+        assert_eq!(
+            revoked_err.detail.as_deref(),
+            Some("MCP_BLIND_HANDLE_INVALID_OR_EXPIRED")
+        );
+
+        // 审计日志记录了同步吊销计数
+        let status = mgr.status(false, now_ms + 600);
+        assert!(
+            status.recent_audit.iter().any(|e| {
+                e.action == "whitelist_remove"
+                    && e.client_id == "victim-agent"
+                    && e.detail.contains("pending_auth=1")
+                    && e.detail.contains("blind_handles=1")
+            }),
+            "audit should record lifecycle revocation counts"
+        );
+
+        // survivor-agent 的句柄依然完好可消费
+        let survivor_rec = mgr
+            .consume_blind_handle(&survivor_handle, "survivor-agent", "node", now_ms + 700)
+            .unwrap();
+        assert_eq!(survivor_rec.client_id, "survivor-agent");
     }
 }

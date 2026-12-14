@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::core::entities::SecretKind;
 use crate::ipc::{
-    IpcError, IpcErrorCode, McpAuditEntryDto, McpClientWhitelistItemDto, McpHostStatusDto,
-    McpPendingAuthDto, ResolveMcpAuthResponse,
+    IpcError, IpcErrorCode, McpAuditEntryDto, McpClientProfile, McpClientWhitelistItemDto,
+    McpHostStatusDto, McpPendingAuthDto, ResolveMcpAuthResponse,
 };
 
 const MAX_AUDIT_ENTRIES: usize = 64;
@@ -32,6 +32,13 @@ struct WhitelistedClient {
     token: Zeroizing<String>,
     token_fingerprint: String,
     added_at_ms: i64,
+    profile: McpClientProfile,
+}
+
+struct TrackedClientHandle {
+    handle_token: Zeroizing<String>,
+    allowed_program: String,
+    expires_at_ms: i64,
 }
 
 pub type AuthRequestedHook = Arc<dyn Fn(&McpPendingAuthDto) + Send + Sync>;
@@ -41,6 +48,7 @@ pub struct McpHostManager {
     whitelist: Mutex<HashMap<String, WhitelistedClient>>,
     pending_auth: Mutex<HashMap<String, McpPendingAuthDto>>,
     blind_handles: blind_exec::BlindHandleStore,
+    client_active_handles: Mutex<HashMap<String, Vec<TrackedClientHandle>>>,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
     auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
 }
@@ -52,6 +60,7 @@ impl McpHostManager {
             whitelist: Mutex::new(HashMap::new()),
             pending_auth: Mutex::new(HashMap::new()),
             blind_handles: blind_exec::BlindHandleStore::new(),
+            client_active_handles: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             auth_requested_hook: Mutex::new(None),
         }
@@ -87,6 +96,13 @@ impl McpHostManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             pending.clear();
         }
+        {
+            let mut tracked = self
+                .client_active_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracked.clear();
+        }
         self.blind_handles.clear_all();
         self.record_audit(
             now_ms,
@@ -121,11 +137,28 @@ impl McpHostManager {
         });
     }
 
-    /// 注册或轮换信任客户端，返回一次性明文握手令牌（后续列表仅暴露指纹，绝不回显明文）。
+    /// 注册或轮换信任客户端（兼容旧 3 参数调用，默认赋予 `DevBlindExec`；IPC 入口须走 `add_whitelisted_client_with_profile`）。
+    #[allow(dead_code)]
     pub fn add_whitelisted_client(
         &self,
         client_id: &str,
         client_name: &str,
+        now_ms: i64,
+    ) -> Result<(McpClientWhitelistItemDto, Zeroizing<String>), IpcError> {
+        self.add_whitelisted_client_with_profile(
+            client_id,
+            client_name,
+            McpClientProfile::DevBlindExec,
+            now_ms,
+        )
+    }
+
+    /// Wave R4-7 · 按显式最小权限 Profile 注册或轮换信任客户端，返回一次性明文握手令牌（后续列表仅暴露指纹，绝不回显明文）。
+    pub fn add_whitelisted_client_with_profile(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        profile: McpClientProfile,
         now_ms: i64,
     ) -> Result<(McpClientWhitelistItemDto, Zeroizing<String>), IpcError> {
         let id = client_id.trim();
@@ -143,6 +176,7 @@ impl McpHostManager {
             client_name: name.to_string(),
             token_fingerprint: fingerprint.clone(),
             added_at_ms: now_ms,
+            profile,
         };
         let entry = WhitelistedClient {
             client_id: id.to_string(),
@@ -150,6 +184,7 @@ impl McpHostManager {
             token: token.clone(),
             token_fingerprint: fingerprint,
             added_at_ms: now_ms,
+            profile,
         };
         {
             let mut guard = self
@@ -158,10 +193,17 @@ impl McpHostManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.insert(id.to_string(), entry);
         }
-        self.record_audit(now_ms, id, "whitelist_add", "ok", "已登记信任 MCP 客户端");
+        self.record_audit(
+            now_ms,
+            id,
+            "whitelist_add",
+            "ok",
+            &format!("已登记信任 MCP 客户端 (profile={})", profile_slug(profile)),
+        );
         Ok((dto, token))
     }
 
+    /// Wave R4-7 · 移除信任客户端并同步吊销其全部挂起授权（`pending_auth`）与活跃 `60s` 盲句柄（`blind_handles`）。
     pub fn remove_whitelisted_client(&self, client_id: &str, now_ms: i64) -> Result<(), IpcError> {
         let id = client_id.trim();
         if id.is_empty() {
@@ -177,7 +219,44 @@ impl McpHostManager {
         if !removed {
             return Err(IpcError::not_found(format!("未找到已登记客户端: {id}")));
         }
-        self.record_audit(now_ms, id, "whitelist_remove", "ok", "已移除信任 MCP 客户端");
+
+        let revoked_pending = {
+            let mut pending = self
+                .pending_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before = pending.len();
+            pending.retain(|_, v| v.client_id != id);
+            before.saturating_sub(pending.len())
+        };
+
+        let tracked_for_client = {
+            let mut tracked = self
+                .client_active_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracked.remove(id).unwrap_or_default()
+        };
+        let mut revoked_handles = 0usize;
+        for h in tracked_for_client {
+            if self
+                .blind_handles
+                .consume_matching(h.handle_token.as_str(), id, &h.allowed_program, now_ms)
+                .is_ok()
+            {
+                revoked_handles = revoked_handles.saturating_add(1);
+            }
+        }
+
+        self.record_audit(
+            now_ms,
+            id,
+            "whitelist_remove",
+            "ok",
+            &format!(
+                "已移除信任 MCP 客户端并同步吊销 pending_auth={revoked_pending}, blind_handles={revoked_handles}"
+            ),
+        );
         Ok(())
     }
 
@@ -193,19 +272,30 @@ impl McpHostManager {
                 client_name: c.client_name.clone(),
                 token_fingerprint: c.token_fingerprint.clone(),
                 added_at_ms: c.added_at_ms,
+                profile: c.profile,
             })
             .collect();
         items.sort_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.client_id.cmp(&b.client_id)));
         items
     }
 
-    /// 常量时间校验客户端白名单与握手令牌。
+    /// 查询已登记客户端当前生效的 Profile（若已被吊销则返回 `None`）。
+    pub fn client_profile(&self, client_id: &str) -> Option<McpClientProfile> {
+        let id = client_id.trim();
+        let guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(id).map(|entry| entry.profile)
+    }
+
+    /// 常量时间校验客户端白名单与握手令牌，返回 `(client_name, profile)`。
     pub fn authenticate_client(
         &self,
         client_id: &str,
         handshake_token: &str,
         now_ms: i64,
-    ) -> Result<String, IpcError> {
+    ) -> Result<(String, McpClientProfile), IpcError> {
         let id = client_id.trim();
         let token = handshake_token.trim();
         let guard = self
@@ -215,9 +305,16 @@ impl McpHostManager {
         if let Some(entry) = guard.get(id) {
             if constant_time_eq(entry.token.as_bytes(), token.as_bytes()) {
                 let name = entry.client_name.clone();
+                let profile = entry.profile;
                 drop(guard);
-                self.record_audit(now_ms, id, "handshake", "ok", "客户端握手校验通过");
-                return Ok(name);
+                self.record_audit(
+                    now_ms,
+                    id,
+                    "handshake",
+                    "ok",
+                    &format!("客户端握手校验通过 (profile={})", profile_slug(profile)),
+                );
+                return Ok((name, profile));
             }
         }
         drop(guard);
@@ -349,6 +446,19 @@ impl McpHostManager {
             ttl,
             now_ms,
         )?;
+        {
+            let mut tracked = self
+                .client_active_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = tracked.entry(item.client_id.clone()).or_default();
+            entry.retain(|h| h.expires_at_ms >= now_ms);
+            entry.push(TrackedClientHandle {
+                handle_token: Zeroizing::new(receipt.handle_token.clone()),
+                allowed_program: receipt.allowed_program.clone(),
+                expires_at_ms: receipt.expires_at_ms,
+            });
+        }
         self.record_audit(
             now_ms,
             &item.client_id,
@@ -373,6 +483,20 @@ impl McpHostManager {
         let res = self
             .blind_handles
             .consume_matching(handle_token, client_id, program, now_ms);
+        {
+            let trimmed_token = handle_token.trim();
+            let trimmed_client = client_id.trim();
+            let mut tracked = self
+                .client_active_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(list) = tracked.get_mut(trimmed_client) {
+                list.retain(|h| h.handle_token.as_str() != trimmed_token && h.expires_at_ms >= now_ms);
+                if list.is_empty() {
+                    tracked.remove(trimmed_client);
+                }
+            }
+        }
         match &res {
             Ok(_) => self.record_audit(
                 now_ms,
@@ -390,6 +514,27 @@ impl McpHostManager {
             ),
         }
         res
+    }
+
+    /// Wave R4-7 · 哈希级不可逆审计：记录盲句柄取用密料的 SHA-256 前 12 位指纹（`cred_sha256=<12hex>`），严禁记录明文片段。
+    pub fn record_blind_handle_execution_audit(
+        &self,
+        now_ms: i64,
+        client_id: &str,
+        outcome: &str,
+        cred_sha256_12: &str,
+        program: &str,
+        exit_code: Option<i32>,
+    ) {
+        let detail = match exit_code {
+            Some(code) => format!(
+                "盲句柄子进程执行完成 (program={program}, exit_code={code}, cred_sha256={cred_sha256_12})"
+            ),
+            None => format!(
+                "盲句柄子进程执行失败 (program={program}, cred_sha256={cred_sha256_12})"
+            ),
+        };
+        self.record_audit(now_ms, client_id, "exec_blind_handle", outcome, &detail);
     }
 
     pub fn status(&self, vault_locked: bool, now_ms: i64) -> McpHostStatusDto {
@@ -428,6 +573,18 @@ fn generate_prefixed_token(prefix: &str) -> Result<Zeroizing<String>, IpcError> 
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(Zeroizing::new(out))
+}
+
+fn profile_slug(profile: McpClientProfile) -> &'static str {
+    match profile {
+        McpClientProfile::ReadonlyAudit => "readonly_audit",
+        McpClientProfile::DevBlindExec => "dev_blind_exec",
+    }
+}
+
+/// Wave R4-7 · 计算取用密料的 SHA-256 前 12 位不可逆指纹（`12hex`），严禁暴露任何明文。
+pub fn compute_credential_sha256_12(secret: &str) -> String {
+    compute_token_fingerprint(secret)
 }
 
 fn compute_token_fingerprint(token: &str) -> String {

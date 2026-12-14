@@ -167,7 +167,12 @@ pub fn vault_mcp_manage_whitelist(
                 .client_name
                 .as_deref()
                 .ok_or_else(|| IpcError::invalid_argument("新增白名单客户端缺少 client_name"))?;
-            let (_, token) = mgr.add_whitelisted_client(client_id, client_name, now_ms)?;
+            let (_, token) = mgr.add_whitelisted_client_with_profile(
+                client_id,
+                client_name,
+                request.profile,
+                now_ms,
+            )?;
             let status = mgr.status(state.is_locked(), now_ms);
             emit_mcp_status_changed(&app, &status);
             Some(token.as_str().to_string())
@@ -269,10 +274,12 @@ pub async fn vault_mcp_exec_blind_handle(
         Ok((secret, otps))
     })?;
 
+    let cred_sha256_12 = crate::core::mcp_server::compute_credential_sha256_12(secret.as_str());
     let timeout = request
         .timeout_secs
         .unwrap_or(blind_exec::MAX_BLIND_EXEC_TIMEOUT_SECS);
-    let exec_result = run_blind_command_blocking(
+    let program_for_audit = request.program.clone();
+    let exec_outcome = run_blind_command_blocking(
         request.program,
         request.args,
         record.env_var_name,
@@ -281,8 +288,28 @@ pub async fn vault_mcp_exec_blind_handle(
         timeout,
         now_ms,
     )
-    .await?;
+    .await;
 
+    match &exec_outcome {
+        Ok(res) => mgr.record_blind_handle_execution_audit(
+            now_ms,
+            &request.client_id,
+            "ok",
+            &cred_sha256_12,
+            &program_for_audit,
+            Some(res.exit_code),
+        ),
+        Err(_) => mgr.record_blind_handle_execution_audit(
+            now_ms,
+            &request.client_id,
+            "error",
+            &cred_sha256_12,
+            &program_for_audit,
+            None,
+        ),
+    }
+
+    let exec_result = exec_outcome?;
     let status = mgr.status(state.is_locked(), now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(exec_result)
@@ -357,5 +384,33 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
+    }
+
+    #[test]
+    fn whitelist_request_defaults_to_readonly_audit_and_blind_audit_uses_sha256_prefix() {
+        let req: ManageMcpWhitelistRequest = serde_json::from_str(
+            r#"{"action":"add","client_id":"auditor-1","client_name":"Auditor"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.profile, crate::ipc::McpClientProfile::ReadonlyAudit);
+
+        let mgr = crate::core::mcp_server::McpHostManager::new();
+        let plain = "TopSecret-Blind-Cred-2026!";
+        let fp = crate::core::mcp_server::compute_credential_sha256_12(plain);
+        assert_eq!(fp.len(), 12);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        mgr.record_blind_handle_execution_audit(
+            1_762_000_000_000,
+            "dev-1",
+            "ok",
+            &fp,
+            "node",
+            Some(0),
+        );
+        let status = mgr.status(false, 1_762_000_000_000);
+        let latest = status.recent_audit.first().expect("audit entry");
+        assert!(latest.detail.contains(&format!("cred_sha256={fp}")));
+        assert!(!latest.detail.contains(plain));
     }
 }

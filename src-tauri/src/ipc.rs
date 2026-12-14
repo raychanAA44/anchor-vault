@@ -4057,6 +4057,15 @@ pub struct McpAuditEntryDto {
     pub detail: String,
 }
 
+/// Wave R4-7 · 外向 MCP 客户端最小权限 Profile（默认最小权限 `ReadonlyAudit`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpClientProfile {
+    #[default]
+    ReadonlyAudit,
+    DevBlindExec,
+}
+
 /// Wave R4-2 · 信任 MCP 客户端白名单项（仅暴露指纹，绝不回显明文握手令牌）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4065,6 +4074,8 @@ pub struct McpClientWhitelistItemDto {
     pub client_name: String,
     pub token_fingerprint: String,
     pub added_at_ms: i64,
+    #[serde(default)]
+    pub profile: McpClientProfile,
 }
 
 /// Wave R4-2 · 挂起的人工盲句柄授权请求（供 R4-3 38px 授权条与管理面板消费）。
@@ -4134,6 +4145,8 @@ pub struct ManageMcpWhitelistRequest {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    #[serde(default)]
+    pub profile: McpClientProfile,
 }
 
 /// Wave R4-2 · 管理信任 MCP 客户端白名单响应（新增时一次性返回握手令牌，Debug 脱敏）。

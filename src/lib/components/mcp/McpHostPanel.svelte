@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
-  import { claimClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
+  import { claimClipboardLease, clearClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     extractMcpErrorMessage,
     getMcpStatus,
@@ -13,6 +13,7 @@
     resolveMcpAuth,
     setMcpEnabled,
     subscribeMcpEvents,
+    type McpClientProfile,
     type McpClientWhitelistItemDto,
     type McpHostStatusDto,
     type McpPendingAuthDto,
@@ -29,6 +30,7 @@
 
   let newClientId = $state("");
   let newClientName = $state("");
+  let newClientProfile = $state<McpClientProfile>("readonly_audit");
   let issuedHandshakeToken = $state<string | null>(null);
   let busyToggle = $state(false);
   let busyWhitelist = $state(false);
@@ -125,11 +127,13 @@
         action: "add",
         client_id: cid,
         client_name: cname,
+        profile: newClientProfile,
       });
       clients = resp.clients;
       issuedHandshakeToken = resp.issued_handshake_token ?? null;
       newClientId = "";
       newClientName = "";
+      newClientProfile = "readonly_audit";
       hostStatus = await getMcpStatus();
       showToast(zh ? `已加入 MCP 白名单：${cname}` : `Added MCP client: ${cname}`);
     } catch (err) {
@@ -183,6 +187,7 @@
   async function copyMcpConfigSnippet(): Promise<void> {
     try {
       await navigator.clipboard.writeText(MCP_CLIENT_CONFIG_SNIPPET);
+      clearClipboardLease();
       showToast(
         zh
           ? "已复制 mcp.json 客户端配置片段（不含任何明文令牌）"
@@ -406,6 +411,15 @@
         bind:value={newClientName}
         disabled={busyWhitelist || fullMaskBlocked}
       />
+      <select
+        class="mhp-select f-mono"
+        aria-label={zh ? "客户端权限 Profile" : "Client privilege profile"}
+        bind:value={newClientProfile}
+        disabled={busyWhitelist || fullMaskBlocked}
+      >
+        <option value="readonly_audit">{zh ? "只读审计" : "Readonly Audit"}</option>
+        <option value="dev_blind_exec">{zh ? "开发盲执行" : "Dev Blind Exec"}</option>
+      </select>
       <button
         type="button"
         class="btn btn-xs btn-gold"
@@ -453,9 +467,17 @@
     {:else}
       <div class="mhp-list">
         {#each clients as c (c.client_id)}
+          {@const isBlindExec = c.profile === "dev_blind_exec"}
           <div class="mhp-row">
             <div class="mhp-row-meta">
-              <span class="mhp-row-name">{c.client_name}</span>
+              <div class="mhp-row-name-line">
+                <span class="mhp-row-name">{c.client_name}</span>
+                <span class="mhp-profile-badge f-mono" class:elevated={isBlindExec}>
+                  {isBlindExec
+                    ? (zh ? "开发盲执行" : "Dev Blind Exec")
+                    : (zh ? "只读审计" : "Readonly Audit")}
+                </span>
+              </div>
               <span class="mhp-row-sub f-mono">{c.client_id} · {c.token_fingerprint.slice(0, 12)}</span>
             </div>
             <button
@@ -644,10 +666,11 @@
   }
   .mhp-add-row {
     display: grid;
-    grid-template-columns: 1fr 1fr auto;
+    grid-template-columns: 1fr 1fr auto auto;
     gap: 6px;
   }
-  .mhp-input {
+  .mhp-input,
+  .mhp-select {
     min-width: 0;
     padding: 4px 7px;
     border: 1px solid var(--l-2);
@@ -655,6 +678,25 @@
     color: var(--t-1);
     font-size: 11.5px;
     border-radius: 7px;
+  }
+  .mhp-row-name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .mhp-profile-badge {
+    flex-shrink: 0;
+    font-size: 10px;
+    padding: 1px 6px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-1);
+    color: var(--t-3);
+    border-radius: 5px;
+  }
+  .mhp-profile-badge.elevated {
+    border-color: var(--warn);
+    color: var(--warn);
   }
   .mhp-token-box {
     padding: 6px 8px;
