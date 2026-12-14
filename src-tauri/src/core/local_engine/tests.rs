@@ -1089,3 +1089,202 @@ fn ssh_fingerprint_and_container_cross_group_are_detected() {
         finding.dimension == "dim_2_implicit_link" && finding.detail.contains("浏览器容器")
     }));
 }
+
+struct MaskingResetGuard;
+impl Drop for MaskingResetGuard {
+    fn drop(&mut self) {
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+    }
+}
+
+#[test]
+fn inward_search_command_guides_when_disabled_and_blocks_under_full_masking() {
+    let mut h = Harness::new("inward-search-console");
+    crate::core::inward_search::global_inward_search_manager().stop();
+
+    let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    // 1. 默认关闭态：明确引导前往「外部协议 → 受控联网沙盒」手动开启
+    let resp = run_console_command_with_ollama_port(
+        &mut h.session,
+        &ConsoleRunRequest {
+            prompt: "/search cloudflare waf policy".to_string(),
+            route_mode: None,
+            target_platform_name: None,
+            target_group_id: None,
+            current_slots: None,
+        },
+        closed_port,
+    )
+    .unwrap();
+    assert_eq!(resp.degrade_tier, ConsoleDegradeTier::HitlGuided);
+    assert!(
+        resp.summary.contains("外部协议") && resp.summary.contains("受控联网沙盒"),
+        "unexpected disabled guidance: {}",
+        resp.summary
+    );
+
+    // 2. 全防窥遮蔽态：强制阻断并返回 PRIVACY_MASK_BLOCKED
+    {
+        let _guard = MaskingResetGuard;
+        crate::commands_ch02::set_masking_mode_inner(crate::commands_ch02::V6MaskingMode::Full)
+            .unwrap();
+        let blocked = run_console_command_with_ollama_port(
+            &mut h.session,
+            &ConsoleRunRequest {
+                prompt: "查政策 aws iam best practices".to_string(),
+                route_mode: None,
+                target_platform_name: None,
+                target_group_id: None,
+                current_slots: None,
+            },
+            closed_port,
+        )
+        .unwrap();
+        assert_eq!(blocked.degrade_tier, ConsoleDegradeTier::Refused);
+        assert!(
+            blocked.summary.contains("PRIVACY_MASK_BLOCKED"),
+            "expected PRIVACY_MASK_BLOCKED: {}",
+            blocked.summary
+        );
+    }
+}
+
+#[test]
+fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offline() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let mut h = Harness::new("nl-ollama-agent");
+    // 插入一条活跃邮件验证码以验证 Airlock 零泄露
+    let mailbox = h.create("Ops Mail", email_attrs("ops@example.com", None), &[], None);
+    let otp_ref = h.seal(SecretKind::Password, "619482");
+    let otp_ref_json = serde_json::to_string(&otp_ref).unwrap();
+    h.insert_mail_message(
+        "msg-otp-1",
+        &mailbox.id,
+        "Your OTP",
+        "no-reply@example.com",
+        Some(&otp_ref_json),
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_chat = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_chat);
+
+    let server = std::thread::spawn(move || {
+        // 预期 3 次连接：1) probe /api/tags  2) discover /api/tags  3) POST /api/chat
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf).to_string();
+            if req_str.starts_with("GET /api/tags") {
+                let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                *captured_clone.lock().unwrap() = req_str;
+                let body = r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"建议先运行 /audit 检查跨组凭据复用。"},"done":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    // 1. 模拟 Ollama 在线态：自然语言走本地推理，明文密码与活跃 OTP 均被 Airlock 拦截脱敏
+    let online_resp = run_console_command_with_ollama_port(
+        &mut h.session,
+        &ConsoleRunRequest {
+            prompt: "请总结我当前的账号安全策略，附带密码用TopSecret999! 和验证码 619482".to_string(),
+            route_mode: None,
+            target_platform_name: None,
+            target_group_id: None,
+            current_slots: None,
+        },
+        port,
+    )
+    .unwrap();
+    let _ = server.join();
+
+    assert_eq!(online_resp.ollama_status, OllamaProbeStatus::Online);
+    assert_eq!(online_resp.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(online_resp.redacted_count >= 2);
+    assert!(
+        online_resp.summary.contains("qwen2.5:7b")
+            && online_resp.summary.contains("建议先运行 /audit"),
+        "unexpected online summary: {}",
+        online_resp.summary
+    );
+
+    let wire = captured_chat.lock().unwrap();
+    assert!(wire.starts_with("POST /api/chat"), "wire={wire}");
+    assert!(!wire.contains("TopSecret999!"), "leaked password to ollama!");
+    assert!(!wire.contains("619482"), "leaked active mail OTP to ollama!");
+
+    // 2. 模拟 Ollama 离线态：平滑回退至既有确定性模板指引
+    let closed_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let offline_resp = run_console_command_with_ollama_port(
+        &mut h.session,
+        &ConsoleRunRequest {
+            prompt: "请总结我当前的账号安全策略".to_string(),
+            route_mode: None,
+            target_platform_name: None,
+            target_group_id: None,
+            current_slots: None,
+        },
+        closed_port,
+    )
+    .unwrap();
+    assert_eq!(offline_resp.ollama_status, OllamaProbeStatus::Offline);
+    assert_eq!(
+        offline_resp.degrade_tier,
+        ConsoleDegradeTier::TemplateFallback
+    );
+}

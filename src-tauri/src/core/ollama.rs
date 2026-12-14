@@ -1,8 +1,9 @@
-//! 本地 Ollama 探活：仅允许 `127.0.0.1` 回环，硬预算 `<= 500ms`，零 HTTP crate。
+//! 本地 Ollama 探活与脱敏对话推理：仅允许 `127.0.0.1` 回环，零 HTTP crate。
 //!
 //! 红线：
 //! * 永不解析 DNS、永不连接非回环地址；
-//! * 只使用 `std::net::TcpStream` 发送最小 `GET /api/tags`；
+//! * 唯一底层连接入口 `connect_ollama_loopback` 复用 `local_ollama_loopback_probe` 挂牌，仅使用 `std::net::TcpStream`；
+//! * `GET /api/tags` 探活硬预算 `<= 500ms`；`POST /api/chat`（`stream: false`）连接 `<= 2s`、读 `<= 15s`、响应上限 `<= 128 KiB`，且出站前强制经 `airlock::sanitize_outbound` 脱敏；
 //! * 任何拒绝连接、超时、垃圾响应、非 200 一律降级本地规则引擎，绝不 panic。
 
 use std::io::{Read, Write};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::ipc::{OllamaProbeStatus, ProbeOllamaResponse};
 
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
+pub const MAX_CHAT_RESPONSE_BYTES: usize = 128 * 1024;
 
 const TOTAL_BUDGET: Duration = Duration::from_millis(500);
 const CONNECT_BUDGET: Duration = Duration::from_millis(220);
@@ -19,12 +21,27 @@ const IO_BUDGET_CAP: Duration = Duration::from_millis(220);
 const DEADLINE_HEADROOM: Duration = Duration::from_millis(20);
 const MAX_RESPONSE_BYTES: usize = 4096;
 
+const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CHAT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CHAT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OllamaChatResult {
+    pub online: bool,
+    pub model: Option<String>,
+    pub reply: Option<String>,
+    pub redacted_count: u32,
+    pub latency_ms: u64,
+    pub fallback_reason: Option<String>,
+}
+
 /// 探活默认端口 `127.0.0.1:11434`。
 pub fn probe_ollama() -> ProbeOllamaResponse {
     probe_ollama_port(DEFAULT_OLLAMA_PORT)
 }
 
 /// 控制台统一探活入口别名（语义：默认本地模型路由）。
+#[allow(dead_code)]
 pub fn probe_default() -> ProbeOllamaResponse {
     probe_ollama()
 }
@@ -44,14 +61,280 @@ pub fn sanitize_local_prompt_for_ollama<S1: AsRef<str>, S2: AsRef<str>>(
     crate::local_engine::airlock::sanitize_outbound(prompt, active_mail_otps, context_secrets)
 }
 
+/// 唯一本机 Ollama `127.0.0.1` 回环连接入口（复用既有单一白名单挂牌，零 DNS 解析）。
+fn connect_ollama_loopback(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    // 严禁 DNS：直接构造 loopback IPv4 SocketAddr。
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    // # ALLOW_V4_NET: local_ollama_loopback_probe
+    TcpStream::connect_timeout(&addr, timeout)
+}
+
+/// 经 Airlock 强制脱敏后调用默认端口 `127.0.0.1:11434` 的 `/api/chat`（`stream: false`）。
+#[allow(dead_code)]
+pub fn chat_ollama_sanitized<S1: AsRef<str>, S2: AsRef<str>>(
+    system_context: &str,
+    user_prompt: &str,
+    active_mail_otps: &[S1],
+    context_secrets: &[S2],
+    preferred_model: Option<&str>,
+) -> OllamaChatResult {
+    chat_ollama_sanitized_on_port(
+        DEFAULT_OLLAMA_PORT,
+        system_context,
+        user_prompt,
+        active_mail_otps,
+        context_secrets,
+        preferred_model,
+    )
+}
+
+/// 经 Airlock 强制脱敏后调用指定本机回环端口的 `/api/chat`（`stream: false`）。
+pub fn chat_ollama_sanitized_on_port<S1: AsRef<str>, S2: AsRef<str>>(
+    port: u16,
+    system_context: &str,
+    user_prompt: &str,
+    active_mail_otps: &[S1],
+    context_secrets: &[S2],
+    preferred_model: Option<&str>,
+) -> OllamaChatResult {
+    let started = Instant::now();
+    // 出站前强制 Airlock 过闸：任何密码/私钥/卡号/活跃 OTP 100% 脱敏后才允许进入请求体。
+    let sys_res = sanitize_local_prompt_for_ollama(system_context, active_mail_otps, context_secrets);
+    let usr_res = sanitize_local_prompt_for_ollama(user_prompt, active_mail_otps, context_secrets);
+    let redacted_count = sys_res.redacted_count.saturating_add(usr_res.redacted_count);
+
+    let model = match preferred_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| discover_first_model_on_port(port))
+    {
+        Some(m) => m,
+        None => {
+            return OllamaChatResult {
+                online: false,
+                model: None,
+                reply: None,
+                redacted_count,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fallback_reason: Some("本地 Ollama 未启动或无可用模型".to_string()),
+            };
+        }
+    };
+
+    let body = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "messages": [
+            { "role": "system", "content": sys_res.sanitized_text },
+            { "role": "user", "content": usr_res.sanitized_text },
+        ]
+    })
+    .to_string();
+
+    let mut stream = match connect_ollama_loopback(port, CHAT_CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(err) => {
+            return OllamaChatResult {
+                online: false,
+                model: Some(model),
+                reply: None,
+                redacted_count,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fallback_reason: Some(format!("连接本地 Ollama 失败: {err}")),
+            };
+        }
+    };
+
+    if stream.set_write_timeout(Some(CHAT_WRITE_TIMEOUT)).is_err()
+        || stream.set_read_timeout(Some(CHAT_READ_TIMEOUT)).is_err()
+    {
+        return OllamaChatResult {
+            online: false,
+            model: Some(model),
+            reply: None,
+            redacted_count,
+            latency_ms: started.elapsed().as_millis() as u64,
+            fallback_reason: Some("配置本地 Ollama 套接字超时失败".to_string()),
+        };
+    }
+
+    let request = format!(
+        "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    if stream.write_all(request.as_bytes()).is_err() || stream.flush().is_err() {
+        return OllamaChatResult {
+            online: false,
+            model: Some(model),
+            reply: None,
+            redacted_count,
+            latency_ms: started.elapsed().as_millis() as u64,
+            fallback_reason: Some("写入本地 Ollama /api/chat 请求失败".to_string()),
+        };
+    }
+
+    // 读取响应体并执行硬上限 <= 128 KiB（多读 1 字节以检测超限）。
+    let hard_cap = MAX_CHAT_RESPONSE_BYTES + 1;
+    let mut response = Vec::with_capacity(8192);
+    let mut buffer = [0u8; 4096];
+    let read_deadline = Instant::now() + CHAT_READ_TIMEOUT;
+    loop {
+        if response.len() >= hard_cap {
+            return OllamaChatResult {
+                online: false,
+                model: Some(model),
+                reply: None,
+                redacted_count,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fallback_reason: Some("本地 Ollama 响应超过 128 KiB 硬上限，已安全降级".to_string()),
+            };
+        }
+        let now = Instant::now();
+        if now >= read_deadline {
+            return OllamaChatResult {
+                online: false,
+                model: Some(model),
+                reply: None,
+                redacted_count,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fallback_reason: Some("本地 Ollama /api/chat 读取超时（<=15s）".to_string()),
+            };
+        }
+        let remaining_time = (read_deadline - now).max(Duration::from_millis(1));
+        if stream.set_read_timeout(Some(remaining_time)).is_err() {
+            break;
+        }
+        let max_chunk = (hard_cap - response.len()).min(buffer.len());
+        match stream.read(&mut buffer[..max_chunk]) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&buffer[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return OllamaChatResult {
+                    online: false,
+                    model: Some(model),
+                    reply: None,
+                    redacted_count,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    fallback_reason: Some("本地 Ollama /api/chat 读取超时（<=15s）".to_string()),
+                };
+            }
+            Err(err) => {
+                return OllamaChatResult {
+                    online: false,
+                    model: Some(model),
+                    reply: None,
+                    redacted_count,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    fallback_reason: Some(format!("读取本地 Ollama 响应失败: {err}")),
+                };
+            }
+        }
+    }
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let Some(val) = parse_http_json_body(&response) else {
+        return OllamaChatResult {
+            online: false,
+            model: Some(model),
+            reply: None,
+            redacted_count,
+            latency_ms,
+            fallback_reason: Some("本地 Ollama /api/chat 返回非 200 或非法 JSON".to_string()),
+        };
+    };
+
+    let reply = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| val.get("response").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    match reply {
+        Some(text) => OllamaChatResult {
+            online: true,
+            model: val
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or(Some(model)),
+            reply: Some(text),
+            redacted_count,
+            latency_ms,
+            fallback_reason: None,
+        },
+        None => OllamaChatResult {
+            online: false,
+            model: Some(model),
+            reply: None,
+            redacted_count,
+            latency_ms,
+            fallback_reason: Some("本地 Ollama /api/chat 未返回有效回复文本".to_string()),
+        },
+    }
+}
+
+fn discover_first_model_on_port(port: u16) -> Option<String> {
+    let started = Instant::now();
+    let mut stream = connect_ollama_loopback(port, CONNECT_BUDGET).ok()?;
+    let remaining = TOTAL_BUDGET
+        .saturating_sub(started.elapsed())
+        .saturating_sub(DEADLINE_HEADROOM);
+    let io_budget = remaining.min(IO_BUDGET_CAP).max(Duration::from_millis(1));
+    stream.set_write_timeout(Some(io_budget)).ok()?;
+    stream.set_read_timeout(Some(io_budget)).ok()?;
+    let request = b"GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    stream.write_all(request).ok()?;
+    let mut response = Vec::with_capacity(MAX_RESPONSE_BYTES);
+    let deadline = started + TOTAL_BUDGET - DEADLINE_HEADROOM;
+    let mut buffer = [0u8; 1024];
+    loop {
+        if response.len() >= MAX_RESPONSE_BYTES {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let read_budget = (deadline - now).min(IO_BUDGET_CAP).max(Duration::from_millis(1));
+        if stream.set_read_timeout(Some(read_budget)).is_err() {
+            break;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let limit = MAX_RESPONSE_BYTES.saturating_sub(response.len());
+                response.extend_from_slice(&buffer[..n.min(limit)]);
+            }
+            Err(_) => break,
+        }
+    }
+    let val = parse_http_json_body(&response)?;
+    let models = val.get("models")?.as_array()?;
+    models.iter().find_map(|m| {
+        m.get("name")
+            .or_else(|| m.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn probe_port(port: u16) -> ProbeOllamaResponse {
     let started = Instant::now();
     let endpoint = format!("127.0.0.1:{port}");
-    // 严禁 DNS：直接构造 loopback IPv4 SocketAddr。
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-    // # ALLOW_V4_NET: local_ollama_loopback_probe
-    let mut stream = match TcpStream::connect_timeout(&addr, CONNECT_BUDGET) {
+    let mut stream = match connect_ollama_loopback(port, CONNECT_BUDGET) {
         Ok(stream) => stream,
         Err(err) => {
             let latency_ms = started.elapsed().as_millis() as u64;
@@ -150,32 +433,28 @@ fn offline(endpoint: String, latency_ms: u64, message: &str) -> ProbeOllamaRespo
 }
 
 fn is_ollama_tags_response(response: &[u8]) -> bool {
-    let Some((header_end, separator_len)) = find_header_end(response) else {
-        return false;
-    };
+    parse_http_json_body(response)
+        .and_then(|value| value.get("models").map(serde_json::Value::is_array))
+        .unwrap_or(false)
+}
+
+fn parse_http_json_body(response: &[u8]) -> Option<serde_json::Value> {
+    let (header_end, separator_len) = find_header_end(response)?;
     let head = &response[..header_end];
     let raw_body = &response[header_end + separator_len..];
 
     let mut lines = head.split(|byte| *byte == b'\n');
-    let Some(status_line) = lines.next() else {
-        return false;
-    };
+    let status_line = lines.next()?;
     let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
-    let Ok(status_line) = std::str::from_utf8(status_line) else {
-        return false;
-    };
+    let status_line = std::str::from_utf8(status_line).ok()?;
     let mut parts = status_line.split_ascii_whitespace();
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    let Some(code) = parts.next() else {
-        return false;
-    };
+    let version = parts.next()?;
+    let code = parts.next()?;
     if !version.eq_ignore_ascii_case("HTTP/1.0") && !version.eq_ignore_ascii_case("HTTP/1.1") {
-        return false;
+        return None;
     }
     if code != "200" {
-        return false;
+        return None;
     }
 
     let mut content_length: Option<usize> = None;
@@ -208,23 +487,14 @@ fn is_ollama_tags_response(response: &[u8]) -> bool {
     }
 
     let body = if chunked {
-        let Some(decoded) = decode_chunked_body(raw_body) else {
-            return false;
-        };
-        decoded
+        decode_chunked_body(raw_body)?
     } else if let Some(length) = content_length {
-        let Some(body) = raw_body.get(..length) else {
-            return false;
-        };
-        body.to_vec()
+        raw_body.get(..length)?.to_vec()
     } else {
         raw_body.to_vec()
     };
 
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return false;
-    };
-    value.get("models").is_some_and(serde_json::Value::is_array)
+    serde_json::from_slice::<serde_json::Value>(&body).ok()
 }
 
 fn find_header_end(response: &[u8]) -> Option<(usize, usize)> {
@@ -380,5 +650,152 @@ mod tests {
         let probe = probe_ollama_port(port);
         assert_eq!(probe.status, OllamaProbeStatus::Offline);
         assert_eq!(probe.fallback_mode, "local_rules");
+    }
+
+    #[test]
+    fn chat_ollama_sanitized_strips_secrets_and_otps_and_parses_reply() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some((hdr_end, sep)) = find_header_end(&req_buf) {
+                                let hdr_str = String::from_utf8_lossy(&req_buf[..hdr_end]);
+                                let cl = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= hdr_end + sep + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf).to_string();
+                if req_str.starts_with("GET /api/tags") {
+                    let body = r#"{"models":[{"name":"qwen2.5:7b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    *captured_clone.lock().unwrap() = req_str;
+                    let body = r#"{"model":"qwen2.5:7b","message":{"role":"assistant","content":"已完成脱敏分析，建议隔离分组。"},"done":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let result = chat_ollama_sanitized_on_port(
+            port,
+            "Vault summary: 3 entities, secret=SuperSecretVault99!",
+            "帮我分析密码用MyPass888! 验证码 739204 和卡号 4111 2222 3333 4444",
+            &["739204"],
+            &["SuperSecretVault99!"],
+            None,
+        );
+        let _ = handle.join();
+
+        assert!(result.online, "expected online: {result:?}");
+        assert_eq!(result.model.as_deref(), Some("qwen2.5:7b"));
+        assert!(
+            result
+                .reply
+                .as_deref()
+                .unwrap_or_default()
+                .contains("已完成脱敏分析")
+        );
+        assert!(result.redacted_count >= 3, "expected redaction: {result:?}");
+
+        let wire = captured.lock().unwrap();
+        assert!(wire.starts_with("POST /api/chat"), "wire={wire}");
+        assert!(!wire.contains("SuperSecretVault99!"), "leaked context secret!");
+        assert!(!wire.contains("MyPass888!"), "leaked password!");
+        assert!(!wire.contains("739204"), "leaked active mail OTP!");
+        assert!(!wire.contains("4111 2222"), "leaked PAN!");
+    }
+
+    #[test]
+    fn chat_ollama_sanitized_degrades_gracefully_on_offline_and_oversized() {
+        // 1. Offline closed port
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let offline_res = chat_ollama_sanitized_on_port(
+            closed_port,
+            "summary",
+            "hello",
+            &[] as &[&str],
+            &[] as &[&str],
+            Some("qwen2.5:7b"),
+        );
+        assert!(!offline_res.online);
+        assert!(offline_res.reply.is_none());
+        assert!(offline_res.fallback_reason.is_some());
+
+        // 2. Oversized > 128 KiB response
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let big_port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let huge = "A".repeat(MAX_CHAT_RESPONSE_BYTES + 4096);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    huge.len(),
+                    huge
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+        let big_res = chat_ollama_sanitized_on_port(
+            big_port,
+            "summary",
+            "hello",
+            &[] as &[&str],
+            &[] as &[&str],
+            Some("qwen2.5:7b"),
+        );
+        let _ = handle.join();
+        assert!(!big_res.online);
+        assert!(big_res
+            .fallback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("128 KiB"));
     }
 }

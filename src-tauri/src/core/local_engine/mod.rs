@@ -2427,11 +2427,228 @@ fn airgap_preview(payload: &RedactedConsolePayload) -> String {
         .collect::<String>()
 }
 
+fn inward_search_intent(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in ["/search", "search "] {
+        if lower == "/search" {
+            return Some(String::new());
+        }
+        if lower.starts_with(prefix) && (prefix.ends_with(' ') || lower[prefix.len()..].starts_with(' ')) {
+            return Some(trimmed[prefix.len()..].trim().to_string());
+        }
+    }
+    for cn_prefix in ["联网搜索", "查询政策", "查政策", "搜索"] {
+        if let Some(rest) = trimmed.strip_prefix(cn_prefix) {
+            let cleaned = rest.trim_start_matches([':', '：', ' ']).trim();
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn handle_inward_search_command(
+    session: &VaultSession,
+    raw_query: &str,
+    probe_status: OllamaProbeStatus,
+    preview: String,
+    base_redacted_count: u32,
+) -> ConsoleRunResponse {
+    if crate::commands_ch02::current_masking_mode() == crate::commands_ch02::V6MaskingMode::Full {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::Unknown,
+            degrade_tier: ConsoleDegradeTier::Refused,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH PRIVACY_MASK_BLOCKED 全防窥遮蔽态阻断内向 Search MCP".to_string(),
+            ],
+            summary: "PRIVACY_MASK_BLOCKED：全防窥遮蔽态已阻断内向 Search MCP 联网查询".to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let mgr = crate::core::inward_search::global_inward_search_manager();
+    if !mgr.is_enabled() {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::PreflightGuidance,
+            degrade_tier: ConsoleDegradeTier::HitlGuided,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH disabled=true 内向 Search MCP 默认关闭".to_string(),
+            ],
+            summary: "内向 Search MCP 默认关闭：请先前往「外部协议 → 受控联网沙盒」手动开启后再试。"
+                .to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::Unknown,
+            degrade_tier: ConsoleDegradeTier::HitlGuided,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH 查询词为空".to_string(),
+            ],
+            summary: "请提供搜索关键词，例如：/search cloudflare waf policy".to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let now_ms = now_millis();
+    let active_otps = airlock::collect_active_mail_otps(session, now_ms);
+    let sanitized_query =
+        match crate::core::inward_search::sanitize_and_validate_search_query(query, &active_otps) {
+            Ok(q) => q,
+            Err(err) => {
+                return ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::Unknown,
+                    degrade_tier: ConsoleDegradeTier::Refused,
+                    ollama_status: probe_status,
+                    redacted_count: base_redacted_count.max(1),
+                    airgap_payload_preview: preview,
+                    trace_steps: vec![
+                        format!("01 PROBE ollama={probe_status:?}"),
+                        format!("02 REDACT blocked={}", base_redacted_count.max(1)),
+                        format!("03 SEARCH AIRLOCK_BLOCKED {}", err.message),
+                    ],
+                    summary: err.message,
+                    diffs: Vec::new(),
+                    can_inject: false,
+                };
+            }
+        };
+
+    match crate::core::inward_search::execute_inward_search(
+        &mgr.endpoint_url(),
+        &sanitized_query,
+        5,
+        now_ms,
+    ) {
+        Ok(resp) => {
+            mgr.record_query(now_ms);
+            let mut trace_steps = vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                format!(
+                    "03 SEARCH endpoint={} hits={}",
+                    resp.endpoint_url,
+                    resp.hits.len()
+                ),
+            ];
+            for (idx, hit) in resp.hits.iter().take(5).enumerate() {
+                trace_steps.push(format!(
+                    "04 HIT[{}] {} ({}) — {}",
+                    idx + 1,
+                    hit.title,
+                    hit.url,
+                    hit.snippet.chars().take(120).collect::<String>()
+                ));
+            }
+            let summary = if resp.hits.is_empty() {
+                format!(
+                    "内向 Search MCP 已完成查询（`{}`），未返回公开摘要条目。",
+                    resp.sanitized_query
+                )
+            } else {
+                format!(
+                    "内向 Search MCP 命中 {} 条公开结果（`{}`）：{}",
+                    resp.hits.len(),
+                    resp.sanitized_query,
+                    resp.hits[0].title
+                )
+            };
+            ConsoleRunResponse {
+                schema_version: "v1".to_string(),
+                action: ConsoleActionKind::PreflightGuidance,
+                degrade_tier: ConsoleDegradeTier::LocalRules,
+                ollama_status: probe_status,
+                redacted_count: base_redacted_count,
+                airgap_payload_preview: preview,
+                trace_steps,
+                summary,
+                diffs: Vec::new(),
+                can_inject: false,
+            }
+        }
+        Err(err) => ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::PreflightGuidance,
+            degrade_tier: ConsoleDegradeTier::TemplateFallback,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                format!("03 SEARCH error={}", err.message),
+            ],
+            summary: format!("内向 Search MCP 查询失败（已安全降级）：{}", err.message),
+            diffs: Vec::new(),
+            can_inject: false,
+        },
+    }
+}
+
+/// 构造仅含脱敏元数据计数与分组名称的安全系统上下文（绝不读取任何密码/私钥/卡号/邮件正文/OTP）。
+fn build_safe_vault_context_summary(session: &VaultSession) -> String {
+    let entities = load_entities(session.db.conn()).unwrap_or_default();
+    let groups = load_groups(session.db.conn()).unwrap_or_default();
+    let active_count = entities.iter().filter(|e| e.archived_at.is_none()).count();
+    let risk_count = entities
+        .iter()
+        .filter(|e| {
+            e.archived_at.is_none()
+                && matches!(e.status, RiskStatus::Banned | RiskStatus::RiskHold)
+        })
+        .count();
+    let group_names: Vec<&str> = groups.values().take(12).map(|g| g.name.as_str()).collect();
+    format!(
+        "你是 Anchor Vault 本地离线安全助手。当前金库脱敏元数据摘要：活跃实体 {} 个，高风险/受限实体 {} 个，分组 {} 个（{}）。禁止要求或输出任何明文密码、私钥、卡号、CVV 或验证码；请用简洁中文给出可执行建议（可推荐 /audit、/risk、/ip、/history、/mail-scan、/search）。",
+        active_count,
+        risk_count,
+        groups.len(),
+        if group_names.is_empty() {
+            "默认分组".to_string()
+        } else {
+            group_names.join("、")
+        }
+    )
+}
+
 pub fn run_console_command(
     session: &mut VaultSession,
     request: &ConsoleRunRequest,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
-    let probe = ollama::probe_default();
+    run_console_command_with_ollama_port(session, request, ollama::DEFAULT_OLLAMA_PORT)
+}
+
+pub(crate) fn run_console_command_with_ollama_port(
+    session: &mut VaultSession,
+    request: &ConsoleRunRequest,
+    ollama_port: u16,
+) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+    let probe = ollama::probe_ollama_port(ollama_port);
     let redacted =
         redact_payload_with_airlock(session, &request.prompt, request.current_slots.as_ref());
     let redacted_count = redacted.redacted_count;
@@ -2504,6 +2721,16 @@ pub fn run_console_command(
         });
     }
 
+    if let Some(search_query) = inward_search_intent(prompt) {
+        return Ok(handle_inward_search_command(
+            session,
+            &search_query,
+            probe.status,
+            preview,
+            redacted_count,
+        ));
+    }
+
     if prefill_intent(prompt) || request.target_platform_name.is_some() {
         let platform = detect_platform(prompt, request.target_platform_name.as_deref());
         return prefill_console_response(
@@ -2514,6 +2741,51 @@ pub fn run_console_command(
             redacted_count,
             platform,
         );
+    }
+
+    // 自然语言本地 Agent 推理：仅当 127.0.0.1 Ollama 在线时发起脱敏 /api/chat；离线平滑回退既有确定性提示。
+    if probe.status == OllamaProbeStatus::Online {
+        let safe_ctx = build_safe_vault_context_summary(session);
+        let active_otps = airlock::collect_active_mail_otps(session, now_millis());
+        let chat = ollama::chat_ollama_sanitized_on_port(
+            ollama_port,
+            &safe_ctx,
+            prompt,
+            &active_otps,
+            &[] as &[&str],
+            None,
+        );
+        if chat.online {
+            if let Some(reply) = chat.reply {
+                let model_label = chat.model.as_deref().unwrap_or("ollama-local");
+                let total_redacted = redacted_count.max(chat.redacted_count);
+                let mut trace_steps = vec![
+                    format!("01 PROBE ollama={:?}", probe.status),
+                    format!("02 REDACT blocked={total_redacted}"),
+                    format!(
+                        "03 OLLAMA model={} latency={}ms airlock_redacted={}",
+                        model_label, chat.latency_ms, total_redacted
+                    ),
+                ];
+                for line in reply.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                    trace_steps.push(format!("04 REPLY {}", line.trim()));
+                }
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::LocalRules,
+                    ollama_status: probe.status,
+                    redacted_count: total_redacted,
+                    airgap_payload_preview: preview,
+                    trace_steps,
+                    summary: format!(
+                        "[本地模型 {model_label} · Airlock 脱敏 {total_redacted} 处] {reply}"
+                    ),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+        }
     }
 
     let ambiguous = ["不确定", "怎么办", "maybe", "unclear", "?"]
@@ -2549,7 +2821,8 @@ pub fn run_console_command(
             format!("01 PROBE ollama={:?}", probe.status),
             format!("02 REDACT blocked={redacted_count}"),
             "03 INTENT partial/unrecognized".to_string(),
-            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip 或明确注册目标".to_string(),
+            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip /search 或明确注册目标"
+                .to_string(),
         ],
         summary: "未识别到可执行意图，已提供结构化预检清单指引".to_string(),
         diffs: Vec::new(),
