@@ -239,7 +239,6 @@
     transform-origin: left center;
     pointer-events: none;
     opacity: 0;
-    will-change: transform, opacity;
     transition:
       transform 190ms var(--ease-detent, cubic-bezier(0.22, 1, 0.36, 1)),
       opacity 120ms ease;

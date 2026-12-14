@@ -207,7 +207,7 @@
     border: 1px solid var(--l-1);
     border-left: 2px solid color-mix(in srgb, var(--mini-accent, #caa862) 55%, transparent);
     background: var(--bg-2);
-    color: var(--ink);
+    color: var(--t-1);
     cursor: pointer;
     text-align: left;
     opacity: 0.94;
@@ -240,7 +240,7 @@
     font-size: 12px;
     font-weight: 600;
     line-height: 1.25;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

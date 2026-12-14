@@ -628,7 +628,7 @@
     flex-direction: column;
     height: 100%;
     min-height: 540px;
-    background: var(--bg);
+    background: var(--bg-0);
   }
 
   .vg-toolbar {
@@ -668,7 +668,7 @@
     padding: 5px 10px;
     border-radius: var(--r-control, 7px);
     border: 1px solid var(--l-1);
-    background: var(--trough, var(--bg-1));
+    background: var(--bg-in);
     color: var(--muted);
   }
   :global([data-theme="light"]) .vg-search {
@@ -678,7 +678,7 @@
   .vg-search input {
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 11.5px;
     width: 148px;
     outline: none;
@@ -692,7 +692,7 @@
     user-select: none;
     background:
       radial-gradient(circle at 50% 45%, rgba(201, 162, 75, 0.03) 0%, transparent 65%),
-      var(--bg);
+      var(--bg-0);
   }
   .vg-stage.grabbing { cursor: grabbing; }
 
@@ -802,7 +802,7 @@
     border: 1px solid var(--l-1);
     background: var(--bg-2);
     box-shadow: var(--dark-ridge);
-    color: var(--ink);
+    color: var(--t-1);
     display: flex;
     align-items: center;
     gap: 10px;
@@ -866,7 +866,7 @@
   .vg-node-title {
     font-size: 12px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -899,9 +899,9 @@
     border-color: rgba(26, 25, 23, 0.12);
     box-shadow: 0 4px 16px rgba(26, 25, 23, 0.08);
   }
-  .vg-fb-name { font-weight: 600; color: var(--ink); }
+  .vg-fb-name { font-weight: 600; color: var(--t-1); }
   .vg-fb-sep { color: var(--muted); opacity: 0.5; }
-  .vg-fb-meta { color: var(--ink-2); }
+  .vg-fb-meta { color: var(--t-2); }
   .vg-fb-gold { color: var(--gold); font-weight: 600; }
   .vg-fb-sso { color: var(--steel); }
   .vg-fb-btn, .vg-fb-close {
@@ -909,7 +909,7 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid transparent;
     background: var(--bg-3);
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 11px;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
@@ -936,7 +936,7 @@
     border: 1px solid var(--l-1);
     box-shadow: var(--dark-ridge);
     font-size: 11px;
-    color: var(--ink-2);
+    color: var(--t-2);
     z-index: 10;
   }
   :global([data-theme="light"]) .vg-controls {
@@ -951,7 +951,7 @@
     border-radius: var(--r-control, 7px);
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
   }

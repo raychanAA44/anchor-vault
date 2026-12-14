@@ -461,7 +461,6 @@
     inset: 0;
     transform-style: preserve-3d;
     transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
   }
 
   .fc-rotator {
@@ -471,7 +470,6 @@
     transform-style: preserve-3d;
     transform: rotateY(0deg) translateZ(0px) scale(1);
     transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
   }
   .fc-rotator.is-flipped {
     transform: rotateY(180deg) translateZ(18px) scale(1.015);
@@ -540,7 +538,6 @@
     );
     transform: translate3d(-30%, -30%, 0);
     transition: opacity 180ms ease;
-    will-change: transform, opacity;
   }
   :global([data-theme="light"]) .fc-sheen {
     display: none;

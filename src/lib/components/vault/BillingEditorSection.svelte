@@ -254,7 +254,7 @@
   .be-sum-amt {
     font-size: 13px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
   }
   .be-sum-meta {
     font-size: 11.5px;
@@ -268,7 +268,7 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid transparent;
     background: var(--bg-3);
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
     flex-shrink: 0;
@@ -281,7 +281,7 @@
   .be-editor {
     padding: 12px 14px;
     border-radius: 10px;
-    background: var(--surface-2);
+    background: var(--bg-2);
     border: 1px solid rgba(201, 162, 75, 0.25);
     display: flex;
     flex-direction: column;
@@ -299,7 +299,7 @@
   .be-ed-title {
     font-size: 12px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
   }
   .be-ghost {
     border: none;
@@ -324,11 +324,10 @@
   .be-field input, .be-field select {
     padding: 6px 8px;
     border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink);
+    border: 1px solid var(--l-2);
+    background: var(--bg-1);
+    color: var(--t-1);
     font-size: 12px;
-    color-scheme: dark;
   }
   :global([data-theme="light"]) .be-field input,
   :global([data-theme="light"]) .be-field select {
@@ -346,7 +345,7 @@
     align-items: center;
     gap: 6px;
     font-size: 11.5px;
-    color: var(--ink-2);
+    color: var(--t-2);
     cursor: pointer;
   }
   .be-save {

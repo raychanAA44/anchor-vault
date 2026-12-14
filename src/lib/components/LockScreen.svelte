@@ -1411,7 +1411,10 @@
 
   .rail-glyph {
     height: 26px;
-    line-height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1.35;
     font-size: 16px;
     font-weight: 500;
     letter-spacing: 0.04em;

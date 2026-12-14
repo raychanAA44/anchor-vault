@@ -91,6 +91,12 @@
   async function handleToggleProbe(): Promise<void> {
     if (busyProbeToggle || locked) return;
     const nextEnabled = !(probeStatus?.enabled ?? false);
+    if (nextEnabled && fullMaskBlocked) {
+      probeError = zh
+        ? "全防窥遮蔽模式已阻断开启探测（PRIVACY_MASK_BLOCKED）"
+        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
     busyProbeToggle = true;
     probeError = null;
     try {
@@ -142,6 +148,12 @@
   async function handleToggleSearch(): Promise<void> {
     if (busySearchToggle || locked) return;
     const nextEnabled = !(searchStatus?.enabled ?? false);
+    if (nextEnabled && fullMaskBlocked) {
+      searchError = zh
+        ? "全防窥遮蔽模式已阻断开启检索（PRIVACY_MASK_BLOCKED）"
+        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
     busySearchToggle = true;
     searchError = null;
     try {
@@ -235,7 +247,7 @@
         type="button"
         class="btn btn-xs"
         class:btn-gold={!probeStatus?.enabled}
-        disabled={busyProbeToggle || locked}
+        disabled={busyProbeToggle || locked || (!probeStatus?.enabled && fullMaskBlocked)}
         onclick={() => { void handleToggleProbe(); }}
       >
         {probeStatus?.enabled ? (zh ? "关闭" : "Disable") : (zh ? "开启" : "Enable")}
@@ -246,11 +258,11 @@
       <div class="nsp-form-row">
         <input
           class="nsp-input f-mono"
-          type="url"
+          type={fullMaskBlocked ? "password" : "url"}
           bind:value={probeUrl}
           placeholder="https://1.1.1.1/cdn-cgi/trace"
           aria-label={zh ? "公网 HTTPS 目标 URL" : "Public HTTPS target URL"}
-          disabled={busyProbeRun || locked}
+          disabled={busyProbeRun || locked || fullMaskBlocked}
         />
         <button
           type="button"
@@ -307,7 +319,7 @@
         type="button"
         class="btn btn-xs"
         class:btn-gold={!searchStatus?.enabled}
-        disabled={busySearchToggle || locked}
+        disabled={busySearchToggle || locked || (!searchStatus?.enabled && fullMaskBlocked)}
         onclick={() => { void handleToggleSearch(); }}
       >
         {searchStatus?.enabled ? (zh ? "关闭" : "Disable") : (zh ? "开启" : "Enable")}
@@ -318,20 +330,20 @@
       <div class="nsp-col">
         <input
           class="nsp-input f-mono"
-          type="url"
+          type={fullMaskBlocked ? "password" : "url"}
           bind:value={searchEndpoint}
           placeholder="https://api.duckduckgo.com/"
           aria-label={zh ? "只读 HTTPS Search 端点" : "Read-only HTTPS Search endpoint"}
-          disabled={busySearchToggle || busySearchRun || locked}
+          disabled={busySearchToggle || busySearchRun || locked || fullMaskBlocked}
         />
         <div class="nsp-form-row">
           <input
             class="nsp-input"
-            type="text"
+            type={fullMaskBlocked ? "password" : "text"}
             bind:value={searchQuery}
             placeholder={zh ? "输入只读检索词（经 Airlock 过闸）" : "Read-only query (Airlock gated)"}
             aria-label={zh ? "只读检索词" : "Read-only search query"}
-            disabled={busySearchRun || locked}
+            disabled={busySearchRun || locked || fullMaskBlocked}
           />
           <button
             type="button"
@@ -491,7 +503,7 @@
     color: var(--warn);
     font-size: 11px;
     line-height: 1.4;
-    border-radius: 6px;
+    border-radius: 7px;
   }
   .nsp-err {
     padding: 5px 8px;
@@ -500,7 +512,7 @@
     color: var(--err);
     font-size: 11px;
     line-height: 1.4;
-    border-radius: 6px;
+    border-radius: 7px;
   }
   .nsp-metrics {
     display: flex;
@@ -538,7 +550,7 @@
     padding: 4px 7px;
     border: 1px solid var(--l-1);
     background: var(--bg-0);
-    border-radius: 6px;
+    border-radius: 7px;
     font-size: 10.5px;
     min-width: 0;
   }

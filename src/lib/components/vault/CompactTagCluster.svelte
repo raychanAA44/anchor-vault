@@ -106,7 +106,7 @@
   .ctc-tag.clickable {
     padding: 3px 9px;
     background: var(--bg-2);
-    color: var(--ink-2);
+    color: var(--t-2);
     cursor: pointer;
   }
   .ctc-tag.clickable:hover {
@@ -125,7 +125,7 @@
     background: var(--steel-bg);
   }
   .ctc-tag.card {
-    color: var(--ink-2);
+    color: var(--t-2);
     background: transparent;
     font-family: var(--font-mono);
   }

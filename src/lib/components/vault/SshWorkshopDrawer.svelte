@@ -26,10 +26,26 @@
     SshSignResponse,
   } from "../../types";
   import VaultIcon from "../VaultIcon.svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
 
   const zh = $derived(appState.lang === "zh");
   const open = $derived(appState.sshWorkshopOpen);
   const fullMaskBlocked = $derived(appState.maskingMode === "full");
+  let drawerEl = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    if (open && !appState.locked && !appState.privacyCurtainActive) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "ssh-workshop-drawer",
+        containerEl: drawerEl,
+        triggersStageRetreat: false,
+        onRequestClose: () => { closeSshWorkshop(); },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("ssh-workshop-drawer", tok);
+      };
+    }
+  });
 
   let activeTab = $state<"generate" | "sign">("generate");
 
@@ -235,12 +251,14 @@
   }
 </script>
 
-{#if open}
+{#if open && !appState.locked && !appState.privacyCurtainActive}
   <div class="ssh-backdrop" role="presentation" onclick={closeSshWorkshop}></div>
   <div
+    bind:this={drawerEl}
     class="ssh-drawer"
     role="dialog"
     aria-modal="true"
+    tabindex="-1"
     aria-label={zh ? "无盘 SSH 工坊" : "Diskless SSH Workshop"}
     data-ssh-workshop-drawer
   >
@@ -492,7 +510,7 @@
   .ssh-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 64;
+    z-index: 192;
     background: rgba(8, 10, 14, 0.56);
   }
   .ssh-drawer {
@@ -501,7 +519,7 @@
     right: 0;
     bottom: 0;
     width: min(460px, 92vw);
-    z-index: 65;
+    z-index: 192;
     display: flex;
     flex-direction: column;
     background: var(--bg-1);
@@ -653,7 +671,9 @@
   }
   .ssh-empty {
     padding: 10px;
-    border: 1px dashed var(--l-1);
+    border: 1px solid var(--l-1);
+    border-radius: 7px;
+    background: var(--bg-0);
     font-size: 12px;
     color: var(--t-4);
   }

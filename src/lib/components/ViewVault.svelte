@@ -37,7 +37,6 @@
   import BillingEditorSection from "./vault/BillingEditorSection.svelte";
   import VaultLedgerView from "./vault/VaultLedgerView.svelte";
   import RecoveryKitDrawer from "./vault/RecoveryKitDrawer.svelte";
-  import SshWorkshopDrawer from "./vault/SshWorkshopDrawer.svelte";
   import ViewGraph from "./ViewGraph.svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
@@ -906,9 +905,6 @@
     onSelectAccount={jumpToAccount}
   />
 
-  <!-- 无盘 SSH 工坊独立抽屉 -->
-  <SshWorkshopDrawer />
-
   <!-- Toast + 撤销按钮 -->
   {#if toastMsg}
     <div class="vv-toast" role="status">
@@ -937,8 +933,8 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    background: var(--bg);
-    color: var(--ink);
+    background: var(--bg-0);
+    color: var(--t-1);
   }
 
   .vv-subbar {
@@ -1009,7 +1005,7 @@
     border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 12.5px;
     cursor: pointer;
     text-align: left;
@@ -1017,7 +1013,7 @@
   }
   .vv-nav-item:hover {
     background: rgba(255, 255, 255, 0.04);
-    color: var(--ink);
+    color: var(--t-1);
   }
   :global([data-theme="light"]) .vv-nav-item:hover {
     background: rgba(26, 25, 23, 0.05);
@@ -1060,8 +1056,8 @@
     padding: 5px 6px;
     border-radius: 6px;
     border: 1px solid rgba(201, 162, 75, 0.28);
-    background: var(--surface);
-    color: var(--ink);
+    background: var(--bg-1);
+    color: var(--t-1);
     font-size: 11px;
     white-space: nowrap;
     overflow: hidden;
@@ -1113,7 +1109,7 @@
     gap: 7px;
     padding: 7px 10px;
     border-radius: var(--r-control, 7px);
-    background: var(--trough, var(--bg-1));
+    background: var(--bg-in);
     border: 1px solid var(--l-1);
     color: var(--muted);
   }
@@ -1125,7 +1121,7 @@
     flex: 1;
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 12px;
     outline: none;
   }
@@ -1151,7 +1147,7 @@
   .vv-filter-banner button {
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 11px;
     cursor: pointer;
   }
@@ -1174,7 +1170,7 @@
   }
   .vv-sub-pill:hover {
     background: var(--hov);
-    color: var(--ink);
+    color: var(--t-1);
   }
   .vv-sub-pill.active {
     border-color: transparent;
@@ -1203,7 +1199,7 @@
     border-radius: var(--r-surface, 10px);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     cursor: pointer;
     text-align: left;
     transition: border-color 140ms ease, background-color 140ms ease;
@@ -1230,7 +1226,7 @@
   .vv-row-name {
     font-size: 12.5px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1250,7 +1246,7 @@
   }
   .vv-row-amt {
     font-size: 11px;
-    color: var(--ink-2);
+    color: var(--t-2);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
@@ -1321,7 +1317,7 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
     transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
@@ -1333,7 +1329,7 @@
   }
   .vv-act-btn.gold {
     border-color: transparent;
-    color: var(--ink-2);
+    color: var(--t-2);
     background: transparent;
   }
   .vv-act-btn.gold:hover {
@@ -1347,8 +1343,8 @@
   .vv-ess-card {
     padding: 16px;
     border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid var(--border);
+    background: var(--bg-1);
+    border: 1px solid var(--l-2);
   }
   .vv-ess-card h3 { margin: 0 0 8px 0; font-size: 14px; }
   .vv-ess-val { font-size: 13px; color: var(--gold); }
@@ -1379,14 +1375,14 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid transparent;
     background: var(--bg-2);
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
     transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-rel-pill:hover {
     border-color: var(--gold);
-    color: var(--ink);
+    color: var(--t-1);
   }
   .vv-rel-name {
     max-width: 160px;
@@ -1410,9 +1406,9 @@
     gap: 10px;
     padding: 8px 14px;
     border-radius: 9px;
-    background: var(--surface-2);
+    background: var(--bg-2);
     border: 1px solid var(--gold);
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 12px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
   }

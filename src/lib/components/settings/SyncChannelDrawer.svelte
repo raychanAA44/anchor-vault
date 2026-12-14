@@ -14,6 +14,8 @@
     focusSyncConflict,
     registerEscHandler,
   } from "../../stores/navigationStore.svelte";
+  import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import {
     getSyncConfig,
     hasTauriRuntime,
@@ -38,6 +40,21 @@
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.maskingMode === "full");
   const conflictIds = $derived(vaultStore.syncConflictEntityIds);
+  let drawerEl = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "sync-channel-drawer",
+        containerEl: drawerEl,
+        triggersStageRetreat: true,
+        onRequestClose: () => { closeSyncChannelDrawer(); },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("sync-channel-drawer", tok);
+      };
+    }
+  });
 
   // ---- 1. 受控 WebDAV 加密通道状态 ----
   let webdavEnabled = $state(false);
@@ -279,10 +296,15 @@
   }
 
   async function copyPairingUri(): Promise<void> {
-    if (!pairSession) return;
+    if (!pairSession || appState.locked) return;
+    if (fullMaskBlocked) {
+      pairError = zh ? "全防窥遮蔽模式已阻断复制配对 URI（PRIVACY_MASK_BLOCKED）" : "Clipboard copy blocked (PRIVACY_MASK_BLOCKED)";
+      return;
+    }
     try {
       await navigator.clipboard.writeText(pairSession.pairing_uri);
-      showToast(zh ? "已复制一次性配对 URI（不含主密钥）" : "Copied single-use pairing URI");
+      claimClipboardLease("sync:pairing-uri", 30_000, zh ? "局域网配对 URI" : "LAN pairing URI");
+      showToast(zh ? "已复制一次性配对 URI（30s 自动清空，不含主密钥）" : "Copied single-use pairing URI (30s auto-clear)");
     } catch {
       showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
     }
@@ -394,13 +416,14 @@
   });
 </script>
 
-{#if appState.syncChannelDrawerOpen && !appState.locked}
+{#if appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive}
   <div
     class="sc-backdrop"
     role="presentation"
     onclick={(e) => { if (e.target === e.currentTarget) closeSyncChannelDrawer(); }}
   >
     <div
+      bind:this={drawerEl}
       class="sc-drawer"
       data-sync-channel-drawer="true"
       role="dialog"
@@ -671,7 +694,7 @@
   .sc-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 940;
+    z-index: 195;
     background: rgba(8, 10, 15, 0.48);
     display: flex;
     justify-content: flex-end;

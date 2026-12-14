@@ -171,7 +171,7 @@
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(joined).catch(() => {});
     }
-    claimClipboardLease("coldstart:recovery-24", 30);
+    claimClipboardLease("coldstart:recovery-24", 30_000, zh ? "24 词恢复助记词" : "24-word recovery phrase");
     showToast(zh ? "24 词已复制（30s 自动清空剪贴板）" : "24 words copied (30s auto-clear)");
   }
 

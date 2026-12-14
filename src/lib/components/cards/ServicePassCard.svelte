@@ -263,7 +263,7 @@
     border-radius: var(--r-hero, 14px);
     border: 1px solid var(--l-1);
     background: var(--bg-3);
-    color: var(--ink);
+    color: var(--t-1);
     min-height: 128px;
     padding: 17px 20px;
     display: flex;
@@ -284,7 +284,7 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
-    color: var(--ink);
+    color: var(--t-1);
   }
 
   /* Engineering nameplate */
@@ -332,7 +332,7 @@
   .spc-title {
     font-size: 15.5px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -366,7 +366,7 @@
   }
   .spc-chip.subtle {
     background: rgba(255, 255, 255, 0.05);
-    color: var(--ink-2);
+    color: var(--t-2);
     border: none;
   }
   :global([data-theme="light"]) .spc-chip.subtle {
@@ -391,7 +391,7 @@
   }
   .spc-foot-meta {
     font-size: 12px;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
 
   /* Pass (Ticket / Membership stub) */
@@ -411,8 +411,8 @@
     width: 12px;
     height: 12px;
     border-radius: 50%;
-    background: var(--bg);
-    border: 1px solid var(--border);
+    background: var(--bg-0);
+    border: 1px solid var(--l-2);
     transform: translateY(-50%);
     z-index: 2;
   }
@@ -472,7 +472,7 @@
   .spc-stub-price small {
     font-size: 11px;
     font-weight: 500;
-    color: var(--ink-2);
+    color: var(--t-2);
     margin-left: 1px;
   }
   .spc-stub-date {
@@ -503,7 +503,7 @@
   .spc-id {
     background:
       linear-gradient(125deg, color-mix(in srgb, var(--spc-brand) calc(var(--av-dark-glow-alpha, 0.08) * 100%), transparent) 0%, transparent 52%),
-      var(--surface-2);
+      var(--bg-2);
   }
   :global([data-theme="light"]) .spc-id {
     background:
@@ -531,7 +531,7 @@
     align-items: center;
     gap: 7px;
     font-size: 11.5px;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
   .spc-entry-k {
     padding: 2px 6px;
@@ -555,7 +555,7 @@
     border-radius: var(--r-micro, 5px);
     background: rgba(255, 255, 255, 0.05);
     border: none;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
   :global([data-theme="light"]) .spc-prof-pill {
     background: rgba(26, 25, 23, 0.05);

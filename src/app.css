@@ -172,6 +172,24 @@ html[data-theme="light"] {
   --z-notice: 120;
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  html[data-theme="dark"] {
+    --drawer-scrim: rgba(10, 9, 8, 0.92);
+    --hov: #1E1B16;
+    --act: #2B2418;
+    --l-1: rgba(242, 238, 229, 0.18);
+    --l-2: rgba(242, 238, 229, 0.28);
+  }
+  html[data-theme="light"] {
+    --drawer-scrim: rgba(26, 25, 23, 0.88);
+    --hov: #E2DCD0;
+    --act: #DFD5C0;
+    --l-1: rgba(26, 25, 23, 0.22);
+    --l-2: rgba(26, 25, 23, 0.34);
+  }
+}
+
 /* 日间版：报纸 × 安德森出版质感微调（零位移 / 0px 模糊硬墨边） */
 html[data-theme="light"] #top {
   background: var(--bg-0);

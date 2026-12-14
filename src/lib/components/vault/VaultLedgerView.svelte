@@ -399,7 +399,7 @@
     gap: 2px;
     padding: 3px;
     border-radius: 9px;
-    background: var(--trough, var(--bg-1));
+    background: var(--bg-in);
     border: none;
   }
   :global([data-theme="light"]) .vl-curr-pills {
@@ -754,7 +754,7 @@
   .vl-load-track {
     height: 5px;
     border-radius: 99px;
-    background: var(--trough, var(--l-1));
+    background: var(--bg-in, var(--l-1));
     overflow: hidden;
   }
   :global([data-theme="light"]) .vl-load-track {

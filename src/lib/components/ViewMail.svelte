@@ -797,7 +797,8 @@
       try {
         if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
           await navigator.clipboard.writeText(res.authorize_url);
-          oauthNotice = appState.lang === "zh" ? "授权 URL 已复制，请在隔离浏览器中打开" : "Authorize URL copied; open in an isolated browser";
+          claimClipboardLease("mail:oauth-url", 30_000, appState.lang === "zh" ? "邮箱 OAuth 授权 URL" : "Mail OAuth authorize URL");
+          oauthNotice = appState.lang === "zh" ? "授权 URL 已复制（30s 自动清空），请在隔离浏览器中打开" : "Authorize URL copied (30s auto-clear); open in an isolated browser";
         } else {
           oauthNotice = appState.lang === "zh" ? "请手动复制下方授权 URL" : "Copy the authorize URL below manually";
         }

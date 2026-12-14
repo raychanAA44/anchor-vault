@@ -175,7 +175,6 @@
     color: var(--t-1);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
     animation: ap-detent-in 140ms var(--ease-detent, cubic-bezier(0.22, 1, 0.36, 1)) both;
-    will-change: transform, opacity;
   }
 
   .ap-bottom-start { top: calc(100% + 6px); left: 0; }

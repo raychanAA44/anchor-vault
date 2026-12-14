@@ -30,6 +30,7 @@
   import QuickAddModal   from "./lib/components/QuickAddModal.svelte";
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
   import SyncChannelDrawer from "./lib/components/settings/SyncChannelDrawer.svelte";
+  import SshWorkshopDrawer from "./lib/components/vault/SshWorkshopDrawer.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
   import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, closeSshWorkshop, closeSyncChannelDrawer, registerVaultLockHandler, setMaskingMode, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
@@ -138,38 +139,10 @@
   let closeGuardPrompt = $state<CloseGuardPromptState>({ open: false, dirtyLabels: [] });
 
   $effect(() => {
-    // SshWorkshopDrawer 挂载于 ViewVault（位于 #main-stage 内），打开时解绑 inert 以防内部控件被锁死
-    sharedOverlayCoordinator.attachBackgroundStage(appState.sshWorkshopOpen ? null : mainStageEl);
+    sharedOverlayCoordinator.attachBackgroundStage(mainStageEl);
     return () => {
       sharedOverlayCoordinator.attachBackgroundStage(null);
     };
-  });
-
-  // P1-1 · 顶层抽屉/门禁同步 OverlayCoordinator，确保 Esc 严格按顶层退栈且不被 SettingsPanel 抢断
-  $effect(() => {
-    if (appState.syncChannelDrawerOpen) {
-      const tok = sharedOverlayCoordinator.pushOverlay({
-        id: "sync-channel-drawer",
-        triggersStageRetreat: true,
-        onRequestClose: () => { closeSyncChannelDrawer(); },
-      });
-      return () => {
-        sharedOverlayCoordinator.popOverlay("sync-channel-drawer", tok);
-      };
-    }
-  });
-
-  $effect(() => {
-    if (appState.sshWorkshopOpen) {
-      const tok = sharedOverlayCoordinator.pushOverlay({
-        id: "ssh-workshop-drawer",
-        triggersStageRetreat: false,
-        onRequestClose: () => { closeSshWorkshop(); },
-      });
-      return () => {
-        sharedOverlayCoordinator.popOverlay("ssh-workshop-drawer", tok);
-      };
-    }
   });
 
   $effect(() => {
@@ -1010,6 +983,7 @@
   <QuickAddModal />
   <SecurityAuditDrawer />
   <SyncChannelDrawer />
+  <SshWorkshopDrawer />
   <ColdStart />
   <LockScreen />
 
