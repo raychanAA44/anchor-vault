@@ -1,17 +1,82 @@
 //! Wave R4-2 · 外向 MCP Server 管理与人工授权 IPC 命令（为 R4-3 前端面板与 38px 授权条铺平契约）。
 
-use tauri::{Emitter, State};
+use std::sync::Arc;
 
-use crate::core::mcp_server::{blind_exec, global_mcp_host_manager};
+use serde::Serialize;
+use serde_json::Value;
+use tauri::{Emitter, Manager, State};
+use zeroize::Zeroizing;
+
+use crate::core::mcp_server::{
+    blind_exec, global_mcp_host_manager,
+    protocol::{McpVaultProvider, VaultRuntimeMcpProvider},
+    transport::{self, McpManagerRef},
+};
 use crate::ipc::{
-    ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError, ManageMcpWhitelistRequest,
-    ManageMcpWhitelistResponse, McpHostStatusDto, McpPendingAuthDto, McpWhitelistAction,
-    ResolveMcpAuthRequest, ResolveMcpAuthResponse, SetMcpEnabledRequest,
+    CreateStagingProposalRequest, ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError,
+    ManageMcpWhitelistRequest, ManageMcpWhitelistResponse, McpHostStatusDto, McpPendingAuthDto,
+    McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse, SetMcpEnabledRequest,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
 
 pub const EVENT_MCP_STATUS_CHANGED: &str = "vault://mcp-status-changed";
+pub const EVENT_MCP_AUTH_REQUESTED: &str = "vault://mcp-auth-requested";
+
+#[derive(Debug, Clone, Serialize)]
+struct McpAuthRequestedPayload {
+    request_id: String,
+    client_name: String,
+    action_summary: String,
+    target_entity_label: String,
+    expires_at_ms: i64,
+}
+
+struct AppHandleMcpProvider {
+    app: tauri::AppHandle,
+}
+
+impl McpVaultProvider for AppHandleMcpProvider {
+    fn is_unlocked(&self) -> bool {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).is_unlocked()
+    }
+
+    fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).assert_not_full_masking()
+    }
+
+    fn list_entities_summary(&self, limit: u32) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).list_entities_summary(limit)
+    }
+
+    fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).get_entity_metadata(entity_id)
+    }
+
+    fn check_risk_propagation(&self, entity_id: &str) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).check_risk_propagation(entity_id)
+    }
+
+    fn propose_change(&self, request: CreateStagingProposalRequest) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).propose_change(request)
+    }
+
+    fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).resolve_entity_label_for_blind_handle(entity_id)
+    }
+
+    fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).active_mail_otps()
+    }
+}
 
 fn validate_mcp_sensitive_preconditions(
     runtime: &VaultRuntime,
@@ -46,9 +111,36 @@ pub fn vault_mcp_set_enabled(
     let mgr = global_mcp_host_manager();
     if request.enabled {
         validate_mcp_sensitive_preconditions(state.inner(), "mcp_host_enable")?;
+        let app_for_hook = app.clone();
+        mgr.set_auth_requested_hook(Some(Arc::new(move |pending: &McpPendingAuthDto| {
+            let payload = McpAuthRequestedPayload {
+                request_id: pending.request_id.clone(),
+                client_name: pending.client_name.clone(),
+                action_summary: pending.action_summary.clone(),
+                target_entity_label: pending.target_entity_label.clone(),
+                expires_at_ms: pending.expires_at_ms,
+            };
+            let _ = app_for_hook.emit(EVENT_MCP_AUTH_REQUESTED, &payload);
+            let locked = app_for_hook
+                .try_state::<VaultRuntime>()
+                .map(|rt| rt.is_locked())
+                .unwrap_or(false);
+            let st = global_mcp_host_manager().status(locked, crate::mail::parser::now_millis());
+            emit_mcp_status_changed(&app_for_hook, &st);
+        })));
         mgr.set_enabled(true, now_ms);
+        let provider = Arc::new(AppHandleMcpProvider { app: app.clone() });
+        if let Err(err) = transport::global_mcp_transport().start_with_endpoint(
+            transport::default_mcp_endpoint(),
+            McpManagerRef::Static(mgr),
+            provider,
+        ) {
+            mgr.stop(now_ms);
+            return Err(err);
+        }
     } else {
         mgr.stop(now_ms);
+        transport::stop_global_mcp_transport();
     }
     let status = mgr.status(state.is_locked(), now_ms);
     emit_mcp_status_changed(&app, &status);

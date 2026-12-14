@@ -166,6 +166,33 @@
     }
   }
 
+  const MCP_LOCAL_ENDPOINT = "\\\\.\\pipe\\anchor-vault-mcp";
+  const MCP_CLIENT_CONFIG_SNIPPET = JSON.stringify(
+    {
+      mcpServers: {
+        "anchor-vault": {
+          command: "anchor-mcp-bridge",
+          args: ["--stdio"],
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  async function copyMcpConfigSnippet(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(MCP_CLIENT_CONFIG_SNIPPET);
+      showToast(
+        zh
+          ? "已复制 mcp.json 客户端配置片段（不含任何明文令牌）"
+          : "Copied mcp.json client config (zero secrets)",
+      );
+    } catch {
+      showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
+    }
+  }
+
   async function copyHandshakeToken(): Promise<void> {
     if (!issuedHandshakeToken || appState.locked) return;
     if (fullMaskBlocked) {
@@ -237,13 +264,18 @@
       }
       const resolveChanged = lastResolveSeq !== -1 && snap.resolveSeq !== lastResolveSeq;
       lastResolveSeq = snap.resolveSeq;
-      const activeIds = new Set(snap.authRequests.map((r) => r.request_id));
-      if (snap.authRequests.length === 0) {
+      if (snap.status && (snap.status.vault_locked || !snap.status.enabled)) {
         pendingAuths = [];
-      } else {
+      } else if (snap.authRequests.length > 0) {
+        const activeIds = new Set(snap.authRequests.map((r) => r.request_id));
         pendingAuths = pendingAuths.filter((r) => activeIds.has(r.request_id));
       }
-      if (!appState.locked && (snap.authRequests.length > 0 || resolveChanged)) {
+      const pendingCountChanged =
+        snap.status !== null && snap.status.pending_auth_count !== pendingAuths.length;
+      if (
+        !appState.locked &&
+        (snap.authRequests.length > 0 || resolveChanged || pendingCountChanged)
+      ) {
         void listMcpPendingAuth().then((items) => {
           pendingAuths = items;
           nowMs = Date.now();
@@ -313,6 +345,18 @@
     <span>{zh ? `待审 ${activePendingAuths.length}` : `pending ${activePendingAuths.length}`}</span>
     <span>·</span>
     <span>{zh ? `活跃句柄 ${hostStatus?.active_blind_handles_count ?? 0}` : `handles ${hostStatus?.active_blind_handles_count ?? 0}`}</span>
+  </div>
+
+  <div class="mhp-endpoint-bar f-mono">
+    <span class="mhp-endpoint-label">{zh ? "本地端点" : "Endpoint"}</span>
+    <code class="mhp-endpoint-val">{MCP_LOCAL_ENDPOINT}</code>
+    <button
+      type="button"
+      class="btn btn-xs"
+      onclick={() => { void copyMcpConfigSnippet(); }}
+    >
+      {zh ? "复制配置" : "Copy Config"}
+    </button>
   </div>
 
   {#if fullMaskBlocked}
@@ -527,6 +571,31 @@
   }
   .mhp-dot.on {
     background: var(--ok);
+  }
+  .mhp-endpoint-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-0);
+    border-radius: 7px;
+    font-size: 11px;
+    color: var(--t-3);
+  }
+  .mhp-endpoint-label {
+    flex-shrink: 0;
+    color: var(--t-3);
+  }
+  .mhp-endpoint-val {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--t-1);
+    user-select: all;
   }
   .mhp-mask-warn {
     padding: 5px 8px;

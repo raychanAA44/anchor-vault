@@ -7,10 +7,11 @@
 
 pub mod blind_exec;
 pub mod protocol;
+pub mod transport;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -33,12 +34,15 @@ struct WhitelistedClient {
     added_at_ms: i64,
 }
 
+pub type AuthRequestedHook = Arc<dyn Fn(&McpPendingAuthDto) + Send + Sync>;
+
 pub struct McpHostManager {
     enabled: AtomicBool,
     whitelist: Mutex<HashMap<String, WhitelistedClient>>,
     pending_auth: Mutex<HashMap<String, McpPendingAuthDto>>,
     blind_handles: blind_exec::BlindHandleStore,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
+    auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
 }
 
 impl McpHostManager {
@@ -49,7 +53,16 @@ impl McpHostManager {
             pending_auth: Mutex::new(HashMap::new()),
             blind_handles: blind_exec::BlindHandleStore::new(),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
+            auth_requested_hook: Mutex::new(None),
         }
+    }
+
+    pub fn set_auth_requested_hook(&self, hook: Option<AuthRequestedHook>) {
+        let mut guard = self
+            .auth_requested_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = hook;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -270,6 +283,14 @@ impl McpHostManager {
             "pending",
             "已入队等待桌面端人工批准",
         );
+        let hook = self
+            .auth_requested_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(&dto);
+        }
         Ok(dto)
     }
 
@@ -436,9 +457,10 @@ pub fn global_mcp_host_manager() -> &'static McpHostManager {
     GLOBAL_MCP_HOST.get_or_init(McpHostManager::new)
 }
 
-/// 锁屏 / 退出时强制停止外向 MCP Server 宿主，清空全部挂起授权与活跃 60s 盲句柄。
+/// 锁屏 / 退出时强制停止外向 MCP Server 宿主与本地传输监听，清空全部挂起授权与活跃 60s 盲句柄。
 pub fn stop_global_mcp_server() {
     if let Some(mgr) = GLOBAL_MCP_HOST.get() {
         mgr.stop(crate::mail::parser::now_millis());
     }
+    transport::stop_global_mcp_transport();
 }
