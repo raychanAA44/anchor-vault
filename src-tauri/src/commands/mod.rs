@@ -71,6 +71,7 @@ use crate::mail::{bridge, ingest};
 use crate::runtime::{OAuthPendingEntry, VaultRuntime, VaultSession};
 use crate::{local_engine, ollama, password_pattern};
 
+pub mod ai_provider;
 mod backup;
 mod dialog;
 mod import;
@@ -87,6 +88,7 @@ mod sync;
 mod vault;
 mod v6;
 
+pub use ai_provider::*;
 pub use backup::*;
 pub use dialog::*;
 pub use import::*;

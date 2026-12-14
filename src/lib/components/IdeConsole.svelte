@@ -60,6 +60,8 @@
   import VernierTabs from "./shared/VernierTabs.svelte";
   import McpHostPanel from "./mcp/McpHostPanel.svelte";
   import NetSandboxPanel from "./mcp/NetSandboxPanel.svelte";
+  import AiProviderPanel from "./mcp/AiProviderPanel.svelte";
+  import { listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -1172,9 +1174,23 @@
     if (tab === "cmd") tick().then(() => inputEl?.focus());
   }
 
+  let activeAiProvider = $state<AiProviderDto | null>(null);
+  let mcpLeftView = $state<"host" | "sandbox" | "ai">("host");
+
+  $effect(() => {
+    if (appState.locked) activeAiProvider = null;
+  });
+
   onMount(() => {
     window.addEventListener("pointermove", onWindowMove);
     window.addEventListener("pointerup", onWindowUp);
+    if (!appState.locked) {
+      void listAiProviders()
+        .then((list) => {
+          activeAiProvider = list.find((p) => p.is_default && p.enabled) ?? null;
+        })
+        .catch(() => {});
+    }
     return () => {
       window.removeEventListener("pointermove", onWindowMove);
       window.removeEventListener("pointerup", onWindowUp);
@@ -1219,7 +1235,11 @@
       onSelect={(k) => switchTab(k as Tab)}
     />
     <div class="ide-bar-right">
-      {#if vaultStore.ollamaProbe}
+      {#if activeAiProvider}
+        <span class="probe-badge f-mono">
+          {activeAiProvider.name} · {activeAiProvider.model_id}
+        </span>
+      {:else if vaultStore.ollamaProbe}
         {@const probe = vaultStore.ollamaProbe}
         <span class="probe-badge f-mono" class:off={probe.status === "offline"}>
           {#if probe.status === "online"}
@@ -1499,8 +1519,24 @@
     {:else}
       <div class="mcp-pane">
         <aside class="mcp-left">
-          <McpHostPanel />
-          <NetSandboxPanel />
+          <div class="mcp-seg" role="tablist" aria-label={appState.lang === "zh" ? "外部协议左栏视图" : "External protocol view"}>
+            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "host"} aria-selected={mcpLeftView === "host"} onclick={() => { mcpLeftView = "host"; }}>
+              {appState.lang === "zh" ? "MCP 宿主" : "MCP Host"}
+            </button>
+            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "sandbox"} aria-selected={mcpLeftView === "sandbox"} onclick={() => { mcpLeftView = "sandbox"; }}>
+              {appState.lang === "zh" ? "联网沙盒" : "Net Sandbox"}
+            </button>
+            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "ai"} aria-selected={mcpLeftView === "ai"} onclick={() => { mcpLeftView = "ai"; }}>
+              {appState.lang === "zh" ? "AI 模型" : "AI Models"}
+            </button>
+          </div>
+          {#if mcpLeftView === "host"}
+            <McpHostPanel />
+          {:else if mcpLeftView === "sandbox"}
+            <NetSandboxPanel />
+          {:else}
+            <AiProviderPanel onDefaultChange={(p) => { activeAiProvider = p; }} />
+          {/if}
         </aside>
 
         <section class="mcp-right">
@@ -1995,8 +2031,18 @@
   .mcp-pane { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
   .mcp-left {
     min-height: 0; overflow-y: auto; border-right: 1px solid var(--l-1);
-    background: var(--bg-in); padding: 8px 12px;
+    background: var(--bg-in); padding: 8px 12px; display: flex; flex-direction: column; gap: 8px;
   }
+  .mcp-seg {
+    display: inline-flex; gap: 4px; padding: 3px; border-radius: 7px;
+    background: var(--bg-1); border: 1px solid var(--l-1); align-self: flex-start;
+  }
+  .mcp-seg-btn {
+    border: 0; background: transparent; color: var(--t-3); font-size: 11px; font-weight: 500;
+    padding: 3px 9px; border-radius: 5px; cursor: pointer;
+  }
+  .mcp-seg-btn:hover { color: var(--t-1); background: var(--hov); }
+  .mcp-seg-btn.on { background: var(--bg-3); color: var(--gold); font-weight: 600; }
   .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 36px; display: flex; flex-direction: column; }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }

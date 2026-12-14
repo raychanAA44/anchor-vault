@@ -4351,3 +4351,241 @@ pub struct InwardSearchQueryResponse {
     pub queried_at_ms: i64,
 }
 
+/// Wave R4-8 · 统一 AI Provider 协议枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderProtocol {
+    OllamaNative,
+    OpenaiCompat,
+    Anthropic,
+    Gemini,
+}
+
+impl AiProviderProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OllamaNative => "ollama_native",
+            Self::OpenaiCompat => "openai_compat",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Option<Self> {
+        match raw {
+            "ollama_native" => Some(Self::OllamaNative),
+            "openai_compat" => Some(Self::OpenaiCompat),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+}
+
+/// Wave R4-8 · AI Provider 出网代理模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProxyMode {
+    #[default]
+    Direct,
+    HttpConnect,
+}
+
+impl AiProxyMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::HttpConnect => "http_connect",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Self {
+        match raw {
+            "http_connect" => Self::HttpConnect,
+            _ => Self::Direct,
+        }
+    }
+}
+
+/// Wave R4-8 · AI Provider 同步作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderSyncScope {
+    #[default]
+    LocalOnly,
+    VaultSynced,
+}
+
+impl AiProviderSyncScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::VaultSynced => "vault_synced",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Self {
+        match raw {
+            "vault_synced" => Self::VaultSynced,
+            _ => Self::LocalOnly,
+        }
+    }
+}
+
+/// Wave R4-8 · 统一 AI Provider 配置 DTO（仅保存凭据实体指针，绝不含明文 API Key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiProviderDto {
+    pub id: String,
+    pub name: String,
+    pub protocol: AiProviderProtocol,
+    pub base_url: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_entity_id: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: AiProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    pub timeout_ms: u64,
+    pub max_tokens: u32,
+    pub daily_token_limit: u64,
+    pub is_default: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_scope: AiProviderSyncScope,
+    pub updated_at: i64,
+}
+
+/// Wave R4-8 · 新增/更新 AI Provider 请求（严禁接收明文 Key，仅接收 `credential_entity_id` 指针）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertAiProviderRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub protocol: AiProviderProtocol,
+    pub base_url: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_entity_id: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: AiProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_scope: AiProviderSyncScope,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Wave R4-8 · 删除 AI Provider 请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAiProviderRequest {
+    pub id: String,
+}
+
+/// Wave R4-8 · 删除 AI Provider 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAiProviderResponse {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Wave R4-8 · 测试 AI Provider 连通性请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAiProviderRequest {
+    pub id: String,
+}
+
+/// Wave R4-8 · 测试 AI Provider 连通性响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAiProviderResponse {
+    pub provider_id: String,
+    pub protocol: AiProviderProtocol,
+    pub model_id: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_sha256_prefix: Option<String>,
+    pub detail: String,
+}
+
+/// Wave R4-8 · 持久化脱敏 AI 会话 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiSessionDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub message_count: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Wave R4-8 · 持久化 AI Trace 审计记录 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiTraceDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub protocol: String,
+    pub model_id: String,
+    pub route_tier: String,
+    pub outcome: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+/// Wave R4-8 · 查询脱敏 AI 会话列表入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAiSessionsQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Wave R4-8 · 查询 AI Trace 列表入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAiTracesQuery {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+

@@ -502,6 +502,12 @@ pub fn run() {
             commands_ch02::vault_inward_search_status,
             commands_ch02::vault_inward_search_set_enabled,
             commands_ch02::vault_inward_search_query,
+            commands_ch02::vault_ai_list_providers,
+            commands_ch02::vault_ai_upsert_provider,
+            commands_ch02::vault_ai_delete_provider,
+            commands_ch02::vault_ai_test_provider,
+            commands_ch02::vault_ai_list_sessions,
+            commands_ch02::vault_ai_list_traces,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

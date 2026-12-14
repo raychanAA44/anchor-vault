@@ -1288,3 +1288,161 @@ fn natural_language_agent_uses_local_ollama_when_online_and_falls_back_when_offl
         ConsoleDegradeTier::TemplateFallback
     );
 }
+
+#[test]
+fn console_routes_via_default_ai_provider_and_persists_sanitized_session_and_trace() {
+    use crate::core::storage::sqlcipher::repo::ai_provider as repo_ai;
+    use crate::ipc::{AiProviderProtocol, AiProviderSyncScope, AiProxyMode, UpsertAiProviderRequest};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let mut h = Harness::new("ai_provider_route");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let provider_port = listener.local_addr().unwrap().port();
+    let captured_req = Arc::new(Mutex::new(String::new()));
+    let captured_clone = Arc::clone(&captured_req);
+
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            *captured_clone.lock().unwrap() = String::from_utf8_lossy(&req_buf).to_string();
+            let body = r#"{"model":"qwen2.5:14b","message":{"role":"assistant","content":"已按默认 Provider 完成脱敏巡检建议。"},"prompt_eval_count":42,"eval_count":18,"done":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let now = now_millis();
+    let provider = repo_ai::upsert_ai_provider(
+        &h.session.db,
+        &UpsertAiProviderRequest {
+            id: None,
+            name: "Local Qwen 14B".to_string(),
+            protocol: AiProviderProtocol::OllamaNative,
+            base_url: format!("http://127.0.0.1:{provider_port}"),
+            model_id: "qwen2.5:14b".to_string(),
+            fast_model_id: None,
+            credential_entity_id: None,
+            proxy_mode: AiProxyMode::Direct,
+            proxy_url: None,
+            timeout_ms: Some(5000),
+            max_tokens: Some(512),
+            daily_token_limit: Some(10_000),
+            is_default: true,
+            enabled: true,
+            sync_scope: AiProviderSyncScope::LocalOnly,
+        },
+        now,
+    )
+    .unwrap();
+
+    // 传入已关闭的回环端口作为默认 ollama_port，证明命令走的是默认 ai_providers 记录
+    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let resp = run_console_command_with_ollama_port(
+        &mut h.session,
+        &ConsoleRunRequest {
+            prompt: "请总结我当前的账号安全态势，附带测试 key sk-live-secret-998877665544332211"
+                .to_string(),
+            route_mode: None,
+            target_platform_name: None,
+            target_group_id: None,
+            current_slots: None,
+        },
+        closed_port,
+    )
+    .unwrap();
+    let _ = server.join();
+
+    assert_eq!(resp.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(resp.summary.contains("Local Qwen 14B"));
+    assert!(resp.summary.contains("qwen2.5:14b"));
+    assert!(resp.summary.contains("已按默认 Provider 完成脱敏巡检建议"));
+    assert!(resp.redacted_count >= 1);
+
+    let wire = captured_req.lock().unwrap();
+    assert!(!wire.contains("sk-live-secret-998877665544332211"));
+
+    let sessions = repo_ai::list_ai_sessions(&h.session.db, 10).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].message_count, 2);
+
+    let traces = repo_ai::list_ai_traces(&h.session.db, Some(&provider.id), 10).unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].outcome, "ok");
+    assert_eq!(traces[0].total_tokens, 60);
+
+    // 验证超出每日 Token 软上限时直接返回 Refused + AI_DAILY_TOKEN_LIMIT_EXCEEDED
+    let _ = repo_ai::upsert_ai_provider(
+        &h.session.db,
+        &UpsertAiProviderRequest {
+            id: Some(provider.id.clone()),
+            name: "Local Qwen 14B".to_string(),
+            protocol: AiProviderProtocol::OllamaNative,
+            base_url: format!("http://127.0.0.1:{provider_port}"),
+            model_id: "qwen2.5:14b".to_string(),
+            fast_model_id: None,
+            credential_entity_id: None,
+            proxy_mode: AiProxyMode::Direct,
+            proxy_url: None,
+            timeout_ms: Some(5000),
+            max_tokens: Some(512),
+            daily_token_limit: Some(50),
+            is_default: true,
+            enabled: true,
+            sync_scope: AiProviderSyncScope::LocalOnly,
+        },
+        now + 10,
+    )
+    .unwrap();
+    let blocked = run_console_command_with_ollama_port(
+        &mut h.session,
+        &ConsoleRunRequest {
+            prompt: "再次总结安全态势".to_string(),
+            route_mode: None,
+            target_platform_name: None,
+            target_group_id: None,
+            current_slots: None,
+        },
+        closed_port,
+    )
+    .unwrap();
+    assert_eq!(blocked.degrade_tier, ConsoleDegradeTier::Refused);
+    assert!(blocked.summary.contains("AI_DAILY_TOKEN_LIMIT_EXCEEDED"));
+}

@@ -2743,10 +2743,126 @@ pub(crate) fn run_console_command_with_ollama_port(
         );
     }
 
+    // 自然语言 Agent 推理（Wave R4-8）：
+    // 1) 优先路由至已启用的默认 AI Provider（支持 L1 本地回环 / L2 外接 BYOK + Airlock 双向脱敏 + 预算护栏 + 持久化脱敏会话与 Trace）；
+    // 2) 若无默认 Provider 或默认 Provider 暂时不可达，平滑降级至 127.0.0.1 Ollama 回环或确定性模板。
+    let now_ms = now_millis();
+    if let Ok(Some(default_provider)) =
+        crate::core::storage::sqlcipher::repo::ai_provider::get_default_ai_provider(&session.db)
+    {
+        let safe_ctx = build_safe_vault_context_summary(session);
+        let ai_sess_id =
+            crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+                &session.db,
+                None,
+                &preview,
+                Some(&default_provider.id),
+                Some(&default_provider.model_id),
+                now_ms,
+            )
+            .ok();
+        match crate::core::ai_provider::invoke_provider_for_session(
+            session,
+            &default_provider,
+            &safe_ctx,
+            prompt,
+            ai_sess_id.as_deref(),
+            now_ms,
+        ) {
+            Ok(chat) => {
+                let total_redacted = redacted_count.max(chat.airlock_redacted_count);
+                if let Some(sid) = ai_sess_id.as_deref() {
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        sid,
+                        "user",
+                        &chat.sanitized_prompt,
+                        total_redacted,
+                        now_ms,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        sid,
+                        "assistant",
+                        &chat.text,
+                        0,
+                        now_ms + 1,
+                    );
+                }
+                let mut trace_steps = vec![
+                    format!(
+                        "01 PROVIDER name={} protocol={} tier={}",
+                        default_provider.name,
+                        default_provider.protocol.as_str(),
+                        chat.route_tier
+                    ),
+                    format!("02 REDACT blocked={total_redacted}"),
+                    format!(
+                        "03 INFER model={} latency={}ms tokens={}({}+{}) cred_fp={}",
+                        chat.model_id,
+                        chat.latency_ms,
+                        chat.total_tokens,
+                        chat.prompt_tokens,
+                        chat.completion_tokens,
+                        chat.cred_sha256_prefix.as_deref().unwrap_or("none")
+                    ),
+                ];
+                for line in chat.text.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                    trace_steps.push(format!("04 REPLY {}", line.trim()));
+                }
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::LocalRules,
+                    ollama_status: probe.status,
+                    redacted_count: total_redacted,
+                    airgap_payload_preview: preview,
+                    trace_steps,
+                    summary: format!(
+                        "[{} · {} · Airlock 脱敏 {total_redacted} 处] {}",
+                        default_provider.name, chat.model_id, chat.text
+                    ),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+            Err(err)
+                if matches!(
+                    err.detail.as_deref(),
+                    Some("PRIVACY_MASK_BLOCKED") | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                ) =>
+            {
+                let code_tag = err.detail.as_deref().unwrap_or("BLOCKED");
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::Refused,
+                    ollama_status: probe.status,
+                    redacted_count,
+                    airgap_payload_preview: preview,
+                    trace_steps: vec![
+                        format!(
+                            "01 PROVIDER name={} protocol={}",
+                            default_provider.name,
+                            default_provider.protocol.as_str()
+                        ),
+                        format!("02 GUARD blocked={code_tag}"),
+                    ],
+                    summary: format!("[{code_tag}] {}", err.message),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+            Err(_) => {
+                // 默认 Provider 暂时不可达时平滑回退至 L1 Ollama 回环或确定性模板。
+            }
+        }
+    }
+
     // 自然语言本地 Agent 推理：仅当 127.0.0.1 Ollama 在线时发起脱敏 /api/chat；离线平滑回退既有确定性提示。
     if probe.status == OllamaProbeStatus::Online {
         let safe_ctx = build_safe_vault_context_summary(session);
-        let active_otps = airlock::collect_active_mail_otps(session, now_millis());
+        let active_otps = airlock::collect_active_mail_otps(session, now_ms);
         let chat = ollama::chat_ollama_sanitized_on_port(
             ollama_port,
             &safe_ctx,
@@ -2759,6 +2875,52 @@ pub(crate) fn run_console_command_with_ollama_port(
             if let Some(reply) = chat.reply {
                 let model_label = chat.model.as_deref().unwrap_or("ollama-local");
                 let total_redacted = redacted_count.max(chat.redacted_count);
+                if let Ok(sid) =
+                    crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+                        &session.db,
+                        None,
+                        &preview,
+                        None,
+                        Some(model_label),
+                        now_ms,
+                    )
+                {
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        &sid,
+                        "user",
+                        &preview,
+                        total_redacted,
+                        now_ms,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        &sid,
+                        "assistant",
+                        &reply,
+                        0,
+                        now_ms + 1,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::insert_ai_trace(
+                        &session.db,
+                        &crate::core::storage::sqlcipher::repo::ai_provider::NewAiTrace {
+                            session_id: Some(&sid),
+                            provider_id: None,
+                            protocol: "ollama_native",
+                            model_id: model_label,
+                            route_tier: "L1_LOOPBACK",
+                            outcome: "ok",
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            total_tokens: 0,
+                            latency_ms: chat.latency_ms,
+                            cred_sha256_prefix: None,
+                            airlock_redacted_count: total_redacted,
+                            detail: "L1 Ollama 回环推理完成",
+                            created_at: now_ms,
+                        },
+                    );
+                }
                 let mut trace_steps = vec![
                     format!("01 PROBE ollama={:?}", probe.status),
                     format!("02 REDACT blocked={total_redacted}"),
