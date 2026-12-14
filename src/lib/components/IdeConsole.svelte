@@ -59,6 +59,7 @@
   import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import McpHostPanel from "./mcp/McpHostPanel.svelte";
+  import NetSandboxPanel from "./mcp/NetSandboxPanel.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -1499,6 +1500,7 @@
       <div class="mcp-pane">
         <aside class="mcp-left">
           <McpHostPanel />
+          <NetSandboxPanel />
         </aside>
 
         <section class="mcp-right">
@@ -1820,13 +1822,15 @@
     max-height: calc(100% - 24px); overflow-y: auto;
   }
   .ag-badge {
-    padding: 0 5px; height: 16px; line-height: 15px; border-radius: 5px;
+    display: inline-flex; align-items: center;
+    padding: 0 5px; height: 16px; line-height: 1.25; border-radius: 5px;
     border: 1px solid var(--l-g); color: var(--gold); background: var(--act);
     font-size: 10.5px; white-space: nowrap; flex-shrink: 0;
   }
   .ag-badge-otp { border-color: var(--err); color: var(--err); background: transparent; }
   .ag-cat {
-    padding: 0 4px; height: 15px; line-height: 14px; border-radius: 5px;
+    display: inline-flex; align-items: center;
+    padding: 0 4px; height: 15px; line-height: 1.2; border-radius: 5px;
     border: 1px solid var(--l-1); color: var(--t-3); font-size: 10.5px;
   }
   .pp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
