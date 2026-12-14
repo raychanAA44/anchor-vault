@@ -76,7 +76,7 @@
   let historyExpanded = $state(true);
 
   $effect(() => {
-    if (open && liveAccount) {
+    if (open && liveAccount && !appState.locked && !appState.privacyCurtainActive) {
       const tok = sharedOverlayCoordinator.pushOverlay({
         id: "recovery-kit-drawer",
         containerEl: drawerEl,
@@ -104,25 +104,21 @@
     }
   });
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (open && e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }
-
-  function copyItem(leaseKey: string, value: string, label: string) {
+  async function copyItem(leaseKey: string, value: string, label: string): Promise<void> {
     if (isFullMask) {
       showToast(zh ? "公共防窥态已拦截明文复制" : "Blocked in privacy mask mode");
       return;
     }
-    void privateCopy(
-      { text: value, target_entity_id: liveAccount?.id, target_field: leaseKey, action: "private_copy", context: "vault" },
-      `${zh ? "已复制" : "Copied"} · ${label} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${label} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    try {
+      const res = await privateCopy(
+        { text: value, target_entity_id: liveAccount?.id, target_field: leaseKey, action: "private_copy", context: "vault" },
+        `${zh ? "已复制" : "Copied"} · ${label} · 30s`,
+      );
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, 30_000, label);
+    } catch {
+      showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+    }
   }
 
   function formatKey28(raw: string): string {
@@ -232,9 +228,7 @@
   );
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
-{#if open && liveAccount}
+{#if open && liveAccount && !appState.locked && !appState.privacyCurtainActive}
   <div
     class="rk-backdrop"
     role="presentation"

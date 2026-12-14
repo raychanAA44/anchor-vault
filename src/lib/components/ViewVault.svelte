@@ -96,6 +96,56 @@
     { id: "sim_2", profileId: "prof_biz", carrier: "T-Mobile US", number: "+1 (415) 555-0194", iccid: "89012608823100491204", puk: "99104428" },
   ];
 
+  $effect(() => {
+    const targetId = appState.focusVaultId;
+    if (!targetId) return;
+    const matchedAcc = vaultStore.quickAccounts.find((a) => a.id === targetId);
+    if (matchedAcc) {
+      if (appState.activeProfileId !== "all" && matchedAcc.profile_id !== appState.activeProfileId) {
+        appState.activeProfileId = "all";
+      }
+      activeBucket = { kind: "all_services" };
+      activeSubcategory = "all";
+      filterCardId = null;
+      searchQuery = "";
+      selectedAccountId = matchedAcc.id;
+    } else {
+      const matchedCard = CARDS_SEED.find((c) => c.id === targetId);
+      if (matchedCard) {
+        if (appState.activeProfileId !== "all" && matchedCard.profileId !== appState.activeProfileId) {
+          appState.activeProfileId = "all";
+        }
+        activeBucket = { kind: "base", id: "cards" };
+        selectedBaseItemId = matchedCard.id;
+      } else {
+        const matchedContact = CONTACTS_SEED.find((s) => s.id === targetId);
+        if (matchedContact) {
+          if (appState.activeProfileId !== "all" && matchedContact.profileId !== appState.activeProfileId) {
+            appState.activeProfileId = "all";
+          }
+          activeBucket = { kind: "base", id: "contacts" };
+          selectedBaseItemId = matchedContact.id;
+        } else {
+          const matchedEss = vaultStore.essentials.find((e) => e.id === targetId);
+          if (matchedEss) {
+            if (appState.activeProfileId !== "all" && matchedEss.profile_id !== appState.activeProfileId) {
+              appState.activeProfileId = "all";
+            }
+            activeBucket = { kind: "base", id: "essentials" };
+            selectedBaseItemId = matchedEss.id;
+          } else {
+            const matchedProf = vaultStore.profiles.find((p) => p.id === targetId);
+            if (matchedProf) {
+              activeBucket = { kind: "base", id: "profiles" };
+              selectedBaseItemId = matchedProf.id;
+            }
+          }
+        }
+      }
+    }
+    appState.focusVaultId = null;
+  });
+
   const scopedLedger = $derived(getScopedLedgerReport(appState.activeProfileId, "CNY"));
 
   const scopedAccounts = $derived(
@@ -1286,7 +1336,7 @@
 
   /* Right detail pane */
   .vv-right {
-    padding: 16px 24px;
+    padding: 16px 24px 24px;
     overflow-y: auto;
   }
   .vv-detail {

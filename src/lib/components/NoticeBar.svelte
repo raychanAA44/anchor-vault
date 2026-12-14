@@ -65,7 +65,7 @@
 
   function retry() {
     clearNotice();
-    showToast(t("err_retried"));
+    showToast(zh ? "已清除异常通知" : "Notice cleared");
   }
   function switchProxy() {
     clearNotice();
@@ -108,6 +108,11 @@
 
   function dismissAuth(requestId: string): void {
     removeMcpAuthRequest(requestId);
+    showToast(
+      zh
+        ? "已暂时收起，该请求仍在控制台「外部协议」待审队列中"
+        : "Dismissed from banner; request remains pending in Console > MCP",
+    );
   }
 </script>
 
@@ -193,7 +198,8 @@
         type="button"
         class="nb-close"
         onclick={() => dismissAuth(activeMcpAuth.request_id)}
-        aria-label={t("err_dismiss")}
+        title={zh ? "暂时收起（不拒绝请求）" : "Dismiss banner (keeps pending)"}
+        aria-label={zh ? "暂时收起（不拒绝请求）" : "Dismiss banner (keeps pending)"}
       >
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M5 5l14 14M19 5L5 19" stroke="currentColor" stroke-width="1.6"/>

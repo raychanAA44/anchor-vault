@@ -4,7 +4,7 @@
      - 接入 Esc 退栈、未保存脏态守卫与锁屏/防窥态瞬态擦除。
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import {
     appState,
     closeSyncChannelDrawer,
@@ -41,6 +41,21 @@
   const fullMaskBlocked = $derived(appState.maskingMode === "full");
   const conflictIds = $derived(vaultStore.syncConflictEntityIds);
   let drawerEl = $state<HTMLElement | null>(null);
+  let confirmDiscardOpen = $state(false);
+
+  function requestCloseDrawer(): void {
+    if (!isWebdavDirty) {
+      confirmDiscardOpen = false;
+      closeSyncChannelDrawer();
+      return;
+    }
+    confirmDiscardOpen = true;
+  }
+
+  function discardAndCloseDrawer(): void {
+    confirmDiscardOpen = false;
+    closeSyncChannelDrawer();
+  }
 
   $effect(() => {
     if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
@@ -48,11 +63,13 @@
         id: "sync-channel-drawer",
         containerEl: drawerEl,
         triggersStageRetreat: true,
-        onRequestClose: () => { closeSyncChannelDrawer(); },
+        onRequestClose: requestCloseDrawer,
       });
       return () => {
         sharedOverlayCoordinator.popOverlay("sync-channel-drawer", tok);
       };
+    } else {
+      confirmDiscardOpen = false;
     }
   });
 
@@ -183,7 +200,7 @@
 
   $effect(() => {
     if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
-      syncFormFromStore();
+      untrack(() => syncFormFromStore());
     } else {
       wipeTransientSensitiveState();
     }
@@ -241,6 +258,7 @@
       webdavHasPassword = updated.webdav_has_password === true;
       webdavPassword = "";
       baselineSnapshot = computeDraftKey();
+      confirmDiscardOpen = false;
       showToast(zh ? "WebDAV 加密通道配置已保存" : "WebDAV channel config saved");
     } catch (err) {
       webdavError = extractSyncIpcError(
@@ -397,7 +415,7 @@
   onMount(() => {
     const unregisterEsc = registerEscHandler("sync-channel-drawer", () => {
       if (!appState.syncChannelDrawerOpen) return false;
-      closeSyncChannelDrawer();
+      requestCloseDrawer();
       return true;
     });
     const unregisterDirty = registerDirtyGuard(
@@ -420,7 +438,7 @@
   <div
     class="sc-backdrop"
     role="presentation"
-    onclick={(e) => { if (e.target === e.currentTarget) closeSyncChannelDrawer(); }}
+    onclick={(e) => { if (e.target === e.currentTarget) requestCloseDrawer(); }}
   >
     <div
       bind:this={drawerEl}
@@ -444,7 +462,7 @@
         <button
           type="button"
           class="sc-close"
-          onclick={closeSyncChannelDrawer}
+          onclick={requestCloseDrawer}
           aria-label={zh ? "关闭跨端同步抽屉" : "Close sync channel drawer"}
         >
           <VaultIcon name="close" size={14} />
@@ -452,6 +470,19 @@
       </header>
 
       <div class="sc-body">
+        {#if confirmDiscardOpen && isWebdavDirty}
+          <div class="sc-discard-banner" role="alert" data-sc-discard-confirm="true">
+            <span>{zh ? "存在未保存的 WebDAV 配置" : "Unsaved WebDAV changes"}</span>
+            <div class="sc-discard-actions">
+              <button type="button" class="btn btn-xs" onclick={() => { confirmDiscardOpen = false; }}>
+                {zh ? "继续编辑" : "Keep Editing"}
+              </button>
+              <button type="button" class="btn btn-xs btn-gold" onclick={discardAndCloseDrawer}>
+                {zh ? "放弃并关闭" : "Discard & Close"}
+              </button>
+            </div>
+          </div>
+        {/if}
         {#if conflictIds.length > 0}
           <div class="sc-conflict-banner" role="alert">
             <span class="f-mono">
@@ -749,6 +780,24 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .sc-discard-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 7px;
+    border: 1px solid var(--warn);
+    background: var(--act);
+    font-size: 11.5px;
+    color: var(--t-1);
+  }
+  .sc-discard-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
   .sc-conflict-banner {
     display: flex;

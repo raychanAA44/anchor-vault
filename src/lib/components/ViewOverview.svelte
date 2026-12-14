@@ -85,6 +85,13 @@
   let activeTab = $state<"recent" | "essentials">("recent");
   let selectedFilterId = $state<string | null>(null);
   let activeWifiQrId = $state<string | null>(null);
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
+  $effect(() => {
+    if (fullMaskBlocked && activeWifiQrId !== null) {
+      activeWifiQrId = null;
+    }
+  });
 
   const tabItems = $derived([
     { key: "recent", label: zh ? "最近常用" : "Recent" },
@@ -209,12 +216,17 @@
     return "text";
   }
 
-  function copyAccountSecret(
+  async function copyAccountSecret(
     acc: QuickAddAccountRecord,
     field: "password" | "login" | "totp",
-  ) {
-    if (appState.maskingMode === "full" && field !== "login") {
-      // 允许一键隐私复制（30s 租约，不泄露屏幕明文）
+  ): Promise<void> {
+    if (fullMaskBlocked && field !== "login") {
+      showToast(
+        zh
+          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
+          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+      );
+      return;
     }
     const raw =
       field === "password"
@@ -229,24 +241,38 @@
           ? (zh ? "验证码" : "2FA Code")
           : (zh ? "账号" : "Login");
     const leaseKey = `acc:${acc.id}:${field}`;
-    void privateCopy(
-      { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    try {
+      const res = await privateCopy(
+        { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
+        `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
+      );
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, 30_000, `${acc.display_name} ${label}`);
+    } catch {
+      showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+    }
   }
 
-  function copyEssentialSecret(cred: EssentialCredential) {
+  async function copyEssentialSecret(cred: EssentialCredential): Promise<void> {
+    if (fullMaskBlocked) {
+      showToast(
+        zh
+          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
+          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+      );
+      return;
+    }
     const leaseKey = `ess:${cred.id}`;
-    void privateCopy(
-      { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    try {
+      const res = await privateCopy(
+        { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
+        `${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`,
+      );
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, 30_000, cred.label);
+    } catch {
+      showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+    }
   }
 
   function essentialKindLabel(kind: EssentialCredential["kind"]): string {
@@ -472,9 +498,10 @@
                     type="button"
                     class="ov-ess-btn qr-btn"
                     class:active={activeWifiQrId === cred.id}
+                    disabled={fullMaskBlocked}
                     title={zh ? "显示纯本地离线 Wi-Fi 二维码" : "Show offline Wi-Fi QR"}
                     aria-label={zh ? `显示 ${cred.label} 二维码` : `Show ${cred.label} QR`}
-                    onclick={() => { activeWifiQrId = activeWifiQrId === cred.id ? null : cred.id; }}
+                    onclick={() => { if (fullMaskBlocked) return; activeWifiQrId = activeWifiQrId === cred.id ? null : cred.id; }}
                   >
                     <VaultIcon name="sparkles" size={12} />
                     <span class="f-mono">QR</span>
@@ -485,7 +512,7 @@
           {/each}
         </div>
 
-        {#if activeWifiCred && activeWifiQr}
+        {#if !fullMaskBlocked && activeWifiCred && activeWifiQr}
           <aside class="ov-qr-popover" role="region" aria-label={zh ? "离线 Wi-Fi 二维码" : "Offline Wi-Fi QR"}>
             <div class="ov-qr-head">
               <div>

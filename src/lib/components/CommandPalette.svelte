@@ -383,13 +383,17 @@
   }
 
   async function copyPlainField(item: Item, label: string): Promise<void> {
+    if (appState.mask || appState.maskingMode === "full") {
+      showToast(t("mask_blocked"));
+      return;
+    }
     if (!item.assetId) return;
     const text = metaCache[item.assetId]?.plainCopyText || item.label;
-    await privateCopy(
+    const res = await privateCopy(
       { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
       label,
     );
-    close();
+    if (res) close();
   }
 
   function inspectProxyHealth(item: Item): void {

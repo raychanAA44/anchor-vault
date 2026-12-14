@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { appState } from "../../stores/appState.svelte";
+  import { appState, showToast } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
@@ -29,6 +29,7 @@
   } = $props();
 
   const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   let editingField = $state<EditableAccountField | null>(null);
   let draftValue = $state("");
   let savedFlash = $state<string | null>(null);
@@ -42,6 +43,12 @@
     editingField = null;
   });
 
+  $effect(() => {
+    if (fullMaskBlocked && editingField === "password_value") {
+      cancelEdit();
+    }
+  });
+
   onMount(() =>
     registerDirtyGuard(
       "inline-editor",
@@ -51,6 +58,14 @@
   );
 
   function startEdit(field: EditableAccountField, currentVal: string) {
+    if (fullMaskBlocked && field === "password_value") {
+      showToast(
+        zh
+          ? "全防窥态已阻断编辑明文密码（PRIVACY_MASK_BLOCKED）"
+          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+      );
+      return;
+    }
     editingField = field;
     draftValue = currentVal;
   }
@@ -84,9 +99,17 @@
   }
 
   function copyVal(leaseKey: string, val: string, label: string) {
+    if (fullMaskBlocked) {
+      showToast(
+        zh
+          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
+          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+      );
+      return;
+    }
     if (!val) return;
     try { navigator.clipboard?.writeText(val); } catch {}
-    claimClipboardLease(leaseKey, 30_000);
+    claimClipboardLease(leaseKey, 30_000, label);
   }
 </script>
 
@@ -168,6 +191,7 @@
             class="vie-icon-btn"
             class:copied={clipboardLease.activeId === `vie:login:${account.id}`}
             aria-label={zh ? "复制登录标识" : "Copy login"}
+            disabled={fullMaskBlocked}
             onclick={() => copyVal(`vie:login:${account.id}`, account.login_identifier!, zh ? "登录标识" : "Login")}
           >
             {#if clipboardLease.activeId === `vie:login:${account.id}`}
@@ -225,6 +249,7 @@
               class="vie-icon-btn"
               class:copied={clipboardLease.activeId === `vie:pwd:${account.id}`}
               aria-label={zh ? "复制主密码" : "Copy password"}
+              disabled={fullMaskBlocked}
               onclick={() => copyVal(`vie:pwd:${account.id}`, account.password_value!, zh ? "主密码" : "Password")}
             >
               {#if clipboardLease.activeId === `vie:pwd:${account.id}`}
@@ -239,6 +264,7 @@
             class="vie-icon-btn"
             data-inline-edit-field="password_value"
             aria-label={zh ? "编辑主密码" : "Edit password"}
+            disabled={fullMaskBlocked}
             onclick={() => startEdit("password_value", account.password_value ?? "")}
           >
             <VaultIcon name="edit" size={12} />

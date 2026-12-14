@@ -278,18 +278,24 @@
       return;
     }
     try {
+      let copied = false;
       if (hasTauriRuntime() && passiveOtp.blobId) {
-        await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
+        const res = await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
+        copied = Boolean(res);
       } else if (passiveOtp.previewCode && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(passiveOtp.previewCode).catch(() => {});
+        await navigator.clipboard.writeText(passiveOtp.previewCode);
+        copied = true;
+      }
+      if (!copied) {
+        showToast(zh ? "验证码复制失败" : "Failed to copy OTP");
+        return;
       }
       claimClipboardLease(otpLeaseId, 30_000);
       appState.copyPulseSeq += 1;
       appState.copyPulseTtlSecs = 30;
       showToast(zh ? "验证码已隐私复制（30s 自动清空）" : "OTP copied (30s lease)");
     } catch {
-      claimClipboardLease(otpLeaseId, 30_000);
-      showToast(zh ? "验证码已进入 30s 隐私租约" : "OTP lease active (30s)");
+      showToast(zh ? "验证码复制失败" : "Failed to copy OTP");
     }
   }
 

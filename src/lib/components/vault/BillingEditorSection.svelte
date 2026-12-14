@@ -4,7 +4,9 @@
      - 已设置订阅时以柔和色阶卡片展示显式周期 (/月 /年) 与下次续费倒计时，点击原地平滑展开编辑
 -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     getAccountSubscription,
     upsertSubscription,
@@ -30,9 +32,18 @@
   let cycle = $state<BillingCycle>("monthly");
   let currency = $state<CurrencyCode>("USD");
   let amountText = $state("20.00");
+  let amountError = $state<string | null>(null);
   let paymentMethodId = $state("card_1");
   let nextRenewalDate = $state("2026-12-30");
   let autoRenew = $state(true);
+
+  onMount(() =>
+    registerDirtyGuard(
+      "billing-editor",
+      zh ? "订阅账单配置" : "Subscription Billing",
+      () => editing,
+    ),
+  );
 
   const CARDS = [
     { id: "card_1", label: "Mercury Visa •••• 4821" },
@@ -43,6 +54,7 @@
   $effect(() => {
     void account.id;
     editing = false;
+    amountError = null;
     externalOpen = false;
   });
 
@@ -54,6 +66,7 @@
   });
 
   function openEditor() {
+    amountError = null;
     if (existing) {
       cycle = existing.cycle;
       currency = existing.currency;
@@ -74,8 +87,16 @@
 
   function handleSave() {
     const parsed = Number.parseFloat(amountText);
-    const amountMinor = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 100) : 0;
-    if (amountMinor <= 0) return;
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      amountError = zh ? "请输入大于 0 的有效金额" : "Enter a valid amount greater than 0";
+      return;
+    }
+    const amountMinor = Math.round(parsed * 100);
+    if (amountMinor <= 0) {
+      amountError = zh ? "请输入大于 0 的有效金额" : "Enter a valid amount greater than 0";
+      return;
+    }
+    amountError = null;
 
     upsertSubscription({
       id: existing?.id ?? `sub_${account.id}`,
@@ -142,7 +163,15 @@
 
         <label class="be-field">
           <span>{zh ? "金额" : "Amount"}</span>
-          <input type="text" class="f-mono" bind:value={amountText} />
+          <input
+            type="text"
+            class="f-mono"
+            bind:value={amountText}
+            oninput={() => { amountError = null; }}
+          />
+          {#if amountError}
+            <span class="be-err" role="alert">{amountError}</span>
+          {/if}
         </label>
 
         <label class="be-field">
@@ -321,6 +350,11 @@
     color: var(--muted);
   }
   .be-field.span-2 { grid-column: span 2; }
+  .be-err {
+    font-size: 11px;
+    color: var(--err);
+    line-height: 1.35;
+  }
   .be-field input, .be-field select {
     padding: 6px 8px;
     border-radius: 7px;

@@ -133,17 +133,10 @@
   });
 
   function handleAction(item: SecurityAuditItem) {
+    if (item.entity_id) {
+      appState.focusVaultId = item.entity_id;
+    }
     closeSecurityAudit();
-    if (item.rule_id === "card-expiry") {
-      appState.page = "vault";
-      return;
-    }
-    if (item.rule_id === "weak-password" || item.rule_id === "reused-password") {
-      openQuickAdd({
-        prefillProfileId: appState.activeProfileId === "all" ? undefined : appState.activeProfileId,
-      });
-      return;
-    }
     appState.page = "vault";
   }
 
