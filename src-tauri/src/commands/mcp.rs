@@ -158,6 +158,41 @@ impl McpVaultProvider for AppHandleMcpProvider {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner()).register_abort(manager, client_id, session_id)
     }
+
+    fn vault_query(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_query(args, now_ms)
+    }
+
+    fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_scan(args, now_ms)
+    }
+
+    fn vault_probe(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_probe(args, now_ms)
+    }
+
+    fn vault_stage(&self, args: &Value) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_stage(args)
+    }
+
+    fn vault_compile(&self, args: &Value) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_compile(args)
+    }
+
+    fn control_provider(
+        &self,
+        profile: crate::ipc::McpClientProfile,
+        args: &Value,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).control_provider(profile, args, now_ms)
+    }
 }
 
 fn validate_mcp_sensitive_preconditions(

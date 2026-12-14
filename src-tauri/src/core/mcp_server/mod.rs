@@ -5,6 +5,7 @@
 //! - 显式客户端白名单使用 256-bit 随机握手令牌 + 常量时间比较，DTO 永不回显明文令牌，仅暴露 SHA-256 指纹前缀；
 //! - `stop_global_mcp_server()` 由 `VaultRuntime::lock()` 在释放 `self.state.lock()` 之后调用，瞬间停服、清空全部挂起授权与活跃 60s 盲句柄。
 
+pub mod asset_tools;
 pub mod blind_exec;
 pub mod http_proxy;
 pub mod protocol;
@@ -12,6 +13,8 @@ pub mod register_session;
 pub mod resources;
 pub mod transport;
 
+#[cfg(test)]
+mod asset_tools_tests;
 #[cfg(test)]
 mod delivery_tests;
 

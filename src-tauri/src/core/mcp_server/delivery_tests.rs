@@ -677,9 +677,9 @@ fn multi_client_lease_isolation_three_profiles_resources_prompts_and_self_healin
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         now_ms,
     );
-    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 4);
-    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 10);
-    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 17);
 
     // DevBlindExec blocked from session.register -> structured self-healing error payload
     let dev_reg_err = handle_mcp_jsonrpc_line(

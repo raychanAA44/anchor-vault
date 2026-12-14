@@ -421,17 +421,29 @@
     <div class="mhp-err f-mono" role="alert">{panelError}</div>
   {/if}
 
-  <!-- 11 工具白名单与邮件数据零权限隔离 -->
+  <!-- 正交工具能力域与邮件数据零权限隔离 -->
   <details class="mhp-details">
     <summary class="mhp-summary f-mono">
       {zh
-        ? `外向能力契约（${MCP_OUTWARD_TOOL_WHITELIST.length} 项白名单 · 邮件数据零权限隔离）`
-        : `Outward Tool Scope (${MCP_OUTWARD_TOOL_WHITELIST.length} tools · Mail data isolated)`}
+        ? `外向能力契约（13 正交原语 + ${MCP_OUTWARD_TOOL_WHITELIST.length} 项兼容白名单 · 邮件数据零权限隔离）`
+        : `Outward Tool Scope (13 orthogonal primitives + ${MCP_OUTWARD_TOOL_WHITELIST.length} legacy · Mail isolated)`}
     </summary>
     <div class="mhp-badges f-mono">
-      {#each MCP_OUTWARD_TOOL_WHITELIST as toolName}
-        <span class="mhp-badge">{toolName}</span>
-      {/each}
+      <span class="mhp-badge" title="vault.query · vault.scan · vault.probe · vault.compile">
+        {zh ? "感知查询" : "Query & Scan"}
+      </span>
+      <span class="mhp-badge" title="vault.stage · vault.propose_change">
+        {zh ? "幂等变更" : "Idempotent Stage"}
+      </span>
+      <span class="mhp-badge" title="exec.cli · exec.http · auth.ephemeral · vault.request_blind_handle">
+        {zh ? "受控执行" : "Controlled Exec"}
+      </span>
+      <span class="mhp-badge" title="session.register">
+        {zh ? "注册补档" : "Register & Backfill"}
+      </span>
+      <span class="mhp-badge" title="control.provider · control.lease · control.capabilities">
+        {zh ? "控制治理" : "Control & Governance"}
+      </span>
       <span class="mhp-badge wall" data-wall="mail_messages" title="mail_messages">
         {zh ? "邮件数据：零权限隔离" : "Mail data: Zero-permission wall"}
       </span>

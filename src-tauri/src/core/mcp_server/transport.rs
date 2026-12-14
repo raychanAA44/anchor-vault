@@ -163,6 +163,35 @@ impl McpVaultProvider for SharedMcpVaultProvider {
     ) -> Result<Value, IpcError> {
         self.0.register_abort(manager, client_id, session_id)
     }
+
+    fn vault_query(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        self.0.vault_query(args, now_ms)
+    }
+
+    fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        self.0.vault_scan(args, now_ms)
+    }
+
+    fn vault_probe(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        self.0.vault_probe(args, now_ms)
+    }
+
+    fn vault_stage(&self, args: &Value) -> Result<Value, IpcError> {
+        self.0.vault_stage(args)
+    }
+
+    fn vault_compile(&self, args: &Value) -> Result<Value, IpcError> {
+        self.0.vault_compile(args)
+    }
+
+    fn control_provider(
+        &self,
+        profile: crate::ipc::McpClientProfile,
+        args: &Value,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.0.control_provider(profile, args, now_ms)
+    }
 }
 
 struct TransportState {
@@ -848,10 +877,16 @@ mod tests {
                     "vault.check_risk_propagation",
                     "vault.propose_change",
                     "vault.request_blind_handle",
+                    "vault.query",
+                    "vault.compile",
+                    "vault.scan",
+                    "vault.probe",
+                    "vault.stage",
                     "exec.cli",
                     "exec.http",
                     "auth.ephemeral",
                     "control.lease",
+                    "control.provider",
                     "control.capabilities",
                 ]
             );

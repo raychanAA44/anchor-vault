@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 
 use crate::core::entities::{EntityType, SecretKind};
 use crate::core::mcp_server::{
-    blind_exec, compute_credential_sha256_12, http_proxy, profile_slug, register_session,
-    resources, McpHostManager,
+    asset_tools, blind_exec, compute_credential_sha256_12, http_proxy, profile_slug,
+    register_session, resources, McpHostManager,
 };
 use crate::core::risk;
 use crate::core::staging;
@@ -148,6 +148,35 @@ pub trait McpVaultProvider {
         _session_id: &str,
     ) -> Result<Value, IpcError> {
         Err(IpcError::not_found("当前 Provider 未实现 session.register abort"))
+    }
+
+    fn vault_query(&self, _args: &Value, _now_ms: i64) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.query"))
+    }
+
+    fn vault_scan(&self, _args: &Value, _now_ms: i64) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.scan"))
+    }
+
+    fn vault_probe(&self, _args: &Value, _now_ms: i64) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.probe"))
+    }
+
+    fn vault_stage(&self, _args: &Value) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.stage"))
+    }
+
+    fn vault_compile(&self, _args: &Value) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.compile"))
+    }
+
+    fn control_provider(
+        &self,
+        _profile: McpClientProfile,
+        _args: &Value,
+        _now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 control.provider"))
     }
 }
 
@@ -513,6 +542,62 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
                 .abort(&session.db, &session.cold, client_id, session_id)
         })
     }
+
+    fn vault_query(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let otps = self.active_mail_otps();
+        self.runtime
+            .with_session(|session| asset_tools::vault_query(&session.db, args, &otps, now_ms))
+    }
+
+    fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("project_secrets");
+        if mode.eq_ignore_ascii_case("project_secrets") {
+            self.assert_not_full_masking()?;
+        }
+        let otps = self.active_mail_otps();
+        self.runtime
+            .with_session(|session| asset_tools::vault_scan(&session.db, args, &otps, now_ms))
+    }
+
+    fn vault_probe(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("network_health");
+        if matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "network_health" | "credential_health"
+        ) {
+            self.assert_not_full_masking()?;
+        }
+        let otps = self.active_mail_otps();
+        self.runtime
+            .with_session(|session| asset_tools::vault_probe(session, args, &otps, now_ms))
+    }
+
+    fn vault_stage(&self, args: &Value) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            asset_tools::vault_stage(&session.db, &session.cold, args, StagingSource::Mcp)
+        })
+    }
+
+    fn vault_compile(&self, args: &Value) -> Result<Value, IpcError> {
+        self.runtime
+            .with_session(|session| asset_tools::vault_compile(&session.db, args))
+    }
+
+    fn control_provider(
+        &self,
+        profile: McpClientProfile,
+        args: &Value,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.runtime
+            .with_session(|session| asset_tools::control_provider(&session.db, profile, args, now_ms))
+    }
 }
 
 /// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
@@ -707,6 +792,9 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
             "vault.list_entities_summary"
                 | "vault.get_entity_metadata"
                 | "vault.check_risk_propagation"
+                | "vault.query"
+                | "vault.compile"
+                | "control.provider"
                 | "control.capabilities"
         ),
         McpClientProfile::DevBlindExec => matches!(
@@ -716,10 +804,16 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.propose_change"
                 | "vault.request_blind_handle"
+                | "vault.query"
+                | "vault.compile"
+                | "vault.scan"
+                | "vault.probe"
+                | "vault.stage"
                 | "exec.cli"
                 | "exec.http"
                 | "auth.ephemeral"
                 | "control.lease"
+                | "control.provider"
                 | "control.capabilities"
         ),
         McpClientProfile::AdminCurator => matches!(
@@ -729,11 +823,17 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.propose_change"
                 | "vault.request_blind_handle"
+                | "vault.query"
+                | "vault.compile"
+                | "vault.scan"
+                | "vault.probe"
+                | "vault.stage"
                 | "exec.cli"
                 | "exec.http"
                 | "session.register"
                 | "auth.ephemeral"
                 | "control.lease"
+                | "control.provider"
                 | "control.capabilities"
         ),
     }
@@ -829,6 +929,121 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "env_var_name": { "type": "string" },
                     "allowed_program": { "type": "string" },
                     "action_summary": { "type": "string" }
+                }
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "vault.query",
+        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact，零密料）",
+        "annotations": {
+            "title": "Unified Vault Query",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact"] },
+                "entity_id": { "type": "string" },
+                "query": { "type": "string" },
+                "entity_type": { "type": "string" },
+                "tag": { "type": "string" },
+                "status": { "type": "string" },
+                "depth": { "type": "integer", "minimum": 1, "maximum": 2 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+            }
+        }
+    }));
+
+    tools.push(json!({
+        "name": "vault.compile",
+        "description": "编译零明文多语言接入代码片段、.anchorvault.json 指针模板与应急轮换清单",
+        "annotations": {
+            "title": "Compile Zero-Plaintext Snippets",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist"] },
+                "entity_id": { "type": "string" },
+                "entity_ids": { "type": "array", "items": { "type": "string" } },
+                "project_name": { "type": "string" }
+            }
+        }
+    }));
+
+    if matches!(
+        profile,
+        McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
+    ) {
+        tools.push(json!({
+            "name": "vault.scan",
+            "description": "白名单项目密钥扫描与 .anchorvault.json 差异检查，或 Airlock 脱敏文本解析（严禁浏览器/系统目录）",
+            "annotations": {
+                "title": "Scan Project Secrets or Parse Text",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["project_secrets", "parse_text"] },
+                    "path": { "type": "string" },
+                    "root_ids": { "type": "array", "items": { "type": "string" } },
+                    "text": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.probe",
+            "description": "网络健康探测、AI Provider 连通性测试或域锁定只读凭据探活（零新增网络出口）",
+            "annotations": {
+                "title": "Probe Network, AI Provider, or Credential Health",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["network_health", "ai_provider", "credential_health"] },
+                    "url": { "type": "string" },
+                    "provider_id": { "type": "string" },
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "method": { "type": "string", "enum": ["GET", "HEAD"] },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 15000 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.stage",
+            "description": "幂等暂存变更提案（支持 idempotency_key 防重放，强制标定 mcp/ide 来源，严禁直写主表）",
+            "annotations": {
+                "title": "Idempotent Stage Proposal",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal"],
+                "properties": {
+                    "idempotency_key": { "type": "string" },
+                    "source": { "type": "string", "enum": ["mcp", "ide"] },
+                    "proposal": { "type": "object" }
                 }
             }
         }));
@@ -953,6 +1168,26 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
             }
         }));
     }
+
+    tools.push(json!({
+        "name": "control.provider",
+        "description": "查询 AI Provider 状态、今日 Token 预算余量与最近 ai_traces；仅 admin_curator 可切换默认 Provider",
+        "annotations": {
+            "title": "Inspect or Switch AI Provider",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "status", "set_default"] },
+                "provider_id": { "type": "string" },
+                "trace_limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            }
+        }
+    }));
 
     tools.push(json!({
         "name": "control.capabilities",
@@ -1687,6 +1922,14 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                         ))),
                     }
                 }
+                "vault.query" => provider.vault_query(&tool_args, now_ms),
+                "vault.scan" => provider.vault_scan(&tool_args, now_ms),
+                "vault.probe" => provider.vault_probe(&tool_args, now_ms),
+                "vault.stage" => provider.vault_stage(&tool_args),
+                "vault.compile" => provider.vault_compile(&tool_args),
+                "control.provider" => {
+                    provider.control_provider(effective_profile, &tool_args, now_ms)
+                }
                 "control.capabilities" => {
                     let catalog = mcp_tools_catalog(effective_profile);
                     let tool_names: Vec<String> = catalog["tools"]
@@ -2128,7 +2371,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
         // 帧 3：mail_messages 零权限硬拦截
         assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
         // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
@@ -2383,7 +2626,7 @@ mod tests {
             now_ms,
         );
         let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 10);
+        assert_eq!(dev_tools.len(), 16);
 
         let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
             ("vault.list_entities_summary", true, false, true, false),
@@ -2451,6 +2694,9 @@ mod tests {
                 "vault.list_entities_summary",
                 "vault.get_entity_metadata",
                 "vault.check_risk_propagation",
+                "vault.query",
+                "vault.compile",
+                "control.provider",
                 "control.capabilities",
             ]
         );
