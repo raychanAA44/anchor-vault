@@ -6,8 +6,14 @@
 //! - `stop_global_mcp_server()` 由 `VaultRuntime::lock()` 在释放 `self.state.lock()` 之后调用，瞬间停服、清空全部挂起授权与活跃 60s 盲句柄。
 
 pub mod blind_exec;
+pub mod http_proxy;
 pub mod protocol;
+pub mod register_session;
+pub mod resources;
 pub mod transport;
+
+#[cfg(test)]
+mod delivery_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +25,17 @@ use zeroize::Zeroizing;
 use crate::core::entities::SecretKind;
 use crate::ipc::{
     IpcError, IpcErrorCode, McpAuditEntryDto, McpClientProfile, McpClientWhitelistItemDto,
-    McpHostStatusDto, McpPendingAuthDto, ResolveMcpAuthResponse,
+    McpHostStatusDto, McpLeaseDto, McpPendingAuthDto, ResolveMcpAuthResponse,
+    RevokeMcpLeasesResponse,
 };
 
 const MAX_AUDIT_ENTRIES: usize = 64;
 const MAX_PENDING_AUTH_QUEUE: usize = 32;
 const DEFAULT_PENDING_AUTH_TTL_MS: i64 = 60_000;
+const MAX_ACTIVE_LEASES: usize = 64;
+const MIN_LEASE_TTL_SECS: u64 = 30;
+const MAX_LEASE_TTL_SECS: u64 = 3600;
+const DEFAULT_LEASE_TTL_SECS: u64 = 300;
 
 struct WhitelistedClient {
     client_id: String,
@@ -43,12 +54,37 @@ struct TrackedClientHandle {
 
 pub type AuthRequestedHook = Arc<dyn Fn(&McpPendingAuthDto) + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct ScopedLease {
+    pub lease_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub delivery_level: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+impl ScopedLease {
+    pub fn to_dto(&self) -> McpLeaseDto {
+        McpLeaseDto {
+            lease_id: self.lease_id.clone(),
+            client_id: self.client_id.clone(),
+            scope: self.scope.clone(),
+            delivery_level: self.delivery_level.clone(),
+            created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
 pub struct McpHostManager {
     enabled: AtomicBool,
     whitelist: Mutex<HashMap<String, WhitelistedClient>>,
     pending_auth: Mutex<HashMap<String, McpPendingAuthDto>>,
     blind_handles: blind_exec::BlindHandleStore,
     client_active_handles: Mutex<HashMap<String, Vec<TrackedClientHandle>>>,
+    leases: Mutex<HashMap<String, ScopedLease>>,
+    register_sessions: register_session::RegisterSessionStore,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
     auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
 }
@@ -61,9 +97,15 @@ impl McpHostManager {
             pending_auth: Mutex::new(HashMap::new()),
             blind_handles: blind_exec::BlindHandleStore::new(),
             client_active_handles: Mutex::new(HashMap::new()),
+            leases: Mutex::new(HashMap::new()),
+            register_sessions: register_session::RegisterSessionStore::new(),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             auth_requested_hook: Mutex::new(None),
         }
+    }
+
+    pub fn register_sessions(&self) -> &register_session::RegisterSessionStore {
+        &self.register_sessions
     }
 
     pub fn set_auth_requested_hook(&self, hook: Option<AuthRequestedHook>) {
@@ -89,6 +131,7 @@ impl McpHostManager {
 
     pub fn stop(&self, now_ms: i64) {
         self.enabled.store(false, Ordering::SeqCst);
+        let killed_children = blind_exec::kill_all_active_children();
         {
             let mut pending = self
                 .pending_auth
@@ -103,13 +146,25 @@ impl McpHostManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             tracked.clear();
         }
+        let revoked_leases = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let c = leases.len() as u32;
+            leases.clear();
+            c
+        };
+        let revoked_sessions = self.register_sessions.clear_all();
         self.blind_handles.clear_all();
         self.record_audit(
             now_ms,
             "system",
             "host_stopped",
             "ok",
-            "MCP 宿主已停止并清空全部挂起授权与活跃盲句柄",
+            &format!(
+                "MCP 宿主已停止并清空挂起授权、盲句柄、租约({revoked_leases})、注册会话({revoked_sessions})，强杀子进程({killed_children})"
+            ),
         );
     }
 
@@ -248,13 +303,24 @@ impl McpHostManager {
             }
         }
 
+        let revoked_leases = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before = leases.len();
+            leases.retain(|_, l| l.client_id != id);
+            before.saturating_sub(leases.len())
+        };
+        let revoked_sessions = self.register_sessions.revoke_for_client(id);
+
         self.record_audit(
             now_ms,
             id,
             "whitelist_remove",
             "ok",
             &format!(
-                "已移除信任 MCP 客户端并同步吊销 pending_auth={revoked_pending}, blind_handles={revoked_handles}"
+                "已移除信任 MCP 客户端并同步吊销 pending_auth={revoked_pending}, blind_handles={revoked_handles}, leases={revoked_leases}, register_sessions={revoked_sessions}"
             ),
         );
         Ok(())
@@ -537,6 +603,175 @@ impl McpHostManager {
         self.record_audit(now_ms, client_id, "exec_blind_handle", outcome, &detail);
     }
 
+    /// Wave R4-9 · 为单个客户端签发严格隔离的 Scoped Lease（禁止跨客户端共享/越权使用）。
+    pub fn issue_lease(
+        &self,
+        client_id: &str,
+        scope: &str,
+        delivery_level: &str,
+        ttl_secs: Option<u64>,
+        now_ms: i64,
+    ) -> Result<McpLeaseDto, IpcError> {
+        let cid = client_id.trim();
+        let clean_scope = scope.trim();
+        let clean_level = delivery_level.trim();
+        if cid.is_empty() || clean_scope.is_empty() || clean_scope.len() > 128 {
+            return Err(IpcError::invalid_argument("lease scope 长度须为 1..=128"));
+        }
+        if !matches!(clean_level, "L1" | "L2" | "L3" | "dev_env") {
+            return Err(IpcError::invalid_argument(
+                "delivery_level 仅允许 L1 / L2 / L3 / dev_env",
+            ));
+        }
+        let ttl = ttl_secs
+            .unwrap_or(DEFAULT_LEASE_TTL_SECS)
+            .clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
+        let lease_id = generate_prefixed_token("avl_")?;
+        let lease = ScopedLease {
+            lease_id: lease_id.as_str().to_string(),
+            client_id: cid.to_string(),
+            scope: clean_scope.to_string(),
+            delivery_level: clean_level.to_string(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add((ttl as i64) * 1000),
+        };
+        let dto = lease.to_dto();
+        {
+            let mut guard = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|_, l| l.expires_at_ms >= now_ms);
+            if guard.len() >= MAX_ACTIVE_LEASES {
+                return Err(IpcError::conflict("活跃租约数量已达上限"));
+            }
+            guard.insert(lease.lease_id.clone(), lease);
+        }
+        self.record_audit(
+            now_ms,
+            cid,
+            "control.lease.issue",
+            "ok",
+            &format!("签发租约 scope={clean_scope}, level={clean_level}, ttl={ttl}s"),
+        );
+        Ok(dto)
+    }
+
+    /// 校验租约归属（严格多客户端隔离：Client B 绝不可使用 Client A 的租约）。
+    pub fn verify_lease(
+        &self,
+        lease_id: &str,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<McpLeaseDto, IpcError> {
+        let lid = lease_id.trim();
+        let cid = client_id.trim();
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, l| l.expires_at_ms >= now_ms);
+        let Some(lease) = guard.get(lid) else {
+            return Err(IpcError::not_found("租约不存在或已过期"));
+        };
+        if lease.client_id != cid {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "租约归属不匹配，禁止跨客户端复用租约".to_string(),
+                detail: Some("MCP_LEASE_CLIENT_MISMATCH".to_string()),
+            });
+        }
+        Ok(lease.to_dto())
+    }
+
+    pub fn list_leases_for_client(&self, client_id: &str, now_ms: i64) -> Vec<McpLeaseDto> {
+        let cid = client_id.trim();
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, l| l.expires_at_ms >= now_ms);
+        let mut items: Vec<McpLeaseDto> = guard
+            .values()
+            .filter(|l| l.client_id == cid)
+            .map(ScopedLease::to_dto)
+            .collect();
+        items.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms));
+        items
+    }
+
+    pub fn revoke_lease_for_client(
+        &self,
+        lease_id: &str,
+        client_id: &str,
+        now_ms: i64,
+    ) -> Result<(), IpcError> {
+        let lid = lease_id.trim();
+        let cid = client_id.trim();
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(existing) = guard.get(lid) else {
+            return Err(IpcError::not_found("租约不存在或已过期"));
+        };
+        if existing.client_id != cid {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "无权吊销其他客户端的租约".to_string(),
+                detail: Some("MCP_LEASE_CLIENT_MISMATCH".to_string()),
+            });
+        }
+        guard.remove(lid);
+        drop(guard);
+        self.record_audit(now_ms, cid, "control.lease.revoke", "ok", "已吊销客户端租约");
+        Ok(())
+    }
+
+    /// 桌面端一键「吊销全部租约与会话」并强杀活跃受控子进程。
+    pub fn revoke_all_leases_and_sessions(&self, now_ms: i64) -> RevokeMcpLeasesResponse {
+        let killed_children_count = blind_exec::kill_all_active_children();
+        let revoked_leases_count = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let c = leases.len() as u32;
+            leases.clear();
+            c
+        };
+        let revoked_register_sessions_count = self.register_sessions.clear_all();
+        {
+            let mut pending = self
+                .pending_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.clear();
+        }
+        {
+            let mut tracked = self
+                .client_active_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracked.clear();
+        }
+        self.blind_handles.clear_all();
+        self.record_audit(
+            now_ms,
+            "desktop",
+            "revoke_all_leases",
+            "ok",
+            &format!(
+                "已吊销全部租约({revoked_leases_count})、注册会话({revoked_register_sessions_count})与盲句柄，强杀子进程({killed_children_count})"
+            ),
+        );
+        RevokeMcpLeasesResponse {
+            revoked_leases_count,
+            revoked_register_sessions_count,
+            killed_children_count,
+        }
+    }
+
     pub fn status(&self, vault_locked: bool, now_ms: i64) -> McpHostStatusDto {
         let whitelisted_clients_count = self
             .whitelist
@@ -545,6 +780,15 @@ impl McpHostManager {
             .unwrap_or(0);
         let pending_auth_count = self.list_pending_auth(now_ms).len() as u32;
         let active_blind_handles_count = self.blind_handles.active_count(now_ms);
+        let active_leases_count = self
+            .leases
+            .lock()
+            .map(|mut g| {
+                g.retain(|_, l| l.expires_at_ms >= now_ms);
+                g.len() as u32
+            })
+            .unwrap_or(0);
+        let active_register_sessions_count = self.register_sessions.active_count(now_ms);
         let recent_audit = self
             .audit_log
             .lock()
@@ -557,6 +801,8 @@ impl McpHostManager {
             whitelisted_clients_count,
             pending_auth_count,
             active_blind_handles_count,
+            active_leases_count,
+            active_register_sessions_count,
             recent_audit,
         }
     }
@@ -575,10 +821,11 @@ fn generate_prefixed_token(prefix: &str) -> Result<Zeroizing<String>, IpcError> 
     Ok(Zeroizing::new(out))
 }
 
-fn profile_slug(profile: McpClientProfile) -> &'static str {
+pub fn profile_slug(profile: McpClientProfile) -> &'static str {
     match profile {
         McpClientProfile::ReadonlyAudit => "readonly_audit",
         McpClientProfile::DevBlindExec => "dev_blind_exec",
+        McpClientProfile::AdminCurator => "admin_curator",
     }
 }
 

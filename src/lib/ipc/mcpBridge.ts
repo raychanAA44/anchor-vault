@@ -19,7 +19,7 @@ export interface McpAuditEntryDto {
   detail: string;
 }
 
-export type McpClientProfile = "readonly_audit" | "dev_blind_exec";
+export type McpClientProfile = "readonly_audit" | "dev_blind_exec" | "admin_curator";
 
 export interface McpClientWhitelistItemDto {
   client_id: string;
@@ -58,7 +58,15 @@ export interface McpHostStatusDto {
   whitelisted_clients_count: number;
   pending_auth_count: number;
   active_blind_handles_count: number;
+  active_leases_count?: number;
+  active_register_sessions_count?: number;
   recent_audit: McpAuditEntryDto[];
+}
+
+export interface RevokeMcpLeasesResponse {
+  revoked_leases_count: number;
+  revoked_register_sessions_count: number;
+  killed_children_count: number;
 }
 
 export interface SetMcpEnabledRequest {
@@ -124,6 +132,12 @@ export const MCP_OUTWARD_TOOL_WHITELIST: readonly string[] = [
   "vault.check_risk_propagation",
   "vault.propose_change",
   "vault.request_blind_handle",
+  "exec.cli",
+  "exec.http",
+  "auth.ephemeral",
+  "control.lease",
+  "session.register",
+  "control.capabilities",
 ];
 
 function previewDefaultStatus(enabled = false): McpHostStatusDto {
@@ -134,6 +148,8 @@ function previewDefaultStatus(enabled = false): McpHostStatusDto {
     whitelisted_clients_count: 0,
     pending_auth_count: 0,
     active_blind_handles_count: 0,
+    active_leases_count: 0,
+    active_register_sessions_count: 0,
     recent_audit: [],
   };
 }
@@ -157,6 +173,25 @@ export async function setMcpEnabled(
     return { ...previewStatusState };
   }
   return await invoke<McpHostStatusDto>("vault_mcp_set_enabled", { request });
+}
+
+export async function revokeAllMcpLeases(): Promise<RevokeMcpLeasesResponse> {
+  if (!hasTauriRuntime()) {
+    previewStatusState = {
+      ...previewStatusState,
+      active_blind_handles_count: 0,
+      active_leases_count: 0,
+      active_register_sessions_count: 0,
+      pending_auth_count: 0,
+    };
+    notifyMcpStatusChanged(previewStatusState);
+    return {
+      revoked_leases_count: 0,
+      revoked_register_sessions_count: 0,
+      killed_children_count: 0,
+    };
+  }
+  return await invoke<RevokeMcpLeasesResponse>("vault_mcp_revoke_all_leases");
 }
 
 export async function manageMcpWhitelist(

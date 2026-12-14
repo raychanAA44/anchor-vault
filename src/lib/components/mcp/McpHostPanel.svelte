@@ -11,6 +11,7 @@
     manageMcpWhitelist,
     MCP_OUTWARD_TOOL_WHITELIST,
     resolveMcpAuth,
+    revokeAllMcpLeases,
     setMcpEnabled,
     subscribeMcpEvents,
     type McpClientProfile,
@@ -20,7 +21,7 @@
   } from "../../ipc/mcpBridge";
 
   const zh = $derived(appState.lang === "zh");
-  const fullMaskBlocked = $derived(appState.mask);
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
 
   let hostStatus = $state<McpHostStatusDto | null>(null);
   let clients = $state<McpClientWhitelistItemDto[]>([]);
@@ -34,6 +35,7 @@
   let issuedHandshakeToken = $state<string | null>(null);
   let busyToggle = $state(false);
   let busyWhitelist = $state(false);
+  let busyRevoke = $state(false);
   let busyResolveId = $state<string | null>(null);
   let panelError = $state<string | null>(null);
 
@@ -50,6 +52,8 @@
   $effect(() => {
     if (appState.locked) {
       wipeTransientSecrets();
+      newClientId = "";
+      newClientName = "";
       pendingAuths = [];
       clients = [];
       hostStatus = null;
@@ -82,8 +86,8 @@
     const nextEnabled = !(hostStatus?.enabled ?? false);
     if (nextEnabled && fullMaskBlocked) {
       panelError = zh
-        ? "当前处于全防窥遮蔽模式（PRIVACY_MASK_BLOCKED），已阻断开启外向 MCP 宿主"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "防窥模式已暂停开启外向 MCP 宿主"
+        : "Privacy mask pauses enabling outward MCP host";
       return;
     }
     busyToggle = true;
@@ -92,12 +96,12 @@
       hostStatus = await setMcpEnabled({ enabled: nextEnabled });
       showToast(
         nextEnabled
-          ? (zh ? "外向 MCP 宿主已开启（stdio）" : "Outward MCP host enabled (stdio)")
+          ? (zh ? "外向 MCP 宿主已开启" : "Outward MCP host enabled")
           : (zh ? "外向 MCP 宿主已关闭" : "Outward MCP host stopped"),
       );
     } catch (err) {
       panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断（PRIVACY_MASK_BLOCKED）" : "Blocked by full privacy mask (PRIVACY_MASK_BLOCKED)")
+        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
         : extractMcpErrorMessage(err, zh ? "切换外向 MCP 宿主失败" : "Failed to toggle MCP host");
     } finally {
       busyToggle = false;
@@ -108,8 +112,8 @@
     if (busyWhitelist || appState.locked) return;
     if (fullMaskBlocked) {
       panelError = zh
-        ? "全防窥遮蔽模式已阻断新增白名单（PRIVACY_MASK_BLOCKED）"
-        : "Whitelist mutation blocked (PRIVACY_MASK_BLOCKED)";
+        ? "防窥模式已暂停新增白名单"
+        : "Privacy mask pauses adding clients";
       return;
     }
     const cid = newClientId.trim();
@@ -138,7 +142,7 @@
       showToast(zh ? `已加入 MCP 白名单：${cname}` : `Added MCP client: ${cname}`);
     } catch (err) {
       panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断（PRIVACY_MASK_BLOCKED）" : "Blocked (PRIVACY_MASK_BLOCKED)")
+        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
         : extractMcpErrorMessage(err, zh ? "新增白名单失败" : "Failed to add client");
     } finally {
       busyWhitelist = false;
@@ -149,8 +153,8 @@
     if (busyWhitelist || appState.locked) return;
     if (fullMaskBlocked) {
       panelError = zh
-        ? "全防窥遮蔽模式已阻断移除白名单（PRIVACY_MASK_BLOCKED）"
-        : "Whitelist removal blocked (PRIVACY_MASK_BLOCKED)";
+        ? "防窥模式已暂停移除白名单"
+        : "Privacy mask pauses removing clients";
       return;
     }
     busyWhitelist = true;
@@ -170,7 +174,16 @@
     }
   }
 
-  const MCP_LOCAL_ENDPOINT = "\\\\.\\pipe\\anchor-vault-mcp";
+  function resolveLocalEndpoint(): string {
+    if (typeof navigator !== "undefined") {
+      const ua = `${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`;
+      if (/Win/i.test(ua)) return "\\\\.\\pipe\\anchor-vault-mcp";
+      return "~/.anchor-vault/mcp.sock";
+    }
+    return "\\\\.\\pipe\\anchor-vault-mcp";
+  }
+
+  const MCP_LOCAL_ENDPOINT = resolveLocalEndpoint();
   const MCP_CLIENT_CONFIG_SNIPPET = JSON.stringify(
     {
       mcpServers: {
@@ -202,8 +215,8 @@
     if (!issuedHandshakeToken || appState.locked) return;
     if (fullMaskBlocked) {
       panelError = zh
-        ? "全防窥遮蔽模式已阻断复制握手令牌（PRIVACY_MASK_BLOCKED）"
-        : "Clipboard copy blocked (PRIVACY_MASK_BLOCKED)";
+        ? "防窥模式已暂停复制握手令牌"
+        : "Privacy mask pauses copying handshake token";
       return;
     }
     try {
@@ -223,8 +236,8 @@
     if (busyResolveId || appState.locked) return;
     if (approve && fullMaskBlocked) {
       panelError = zh
-        ? "全防窥遮蔽模式已阻断批准盲句柄（PRIVACY_MASK_BLOCKED）"
-        : "Approval blocked (PRIVACY_MASK_BLOCKED)";
+        ? "防窥模式已暂停批准盲句柄"
+        : "Privacy mask pauses approving blind handle";
       return;
     }
     busyResolveId = requestId;
@@ -244,10 +257,32 @@
       );
     } catch (err) {
       panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断（PRIVACY_MASK_BLOCKED）" : "Blocked (PRIVACY_MASK_BLOCKED)")
+        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
         : extractMcpErrorMessage(err, zh ? "处理授权请求失败" : "Failed to resolve request");
     } finally {
       busyResolveId = null;
+    }
+  }
+
+  async function handleRevokeAllLeases(): Promise<void> {
+    if (busyRevoke || appState.locked) return;
+    busyRevoke = true;
+    panelError = null;
+    try {
+      const res = await revokeAllMcpLeases();
+      pendingAuths = [];
+      hostStatus = await getMcpStatus();
+      showToast(
+        zh
+          ? `已吊销租约 ${res.revoked_leases_count}、注册会话 ${res.revoked_register_sessions_count}，终止子进程 ${res.killed_children_count}`
+          : `Revoked ${res.revoked_leases_count} leases, ${res.revoked_register_sessions_count} sessions, killed ${res.killed_children_count} children`,
+      );
+    } catch (err) {
+      panelError = isPrivacyMaskBlockedError(err)
+        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
+        : extractMcpErrorMessage(err, zh ? "吊销全部租约失败" : "Failed to revoke all leases");
+    } finally {
+      busyRevoke = false;
     }
   }
 
@@ -311,9 +346,19 @@
 <div class="mcp-host-panel">
   <div class="mhp-head">
     <span class="mhp-title f-mono">
-      {zh ? "外向 MCP 宿主（stdio）" : "Outward MCP Host (stdio)"}
+      {zh ? "外向 MCP 宿主" : "Outward MCP Host"}
     </span>
     <div class="mhp-head-actions">
+      <button
+        type="button"
+        class="btn btn-xs"
+        disabled={busyRevoke || appState.locked}
+        title={zh ? "吊销全部活跃租约、注册会话并终止子进程" : "Revoke all active leases, register sessions, and child processes"}
+        aria-label={zh ? "吊销全部活跃租约、注册会话并终止子进程" : "Revoke all active leases, register sessions, and child processes"}
+        onclick={() => { void handleRevokeAllLeases(); }}
+      >
+        {zh ? "全部吊销" : "Revoke All"}
+      </button>
       <button
         type="button"
         class="btn btn-xs"
@@ -328,11 +373,7 @@
         disabled={busyToggle || (!hostStatus?.enabled && fullMaskBlocked)}
         onclick={() => { void toggleHost(); }}
       >
-        {#if hostStatus?.enabled}
-          {zh ? "已开启 · 点击关闭" : "Enabled · Stop"}
-        {:else}
-          {zh ? "默认关闭 · 点击开启" : "Off · Enable"}
-        {/if}
+        {hostStatus?.enabled ? (zh ? "停止宿主" : "Stop") : (zh ? "开启宿主" : "Enable")}
       </button>
     </div>
   </div>
@@ -350,6 +391,10 @@
     <span>{zh ? `待审 ${activePendingAuths.length}` : `pending ${activePendingAuths.length}`}</span>
     <span>·</span>
     <span>{zh ? `活跃句柄 ${hostStatus?.active_blind_handles_count ?? 0}` : `handles ${hostStatus?.active_blind_handles_count ?? 0}`}</span>
+    <span>·</span>
+    <span>{zh ? `租约 ${hostStatus?.active_leases_count ?? 0}` : `leases ${hostStatus?.active_leases_count ?? 0}`}</span>
+    <span>·</span>
+    <span>{zh ? `注册会话 ${hostStatus?.active_register_sessions_count ?? 0}` : `reg ${hostStatus?.active_register_sessions_count ?? 0}`}</span>
   </div>
 
   <div class="mhp-endpoint-bar f-mono">
@@ -365,10 +410,10 @@
   </div>
 
   {#if fullMaskBlocked}
-    <div class="mhp-mask-warn f-mono" role="alert">
-      PRIVACY_MASK_BLOCKED · {zh
-        ? "全防窥遮蔽态下已禁用宿主开启、白名单变更与盲句柄批准"
-        : "Full privacy mask blocks host enable, whitelist edits, and handle approval"}
+    <div class="mhp-mask-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED">
+      {zh
+        ? "防窥模式已暂停开启宿主、白名单变更与授权批准（仍允许停止或吊销）"
+        : "Privacy mask pauses host enable, whitelist edits, and approvals (stop/revoke still allowed)"}
     </div>
   {/if}
 
@@ -376,31 +421,33 @@
     <div class="mhp-err f-mono" role="alert">{panelError}</div>
   {/if}
 
-  <!-- 5 工具白名单与 mail_messages 零权限硬墙 -->
-  <div class="mhp-sec">
-    <div class="mhp-sec-title f-mono">
-      {zh ? "外向能力契约与硬墙" : "Outward Tool Contract & Hard Wall"}
-    </div>
+  <!-- 11 工具白名单与邮件数据零权限隔离 -->
+  <details class="mhp-details">
+    <summary class="mhp-summary f-mono">
+      {zh
+        ? `外向能力契约（${MCP_OUTWARD_TOOL_WHITELIST.length} 项白名单 · 邮件数据零权限隔离）`
+        : `Outward Tool Scope (${MCP_OUTWARD_TOOL_WHITELIST.length} tools · Mail data isolated)`}
+    </summary>
     <div class="mhp-badges f-mono">
       {#each MCP_OUTWARD_TOOL_WHITELIST as toolName}
         <span class="mhp-badge">{toolName}</span>
       {/each}
-      <span class="mhp-badge wall">
-        mail_messages: {zh ? "零权限硬墙" : "ZERO-PERMISSION WALL"}
+      <span class="mhp-badge wall" data-wall="mail_messages" title="mail_messages">
+        {zh ? "邮件数据：零权限隔离" : "Mail data: Zero-permission wall"}
       </span>
     </div>
-  </div>
+  </details>
 
-  <!-- 显式客户端白名单管理 -->
+  <!-- 信任客户端管理 -->
   <div class="mhp-sec">
     <div class="mhp-sec-title f-mono">
-      {zh ? "显式客户端白名单" : "Explicit Client Whitelist"}
+      {zh ? "信任客户端" : "Trusted Clients"}
     </div>
     <div class="mhp-add-row">
       <input
         class="mhp-input f-mono"
         type="text"
-        placeholder={zh ? "client_id (如 claude-desktop)" : "client_id (e.g. claude-desktop)"}
+        placeholder={zh ? "客户端 ID（如 claude-desktop）" : "Client ID (e.g. claude-desktop)"}
         bind:value={newClientId}
         disabled={busyWhitelist || fullMaskBlocked}
       />
@@ -419,6 +466,7 @@
       >
         <option value="readonly_audit">{zh ? "只读审计" : "Readonly Audit"}</option>
         <option value="dev_blind_exec">{zh ? "开发盲执行" : "Dev Blind Exec"}</option>
+        <option value="admin_curator">{zh ? "策展管理" : "Admin Curator"}</option>
       </select>
       <button
         type="button"
@@ -435,7 +483,7 @@
         <div class="mhp-token-head">
           <span>
             {zh
-              ? "一次性握手令牌（仅展示一次，锁屏或收起即清空）"
+              ? "一次性握手令牌（仅展示一次）"
               : "One-time handshake token (shown once)"}
           </span>
           <div class="mhp-token-acts">
@@ -467,18 +515,24 @@
     {:else}
       <div class="mhp-list">
         {#each clients as c (c.client_id)}
-          {@const isBlindExec = c.profile === "dev_blind_exec"}
+          {@const isElevated = c.profile === "dev_blind_exec" || c.profile === "admin_curator"}
           <div class="mhp-row">
             <div class="mhp-row-meta">
               <div class="mhp-row-name-line">
                 <span class="mhp-row-name">{c.client_name}</span>
-                <span class="mhp-profile-badge f-mono" class:elevated={isBlindExec}>
-                  {isBlindExec
-                    ? (zh ? "开发盲执行" : "Dev Blind Exec")
-                    : (zh ? "只读审计" : "Readonly Audit")}
+                <span class="mhp-profile-badge f-mono" class:elevated={isElevated}>
+                  {#if c.profile === "admin_curator"}
+                    {zh ? "策展管理" : "Admin Curator"}
+                  {:else if c.profile === "dev_blind_exec"}
+                    {zh ? "开发盲执行" : "Dev Blind Exec"}
+                  {:else}
+                    {zh ? "只读审计" : "Readonly Audit"}
+                  {/if}
                 </span>
               </div>
-              <span class="mhp-row-sub f-mono">{c.client_id} · {c.token_fingerprint.slice(0, 12)}</span>
+              <span class="mhp-row-sub f-mono">
+                {fullMaskBlocked ? "•••••• · ••••••" : `${c.client_id} · ${c.token_fingerprint.slice(0, 12)}`}
+              </span>
             </div>
             <button
               type="button"
@@ -497,7 +551,7 @@
   <!-- 待审 60s 盲句柄队列 -->
   <div class="mhp-sec">
     <div class="mhp-sec-title f-mono">
-      {zh ? "待审 60s 盲句柄授权" : "Pending 60s Blind-Handle Requests"}
+      {zh ? "待审授权（60s）" : "Pending Approvals (60s)"}
     </div>
     {#if activePendingAuths.length === 0}
       <div class="mhp-empty f-mono">
@@ -513,9 +567,9 @@
                 <span class="mhp-row-name">
                   {req.client_name} · {fullMaskBlocked ? "••••••" : req.target_entity_label}
                 </span>
-                <span class="mhp-row-sub f-mono">
+                <span class="mhp-row-sub f-mono" data-error-code={fullMaskBlocked ? "PRIVACY_MASK_BLOCKED" : undefined}>
                   {#if fullMaskBlocked}
-                    •••••• · •••••• · {secs}s · PRIVACY_MASK_BLOCKED
+                    •••••• · {secs}s · {zh ? "防窥已阻断" : "Mask blocked"}
                   {:else}
                     {req.action_summary} · {req.allowed_program} · {secs}s
                   {/if}
@@ -583,6 +637,7 @@
     border-radius: 7px;
     font-size: 11px;
     color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .mhp-dot {
     width: 7px;
@@ -624,6 +679,7 @@
     border: 1px solid var(--warn);
     background: var(--bg-1);
     color: var(--warn);
+    border-radius: 7px;
     font-size: 11px;
     line-height: 1.4;
   }
@@ -632,8 +688,28 @@
     border: 1px solid var(--err);
     background: var(--bg-1);
     color: var(--err);
+    border-radius: 7px;
     font-size: 11px;
     line-height: 1.4;
+  }
+  .mhp-details {
+    padding: 5px 8px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-0);
+    border-radius: 7px;
+  }
+  .mhp-summary {
+    cursor: pointer;
+    font-size: 11px;
+    color: var(--t-3);
+    letter-spacing: 0.04em;
+    user-select: none;
+  }
+  .mhp-summary:hover {
+    color: var(--t-1);
+  }
+  .mhp-details .mhp-badges {
+    margin-top: 6px;
   }
   .mhp-sec {
     display: flex;

@@ -97,6 +97,72 @@ impl McpVaultProvider for SharedMcpVaultProvider {
     fn on_auth_requested(&self, pending: &McpPendingAuthDto) {
         self.0.on_auth_requested(pending);
     }
+
+    fn vault_overview(&self) -> Result<Value, IpcError> {
+        self.0.vault_overview()
+    }
+
+    fn env_bindings_summary(&self) -> Result<Value, IpcError> {
+        self.0.env_bindings_summary()
+    }
+
+    fn resolve_secret_for_blind_exec(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        self.0.resolve_secret_for_blind_exec(entity_id, secret_kind)
+    }
+
+    fn resolve_secret_and_domains_for_http(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+    ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+        self.0
+            .resolve_secret_and_domains_for_http(entity_id, secret_kind)
+    }
+
+    fn derive_ephemeral_totp(&self, entity_id: &str, now_ms: i64) -> Result<Value, IpcError> {
+        self.0.derive_ephemeral_totp(entity_id, now_ms)
+    }
+
+    fn register_prepare(
+        &self,
+        manager: &McpHostManager,
+        input: crate::core::mcp_server::register_session::RegisterPrepareInput<'_>,
+    ) -> Result<Value, IpcError> {
+        self.0.register_prepare(manager, input)
+    }
+
+    fn register_wait_otp(
+        &self,
+        manager: &McpHostManager,
+        client_id: &str,
+        session_id: &str,
+        burn_on_miss: bool,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.0
+            .register_wait_otp(manager, client_id, session_id, burn_on_miss, now_ms)
+    }
+
+    fn register_backfill(
+        &self,
+        manager: &McpHostManager,
+        input: crate::core::mcp_server::register_session::RegisterBackfillInput<'_>,
+    ) -> Result<Value, IpcError> {
+        self.0.register_backfill(manager, input)
+    }
+
+    fn register_abort(
+        &self,
+        manager: &McpHostManager,
+        client_id: &str,
+        session_id: &str,
+    ) -> Result<Value, IpcError> {
+        self.0.register_abort(manager, client_id, session_id)
+    }
 }
 
 struct TransportState {
@@ -782,6 +848,11 @@ mod tests {
                     "vault.check_risk_propagation",
                     "vault.propose_change",
                     "vault.request_blind_handle",
+                    "exec.cli",
+                    "exec.http",
+                    "auth.ephemeral",
+                    "control.lease",
+                    "control.capabilities",
                 ]
             );
 

@@ -15,7 +15,8 @@ use crate::core::mcp_server::{
 use crate::ipc::{
     CreateStagingProposalRequest, ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError,
     ManageMcpWhitelistRequest, ManageMcpWhitelistResponse, McpHostStatusDto, McpPendingAuthDto,
-    McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse, SetMcpEnabledRequest,
+    McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse, RevokeMcpLeasesResponse,
+    SetMcpEnabledRequest,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
@@ -75,6 +76,87 @@ impl McpVaultProvider for AppHandleMcpProvider {
     fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner()).active_mail_otps()
+    }
+
+    fn vault_overview(&self) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_overview()
+    }
+
+    fn env_bindings_summary(&self) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).env_bindings_summary()
+    }
+
+    fn resolve_secret_for_blind_exec(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner())
+            .resolve_secret_for_blind_exec(entity_id, secret_kind)
+    }
+
+    fn resolve_secret_and_domains_for_http(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+    ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner())
+            .resolve_secret_and_domains_for_http(entity_id, secret_kind)
+    }
+
+    fn derive_ephemeral_totp(&self, entity_id: &str, now_ms: i64) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).derive_ephemeral_totp(entity_id, now_ms)
+    }
+
+    fn register_prepare(
+        &self,
+        manager: &crate::core::mcp_server::McpHostManager,
+        input: crate::core::mcp_server::register_session::RegisterPrepareInput<'_>,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).register_prepare(manager, input)
+    }
+
+    fn register_wait_otp(
+        &self,
+        manager: &crate::core::mcp_server::McpHostManager,
+        client_id: &str,
+        session_id: &str,
+        burn_on_miss: bool,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).register_wait_otp(
+            manager,
+            client_id,
+            session_id,
+            burn_on_miss,
+            now_ms,
+        )
+    }
+
+    fn register_backfill(
+        &self,
+        manager: &crate::core::mcp_server::McpHostManager,
+        input: crate::core::mcp_server::register_session::RegisterBackfillInput<'_>,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).register_backfill(manager, input)
+    }
+
+    fn register_abort(
+        &self,
+        manager: &crate::core::mcp_server::McpHostManager,
+        client_id: &str,
+        session_id: &str,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).register_abort(manager, client_id, session_id)
     }
 }
 
@@ -313,6 +395,22 @@ pub async fn vault_mcp_exec_blind_handle(
     let status = mgr.status(state.is_locked(), now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(exec_result)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mcp_revoke_all_leases(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+) -> Result<RevokeMcpLeasesResponse, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，无法操作 MCP 租约"));
+    }
+    let now_ms = crate::mail::parser::now_millis();
+    let mgr = global_mcp_host_manager();
+    let res = mgr.revoke_all_leases_and_sessions(now_ms);
+    let status = mgr.status(state.is_locked(), now_ms);
+    emit_mcp_status_changed(&app, &status);
+    Ok(res)
 }
 
 #[cfg(test)]

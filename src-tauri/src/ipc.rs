@@ -4057,13 +4057,14 @@ pub struct McpAuditEntryDto {
     pub detail: String,
 }
 
-/// Wave R4-7 · 外向 MCP 客户端最小权限 Profile（默认最小权限 `ReadonlyAudit`）。
+/// Wave R4-7 / R4-9 · 外向 MCP 客户端最小权限 Profile（默认最小权限 `ReadonlyAudit`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpClientProfile {
     #[default]
     ReadonlyAudit,
     DevBlindExec,
+    AdminCurator,
 }
 
 /// Wave R4-2 · 信任 MCP 客户端白名单项（仅暴露指纹，绝不回显明文握手令牌）。
@@ -4106,7 +4107,7 @@ pub struct McpAuthRequestedEvent {
     pub expires_at_ms: i64,
 }
 
-/// Wave R4-2 · 外向 MCP Server 宿主状态 DTO（亦作 `vault://mcp-status-changed` 事件载荷）。
+/// Wave R4-2 / R4-9 · 外向 MCP Server 宿主状态 DTO（亦作 `vault://mcp-status-changed` 事件载荷）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpHostStatusDto {
@@ -4117,7 +4118,32 @@ pub struct McpHostStatusDto {
     pub pending_auth_count: u32,
     pub active_blind_handles_count: u32,
     #[serde(default)]
+    pub active_leases_count: u32,
+    #[serde(default)]
+    pub active_register_sessions_count: u32,
+    #[serde(default)]
     pub recent_audit: Vec<McpAuditEntryDto>,
+}
+
+/// Wave R4-9 · 外向 MCP Per-Client 作用域短时租约 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpLeaseDto {
+    pub lease_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub delivery_level: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-9 · 一键吊销全部 MCP 租约、注册会话与活跃子进程响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeMcpLeasesResponse {
+    pub revoked_leases_count: u32,
+    pub revoked_register_sessions_count: u32,
+    pub killed_children_count: u32,
 }
 
 /// Wave R4-2 · 显式启停外向 MCP Server 宿主请求。

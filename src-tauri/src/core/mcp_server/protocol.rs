@@ -14,10 +14,14 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::core::entities::{EntityType, SecretKind};
-use crate::core::mcp_server::{blind_exec, McpHostManager};
+use crate::core::mcp_server::{
+    blind_exec, compute_credential_sha256_12, http_proxy, profile_slug, register_session,
+    resources, McpHostManager,
+};
 use crate::core::risk;
 use crate::core::staging;
 use crate::core::storage::sqlcipher::repo;
+use crate::core::totp;
 use crate::ipc::{
     CreateStagingProposalRequest, IpcError, IpcErrorCode, McpClientProfile, McpPendingAuthDto,
     StagingSource,
@@ -81,6 +85,70 @@ pub trait McpVaultProvider {
     fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError>;
     fn active_mail_otps(&self) -> Vec<Zeroizing<String>>;
     fn on_auth_requested(&self, _pending: &McpPendingAuthDto) {}
+
+    fn vault_overview(&self) -> Result<Value, IpcError> {
+        Ok(json!({ "entities_total": 0, "by_type": {}, "edges_total": 0, "pending_proposals": 0 }))
+    }
+
+    fn env_bindings_summary(&self) -> Result<Value, IpcError> {
+        Ok(json!({ "bindings": [], "count": 0 }))
+    }
+
+    fn resolve_secret_for_blind_exec(
+        &self,
+        _entity_id: &str,
+        _secret_kind: &SecretKind,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现盲句柄密料解析"))
+    }
+
+    fn resolve_secret_and_domains_for_http(
+        &self,
+        _entity_id: &str,
+        _secret_kind: &SecretKind,
+    ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现域锁定 HTTP 密料解析"))
+    }
+
+    fn derive_ephemeral_totp(&self, _entity_id: &str, _now_ms: i64) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 TOTP 动态码派生"))
+    }
+
+    fn register_prepare(
+        &self,
+        _manager: &McpHostManager,
+        _input: register_session::RegisterPrepareInput<'_>,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 session.register prepare"))
+    }
+
+    fn register_wait_otp(
+        &self,
+        _manager: &McpHostManager,
+        _client_id: &str,
+        _session_id: &str,
+        _burn_on_miss: bool,
+        _now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 session.register wait_otp"))
+    }
+
+    fn register_backfill(
+        &self,
+        _manager: &McpHostManager,
+        _input: register_session::RegisterBackfillInput<'_>,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 session.register backfill"))
+    }
+
+    fn register_abort(
+        &self,
+        _manager: &McpHostManager,
+        _client_id: &str,
+        _session_id: &str,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 session.register abort"))
+    }
 }
 
 pub struct VaultRuntimeMcpProvider<'a> {
@@ -213,6 +281,238 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
             .with_session(|session| Ok(airlock::collect_active_mail_otps(session, now_ms)))
             .unwrap_or_default()
     }
+
+    fn vault_overview(&self) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            let mut stmt = session
+                .db
+                .conn()
+                .prepare(
+                    "SELECT entity_type, COUNT(*) FROM entities \
+                     WHERE archived_at IS NULL GROUP BY entity_type;",
+                )
+                .map_err(|e| IpcError::storage(format!("查询金库概览失败: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| IpcError::storage(format!("读取金库概览行失败: {e}")))?;
+            let mut by_type = serde_json::Map::new();
+            let mut total: i64 = 0;
+            for (kind, count) in rows.flatten() {
+                total = total.saturating_add(count);
+                by_type.insert(kind, json!(count));
+            }
+            let edges_total: i64 = session
+                .db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM edges;", [], |r| r.get(0))
+                .unwrap_or(0);
+            let pending_proposals: i64 = session
+                .db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM staging_proposals WHERE status = 'pending';",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            Ok(json!({
+                "entities_total": total,
+                "by_type": Value::Object(by_type),
+                "edges_total": edges_total,
+                "pending_proposals": pending_proposals,
+            }))
+        })
+    }
+
+    fn env_bindings_summary(&self) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            let mut stmt = session
+                .db
+                .conn()
+                .prepare(
+                    "SELECT id, entity_type, display_name, attributes_json FROM entities \
+                     WHERE archived_at IS NULL AND entity_type != 'email' \
+                     ORDER BY updated_at DESC LIMIT 200;",
+                )
+                .map_err(|e| IpcError::storage(format!("查询环境绑定摘要失败: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| IpcError::storage(format!("读取环境绑定摘要行失败: {e}")))?;
+            let mut bindings = Vec::new();
+            for (id, entity_type, display_name, attr_raw) in rows.flatten() {
+                let attr_val: Value = serde_json::from_str(&attr_raw).unwrap_or(Value::Null);
+                let allowed_domains = http_proxy::extract_entity_allowed_domains(&attr_val);
+                let env_hint = display_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                    .collect::<String>()
+                    .trim_matches('_')
+                    .to_string();
+                let env_var_hint = if env_hint.is_empty() {
+                    "AV_SECRET".to_string()
+                } else {
+                    format!("AV_{env_hint}")
+                };
+                bindings.push(json!({
+                    "entity_id": id,
+                    "entity_type": entity_type,
+                    "display_name": display_name,
+                    "env_var_hint": env_var_hint,
+                    "allowed_domains": allowed_domains,
+                }));
+            }
+            Ok(json!({ "bindings": bindings, "count": bindings.len() }))
+        })
+    }
+
+    fn resolve_secret_for_blind_exec(
+        &self,
+        entity_id: &str,
+        secret_kind: &SecretKind,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        self.runtime.with_session(|session| {
+            blind_exec::resolve_entity_secret_for_blind_exec(
+                &session.db,
+                &session.cold,
+                entity_id,
+                secret_kind,
+            )
+        })
+    }
+
+    fn resolve_secret_and_domains_for_http(
+        &self,
+        entity_id: &str,
+        secret_kind: &SecretKind,
+    ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+        let trimmed = entity_id.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_argument("entity_id 不能为空"));
+        }
+        self.runtime.with_session(|session| {
+            let detail = repo::get_entity(&session.db, trimmed)?;
+            if detail.entity.entity_type == EntityType::Email {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "禁止对邮箱实体使用 exec.http 注入".to_string(),
+                    detail: Some("MCP_MAIL_ZERO_PERMISSION".to_string()),
+                });
+            }
+            let attr_val = serde_json::to_value(&detail.entity.attributes)
+                .map_err(|e| IpcError::storage(format!("序列化实体属性失败: {e}")))?;
+            let allowed_domains = http_proxy::extract_entity_allowed_domains(&attr_val);
+            let secret = blind_exec::resolve_entity_secret_for_blind_exec(
+                &session.db,
+                &session.cold,
+                trimmed,
+                secret_kind,
+            )?;
+            Ok((secret, allowed_domains))
+        })
+    }
+
+    fn derive_ephemeral_totp(&self, entity_id: &str, now_ms: i64) -> Result<Value, IpcError> {
+        let trimmed = entity_id.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_argument("entity_id 不能为空"));
+        }
+        self.runtime.with_session(|session| {
+            let detail = repo::get_entity(&session.db, trimmed)?;
+            if detail.entity.entity_type == EntityType::Email {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "禁止对邮箱实体派生瞬时凭证".to_string(),
+                    detail: Some("MCP_MAIL_ZERO_PERMISSION".to_string()),
+                });
+            }
+            let attr_val = serde_json::to_value(&detail.entity.attributes)
+                .map_err(|e| IpcError::storage(format!("序列化实体属性失败: {e}")))?;
+            let blob_id = attr_val
+                .get("totp_secret_ref")
+                .and_then(|r| r.get("cold_blob_id"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| IpcError::not_found("目标实体未绑定 TOTP 种子"))?;
+            let raw_bytes = session
+                .cold
+                .get(blob_id)
+                .map_err(|e| IpcError::storage(format!("读取 TOTP 种子冷库失败: {e}")))?;
+            let seed = Zeroizing::new(
+                String::from_utf8(raw_bytes)
+                    .map_err(|e| IpcError::storage(format!("TOTP 种子编码异常: {e}")))?,
+            );
+            let unix_secs = (now_ms / 1000).max(0) as u64;
+            let code = totp::derive_totp_sha1_6(seed.as_str(), unix_secs)?;
+            let remaining_secs = 30 - (unix_secs % 30);
+            Ok(json!({
+                "entity_id": trimmed,
+                "kind": "totp",
+                "delivery_level": "L3",
+                "code": code.as_str(),
+                "step_secs": 30,
+                "valid_for_secs": remaining_secs,
+            }))
+        })
+    }
+
+    fn register_prepare(
+        &self,
+        manager: &McpHostManager,
+        input: register_session::RegisterPrepareInput<'_>,
+    ) -> Result<Value, IpcError> {
+        self.runtime
+            .with_session(|session| manager.register_sessions().prepare(&session.db, &session.cold, input))
+    }
+
+    fn register_wait_otp(
+        &self,
+        manager: &McpHostManager,
+        client_id: &str,
+        session_id: &str,
+        burn_on_miss: bool,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            manager.register_sessions().wait_otp(
+                &session.db,
+                &session.cold,
+                client_id,
+                session_id,
+                burn_on_miss,
+                now_ms,
+            )
+        })
+    }
+
+    fn register_backfill(
+        &self,
+        manager: &McpHostManager,
+        input: register_session::RegisterBackfillInput<'_>,
+    ) -> Result<Value, IpcError> {
+        self.runtime
+            .with_session(|session| manager.register_sessions().backfill(&session.db, &session.cold, input))
+    }
+
+    fn register_abort(
+        &self,
+        manager: &McpHostManager,
+        client_id: &str,
+        session_id: &str,
+    ) -> Result<Value, IpcError> {
+        self.runtime.with_session(|session| {
+            manager
+                .register_sessions()
+                .abort(&session.db, &session.cold, client_id, session_id)
+        })
+    }
 }
 
 /// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
@@ -305,7 +605,35 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
+fn classify_self_healing_error(ipc_err: &IpcError) -> (String, bool, bool, Option<&'static str>) {
+    let code_str = ipc_err
+        .detail
+        .clone()
+        .unwrap_or_else(|| format!("{:?}", ipc_err.code));
+    match code_str.as_str() {
+        "MCP_HOST_DISABLED" => (code_str, true, true, Some("control.capabilities")),
+        "PRIVACY_MASK_BLOCKED" => (code_str, true, true, Some("control.capabilities")),
+        "MCP_CLIENT_NOT_WHITELISTED" => (code_str, false, true, None),
+        "MCP_PROFILE_FORBIDDEN" => (code_str, false, true, Some("control.capabilities")),
+        "MCP_LEASE_CLIENT_MISMATCH" => (code_str, false, false, Some("control.lease")),
+        "MCP_HTTP_DOMAIN_NOT_ALLOWED" => (code_str, false, false, Some("vault.get_entity_metadata")),
+        "MCP_HTTP_REDIRECT_FORBIDDEN" => (code_str, false, false, Some("vault.get_entity_metadata")),
+        "MCP_REGISTER_OTP_ALREADY_CONSUMED" => (code_str, false, false, Some("session.register")),
+        _ => match ipc_err.code {
+            IpcErrorCode::CryptoLocked => (code_str, true, true, Some("control.capabilities")),
+            IpcErrorCode::InvalidArgument | IpcErrorCode::ValidationFailed => {
+                (code_str, false, false, Some("control.capabilities"))
+            }
+            IpcErrorCode::NotFound => (code_str, false, false, Some("vault.list_entities_summary")),
+            IpcErrorCode::Conflict => (code_str, true, false, Some("control.lease")),
+            _ => (code_str, false, false, None),
+        },
+    }
+}
+
 fn jsonrpc_err(id: Value, code: i32, ipc_err: &IpcError) -> Value {
+    let (err_code, retryable, user_action_required, suggested_next_tool) =
+        classify_self_healing_error(ipc_err);
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -315,7 +643,31 @@ fn jsonrpc_err(id: Value, code: i32, ipc_err: &IpcError) -> Value {
             "data": {
                 "ipc_code": ipc_err.code,
                 "detail": ipc_err.detail,
+                "code": err_code,
+                "reason": ipc_err.message,
+                "retryable": retryable,
+                "user_action_required": user_action_required,
+                "suggested_next_tool": suggested_next_tool,
             }
+        }
+    })
+}
+
+/// Wave R4-9 · 构造桌面审批心跳 `notifications/progress` JSON-RPC 2.0 通知帧。
+pub fn build_approval_progress_notification(
+    request_id: &str,
+    progress: u64,
+    total: u64,
+    message: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": request_id,
+            "progress": progress,
+            "total": total,
+            "message": message,
         }
     })
 }
@@ -329,6 +681,25 @@ fn map_ipc_error_to_rpc_code(err: &IpcError) -> i32 {
     }
 }
 
+fn profile_rank(profile: McpClientProfile) -> u8 {
+    match profile {
+        McpClientProfile::ReadonlyAudit => 0,
+        McpClientProfile::DevBlindExec => 1,
+        McpClientProfile::AdminCurator => 2,
+    }
+}
+
+fn effective_client_profile(
+    session_profile: McpClientProfile,
+    active_profile: McpClientProfile,
+) -> McpClientProfile {
+    if profile_rank(session_profile) <= profile_rank(active_profile) {
+        session_profile
+    } else {
+        active_profile
+    }
+}
+
 fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bool {
     match profile {
         McpClientProfile::ReadonlyAudit => matches!(
@@ -336,6 +707,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
             "vault.list_entities_summary"
                 | "vault.get_entity_metadata"
                 | "vault.check_risk_propagation"
+                | "control.capabilities"
         ),
         McpClientProfile::DevBlindExec => matches!(
             tool_name,
@@ -344,6 +716,25 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.propose_change"
                 | "vault.request_blind_handle"
+                | "exec.cli"
+                | "exec.http"
+                | "auth.ephemeral"
+                | "control.lease"
+                | "control.capabilities"
+        ),
+        McpClientProfile::AdminCurator => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+                | "vault.propose_change"
+                | "vault.request_blind_handle"
+                | "exec.cli"
+                | "exec.http"
+                | "session.register"
+                | "auth.ephemeral"
+                | "control.lease"
+                | "control.capabilities"
         ),
     }
 }
@@ -399,7 +790,10 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }),
     ];
 
-    if profile == McpClientProfile::DevBlindExec {
+    if matches!(
+        profile,
+        McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
+    ) {
         tools.push(json!({
             "name": "vault.propose_change",
             "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
@@ -438,7 +832,143 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                 }
             }
         }));
+        tools.push(json!({
+            "name": "exec.cli",
+            "description": "消费已批准 60s 盲句柄执行受控子进程（4 编码反回显清洗 + 锁屏强杀）",
+            "annotations": {
+                "title": "Execute Blind CLI",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["handle_token", "program"],
+                "properties": {
+                    "handle_token": { "type": "string" },
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "exec.http",
+            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）",
+            "annotations": {
+                "title": "Domain-Locked HTTP Proxy",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id", "secret_kind", "url"],
+                "properties": {
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "header_name": { "type": "string" },
+                    "header_prefix": { "type": "string" },
+                    "body": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "auth.ephemeral",
+            "description": "签发受限瞬时凭证（L3 仅返回当前 30s 6 位 TOTP 绝不暴露种子；L2 返回内存 dev_env 租约）",
+            "annotations": {
+                "title": "Issue Ephemeral Auth",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["totp", "dev_env"] },
+                    "entity_id": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 3600 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "control.lease",
+            "description": "多客户端隔离租约管理（issue / verify / list / revoke）",
+            "annotations": {
+                "title": "Manage Client Scoped Lease",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["issue", "verify", "list", "revoke"] },
+                    "lease_id": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "delivery_level": { "type": "string", "enum": ["L1", "L2", "L3", "dev_env"] },
+                    "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 3600 }
+                }
+            }
+        }));
     }
+
+    if profile == McpClientProfile::AdminCurator {
+        tools.push(json!({
+            "name": "session.register",
+            "description": "四阶段自动化注册与补档事务机（prepare / wait_otp / backfill / abort）",
+            "annotations": {
+                "title": "Automated Registration Session",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["prepare", "wait_otp", "backfill", "abort"] },
+                    "session_id": { "type": "string" },
+                    "platform_name": { "type": "string" },
+                    "platform_domain": { "type": "string" },
+                    "email_entity_id": { "type": "string" },
+                    "burn_on_miss": { "type": "boolean" },
+                    "account_handle": { "type": "string" },
+                    "totp_secret": { "type": "string" },
+                    "recovery_codes": { "type": "string" },
+                    "api_key": { "type": "string" },
+                    "expires_at": { "type": "string" },
+                    "notes": { "type": "string" }
+                }
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "control.capabilities",
+        "description": "查询当前客户端有效 Profile、可用工具集、交付等级与宿主控制面状态",
+        "annotations": {
+            "title": "Inspect Client Capabilities",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    }));
 
     json!({ "tools": tools })
 }
@@ -523,7 +1053,9 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                                 "version": env!("CARGO_PKG_VERSION"),
                             },
                             "capabilities": {
-                                "tools": { "listChanged": false }
+                                "tools": { "listChanged": false },
+                                "resources": { "subscribe": false, "listChanged": false },
+                                "prompts": { "listChanged": false }
                             },
                             "authenticatedClient": {
                                 "client_id": client_id.trim(),
@@ -533,6 +1065,122 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                         }),
                     )
                 }
+                Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            }
+        }
+        "resources/list" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            if manager.client_profile(&client.client_id).is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            jsonrpc_ok(id, resources::list_resources())
+        }
+        "resources/read" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            if manager.client_profile(&client.client_id).is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            let uri = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let active_otps = provider.active_mail_otps();
+            match resources::read_resource(uri, provider, &active_otps) {
+                Ok(res) => jsonrpc_ok(id, res),
+                Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            }
+        }
+        "prompts/list" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            if manager.client_profile(&client.client_id).is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            jsonrpc_ok(id, resources::list_prompts())
+        }
+        "prompts/get" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            if manager.client_profile(&client.client_id).is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let prompt_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match resources::get_prompt(name, &prompt_args) {
+                Ok(res) => jsonrpc_ok(id, res),
                 Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
             }
         }
@@ -559,11 +1207,7 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                     },
                 );
             };
-            let effective_profile = if client.profile == McpClientProfile::ReadonlyAudit {
-                McpClientProfile::ReadonlyAudit
-            } else {
-                active_profile
-            };
+            let effective_profile = effective_client_profile(client.profile, active_profile);
             jsonrpc_ok(id, mcp_tools_catalog(effective_profile))
         }
         "tools/call" => {
@@ -589,11 +1233,7 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                     },
                 );
             };
-            let effective_profile = if client.profile == McpClientProfile::ReadonlyAudit {
-                McpClientProfile::ReadonlyAudit
-            } else {
-                active_profile
-            };
+            let effective_profile = effective_client_profile(client.profile, active_profile);
             let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
                 return jsonrpc_err(
                     id,
@@ -614,11 +1254,21 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                 return jsonrpc_err(id, -32001, &err);
             }
 
-            if matches!(
+            let is_known_tool = matches!(
                 tool_name,
-                "vault.propose_change" | "vault.request_blind_handle"
-            ) && !is_tool_allowed_for_profile(tool_name, effective_profile)
-            {
+                "vault.list_entities_summary"
+                    | "vault.get_entity_metadata"
+                    | "vault.check_risk_propagation"
+                    | "vault.propose_change"
+                    | "vault.request_blind_handle"
+                    | "exec.cli"
+                    | "exec.http"
+                    | "session.register"
+                    | "auth.ephemeral"
+                    | "control.lease"
+                    | "control.capabilities"
+            );
+            if is_known_tool && !is_tool_allowed_for_profile(tool_name, effective_profile) {
                 manager.record_audit(
                     now_ms,
                     &client.client_id,
@@ -632,7 +1282,8 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                     &IpcError {
                         code: IpcErrorCode::Forbidden,
                         message: format!(
-                            "当前客户端 Profile (readonly_audit) 禁止调用工具: {tool_name}"
+                            "当前客户端 Profile ({}) 禁止调用工具: {tool_name}",
+                            profile_slug(effective_profile)
                         ),
                         detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
                     },
@@ -724,8 +1375,344 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                                 "request_id": pending.request_id,
                                 "status": "pending_approval",
                                 "expires_at_ms": pending.expires_at_ms,
+                                "progress_notification": build_approval_progress_notification(
+                                    &pending.request_id,
+                                    0,
+                                    1,
+                                    "等待桌面端用户审批盲句柄请求"
+                                ),
                             }))
                         })
+                }
+                "exec.cli" => {
+                    let handle_token = tool_args
+                        .get("handle_token")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let program = tool_args
+                        .get("program")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let args: Vec<String> = tool_args
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let timeout_secs = tool_args
+                        .get("timeout_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(blind_exec::MAX_BLIND_EXEC_TIMEOUT_SECS);
+                    manager
+                        .consume_blind_handle(handle_token, &client.client_id, program, now_ms)
+                        .and_then(|record| {
+                            let secret = provider.resolve_secret_for_blind_exec(
+                                &record.entity_id,
+                                &record.secret_kind,
+                            )?;
+                            let cred_fp = compute_credential_sha256_12(secret.as_str());
+                            let exec_res = blind_exec::execute_blind_command(
+                                program,
+                                &args,
+                                &record.env_var_name,
+                                &secret,
+                                &active_otps,
+                                timeout_secs,
+                                now_ms,
+                            );
+                            match &exec_res {
+                                Ok(r) => manager.record_blind_handle_execution_audit(
+                                    now_ms,
+                                    &client.client_id,
+                                    "ok",
+                                    &cred_fp,
+                                    program,
+                                    Some(r.exit_code),
+                                ),
+                                Err(_) => manager.record_blind_handle_execution_audit(
+                                    now_ms,
+                                    &client.client_id,
+                                    "error",
+                                    &cred_fp,
+                                    program,
+                                    None,
+                                ),
+                            }
+                            let out = exec_res?;
+                            serde_json::to_value(out).map_err(|e| {
+                                IpcError::storage(format!("序列化 exec.cli 结果失败: {e}"))
+                            })
+                        })
+                }
+                "exec.http" => {
+                    let entity_id = tool_args
+                        .get("entity_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let method = tool_args
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET");
+                    let url = tool_args
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let header_name = tool_args
+                        .get("header_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Authorization");
+                    let header_prefix = tool_args
+                        .get("header_prefix")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Bearer ");
+                    let body = tool_args.get("body").and_then(|v| v.as_str());
+                    let secret_kind_val = tool_args
+                        .get("secret_kind")
+                        .cloned()
+                        .unwrap_or_else(|| json!("api_key"));
+                    serde_json::from_value::<SecretKind>(secret_kind_val)
+                        .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
+                        .and_then(|kind| {
+                            blind_exec::validate_blind_secret_kind(&kind)?;
+                            let (secret, allowed_domains) =
+                                provider.resolve_secret_and_domains_for_http(entity_id, &kind)?;
+                            let cred_fp = compute_credential_sha256_12(secret.as_str());
+                            let resp = http_proxy::execute_domain_locked_http(
+                                method,
+                                url,
+                                &allowed_domains,
+                                header_name,
+                                header_prefix,
+                                &secret,
+                                body,
+                                &active_otps,
+                            )?;
+                            let target_host = http_proxy::normalize_host_from_url_or_domain(url)
+                                .unwrap_or_else(|| "<unknown>".to_string());
+                            manager.record_audit(
+                                now_ms,
+                                &client.client_id,
+                                "exec.http",
+                                "ok",
+                                &format!(
+                                    "域锁定代理完成 (host={target_host}, cred_sha256={cred_fp})"
+                                ),
+                            );
+                            Ok(resp)
+                        })
+                }
+                "session.register" => {
+                    let action = tool_args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    match action {
+                        "prepare" => {
+                            let platform_name = tool_args
+                                .get("platform_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let platform_domain = tool_args
+                                .get("platform_domain")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let email_entity_id = tool_args
+                                .get("email_entity_id")
+                                .and_then(|v| v.as_str());
+                            let ttl_secs = tool_args.get("ttl_secs").and_then(|v| v.as_u64());
+                            provider.register_prepare(
+                                manager,
+                                register_session::RegisterPrepareInput {
+                                    client_id: &client.client_id,
+                                    platform_name,
+                                    platform_domain,
+                                    email_entity_id,
+                                    ttl_secs,
+                                    now_ms,
+                                },
+                            )
+                        }
+                        "wait_otp" => {
+                            let session_id = tool_args
+                                .get("session_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let burn_on_miss = tool_args
+                                .get("burn_on_miss")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            provider.register_wait_otp(
+                                manager,
+                                &client.client_id,
+                                session_id,
+                                burn_on_miss,
+                                now_ms,
+                            )
+                        }
+                        "backfill" => {
+                            let session_id = tool_args
+                                .get("session_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            provider.register_backfill(
+                                manager,
+                                register_session::RegisterBackfillInput {
+                                    client_id: &client.client_id,
+                                    session_id,
+                                    account_handle: tool_args
+                                        .get("account_handle")
+                                        .and_then(|v| v.as_str()),
+                                    totp_secret: tool_args
+                                        .get("totp_secret")
+                                        .and_then(|v| v.as_str()),
+                                    recovery_codes: tool_args
+                                        .get("recovery_codes")
+                                        .and_then(|v| v.as_str()),
+                                    api_key: tool_args.get("api_key").and_then(|v| v.as_str()),
+                                    expires_at: tool_args
+                                        .get("expires_at")
+                                        .and_then(|v| v.as_str()),
+                                    notes: tool_args.get("notes").and_then(|v| v.as_str()),
+                                },
+                            )
+                        }
+                        "abort" => {
+                            let session_id = tool_args
+                                .get("session_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            provider.register_abort(manager, &client.client_id, session_id)
+                        }
+                        other => Err(IpcError::invalid_argument(format!(
+                            "不支持的 session.register action: {other}"
+                        ))),
+                    }
+                }
+                "auth.ephemeral" => {
+                    let kind = tool_args
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("totp");
+                    match kind {
+                        "totp" => {
+                            let entity_id = tool_args
+                                .get("entity_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            provider.derive_ephemeral_totp(entity_id, now_ms)
+                        }
+                        "dev_env" => {
+                            let scope = tool_args
+                                .get("scope")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("dev_env:default");
+                            let ttl_secs = tool_args.get("ttl_secs").and_then(|v| v.as_u64());
+                            manager
+                                .issue_lease(
+                                    &client.client_id,
+                                    scope,
+                                    "dev_env",
+                                    ttl_secs,
+                                    now_ms,
+                                )
+                                .map(|lease| {
+                                    json!({
+                                        "kind": "dev_env",
+                                        "delivery_level": "L2",
+                                        "memory_only": true,
+                                        "lease": lease,
+                                    })
+                                })
+                        }
+                        other => Err(IpcError::invalid_argument(format!(
+                            "不支持的 auth.ephemeral kind: {other}"
+                        ))),
+                    }
+                }
+                "control.lease" => {
+                    let action = tool_args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("list");
+                    match action {
+                        "issue" => {
+                            let scope = tool_args
+                                .get("scope")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("default");
+                            let level = tool_args
+                                .get("delivery_level")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("L2");
+                            let ttl_secs = tool_args.get("ttl_secs").and_then(|v| v.as_u64());
+                            manager
+                                .issue_lease(&client.client_id, scope, level, ttl_secs, now_ms)
+                                .and_then(|lease| {
+                                    serde_json::to_value(lease).map_err(|e| {
+                                        IpcError::storage(format!("序列化 lease 失败: {e}"))
+                                    })
+                                })
+                        }
+                        "verify" => {
+                            let lease_id = tool_args
+                                .get("lease_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            manager
+                                .verify_lease(lease_id, &client.client_id, now_ms)
+                                .and_then(|lease| {
+                                    serde_json::to_value(lease).map_err(|e| {
+                                        IpcError::storage(format!("序列化 lease 失败: {e}"))
+                                    })
+                                })
+                        }
+                        "list" => {
+                            let leases = manager.list_leases_for_client(&client.client_id, now_ms);
+                            Ok(json!({ "leases": leases, "count": leases.len() }))
+                        }
+                        "revoke" => {
+                            let lease_id = tool_args
+                                .get("lease_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            manager
+                                .revoke_lease_for_client(lease_id, &client.client_id, now_ms)
+                                .map(|()| json!({ "lease_id": lease_id, "revoked": true }))
+                        }
+                        other => Err(IpcError::invalid_argument(format!(
+                            "不支持的 control.lease action: {other}"
+                        ))),
+                    }
+                }
+                "control.capabilities" => {
+                    let catalog = mcp_tools_catalog(effective_profile);
+                    let tool_names: Vec<String> = catalog["tools"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let active_leases = manager.list_leases_for_client(&client.client_id, now_ms);
+                    Ok(json!({
+                        "client_id": client.client_id,
+                        "client_name": client.client_name,
+                        "profile": effective_profile,
+                        "allowed_tools": tool_names,
+                        "resources": ["av://schema/entities", "av://vault/overview", "av://env/bindings"],
+                        "prompts": [
+                            "onboard-project-secrets",
+                            "register-and-backfill",
+                            "rotate-leaked-credential",
+                            "audit-vault-and-billing"
+                        ],
+                        "active_leases_count": active_leases.len(),
+                        "active_register_sessions_count": manager.register_sessions().active_count(now_ms),
+                    }))
                 }
                 _ => {
                     return jsonrpc_err(
@@ -1141,7 +2128,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 10);
         // 帧 3：mail_messages 零权限硬拦截
         assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
         // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
@@ -1396,7 +2383,7 @@ mod tests {
             now_ms,
         );
         let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 5);
+        assert_eq!(dev_tools.len(), 10);
 
         let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
             ("vault.list_entities_summary", true, false, true, false),
@@ -1425,7 +2412,7 @@ mod tests {
             );
         }
 
-        // 2) ReadonlyAudit 客户端 tools/list 仅返回前 3 个只读工具
+        // 2) ReadonlyAudit 客户端 tools/list 仅返回 4 个只读工具（含 control.capabilities）
         let mut ro_session = None;
         let ro_init = handle_mcp_jsonrpc_line(
             &mgr,
@@ -1464,6 +2451,7 @@ mod tests {
                 "vault.list_entities_summary",
                 "vault.get_entity_metadata",
                 "vault.check_risk_propagation",
+                "control.capabilities",
             ]
         );
 

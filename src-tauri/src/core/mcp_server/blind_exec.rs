@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zeroize::{Zeroize, Zeroizing};
@@ -403,7 +403,153 @@ fn read_bounded_stream<R: Read + Send + 'static>(
     })
 }
 
-/// 直拉受控子进程并瞬时注入单一环境变量，退出后对 stdout/stderr 强制执行 airlock 二次抹除。
+/// Wave R4-9 · 活跃受控子进程注册表（供锁屏 / 停服 / 吊销一键强杀）。
+static ACTIVE_BLIND_CHILDREN: OnceLock<Mutex<HashMap<u32, Arc<Mutex<Option<Child>>>>>> =
+    OnceLock::new();
+
+fn active_children_registry() -> &'static Mutex<HashMap<u32, Arc<Mutex<Option<Child>>>>> {
+    ACTIVE_BLIND_CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 强杀全部正在运行中的盲句柄受控子进程（锁屏 / 停服 / 一键吊销联动调用）。
+pub fn kill_all_active_children() -> u32 {
+    let entries: Vec<Arc<Mutex<Option<Child>>>> = {
+        let mut guard = active_children_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.drain().map(|(_, handle)| handle).collect()
+    };
+    let mut killed = 0u32;
+    for handle in entries {
+        let mut child_guard = handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ref mut child) = *child_guard {
+            let _ = child.kill();
+            let _ = child.wait();
+            killed = killed.saturating_add(1);
+        }
+        *child_guard = None;
+    }
+    killed
+}
+
+#[allow(dead_code)]
+pub fn active_children_count() -> u32 {
+    active_children_registry()
+        .lock()
+        .map(|g| g.len() as u32)
+        .unwrap_or(0)
+}
+
+fn base64_encode_bytes(input: &[u8], url_safe: bool, pad: bool) -> String {
+    const STD_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url_safe { URL_TABLE } else { STD_TABLE };
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(table[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(table[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(table[((triple >> 6) & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(table[(triple & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn url_encode_bytes(input: &[u8], uppercase: bool, encode_all_non_alnum: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input {
+        let keep = if encode_all_non_alnum {
+            b.is_ascii_alphanumeric()
+        } else {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+        };
+        if keep {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            if uppercase {
+                let _ = write!(&mut out, "%{b:02X}");
+            } else {
+                let _ = write!(&mut out, "%{b:02x}");
+            }
+        }
+    }
+    out
+}
+
+fn hex_encode_bytes(input: &[u8], uppercase: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input {
+        use std::fmt::Write as _;
+        if uppercase {
+            let _ = write!(&mut out, "{b:02X}");
+        } else {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+    }
+    out
+}
+
+/// Wave R4-9 · 4 编码反回显清洗（原文 / 标准+URL Base64 / 百分号 URL 编码 / 大小写 Hex -> `[REDACTED]`）。
+pub fn scrub_secret_four_encodings(input: &str, secrets: &[&str]) -> (String, u32) {
+    if input.is_empty() || secrets.is_empty() {
+        return (input.to_string(), 0);
+    }
+    let mut text = input.to_string();
+    let mut total_replaced = 0u32;
+
+    for raw in secrets {
+        let trimmed = raw.trim();
+        if trimmed.len() < 3 {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut variants = Vec::with_capacity(9);
+        variants.push(trimmed.to_string());
+        variants.push(base64_encode_bytes(bytes, false, true));
+        variants.push(base64_encode_bytes(bytes, false, false));
+        variants.push(base64_encode_bytes(bytes, true, true));
+        variants.push(base64_encode_bytes(bytes, true, false));
+        variants.push(url_encode_bytes(bytes, true, false));
+        variants.push(url_encode_bytes(bytes, false, false));
+        variants.push(url_encode_bytes(bytes, true, true));
+        variants.push(url_encode_bytes(bytes, false, true));
+        variants.push(hex_encode_bytes(bytes, false));
+        variants.push(hex_encode_bytes(bytes, true));
+
+        // 长串优先替换，避免短前缀残留导致局部未脱敏。
+        variants.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        variants.dedup();
+
+        for needle in variants {
+            if needle.len() < 3 {
+                continue;
+            }
+            if text.contains(&needle) {
+                let hits = text.matches(&needle).count() as u32;
+                text = text.replace(&needle, "[REDACTED]");
+                total_replaced = total_replaced.saturating_add(hits);
+            }
+        }
+    }
+
+    (text, total_replaced)
+}
+
+/// 直拉受控子进程并瞬时注入单一环境变量，退出后对 stdout/stderr 强制执行 4 编码反回显 + airlock 抹除。
 pub fn execute_blind_command(
     program: &str,
     args: &[String],
@@ -426,6 +572,7 @@ pub fn execute_blind_command(
         .spawn()
         .map_err(|e| IpcError::storage(format!("启动受控子进程失败: {e}")))?;
 
+    let pid = child.id();
     let stdout_handle = child
         .stdout
         .take()
@@ -435,27 +582,60 @@ pub fn execute_blind_command(
         .take()
         .map(|s| read_bounded_stream(s, MAX_BLIND_EXEC_OUTPUT_BYTES));
 
+    let child_arc = Arc::new(Mutex::new(Some(child)));
+    {
+        let mut reg = active_children_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.insert(pid, Arc::clone(&child_arc));
+    }
+
     let deadline = Instant::now() + Duration::from_secs(capped_timeout);
     let mut timed_out = false;
     let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break -1;
-                }
-                std::thread::sleep(Duration::from_millis(15));
+        let poll_res = {
+            let mut guard = child_arc
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(status.code().unwrap_or(-1))
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                            let _ = c.kill();
+                            let _ = c.wait();
+                            *guard = None;
+                            Some(-1)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        *guard = None;
+                        Some(-1)
+                    }
+                },
+                None => Some(-1), // 已被锁屏/停服强杀
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break -1;
-            }
+        };
+        if let Some(code) = poll_res {
+            break code;
         }
+        std::thread::sleep(Duration::from_millis(15));
     };
+
+    {
+        let mut reg = active_children_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.remove(&pid);
+    }
 
     let raw_stdout = stdout_handle
         .and_then(|h| h.join().ok())
@@ -469,12 +649,19 @@ pub fn execute_blind_command(
     let context_secrets = [secret.as_str()];
     let out_air = airlock::sanitize_outbound(&raw_stdout, active_mail_otps, &context_secrets);
     let err_air = airlock::sanitize_outbound(&raw_stderr, active_mail_otps, &context_secrets);
+    let (out_four, out_enc_cnt) =
+        scrub_secret_four_encodings(&out_air.sanitized_text, &context_secrets);
+    let (err_four, err_enc_cnt) =
+        scrub_secret_four_encodings(&err_air.sanitized_text, &context_secrets);
 
     Ok(ExecBlindHandleResponse {
         exit_code,
-        stdout: out_air.sanitized_text,
-        stderr: err_air.sanitized_text,
-        redacted_count: out_air.redacted_count.saturating_add(err_air.redacted_count),
+        stdout: out_four,
+        stderr: err_four,
+        redacted_count: out_enc_cnt
+            .saturating_add(err_enc_cnt)
+            .saturating_add(out_air.redacted_count)
+            .saturating_add(err_air.redacted_count),
         timed_out,
         executed_at_ms: now_ms,
     })
