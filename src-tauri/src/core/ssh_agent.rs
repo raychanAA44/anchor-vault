@@ -528,6 +528,7 @@ mod win_pipe {
             lp_overlapped: *mut std::ffi::c_void,
         ) -> i32;
         fn FlushFileBuffers(h_file: Handle) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut std::ffi::c_void) -> i32;
         fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -584,6 +585,12 @@ mod win_pipe {
         pub fn disconnect(&self) {
             unsafe {
                 let _ = DisconnectNamedPipe(self.0);
+            }
+        }
+
+        pub fn cancel_io(&self) {
+            unsafe {
+                let _ = CancelIoEx(self.0, ptr::null_mut());
             }
         }
 
@@ -671,11 +678,47 @@ mod win_pipe {
     }
 }
 
+const MAX_CONCURRENT_SSH_CLIENTS: u32 = 8;
+
 struct ActiveAgentHandle {
     endpoint: String,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     active_connections: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(windows)]
+    active_pipes: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<win_pipe::PipeHandle>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+struct ActivePipeGuard {
+    pipe: std::sync::Arc<win_pipe::PipeHandle>,
+    active_pipes: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<win_pipe::PipeHandle>>>>,
+    active_connections: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[cfg(windows)]
+impl Drop for ActivePipeGuard {
+    fn drop(&mut self) {
+        self.pipe.disconnect();
+        if let Ok(mut list) = self.active_pipes.lock() {
+            list.retain(|p| !std::sync::Arc::ptr_eq(p, &self.pipe));
+        }
+        self.active_connections
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(windows))]
+struct ActiveUnixConnGuard {
+    active_connections: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[cfg(not(windows))]
+impl Drop for ActiveUnixConnGuard {
+    fn drop(&mut self) {
+        self.active_connections
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 默认关闭的本地 OS SSH Agent 传输服务管理器（Windows Named Pipe / Unix `0o600` Socket，零 TCP/UDP）。
@@ -745,6 +788,10 @@ impl SshAgentHostManager {
 
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let active_connections = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        #[cfg(windows)]
+        let active_pipes: std::sync::Arc<
+            std::sync::Mutex<Vec<std::sync::Arc<win_pipe::PipeHandle>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 
         #[cfg(windows)]
         let thread = {
@@ -753,6 +800,7 @@ impl SshAgentHostManager {
             let ep = endpoint.clone();
             let run_flag = std::sync::Arc::clone(&running);
             let conn_cnt = std::sync::Arc::clone(&active_connections);
+            let pipes_reg = std::sync::Arc::clone(&active_pipes);
             std::thread::Builder::new()
                 .name("anchor-ssh-agent".to_string())
                 .spawn(move || {
@@ -772,12 +820,42 @@ impl SshAgentHostManager {
                             pipe.disconnect();
                             break;
                         }
-                        conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut reader = &pipe;
-                        let mut writer = &pipe;
-                        serve_agent_stream(&mut reader, &mut writer, provider.as_ref(), &run_flag);
-                        pipe.disconnect();
-                        conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        // 立即预创建下一个监听管道实例，消除客户端并发接入时的 ERROR_PIPE_BUSY 窗口。
+                        next_pipe = win_pipe::PipeHandle::create_server(&ep).ok();
+                        let prev = conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if prev >= MAX_CONCURRENT_SSH_CLIENTS {
+                            conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            pipe.disconnect();
+                            continue;
+                        }
+                        let pipe_arc = std::sync::Arc::new(pipe);
+                        if let Ok(mut list) = pipes_reg.lock() {
+                            list.push(std::sync::Arc::clone(&pipe_arc));
+                        }
+                        let worker_guard = ActivePipeGuard {
+                            pipe: std::sync::Arc::clone(&pipe_arc),
+                            active_pipes: std::sync::Arc::clone(&pipes_reg),
+                            active_connections: std::sync::Arc::clone(&conn_cnt),
+                        };
+                        let worker_provider = std::sync::Arc::clone(&provider);
+                        let worker_run_flag = std::sync::Arc::clone(&run_flag);
+                        if std::thread::Builder::new()
+                            .name("anchor-ssh-client".to_string())
+                            .spawn(move || {
+                                let _guard = worker_guard;
+                                let mut reader = pipe_arc.as_ref();
+                                let mut writer = pipe_arc.as_ref();
+                                serve_agent_stream(
+                                    &mut reader,
+                                    &mut writer,
+                                    worker_provider.as_ref(),
+                                    &worker_run_flag,
+                                );
+                            })
+                            .is_err()
+                        {
+                            // 若线程拉起失败，worker_guard 尚未被 move，Drop 会自动清理连接计数与注册表。
+                        }
                     }
                 })
                 .map_err(|e| IpcError::storage(format!("启动 SSH Agent 线程失败: {e}")))?
@@ -811,17 +889,31 @@ impl SshAgentHostManager {
                             break;
                         }
                         if let Ok(stream) = incoming {
-                            conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            if let Ok(mut writer) = stream.try_clone() {
-                                let mut reader = stream;
-                                serve_agent_stream(
-                                    &mut reader,
-                                    &mut writer,
-                                    provider.as_ref(),
-                                    &run_flag,
-                                );
+                            let prev = conn_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if prev >= MAX_CONCURRENT_SSH_CLIENTS {
+                                conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                drop(stream);
+                                continue;
                             }
-                            conn_cnt.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            let worker_guard = ActiveUnixConnGuard {
+                                active_connections: std::sync::Arc::clone(&conn_cnt),
+                            };
+                            let worker_provider = std::sync::Arc::clone(&provider);
+                            let worker_run_flag = std::sync::Arc::clone(&run_flag);
+                            let _ = std::thread::Builder::new()
+                                .name("anchor-ssh-client".to_string())
+                                .spawn(move || {
+                                    let _guard = worker_guard;
+                                    if let Ok(mut writer) = stream.try_clone() {
+                                        let mut reader = stream;
+                                        serve_agent_stream(
+                                            &mut reader,
+                                            &mut writer,
+                                            worker_provider.as_ref(),
+                                            &worker_run_flag,
+                                        );
+                                    }
+                                });
                         }
                     }
                     let _ = std::fs::remove_file(&sock_path);
@@ -833,6 +925,8 @@ impl SshAgentHostManager {
             endpoint,
             running,
             active_connections,
+            #[cfg(windows)]
+            active_pipes,
             thread: Some(thread),
         });
         Ok(())
@@ -850,6 +944,17 @@ impl SshAgentHostManager {
             active.running.store(false, std::sync::atomic::Ordering::SeqCst);
             #[cfg(windows)]
             {
+                // 立即取消全部活跃客户端管道上的阻塞 ReadFile 并断开连接，防止锁屏/退出时挂起。
+                let snapshot = active
+                    .active_pipes
+                    .lock()
+                    .ok()
+                    .map(|list| list.clone())
+                    .unwrap_or_default();
+                for pipe in snapshot {
+                    pipe.cancel_io();
+                    pipe.disconnect();
+                }
                 win_pipe::wake_server(&active.endpoint);
             }
             #[cfg(not(windows))]
@@ -857,14 +962,8 @@ impl SshAgentHostManager {
                 let _ = std::os::unix::net::UnixStream::connect(&active.endpoint);
                 let _ = std::fs::remove_file(&active.endpoint);
             }
-            if active
-                .active_connections
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
-                if let Some(join) = active.thread.take() {
-                    let _ = join.join();
-                }
+            if let Some(join) = active.thread.take() {
+                let _ = join.join();
             }
         }
     }
@@ -1162,5 +1261,107 @@ mod tests {
         // 显式停服后状态复位，禁止继续接入
         manager.stop();
         assert!(!manager.is_enabled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_named_pipe_supports_concurrent_clients_and_aborts_on_stop() {
+        use std::io::{Read, Write};
+
+        let (provider, _) = build_mock_ed25519(true);
+        let expected_blob = provider.key_blob.clone();
+        let provider = std::sync::Arc::new(provider);
+
+        let manager = SshAgentHostManager::new();
+        let endpoint = format!(
+            r"\\.\pipe\anchor-vault-ssh-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+
+        manager
+            .start_with_endpoint(endpoint.clone(), provider)
+            .expect("启动并发 SSH Agent 管道失败");
+
+        // 客户端 A 连接后保持空闲不断开（模拟长连终端）
+        let client_a = win_pipe::PipeHandle::open_client(&endpoint)
+            .expect("客户端 A 连接 Windows Named Pipe 失败");
+
+        // 在客户端 A 仍保持连接的同时，客户端 B 必须能并发接入并完成完整请求往返
+        let client_b = {
+            let mut last_err = None;
+            let mut connected = None;
+            for _ in 0..20 {
+                match win_pipe::PipeHandle::open_client(&endpoint) {
+                    Ok(h) => {
+                        connected = Some(h);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            connected.unwrap_or_else(|| {
+                panic!(
+                    "客户端 B 并发连接 Windows Named Pipe 失败: {:?}",
+                    last_err
+                )
+            })
+        };
+
+        let req = encode_frame(&[SSH_AGENTC_REQUEST_IDENTITIES]);
+        {
+            let mut w = &client_b;
+            w.write_all(&req).unwrap();
+            w.flush().unwrap();
+            let mut r = &client_b;
+            let mut len_buf = [0u8; 4];
+            r.read_exact(&mut len_buf).unwrap();
+            let body_len = u32::from_be_bytes(len_buf) as usize;
+            let mut full = vec![0u8; 4 + body_len];
+            full[..4].copy_from_slice(&len_buf);
+            r.read_exact(&mut full[4..]).unwrap();
+
+            let (msg_type, payload) = decode_frame(&full).expect("客户端 B 应收到合法响应");
+            assert_eq!(msg_type, SSH_AGENT_IDENTITIES_ANSWER);
+            let count = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            assert_eq!(count, 1);
+            assert!(payload
+                .windows(expected_blob.len())
+                .any(|w| w == expected_blob.as_slice()));
+        }
+
+        // 客户端 A 仍处于空闲连接状态时触发 stop()：必须立即唤醒并中止阻塞 ReadFile，不得挂起
+        let stop_started = std::time::Instant::now();
+        manager.stop();
+        assert!(
+            stop_started.elapsed() < std::time::Duration::from_secs(2),
+            "stop() 在存在活跃客户端时不得长时间阻塞"
+        );
+        assert!(!manager.is_enabled());
+
+        // 停服后客户端 A 发送新请求必须失败（管道已被服务端 CancelIoEx + DisconnectNamedPipe 断开）
+        let mut w_a = &client_a;
+        let write_or_read_failed = w_a.write_all(&req).is_err() || {
+            let mut r_a = &client_a;
+            let mut buf = [0u8; 4];
+            r_a.read_exact(&mut buf).is_err()
+        };
+        assert!(
+            write_or_read_failed,
+            "停服后旧客户端连接必须被断开且无法继续收发"
+        );
+
+        drop(client_b);
+        drop(client_a);
     }
 }

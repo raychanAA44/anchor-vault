@@ -35,15 +35,20 @@ use tauri::{Emitter, Manager};
 use crate::core::storage::envelope;
 use crate::runtime::VaultRuntime;
 
-/// 统一真锁入口：锁会话并向前端广播 `vault://locked`。
+/// 统一真锁入口：锁会话（同步停服 SSH Agent / MCP / NetProbe / InwardSearch 并清剪贴板）并向前端广播 `vault://locked` 与剪贴板租约清空事件。
 fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
     // 无条件推进 session_epoch 并广播：即使当前已是 Locked，也必须在系统休眠 /
     // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
     let result = runtime.lock();
-    crate::core::mcp_server::stop_global_mcp_server();
-    crate::core::net_probe::global_net_probe_manager().stop();
-    crate::core::inward_search::global_inward_search_manager().stop();
     let _ = app.emit("vault://locked", result);
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": false,
+            "cleared": true,
+            "ttl_secs": 0,
+        }),
+    );
 }
 
 /// 唤起并聚焦主窗口；若处于系统最小化或隐藏至托盘态则恢复显示，并通知前端同步锁屏形态。

@@ -627,9 +627,12 @@ impl VaultRuntime {
                 *secrets = None;
             }
         }
-        // 必须在释放 self.state 锁之后再停止 SSH Agent 与 MCP Server，防止工作线程与 lock() 发生 AB-BA 死锁。
+        // 必须在释放 self.state 锁之后再停止 SSH Agent、MCP Server、NetProbe 与 InwardSearch，
+        // 防止后台工作线程与 lock() 发生 AB-BA 死锁，并确保手动锁屏、自动锁屏、托盘退出 100% 等价停服。
         crate::core::ssh_agent::stop_global_ssh_agent();
         crate::core::mcp_server::stop_global_mcp_server();
+        crate::core::net_probe::global_net_probe_manager().stop();
+        crate::core::inward_search::global_inward_search_manager().stop();
         for bridge in to_reap {
             bridge.terminate_and_wait();
         }
@@ -7215,6 +7218,45 @@ mod p3a_tests {
         assert!(runtime
             .run_silent_background_cold_gc(epoch, mtime + DAY + 240_000)
             .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_lock_stops_all_global_daemons_and_advances_epoch() {
+        let vault = build_test_vault("lock_bus_consistency");
+        let TestVault { dir, runtime, .. } = vault;
+        let epoch_before = runtime.session_epoch();
+
+        // 开启受控联网探针与内向搜索总线，验证 runtime.lock() 一并停服（覆盖手动锁/自动锁/托盘退出三入口）
+        let probe_mgr = crate::core::net_probe::global_net_probe_manager();
+        let inward_mgr = crate::core::inward_search::global_inward_search_manager();
+        let _ = probe_mgr.set_enabled(true);
+        let _ = inward_mgr.set_enabled(true, None);
+        assert!(probe_mgr.status(false).enabled);
+        assert!(inward_mgr.status(false).enabled);
+
+        let res = runtime.lock();
+        assert!(res.locked);
+        assert!(res.zeroized);
+        assert!(runtime.is_locked());
+        assert!(runtime.session_epoch() > epoch_before);
+        assert!(
+            !probe_mgr.status(true).enabled,
+            "runtime.lock() 必须同步停止 NetProbe"
+        );
+        assert!(
+            !inward_mgr.status(true).enabled,
+            "runtime.lock() 必须同步停止 InwardSearch"
+        );
+        assert!(
+            !crate::core::ssh_agent::global_ssh_agent_manager().is_enabled(),
+            "runtime.lock() 必须同步停止 SSH Agent"
+        );
+        assert!(
+            !crate::core::mcp_server::global_mcp_host_manager().is_enabled(),
+            "runtime.lock() 必须同步停止 MCP Server"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
