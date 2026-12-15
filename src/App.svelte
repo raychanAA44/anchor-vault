@@ -133,6 +133,17 @@
   });
   let lastHeartbeat = 0;
 
+  const isRealEmptyVault = $derived(
+    hasTauriRuntime() &&
+      vaultStore.initialized &&
+      vaultStore.entities.length === 0 &&
+      vaultStore.essentials.length === 0,
+  );
+  const showEmptyStage = $derived(
+    appState.demoEmpty ||
+      (appState.page === "overview" && isRealEmptyVault && !appState.emptyStageSkipped),
+  );
+
   /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层，并缩回单窗口透明启动器。 */
   let mainStageEl = $state<HTMLElement | null>(null);
   let closeGuardEl = $state<HTMLElement | null>(null);
@@ -895,7 +906,7 @@
       </div>
     {/if}
     {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
-    {#if appState.demoEmpty}
+    {#if showEmptyStage}
       <EmptyState view={appState.page} />
     {:else if appState.page === "overview"}
       <ViewOverview />

@@ -29,6 +29,7 @@
     type StripCardItem,
     type StripContactItem,
   } from "./overview/ProfileAssetStrip.svelte";
+  import StarterChecklist from "./overview/StarterChecklist.svelte";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import VaultIcon from "./VaultIcon.svelte";
@@ -223,8 +224,8 @@
     if (fullMaskBlocked && field !== "login") {
       showToast(
         zh
-          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
-          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+          ? "全防窥态已阻断明文复制"
+          : "Blocked in full privacy mask",
       );
       return;
     }
@@ -257,8 +258,8 @@
     if (fullMaskBlocked) {
       showToast(
         zh
-          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
-          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+          ? "全防窥态已阻断明文复制"
+          : "Blocked in full privacy mask",
       );
       return;
     }
@@ -294,6 +295,18 @@
     accountCount={allScopedAccounts.length}
     {selectedFilterId}
     onSelectFilter={(fid) => { selectedFilterId = fid; }}
+  />
+
+  <StarterChecklist
+    onGuideCopy={() => {
+      activeTab = "recent";
+      selectedFilterId = null;
+      showToast(
+        zh
+          ? "点击下方任一凭据复制按钮，即可体验 30s 自动清空租约"
+          : "Click any copy button below to try the 30s auto-clear lease",
+      );
+    }}
   />
 
   <!-- L1 主区：最近常用 / 日用凭据 -->
@@ -415,7 +428,7 @@
                       label={zh ? "密码" : "Password"}
                       theme={appState.theme}
                       density="compact"
-                      privacyLocked={appState.maskingMode === "full"}
+                      privacyLocked={fullMaskBlocked}
                       onCopy={() => { copyAccountSecret(acc, "password"); return true; }}
                     />
                   </span>
@@ -426,7 +439,7 @@
                 <span class="ov-totp-inline" data-slot="totp-code" title={hasTotpCredential(acc) ? (zh ? "稳态 2FA 动态码" : "Steady 2FA code") : (zh ? "无独立 2FA（验证码登录）" : "No standalone 2FA")}>
                   {#if hasTotpCredential(acc)}
                     <CountdownNumber
-                      value={appState.maskingMode === "full" ? "••• •••" : deriveAccountTotp(acc, totpStep)}
+                      value={fullMaskBlocked ? "••• •••" : deriveAccountTotp(acc, totpStep)}
                       remainingSec={totpRemainSec}
                       periodSec={30}
                       theme={appState.theme}
@@ -444,7 +457,7 @@
                       label="2FA"
                       theme={appState.theme}
                       density="compact"
-                      privacyLocked={appState.maskingMode === "full"}
+                      privacyLocked={fullMaskBlocked}
                       onCopy={() => { copyAccountSecret(acc, "totp"); return true; }}
                     />
                   </span>

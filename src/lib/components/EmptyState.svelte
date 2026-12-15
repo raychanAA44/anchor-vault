@@ -1,6 +1,6 @@
 <!-- Anchor Vault v0.6 · 居中仪式感空状态与 3 步横向引导台（P2-01） -->
 <script lang="ts">
-  import { appState, type Page } from "../stores/appState.svelte";
+  import { appState, openQuickAdd, skipEmptyStage, type Page } from "../stores/appState.svelte";
   import { openImportWizard, requestVaultCreate } from "../stores/navigationStore.svelte";
 
   let { view }: { view: Page } = $props();
@@ -8,22 +8,33 @@
   const zh = $derived(appState.lang === "zh");
 
   function openVaultCreate(): void {
+    skipEmptyStage();
     requestVaultCreate();
   }
 
   function openMailHub(): void {
-    appState.demoEmpty = false;
+    skipEmptyStage();
     appState.page = "mail";
   }
 
   function openImport(): void {
-    appState.demoEmpty = false;
+    skipEmptyStage();
     openImportWizard();
   }
 
   function openRegister(): void {
-    appState.demoEmpty = false;
+    skipEmptyStage();
     appState.page = "register";
+  }
+
+  function handleQuickAdd(): void {
+    skipEmptyStage();
+    openQuickAdd();
+  }
+
+  function handleSkipToHome(): void {
+    skipEmptyStage();
+    appState.page = "overview";
   }
 </script>
 
@@ -55,6 +66,23 @@
         ? "所有身份、卡片与凭据仅在本机加密落盘。按以下三步，快速建立第一套隔离资产体系。"
         : "Every identity, card, and credential stays encrypted locally. Follow three steps to set up your first isolated profile."}
     </p>
+
+    <div class="es-quick-bar">
+      <button
+        type="button"
+        class="btn btn-xs btn-gold"
+        data-empty-quick-add="true"
+        title={zh ? "极速录入首条凭据" : "Quickly add your first credential"}
+        onclick={handleQuickAdd}
+      >{zh ? "速录凭据" : "Quick Add"}</button>
+      <button
+        type="button"
+        class="btn btn-xs"
+        data-empty-skip="true"
+        title={zh ? "跳过引导，直接进入工作台" : "Skip onboarding and enter workspace"}
+        onclick={handleSkipToHome}
+      >{zh ? "跳过浏览" : "Skip"}</button>
+    </div>
 
     <!-- 3 步横向引导卡，每步均可直接点击 -->
     <div class="es-steps" role="list">
@@ -137,6 +165,15 @@
     line-height: 1.65;
   }
 
+  .es-quick-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.62rem;
+    margin-top: 0.15rem;
+  }
+
   .es-steps {
     width: 100%;
     margin-top: 1.08rem;
@@ -154,7 +191,7 @@
     padding: 1.23rem 1.38rem;
     background: var(--bg-1);
     border: 1px solid var(--l-1);
-    border-radius: 3px;
+    border-radius: 10px;
     cursor: pointer;
     transition: border-color 180ms var(--ease-vault), transform 180ms var(--ease-vault), background-color 180ms var(--ease-vault);
   }

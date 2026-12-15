@@ -70,6 +70,10 @@ const appState = $state({
   sshWorkshopOpen: false,
   syncChannelDrawerOpen: false,
   onboardingHintDismissed: true,
+  emptyStageSkipped: false,
+  starterChecklistCollapsed: false,
+  starterChecklistDismissed: false,
+  starterAuditOpened: false,
 
   // ---- R6.6 生命周期安全偏好与切后台防窥幕布 ----
   closeAction: "tray" as CloseAction,
@@ -219,7 +223,17 @@ function closeQuickAdd() {
 }
 
 function openSecurityAudit() {
+  appState.starterAuditOpened = true;
   appState.securityAuditOpen = true;
+}
+
+function skipEmptyStage() {
+  appState.demoEmpty = false;
+  appState.emptyStageSkipped = true;
+}
+
+function dismissStarterChecklist() {
+  appState.starterChecklistDismissed = true;
 }
 
 function closeSecurityAudit() {
@@ -308,6 +322,8 @@ export {
   closeQuickAdd,
   openSecurityAudit,
   closeSecurityAudit,
+  skipEmptyStage,
+  dismissStarterChecklist,
   openSshWorkshop,
   closeSshWorkshop,
   openSyncChannelDrawer,
