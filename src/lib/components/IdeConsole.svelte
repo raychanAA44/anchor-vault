@@ -61,6 +61,7 @@
   import McpHostPanel from "./mcp/McpHostPanel.svelte";
   import NetSandboxPanel from "./mcp/NetSandboxPanel.svelte";
   import AiProviderPanel from "./mcp/AiProviderPanel.svelte";
+  import PolicyPanel from "./mcp/PolicyPanel.svelte";
   import { listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
@@ -1175,7 +1176,7 @@
   }
 
   let activeAiProvider = $state<AiProviderDto | null>(null);
-  let mcpLeftView = $state<"host" | "sandbox" | "ai">("host");
+  let mcpLeftView = $state<"host" | "sandbox" | "ai" | "policy">("host");
 
   $effect(() => {
     if (appState.locked) activeAiProvider = null;
@@ -1529,11 +1530,16 @@
             <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "ai"} aria-selected={mcpLeftView === "ai"} onclick={() => { mcpLeftView = "ai"; }}>
               {appState.lang === "zh" ? "AI 模型" : "AI Models"}
             </button>
+            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "policy"} aria-selected={mcpLeftView === "policy"} onclick={() => { mcpLeftView = "policy"; }}>
+              {appState.lang === "zh" ? "平台政策" : "Policies"}
+            </button>
           </div>
           {#if mcpLeftView === "host"}
             <McpHostPanel />
           {:else if mcpLeftView === "sandbox"}
             <NetSandboxPanel />
+          {:else if mcpLeftView === "policy"}
+            <PolicyPanel />
           {:else}
             <AiProviderPanel onDefaultChange={(p) => { activeAiProvider = p; }} />
           {/if}

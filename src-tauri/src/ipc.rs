@@ -4209,6 +4209,8 @@ pub struct ResolveMcpAuthRequest {
     pub approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_lease_minutes: Option<u32>,
 }
 
 /// Wave R4-2 · 批准后签发的 60s 一次性盲句柄回执（Debug 脱敏）。

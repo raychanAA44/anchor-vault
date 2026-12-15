@@ -7,15 +7,18 @@
     extractMcpErrorMessage,
     getMcpStatus,
     isPrivacyMaskBlockedError,
+    listMcpLeases,
     listMcpPendingAuth,
     manageMcpWhitelist,
     resolveMcpAuth,
     revokeAllMcpLeases,
+    revokeMcpLease,
     setMcpEnabled,
     subscribeMcpEvents,
     type McpClientProfile,
     type McpClientWhitelistItemDto,
     type McpHostStatusDto,
+    type McpLeaseDto,
     type McpPendingAuthDto,
   } from "../../ipc/mcpBridge";
 
@@ -25,8 +28,10 @@
   let hostStatus = $state<McpHostStatusDto | null>(null);
   let clients = $state<McpClientWhitelistItemDto[]>([]);
   let pendingAuths = $state<McpPendingAuthDto[]>([]);
+  let leases = $state<McpLeaseDto[]>([]);
   let nowMs = $state(Date.now());
   const activePendingAuths = $derived(pendingAuths.filter((r) => r.expires_at_ms > nowMs));
+  const activeLeases = $derived(leases.filter((l) => l.expires_at_ms > nowMs));
 
   let newClientId = $state("");
   let newClientName = $state("");
@@ -35,6 +40,7 @@
   let busyToggle = $state(false);
   let busyWhitelist = $state(false);
   let busyRevoke = $state(false);
+  let busyRevokeLeaseId = $state<string | null>(null);
   let busyResolveId = $state<string | null>(null);
   let panelError = $state<string | null>(null);
 
@@ -54,6 +60,7 @@
       newClientId = "";
       newClientName = "";
       pendingAuths = [];
+      leases = [];
       clients = [];
       hostStatus = null;
     }
@@ -63,20 +70,47 @@
     if (appState.locked) return;
     panelError = null;
     try {
-      const [status, wl, pending] = await Promise.all([
+      const [status, wl, pending, activeLeaseList] = await Promise.all([
         getMcpStatus(),
         manageMcpWhitelist({ action: "list" }),
         listMcpPendingAuth(),
+        listMcpLeases(),
       ]);
       hostStatus = status;
       clients = wl.clients;
       pendingAuths = pending;
+      leases = activeLeaseList;
       nowMs = Date.now();
     } catch (err) {
       panelError = extractMcpErrorMessage(
         err,
         zh ? "读取外向 MCP 宿主状态失败" : "Failed to load outward MCP host state",
       );
+    }
+  }
+
+  function formatLeaseCountdown(expiresAtMs: number): string {
+    const secs = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return mins > 0 ? `${mins}m ${rem}s` : `${rem}s`;
+  }
+
+  async function handleRevokeSingleLease(leaseId: string): Promise<void> {
+    if (busyRevokeLeaseId || appState.locked) return;
+    busyRevokeLeaseId = leaseId;
+    panelError = null;
+    try {
+      hostStatus = await revokeMcpLease(leaseId);
+      leases = leases.filter((l) => l.lease_id !== leaseId);
+      showToast(zh ? "已单条吊销活跃租约" : "Revoked active lease");
+    } catch (err) {
+      panelError = extractMcpErrorMessage(
+        err,
+        zh ? "吊销单条租约失败" : "Failed to revoke lease",
+      );
+    } finally {
+      busyRevokeLeaseId = null;
     }
   }
 
@@ -637,6 +671,44 @@
               </div>
             </div>
           {/if}
+        {/each}
+      </div>
+    {/if}
+  </div>
+
+  <!-- 活跃租约明细与单条吊销 -->
+  <div class="mhp-sec">
+    <div class="mhp-sec-title f-mono">
+      {zh ? `活跃租约（${activeLeases.length}）` : `Active Leases (${activeLeases.length})`}
+    </div>
+    {#if activeLeases.length === 0}
+      <div class="mhp-empty f-mono">
+        {zh ? "当前无活跃作用域租约" : "No active scoped leases"}
+      </div>
+    {:else}
+      <div class="mhp-list">
+        {#each activeLeases as lease (lease.lease_id)}
+          <div class="mhp-row">
+            <div class="mhp-row-meta">
+              <div class="mhp-row-name-line">
+                <span class="mhp-row-name f-mono">{lease.client_id}</span>
+                <span class="mhp-profile-badge f-mono">{lease.delivery_level}</span>
+              </div>
+              <span class="mhp-row-sub f-mono">
+                {fullMaskBlocked
+                  ? `•••••• · ${formatLeaseCountdown(lease.expires_at_ms)}`
+                  : `${lease.scope} · ${formatLeaseCountdown(lease.expires_at_ms)}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={busyRevokeLeaseId === lease.lease_id || appState.locked}
+              onclick={() => { void handleRevokeSingleLease(lease.lease_id); }}
+            >
+              {zh ? "吊销" : "Revoke"}
+            </button>
+          </div>
         {/each}
       </div>
     {/if}

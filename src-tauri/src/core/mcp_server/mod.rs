@@ -703,11 +703,24 @@ impl McpHostManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn resolve_pending_auth(
         &self,
         request_id: &str,
         approve: bool,
         ttl_secs: Option<u64>,
+        now_ms: i64,
+    ) -> Result<ResolveMcpAuthResponse, IpcError> {
+        self.resolve_pending_auth_with_lease(request_id, approve, ttl_secs, None, now_ms)
+    }
+
+    /// Wave R4-13 · 审批挂起请求，批准时若指定 `grant_lease_minutes`（如 15 分钟）则顺带签发同范围 `ScopedLease`。
+    pub fn resolve_pending_auth_with_lease(
+        &self,
+        request_id: &str,
+        approve: bool,
+        ttl_secs: Option<u64>,
+        grant_lease_minutes: Option<u32>,
         now_ms: i64,
     ) -> Result<ResolveMcpAuthResponse, IpcError> {
         let req_id = request_id.trim();
@@ -747,6 +760,9 @@ impl McpHostManager {
         }
 
         let ttl = ttl_secs.unwrap_or(blind_exec::MAX_BLIND_HANDLE_TTL_SECS);
+        let client_id_for_lease = item.client_id.clone();
+        let entity_id_for_lease = item.entity_id.clone();
+        let program_for_lease = item.allowed_program.clone();
         let receipt = self.blind_handles.issue(
             item.client_id.clone(),
             item.entity_id,
@@ -769,12 +785,29 @@ impl McpHostManager {
                 expires_at_ms: receipt.expires_at_ms,
             });
         }
+        if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
+            let lease_ttl_secs = (u64::from(mins).saturating_mul(60))
+                .clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
+            let scope = format!("blind_exec:{entity_id_for_lease}:{program_for_lease}");
+            let _ = self.issue_lease(
+                &client_id_for_lease,
+                &scope,
+                "L2",
+                Some(lease_ttl_secs),
+                now_ms,
+            );
+        }
+        let audit_detail = if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
+            format!("桌面端用户已批准并签发 60s 一次性盲句柄 + {mins}m 作用域租约")
+        } else {
+            "桌面端用户已批准并签发 60s 一次性盲句柄".to_string()
+        };
         self.record_audit(
             now_ms,
             &item.client_id,
             "resolve_auth",
             "approved",
-            "桌面端用户已批准并签发 60s 一次性盲句柄",
+            &audit_detail,
         );
         let resp = ResolveMcpAuthResponse {
             request_id: item.request_id,
@@ -978,6 +1011,45 @@ impl McpHostManager {
         guard.remove(lid);
         drop(guard);
         self.record_audit(now_ms, cid, "control.lease.revoke", "ok", "已吊销客户端租约");
+        Ok(())
+    }
+
+    /// Wave R4-13 · 列出全部未过期的活跃客户端租约（供桌面端 MCP 宿主面板展示明细与单条吊销）。
+    pub fn list_all_leases(&self, now_ms: i64) -> Vec<McpLeaseDto> {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, l| l.expires_at_ms >= now_ms);
+        let mut items: Vec<McpLeaseDto> = guard.values().map(ScopedLease::to_dto).collect();
+        items.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then(a.lease_id.cmp(&b.lease_id)));
+        items
+    }
+
+    /// Wave R4-13 · 桌面端按 `lease_id` 单条吊销活跃租约。
+    pub fn revoke_lease_by_id(&self, lease_id: &str, now_ms: i64) -> Result<(), IpcError> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Err(IpcError::invalid_argument("lease_id 不能为空"));
+        }
+        let removed = {
+            let mut guard = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|_, l| l.expires_at_ms >= now_ms);
+            guard.remove(lid)
+        };
+        let Some(lease) = removed else {
+            return Err(IpcError::not_found("租约不存在或已过期"));
+        };
+        self.record_audit(
+            now_ms,
+            &lease.client_id,
+            "control.lease.revoke",
+            "ok",
+            &format!("桌面端已单条吊销租约 scope={}", lease.scope),
+        );
         Ok(())
     }
 

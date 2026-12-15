@@ -73,7 +73,11 @@
     showToast(t("err_switched"));
   }
 
-  async function resolveAuth(req: McpAuthRequestedEvent, approve: boolean): Promise<void> {
+  async function resolveAuth(
+    req: McpAuthRequestedEvent,
+    approve: boolean,
+    grantLeaseMinutes?: number,
+  ): Promise<void> {
     if (busyRequestId || appState.locked) return;
     if (approve && appState.mask) {
       showToast(
@@ -89,10 +93,15 @@
         request_id: req.request_id,
         approve,
         ttl_secs: approve ? 60 : undefined,
+        grant_lease_minutes: approve ? grantLeaseMinutes : undefined,
       });
       showToast(
         approve
-          ? (zh ? "已批准 60s 一次性盲句柄" : "Approved 60s single-use blind handle")
+          ? grantLeaseMinutes
+            ? (zh
+                ? `已批准 60s 一次性盲句柄并授予 ${grantLeaseMinutes}m 租约`
+                : `Approved 60s blind handle + ${grantLeaseMinutes}m lease`)
+            : (zh ? "已批准本次 60s 一次性盲句柄" : "Approved 60s single-use blind handle")
           : (zh ? "已拒绝 MCP 授权请求" : "Rejected MCP authorization request"),
       );
     } catch (err) {
@@ -184,7 +193,15 @@
         disabled={busyRequestId === activeMcpAuth.request_id || appState.mask}
         onclick={() => { void resolveAuth(activeMcpAuth, true); }}
       >
-        {zh ? "批准（60s）" : "Approve (60s)"}
+        {zh ? "批准本次" : "Approve Once"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        disabled={busyRequestId === activeMcpAuth.request_id || appState.mask}
+        onclick={() => { void resolveAuth(activeMcpAuth, true, 15); }}
+      >
+        {zh ? "批准并授 15m 租约" : "Approve + 15m Lease"}
       </button>
       <button
         type="button"

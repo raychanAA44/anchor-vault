@@ -64,6 +64,15 @@ export interface McpHostStatusDto {
   recent_audit: McpAuditEntryDto[];
 }
 
+export interface McpLeaseDto {
+  lease_id: string;
+  client_id: string;
+  scope: string;
+  delivery_level: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+}
+
 export interface RevokeMcpLeasesResponse {
   revoked_leases_count: number;
   revoked_register_sessions_count: number;
@@ -92,6 +101,7 @@ export interface ResolveMcpAuthRequest {
   request_id: string;
   approve: boolean;
   ttl_secs?: number;
+  grant_lease_minutes?: number;
 }
 
 export interface BlindHandleReceiptDto {
@@ -174,6 +184,22 @@ export async function setMcpEnabled(
     return { ...previewStatusState };
   }
   return await invoke<McpHostStatusDto>("vault_mcp_set_enabled", { request });
+}
+
+export async function listMcpLeases(): Promise<McpLeaseDto[]> {
+  if (!hasTauriRuntime()) {
+    return [];
+  }
+  return await invoke<McpLeaseDto[]>("vault_mcp_list_leases");
+}
+
+export async function revokeMcpLease(leaseId: string): Promise<McpHostStatusDto> {
+  if (!hasTauriRuntime()) {
+    return { ...previewStatusState };
+  }
+  return await invoke<McpHostStatusDto>("vault_mcp_revoke_lease", {
+    lease_id: leaseId,
+  });
 }
 
 export async function revokeAllMcpLeases(): Promise<RevokeMcpLeasesResponse> {

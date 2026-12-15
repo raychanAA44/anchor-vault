@@ -496,6 +496,8 @@ pub fn run() {
             commands_ch02::vault_mcp_list_pending_auth,
             commands_ch02::vault_mcp_resolve_auth,
             commands_ch02::vault_mcp_exec_blind_handle,
+            commands_ch02::vault_mcp_list_leases,
+            commands_ch02::vault_mcp_revoke_lease,
             commands_ch02::vault_mcp_revoke_all_leases,
             commands_ch02::vault_net_probe_status,
             commands_ch02::vault_net_probe_set_enabled,

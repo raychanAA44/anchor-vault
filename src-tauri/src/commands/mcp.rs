@@ -15,9 +15,9 @@ use crate::core::mcp_server::{
 };
 use crate::ipc::{
     CreateStagingProposalRequest, ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError,
-    ManageMcpWhitelistRequest, ManageMcpWhitelistResponse, McpHostStatusDto, McpPendingAuthDto,
-    McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse, RevokeMcpLeasesResponse,
-    SetMcpEnabledRequest,
+    ManageMcpWhitelistRequest, ManageMcpWhitelistResponse, McpHostStatusDto, McpLeaseDto,
+    McpPendingAuthDto, McpWhitelistAction, ResolveMcpAuthRequest, ResolveMcpAuthResponse,
+    RevokeMcpLeasesResponse, SetMcpEnabledRequest,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
@@ -432,7 +432,13 @@ pub fn vault_mcp_resolve_auth(
         validate_mcp_sensitive_preconditions(state.inner(), "mcp_auth_approve")?;
     }
     let mgr = global_mcp_host_manager();
-    let resp = mgr.resolve_pending_auth(&request.request_id, request.approve, request.ttl_secs, now_ms)?;
+    let resp = mgr.resolve_pending_auth_with_lease(
+        &request.request_id,
+        request.approve,
+        request.ttl_secs,
+        request.grant_lease_minutes,
+        now_ms,
+    )?;
     let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(resp)
@@ -529,6 +535,32 @@ pub async fn vault_mcp_exec_blind_handle(
     let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(exec_result)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mcp_list_leases(state: State<'_, VaultRuntime>) -> Vec<McpLeaseDto> {
+    if state.is_locked() {
+        return Vec::new();
+    }
+    let now_ms = crate::mail::parser::now_millis();
+    global_mcp_host_manager().list_all_leases(now_ms)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mcp_revoke_lease(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    lease_id: String,
+) -> Result<McpHostStatusDto, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，无法吊销 MCP 租约"));
+    }
+    let now_ms = crate::mail::parser::now_millis();
+    let mgr = global_mcp_host_manager();
+    mgr.revoke_lease_by_id(&lease_id, now_ms)?;
+    let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
+    emit_mcp_status_changed(&app, &status);
+    Ok(status)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -710,5 +742,44 @@ mod tests {
 
         drop(runtime);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_auth_with_grant_lease_minutes_issues_scoped_lease_and_single_revoke_works() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_300_000_000;
+        let pending = mgr
+            .enqueue_pending_auth(
+                "cursor-1",
+                "Cursor IDE",
+                "ent-gh-01",
+                "GitHub Prod",
+                crate::core::entities::SecretKind::ApiKey,
+                "GH_TOKEN",
+                "gh",
+                "批准盲执行 gh",
+                now_ms,
+            )
+            .expect("enqueue pending");
+
+        let resp = mgr
+            .resolve_pending_auth_with_lease(&pending.request_id, true, Some(60), Some(15), now_ms)
+            .expect("resolve with 15m lease");
+        assert!(resp.approved);
+        assert!(resp.blind_handle.is_some());
+
+        let leases = mgr.list_all_leases(now_ms);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].client_id, "cursor-1");
+        assert_eq!(leases[0].scope, "blind_exec:ent-gh-01:gh");
+        assert_eq!(leases[0].delivery_level, "L2");
+        assert_eq!(leases[0].expires_at_ms - leases[0].created_at_ms, 15 * 60 * 1000);
+
+        mgr.revoke_lease_by_id(&leases[0].lease_id, now_ms + 1000)
+            .expect("revoke single lease");
+        assert!(mgr.list_all_leases(now_ms + 1000).is_empty());
+        assert!(mgr
+            .revoke_lease_by_id(&leases[0].lease_id, now_ms + 1000)
+            .is_err());
     }
 }
