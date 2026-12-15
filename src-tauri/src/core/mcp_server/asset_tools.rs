@@ -877,15 +877,31 @@ fn inspect_anchorvault_json_bindings(db: &SqlCipherDb, dir: &Path) -> Option<Val
     let mut missing_entities = Vec::new();
 
     for (env_var, val) in bindings_obj {
-        let entity_id = val
+        let raw_ref = val
             .as_str()
+            .or_else(|| val.get("pointer").and_then(|v| v.as_str()))
             .or_else(|| val.get("entity_id").and_then(|v| v.as_str()))
             .unwrap_or_default()
             .trim();
-        if entity_id.is_empty() {
+        if raw_ref.is_empty() {
             missing_entities.push(json!({ "env_var": env_var, "entity_id": "", "reason": "empty_entity_id" }));
             continue;
         }
+        let (entity_id, pointer_field) = if raw_ref.starts_with("av://") {
+            match crate::core::mcp_server::parse_av_pointer(raw_ref) {
+                Ok(ptr) => (ptr.entity_id, Some(ptr.field)),
+                Err(reason) => {
+                    missing_entities.push(json!({
+                        "env_var": env_var,
+                        "pointer": raw_ref,
+                        "reason": format!("invalid_av_pointer: {reason}")
+                    }));
+                    continue;
+                }
+            }
+        } else {
+            (raw_ref.to_string(), None)
+        };
         let exists: bool = db
             .conn()
             .query_row(
@@ -895,7 +911,15 @@ fn inspect_anchorvault_json_bindings(db: &SqlCipherDb, dir: &Path) -> Option<Val
             )
             .unwrap_or(false);
         if exists {
-            valid_bindings.push(json!({ "env_var": env_var, "entity_id": entity_id }));
+            let mut item = json!({
+                "env_var": env_var,
+                "entity_id": entity_id,
+                "pointer": format!("av://entity/{entity_id}/{}", pointer_field.as_deref().unwrap_or("api_key")),
+            });
+            if let Some(f) = pointer_field {
+                item["field"] = json!(f);
+            }
+            valid_bindings.push(item);
         } else {
             missing_entities.push(json!({
                 "env_var": env_var,
@@ -1268,7 +1292,11 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
     for (var, eid, _) in &bindings {
         template_map.insert(
             var.clone(),
-            json!({ "entity_id": eid, "secret_kind": "api_key" }),
+            json!({
+                "pointer": format!("av://entity/{eid}/api_key"),
+                "entity_id": eid,
+                "secret_kind": "api_key"
+            }),
         );
     }
     let anchorvault_template = json!({
@@ -1369,7 +1397,9 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
             let pointer_list = bindings
                 .iter()
                 .take(4)
-                .map(|(v, eid, _)| format!("- `{v}` -> pointer `{eid}` (names only, zero plaintext)"))
+                .map(|(v, eid, _)| {
+                    format!("- `{v}` -> `av://entity/{eid}/api_key` (names only, zero plaintext)")
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(

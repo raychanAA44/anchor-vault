@@ -403,17 +403,174 @@ fn read_bounded_stream<R: Read + Send + 'static>(
     })
 }
 
-/// Wave R4-9 · 活跃受控子进程注册表（供锁屏 / 停服 / 吊销一键强杀）。
-static ACTIVE_BLIND_CHILDREN: OnceLock<Mutex<HashMap<u32, Arc<Mutex<Option<Child>>>>>> =
+/// Wave R4-15 · Windows Job Object 零依赖 FFI 封装（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），
+/// 进程退出、锁屏强杀或主进程异常崩溃时由 OS 内核级联回收整棵受控子进程树。
+#[cfg(windows)]
+pub struct JobHandle {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr;
+
+    use super::JobHandle;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            attributes: *const SecurityAttributes,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    impl JobHandle {
+        pub fn new_kill_on_close() -> Result<Self, String> {
+            // SAFETY: 传入空安全属性与空名称创建匿名 Job Object。
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return Err(format!(
+                    "CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let job = Self { handle };
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` 满足 Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 布局与字节大小。
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "SetInformationJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(job)
+        }
+
+        pub fn assign_child(&self, child: &Child) -> Result<(), String> {
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: `self.handle` 为有效 Job 句柄，`proc_handle` 为存活子进程句柄。
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+            if ok == 0 {
+                return Err(format!(
+                    "AssignProcessToJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: 仅在有效句柄上释放一次，触发内核 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct JobHandle;
+
+#[cfg(not(windows))]
+impl JobHandle {
+    pub fn new_kill_on_close() -> Result<Self, String> {
+        Ok(Self)
+    }
+
+    pub fn assign_child(&self, _child: &Child) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct ManagedBlindChild {
+    child: Child,
+    _job: Option<JobHandle>,
+}
+
+/// Wave R4-9 / R4-15 · 活跃受控子进程与 Job Object 注册表（供锁屏 / 停服 / 吊销一键级联强杀）。
+static ACTIVE_BLIND_CHILDREN: OnceLock<Mutex<HashMap<u32, Arc<Mutex<Option<ManagedBlindChild>>>>>> =
     OnceLock::new();
 
-fn active_children_registry() -> &'static Mutex<HashMap<u32, Arc<Mutex<Option<Child>>>>> {
+fn active_children_registry() -> &'static Mutex<HashMap<u32, Arc<Mutex<Option<ManagedBlindChild>>>>>
+{
     ACTIVE_BLIND_CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 强杀全部正在运行中的盲句柄受控子进程（锁屏 / 停服 / 一键吊销联动调用）。
+/// 强杀全部正在运行中的盲句柄受控子进程树（锁屏 / 停服 / 一键吊销联动调用）。
 pub fn kill_all_active_children() -> u32 {
-    let entries: Vec<Arc<Mutex<Option<Child>>>> = {
+    let entries: Vec<Arc<Mutex<Option<ManagedBlindChild>>>> = {
         let mut guard = active_children_registry()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -424,12 +581,13 @@ pub fn kill_all_active_children() -> u32 {
         let mut child_guard = handle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ref mut child) = *child_guard {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut managed) = child_guard.take() {
+            // 先丢弃 JobHandle 触发 Windows 内核级联回收整棵进程树，再兜底 kill + wait。
+            drop(managed._job.take());
+            let _ = managed.child.kill();
+            let _ = managed.child.wait();
             killed = killed.saturating_add(1);
         }
-        *child_guard = None;
     }
     killed
 }
@@ -601,6 +759,18 @@ pub fn execute_blind_command(
         .map_err(|e| IpcError::storage(format!("启动受控子进程失败: {e}")))?;
 
     let pid = child.id();
+    let job_handle = match JobHandle::new_kill_on_close() {
+        Ok(job) => {
+            if job.assign_child(&child).is_ok() {
+                Some(job)
+            } else {
+                // 若宿主环境处于不可嵌套 Job，则安全退回既有 child.kill() 路径。
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
     let stdout_handle = child
         .stdout
         .take()
@@ -610,7 +780,10 @@ pub fn execute_blind_command(
         .take()
         .map(|s| read_bounded_stream(s, MAX_BLIND_EXEC_OUTPUT_BYTES));
 
-    let child_arc = Arc::new(Mutex::new(Some(child)));
+    let child_arc = Arc::new(Mutex::new(Some(ManagedBlindChild {
+        child,
+        _job: job_handle,
+    })));
     {
         let mut reg = active_children_registry()
             .lock()
@@ -626,7 +799,7 @@ pub fn execute_blind_command(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match guard.as_mut() {
-                Some(c) => match c.try_wait() {
+                Some(managed) => match managed.child.try_wait() {
                     Ok(Some(status)) => {
                         *guard = None;
                         Some(status.code().unwrap_or(-1))
@@ -634,18 +807,22 @@ pub fn execute_blind_command(
                     Ok(None) => {
                         if Instant::now() >= deadline {
                             timed_out = true;
-                            let _ = c.kill();
-                            let _ = c.wait();
-                            *guard = None;
+                            if let Some(mut m) = guard.take() {
+                                drop(m._job.take());
+                                let _ = m.child.kill();
+                                let _ = m.child.wait();
+                            }
                             Some(-1)
                         } else {
                             None
                         }
                     }
                     Err(_) => {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                        *guard = None;
+                        if let Some(mut m) = guard.take() {
+                            drop(m._job.take());
+                            let _ = m.child.kill();
+                            let _ = m.child.wait();
+                        }
                         Some(-1)
                     }
                 },
@@ -695,9 +872,121 @@ pub fn execute_blind_command(
     })
 }
 
+/// Wave R4-15 · 解析 `exec.cli` 凭据目标：支持 `credential_ref: "av://entity/<id>/<field>"`（兼容 `av://<id>/<field>`），
+/// 未传 `credential_ref` 时 100% 兼容既有 `entity_id` / `secret_kind`。
+#[allow(dead_code)]
+pub fn resolve_cli_credential_target(
+    credential_ref: Option<&str>,
+    entity_id: Option<&str>,
+    fallback_kind: SecretKind,
+) -> Result<(String, String, SecretKind), IpcError> {
+    if let Some(raw_ref) = credential_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let ptr = crate::core::mcp_server::parse_av_pointer(raw_ref)
+            .map_err(IpcError::invalid_argument)?;
+        let kind = crate::core::mcp_server::av_pointer_field_to_secret_kind(&ptr.field)?;
+        validate_blind_secret_kind(&kind)?;
+        return Ok((ptr.entity_id, ptr.field, kind));
+    }
+    let eid = entity_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| IpcError::invalid_argument("缺少 entity_id 或 credential_ref"))?;
+    validate_blind_secret_kind(&fallback_kind)?;
+    let field = match fallback_kind {
+        SecretKind::ApiKey => "api_key",
+        SecretKind::Password => "password",
+        SecretKind::OauthToken => "oauth_token",
+        _ => "secret",
+    };
+    Ok((eid.to_string(), field.to_string(), fallback_kind))
+}
+
+/// Wave R4-15 · 接入 `av://` 指针与 `CredRotationTracker` 热轮换审计的 `exec.cli` 包装入口。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_blind_command_with_rotation(
+    manager: &crate::core::mcp_server::McpHostManager,
+    client_id: &str,
+    credential_ref: Option<&str>,
+    entity_id: Option<&str>,
+    fallback_kind: SecretKind,
+    program: &str,
+    args: &[String],
+    env_var_name: &str,
+    secret: &Zeroizing<String>,
+    active_mail_otps: &[Zeroizing<String>],
+    timeout_secs: u64,
+    now_ms: i64,
+) -> Result<(ExecBlindHandleResponse, bool), IpcError> {
+    let (resolved_eid, resolved_field, _) =
+        resolve_cli_credential_target(credential_ref, entity_id, fallback_kind)?;
+    let cred_fp = crate::core::mcp_server::compute_credential_sha256_12(secret.as_str());
+    let rotation = manager.observe_credential_injection(
+        now_ms,
+        client_id,
+        &resolved_eid,
+        &resolved_field,
+        &cred_fp,
+    );
+    let resp = execute_blind_command(
+        program,
+        args,
+        env_var_name,
+        secret,
+        active_mail_otps,
+        timeout_secs,
+        now_ms,
+    )?;
+    Ok((resp, rotation.rotated))
+}
+
 #[cfg(test)]
 mod cleanroom_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_kills_child_tree_on_drop() {
+        let mut child = Command::new("node")
+            .args(["-e", "setTimeout(() => {}, 30000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeper child");
+
+        let job = JobHandle::new_kill_on_close().expect("create windows job object");
+        job.assign_child(&child)
+            .expect("assign child to windows job object");
+
+        // 确认托管期间子进程存活
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "child should still be running while JobHandle is alive"
+        );
+
+        // 提前 drop JobHandle，OS 内核应立即级联终止受托管子进程
+        drop(job);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            exited,
+            "child process must be terminated immediately when JobHandle is dropped"
+        );
+    }
 
     #[test]
     fn execute_blind_command_clears_host_env_and_scrubs_injected_secret() {

@@ -1141,3 +1141,227 @@ fn r4_12_salted_whitelist_export_and_reload_never_exposes_plaintext_token() {
         .authenticate_client("opencode-1", "avm_invalid", now_ms + 500)
         .is_err());
 }
+
+#[test]
+fn r4_15_av_pointer_and_zero_downtime_secret_rotation_emits_audit_without_plaintext() {
+    use crate::core::mcp_server::blind_exec::resolve_entity_secret_for_blind_exec;
+    use crate::core::mcp_server::http_proxy::{
+        execute_http_over_plain_stream_with_rotation, resolve_http_credential_target,
+    };
+    use crate::core::mcp_server::{compute_credential_sha256_12, parse_av_pointer};
+
+    let (dir, runtime) = open_temp_runtime("r415_rotation");
+    let now_ms = 1_763_100_000_000i64;
+    let old_secret = "sk-live-r415-old-secret-0001";
+    let new_secret = "sk-live-r415-new-secret-9999";
+    let old_fp = compute_credential_sha256_12(old_secret);
+    let new_fp = compute_credential_sha256_12(new_secret);
+    assert_ne!(old_fp, new_fp);
+
+    let entity_id = runtime
+        .with_session(|session| {
+            let blob = session
+                .cold
+                .put(old_secret.as_bytes(), Some("text/plain"))
+                .unwrap();
+            let ent = repo::upsert_entity(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "OpenAI Rotatable".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: Some(RiskStatus::Normal),
+                    tags: vec!["r4-15".to_string()],
+                    attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                        platform_name: "OpenAI".to_string(),
+                        service_type: ServiceType::DevOps,
+                        login_url: Some("https://api.openai.com/v1/models".to_string()),
+                        login_method: None,
+                        primary_email_id: None,
+                        handle: Some("r415".to_string()),
+                        password_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: blob.blob_id,
+                            hint: None,
+                        }),
+                        password_hint: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        security_questions: Vec::new(),
+                        registration_identity_id: None,
+                        registration_address_snapshot: None,
+                        registration_postal_code: None,
+                        registration_ip_snapshot_id: None,
+                        registered_at: None,
+                        container_id: None,
+                        status: None,
+                        subscription: None,
+                        session_state_ref: None,
+                        cookie_ttl_summary: None,
+                        notes: None,
+                    }),
+                    change_source: Some(ChangeSource::ManualEdit),
+                    note: None,
+                },
+            )?;
+            Ok(ent.id)
+        })
+        .expect("create rotatable entity");
+
+    let canonical_ref = format!("av://entity/{entity_id}/password");
+    let legacy_ref = format!("av://{entity_id}/password");
+    assert_eq!(parse_av_pointer(&canonical_ref).unwrap().entity_id, entity_id);
+    assert_eq!(parse_av_pointer(&legacy_ref).unwrap().entity_id, entity_id);
+
+    let (resolved_eid, resolved_field, resolved_kind) =
+        resolve_http_credential_target(Some(&canonical_ref), None, SecretKind::ApiKey)
+            .expect("resolve av:// pointer");
+    assert_eq!(resolved_eid, entity_id);
+    assert_eq!(resolved_field, "password");
+    assert_eq!(resolved_kind, SecretKind::Password);
+
+    let mgr = McpHostManager::new();
+    mgr.set_enabled(true, now_ms);
+
+    let run_mock_http = |secret: &Zeroizing<String>, ts: i64| -> (Value, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let server_handle = thread::spawn(move || {
+            let (mut srv, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let n = srv.read(&mut req_buf).unwrap_or(0);
+            let received = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = srv.write_all(resp.as_bytes());
+            let _ = srv.flush();
+            received
+        });
+        let client_stream = TcpStream::connect(addr).expect("connect mock");
+        let out = execute_http_over_plain_stream_with_rotation(
+            &mgr,
+            "cursor-agent",
+            ts,
+            Some(&canonical_ref),
+            None,
+            SecretKind::Password,
+            client_stream,
+            "GET",
+            "api.openai.com",
+            "/v1/models",
+            "Authorization",
+            "Bearer ",
+            secret,
+            None,
+            &[],
+        )
+        .expect("mock http ok");
+        let wire = server_handle.join().expect("server join");
+        (out, wire)
+    };
+
+    // 1) 首次调用：使用旧密料，记录基线 12-hex 前缀，credential_rotated == false
+    let sec1 = runtime
+        .with_session(|s| resolve_entity_secret_for_blind_exec(&s.db, &s.cold, &entity_id, &resolved_kind))
+        .expect("resolve old secret");
+    let (resp1, wire1) = run_mock_http(&sec1, now_ms + 1_000);
+    assert_eq!(resp1["status_code"], 200);
+    assert_eq!(resp1["credential_rotated"], false);
+    assert_eq!(resp1["cred_sha256_prefix"], old_fp);
+    assert!(wire1.contains(&format!("Authorization: Bearer {old_secret}")));
+    assert!(mgr
+        .status(false, now_ms + 1_100)
+        .recent_audit
+        .iter()
+        .all(|a| a.action != "secret_rotated"));
+
+    // 2) 金库内原地改密（外部 Agent 指针 av://entity/<id>/password 保持零修改）
+    runtime
+        .with_session(|session| {
+            let new_blob = session
+                .cold
+                .put(new_secret.as_bytes(), Some("text/plain"))
+                .unwrap();
+            let _ = repo::upsert_entity(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: Some(entity_id.clone()),
+                    display_name: "OpenAI Rotatable".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: Some(RiskStatus::Normal),
+                    tags: vec!["r4-15".to_string()],
+                    attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                        platform_name: "OpenAI".to_string(),
+                        service_type: ServiceType::DevOps,
+                        login_url: Some("https://api.openai.com/v1/models".to_string()),
+                        login_method: None,
+                        primary_email_id: None,
+                        handle: Some("r415".to_string()),
+                        password_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: new_blob.blob_id,
+                            hint: None,
+                        }),
+                        password_hint: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        security_questions: Vec::new(),
+                        registration_identity_id: None,
+                        registration_address_snapshot: None,
+                        registration_postal_code: None,
+                        registration_ip_snapshot_id: None,
+                        registered_at: None,
+                        container_id: None,
+                        status: None,
+                        subscription: None,
+                        session_state_ref: None,
+                        cookie_ttl_summary: None,
+                        notes: None,
+                    }),
+                    change_source: Some(ChangeSource::ManualEdit),
+                    note: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("rotate entity secret");
+
+    // 3) 二次调用：沿用同一 av:// 指针无缝注入新密料并自动触发 secret_rotated 审计（零明文）
+    let sec2 = runtime
+        .with_session(|s| resolve_entity_secret_for_blind_exec(&s.db, &s.cold, &entity_id, &resolved_kind))
+        .expect("resolve new secret");
+    let (resp2, wire2) = run_mock_http(&sec2, now_ms + 3_000);
+    assert_eq!(resp2["status_code"], 200);
+    assert_eq!(resp2["credential_rotated"], true);
+    assert_eq!(resp2["cred_sha256_prefix"], new_fp);
+    assert!(wire2.contains(&format!("Authorization: Bearer {new_secret}")));
+
+    let resp2_text = resp2.to_string();
+    assert!(!resp2_text.contains(old_secret));
+    assert!(!resp2_text.contains(new_secret));
+
+    let audit = mgr
+        .status(false, now_ms + 3_100)
+        .recent_audit
+        .into_iter()
+        .find(|a| a.action == "secret_rotated")
+        .expect("secret_rotated audit must be recorded");
+    assert_eq!(audit.client_id, "cursor-agent");
+    assert!(audit.detail.contains(&entity_id));
+    assert!(audit.detail.contains("password"));
+    assert!(audit.detail.contains(&old_fp));
+    assert!(audit.detail.contains(&new_fp));
+    assert!(!audit.detail.contains(old_secret));
+    assert!(!audit.detail.contains(new_secret));
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}

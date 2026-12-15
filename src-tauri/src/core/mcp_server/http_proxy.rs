@@ -16,10 +16,41 @@ use native_tls::TlsConnector;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::core::mcp_server::blind_exec;
+use crate::core::entities::SecretKind;
+use crate::core::mcp_server::{
+    av_pointer_field_to_secret_kind, blind_exec, compute_credential_sha256_12, parse_av_pointer,
+    McpHostManager,
+};
 use crate::core::net_probe;
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::local_engine::airlock;
+
+/// 解析 `exec.http` 凭据目标：优先支持 `credential_ref: "av://entity/<id>/<field>"`（兼容 `av://<id>/<field>`），
+/// 未传 `credential_ref` 时 100% 向后兼容既有 `entity_id` + `secret_kind`。
+pub fn resolve_http_credential_target(
+    credential_ref: Option<&str>,
+    entity_id: Option<&str>,
+    fallback_kind: SecretKind,
+) -> Result<(String, String, SecretKind), IpcError> {
+    if let Some(raw_ref) = credential_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let ptr = parse_av_pointer(raw_ref).map_err(IpcError::invalid_argument)?;
+        let kind = av_pointer_field_to_secret_kind(&ptr.field)?;
+        blind_exec::validate_blind_secret_kind(&kind)?;
+        return Ok((ptr.entity_id, ptr.field, kind));
+    }
+    let eid = entity_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| IpcError::invalid_argument("缺少 entity_id 或 credential_ref"))?;
+    blind_exec::validate_blind_secret_kind(&fallback_kind)?;
+    let field = match fallback_kind {
+        SecretKind::ApiKey => "api_key",
+        SecretKind::Password => "password",
+        SecretKind::OauthToken => "oauth_token",
+        _ => "secret",
+    };
+    Ok((eid.to_string(), field.to_string(), fallback_kind))
+}
 
 pub const MAX_HTTP_PROXY_BODY_BYTES: usize = 256 * 1024;
 const HTTP_PROXY_TIMEOUT_SECS: u64 = 15;
@@ -337,6 +368,100 @@ pub fn execute_domain_locked_http(
         "truncated": truncated,
         "body": clean_body,
     }))
+}
+
+/// Wave R4-15 · 支持 `av://` 指针解析与 `CredRotationTracker` 热轮换审计的 `exec.http` 包装入口，
+/// 响应附带非敏感 `credential_rotated: bool` 与 `cred_sha256_prefix`。
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn execute_domain_locked_http_with_rotation(
+    manager: &McpHostManager,
+    client_id: &str,
+    now_ms: i64,
+    credential_ref: Option<&str>,
+    entity_id: Option<&str>,
+    fallback_kind: SecretKind,
+    method: &str,
+    url: &str,
+    allowed_domains: &[String],
+    header_name: &str,
+    header_prefix: &str,
+    secret: &Zeroizing<String>,
+    body: Option<&str>,
+    active_mail_otps: &[Zeroizing<String>],
+) -> Result<Value, IpcError> {
+    let (resolved_eid, resolved_field, _) =
+        resolve_http_credential_target(credential_ref, entity_id, fallback_kind)?;
+    let cred_fp = compute_credential_sha256_12(secret.as_str());
+    let rotation = manager.observe_credential_injection(
+        now_ms,
+        client_id,
+        &resolved_eid,
+        &resolved_field,
+        &cred_fp,
+    );
+    let mut resp = execute_domain_locked_http(
+        method,
+        url,
+        allowed_domains,
+        header_name,
+        header_prefix,
+        secret,
+        body,
+        active_mail_otps,
+    )?;
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("credential_rotated".to_string(), json!(rotation.rotated));
+        obj.insert("cred_sha256_prefix".to_string(), json!(cred_fp));
+    }
+    Ok(resp)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_http_over_plain_stream_with_rotation(
+    manager: &McpHostManager,
+    client_id: &str,
+    now_ms: i64,
+    credential_ref: Option<&str>,
+    entity_id: Option<&str>,
+    fallback_kind: SecretKind,
+    stream: TcpStream,
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    header_name: &str,
+    header_prefix: &str,
+    secret: &Zeroizing<String>,
+    body: Option<&str>,
+    active_mail_otps: &[Zeroizing<String>],
+) -> Result<Value, IpcError> {
+    let (resolved_eid, resolved_field, _) =
+        resolve_http_credential_target(credential_ref, entity_id, fallback_kind)?;
+    let cred_fp = compute_credential_sha256_12(secret.as_str());
+    let rotation = manager.observe_credential_injection(
+        now_ms,
+        client_id,
+        &resolved_eid,
+        &resolved_field,
+        &cred_fp,
+    );
+    let mut resp = execute_http_over_plain_stream(
+        stream,
+        method,
+        host,
+        path_and_query,
+        header_name,
+        header_prefix,
+        secret,
+        body,
+        active_mail_otps,
+    )?;
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("credential_rotated".to_string(), json!(rotation.rotated));
+        obj.insert("cred_sha256_prefix".to_string(), json!(cred_fp));
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]

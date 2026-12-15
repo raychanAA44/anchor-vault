@@ -95,6 +95,149 @@ impl ScopedLease {
     }
 }
 
+pub const ALLOWED_AV_POINTER_FIELDS: &[&str] = &[
+    "api_key",
+    "password",
+    "oauth_token",
+    "secret",
+    "token",
+];
+
+/// Wave R4-15 · 统一 `av://` 凭据指针（规范格式 `av://entity/<entity_id>/<field>`，向后兼容 `av://<entity_id>/<field>`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvPointer {
+    pub entity_id: String,
+    pub field: String,
+}
+
+/// 解析并强校验 `av://` 凭据指针：拒绝空段、`..`、控制字符、空白或非法字段名。
+pub fn parse_av_pointer(raw: &str) -> Result<AvPointer, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("av:// 指针禁止包含换行或控制字符".to_string());
+    }
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("av://") else {
+        return Err("指针必须以 `av://` 开头".to_string());
+    };
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("指针包含空内容、路径穿越 `..` 或非法空白/控制字符".to_string());
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (entity_id, raw_field) = match parts.as_slice() {
+        ["entity", eid, field] => (*eid, *field),
+        [eid, field] if *eid != "entity" => (*eid, *field),
+        _ => {
+            return Err(
+                "指针格式须为 `av://entity/<entity_id>/<field>`（兼容 `av://<entity_id>/<field>`）"
+                    .to_string(),
+            );
+        }
+    };
+    if entity_id.is_empty()
+        || entity_id.len() > 128
+        || !entity_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("指针 entity_id 非法: `{entity_id}`"));
+    }
+    let field = raw_field.to_ascii_lowercase();
+    if !ALLOWED_AV_POINTER_FIELDS.contains(&field.as_str()) {
+        return Err(format!(
+            "指针字段 `{raw_field}` 不在允许白名单内（允许: {}）",
+            ALLOWED_AV_POINTER_FIELDS.join(", ")
+        ));
+    }
+    Ok(AvPointer {
+        entity_id: entity_id.to_string(),
+        field,
+    })
+}
+
+/// 将 `AvPointer.field` 映射为盲注入允许的 `SecretKind`。
+pub fn av_pointer_field_to_secret_kind(field: &str) -> Result<SecretKind, IpcError> {
+    match field.trim().to_ascii_lowercase().as_str() {
+        "api_key" | "secret" => Ok(SecretKind::ApiKey),
+        "password" => Ok(SecretKind::Password),
+        "oauth_token" | "token" => Ok(SecretKind::OauthToken),
+        other => Err(IpcError::validation_failed(format!(
+            "av:// 指针字段 `{other}` 不支持盲注入"
+        ))),
+    }
+}
+
+/// Wave R4-15 · 零停机哈希轮换检测结果（仅含 12-hex SHA-256 前缀，零明文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationCheckOutcome {
+    pub rotated: bool,
+    pub old_sha256_prefix: Option<String>,
+    pub new_sha256_prefix: String,
+}
+
+/// 按 `(entity_id, field)` 维护最近一次成功注入时的 12-hex SHA-256 前缀，检测金库改密后的热轮换。
+#[derive(Debug, Default)]
+pub struct CredRotationTracker {
+    last_hashes: Mutex<HashMap<(String, String), String>>,
+}
+
+impl CredRotationTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(
+        &self,
+        entity_id: &str,
+        field: &str,
+        new_sha256_prefix: &str,
+    ) -> RotationCheckOutcome {
+        let key = (
+            entity_id.trim().to_string(),
+            field.trim().to_ascii_lowercase(),
+        );
+        let mut guard = self
+            .last_hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.get(&key).cloned() {
+            None => {
+                guard.insert(key, new_sha256_prefix.to_string());
+                RotationCheckOutcome {
+                    rotated: false,
+                    old_sha256_prefix: None,
+                    new_sha256_prefix: new_sha256_prefix.to_string(),
+                }
+            }
+            Some(old) if old == new_sha256_prefix => RotationCheckOutcome {
+                rotated: false,
+                old_sha256_prefix: Some(old),
+                new_sha256_prefix: new_sha256_prefix.to_string(),
+            },
+            Some(old) => {
+                guard.insert(key, new_sha256_prefix.to_string());
+                RotationCheckOutcome {
+                    rotated: true,
+                    old_sha256_prefix: Some(old),
+                    new_sha256_prefix: new_sha256_prefix.to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn clear_all(&self) {
+        let mut guard = self
+            .last_hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
+    }
+}
+
 pub struct McpHostManager {
     enabled: AtomicBool,
     whitelist: Mutex<HashMap<String, WhitelistedClient>>,
@@ -104,6 +247,7 @@ pub struct McpHostManager {
     client_active_handles: Mutex<HashMap<String, Vec<TrackedClientHandle>>>,
     leases: Mutex<HashMap<String, ScopedLease>>,
     register_sessions: register_session::RegisterSessionStore,
+    cred_rotation: CredRotationTracker,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
     auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
 }
@@ -119,9 +263,38 @@ impl McpHostManager {
             client_active_handles: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             register_sessions: register_session::RegisterSessionStore::new(),
+            cred_rotation: CredRotationTracker::new(),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             auth_requested_hook: Mutex::new(None),
         }
+    }
+
+    /// 记录一次盲注入的 12-hex 哈希前缀；若较上次变更则立即写入 `secret_rotated` 审计事件（零明文）。
+    pub fn observe_credential_injection(
+        &self,
+        now_ms: i64,
+        client_id: &str,
+        entity_id: &str,
+        field: &str,
+        cred_sha256_prefix: &str,
+    ) -> RotationCheckOutcome {
+        let outcome = self
+            .cred_rotation
+            .observe(entity_id, field, cred_sha256_prefix);
+        if outcome.rotated {
+            let old_fp = outcome.old_sha256_prefix.as_deref().unwrap_or("none");
+            self.record_audit(
+                now_ms,
+                client_id,
+                "secret_rotated",
+                "ok",
+                &format!(
+                    "凭据哈希热轮换 (entity_id={entity_id}, field={field}, old_sha256_prefix={old_fp}, new_sha256_prefix={}, client_id={client_id})",
+                    outcome.new_sha256_prefix
+                ),
+            );
+        }
+        outcome
     }
 
     pub fn register_sessions(&self) -> &register_session::RegisterSessionStore {
@@ -188,6 +361,7 @@ impl McpHostManager {
             c
         };
         let revoked_sessions = self.register_sessions.clear_all();
+        self.cred_rotation.clear_all();
         self.blind_handles.clear_all();
         self.record_audit(
             now_ms,
@@ -1235,4 +1409,92 @@ pub fn stop_global_mcp_server() {
         mgr.stop(crate::mail::parser::now_millis());
     }
     transport::stop_global_mcp_transport();
+}
+
+#[cfg(test)]
+mod r4_15_av_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn parse_av_pointer_supports_canonical_and_legacy_and_rejects_malformed() {
+        let canonical = parse_av_pointer("av://entity/ent_openai_01/api_key").expect("canonical");
+        assert_eq!(canonical.entity_id, "ent_openai_01");
+        assert_eq!(canonical.field, "api_key");
+
+        let legacy = parse_av_pointer("av://ent_gh_02/PASSWORD").expect("legacy");
+        assert_eq!(legacy.entity_id, "ent_gh_02");
+        assert_eq!(legacy.field, "password");
+
+        for bad in [
+            "http://entity/ent_1/api_key",
+            "av://",
+            "av://entity//api_key",
+            "av://entity/ent_1/",
+            "av://entity/../api_key",
+            "av://entity/ent_1/backup_codes",
+            "av://entity/ent_1/cvv",
+            "av://entity/ent_1/api_key/extra",
+            "av://entity/ent 1/api_key",
+            "av://entity/ent_1/api_key\n",
+        ] {
+            assert!(
+                parse_av_pointer(bad).is_err(),
+                "expected invalid av:// pointer to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn cred_rotation_tracker_detects_hash_change_and_emits_secret_rotated_audit() {
+        let mgr = McpHostManager::new();
+        let old_secret = "sk-old-plaintext-never-log-001";
+        let new_secret = "sk-new-plaintext-never-log-002";
+        let old_fp = compute_credential_sha256_12(old_secret);
+        let new_fp = compute_credential_sha256_12(new_secret);
+        assert_ne!(old_fp, new_fp);
+
+        let first = mgr.observe_credential_injection(
+            1_763_000_000_000,
+            "cursor-1",
+            "ent_rot_1",
+            "api_key",
+            &old_fp,
+        );
+        assert!(!first.rotated);
+        assert_eq!(first.old_sha256_prefix, None);
+
+        let same = mgr.observe_credential_injection(
+            1_763_000_001_000,
+            "cursor-1",
+            "ent_rot_1",
+            "api_key",
+            &old_fp,
+        );
+        assert!(!same.rotated);
+
+        let rotated = mgr.observe_credential_injection(
+            1_763_000_002_000,
+            "cursor-1",
+            "ent_rot_1",
+            "api_key",
+            &new_fp,
+        );
+        assert!(rotated.rotated);
+        assert_eq!(rotated.old_sha256_prefix.as_deref(), Some(old_fp.as_str()));
+        assert_eq!(rotated.new_sha256_prefix, new_fp);
+
+        let status = mgr.status(false, 1_763_000_003_000);
+        let entry = status
+            .recent_audit
+            .iter()
+            .find(|a| a.action == "secret_rotated")
+            .expect("secret_rotated audit entry must exist");
+        assert_eq!(entry.client_id, "cursor-1");
+        assert!(entry.detail.contains("ent_rot_1"));
+        assert!(entry.detail.contains("api_key"));
+        assert!(entry.detail.contains(&old_fp));
+        assert!(entry.detail.contains(&new_fp));
+        assert!(!entry.detail.contains(old_secret));
+        assert!(!entry.detail.contains(new_secret));
+    }
 }

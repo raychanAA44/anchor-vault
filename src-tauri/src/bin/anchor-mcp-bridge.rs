@@ -17,13 +17,18 @@
 //! - 仅将本机 `stdin` / `stdout` 的 NDJSON 行透明双向转发至 Anchor Vault 本地 Named Pipe / Unix Socket；
 //! - 若宿主未启动或处于锁屏状态，立即向 `stderr` 输出清晰提示并以非零状态码退出，绝不静默挂死。
 
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
 const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
+const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 12;
 
 #[cfg(windows)]
 const DEFAULT_ENDPOINT: &str = r"\\.\pipe\anchor-vault-mcp";
@@ -34,6 +39,8 @@ struct BridgeConfig {
     client_id: Option<String>,
     handshake_token: Option<String>,
     doctor: bool,
+    scan_dir: Option<String>,
+    json_output: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +71,11 @@ fn default_endpoint() -> String {
 
 fn print_usage() {
     eprintln!(
-        "anchor-mcp-bridge — Anchor Vault local MCP stdio bridge\n\
+        "anchor-mcp-bridge — Anchor Vault local MCP stdio bridge & offline perimeter scanner\n\
          Usage:\n\
            anchor-mcp-bridge [--stdio] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
            anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+           anchor-mcp-bridge --scan <dir> [--json]\n\
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
            {ENV_HANDSHAKE_TOKEN}   One-time handshake token (overridden by --token-env)\n\
@@ -97,12 +105,27 @@ where
     let mut client_id: Option<String> = None;
     let mut token_env_name: String = ENV_HANDSHAKE_TOKEN.to_string();
     let mut doctor = false;
+    let mut scan_dir: Option<String> = None;
+    let mut json_output = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--stdio" => {}
             "--doctor" => {
                 doctor = true;
+            }
+            "--scan" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing directory path for --scan".to_string())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--scan directory cannot be empty".to_string());
+                }
+                scan_dir = Some(trimmed.to_string());
+            }
+            "--json" => {
+                json_output = true;
             }
             "-h" | "--help" => {
                 print_usage();
@@ -151,6 +174,8 @@ where
         client_id: resolved_client_id,
         handshake_token: resolved_token,
         doctor,
+        scan_dir,
+        json_output,
     }))
 }
 
@@ -736,15 +761,546 @@ fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
     res
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanFinding {
+    file: String,
+    line: usize,
+    rule_id: String,
+    sha256_prefix_8: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanReport {
+    root: String,
+    scanned_files: usize,
+    findings: Vec<ScanFinding>,
+}
+
+const SCAN_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    ".next",
+    "build",
+];
+
+const SCAN_FORBIDDEN_SEQUENCES: &[&[&str]] = &[
+    &["chrome", "user data"],
+    &["edge", "user data"],
+    &["bravesoftware"],
+    &["firefox", "profiles"],
+    &["opera software"],
+    &["arc", "user data"],
+    &["microsoft", "protect"],
+    &["microsoft", "credentials"],
+    &["microsoft", "vault"],
+    &["system32", "config"],
+    &["library", "keychains"],
+];
+
+const SCAN_FORBIDDEN_SEGMENTS: &[&str] = &[".ssh", ".gnupg"];
+
+const SCAN_FORBIDDEN_FILENAMES: &[&str] = &[
+    "cookies",
+    "login data",
+    "web data",
+    "local state",
+    "key4.db",
+    "logins.json",
+    "shadow",
+    "sudoers",
+];
+
+const ALLOWED_AV_FIELDS: &[&str] = &["api_key", "password", "oauth_token", "secret", "token"];
+
+fn is_forbidden_scan_path(raw_path: &str) -> bool {
+    let normalized = raw_path.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    if segments
+        .iter()
+        .any(|seg| SCAN_FORBIDDEN_SEGMENTS.contains(seg))
+    {
+        return true;
+    }
+    for seq in SCAN_FORBIDDEN_SEQUENCES {
+        if segments.len() >= seq.len() && segments.windows(seq.len()).any(|w| w == *seq) {
+            return true;
+        }
+    }
+    if let Some(last) = segments.last() {
+        if SCAN_FORBIDDEN_FILENAMES.contains(last) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sha256_prefix_8(material: &str) -> String {
+    let digest = Sha256::digest(material.as_bytes());
+    let mut out = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_valid_av_pointer(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("av://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (eid, field) = match parts.as_slice() {
+        ["entity", eid, field] => (*eid, *field),
+        [eid, field] if *eid != "entity" => (*eid, *field),
+        _ => return false,
+    };
+    if eid.is_empty()
+        || eid.len() > 128
+        || !eid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    ALLOWED_AV_FIELDS.contains(&field.to_ascii_lowercase().as_str())
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn extract_prefixed_token<'a>(line: &'a str, prefix: &str, min_suffix_len: usize) -> Option<&'a str> {
+    let mut search = 0usize;
+    while let Some(rel) = line[search..].find(prefix) {
+        let start = search + rel;
+        let prev_ok = start == 0 || !is_token_char(line.as_bytes()[start - 1]);
+        if prev_ok {
+            let mut end = start + prefix.len();
+            while end < line.len() && is_token_char(line.as_bytes()[end]) {
+                end += 1;
+            }
+            if end - (start + prefix.len()) >= min_suffix_len {
+                return Some(&line[start..end]);
+            }
+        }
+        search = start + prefix.len();
+    }
+    None
+}
+
+fn extract_aws_akia(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"AKIA" {
+            let prev_ok = i == 0 || !is_token_char(bytes[i - 1]);
+            let next_ok = i + 20 == bytes.len() || !is_token_char(bytes[i + 20]);
+            if prev_ok
+                && next_ok
+                && bytes[i + 4..i + 20]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some(&line[i..i + 20]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn detect_line_secret(line: &str) -> Option<(&'static str, String)> {
+    if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+        return Some(("private_key_header", line.trim().to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk-ant-", 12) {
+        return Some(("anthropic_api_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk_live_", 10)
+        .or_else(|| extract_prefixed_token(line, "sk-live-", 10))
+    {
+        return Some(("stripe_live_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "ghp_", 12)
+        .or_else(|| extract_prefixed_token(line, "github_pat_", 12))
+        .or_else(|| extract_prefixed_token(line, "gho_", 12))
+    {
+        return Some(("github_token", tok.to_string()));
+    }
+    if let Some(tok) = extract_aws_akia(line) {
+        return Some(("aws_access_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk-", 16) {
+        return Some(("openai_api_key", tok.to_string()));
+    }
+    None
+}
+
+fn is_dotenv_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env.example" | ".env.template" | ".env.sample"
+    ) {
+        return false;
+    }
+    lower == ".env" || lower.starts_with(".env.")
+}
+
+fn detect_dotenv_secret(line: &str) -> Option<(&'static str, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (raw_k, raw_v) = trimmed.split_once('=')?;
+    let key = raw_k
+        .trim()
+        .strip_prefix("export ")
+        .unwrap_or(raw_k.trim())
+        .trim()
+        .to_ascii_uppercase();
+    let sensitive_key = [
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|frag| key.contains(frag));
+    if !sensitive_key {
+        return None;
+    }
+    let val = raw_v
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    let val_lower = val.to_ascii_lowercase();
+    if val.len() < 6
+        || val.starts_with("${")
+        || val.starts_with("av://")
+        || val_lower.contains("changeme")
+        || val_lower.contains("placeholder")
+        || val_lower.starts_with("your_")
+        || val.chars().all(|c| c == '*' || c == 'x' || c == 'X')
+    {
+        return None;
+    }
+    Some(("dotenv_plaintext_secret", val.to_string()))
+}
+
+fn scan_anchorvault_manifest(
+    rel_file: &str,
+    content: &str,
+    findings: &mut Vec<ScanFinding>,
+) {
+    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+        findings.push(ScanFinding {
+            file: rel_file.to_string(),
+            line: 1,
+            rule_id: "anchorvault_invalid_json".to_string(),
+            sha256_prefix_8: sha256_prefix_8(content),
+        });
+        return;
+    };
+    let Some(bindings) = parsed
+        .get("bindings")
+        .or_else(|| parsed.get("env"))
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    for (env_var, val) in bindings {
+        let line_no = content
+            .lines()
+            .position(|l| l.contains(env_var))
+            .map(|idx| idx + 1)
+            .unwrap_or(1);
+        match val {
+            Value::String(s) => {
+                if detect_line_secret(s).is_some() {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_plaintext_secret".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(s),
+                    });
+                } else if !is_valid_av_pointer(s) {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_invalid_pointer".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(s),
+                    });
+                }
+            }
+            Value::Object(obj) => {
+                if let Some(ptr_str) = obj.get("pointer").and_then(|v| v.as_str()) {
+                    if detect_line_secret(ptr_str).is_some() {
+                        findings.push(ScanFinding {
+                            file: rel_file.to_string(),
+                            line: line_no,
+                            rule_id: "anchorvault_plaintext_secret".to_string(),
+                            sha256_prefix_8: sha256_prefix_8(ptr_str),
+                        });
+                    } else if !is_valid_av_pointer(ptr_str) {
+                        findings.push(ScanFinding {
+                            file: rel_file.to_string(),
+                            line: line_no,
+                            rule_id: "anchorvault_invalid_pointer".to_string(),
+                            sha256_prefix_8: sha256_prefix_8(ptr_str),
+                        });
+                    }
+                } else if let Some(raw_val) = obj
+                    .get("value")
+                    .or_else(|| obj.get("secret"))
+                    .and_then(|v| v.as_str())
+                {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_plaintext_secret".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(raw_val),
+                    });
+                } else if obj
+                    .get("entity_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_invalid_pointer".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(env_var),
+                    });
+                }
+            }
+            _ => {
+                findings.push(ScanFinding {
+                    file: rel_file.to_string(),
+                    line: line_no,
+                    rule_id: "anchorvault_invalid_pointer".to_string(),
+                    sha256_prefix_8: sha256_prefix_8(env_var),
+                });
+            }
+        }
+    }
+}
+
+fn walk_scan_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    scanned_files: &mut usize,
+    findings: &mut Vec<ScanFinding>,
+) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let path_str = path.to_string_lossy();
+        if is_forbidden_scan_path(&path_str) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if SCAN_SKIP_DIRS
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            walk_scan_dir(root, &path, depth + 1, scanned_files, findings);
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_SCAN_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        // 跳过二进制文件（前 4096 字节含 NUL 或非 UTF-8）
+        let probe_len = bytes.len().min(4096);
+        if bytes[..probe_len].contains(&0) {
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        *scanned_files += 1;
+        let rel_file = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if name.eq_ignore_ascii_case(".anchorvault.json") {
+            scan_anchorvault_manifest(&rel_file, content, findings);
+            continue;
+        }
+
+        let dotenv = is_dotenv_file(name);
+        for (idx, line) in content.lines().enumerate() {
+            if let Some((rule_id, matched)) = detect_line_secret(line) {
+                findings.push(ScanFinding {
+                    file: rel_file.clone(),
+                    line: idx + 1,
+                    rule_id: rule_id.to_string(),
+                    sha256_prefix_8: sha256_prefix_8(&matched),
+                });
+            } else if dotenv {
+                if let Some((rule_id, matched)) = detect_dotenv_secret(line) {
+                    findings.push(ScanFinding {
+                        file: rel_file.clone(),
+                        line: idx + 1,
+                        rule_id: rule_id.to_string(),
+                        sha256_prefix_8: sha256_prefix_8(&matched),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// 纯离线只读边防扫描：返回 `(ExitCode, formatted_stdout)`，绝不输出任何密料明文。
+fn run_offline_scan(target_dir: &str, json_output: bool) -> Result<(u8, String), String> {
+    if is_forbidden_scan_path(target_dir) {
+        return Err(format!(
+            "forbidden protected path blocked by Anti-InfoStealer policy: {target_dir}"
+        ));
+    }
+    let path = Path::new(target_dir);
+    if !path.exists() || !path.is_dir() {
+        return Err(format!("scan target is not an existing directory: {target_dir}"));
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_str = canonical.to_string_lossy().to_string();
+    if is_forbidden_scan_path(&canonical_str) {
+        return Err(format!(
+            "forbidden protected path blocked after canonicalize: {canonical_str}"
+        ));
+    }
+
+    let mut scanned_files = 0usize;
+    let mut findings = Vec::new();
+    walk_scan_dir(&canonical, &canonical, 0, &mut scanned_files, &mut findings);
+
+    let report = ScanReport {
+        root: canonical_str,
+        scanned_files,
+        findings,
+    };
+
+    let code = if report.findings.is_empty() { 0 } else { 2 };
+    let rendered = if json_output {
+        let items: Vec<Value> = report
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "file": f.file,
+                    "line": f.line,
+                    "rule_id": f.rule_id,
+                    "sha256_prefix_8": f.sha256_prefix_8,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "root": report.root,
+            "scanned_files": report.scanned_files,
+            "findings_count": report.findings.len(),
+            "findings": items,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    } else if report.findings.is_empty() {
+        format!(
+            "Anchor Vault Offline Scan: CLEAN ({} files scanned, 0 findings)",
+            report.scanned_files
+        )
+    } else {
+        let mut lines = vec![format!(
+            "Anchor Vault Offline Scan: {} finding(s) in {} files",
+            report.findings.len(),
+            report.scanned_files
+        )];
+        for f in &report.findings {
+            lines.push(format!(
+                "  {}:{} [{}] sha256:{}",
+                f.file, f.line, f.rule_id, f.sha256_prefix_8
+            ));
+        }
+        lines.join("\n")
+    };
+
+    Ok((code, rendered))
+}
+
 fn main() -> ExitCode {
     let config = match parse_args() {
         Ok(Some(cfg)) => cfg,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("anchor-mcp-bridge: {msg}");
-            return ExitCode::from(2);
+            return ExitCode::from(1);
         }
     };
+
+    if let Some(scan_dir) = config.scan_dir.as_deref() {
+        match run_offline_scan(scan_dir, config.json_output) {
+            Ok((code, output)) => {
+                println!("{output}");
+                return ExitCode::from(code);
+            }
+            Err(err) => {
+                eprintln!("anchor-mcp-bridge --scan error: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     if config.doctor {
         match run_doctor(&config) {
@@ -857,6 +1413,8 @@ mod tests {
             client_id: Some("cursor".to_string()),
             handshake_token: Some("avm_tok".to_string()),
             doctor: true,
+            scan_dir: None,
+            json_output: false,
         };
         let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
         assert_eq!(report.client_id, "cursor");
@@ -870,5 +1428,97 @@ mod tests {
         assert_eq!(first["method"], "initialize");
         assert_eq!(first["params"]["client_id"], "cursor");
         assert_eq!(first["params"]["handshake_token"], "avm_tok");
+    }
+
+    fn make_temp_scan_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_bridge_scan_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp scan dir");
+        dir
+    }
+
+    #[test]
+    fn scan_clean_dir_returns_exit_0() {
+        let dir = make_temp_scan_dir("clean");
+        fs::write(dir.join("index.ts"), "export const apiKey = process.env.OPENAI_API_KEY;\n")
+            .unwrap();
+        fs::write(
+            dir.join(".anchorvault.json"),
+            r#"{"schema_version":"1.0","bindings":{"OPENAI_API_KEY":"av://entity/ent_1/api_key"}}"#,
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 0, "output={output}");
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_detects_secret_returns_exit_2_and_zero_plaintext() {
+        let dir = make_temp_scan_dir("secret");
+        let fake_secret = "sk-live-r415-never-print-this-987654321";
+        fs::write(
+            dir.join("config.ts"),
+            format!("const STRIPE_KEY = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 2, "output={output}");
+        assert!(
+            !output.contains(fake_secret),
+            "scan output MUST NEVER contain raw plaintext secret"
+        );
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 1);
+        let f = &parsed["findings"][0];
+        assert_eq!(f["rule_id"], "stripe_live_key");
+        assert_eq!(f["line"], 1);
+        assert_eq!(f["sha256_prefix_8"].as_str().unwrap().len(), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_detects_invalid_anchorvault_json_pointer_or_plaintext_returns_exit_2() {
+        let dir = make_temp_scan_dir("manifest_bad");
+        let leaked = "sk-live-manifest-leak-1234567890";
+        fs::write(
+            dir.join(".anchorvault.json"),
+            format!(
+                r#"{{"bindings":{{"GOOD":"av://entity/ent_1/api_key","BAD_PTR":"av://entity/../api_key","LEAKED":"{leaked}"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 2, "output={output}");
+        assert!(!output.contains(leaked), "manifest plaintext must never echo");
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_rejects_forbidden_browser_dpapi_or_ssh_path_returns_exit_1() {
+        for forbidden in [
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            "/home/alice/.ssh",
+        ] {
+            let err = run_offline_scan(forbidden, false)
+                .expect_err("forbidden path must fail with exit code 1");
+            assert!(
+                err.contains("forbidden"),
+                "expected forbidden error for {forbidden}, got {err}"
+            );
+        }
     }
 }
