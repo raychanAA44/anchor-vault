@@ -9,7 +9,6 @@
     isPrivacyMaskBlockedError,
     listMcpPendingAuth,
     manageMcpWhitelist,
-    MCP_OUTWARD_TOOL_WHITELIST,
     resolveMcpAuth,
     revokeAllMcpLeases,
     setMcpEnabled,
@@ -425,8 +424,8 @@
   <details class="mhp-details">
     <summary class="mhp-summary f-mono">
       {zh
-        ? `外向能力契约（13 正交原语 + ${MCP_OUTWARD_TOOL_WHITELIST.length} 项兼容白名单 · 邮件数据零权限隔离）`
-        : `Outward Tool Scope (13 orthogonal primitives + ${MCP_OUTWARD_TOOL_WHITELIST.length} legacy · Mail isolated)`}
+        ? "外向能力契约（5 大能力域 · 邮件数据零权限隔离）"
+        : "Outward Tool Scope (5 domains · Mail isolated)"}
     </summary>
     <div class="mhp-badges f-mono">
       <span class="mhp-badge" title="vault.query · vault.scan · vault.probe · vault.compile">
