@@ -7,6 +7,7 @@
 pub mod ai_provider;
 pub mod autofill_index;
 pub mod backup;
+pub mod biometric;
 pub mod bip39;
 pub mod clipboard;
 pub mod crypto;

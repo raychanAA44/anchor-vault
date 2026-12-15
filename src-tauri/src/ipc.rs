@@ -2895,7 +2895,53 @@ impl<'de> serde::Deserialize<'de> for EnvelopeFormatVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BiometricStatus {
+    AvailableEnrolled,
+    AvailableNotEnrolled,
+    HardwareUnavailable,
     DisabledNoDpapi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BiometricStatusDto {
+    pub status: BiometricStatus,
+    pub enrolled: bool,
+    pub generation: u64,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyReauthRequest {
+    #[zeroize(skip)]
+    pub method: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl std::fmt::Debug for VerifyReauthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyReauthRequest")
+            .field("method", &self.method)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyReauthResponse {
+    pub ok: bool,
+    pub method: String,
+    pub verified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

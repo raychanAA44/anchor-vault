@@ -1585,7 +1585,7 @@ pub fn vault_clear_clipboard_now(
 }
 
 // ---------------------------------------------------------------------------
-// 25 生物解锁：本机无 DPAPI/CNG，诚实 not_implemented；保留 DisabledNoDpapi。
+// 25 生物解锁与高敏二次核验：PC Windows Hello + CNG/TPM KSP（零裸 DPAPI、零 tokio）。
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1594,15 +1594,69 @@ pub struct V6BiometricResponse {
     pub unlocked: bool,
 }
 
+fn extract_main_window_hwnd(app: &AppHandle) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        app.get_webview_window("main")
+            .and_then(|win| win.hwnd().ok())
+            .map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_biometric_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::ipc::BiometricStatusDto, IpcError> {
+    Ok(state.biometric_status())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_enroll_biometric(
+    app: AppHandle,
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::ipc::BiometricStatusDto, IpcError> {
+    let hwnd = extract_main_window_hwnd(&app);
+    state.enroll_biometric(hwnd)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_disable_biometric(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::ipc::BiometricStatusDto, IpcError> {
+    Ok(state.disable_biometric())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_unlock_with_biometric(
-    _state: State<'_, VaultRuntime>,
+    app: AppHandle,
+    state: State<'_, VaultRuntime>,
 ) -> Result<V6BiometricResponse, IpcError> {
-    Err(IpcError {
-        code: IpcErrorCode::NotImplemented,
-        message: "生物解锁未实现".to_string(),
-        detail: Some("LOCAL ONLY — no DPAPI/CNG; biometric_status=disabled_no_dpapi; 禁 DPAPI 回退".to_string()),
+    let epoch = state.session_epoch();
+    let hwnd = extract_main_window_hwnd(&app);
+    let prepared = state.prepare_unlock_with_biometric(hwnd)?;
+    state.install_unlocked(epoch, prepared)?;
+    let status = state.biometric_status().status;
+    let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "biometric" }));
+    Ok(V6BiometricResponse {
+        biometric_status: status,
+        unlocked: true,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_verify_reauth(
+    app: AppHandle,
+    state: State<'_, VaultRuntime>,
+    request: crate::ipc::VerifyReauthRequest,
+) -> Result<crate::ipc::VerifyReauthResponse, IpcError> {
+    let hwnd = extract_main_window_hwnd(&app);
+    state.verify_reauth(&request, hwnd)
 }
 
 // ---------------------------------------------------------------------------

@@ -347,8 +347,16 @@ fn ipc_05_full_masking_rust_gate_wired() {
 
 #[test]
 fn ipc_06_biometric_safe_degrade() {
-    assert!(V6_RS.contains("LOCAL ONLY"));
+    assert!(
+        V6_RS.contains("prepare_unlock_with_biometric"),
+        "v1.0 生物解锁必须走 Windows Hello + TPM KSP 硬件通道"
+    );
+    assert!(
+        V6_RS.contains("vault_verify_reauth"),
+        "高敏二次核验入口必须注册"
+    );
     assert!(!V6_RS.contains("dpapi_decrypt"), "禁 DPAPI 解密第三方数据");
+    assert!(!V6_RS.contains("CryptProtectData"), "严禁裸 DPAPI 存明文 DEK");
 }
 
 #[test]
