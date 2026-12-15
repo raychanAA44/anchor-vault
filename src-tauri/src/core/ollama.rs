@@ -61,6 +61,17 @@ pub fn sanitize_local_prompt_for_ollama<S1: AsRef<str>, S2: AsRef<str>>(
     crate::local_engine::airlock::sanitize_outbound(prompt, active_mail_otps, context_secrets)
 }
 
+/// 判定模型标识是否为 Ollama 云端路由模型（`:cloud` / `-cloud` / `:cloud/`），用于硬拦截静默出境。
+pub fn is_ollama_cloud_model(model_id: &str) -> bool {
+    let normalized = model_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.ends_with(":cloud")
+        || normalized.contains("-cloud")
+        || normalized.contains(":cloud/")
+}
+
 /// 唯一本机 Ollama `127.0.0.1` 回环连接入口（复用既有单一白名单挂牌，零 DNS 解析）。
 fn connect_ollama_loopback(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
     // 严禁 DNS：直接构造 loopback IPv4 SocketAddr。
@@ -121,6 +132,20 @@ pub fn chat_ollama_sanitized_on_port<S1: AsRef<str>, S2: AsRef<str>>(
             };
         }
     };
+
+    if is_ollama_cloud_model(&model) {
+        return OllamaChatResult {
+            online: false,
+            model: Some(model),
+            reply: None,
+            redacted_count,
+            latency_ms: started.elapsed().as_millis() as u64,
+            fallback_reason: Some(
+                "OLLAMA_CLOUD_MODEL_BLOCKED: 检测到 Ollama :cloud 远程路由模型，已硬拦截以防静默出境；请设置 OLLAMA_NO_CLOUD=1 并切换至纯本地量化模型（推荐 Q4_K_M 及以上）。"
+                    .to_string(),
+            ),
+        };
+    }
 
     let body = serde_json::json!({
         "model": model,
@@ -797,5 +822,54 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("128 KiB"));
+    }
+
+    #[test]
+    fn is_ollama_cloud_model_detects_cloud_and_allows_local() {
+        for blocked in [
+            "qwen3:32b-cloud",
+            "llama3:cloud",
+            "deepseek-r1:cloud",
+            "  DEEPSEEK-R1:CLOUD  ",
+            "vendor/model:cloud/latest",
+        ] {
+            assert!(
+                is_ollama_cloud_model(blocked),
+                "expected cloud model to be blocked: {blocked}"
+            );
+        }
+        for allowed in ["gemma4:27b-q4_k_m", "qwen3.5:9b", "qwen2.5:7b", "", "   "] {
+            assert!(
+                !is_ollama_cloud_model(allowed),
+                "expected local model to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_ollama_sanitized_blocks_cloud_model_before_tcp() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let res = chat_ollama_sanitized_on_port(
+            port,
+            "summary",
+            "hello",
+            &[] as &[&str],
+            &[] as &[&str],
+            Some("qwen3:32b-cloud"),
+        );
+        assert!(!res.online);
+        assert!(res.reply.is_none());
+        let reason = res.fallback_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("OLLAMA_CLOUD_MODEL_BLOCKED"),
+            "unexpected reason: {reason}"
+        );
+        assert!(
+            reason.contains("OLLAMA_NO_CLOUD=1"),
+            "expected OLLAMA_NO_CLOUD=1 guidance: {reason}"
+        );
     }
 }

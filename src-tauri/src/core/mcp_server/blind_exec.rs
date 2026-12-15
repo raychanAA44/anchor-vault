@@ -549,6 +549,31 @@ pub fn scrub_secret_four_encodings(input: &str, secrets: &[&str]) -> (String, u3
     (text, total_replaced)
 }
 
+#[cfg(windows)]
+const CLEANROOM_ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "PATHEXT",
+    "WINDIR",
+];
+
+#[cfg(not(windows))]
+const CLEANROOM_ENV_WHITELIST: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TERM"];
+
+/// 子进程环境变量净室：先 `env_clear()` 清除宿主全部环境变量，仅回填 OS 最小运行白名单。
+fn apply_cleanroom_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in CLEANROOM_ENV_WHITELIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
 /// 直拉受控子进程并瞬时注入单一环境变量，退出后对 stdout/stderr 强制执行 4 编码反回显 + airlock 抹除。
 pub fn execute_blind_command(
     program: &str,
@@ -563,12 +588,15 @@ pub fn execute_blind_command(
     let clean_env = validate_env_var_name(env_var_name)?;
     let capped_timeout = timeout_secs.clamp(1, MAX_BLIND_EXEC_TIMEOUT_SECS);
 
-    let mut child = Command::new(&clean_program)
-        .args(args)
-        .env(&clean_env, secret.as_str())
+    let mut cmd = Command::new(&clean_program);
+    cmd.args(args);
+    apply_cleanroom_env(&mut cmd);
+    cmd.env(&clean_env, secret.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| IpcError::storage(format!("启动受控子进程失败: {e}")))?;
 
@@ -665,4 +693,59 @@ pub fn execute_blind_command(
         timed_out,
         executed_at_ms: now_ms,
     })
+}
+
+#[cfg(test)]
+mod cleanroom_tests {
+    use super::*;
+
+    #[test]
+    fn execute_blind_command_clears_host_env_and_scrubs_injected_secret() {
+        const SENTINEL_KEY: &str = "AV_HOST_LEAK_SENTINEL";
+        const SENTINEL_VAL: &str = "host_secret_value_r414";
+        const INJECTED_KEY: &str = "AV_TEST_BLIND_SECRET";
+        const INJECTED_VAL: &str = "sk-blind-cleanroom-9876543210";
+
+        std::env::set_var(SENTINEL_KEY, SENTINEL_VAL);
+
+        let script = format!(
+            "const s = process.env.{SENTINEL_KEY} || ''; \
+             const k = process.env.{INJECTED_KEY} || ''; \
+             console.log('SENTINEL=' + s + '|HAS_INJECTED=' + (k.length > 0) + '|ECHO=' + k);"
+        );
+        let secret = Zeroizing::new(INJECTED_VAL.to_string());
+        let res = execute_blind_command(
+            "node",
+            &["-e".to_string(), script],
+            INJECTED_KEY,
+            &secret,
+            &[],
+            10,
+            1_700_000_000_000,
+        );
+
+        std::env::remove_var(SENTINEL_KEY);
+
+        let out = res.expect("node blind exec should succeed");
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert!(!out.timed_out);
+        assert!(
+            out.stdout.contains("SENTINEL=|HAS_INJECTED=true|"),
+            "host sentinel leaked or injected secret missing: {}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains(SENTINEL_VAL),
+            "host sentinel value must never appear in child stdout"
+        );
+        assert!(
+            !out.stdout.contains(INJECTED_VAL),
+            "injected secret must be scrubbed from stdout"
+        );
+        assert!(
+            out.redacted_count >= 1,
+            "expected at least 1 redaction for echoed secret, got {}",
+            out.redacted_count
+        );
+    }
 }

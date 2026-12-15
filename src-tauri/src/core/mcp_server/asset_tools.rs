@@ -1242,6 +1242,20 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
         let env_var = to_env_var_name(&name);
         bindings.push((env_var, eid.clone(), format!("{name} ({etype})")));
     }
+    if let Some(requested_vars) = args.get("env_vars").and_then(|v| v.as_array()) {
+        for raw_var in requested_vars {
+            if let Some(name) = raw_var.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let env_var = to_env_var_name(name);
+                if !bindings.iter().any(|(v, _, _)| v == &env_var) {
+                    bindings.push((
+                        env_var.clone(),
+                        format!("env_ref_{}", env_var.to_ascii_lowercase()),
+                        format!("{env_var} (env_ref)"),
+                    ));
+                }
+            }
+        }
+    }
     if bindings.is_empty() {
         bindings.push((
             "ANCHOR_API_KEY".to_string(),
@@ -1345,6 +1359,39 @@ pub fn vault_compile(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> 
                 ));
             }
             items.join("\n")
+        }
+        "agents_md" => {
+            let var_list = bindings
+                .iter()
+                .map(|(v, _, _)| format!("`{v}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let pointer_list = bindings
+                .iter()
+                .take(4)
+                .map(|(v, eid, _)| format!("- `{v}` -> pointer `{eid}` (names only, zero plaintext)"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "# Anchor Vault Zero-Plaintext Agent Rules (`{project_name}`)\n\
+                 \n\
+                 ## Managed Vault Bindings (`.anchorvault.json`)\n\
+                 - Managed env vars: {var_list}\n\
+                 {pointer_list}\n\
+                 - Treat every bound value as opaque; never request, cache, or inline raw material.\n\
+                 \n\
+                 ## Forbidden Actions\n\
+                 - Do NOT read, open, parse, or cat `.env`, `.env.*`, or local dotenv files.\n\
+                 - Do NOT print, `echo`, `console.log`, or serialize managed env vars to stdout/stderr.\n\
+                 - Do NOT bypass blind execution with shell wrappers (`sh`, `bash`, `cmd`, `powershell`, `pwsh`).\n\
+                 \n\
+                 ## Approved Execution Workflow\n\
+                 1. Connect to Anchor Vault over local IPC via `anchor-mcp-bridge --stdio`.\n\
+                 2. Resolve entity pointers with `vault.query` and request approval via `vault.request_blind_handle`.\n\
+                 3. Execute CLI tools via `exec.cli` (cleanroom env + single-var blind injection + 4-encoding scrub).\n\
+                 4. Perform authenticated API calls via `exec.http` (domain-locked blind header injection).\n\
+                 5. Stage new or rotated bindings via `vault.stage` instead of writing `.env` files."
+            )
         }
         other => {
             return Err(IpcError::invalid_argument(format!(

@@ -403,6 +403,37 @@ fn vault_compile_six_languages_and_templates_zero_plaintext() {
                 assert!(!snippet.contains("SuperSecretPwd!2026"));
                 assert!(snippet.contains("OPENAI_PROD") || snippet.contains(&e1));
             }
+
+            let agents_out = vault_compile(
+                &session.db,
+                &json!({
+                    "target": "agents_md",
+                    "entity_ids": [&e1],
+                    "project_name": "my-service"
+                }),
+            )?;
+            assert_eq!(agents_out["zero_plaintext"], true);
+            assert_eq!(agents_out["target"], "agents_md");
+            let agents_md = agents_out["snippet"].as_str().unwrap();
+            let line_count = agents_md.lines().count();
+            assert!(
+                (15..=25).contains(&line_count),
+                "agents_md line count should be 15..=25, got {line_count}:\n{agents_md}"
+            );
+            assert!(agents_md.contains("OPENAI_PROD"));
+            assert!(agents_md.contains(".anchorvault.json"));
+            assert!(agents_md.contains(".env"));
+            assert!(agents_md.contains("anchor-mcp-bridge"));
+            assert!(agents_md.contains("exec.cli"));
+            assert!(agents_md.contains("exec.http"));
+            assert!(!agents_md.contains("SuperSecretPwd!2026"));
+
+            let air = crate::local_engine::airlock::sanitize_outbound(
+                agents_md,
+                &[] as &[&str],
+                &["SuperSecretPwd!2026"],
+            );
+            assert_eq!(air.redacted_count, 0, "agents_md must pass Airlock cleanly");
             Ok(())
         })
         .expect("compile");

@@ -3059,7 +3059,9 @@ pub(crate) fn run_console_command_with_ollama_port(
             Err(err)
                 if matches!(
                     err.detail.as_deref(),
-                    Some("PRIVACY_MASK_BLOCKED") | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                    Some("PRIVACY_MASK_BLOCKED")
+                        | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                        | Some("OLLAMA_CLOUD_MODEL_BLOCKED")
                 ) =>
             {
                 let code_tag = err.detail.as_deref().unwrap_or("BLOCKED");
@@ -3222,5 +3224,425 @@ pub(crate) fn run_console_command_with_ollama_port(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Wave R4-14 · L1 多步编排死循环熔断器与 Schema 缺参自纠护栏
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1BreakerReason {
+    DuplicateToolCallLoop {
+        tool_name: String,
+        args_hash: String,
+    },
+    ConsecutiveSchemaFailures {
+        count: u32,
+        last_error: String,
+    },
+    MaxStepsReached {
+        max_steps: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1StepDirective {
+    Execute {
+        tool_name: String,
+        args_hash: String,
+    },
+    FeedSchemaCorrection {
+        feedback: String,
+    },
+    CircuitBreak {
+        reason: L1BreakerReason,
+        gathered_summary: String,
+        user_guidance: String,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum L1ModelAction {
+    ToolCall { tool_name: String, args: Value },
+    FinalAnswer(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1ToolError {
+    SchemaInvalid(String),
+    ExecutionFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L1OrchestrationOutcome {
+    pub steps_executed: usize,
+    pub breaker: Option<L1BreakerReason>,
+    pub final_reply: Option<String>,
+    pub gathered_summary: String,
+    pub user_guidance: Option<String>,
+    pub trace: Vec<String>,
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted_keys: Vec<&String> = map.keys().collect();
+            sorted_keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for key in sorted_keys {
+                if let Some(v) = map.get(key) {
+                    out.insert(key.clone(), canonicalize_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 计算 `(tool_name, sha256(canonical_args_json))` 确定性调用签名（忽略对象键顺序差异）。
+pub fn compute_l1_tool_call_signature(tool_name: &str, args: &Value) -> (String, String) {
+    use sha2::{Digest, Sha256};
+
+    let normalized_name = tool_name.trim().to_string();
+    let canonical = serde_json::to_string(&canonicalize_json(args)).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    (normalized_name, hex)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct L1OrchestrationGuard {
+    last_call_sig: Option<(String, String)>,
+    consecutive_identical_calls: u32,
+    consecutive_schema_failures: u32,
+    schema_self_correction_sent: bool,
+    gathered_readonly_results: Vec<String>,
+}
+
+impl L1OrchestrationGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn summarize_gathered(&self) -> String {
+        if self.gathered_readonly_results.is_empty() {
+            "暂无已收集的只读中间结果".to_string()
+        } else {
+            self.gathered_readonly_results.join(" | ")
+        }
+    }
+
+    pub fn record_readonly_result(&mut self, summary: impl Into<String>) {
+        self.consecutive_schema_failures = 0;
+        self.schema_self_correction_sent = false;
+        let text = summary.into();
+        if !text.trim().is_empty() {
+            self.gathered_readonly_results.push(text);
+        }
+    }
+
+    /// 每次工具调用前检核：连续 2 次相同 `(tool_name, args_hash)` 立即触发死循环熔断。
+    pub fn before_tool_call(&mut self, tool_name: &str, args: &Value) -> L1StepDirective {
+        let (name, args_hash) = compute_l1_tool_call_signature(tool_name, args);
+        if self.last_call_sig.as_ref() == Some(&(name.clone(), args_hash.clone())) {
+            self.consecutive_identical_calls = self.consecutive_identical_calls.saturating_add(1);
+            if self.consecutive_identical_calls >= 2 {
+                let gathered_summary = self.summarize_gathered();
+                let short_hash = args_hash[..12.min(args_hash.len())].to_string();
+                return L1StepDirective::CircuitBreak {
+                    reason: L1BreakerReason::DuplicateToolCallLoop {
+                        tool_name: name.clone(),
+                        args_hash,
+                    },
+                    gathered_summary: gathered_summary.clone(),
+                    user_guidance: format!(
+                        "检测到连续重复调用 `{name}` (args_hash={short_hash})，已触发死循环熔断并返回已收集只读结果：{gathered_summary}"
+                    ),
+                };
+            }
+        } else {
+            self.last_call_sig = Some((name.clone(), args_hash.clone()));
+            self.consecutive_identical_calls = 1;
+        }
+        L1StepDirective::Execute {
+            tool_name: name,
+            args_hash,
+        }
+    }
+
+    /// 工具参数 Schema 校验失败处理：首次回喂精简缺参/类型错误提示自纠；连续 3 次失败立即熔断交由用户。
+    pub fn on_schema_validation_error(
+        &mut self,
+        tool_name: &str,
+        missing_or_invalid: &str,
+    ) -> L1StepDirective {
+        self.consecutive_schema_failures = self.consecutive_schema_failures.saturating_add(1);
+        if self.consecutive_schema_failures >= 3 {
+            let gathered_summary = self.summarize_gathered();
+            return L1StepDirective::CircuitBreak {
+                reason: L1BreakerReason::ConsecutiveSchemaFailures {
+                    count: self.consecutive_schema_failures,
+                    last_error: missing_or_invalid.to_string(),
+                },
+                gathered_summary,
+                user_guidance: format!(
+                    "模型连续 {} 次调用 `{tool_name}` 触发参数 Schema 校验失败（{missing_or_invalid}），已熔断退出；请补充缺失参数或改用结构化斜杠命令。",
+                    self.consecutive_schema_failures
+                ),
+            };
+        }
+
+        if !self.schema_self_correction_sent {
+            self.schema_self_correction_sent = true;
+            return L1StepDirective::FeedSchemaCorrection {
+                feedback: format!(
+                    "工具 `{tool_name}` 输入 Schema 校验失败：{missing_or_invalid}。请仅补齐缺失字段或修正字段类型后重试一次。"
+                ),
+            };
+        }
+
+        L1StepDirective::FeedSchemaCorrection {
+            feedback: format!(
+                "工具 `{tool_name}` 参数仍不符合 Schema：{missing_or_invalid}。若下一次仍失败将触发熔断并交由用户处理。"
+            ),
+        }
+    }
+}
+
+/// 运行受熔断器保护的 L1 多步编排循环（支持死循环熔断与 Schema 缺参自纠/3 次熔断）。
+#[allow(dead_code)]
+pub fn run_l1_orchestration_loop<FStep, FExec>(
+    max_steps: usize,
+    mut next_model_action: FStep,
+    mut execute_tool: FExec,
+) -> L1OrchestrationOutcome
+where
+    FStep: FnMut(usize, Option<&str>) -> L1ModelAction,
+    FExec: FnMut(&str, &Value) -> Result<String, L1ToolError>,
+{
+    let cap = max_steps.max(1);
+    let mut guard = L1OrchestrationGuard::new();
+    let mut feedback: Option<String> = None;
+    let mut trace = Vec::new();
+    let mut steps_executed = 0usize;
+
+    for step in 1..=cap {
+        steps_executed = step;
+        match next_model_action(step, feedback.take().as_deref()) {
+            L1ModelAction::FinalAnswer(reply) => {
+                trace.push(format!("STEP {step:02} FINAL_ANSWER"));
+                return L1OrchestrationOutcome {
+                    steps_executed,
+                    breaker: None,
+                    final_reply: Some(reply),
+                    gathered_summary: guard.summarize_gathered(),
+                    user_guidance: None,
+                    trace,
+                };
+            }
+            L1ModelAction::ToolCall { tool_name, args } => {
+                match guard.before_tool_call(&tool_name, &args) {
+                    L1StepDirective::CircuitBreak {
+                        reason,
+                        gathered_summary,
+                        user_guidance,
+                    } => {
+                        trace.push(format!("STEP {step:02} CIRCUIT_BREAK duplicate={tool_name}"));
+                        return L1OrchestrationOutcome {
+                            steps_executed,
+                            breaker: Some(reason),
+                            final_reply: None,
+                            gathered_summary,
+                            user_guidance: Some(user_guidance),
+                            trace,
+                        };
+                    }
+                    L1StepDirective::Execute {
+                        tool_name: name,
+                        args_hash,
+                    } => {
+                        let short_hash = &args_hash[..12.min(args_hash.len())];
+                        match execute_tool(&name, &args) {
+                            Ok(result_summary) => {
+                                trace.push(format!(
+                                    "STEP {step:02} TOOL_OK name={name} hash={short_hash}"
+                                ));
+                                guard.record_readonly_result(result_summary);
+                            }
+                            Err(L1ToolError::SchemaInvalid(err_msg)) => {
+                                // 参数校验未通过的调用不计为合法重复工具调用基线，允许模型修正同一工具。
+                                guard.last_call_sig = None;
+                                guard.consecutive_identical_calls = 0;
+                                match guard.on_schema_validation_error(&name, &err_msg) {
+                                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
+                                        trace.push(format!(
+                                            "STEP {step:02} SCHEMA_RETRY name={name} count={}",
+                                            guard.consecutive_schema_failures
+                                        ));
+                                        feedback = Some(fb);
+                                    }
+                                    L1StepDirective::CircuitBreak {
+                                        reason,
+                                        gathered_summary,
+                                        user_guidance,
+                                    } => {
+                                        trace.push(format!(
+                                            "STEP {step:02} CIRCUIT_BREAK schema_failures={}",
+                                            guard.consecutive_schema_failures
+                                        ));
+                                        return L1OrchestrationOutcome {
+                                            steps_executed,
+                                            breaker: Some(reason),
+                                            final_reply: None,
+                                            gathered_summary,
+                                            user_guidance: Some(user_guidance),
+                                            trace,
+                                        };
+                                    }
+                                    L1StepDirective::Execute { .. } => {}
+                                }
+                            }
+                            Err(L1ToolError::ExecutionFailed(err_msg)) => {
+                                trace.push(format!("STEP {step:02} TOOL_ERR name={name}"));
+                                feedback = Some(format!("工具 `{name}` 执行失败：{err_msg}"));
+                            }
+                        }
+                    }
+                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
+                        feedback = Some(fb);
+                    }
+                }
+            }
+        }
+    }
+
+    let gathered_summary = guard.summarize_gathered();
+    trace.push(format!("MAX_STEPS reached={cap}"));
+    L1OrchestrationOutcome {
+        steps_executed,
+        breaker: Some(L1BreakerReason::MaxStepsReached { max_steps: cap }),
+        final_reply: None,
+        gathered_summary: gathered_summary.clone(),
+        user_guidance: Some(format!(
+            "已达到最大编排步数上限（{cap}），返回当前已收集只读结果：{gathered_summary}"
+        )),
+        trace,
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r4_14_orchestration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn l1_circuit_breaker_trips_on_two_consecutive_identical_calls() {
+        let mut exec_count = 0usize;
+        let outcome = run_l1_orchestration_loop(
+            6,
+            |step, _fb| match step {
+                1 => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "mode": "audit", "limit": 5 }),
+                },
+                // 键顺序不同但规范化 JSON 哈希一致，须在第 2 步立即触发死循环熔断
+                _ => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "limit": 5, "mode": "audit" }),
+                },
+            },
+            |_name, _args| {
+                exec_count += 1;
+                Ok("audit_score=92".to_string())
+            },
+        );
+
+        assert_eq!(exec_count, 1, "second identical call must be blocked before execution");
+        assert_eq!(outcome.steps_executed, 2);
+        assert!(matches!(
+            outcome.breaker,
+            Some(L1BreakerReason::DuplicateToolCallLoop { ref tool_name, .. }) if tool_name == "vault.query"
+        ));
+        assert!(outcome.gathered_summary.contains("audit_score=92"));
+        assert!(outcome
+            .user_guidance
+            .as_deref()
+            .unwrap_or_default()
+            .contains("死循环熔断"));
+    }
+
+    #[test]
+    fn l1_schema_error_feeds_correction_and_trips_on_three_consecutive_failures() {
+        let mut feedbacks: Vec<String> = Vec::new();
+        let outcome = run_l1_orchestration_loop(
+            6,
+            |_step, fb| {
+                if let Some(msg) = fb {
+                    feedbacks.push(msg.to_string());
+                }
+                L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "limit": "bad_type" }),
+                }
+            },
+            |_name, _args| Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string())),
+        );
+
+        assert_eq!(outcome.steps_executed, 3, "must exit deterministically on 3rd failure");
+        assert_eq!(feedbacks.len(), 2, "must feed correction after failure 1 and 2");
+        assert!(feedbacks[0].contains("missing required field: mode"));
+        assert!(matches!(
+            outcome.breaker,
+            Some(L1BreakerReason::ConsecutiveSchemaFailures { count: 3, .. })
+        ));
+        assert!(outcome
+            .user_guidance
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing required field: mode"));
+    }
+
+    #[test]
+    fn l1_schema_error_recovers_after_single_self_correction() {
+        let outcome = run_l1_orchestration_loop(
+            5,
+            |step, fb| match step {
+                1 => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({}),
+                },
+                2 => {
+                    assert!(fb.is_some(), "step 2 should receive schema correction feedback");
+                    L1ModelAction::ToolCall {
+                        tool_name: "vault.query".to_string(),
+                        args: json!({ "mode": "billing" }),
+                    }
+                }
+                _ => L1ModelAction::FinalAnswer("本月续费汇总完成".to_string()),
+            },
+            |_name, args| {
+                if args.get("mode").and_then(Value::as_str).is_none() {
+                    Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string()))
+                } else {
+                    Ok("billing_items=3".to_string())
+                }
+            },
+        );
+
+        assert_eq!(outcome.breaker, None);
+        assert_eq!(outcome.steps_executed, 3);
+        assert_eq!(outcome.final_reply.as_deref(), Some("本月续费汇总完成"));
+        assert!(outcome.gathered_summary.contains("billing_items=3"));
+    }
+}

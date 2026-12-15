@@ -196,6 +196,46 @@ fn connect_ai_tcp(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStr
     TcpStream::connect_timeout(&addr, timeout)
 }
 
+/// 校验 `ollama_native` 模型标识：硬拦截 `:cloud` / `-cloud` 远程路由模型，防止本机回环静默转云。
+pub fn assert_ollama_model_is_local(
+    protocol: AiProviderProtocol,
+    model_id: &str,
+    fast_model_id: Option<&str>,
+) -> Result<(), IpcError> {
+    if protocol != AiProviderProtocol::OllamaNative {
+        return Ok(());
+    }
+    let blocked = if crate::ollama::is_ollama_cloud_model(model_id) {
+        Some(model_id.trim())
+    } else {
+        fast_model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && crate::ollama::is_ollama_cloud_model(m))
+    };
+    if let Some(bad_model) = blocked {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!(
+                "检测到 Ollama 云端路由模型 `{bad_model}`，已硬拦截以防静默出境；请设置 OLLAMA_NO_CLOUD=1 并改用纯本地量化模型（推荐 Q4_K_M 及以上）"
+            ),
+            detail: Some("OLLAMA_CLOUD_MODEL_BLOCKED".to_string()),
+        });
+    }
+    Ok(())
+}
+
+/// 统一校验 AI Provider 端点与本地模型策略（供配置保存/探活/推理复用）。
+#[allow(dead_code)]
+pub fn validate_provider_config(
+    protocol: AiProviderProtocol,
+    base_url: &str,
+    model_id: &str,
+    fast_model_id: Option<&str>,
+) -> Result<ParsedAiEndpoint, IpcError> {
+    assert_ollama_model_is_local(protocol, model_id, fast_model_id)?;
+    parse_and_validate_endpoint(protocol, base_url)
+}
+
 /// 全防窥态校验：L2 出境请求必须被 `PRIVACY_MASK_BLOCKED` 阻断；L1 回环放行。
 pub fn assert_privacy_mask_allows_provider(
     protocol: AiProviderProtocol,
@@ -251,6 +291,7 @@ pub fn build_protocol_http_request(
     max_tokens: u32,
     api_key: Option<&str>,
 ) -> Result<Zeroizing<String>, IpcError> {
+    assert_ollama_model_is_local(protocol, model_id, None)?;
     let (path, body_json, extra_headers) = match protocol {
         AiProviderProtocol::OllamaNative => {
             let p = if base_path.is_empty() {
@@ -804,6 +845,34 @@ pub fn invoke_provider_for_session(
         return Err(err);
     }
 
+    // 1.5 Ollama :cloud 远程路由硬拦截（零静默出境）
+    if let Err(err) = assert_ollama_model_is_local(
+        provider.protocol,
+        &provider.model_id,
+        provider.fast_model_id.as_deref(),
+    ) {
+        let _ = repo_ai::insert_ai_trace(
+            &session.db,
+            &NewAiTrace {
+                session_id,
+                provider_id: Some(&provider.id),
+                protocol: provider.protocol.as_str(),
+                model_id: &provider.model_id,
+                route_tier,
+                outcome: "blocked",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                latency_ms: 0,
+                cred_sha256_prefix: None,
+                airlock_redacted_count: 0,
+                detail: "OLLAMA_CLOUD_MODEL_BLOCKED",
+                created_at: now_ms,
+            },
+        );
+        return Err(err);
+    }
+
     // 2. 端点与反 SSRF 校验
     let endpoint = parse_and_validate_endpoint(provider.protocol, &provider.base_url)?;
 
@@ -934,6 +1003,7 @@ pub fn test_provider_connection(
         Err(err) => {
             if err.detail.as_deref() == Some("PRIVACY_MASK_BLOCKED")
                 || err.detail.as_deref() == Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                || err.detail.as_deref() == Some("OLLAMA_CLOUD_MODEL_BLOCKED")
             {
                 return Err(err);
             }
@@ -953,3 +1023,63 @@ pub fn test_provider_connection(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r4_14_cloud_guard_tests {
+    use super::*;
+
+    #[test]
+    fn ollama_native_config_and_request_block_cloud_models() {
+        for bad in ["qwen3:32b-cloud", "llama3:cloud", "deepseek-r1:cloud"] {
+            let err = validate_provider_config(
+                AiProviderProtocol::OllamaNative,
+                "http://127.0.0.1:11434",
+                bad,
+                None,
+            )
+            .expect_err("cloud model must be blocked");
+            assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+            assert_eq!(err.detail.as_deref(), Some("OLLAMA_CLOUD_MODEL_BLOCKED"));
+
+            let req_err = build_protocol_http_request(
+                AiProviderProtocol::OllamaNative,
+                "127.0.0.1",
+                11434,
+                "",
+                bad,
+                "sys",
+                "hi",
+                64,
+                None,
+            )
+            .expect_err("request builder must block cloud model");
+            assert_eq!(req_err.detail.as_deref(), Some("OLLAMA_CLOUD_MODEL_BLOCKED"));
+        }
+
+        let fast_err = validate_provider_config(
+            AiProviderProtocol::OllamaNative,
+            "http://127.0.0.1:11434",
+            "gemma4:27b-q4_k_m",
+            Some("llama3:cloud"),
+        )
+        .expect_err("cloud fast_model_id must be blocked");
+        assert_eq!(fast_err.detail.as_deref(), Some("OLLAMA_CLOUD_MODEL_BLOCKED"));
+
+        for ok_model in ["gemma4:27b-q4_k_m", "qwen3.5:9b"] {
+            assert!(validate_provider_config(
+                AiProviderProtocol::OllamaNative,
+                "http://127.0.0.1:11434",
+                ok_model,
+                None,
+            )
+            .is_ok());
+        }
+
+        assert!(assert_ollama_model_is_local(
+            AiProviderProtocol::OpenaiCompat,
+            "custom-cloud",
+            None,
+        )
+        .is_ok());
+    }
+}

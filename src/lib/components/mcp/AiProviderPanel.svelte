@@ -60,8 +60,30 @@
   let formEnabled = $state(true);
   let formSyncScope = $state<AiProviderSyncScope>("local_only");
 
+  function isOllamaCloudModelId(modelId: string): boolean {
+    const normalized = modelId.trim().toLowerCase();
+    if (!normalized) return false;
+    return (
+      normalized.endsWith(":cloud") ||
+      normalized.includes("-cloud") ||
+      normalized.includes(":cloud/")
+    );
+  }
+
+  function isProviderOllamaCloudBlocked(
+    protocol: AiProviderProtocol,
+    modelId: string,
+    fastModelId?: string | null,
+  ): boolean {
+    if (protocol !== "ollama_native") return false;
+    return isOllamaCloudModelId(modelId) || isOllamaCloudModelId(fastModelId ?? "");
+  }
+
   const formIsL2 = $derived(!isLoopbackAiProvider(formProtocol, formBaseUrl));
   const formBlockedByMask = $derived(fullMaskBlocked && formIsL2);
+  const formBlockedByOllamaCloud = $derived(
+    isProviderOllamaCloudBlocked(formProtocol, formModelId, formFastModelId),
+  );
 
   function extractErrMsg(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim()) return err.trim();
@@ -157,6 +179,12 @@
 
   async function handleSave(): Promise<void> {
     if (busySave || locked || formBlockedByMask) return;
+    if (formBlockedByOllamaCloud) {
+      panelError = zh
+        ? "OLLAMA_CLOUD_MODEL_BLOCKED · 本地 Ollama 禁止使用 :cloud / -cloud 云端路由模型，请设置 OLLAMA_NO_CLOUD=1 并改用纯本地量化模型（推荐 Q4_K_M 及以上）"
+        : "OLLAMA_CLOUD_MODEL_BLOCKED · Local Ollama forbids :cloud / -cloud remote routing models; set OLLAMA_NO_CLOUD=1 and use a pure local quantized model (Q4_K_M or higher).";
+      return;
+    }
     const name = formName.trim();
     const baseUrl = formBaseUrl.trim();
     const modelId = formModelId.trim();
@@ -199,6 +227,12 @@
 
   async function handleTest(p: AiProviderDto): Promise<void> {
     if (busyTestId || locked) return;
+    if (isProviderOllamaCloudBlocked(p.protocol, p.model_id, p.fast_model_id)) {
+      panelError = zh
+        ? "OLLAMA_CLOUD_MODEL_BLOCKED · 本地 Ollama 禁止测试 :cloud / -cloud 云端路由模型，请编辑改为纯本地量化模型"
+        : "OLLAMA_CLOUD_MODEL_BLOCKED · Testing :cloud / -cloud models on local Ollama is blocked; switch to a local quantized model.";
+      return;
+    }
     if (fullMaskBlocked && !isLoopbackAiProvider(p.protocol, p.base_url)) {
       panelError = zh
         ? "防窥模式已暂停外部模型配置与测试，仅允许本机服务"
@@ -439,6 +473,22 @@
         </label>
       </div>
 
+      {#if formProtocol === "ollama_native"}
+        <p class="aip-hint">
+          {zh
+            ? "本地量化建议：推荐选用 Q4_K_M 及以上量化版本（如 qwen2.5:7b-instruct-q4_K_M / gemma4:27b-q4_k_m），避免低于 Q4 量化导致结构化工具调用 JSON 畸形。"
+            : "Local quantization tip: use Q4_K_M or higher quantization to avoid malformed structured tool calls seen below Q4."}
+        </p>
+      {/if}
+
+      {#if formBlockedByOllamaCloud}
+        <div class="aip-banner warn" role="alert" data-error-code="OLLAMA_CLOUD_MODEL_BLOCKED">
+          {zh
+            ? "已拦截 Ollama :cloud 远程路由模型：为防止本地推理静默出境，请在宿主设置 OLLAMA_NO_CLOUD=1 并切换至纯本地模型。"
+            : "Blocked Ollama :cloud remote-routed model: set OLLAMA_NO_CLOUD=1 and switch to a pure local quantized model."}
+        </div>
+      {/if}
+
       <label class="aip-field">
         <span>{zh ? "绑定金库凭据（零明文输入）" : "Bound Vault Credential"}</span>
         <select class="aip-input" bind:value={formCredentialEntityId}>
@@ -490,7 +540,7 @@
           onclick={() => {
             void handleSave();
           }}
-          disabled={busySave || locked || formBlockedByMask}
+          disabled={busySave || locked || formBlockedByMask || formBlockedByOllamaCloud}
         >
           {busySave
             ? zh
@@ -518,6 +568,7 @@
     <ul class="aip-list">
       {#each providers as p (p.id)}
         {@const isL2 = !isLoopbackAiProvider(p.protocol, p.base_url)}
+        {@const isCloudBlocked = isProviderOllamaCloudBlocked(p.protocol, p.model_id, p.fast_model_id)}
         <li class="aip-item" class:default-item={p.is_default}>
           <div class="aip-item-main">
             <div class="aip-item-top">
@@ -557,7 +608,8 @@
               onclick={() => {
                 void handleTest(p);
               }}
-              disabled={locked || busyTestId === p.id || (fullMaskBlocked && isL2)}
+              disabled={locked || busyTestId === p.id || (fullMaskBlocked && isL2) || isCloudBlocked}
+              title={isCloudBlocked ? (zh ? "已拦截 Ollama :cloud 远程路由模型" : "Blocked Ollama :cloud model") : undefined}
             >
               {busyTestId === p.id ? "..." : zh ? "测试" : "Test"}
             </button>
@@ -751,6 +803,12 @@
   .aip-empty {
     margin: 0;
     font-size: 11px;
+    color: var(--t-3);
+  }
+  .aip-hint {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.4;
     color: var(--t-3);
   }
   .aip-list {

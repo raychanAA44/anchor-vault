@@ -9,15 +9,21 @@
   import {
     extractMcpErrorMessage,
     isPrivacyMaskBlockedError,
+    listMcpPendingAuth,
     removeMcpAuthRequest,
     resolveMcpAuth,
     subscribeMcpEvents,
     type McpAuthRequestedEvent,
+    type McpPendingAuthDto,
   } from "../ipc/mcpBridge";
 
   let mcpRequests = $state<McpAuthRequestedEvent[]>([]);
   let nowMs = $state(Date.now());
   let busyRequestId = $state<string | null>(null);
+  let showRawPayload = $state(false);
+  let rawPayloadDto = $state<McpPendingAuthDto | null>(null);
+  let rawPayloadRequestId = $state<string | null>(null);
+  let loadingRawPayload = $state(false);
   let unsubMcp: (() => void) | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -38,8 +44,73 @@
     if (appState.locked) {
       mcpRequests = [];
       busyRequestId = null;
+      showRawPayload = false;
+      rawPayloadDto = null;
+      rawPayloadRequestId = null;
     }
   });
+
+  $effect(() => {
+    const reqId = activeMcpAuth?.request_id ?? null;
+    if (!reqId || fullMaskBlocked || reqId !== rawPayloadRequestId) {
+      showRawPayload = false;
+      rawPayloadDto = null;
+      rawPayloadRequestId = reqId;
+    }
+  });
+
+  const rawPayloadText = $derived.by(() => {
+    if (!activeMcpAuth) return "";
+    const src =
+      rawPayloadDto && rawPayloadDto.request_id === activeMcpAuth.request_id
+        ? {
+            request_id: rawPayloadDto.request_id,
+            client_id: rawPayloadDto.client_id,
+            client_name: rawPayloadDto.client_name,
+            entity_id: rawPayloadDto.entity_id,
+            target_entity_label: rawPayloadDto.target_entity_label,
+            secret_kind: rawPayloadDto.secret_kind,
+            env_var_name: rawPayloadDto.env_var_name,
+            allowed_program: rawPayloadDto.allowed_program,
+            action_summary: rawPayloadDto.action_summary,
+            created_at_ms: rawPayloadDto.created_at_ms,
+            expires_at_ms: rawPayloadDto.expires_at_ms,
+            remaining_secs: activeMcpSecs,
+          }
+        : {
+            request_id: activeMcpAuth.request_id,
+            client_name: activeMcpAuth.client_name,
+            action_summary: activeMcpAuth.action_summary,
+            target_entity_label: activeMcpAuth.target_entity_label,
+            expires_at_ms: activeMcpAuth.expires_at_ms,
+            remaining_secs: activeMcpSecs,
+          };
+    return JSON.stringify(src, null, 2);
+  });
+
+  async function toggleRawPayload(req: McpAuthRequestedEvent): Promise<void> {
+    if (fullMaskBlocked || appState.locked) return;
+    if (showRawPayload && rawPayloadRequestId === req.request_id) {
+      showRawPayload = false;
+      return;
+    }
+    rawPayloadRequestId = req.request_id;
+    showRawPayload = true;
+    loadingRawPayload = true;
+    try {
+      const list = await listMcpPendingAuth();
+      const matched = list.find((item) => item.request_id === req.request_id) ?? null;
+      if (rawPayloadRequestId === req.request_id) {
+        rawPayloadDto = matched;
+      }
+    } catch {
+      if (rawPayloadRequestId === req.request_id) {
+        rawPayloadDto = null;
+      }
+    } finally {
+      loadingRawPayload = false;
+    }
+  }
 
   onMount(() => {
     unsubMcp = subscribeMcpEvents((snap) => {
@@ -192,6 +263,18 @@
     <div class="nb-actions">
       <button
         type="button"
+        class="nb-btn"
+        aria-expanded={showRawPayload}
+        disabled={fullMaskBlocked}
+        title={zh ? "展开查看待审请求完整非敏感字段以核验防注入" : "Inspect full non-secret pending auth fields"}
+        onclick={() => { void toggleRawPayload(activeMcpAuth); }}
+      >
+        {showRawPayload
+          ? (zh ? "收起载荷" : "Hide Payload")
+          : (zh ? "原始载荷" : "Raw Payload")}
+      </button>
+      <button
+        type="button"
         class="nb-btn nb-btn-gold"
         disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
         onclick={() => { void resolveAuth(activeMcpAuth, true); }}
@@ -229,6 +312,26 @@
       </button>
     </div>
   </div>
+  {#if showRawPayload && !fullMaskBlocked}
+    <div
+      class="nb-raw-panel"
+      class:stacked={Boolean(appState.notice)}
+      role="region"
+      aria-label={zh ? "待审 MCP 请求原始载荷（只读无明文）" : "Pending MCP Auth Raw Payload (Read-only, No Plaintext)"}
+    >
+      <div class="nb-raw-head">
+        <span>
+          {zh
+            ? "待审请求原始载荷（只读 · 零明文密料 · 请核验客户端/目标程序/环境变量）"
+            : "Pending Auth Raw Payload (Read-only · Zero Plaintext · Verify client, program & env var)"}
+        </span>
+        {#if loadingRawPayload}
+          <span class="f-mono">{zh ? "同步中..." : "Syncing..."}</span>
+        {/if}
+      </div>
+      <pre class="nb-raw-pre f-mono">{rawPayloadText}</pre>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -270,4 +373,41 @@
     cursor: pointer; padding: 0;
   }
   .nb-close:hover { color: var(--t-1); }
+  .nb-raw-panel {
+    position: fixed;
+    top: calc(var(--h-topbar) + 38px);
+    left: 0;
+    right: 0;
+    z-index: var(--z-notice);
+    padding: 8px 18px 10px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--l-g);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nb-raw-panel.stacked {
+    top: calc(var(--h-topbar) + 76px);
+  }
+  .nb-raw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--t-3);
+  }
+  .nb-raw-pre {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 180px;
+    overflow: auto;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--t-1);
+    background: var(--bg-1);
+    border: 1px solid var(--l-1);
+    border-radius: 6px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
 </style>
