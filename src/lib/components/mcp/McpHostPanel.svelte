@@ -323,6 +323,7 @@
     try {
       const res = await revokeAllMcpLeases();
       pendingAuths = [];
+      leases = [];
       hostStatus = await getMcpStatus();
       showToast(
         zh
@@ -348,6 +349,7 @@
       if (lastClearSeq !== -1 && snap.clearSeq !== lastClearSeq) {
         wipeTransientSecrets();
         pendingAuths = [];
+        leases = [];
         hostStatus = null;
       }
       lastClearSeq = snap.clearSeq;
@@ -358,12 +360,15 @@
       lastResolveSeq = snap.resolveSeq;
       if (snap.status && (snap.status.vault_locked || !snap.status.enabled)) {
         pendingAuths = [];
+        leases = [];
       } else if (snap.authRequests.length > 0) {
         const activeIds = new Set(snap.authRequests.map((r) => r.request_id));
         pendingAuths = pendingAuths.filter((r) => activeIds.has(r.request_id));
       }
       const pendingCountChanged =
         snap.status !== null && snap.status.pending_auth_count !== pendingAuths.length;
+      const leasesCountChanged =
+        snap.status !== null && (snap.status.active_leases_count ?? 0) !== activeLeases.length;
       if (
         !appState.locked &&
         (snap.authRequests.length > 0 || resolveChanged || pendingCountChanged)
@@ -377,6 +382,12 @@
             hostStatus = st;
           }).catch(() => {});
         }
+      }
+      if (!appState.locked && (resolveChanged || leasesCountChanged)) {
+        void listMcpLeases().then((items) => {
+          leases = items;
+          nowMs = Date.now();
+        }).catch(() => {});
       }
     });
     tickTimer = setInterval(() => {
@@ -691,7 +702,7 @@
           <div class="mhp-row">
             <div class="mhp-row-meta">
               <div class="mhp-row-name-line">
-                <span class="mhp-row-name f-mono">{lease.client_id}</span>
+                <span class="mhp-row-name f-mono">{fullMaskBlocked ? "••••••" : lease.client_id}</span>
                 <span class="mhp-profile-badge f-mono">{lease.delivery_level}</span>
               </div>
               <span class="mhp-row-sub f-mono">

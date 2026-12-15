@@ -785,20 +785,24 @@ impl McpHostManager {
                 expires_at_ms: receipt.expires_at_ms,
             });
         }
-        if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
+        let audit_detail = if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
             let lease_ttl_secs = (u64::from(mins).saturating_mul(60))
                 .clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS);
             let scope = format!("blind_exec:{entity_id_for_lease}:{program_for_lease}");
-            let _ = self.issue_lease(
+            let lease_outcome = self.issue_lease(
                 &client_id_for_lease,
                 &scope,
                 "L2",
                 Some(lease_ttl_secs),
                 now_ms,
             );
-        }
-        let audit_detail = if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
-            format!("桌面端用户已批准并签发 60s 一次性盲句柄 + {mins}m 作用域租约")
+            match lease_outcome {
+                Ok(_) => format!("桌面端用户已批准并签发 60s 一次性盲句柄 + {mins}m 作用域租约"),
+                Err(err) => format!(
+                    "已签发 60s 一次性盲句柄，但 {mins}m 租约签发未生效: {}",
+                    err.message
+                ),
+            }
         } else {
             "桌面端用户已批准并签发 60s 一次性盲句柄".to_string()
         };

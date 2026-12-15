@@ -217,16 +217,29 @@ export async function exportPolicyPack(
   platformIds?: string[],
 ): Promise<ExportPolicyPackResponse> {
   if (!hasTauriRuntime()) {
+    const selected =
+      platformIds && platformIds.length > 0
+        ? previewPolicies.filter((p) => platformIds.includes(p.platform_id))
+        : previewPolicies;
+    const sanitized = selected.map((p) => ({
+      platform_id: p.platform_id,
+      display_name: p.display_name,
+      domains: p.domains,
+      official_fact: p.official_fact,
+      evidence: p.evidence,
+      published_date: p.published_date,
+      ttl_days: p.ttl_days,
+    }));
     const pack = {
       format_version: 1,
       exported_at_ms: Date.now(),
       sha256: "preview-sha256",
-      policies: previewPolicies,
+      policies: sanitized,
     };
     return {
       pack_json: JSON.stringify(pack, null, 2),
       sha256: "preview-sha256",
-      policy_count: previewPolicies.length,
+      policy_count: sanitized.length,
     };
   }
   return await invoke<ExportPolicyPackResponse>("vault_policy_export_pack", {
@@ -237,11 +250,9 @@ export async function exportPolicyPack(
 export function extractPolicyErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === "string" && err.trim()) return err;
   if (err && typeof err === "object") {
-    const o = err as { message?: unknown; detail?: unknown };
+    const o = err as { message?: unknown };
     if (typeof o.message === "string" && o.message.trim()) {
-      return typeof o.detail === "string" && o.detail.trim()
-        ? `${o.message} (${o.detail})`
-        : o.message;
+      return o.message;
     }
   }
   return fallback;

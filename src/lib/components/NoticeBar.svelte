@@ -22,6 +22,7 @@
   let tickTimer: ReturnType<typeof setInterval> | null = null;
 
   const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const activeMcpAuth = $derived.by(() => {
     if (appState.locked) return null;
     for (const item of mcpRequests) {
@@ -79,11 +80,11 @@
     grantLeaseMinutes?: number,
   ): Promise<void> {
     if (busyRequestId || appState.locked) return;
-    if (approve && appState.mask) {
+    if (approve && fullMaskBlocked) {
       showToast(
         zh
-          ? "全防窥遮蔽态已阻断批准（PRIVACY_MASK_BLOCKED）"
-          : "Approval blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
+          ? "全防窥遮蔽态已阻断批准"
+          : "Approval blocked in full privacy mask",
       );
       return;
     }
@@ -107,7 +108,7 @@
     } catch (err) {
       showToast(
         isPrivacyMaskBlockedError(err)
-          ? (zh ? "全防窥遮蔽态已阻断（PRIVACY_MASK_BLOCKED）" : "PRIVACY_MASK_BLOCKED")
+          ? (zh ? "全防窥遮蔽态已阻断此操作" : "Blocked in full privacy mask")
           : extractMcpErrorMessage(err, zh ? "处理 MCP 授权失败" : "Failed to resolve MCP auth"),
       );
     } finally {
@@ -175,22 +176,24 @@
     <div class="nb-copy">
       <strong>{activeMcpAuth.client_name}</strong>
       <span>
-        {#if appState.mask}
+        {#if fullMaskBlocked}
           •••••• · ••••••
         {:else}
           {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
         {/if}
       </span>
       <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
-      {#if appState.mask}
-        <span class="nb-mask f-mono">PRIVACY_MASK_BLOCKED</span>
+      {#if fullMaskBlocked}
+        <span class="nb-mask f-mono" data-error-code="PRIVACY_MASK_BLOCKED">
+          {zh ? "防窥已阻断" : "Blocked by mask"}
+        </span>
       {/if}
     </div>
     <div class="nb-actions">
       <button
         type="button"
         class="nb-btn nb-btn-gold"
-        disabled={busyRequestId === activeMcpAuth.request_id || appState.mask}
+        disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
         onclick={() => { void resolveAuth(activeMcpAuth, true); }}
       >
         {zh ? "批准本次" : "Approve Once"}
@@ -198,10 +201,12 @@
       <button
         type="button"
         class="nb-btn nb-btn-gold"
-        disabled={busyRequestId === activeMcpAuth.request_id || appState.mask}
+        disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+        title={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
+        aria-label={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
         onclick={() => { void resolveAuth(activeMcpAuth, true, 15); }}
       >
-        {zh ? "批准并授 15m 租约" : "Approve + 15m Lease"}
+        {zh ? "批准 15m" : "Approve 15m"}
       </button>
       <button
         type="button"

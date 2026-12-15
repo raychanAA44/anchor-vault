@@ -107,6 +107,8 @@
     { key: "mcp", label: () => t("tab_mcp"), shortcut: "3" },
   ];
 
+  const zh = $derived(appState.lang === "zh");
+
   // ---- 数字助手状态 ----
   let cmdInput = $state("");
   let smState = $state<Fsm>("IDLE");
@@ -1499,7 +1501,7 @@
                   <span class="f-title">{f.title}</span>
                   <span class="f-detail">{f.detail}</span>
                   {#if f.entity_id || f.jump_page}
-                    <button class="f-jump" onclick={() => jumpToFinding(f)}>{appState.lang === "zh" ? "定位" : "Locate"}</button>
+                    <button class="f-jump" onclick={() => jumpToFinding(f)}>{zh ? "定位" : "Locate"}</button>
                   {/if}
                 </div>
               {/each}
@@ -1508,7 +1510,7 @@
               <pre class="raw-block f-mono">{res.rawLines.join("\n")}</pre>
             {/if}
             <div class="tool-foot f-mono">
-              {t("tools_last_run")} · {new Date().toLocaleTimeString(appState.lang === "zh" ? "zh-CN" : "en-US", { hour12: false })}
+              {t("tools_last_run")} · {new Date().toLocaleTimeString(zh ? "zh-CN" : "en-US", { hour12: false })}
               <span class="dot-ok"></span> {t("tools_engine")}
             </div>
           {:else}
@@ -1520,18 +1522,18 @@
     {:else}
       <div class="mcp-pane">
         <aside class="mcp-left">
-          <div class="mcp-seg" role="tablist" aria-label={appState.lang === "zh" ? "外部协议左栏视图" : "External protocol view"}>
+          <div class="mcp-seg" role="tablist" aria-label={zh ? "外部协议左栏视图" : "External protocol view"}>
             <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "host"} aria-selected={mcpLeftView === "host"} onclick={() => { mcpLeftView = "host"; }}>
-              {appState.lang === "zh" ? "MCP 宿主" : "MCP Host"}
+              {zh ? "MCP 宿主" : "MCP Host"}
             </button>
             <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "sandbox"} aria-selected={mcpLeftView === "sandbox"} onclick={() => { mcpLeftView = "sandbox"; }}>
-              {appState.lang === "zh" ? "联网沙盒" : "Net Sandbox"}
+              {zh ? "联网沙盒" : "Net Sandbox"}
             </button>
             <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "ai"} aria-selected={mcpLeftView === "ai"} onclick={() => { mcpLeftView = "ai"; }}>
-              {appState.lang === "zh" ? "AI 模型" : "AI Models"}
+              {zh ? "AI 模型" : "AI Models"}
             </button>
             <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "policy"} aria-selected={mcpLeftView === "policy"} onclick={() => { mcpLeftView = "policy"; }}>
-              {appState.lang === "zh" ? "平台政策" : "Policies"}
+              {zh ? "平台政策" : "Policies"}
             </button>
           </div>
           {#if mcpLeftView === "host"}
@@ -1551,13 +1553,13 @@
               <span class="mp-title">{t("mcp_proposals")}</span>
               <span class="mp-sub">{t("mcp_write_gate")}</span>
               <span class="mp-sub f-mono">
-                {appState.lang === "zh" ? `已载入 ${proposals.length} / 共 ${vaultStore.stagingTotal}` : `loaded ${proposals.length} / total ${vaultStore.stagingTotal}`}
+                {zh ? `已载入 ${proposals.length} / 共 ${vaultStore.stagingTotal}` : `loaded ${proposals.length} / total ${vaultStore.stagingTotal}`}
               </span>
             </div>
             {#if proposals.filter((x) => x.status === "pending").length > 0}
               <button class="btn btn-xs btn-gold" onclick={() => { void approveAll(); }}>{t("mcp_approve_all")}</button>
             {/if}
-            <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
+            <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{zh ? "刷新" : "Refresh"}</button>
           </div>
           {#if stagingError}
             <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
@@ -1565,11 +1567,11 @@
           {#if scannerApprovedIds.length > 0}
             <div class="scanner-direct">
               {#each scannerApprovedIds as sid (sid)}
-                <span class="scanner-direct-tip f-mono">{appState.lang === "zh" ? "扫盘已批准" : "Scanner approved"} · {sid}</span>
+                <span class="scanner-direct-tip f-mono">{zh ? "扫盘已批准" : "Scanner approved"} · {sid}</span>
                 <button
                   class="btn btn-xs"
                   onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "07" })}
-                >{appState.lang === "zh" ? "去设置执行粉碎" : "Open shred in Settings"}</button>
+                >{zh ? "去设置执行粉碎" : "Open shred in Settings"}</button>
               {/each}
             </div>
           {/if}
@@ -1581,9 +1583,9 @@
               <article class="proposal" data-proposal-id={p.id} data-sync-conflict={p.diff_summary.sync_conflict?.entity_id ?? ""}>
                 <div class="prop-head">
                   <span class="prop-source">{proposalSourceLabel(p.source)} · {proposalActionLabel(p.action)}</span>
-                  <span class="tag tag-w">{appState.lang === "zh" ? "待审批" : "Pending"}</span>
+                  <span class="tag tag-w">{zh ? "待审批" : "Pending"}</span>
                 </div>
-                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${appState.lang === "zh" ? "项变更" : "items"}`}</div>
+                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${zh ? "项变更" : "items"}`}</div>
                 {#if p.diff_summary.warnings?.length}
                   <p class="prop-desc">{p.diff_summary.warnings.join(" / ")}</p>
                 {/if}
@@ -1625,11 +1627,11 @@
                 {/if}
                 {#if p.source === "sync_conflict" && p.diff_summary.sync_conflict}
                   {@const scDetail = p.diff_summary.sync_conflict}
-                  <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={appState.lang === "zh" ? "同步冲突审单" : "Sync conflict review"}>
+                  <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={zh ? "同步冲突审单" : "Sync conflict review"}>
                     <div class="sc-head">
-                      <span class="tag tag-w">{appState.lang === "zh" ? "[同步冲突]" : "[Sync Conflict]"}</span>
+                      <span class="tag tag-w">{zh ? "[同步冲突]" : "[Sync Conflict]"}</span>
                       <strong class="sc-name">{scDetail.display_name}</strong>
-                      <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (appState.lang === "zh" ? "删改并发冲突" : "delete vs edit") : (appState.lang === "zh" ? "同字段并发修改" : "concurrent field edit")}</span>
+                      <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (zh ? "删改并发冲突" : "delete vs edit") : (zh ? "同字段并发修改" : "concurrent field edit")}</span>
                     </div>
                     <div class="f-mono sc-meta">
                       {scDetail.remote_device_name} · {conflictTs(scDetail.remote_updated_at)} · base v{scDetail.base_version} vs local v{scDetail.local_version}
@@ -1637,33 +1639,33 @@
                     {#each scDetail.field_diffs as d (d.field)}
                       {@const cur = choiceOf(p.id, d.field)}
                       <div class="sc-field">
-                        <div class="f-mono sc-field-name">{d.field}{d.sensitive ? (appState.lang === "zh" ? " · 敏感已脱敏" : " · sensitive masked") : ""}</div>
+                        <div class="f-mono sc-field-name">{d.field}{d.sensitive ? (zh ? " · 敏感已脱敏" : " · sensitive masked") : ""}</div>
                         <div class="sc-cols">
                           <div class="sc-col">
-                            <span class="sc-col-title">{appState.lang === "zh" ? "本机当前版本" : "Local version"}</span>
+                            <span class="sc-col-title">{zh ? "本机当前版本" : "Local version"}</span>
                             <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.local_value ?? "—")}</span>
                           </div>
                           <div class="sc-col">
-                            <span class="sc-col-title">{appState.lang === "zh" ? "对端设备版本" : "Remote version"}</span>
+                            <span class="sc-col-title">{zh ? "对端设备版本" : "Remote version"}</span>
                             <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.remote_value ?? "—")}</span>
                           </div>
                         </div>
                         <div class="sc-choices" role="radiogroup" aria-label={d.field}>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "keep_local"} onchange={() => setChoice(p.id, d.field, "keep_local")} />
-                            <span>{appState.lang === "zh" ? "保留本机" : "Keep local"}</span>
+                            <span>{zh ? "保留本机" : "Keep local"}</span>
                           </label>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "use_remote"} onchange={() => setChoice(p.id, d.field, "use_remote")} />
-                            <span>{appState.lang === "zh" ? "采用对端" : "Use remote"}</span>
+                            <span>{zh ? "采用对端" : "Use remote"}</span>
                           </label>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "manual_value"} onchange={() => setChoice(p.id, d.field, "manual_value")} />
-                            <span>{appState.lang === "zh" ? "手工合并" : "Manual merge"}</span>
+                            <span>{zh ? "手工合并" : "Manual merge"}</span>
                           </label>
                         </div>
                         {#if cur === "manual_value"}
-                          <input class="sc-input" type={d.sensitive ? "password" : "text"} value={conflictManual[p.id]?.[d.field] ?? ""} oninput={(e) => setManual(p.id, d.field, e.currentTarget.value)} placeholder={appState.lang === "zh" ? "输入合并后的值" : "Enter merged value"} aria-label={appState.lang === "zh" ? `手工合并值：${d.field}` : `Manual value for ${d.field}`} />
+                          <input class="sc-input" type={d.sensitive ? "password" : "text"} value={conflictManual[p.id]?.[d.field] ?? ""} oninput={(e) => setManual(p.id, d.field, e.currentTarget.value)} placeholder={zh ? "输入合并后的值" : "Enter merged value"} aria-label={zh ? `手工合并值：${d.field}` : `Manual value for ${d.field}`} />
                         {/if}
                       </div>
                     {/each}
@@ -1675,7 +1677,7 @@
                     {/if}
                     <div class="sc-actions">
                       <button class="btn btn-xs btn-gold" disabled={conflictBusy[p.id]} onclick={() => { void resolveSyncConflict(p); }}>
-                        {conflictBusy[p.id] ? (appState.lang === "zh" ? "入库中" : "Applying") : (appState.lang === "zh" ? "按选择合并并入库" : "Merge and apply")}
+                        {conflictBusy[p.id] ? (zh ? "入库中" : "Applying") : (zh ? "按选择合并并入库" : "Merge and apply")}
                       </button>
                     </div>
                   </section>
@@ -1685,7 +1687,7 @@
                     <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
                   {:else}
                   <button class="btn btn-xs btn-gold" onclick={() => { void approveProposal(p.id); }}>{t("mcp_approve")}</button>
-                  <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{appState.lang === "zh" ? "按勾选批准" : "Approve selected"}</button>
+                  <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{zh ? "按勾选批准" : "Approve selected"}</button>
                   <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
                   {/if}
                   {#if scannerApprovedIds.includes(p.id)}

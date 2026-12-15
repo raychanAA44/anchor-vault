@@ -1,12 +1,13 @@
 <!-- Wave R4-13 · 平台政策动态更新引擎面板（挂载于 IdeConsole 外部协议侧栏）
      安全与视觉约束：
      - 物理区分官方事实（official_fact）与用户实测覆写（user_override）；
-     - 全防窥态禁止外部刷新与导入离线包（PRIVACY_MASK_BLOCKED）；
+     - 全防窥态禁止外部刷新、编辑覆写与导入离线包；
      - 纯语义色 Token、零 Emoji、零 transition: all、零 backdrop-filter。
 -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     exportPolicyPack,
     extractPolicyErrorMessage,
@@ -31,11 +32,22 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
   const zh = $derived(appState.lang === "zh");
-  const fullMaskBlocked = $derived(appState.mask);
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const selectedPolicy = $derived(
     policies.find((p) => p.platform_id === selectedId) ?? policies[0] ?? null,
   );
   const staleCount = $derived(policies.filter((p) => p.is_stale).length);
+  const isDraftDirty = $derived(
+    overrideDraft !== JSON.stringify(selectedPolicy?.user_override ?? {}, null, 2) ||
+      (showPackBox && packImportText.trim().length > 0),
+  );
+
+  function formatSeverityLabel(sev: string): string {
+    const s = sev.toLowerCase();
+    if (s === "critical" || s === "high") return zh ? "高" : "High";
+    if (s === "medium") return zh ? "中" : "Medium";
+    return zh ? "低" : "Low";
+  }
 
   const mergedEntries = $derived.by(() => {
     const p = selectedPolicy;
@@ -114,6 +126,12 @@
 
   async function handleSaveOverride(): Promise<void> {
     if (!selectedPolicy || busySave || appState.locked) return;
+    if (fullMaskBlocked) {
+      panelError = zh
+        ? "防窥模式已暂停编辑与保存用户覆写"
+        : "Privacy mask pauses editing and saving user overrides";
+      return;
+    }
     panelError = null;
     let parsed: unknown;
     try {
@@ -187,8 +205,8 @@
     if (busyPack || appState.locked) return;
     if (fullMaskBlocked) {
       panelError = zh
-        ? "全防窥遮蔽态已阻断导入离线政策包（PRIVACY_MASK_BLOCKED）"
-        : "Import blocked in full privacy mask (PRIVACY_MASK_BLOCKED)";
+        ? "全防窥遮蔽态已阻断导入离线政策包"
+        : "Import blocked in full privacy mask";
       return;
     }
     const content = (rawJson ?? packImportText).trim();
@@ -231,16 +249,23 @@
     if (appState.locked) {
       policies = [];
       impacted = [];
+      selectedId = null;
+      overrideDraft = "{}";
+      packImportText = "";
+      showPackBox = false;
+      panelError = null;
     } else {
       void refreshAll();
     }
   });
 
-  onMount(() => {
-    if (!appState.locked) {
-      void refreshAll();
-    }
-  });
+  onMount(() =>
+    registerDirtyGuard(
+      "policy-panel-draft",
+      zh ? "平台政策草稿" : "Platform Policy Draft",
+      () => isDraftDirty,
+    ),
+  );
 </script>
 
 <section class="pp-wrap" aria-label={zh ? "平台政策引擎面板" : "Platform Policy Panel"}>
@@ -315,7 +340,7 @@
       <textarea
         class="pp-textarea f-mono"
         rows="4"
-        placeholder={zh ? "粘贴 PolicyPackEnvelope JSON 内容..." : "Paste PolicyPackEnvelope JSON..."}
+        placeholder={zh ? "粘贴离线政策包 JSON 内容..." : "Paste offline policy pack JSON..."}
         bind:value={packImportText}
       ></textarea>
       <div class="pp-pack-acts">
@@ -325,7 +350,7 @@
           disabled={busyPack}
           onclick={() => { void handleImportPack(); }}
         >
-          {zh ? "校验并导入" : "Verify & Import"}
+          {zh ? "确认导入" : "Import"}
         </button>
         <button type="button" class="btn btn-xs" onclick={() => { showPackBox = false; }}>
           {zh ? "取消" : "Cancel"}
@@ -370,11 +395,13 @@
                 class:override={item.provenance === "user_override"}
               >
                 {item.provenance === "user_override"
-                  ? (zh ? "用户覆写" : "user_override")
+                  ? (zh ? "用户覆写" : "Override")
                   : (zh ? "官方事实" : "official")}
               </span>
             </div>
-            <div class="pp-fact-val f-mono">{item.value}</div>
+            <div class="pp-fact-val f-mono">
+              {fullMaskBlocked && item.provenance === "user_override" ? "••••••" : item.value}
+            </div>
           </div>
         {/each}
       </div>
@@ -387,18 +414,24 @@
         <button
           type="button"
           class="btn btn-xs btn-gold"
-          disabled={busySave || appState.locked}
+          disabled={busySave || fullMaskBlocked || appState.locked}
           onclick={() => { void handleSaveOverride(); }}
         >
           {zh ? "保存覆写" : "Save Override"}
         </button>
       </div>
-      <textarea
-        class="pp-textarea f-mono"
-        rows="4"
-        disabled={busySave || appState.locked}
-        bind:value={overrideDraft}
-      ></textarea>
+      {#if fullMaskBlocked}
+        <div class="pp-empty f-mono">
+          {zh ? "防窥模式已遮蔽个人实测覆写" : "Privacy mask hides personal overrides"}
+        </div>
+      {:else}
+        <textarea
+          class="pp-textarea f-mono"
+          rows="4"
+          disabled={busySave || fullMaskBlocked || appState.locked}
+          bind:value={overrideDraft}
+        ></textarea>
+      {/if}
     </div>
 
     <!-- 受影响存量实体 -->
@@ -419,12 +452,14 @@
           {#each impacted as ent (ent.entity_id)}
             <div class="pp-impact-row">
               <div class="pp-impact-top">
-                <span class="pp-impact-name">{ent.display_name}</span>
+                <span class="pp-impact-name">{fullMaskBlocked ? "••••••" : ent.display_name}</span>
                 <span class="pp-sev f-mono" class:high={ent.severity === "high" || ent.severity === "critical"}>
-                  {ent.severity}
+                  {formatSeverityLabel(ent.severity)}
                 </span>
               </div>
-              <div class="pp-impact-sub f-mono">{ent.reasons.join(" · ")}</div>
+              <div class="pp-impact-sub f-mono">
+                {fullMaskBlocked ? "••••••" : ent.reasons.join(" · ")}
+              </div>
               <div class="pp-impact-act">{ent.recommended_action}</div>
             </div>
           {/each}
@@ -441,8 +476,8 @@
     gap: 8px;
     padding: 8px 10px;
     border: 1px solid var(--l-1);
-    border-radius: 9px;
-    background: var(--bg-1);
+    border-radius: 10px;
+    background: var(--bg-in);
   }
   .pp-head {
     display: flex;
@@ -477,7 +512,7 @@
     padding: 4px 8px;
     border: 1px solid var(--warn);
     background: var(--bg-0);
-    border-radius: 6px;
+    border-radius: 7px;
   }
   .pp-err {
     font-size: 10.5px;
@@ -485,7 +520,7 @@
     padding: 4px 8px;
     border: 1px solid var(--err);
     background: var(--bg-0);
-    border-radius: 6px;
+    border-radius: 7px;
   }
   .pp-pack-box {
     display: flex;
@@ -524,7 +559,7 @@
     padding: 3px 8px;
     font-size: 11px;
     border: 1px solid var(--l-1);
-    border-radius: 6px;
+    border-radius: 7px;
     background: var(--bg-0);
     color: var(--t-2);
     cursor: pointer;
@@ -539,7 +574,7 @@
     padding: 0 4px;
     border: 1px solid var(--warn);
     color: var(--warn);
-    border-radius: 4px;
+    border-radius: 5px;
   }
   .pp-sec {
     display: flex;
@@ -555,6 +590,7 @@
     gap: 6px;
     font-size: 10.5px;
     color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .pp-domains {
     color: var(--t-4);
@@ -574,7 +610,7 @@
     gap: 8px;
     padding: 4px 7px;
     border: 1px solid var(--l-1);
-    border-radius: 6px;
+    border-radius: 7px;
     background: var(--bg-0);
   }
   .pp-fact-key {
@@ -589,7 +625,7 @@
     font-size: 9.5px;
     padding: 0 5px;
     border: 1px solid var(--l-1);
-    border-radius: 4px;
+    border-radius: 5px;
     color: var(--t-3);
     flex-shrink: 0;
   }
@@ -604,13 +640,14 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 50%;
+    font-variant-numeric: tabular-nums;
   }
   .pp-textarea {
     width: 100%;
     box-sizing: border-box;
     padding: 6px 8px;
     border: 1px solid var(--l-2);
-    border-radius: 6px;
+    border-radius: 7px;
     background: var(--bg-0);
     color: var(--t-1);
     font-size: 11px;
@@ -628,7 +665,7 @@
   .pp-impact-row {
     padding: 5px 8px;
     border: 1px solid var(--l-1);
-    border-radius: 6px;
+    border-radius: 7px;
     background: var(--bg-0);
     display: flex;
     flex-direction: column;
@@ -650,7 +687,7 @@
     padding: 0 5px;
     border: 1px solid var(--warn);
     color: var(--warn);
-    border-radius: 4px;
+    border-radius: 5px;
   }
   .pp-sev.high {
     border-color: var(--err);
