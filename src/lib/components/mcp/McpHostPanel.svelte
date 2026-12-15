@@ -3,6 +3,7 @@
   import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
   import { claimClipboardLease, clearClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
+  import { privateCopy } from "../../stores/vaultStore.svelte";
   import {
     extractMcpErrorMessage,
     getMcpStatus,
@@ -272,7 +273,17 @@
       return;
     }
     try {
-      await navigator.clipboard.writeText(issuedHandshakeToken);
+      const res = await privateCopy({
+        text: issuedHandshakeToken,
+        target_field: "mcp_handshake_token",
+        action: "private_copy",
+        context: "console",
+        ttl_secs: 30,
+      });
+      if (!res) {
+        showToast(zh ? "握手令牌复制失败，未写入剪贴板" : "Failed to copy handshake token");
+        return;
+      }
       claimClipboardLease("mcp:handshake-token", 30_000, zh ? "MCP 握手令牌" : "MCP handshake token");
       showToast(
         zh

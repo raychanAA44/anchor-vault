@@ -20,8 +20,10 @@
     getSyncConfig,
     hasTauriRuntime,
     listSyncPeers,
+    privateCopy,
     vaultStore,
   } from "../../stores/vaultStore.svelte";
+  import { generateQrSvg } from "../../vault/wifiQr";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     confirmLanPair,
@@ -160,43 +162,15 @@
     }
   }
 
-  /** 纯离线确定性 21x21 视觉矩阵（含三定位角，用于配对 URI 本地可视指纹与扫码占位，零外网依赖）。 */
-  function buildOfflineMatrixCells(payload: string): { x: number; y: number }[] {
-    const size = 21;
-    const cells: { x: number; y: number }[] = [];
-    const inFinder = (x: number, y: number, ox: number, oy: number) => {
-      const dx = x - ox;
-      const dy = y - oy;
-      if (dx < 0 || dy < 0 || dx >= 7 || dy >= 7) return null;
-      if (dx === 0 || dx === 6 || dy === 0 || dy === 6) return true;
-      if (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4) return true;
-      return false;
-    };
-    let h = 2166136261 >>> 0;
-    for (let i = 0; i < payload.length; i += 1) {
-      h ^= payload.charCodeAt(i);
-      h = Math.imul(h, 16777619) >>> 0;
-    }
-    for (let y = 0; y < size; y += 1) {
-      for (let x = 0; x < size; x += 1) {
-        const f1 = inFinder(x, y, 0, 0);
-        const f2 = inFinder(x, y, size - 7, 0);
-        const f3 = inFinder(x, y, 0, size - 7);
-        const finder = f1 ?? f2 ?? f3;
-        if (finder !== null) {
-          if (finder) cells.push({ x, y });
-          continue;
-        }
-        const idx = y * size + x;
-        const ch = payload.charCodeAt(idx % Math.max(1, payload.length)) || 0x5a;
-        const bit = ((h ^ Math.imul(idx + 17, 2654435761) ^ (ch * 31)) >>> ((idx % 16))) & 1;
-        if (bit === 1) cells.push({ x, y });
-      }
-    }
-    return cells;
-  }
-
-  const qrCells = $derived(pairSession ? buildOfflineMatrixCells(pairSession.pairing_uri) : []);
+  const pairQr = $derived(
+    pairSession && !fullMaskBlocked
+      ? generateQrSvg(
+          pairSession.pairing_uri,
+          148,
+          zh ? "离线公钥指纹配对二维码" : "Offline public key pairing QR",
+        )
+      : null,
+  );
 
   $effect(() => {
     if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
@@ -320,8 +294,18 @@
       return;
     }
     try {
-      await navigator.clipboard.writeText(pairSession.pairing_uri);
-      claimClipboardLease("sync:pairing-uri", 30_000, zh ? "局域网配对 URI" : "LAN pairing URI");
+      const res = await privateCopy({
+        text: pairSession.pairing_uri,
+        target_field: "pairing_uri",
+        action: "private_copy",
+        context: "system",
+        ttl_secs: 30,
+      });
+      if (!res) {
+        showToast(zh ? "剪贴板写入失败，未签发租约" : "Clipboard write failed");
+        return;
+      }
+      claimClipboardLease("sync:pairing-uri", 30_000, zh ? "离线配对 URI" : "Offline pairing URI");
       showToast(zh ? "已复制一次性配对 URI（30s 自动清空，不含主密钥）" : "Copied single-use pairing URI (30s auto-clear)");
     } catch {
       showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
@@ -455,7 +439,7 @@
           <div>
             <h3>{zh ? "跨端同步通道与移动端索引" : "Sync Channels & Mobile Index"}</h3>
             <div class="sc-sub f-mono">
-              {zh ? "WebDAV 密文通道 · 一次性扫码配对 · 移动端加密索引" : "Encrypted WebDAV · Single-Use LAN Pair · Mobile Index"}
+              {zh ? "WebDAV 密文通道 · 离线公钥指纹配对 · 移动端加密索引" : "Encrypted WebDAV · Offline Public-Key Pair · Mobile Index"}
             </div>
           </div>
         </div>
@@ -582,15 +566,15 @@
           </div>
         </section>
 
-        <!-- 区块二：局域网扫码配对 -->
+        <!-- 区块二：离线公钥指纹信任配对 -->
         <section class="sc-card">
           <div class="sc-card-head">
-            <span class="sc-card-title">{zh ? "2. 局域网设备配对" : "2. LAN Device Pairing"}</span>
+            <span class="sc-card-title">{zh ? "2. 离线公钥指纹信任配对" : "2. Offline Public-Key Pairing"}</span>
             <button
               type="button"
               class="btn btn-xs btn-gold"
-              title={zh ? "生成一次性局域网扫码配对码（180s 有效）" : "Generate single-use LAN pairing code (180s TTL)"}
-              disabled={pairBusy}
+              title={zh ? "生成一次性离线公钥指纹配对码（180s 有效）" : "Generate single-use offline pairing code (180s TTL)"}
+              disabled={pairBusy || fullMaskBlocked}
               onclick={() => void handleGeneratePairCode()}
             >
               {pairBusy ? (zh ? "生成中" : "Generating") : (zh ? "生成配对" : "Pair Code")}
@@ -598,37 +582,59 @@
           </div>
           <p class="sc-note">
             {zh
-              ? "纯离线短期令牌（180s 过期、单次消费防重放），不含任何主口令或主密钥；需双方人工核对 Ed25519 公钥指纹。"
-              : "Offline single-use token (180s TTL, zero master keys). Verify Ed25519 fingerprints manually."}
+              ? "离线公钥指纹信任配对（180s 一次性令牌，不含主口令或主密钥；配对后经 WebDAV 或同步目录交换加密分片）。"
+              : "Offline public-key trust pairing (180s single-use token, zero master keys; encrypted chunks sync via WebDAV or sync folder)."}
           </p>
           {#if pairError}
             <div class="sc-err f-mono" role="alert">{pairError}</div>
           {/if}
           {#if pairSession}
             <div class="sc-pair-box">
-              <svg
-                class="sc-qr"
-                viewBox="0 0 21 21"
-                width="108"
-                height="108"
-                role="img"
-                aria-label={zh ? "离线一次性配对视觉矩阵" : "Offline pairing visual matrix"}
-              >
-                <rect x="0" y="0" width="21" height="21" fill="#FAF7F0" />
-                {#each qrCells as cell (`${cell.x}-${cell.y}`)}
-                  <rect x={cell.x} y={cell.y} width="1" height="1" fill="#1A1917" />
-                {/each}
-              </svg>
+              {#if fullMaskBlocked}
+                <div
+                  class="sc-qr sc-qr-masked f-mono"
+                  role="status"
+                  aria-label={zh ? "全防窥态已遮蔽配对二维码" : "Pairing QR masked in full privacy mode"}
+                >
+                  {zh ? "全防窥已遮蔽" : "Masked"}
+                </div>
+              {:else if pairQr}
+                <svg
+                  class="sc-qr"
+                  viewBox={`0 0 ${pairQr.viewBoxSize} ${pairQr.viewBoxSize}`}
+                  width="148"
+                  height="148"
+                  shape-rendering="crispEdges"
+                  role="img"
+                  data-qr-version={pairQr.version}
+                  data-qr-modules={pairQr.moduleCount}
+                  aria-label={zh ? "离线公钥指纹配对二维码" : "Offline public key pairing QR"}
+                >
+                  <rect width={pairQr.viewBoxSize} height={pairQr.viewBoxSize} fill="#FFFFFF" />
+                  <path d={pairQr.pathD} fill="#141210" />
+                </svg>
+              {/if}
               <div class="sc-pair-meta">
                 <div class="sc-fp-row f-mono">
                   <span>{zh ? "本机指纹" : "Local FP"}</span>
-                  <strong>{pairSession.public_key_fingerprint}</strong>
+                  <strong>{fullMaskBlocked ? "••••-••••" : pairSession.public_key_fingerprint}</strong>
                 </div>
                 <div class="sc-ttl f-mono">
                   {zh ? `剩余有效期 ${pairRemainingSecs}s · 单次消费` : `Expires in ${pairRemainingSecs}s · Single-use`}
                 </div>
-                <input class="sc-input f-mono" type="text" readonly value={pairSession.pairing_uri} aria-label="Pairing URI" />
-                <button type="button" class="btn btn-xs" onclick={() => void copyPairingUri()}>
+                <input
+                  class="sc-input f-mono"
+                  type="text"
+                  readonly
+                  value={fullMaskBlocked ? "••••••••••••••••••••••••" : pairSession.pairing_uri}
+                  aria-label="Pairing URI"
+                />
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  disabled={fullMaskBlocked}
+                  onclick={() => void copyPairingUri()}
+                >
                   {zh ? "复制配对 URI" : "Copy Pairing URI"}
                 </button>
               </div>
@@ -914,8 +920,21 @@
   }
   .sc-qr {
     flex-shrink: 0;
+    display: block;
+    background: #FFFFFF;
     border-radius: 4px;
     border: 1px solid var(--l-2);
+  }
+  .sc-qr-masked {
+    width: 148px;
+    height: 148px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-0);
+    color: var(--t-3);
+    font-size: 11px;
+    text-align: center;
   }
   .sc-pair-meta {
     flex: 1;

@@ -1,6 +1,6 @@
-<!-- Anchor Vault v0.8 · R7-B 24 词主权急救封缄卡（RecoveryFlipCard）
+<!-- Anchor Vault v0.9 · R7-B 24 词主权急救封缄卡（RecoveryFlipCard）
      硬约束：
-     1. 严禁单击翻面（clickToFlip=false）：必须通过二次身份核验（口令或本地模拟生物识别）+ 650ms 长按充能解封；
+     1. 严禁单击翻面（clickToFlip=false）：必须通过真实后端二次身份核验（主口令或真实设备生物识别）后才允许解封；
      2. 严格条件渲染（Conditional DOM Mount）：未核验/未翻面时 DOM 中 0 个助记词节点；
      3. 翻面后接入 OverlayCoordinator.scheduleSessionTimeout 10s 自动收回，提前封缄/Esc 后重新打开绝不误关新会话；
      4. 失焦/隐私遮蔽瞬间强制封缄，单次复制接入全局 clipboardLease。
@@ -9,10 +9,21 @@
   import { onDestroy, untrack } from "svelte";
   import { appState } from "../../stores/appState.svelte";
   import { clipboardLease } from "../../stores/clipboardLease.svelte";
+  import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import { dispatchBehavior, sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import { createTimerBag } from "../../motion/detent";
   import VaultIcon from "../VaultIcon.svelte";
   import FlipCardFrame, { type CardMaterial } from "./FlipCardFrame.svelte";
+
+  export type RecoveryReauthRequest = {
+    method: "passphrase" | "biometric";
+    passphrase?: string;
+  };
+
+  export type RecoveryReauthResult = {
+    ok: boolean;
+    error?: string;
+  };
 
   let {
     cardId = "settings:recovery-seal",
@@ -22,6 +33,8 @@
     words = [],
     material = "champagne",
     autoFlipMs = 10000,
+    biometricAvailable = false,
+    onVerifyReauth,
     onCopyPhrase,
   }: {
     cardId?: string;
@@ -31,6 +44,8 @@
     words?: string[];
     material?: CardMaterial;
     autoFlipMs?: number;
+    biometricAvailable?: boolean;
+    onVerifyReauth?: (req: RecoveryReauthRequest) => Promise<RecoveryReauthResult>;
     onCopyPhrase?: (phrase: string, leaseKey: string) => void;
   } = $props();
 
@@ -40,6 +55,7 @@
   let holding = $state(false);
   let reauthOpen = $state(false);
   let reauthed = $state(false);
+  let reauthBusy = $state(false);
   let reauthInput = $state("");
   let reauthError = $state("");
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,36 +170,59 @@
     }, HOLD_MS);
   }
 
-  function submitPassphraseReauth(e: Event) {
+  async function executeReauth(req: RecoveryReauthRequest): Promise<void> {
+    if (appState.mask || appState.privacyCurtainActive || reauthBusy) return;
+    if (!onVerifyReauth) {
+      reauthInput = "";
+      reauthError = hasTauriRuntime()
+        ? (zh ? "二次鉴权服务未就绪，暂不允许解封" : "Secondary re-auth service unavailable")
+        : (zh ? "当前为离线预览态，需在桌面端完成真实二次鉴权" : "Preview mode: desktop re-auth required");
+      return;
+    }
+    reauthBusy = true;
+    reauthError = "";
+    try {
+      const res = await onVerifyReauth(req);
+      reauthInput = "";
+      if (!res?.ok || appState.mask || appState.privacyCurtainActive) {
+        reauthError =
+          res?.error?.trim() ||
+          (req.method === "biometric"
+            ? (zh ? "生物识别未通过或已取消，仍保持封缄态" : "Biometric verification cancelled or failed")
+            : (zh ? "主口令核验未通过，仍保持封缄态" : "Passphrase verification failed"));
+        return;
+      }
+      reauthError = "";
+      reauthOpen = false;
+      reauthed = true;
+      flipped = true;
+      dispatchBehavior("reveal", {
+        gestureId: `recovery:reauth-${req.method}:${Date.now()}`,
+        target: cardId,
+      });
+    } catch {
+      reauthInput = "";
+      reauthError = zh ? "二次鉴权失败，请重试" : "Verification failed, please try again";
+    } finally {
+      reauthBusy = false;
+    }
+  }
+
+  async function submitPassphraseReauth(e: Event): Promise<void> {
     e.preventDefault();
     e.stopPropagation();
-    if (reauthInput.trim().length < 4) {
+    const passphrase = reauthInput;
+    if (passphrase.trim().length < 4) {
       reauthError = zh ? "请输入至少 4 位主口令完成二次核验" : "Enter at least 4 characters to verify";
       return;
     }
-    reauthInput = "";
-    reauthError = "";
-    reauthOpen = false;
-    reauthed = true;
-    flipped = true;
-    dispatchBehavior("reveal", {
-      gestureId: `recovery:reauth-passphrase:${Date.now()}`,
-      target: cardId,
-    });
+    await executeReauth({ method: "passphrase", passphrase });
   }
 
-  function triggerBiometricReauth(e: MouseEvent) {
+  async function triggerBiometricReauth(e: MouseEvent): Promise<void> {
     e.stopPropagation();
-    if (appState.mask) return;
-    reauthInput = "";
-    reauthError = "";
-    reauthOpen = false;
-    reauthed = true;
-    flipped = true;
-    dispatchBehavior("reveal", {
-      gestureId: `recovery:reauth-bio:${Date.now()}`,
-      target: cardId,
-    });
+    if (!biometricAvailable || !onVerifyReauth) return;
+    await executeReauth({ method: "biometric" });
   }
 
   function triggerCopy(e: MouseEvent, extendGrace: () => void) {
@@ -247,17 +286,25 @@
                 placeholder={zh ? "输入主口令验证" : "Master passphrase"}
                 data-recovery-reauth-input
               />
-              <button type="submit" class="rc-reauth-btn gold" data-recovery-reauth-submit>
-                {zh ? "验证解封" : "Verify"}
-              </button>
               <button
-                type="button"
-                class="rc-reauth-btn"
-                onclick={triggerBiometricReauth}
-                data-recovery-reauth-bio
+                type="submit"
+                class="rc-reauth-btn gold"
+                disabled={reauthBusy}
+                data-recovery-reauth-submit
               >
-                {zh ? "模拟生物识别" : "Biometric"}
+                {reauthBusy ? (zh ? "核验中" : "Checking") : (zh ? "验证解封" : "Verify")}
               </button>
+              {#if biometricAvailable && onVerifyReauth}
+                <button
+                  type="button"
+                  class="rc-reauth-btn"
+                  disabled={reauthBusy}
+                  onclick={(e) => void triggerBiometricReauth(e)}
+                  data-recovery-reauth-bio
+                >
+                  {zh ? "生物识别" : "Biometric"}
+                </button>
+              {/if}
             </div>
             {#if reauthError}
               <div class="rc-reauth-err">{reauthError}</div>

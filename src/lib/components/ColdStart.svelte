@@ -18,6 +18,7 @@
     completeQuickSetup,
     forgeMasterKey,
     hasTauriRuntime,
+    privateCopy,
     probeEnvelope,
     refreshSecurityStatus,
     vaultStore,
@@ -165,14 +166,26 @@
     recoveryWiped = true;
   }
 
-  function copyRecoveryPhraseWithLease() {
+  async function copyRecoveryPhraseWithLease(): Promise<void> {
     if (recoveryWords.length === 0) return;
     const joined = recoveryWords.join(" ");
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(joined).catch(() => {});
+    try {
+      const res = await privateCopy({
+        text: joined,
+        target_field: "recovery_phrase",
+        action: "private_copy",
+        context: "system",
+        ttl_secs: 30,
+      });
+      if (!res) {
+        showToast(zh ? "24 词复制失败，未写入剪贴板" : "Failed to copy 24-word phrase");
+        return;
+      }
+      claimClipboardLease("coldstart:recovery-24", 30_000, zh ? "24 词恢复助记词" : "24-word recovery phrase");
+      showToast(zh ? "24 词已复制（30s 自动清空剪贴板）" : "24 words copied (30s auto-clear)");
+    } catch {
+      showToast(zh ? "24 词复制失败，未写入剪贴板" : "Failed to copy 24-word phrase");
     }
-    claimClipboardLease("coldstart:recovery-24", 30_000, zh ? "24 词恢复助记词" : "24-word recovery phrase");
-    showToast(zh ? "24 词已复制（30s 自动清空剪贴板）" : "24 words copied (30s auto-clear)");
   }
 
   function confirmRecoveryBackup() {
@@ -510,12 +523,13 @@
               </button>
             </div>
 
-            <label class="cs-toggle-row" title={zh ? "支持 Touch ID / Windows Hello 快速解锁" : "Supports Touch ID / Windows Hello quick unlock"}>
-              <input type="checkbox" bind:checked={biometricReady} />
-              <VaultIcon name="shield" size={15} />
-              <span>{zh ? "启用本机生物识别快速解锁" : "Enable local biometric quick unlock"}</span>
-            </label>
             {#if !hasTauriRuntime()}
+              <!-- BATCH-V1-GATE-UX-B: 桌面端待接入真实设备生物识别探测 IPC，预览态保留演练开关 -->
+              <label class="cs-toggle-row" title={zh ? "支持 Touch ID / Windows Hello 快速解锁" : "Supports Touch ID / Windows Hello quick unlock"}>
+                <input type="checkbox" bind:checked={biometricReady} />
+                <VaultIcon name="shield" size={15} />
+                <span>{zh ? "启用本机生物识别快速解锁" : "Enable local biometric quick unlock"}</span>
+              </label>
               <label class="cs-drill-row">
                 <input type="checkbox" bind:checked={recoveryDrillEnabled} data-cs-recovery-drill="true" />
                 <span>{zh ? "演练 24 词恢复短语封缄" : "Practice 24-word recovery seal"}</span>

@@ -266,6 +266,7 @@
     return null;
   });
 
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const otpLeaseId = $derived(passiveOtp ? `reg:otp:${passiveOtp.id}` : "");
   const otpCopied = $derived(
     Boolean(otpLeaseId) && clipboardLease.activeId === otpLeaseId && clipboardLease.remainingSec > 0,
@@ -273,18 +274,35 @@
 
   async function copyPassiveOtp(): Promise<void> {
     if (!passiveOtp) return;
-    if (appState.mask) {
+    if (fullMaskBlocked) {
       showToast(zh ? "公共防窥态已拦截明文复制" : "Blocked in privacy mask mode");
       return;
     }
     try {
       let copied = false;
-      if (hasTauriRuntime() && passiveOtp.blobId) {
-        const res = await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
+      if (hasTauriRuntime()) {
+        if (passiveOtp.blobId) {
+          const res = await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
+          copied = Boolean(res);
+        } else if (passiveOtp.previewCode) {
+          const res = await privateCopy({
+            text: passiveOtp.previewCode,
+            target_field: "mail_otp",
+            action: "private_copy",
+            context: "registration",
+            ttl_secs: 30,
+          });
+          copied = Boolean(res);
+        }
+      } else if (passiveOtp.previewCode) {
+        const res = await privateCopy({
+          text: passiveOtp.previewCode,
+          target_field: "mail_otp",
+          action: "private_copy",
+          context: "registration",
+          ttl_secs: 30,
+        });
         copied = Boolean(res);
-      } else if (passiveOtp.previewCode && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(passiveOtp.previewCode);
-        copied = true;
       }
       if (!copied) {
         showToast(zh ? "验证码复制失败" : "Failed to copy OTP");

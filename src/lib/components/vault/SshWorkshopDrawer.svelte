@@ -8,6 +8,7 @@
   import {
     vaultStore,
     generateSshKey,
+    privateCopy,
     sshSign,
   } from "../../stores/vaultStore.svelte";
   import {
@@ -166,7 +167,17 @@
     try {
       const prefTtl = vaultStore.securityPrefs?.clipboard_ttl_secs;
       const ttlSecs = prefTtl && prefTtl > 0 ? prefTtl : (appState.copyPulseTtlSecs > 0 ? appState.copyPulseTtlSecs : 30);
-      await navigator.clipboard.writeText(value);
+      const res = await privateCopy({
+        text: value,
+        target_field: "ssh_workshop",
+        action: "private_copy",
+        context: "vault",
+        ttl_secs: ttlSecs,
+      });
+      if (!res) {
+        showToast(zh ? "剪贴板写入失败，未签发租约" : "Clipboard write failed");
+        return;
+      }
       claimClipboardLease(leaseId, ttlSecs * 1000);
       showToast(zh ? `已复制 ${label}（${ttlSecs}s 单租约）` : `Copied ${label} (${ttlSecs}s lease)`);
     } catch {
