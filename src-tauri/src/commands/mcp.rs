@@ -11,6 +11,7 @@ use crate::core::mcp_server::{
     blind_exec, global_mcp_host_manager,
     protocol::{McpVaultProvider, VaultRuntimeMcpProvider},
     transport::{self, McpManagerRef},
+    McpHostManager, PersistedWhitelistEntry,
 };
 use crate::ipc::{
     CreateStagingProposalRequest, ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError,
@@ -227,10 +228,87 @@ fn emit_mcp_status_changed(app: &tauri::AppHandle, status: &McpHostStatusDto) {
     let _ = app.emit(EVENT_MCP_STATUS_CHANGED, status);
 }
 
+const META_KEY_MCP_WHITELIST: &str = "mcp_whitelist_v1";
+
+/// Wave R4-12 · 解析同目录下 `anchor-mcp-bridge` 可执行文件真实路径（供前端一键生成 `mcp.json`）。
+pub fn resolve_bridge_executable_path() -> String {
+    let bin_name = if cfg!(windows) {
+        "anchor-mcp-bridge.exe"
+    } else {
+        "anchor-mcp-bridge"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join(bin_name).to_string_lossy().to_string();
+        }
+    }
+    bin_name.to_string()
+}
+
+/// Wave R4-12 · 将内存白名单加盐哈希快照持久化到 SQLCipher 加密库 `_meta`（严禁写明文令牌）。
+pub fn persist_whitelist_to_meta(
+    runtime: &VaultRuntime,
+    mgr: &McpHostManager,
+) -> Result<(), IpcError> {
+    let snapshot = mgr.export_persisted_whitelist();
+    let encoded = serde_json::to_string(&snapshot)
+        .map_err(|e| IpcError::storage(format!("序列化 MCP 白名单快照失败: {e}")))?;
+    runtime.with_session(|session| {
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                [META_KEY_MCP_WHITELIST, encoded.as_str()],
+            )
+            .map_err(|e| IpcError::storage(format!("写入 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))?;
+        Ok(())
+    })
+}
+
+/// Wave R4-12 · 解锁态下从 SQLCipher `_meta` 自动恢复持久化白名单（零明文、幂等不覆盖同 ID 内存项）。
+pub fn restore_whitelist_from_meta_if_needed(
+    runtime: &VaultRuntime,
+    mgr: &McpHostManager,
+) -> Result<usize, IpcError> {
+    if runtime.is_locked() {
+        return Ok(0);
+    }
+    let raw_opt = runtime.with_session(|session| {
+        session
+            .db
+            .query_optional_text(
+                "SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';",
+            )
+            .map_err(|e| IpcError::storage(format!("读取 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))
+    })?;
+    let Some(raw) = raw_opt else {
+        return Ok(0);
+    };
+    if raw.trim().is_empty() {
+        return Ok(0);
+    }
+    let entries: Vec<PersistedWhitelistEntry> = serde_json::from_str(&raw)
+        .map_err(|e| IpcError::storage(format!("解析 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))?;
+    Ok(mgr.load_persisted_whitelist(entries))
+}
+
+fn build_mcp_status_dto(
+    runtime: &VaultRuntime,
+    mgr: &McpHostManager,
+    now_ms: i64,
+) -> McpHostStatusDto {
+    let _ = restore_whitelist_from_meta_if_needed(runtime, mgr);
+    let mut status = mgr.status(runtime.is_locked(), now_ms);
+    status.bridge_executable_path = resolve_bridge_executable_path();
+    status
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_mcp_status(state: State<'_, VaultRuntime>) -> McpHostStatusDto {
     let now_ms = crate::mail::parser::now_millis();
-    global_mcp_host_manager().status(state.is_locked(), now_ms)
+    build_mcp_status_dto(state.inner(), global_mcp_host_manager(), now_ms)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -243,6 +321,7 @@ pub fn vault_mcp_set_enabled(
     let mgr = global_mcp_host_manager();
     if request.enabled {
         validate_mcp_sensitive_preconditions(state.inner(), "mcp_host_enable")?;
+        let _ = restore_whitelist_from_meta_if_needed(state.inner(), mgr);
         let app_for_hook = app.clone();
         mgr.set_auth_requested_hook(Some(Arc::new(move |pending: &McpPendingAuthDto| {
             let payload = McpAuthRequestedPayload {
@@ -257,7 +336,9 @@ pub fn vault_mcp_set_enabled(
                 .try_state::<VaultRuntime>()
                 .map(|rt| rt.is_locked())
                 .unwrap_or(false);
-            let st = global_mcp_host_manager().status(locked, crate::mail::parser::now_millis());
+            let mut st =
+                global_mcp_host_manager().status(locked, crate::mail::parser::now_millis());
+            st.bridge_executable_path = resolve_bridge_executable_path();
             emit_mcp_status_changed(&app_for_hook, &st);
         })));
         mgr.set_enabled(true, now_ms);
@@ -274,7 +355,7 @@ pub fn vault_mcp_set_enabled(
         mgr.stop(now_ms);
         transport::stop_global_mcp_transport();
     }
-    let status = mgr.status(state.is_locked(), now_ms);
+    let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(status)
 }
@@ -287,6 +368,7 @@ pub fn vault_mcp_manage_whitelist(
 ) -> Result<ManageMcpWhitelistResponse, IpcError> {
     let now_ms = crate::mail::parser::now_millis();
     let mgr = global_mcp_host_manager();
+    let _ = restore_whitelist_from_meta_if_needed(state.inner(), mgr);
     let issued_token = match request.action {
         McpWhitelistAction::List => None,
         McpWhitelistAction::Add => {
@@ -305,7 +387,8 @@ pub fn vault_mcp_manage_whitelist(
                 request.profile,
                 now_ms,
             )?;
-            let status = mgr.status(state.is_locked(), now_ms);
+            persist_whitelist_to_meta(state.inner(), mgr)?;
+            let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
             emit_mcp_status_changed(&app, &status);
             Some(token.as_str().to_string())
         }
@@ -316,7 +399,8 @@ pub fn vault_mcp_manage_whitelist(
                 .as_deref()
                 .ok_or_else(|| IpcError::invalid_argument("移除白名单客户端缺少 client_id"))?;
             mgr.remove_whitelisted_client(client_id, now_ms)?;
-            let status = mgr.status(state.is_locked(), now_ms);
+            persist_whitelist_to_meta(state.inner(), mgr)?;
+            let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
             emit_mcp_status_changed(&app, &status);
             None
         }
@@ -349,7 +433,7 @@ pub fn vault_mcp_resolve_auth(
     }
     let mgr = global_mcp_host_manager();
     let resp = mgr.resolve_pending_auth(&request.request_id, request.approve, request.ttl_secs, now_ms)?;
-    let status = mgr.status(state.is_locked(), now_ms);
+    let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(resp)
 }
@@ -442,7 +526,7 @@ pub async fn vault_mcp_exec_blind_handle(
     }
 
     let exec_result = exec_outcome?;
-    let status = mgr.status(state.is_locked(), now_ms);
+    let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(exec_result)
 }
@@ -458,7 +542,7 @@ pub fn vault_mcp_revoke_all_leases(
     let now_ms = crate::mail::parser::now_millis();
     let mgr = global_mcp_host_manager();
     let res = mgr.revoke_all_leases_and_sessions(now_ms);
-    let status = mgr.status(state.is_locked(), now_ms);
+    let status = build_mcp_status_dto(state.inner(), mgr, now_ms);
     emit_mcp_status_changed(&app, &status);
     Ok(res)
 }
@@ -560,5 +644,71 @@ mod tests {
         let latest = status.recent_audit.first().expect("audit entry");
         assert!(latest.detail.contains(&format!("cred_sha256={fp}")));
         assert!(!latest.detail.contains(plain));
+    }
+
+    #[test]
+    fn whitelist_meta_persistence_roundtrip_stores_salted_hash_only_and_restores_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_mcp_whitelist_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let now_ms = 1_762_100_000_000;
+
+        let mgr1 = McpHostManager::new();
+        let (dto, plain_token) = mgr1
+            .add_whitelisted_client_with_profile(
+                "cursor-main",
+                "Cursor Desktop",
+                crate::ipc::McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .expect("add client");
+        assert_eq!(dto.client_id, "cursor-main");
+        persist_whitelist_to_meta(&runtime, &mgr1).expect("persist to _meta");
+
+        // 断言 _meta 存储层绝不含明文令牌，仅存加盐哈希与指纹
+        let raw_meta = runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .query_optional_text("SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .expect("read _meta")
+            .expect("meta value exists");
+        assert!(!raw_meta.contains(plain_token.as_str()));
+        assert!(raw_meta.contains("token_salt_hex"));
+        assert!(raw_meta.contains("token_hash_hex"));
+        assert!(raw_meta.contains(&dto.token_fingerprint));
+
+        // 模拟应用重启：全新 McpHostManager 自动从 _meta 恢复并验证原令牌
+        let mgr2 = McpHostManager::new();
+        let restored = restore_whitelist_from_meta_if_needed(&runtime, &mgr2).expect("restore");
+        assert_eq!(restored, 1);
+        let (name, profile) = mgr2
+            .authenticate_client("cursor-main", plain_token.as_str(), now_ms + 1000)
+            .expect("auth with restored salted hash");
+        assert_eq!(name, "Cursor Desktop");
+        assert_eq!(profile, crate::ipc::McpClientProfile::DevBlindExec);
+        assert!(mgr2
+            .authenticate_client("cursor-main", "avm_wrong_token", now_ms + 1000)
+            .is_err());
+
+        let bridge_path = resolve_bridge_executable_path();
+        if cfg!(windows) {
+            assert!(bridge_path.ends_with("anchor-mcp-bridge.exe"));
+        } else {
+            assert!(bridge_path.ends_with("anchor-mcp-bridge"));
+        }
+
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

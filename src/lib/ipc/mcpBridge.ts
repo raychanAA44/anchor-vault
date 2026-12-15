@@ -60,6 +60,7 @@ export interface McpHostStatusDto {
   active_blind_handles_count: number;
   active_leases_count?: number;
   active_register_sessions_count?: number;
+  bridge_executable_path?: string;
   recent_audit: McpAuditEntryDto[];
 }
 

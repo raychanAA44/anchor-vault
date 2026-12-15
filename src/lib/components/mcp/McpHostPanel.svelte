@@ -183,27 +183,39 @@
   }
 
   const MCP_LOCAL_ENDPOINT = resolveLocalEndpoint();
-  const MCP_CLIENT_CONFIG_SNIPPET = JSON.stringify(
-    {
-      mcpServers: {
-        "anchor-vault": {
-          command: "anchor-mcp-bridge",
-          args: ["--stdio"],
+
+  function buildMcpClientConfigSnippet(clientId?: string): string {
+    const command = hostStatus?.bridge_executable_path?.trim() || "anchor-mcp-bridge";
+    return JSON.stringify(
+      {
+        mcpServers: {
+          "anchor-vault": {
+            command,
+            args: ["--stdio"],
+            env: {
+              ANCHOR_MCP_CLIENT_ID: clientId ?? "<YOUR_CLIENT_ID>",
+              ANCHOR_MCP_HANDSHAKE_TOKEN: "<PASTE_ONE_TIME_TOKEN>",
+            },
+          },
         },
       },
-    },
-    null,
-    2,
-  );
+      null,
+      2,
+    );
+  }
 
-  async function copyMcpConfigSnippet(): Promise<void> {
+  async function copyMcpConfigSnippet(clientId?: string): Promise<void> {
     try {
-      await navigator.clipboard.writeText(MCP_CLIENT_CONFIG_SNIPPET);
+      await navigator.clipboard.writeText(buildMcpClientConfigSnippet(clientId));
       clearClipboardLease();
       showToast(
-        zh
-          ? "已复制 mcp.json 客户端配置片段（不含任何明文令牌）"
-          : "Copied mcp.json client config (zero secrets)",
+        clientId
+          ? (zh
+              ? `已复制 ${clientId} 的 mcp.json（不含明文令牌，请填入一次性握手令牌）`
+              : `Copied mcp.json for ${clientId} (zero plaintext token)`)
+          : (zh
+              ? "已复制 mcp.json 客户端配置片段（不含任何明文令牌）"
+              : "Copied mcp.json client config (zero secrets)"),
       );
     } catch {
       showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
@@ -545,14 +557,23 @@
                 {fullMaskBlocked ? "•••••• · ••••••" : `${c.client_id} · ${c.token_fingerprint.slice(0, 12)}`}
               </span>
             </div>
-            <button
-              type="button"
-              class="btn btn-xs"
-              disabled={busyWhitelist || fullMaskBlocked}
-              onclick={() => { void handleRemoveClient(c.client_id); }}
-            >
-              {zh ? "移除" : "Remove"}
-            </button>
+            <div class="mhp-row-acts">
+              <button
+                type="button"
+                class="btn btn-xs"
+                onclick={() => { void copyMcpConfigSnippet(c.client_id); }}
+              >
+                {zh ? "复制 mcp.json" : "Copy mcp.json"}
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                disabled={busyWhitelist || fullMaskBlocked}
+                onclick={() => { void handleRemoveClient(c.client_id); }}
+              >
+                {zh ? "移除" : "Remove"}
+              </button>
+            </div>
           </div>
         {/each}
       </div>
@@ -858,7 +879,8 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
-  .mhp-auth-acts {
+  .mhp-auth-acts,
+  .mhp-row-acts {
     display: flex;
     align-items: center;
     gap: 5px;

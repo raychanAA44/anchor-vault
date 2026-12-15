@@ -4122,6 +4122,8 @@ pub struct McpHostStatusDto {
     #[serde(default)]
     pub active_register_sessions_count: u32,
     #[serde(default)]
+    pub bridge_executable_path: String,
+    #[serde(default)]
     pub recent_audit: Vec<McpAuditEntryDto>,
 }
 

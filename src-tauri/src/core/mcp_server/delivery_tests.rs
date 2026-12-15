@@ -69,6 +69,62 @@ fn open_temp_runtime(tag: &str) -> (std::path::PathBuf, VaultRuntime) {
     (dir, runtime)
 }
 
+fn setup_runtime_with_entity() -> (std::path::PathBuf, VaultRuntime, String) {
+    let (dir, runtime) = open_temp_runtime("r412_wait");
+    let entity_id = runtime
+        .with_session(|session| {
+            let blob = session
+                .cold
+                .put(b"ghp_r412_wait_secret_99887766", Some("text/plain"))
+                .unwrap();
+            let ent = repo::upsert_entity(
+                &session.db,
+                &session.cold,
+                &UpsertEntityRequest {
+                    id: None,
+                    display_name: "R4-12 Test Entity".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: Some(RiskStatus::Normal),
+                    tags: vec![],
+                    attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                        platform_name: "GitHub".to_string(),
+                        service_type: ServiceType::DevOps,
+                        login_url: Some("https://github.com/login".to_string()),
+                        login_method: None,
+                        primary_email_id: None,
+                        handle: Some("r412".to_string()),
+                        password_ref: Some(SecretRef {
+                            kind: SecretKind::Password,
+                            cold_blob_id: blob.blob_id,
+                            hint: None,
+                        }),
+                        password_hint: None,
+                        totp_secret_ref: None,
+                        backup_codes_ref: None,
+                        security_questions: Vec::new(),
+                        registration_identity_id: None,
+                        registration_address_snapshot: None,
+                        registration_postal_code: None,
+                        registration_ip_snapshot_id: None,
+                        registered_at: None,
+                        container_id: None,
+                        status: None,
+                        subscription: None,
+                        session_state_ref: None,
+                        cookie_ttl_summary: None,
+                        notes: None,
+                    }),
+                    change_source: Some(ChangeSource::ManualEdit),
+                    note: None,
+                },
+            )?;
+            Ok(ent.id)
+        })
+        .expect("seed r4_12 entity");
+    (dir, runtime, entity_id)
+}
+
 #[test]
 fn blind_exec_four_encoding_anti_echo_scrubs_raw_base64_url_hex() {
     let secret = "Sk-Test+Secret/2026=!";
@@ -810,4 +866,278 @@ fn multi_client_lease_isolation_three_profiles_resources_prompts_and_self_healin
 
     drop(runtime);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r4_12_notifications_are_silent_and_ping_returns_empty_result() {
+    let (dir, runtime, _entity_id) = setup_runtime_with_entity();
+    let mgr = McpHostManager::new();
+    let now_ms = crate::mail::parser::now_millis();
+    mgr.set_enabled(true, now_ms);
+    let (_, token) = mgr
+        .add_whitelisted_client_with_profile(
+            "claude-std",
+            "Claude Desktop",
+            McpClientProfile::ReadonlyAudit,
+            now_ms,
+        )
+        .unwrap();
+    let provider = VaultRuntimeMcpProvider::new(&runtime);
+
+    let input_frames = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "client_id": "claude-std",
+                "handshake_token": token.as_str()
+            }
+        }),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+    );
+
+    let mut reader = std::io::Cursor::new(input_frames.into_bytes());
+    let mut writer: Vec<u8> = Vec::new();
+    let processed =
+        crate::core::mcp_server::protocol::run_mcp_stdio_loop(&mut reader, &mut writer, &mgr, &provider)
+            .expect("stdio loop ok");
+    assert_eq!(processed, 5);
+
+    let output = String::from_utf8(writer).expect("utf8");
+    let resp_lines: Vec<Value> = output
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid json line"))
+        .collect();
+    // 2 条无 id 通知帧绝不回包，因此严格仅有 3 条响应
+    assert_eq!(resp_lines.len(), 3);
+    assert_eq!(resp_lines[0]["id"], 1);
+    assert!(resp_lines[0]["result"]["authenticatedClient"].is_object());
+    assert_eq!(resp_lines[1]["id"], 2);
+    assert_eq!(resp_lines[1]["result"], json!({}));
+    assert_eq!(resp_lines[2]["id"], 3);
+    assert!(resp_lines[2]["result"]["tools"].is_array());
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r4_12_wait_for_approval_emits_progress_heartbeats_and_handles_approve_reject_timeout() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (dir, runtime, entity_id) = setup_runtime_with_entity();
+    let mgr = Arc::new(McpHostManager::new());
+    let now_ms = crate::mail::parser::now_millis();
+    mgr.set_enabled(true, now_ms);
+    let (_, token) = mgr
+        .add_whitelisted_client_with_profile(
+            "cursor-wait",
+            "Cursor IDE",
+            McpClientProfile::DevBlindExec,
+            now_ms,
+        )
+        .unwrap();
+    let provider = VaultRuntimeMcpProvider::new(&runtime);
+
+    // 1) 批准路径：后台线程 80ms 后批准，期间 25ms 心跳应至少发出 1 帧 notifications/progress
+    let mgr_for_approve = Arc::clone(&mgr);
+    let approve_thread = std::thread::spawn(move || {
+        for _ in 0..40 {
+            let pending = mgr_for_approve.list_pending_auth(crate::mail::parser::now_millis());
+            if let Some(first) = pending.first() {
+                std::thread::sleep(Duration::from_millis(70));
+                mgr_for_approve
+                    .resolve_pending_auth(
+                        &first.request_id,
+                        true,
+                        Some(60),
+                        crate::mail::parser::now_millis(),
+                    )
+                    .expect("approve ok");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pending auth never appeared for approve");
+    });
+
+    let init_line = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "client_id": "cursor-wait", "handshake_token": token.as_str() }
+    })
+    .to_string();
+    let req_approve_line = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "vault.request_blind_handle",
+            "arguments": {
+                "entity_id": entity_id,
+                "secret_kind": "api_key",
+                "env_var_name": "AV_WAIT_KEY",
+                "allowed_program": "node",
+                "wait_for_approval": true,
+                "wait_timeout_secs": 5
+            }
+        }
+    })
+    .to_string();
+
+    let mut reader = std::io::Cursor::new(format!("{init_line}\n{req_approve_line}\n").into_bytes());
+    let mut writer: Vec<u8> = Vec::new();
+    crate::core::mcp_server::protocol::run_mcp_stdio_loop_with_heartbeat(
+        &mut reader,
+        &mut writer,
+        &mgr,
+        &provider,
+        Duration::from_millis(25),
+    )
+    .expect("approve loop ok");
+    approve_thread.join().expect("approve thread joined");
+
+    let frames: Vec<Value> = String::from_utf8(writer)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let progress_count = frames
+        .iter()
+        .filter(|f| f.get("method").and_then(|v| v.as_str()) == Some("notifications/progress"))
+        .count();
+    assert!(progress_count >= 1, "expected at least 1 progress heartbeat frame");
+    let final_resp = frames.last().expect("final response");
+    assert_eq!(final_resp["id"], 2);
+    assert_eq!(final_resp["result"]["content"][0]["json"]["approved"], true);
+    assert!(final_resp["result"]["content"][0]["json"]["blind_handle"]["handle_token"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("avh_"));
+
+    // 2) 拒绝路径：后台线程拒绝，立即返回 MCP_APPROVAL_REJECTED
+    let mgr_for_reject = Arc::clone(&mgr);
+    let reject_thread = std::thread::spawn(move || {
+        for _ in 0..40 {
+            let pending = mgr_for_reject.list_pending_auth(crate::mail::parser::now_millis());
+            if let Some(first) = pending.first() {
+                mgr_for_reject
+                    .resolve_pending_auth(
+                        &first.request_id,
+                        false,
+                        None,
+                        crate::mail::parser::now_millis(),
+                    )
+                    .expect("reject ok");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pending auth never appeared for reject");
+    });
+
+    let mut reader2 =
+        std::io::Cursor::new(format!("{init_line}\n{req_approve_line}\n").into_bytes());
+    let mut writer2: Vec<u8> = Vec::new();
+    crate::core::mcp_server::protocol::run_mcp_stdio_loop_with_heartbeat(
+        &mut reader2,
+        &mut writer2,
+        &mgr,
+        &provider,
+        Duration::from_millis(25),
+    )
+    .expect("reject loop ok");
+    reject_thread.join().expect("reject thread joined");
+    let frames2: Vec<Value> = String::from_utf8(writer2)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let reject_resp = frames2.last().expect("reject response");
+    assert_eq!(reject_resp["error"]["data"]["detail"], "MCP_APPROVAL_REJECTED");
+    assert!(mgr.list_pending_auth(crate::mail::parser::now_millis()).is_empty());
+
+    // 3) 超时路径：1s 超时返回 MCP_APPROVAL_TIMEOUT 并自动清理挂起单
+    let req_timeout_line = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "vault.request_blind_handle",
+            "arguments": {
+                "entity_id": entity_id,
+                "secret_kind": "api_key",
+                "env_var_name": "AV_WAIT_KEY",
+                "allowed_program": "node",
+                "wait_for_approval": true,
+                "wait_timeout_secs": 1
+            }
+        }
+    })
+    .to_string();
+    let mut reader3 =
+        std::io::Cursor::new(format!("{init_line}\n{req_timeout_line}\n").into_bytes());
+    let mut writer3: Vec<u8> = Vec::new();
+    crate::core::mcp_server::protocol::run_mcp_stdio_loop_with_heartbeat(
+        &mut reader3,
+        &mut writer3,
+        &mgr,
+        &provider,
+        Duration::from_millis(200),
+    )
+    .expect("timeout loop ok");
+    let frames3: Vec<Value> = String::from_utf8(writer3)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(frames3
+        .iter()
+        .any(|f| f.get("method").and_then(|v| v.as_str()) == Some("notifications/progress")));
+    let timeout_resp = frames3.last().expect("timeout response");
+    assert_eq!(timeout_resp["id"], 3);
+    assert_eq!(timeout_resp["error"]["data"]["detail"], "MCP_APPROVAL_TIMEOUT");
+    assert!(mgr.list_pending_auth(crate::mail::parser::now_millis()).is_empty());
+
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r4_12_salted_whitelist_export_and_reload_never_exposes_plaintext_token() {
+    let now_ms = 1_762_200_000_000;
+    let mgr1 = McpHostManager::new();
+    let (_, plain_token) = mgr1
+        .add_whitelisted_client_with_profile(
+            "opencode-1",
+            "OpenCode CLI",
+            McpClientProfile::AdminCurator,
+            now_ms,
+        )
+        .expect("add client");
+    let exported = mgr1.export_persisted_whitelist();
+    assert_eq!(exported.len(), 1);
+    let serialized = serde_json::to_string(&exported).unwrap();
+    assert!(!serialized.contains(plain_token.as_str()));
+    assert_eq!(exported[0].token_hash_hex.len(), 64);
+    assert!(!exported[0].token_salt_hex.is_empty());
+
+    let mgr2 = McpHostManager::new();
+    assert_eq!(mgr2.load_persisted_whitelist(exported), 1);
+    let (name, profile) = mgr2
+        .authenticate_client("opencode-1", plain_token.as_str(), now_ms + 500)
+        .expect("salted auth ok");
+    assert_eq!(name, "OpenCode CLI");
+    assert_eq!(profile, McpClientProfile::AdminCurator);
+    assert!(mgr2
+        .authenticate_client("opencode-1", "avm_invalid", now_ms + 500)
+        .is_err());
 }

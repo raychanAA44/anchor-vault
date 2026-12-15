@@ -20,8 +20,10 @@ mod delivery_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -40,10 +42,23 @@ const MIN_LEASE_TTL_SECS: u64 = 30;
 const MAX_LEASE_TTL_SECS: u64 = 3600;
 const DEFAULT_LEASE_TTL_SECS: u64 = 300;
 
+/// Wave R4-12 · 持久化到 SQLCipher `_meta`（`mcp_whitelist_v1`）的白名单条目（零明文令牌，仅存加盐 SHA-256 哈希）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWhitelistEntry {
+    pub client_id: String,
+    pub client_name: String,
+    pub profile: McpClientProfile,
+    pub token_salt_hex: String,
+    pub token_hash_hex: String,
+    pub token_fingerprint: String,
+    pub added_at_ms: i64,
+}
+
 struct WhitelistedClient {
     client_id: String,
     client_name: String,
-    token: Zeroizing<String>,
+    token_salt_hex: String,
+    token_hash_hex: String,
     token_fingerprint: String,
     added_at_ms: i64,
     profile: McpClientProfile,
@@ -84,6 +99,7 @@ pub struct McpHostManager {
     enabled: AtomicBool,
     whitelist: Mutex<HashMap<String, WhitelistedClient>>,
     pending_auth: Mutex<HashMap<String, McpPendingAuthDto>>,
+    auth_waiters: Mutex<HashMap<String, mpsc::Sender<Result<ResolveMcpAuthResponse, IpcError>>>>,
     blind_handles: blind_exec::BlindHandleStore,
     client_active_handles: Mutex<HashMap<String, Vec<TrackedClientHandle>>>,
     leases: Mutex<HashMap<String, ScopedLease>>,
@@ -98,6 +114,7 @@ impl McpHostManager {
             enabled: AtomicBool::new(false),
             whitelist: Mutex::new(HashMap::new()),
             pending_auth: Mutex::new(HashMap::new()),
+            auth_waiters: Mutex::new(HashMap::new()),
             blind_handles: blind_exec::BlindHandleStore::new(),
             client_active_handles: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
@@ -141,6 +158,18 @@ impl McpHostManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             pending.clear();
+        }
+        {
+            let mut waiters = self
+                .auth_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, tx) in waiters.drain() {
+                let _ = tx.send(Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "MCP 宿主已停止，挂起审批已取消",
+                )));
+            }
         }
         {
             let mut tracked = self
@@ -228,6 +257,8 @@ impl McpHostManager {
             return Err(IpcError::invalid_argument("client_name 长度须为 1..=96"));
         }
         let token = generate_prefixed_token("avm_")?;
+        let token_salt_hex = generate_random_hex(16)?;
+        let token_hash_hex = compute_salted_token_hash_hex(&token_salt_hex, token.as_str());
         let fingerprint = compute_token_fingerprint(token.as_str());
         let dto = McpClientWhitelistItemDto {
             client_id: id.to_string(),
@@ -239,7 +270,8 @@ impl McpHostManager {
         let entry = WhitelistedClient {
             client_id: id.to_string(),
             client_name: name.to_string(),
-            token: token.clone(),
+            token_salt_hex,
+            token_hash_hex,
             token_fingerprint: fingerprint,
             added_at_ms: now_ms,
             profile,
@@ -278,15 +310,36 @@ impl McpHostManager {
             return Err(IpcError::not_found(format!("未找到已登记客户端: {id}")));
         }
 
-        let revoked_pending = {
+        let (revoked_pending, revoked_request_ids) = {
             let mut pending = self
                 .pending_auth
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = pending.len();
-            pending.retain(|_, v| v.client_id != id);
-            before.saturating_sub(pending.len())
+            let mut removed_ids = Vec::new();
+            pending.retain(|req_id, v| {
+                if v.client_id == id {
+                    removed_ids.push(req_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            (removed_ids.len(), removed_ids)
         };
+        if !revoked_request_ids.is_empty() {
+            let mut waiters = self
+                .auth_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for req_id in revoked_request_ids {
+                if let Some(tx) = waiters.remove(&req_id) {
+                    let _ = tx.send(Err(IpcError::new(
+                        IpcErrorCode::Forbidden,
+                        "客户端已被移出白名单，挂起审批已取消",
+                    )));
+                }
+            }
+        }
 
         let tracked_for_client = {
             let mut tracked = self
@@ -358,7 +411,66 @@ impl McpHostManager {
         guard.get(id).map(|entry| entry.profile)
     }
 
-    /// 常量时间校验客户端白名单与握手令牌，返回 `(client_name, profile)`。
+    /// Wave R4-12 · 导出白名单持久化快照（仅含加盐哈希与指纹，零明文令牌）。
+    pub fn export_persisted_whitelist(&self) -> Vec<PersistedWhitelistEntry> {
+        let guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<PersistedWhitelistEntry> = guard
+            .values()
+            .map(|c| PersistedWhitelistEntry {
+                client_id: c.client_id.clone(),
+                client_name: c.client_name.clone(),
+                profile: c.profile,
+                token_salt_hex: c.token_salt_hex.clone(),
+                token_hash_hex: c.token_hash_hex.clone(),
+                token_fingerprint: c.token_fingerprint.clone(),
+                added_at_ms: c.added_at_ms,
+            })
+            .collect();
+        items.sort_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.client_id.cmp(&b.client_id)));
+        items
+    }
+
+    /// Wave R4-12 · 从加密持久化快照恢复白名单（仅导入合法非空条目，不覆盖已存在同 ID 内存项）。
+    pub fn load_persisted_whitelist(&self, entries: Vec<PersistedWhitelistEntry>) -> usize {
+        let mut guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut loaded = 0usize;
+        for entry in entries {
+            let id = entry.client_id.trim();
+            let name = entry.client_name.trim();
+            if id.is_empty()
+                || name.is_empty()
+                || entry.token_salt_hex.trim().is_empty()
+                || entry.token_hash_hex.trim().len() != 64
+            {
+                continue;
+            }
+            if guard.contains_key(id) {
+                continue;
+            }
+            guard.insert(
+                id.to_string(),
+                WhitelistedClient {
+                    client_id: id.to_string(),
+                    client_name: name.to_string(),
+                    token_salt_hex: entry.token_salt_hex,
+                    token_hash_hex: entry.token_hash_hex,
+                    token_fingerprint: entry.token_fingerprint,
+                    added_at_ms: entry.added_at_ms,
+                    profile: entry.profile,
+                },
+            );
+            loaded = loaded.saturating_add(1);
+        }
+        loaded
+    }
+
+    /// 常量时间校验客户端白名单与握手令牌（`SHA-256(salt || ":" || token)`），返回 `(client_name, profile)`。
     pub fn authenticate_client(
         &self,
         client_id: &str,
@@ -372,7 +484,8 @@ impl McpHostManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get(id) {
-            if constant_time_eq(entry.token.as_bytes(), token.as_bytes()) {
+            let candidate_hash = compute_salted_token_hash_hex(&entry.token_salt_hex, token);
+            if constant_time_eq(entry.token_hash_hex.as_bytes(), candidate_hash.as_bytes()) {
                 let name = entry.client_name.clone();
                 let profile = entry.profile;
                 drop(guard);
@@ -413,6 +526,75 @@ impl McpHostManager {
         action_summary: &str,
         now_ms: i64,
     ) -> Result<McpPendingAuthDto, IpcError> {
+        let (dto, _) = self.enqueue_pending_auth_inner(
+            client_id,
+            client_name,
+            entity_id,
+            target_entity_label,
+            secret_kind,
+            env_var_name,
+            allowed_program,
+            action_summary,
+            now_ms,
+            false,
+        )?;
+        Ok(dto)
+    }
+
+    /// Wave R4-12 · 原子入队挂起审批并提前注册等待通道（在 `auth_requested_hook` 触发前完成注册，杜绝并发竞态）。
+    pub fn enqueue_pending_auth_with_waiter(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        entity_id: &str,
+        target_entity_label: &str,
+        secret_kind: SecretKind,
+        env_var_name: &str,
+        allowed_program: &str,
+        action_summary: &str,
+        now_ms: i64,
+    ) -> Result<
+        (
+            McpPendingAuthDto,
+            mpsc::Receiver<Result<ResolveMcpAuthResponse, IpcError>>,
+        ),
+        IpcError,
+    > {
+        let (dto, rx) = self.enqueue_pending_auth_inner(
+            client_id,
+            client_name,
+            entity_id,
+            target_entity_label,
+            secret_kind,
+            env_var_name,
+            allowed_program,
+            action_summary,
+            now_ms,
+            true,
+        )?;
+        Ok((dto, rx.expect("waiter receiver must be created")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_pending_auth_inner(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        entity_id: &str,
+        target_entity_label: &str,
+        secret_kind: SecretKind,
+        env_var_name: &str,
+        allowed_program: &str,
+        action_summary: &str,
+        now_ms: i64,
+        with_waiter: bool,
+    ) -> Result<
+        (
+            McpPendingAuthDto,
+            Option<mpsc::Receiver<Result<ResolveMcpAuthResponse, IpcError>>>,
+        ),
+        IpcError,
+    > {
         blind_exec::validate_blind_secret_kind(&secret_kind)?;
         let clean_env = blind_exec::validate_env_var_name(env_var_name)?;
         let clean_program = blind_exec::validate_allowed_program(allowed_program)?;
@@ -431,6 +613,11 @@ impl McpHostManager {
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(DEFAULT_PENDING_AUTH_TTL_MS),
         };
+        let waiter_rx = if with_waiter {
+            Some(self.register_auth_waiter(&dto.request_id))
+        } else {
+            None
+        };
         {
             let mut guard = self
                 .pending_auth
@@ -438,7 +625,11 @@ impl McpHostManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|_, v| v.expires_at_ms >= now_ms);
             if guard.len() >= MAX_PENDING_AUTH_QUEUE {
-                return Err(IpcError::conflict("待授权队列已满，请先处理桌面端挂起请求"));
+                drop(guard);
+                if with_waiter {
+                    self.unregister_auth_waiter(&dto.request_id);
+                }
+                return Err(IpcError::conflict("待授权队列已满，请先处理桌面端挂���请求"));
             }
             guard.insert(dto.request_id.clone(), dto.clone());
         }
@@ -457,7 +648,7 @@ impl McpHostManager {
         if let Some(cb) = hook {
             cb(&dto);
         }
-        Ok(dto)
+        Ok((dto, waiter_rx))
     }
 
     pub fn list_pending_auth(&self, now_ms: i64) -> Vec<McpPendingAuthDto> {
@@ -469,6 +660,47 @@ impl McpHostManager {
         let mut items: Vec<McpPendingAuthDto> = guard.values().cloned().collect();
         items.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms));
         items
+    }
+
+    /// Wave R4-12 · 注册挂起审批阻塞等待通道（供 `wait_for_approval: true` 阻塞等待并定时发送心跳）。
+    pub fn register_auth_waiter(
+        &self,
+        request_id: &str,
+    ) -> mpsc::Receiver<Result<ResolveMcpAuthResponse, IpcError>> {
+        let (tx, rx) = mpsc::channel();
+        let mut waiters = self
+            .auth_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.insert(request_id.trim().to_string(), tx);
+        rx
+    }
+
+    pub fn unregister_auth_waiter(&self, request_id: &str) {
+        let mut waiters = self
+            .auth_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiters.remove(request_id.trim());
+    }
+
+    /// Wave R4-12 · 超时或连接中断时清理挂起审批单与等待通道。
+    pub fn cancel_pending_auth(&self, request_id: &str, reason: &str, now_ms: i64) -> bool {
+        let req_id = request_id.trim();
+        self.unregister_auth_waiter(req_id);
+        let removed = {
+            let mut guard = self
+                .pending_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(req_id)
+        };
+        if let Some(item) = removed {
+            self.record_audit(now_ms, &item.client_id, "resolve_auth", "cancelled", reason);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn resolve_pending_auth(
@@ -498,11 +730,20 @@ impl McpHostManager {
                 "rejected",
                 "桌面端用户已拒绝盲句柄授权请求",
             );
-            return Ok(ResolveMcpAuthResponse {
+            let resp = ResolveMcpAuthResponse {
                 request_id: item.request_id,
                 approved: false,
                 blind_handle: None,
-            });
+            };
+            let waiter = self
+                .auth_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(req_id);
+            if let Some(tx) = waiter {
+                let _ = tx.send(Ok(resp.clone()));
+            }
+            return Ok(resp);
         }
 
         let ttl = ttl_secs.unwrap_or(blind_exec::MAX_BLIND_HANDLE_TTL_SECS);
@@ -535,11 +776,20 @@ impl McpHostManager {
             "approved",
             "桌面端用户已批准并签发 60s 一次性盲句柄",
         );
-        Ok(ResolveMcpAuthResponse {
+        let resp = ResolveMcpAuthResponse {
             request_id: item.request_id,
             approved: true,
             blind_handle: Some(receipt),
-        })
+        };
+        let waiter = self
+            .auth_waiters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(req_id);
+        if let Some(tx) = waiter {
+            let _ = tx.send(Ok(resp.clone()));
+        }
+        Ok(resp)
     }
 
     pub fn consume_blind_handle(
@@ -752,6 +1002,30 @@ impl McpHostManager {
             pending.clear();
         }
         {
+            let mut waiters = self
+                .auth_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, tx) in waiters.drain() {
+                let _ = tx.send(Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "桌面端已吊销全部 MCP 会话，挂起审批已取消",
+                )));
+            }
+        }
+        {
+            let mut waiters = self
+                .auth_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, tx) in waiters.drain() {
+                let _ = tx.send(Err(IpcError::new(
+                    IpcErrorCode::Forbidden,
+                    "桌面端已吊销全部 MCP 会话，挂起审批已取消",
+                )));
+            }
+        }
+        {
             let mut tracked = self
                 .client_active_handles
                 .lock()
@@ -806,9 +1080,36 @@ impl McpHostManager {
             active_blind_handles_count,
             active_leases_count,
             active_register_sessions_count,
+            bridge_executable_path: crate::commands_ch02::resolve_bridge_executable_path(),
             recent_audit,
         }
     }
+}
+
+fn generate_random_hex(byte_len: usize) -> Result<String, IpcError> {
+    let mut entropy = vec![0u8; byte_len];
+    getrandom::getrandom(&mut entropy)
+        .map_err(|e| IpcError::storage(format!("生成随机盐失败: {e}")))?;
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in entropy {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn compute_salted_token_hash_hex(salt_hex: &str, token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt_hex.as_bytes());
+    hasher.update(b":");
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 fn generate_prefixed_token(prefix: &str) -> Result<Zeroizing<String>, IpcError> {
