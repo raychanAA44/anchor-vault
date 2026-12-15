@@ -230,7 +230,7 @@ fn emit_mcp_status_changed(app: &tauri::AppHandle, status: &McpHostStatusDto) {
 
 const META_KEY_MCP_WHITELIST: &str = "mcp_whitelist_v1";
 
-/// Wave R4-12 · 解析同目录下 `anchor-mcp-bridge` 可执行文件真实路径（供前端一键生成 `mcp.json`）。
+/// Wave R4-12 / v1.0 Gate · 解析同目录下 `anchor-mcp-bridge` 可执行文件真实路径（剥离 Windows `\\?\` 前缀，供前端一键生成 `mcp.json`）。
 pub fn resolve_bridge_executable_path() -> String {
     let bin_name = if cfg!(windows) {
         "anchor-mcp-bridge.exe"
@@ -239,10 +239,97 @@ pub fn resolve_bridge_executable_path() -> String {
     };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join(bin_name).to_string_lossy().to_string();
+            if let Ok(resolved) =
+                crate::mail::bridge::resolve_named_sidecar_in_dir(dir, "anchor-mcp-bridge")
+            {
+                return crate::mail::bridge::strip_windows_verbatim_prefix(
+                    &resolved.to_string_lossy(),
+                );
+            }
+            return crate::mail::bridge::strip_windows_verbatim_prefix(
+                &dir.join(bin_name).to_string_lossy(),
+            );
         }
     }
     bin_name.to_string()
+}
+
+/// PRD-V1-DAY1-BE 支撑 4：外向 MCP 30 秒开箱配对四态连通性诊断（纯离线本地确定性判定）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct McpDiagnosticDto {
+    /// `ready` | `vault_locked` | `host_disabled` | `sidecar_missing` | `sidecar_dacl_blocked`
+    pub state: String,
+    pub bridge_executable_path: String,
+    pub sidecar_status: String,
+    pub endpoint: String,
+    pub vault_locked: bool,
+    pub host_enabled: bool,
+    pub whitelisted_clients: usize,
+    pub hint: String,
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mcp_diagnose(
+    state: tauri::State<'_, VaultRuntime>,
+) -> Result<McpDiagnosticDto, IpcError> {
+    let locked = state.is_locked();
+    let mgr = global_mcp_host_manager();
+    let host_enabled = mgr.is_enabled();
+    let integrity = crate::mail::bridge::probe_sidecar_integrity();
+    let sidecar_status = integrity.mcp_bridge.status.clone();
+    let bridge_path = integrity
+        .mcp_bridge
+        .path
+        .clone()
+        .unwrap_or_else(resolve_bridge_executable_path);
+    let endpoint = crate::core::mcp_server::transport::default_mcp_endpoint();
+    let whitelisted_clients = mgr
+        .status(locked, crate::core::storage::envelope::now_millis())
+        .whitelisted_clients_count as usize;
+
+    let (diag_state, hint) = if sidecar_status == "sidecar_missing" {
+        (
+            "sidecar_missing",
+            "未找到同目录 anchor-mcp-bridge 侧车组件，可能被安全软件误删或安装不完整，请恢复组件后重试。",
+        )
+    } else if sidecar_status == "sidecar_dacl_blocked" {
+        (
+            "sidecar_dacl_blocked",
+            "安装目录权限受限，请将 Anchor Vault 安装在 Program Files 或当前用户专属目录。",
+        )
+    } else if locked {
+        (
+            "vault_locked",
+            "金库当前处于锁定状态，请先解锁 Anchor Vault 后再开启 MCP 宿主。",
+        )
+    } else if !host_enabled {
+        (
+            "host_disabled",
+            "MCP 本地宿主尚未开启，请在界面中打开“外向 MCP 宿主”开关即可立即配对。",
+        )
+    } else {
+        (
+            "ready",
+            "本地 MCP 命名管道与桥接侧车已全部就绪，可直接复制配置到 Claude Desktop / Cursor / Windsurf。",
+        )
+    };
+
+    Ok(McpDiagnosticDto {
+        state: diag_state.to_string(),
+        bridge_executable_path: bridge_path,
+        sidecar_status,
+        endpoint,
+        vault_locked: locked,
+        host_enabled,
+        whitelisted_clients,
+        hint: hint.to_string(),
+    })
+}
+
+/// PRD-V1-DAY1-BE 支撑 1：随包侧车完整性自检命令（锁定态亦可调用）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_sidecar_health() -> Result<crate::mail::bridge::SidecarIntegrityDto, IpcError> {
+    Ok(crate::mail::bridge::probe_sidecar_integrity())
 }
 
 /// Wave R4-12 · 将内存白名单加盐哈希快照持久化到 SQLCipher 加密库 `_meta`（严禁写明文令牌）。

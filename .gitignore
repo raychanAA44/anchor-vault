@@ -42,6 +42,7 @@ dist/
 build/
 .svelte-kit/
 src-tauri/target/
+src-tauri/binaries/*.exe
 target/
 *.log
 
