@@ -1612,6 +1612,13 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                     | "vault.check_risk_propagation"
                     | "vault.propose_change"
                     | "vault.request_blind_handle"
+                    | "vault.query"
+                    | "vault.scan"
+                    | "vault.probe"
+                    | "vault.stage"
+                    | "vault.compile"
+                    | "policy.query"
+                    | "control.provider"
                     | "exec.cli"
                     | "exec.http"
                     | "session.register"
@@ -2872,6 +2879,31 @@ mod tests {
             forbidden_blind["error"]["data"]["detail"],
             "MCP_PROFILE_FORBIDDEN"
         );
+
+        // 3b) R4-11 P0 回归：ReadonlyAudit 直接调用 vault.stage / vault.scan / vault.probe 必须全部返回 MCP_PROFILE_FORBIDDEN
+        for (idx, forbidden_tool) in ["vault.stage", "vault.scan", "vault.probe"].iter().enumerate() {
+            let resp = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut ro_session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 14 + idx,
+                    "method": "tools/call",
+                    "params": { "name": forbidden_tool, "arguments": {} }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert_eq!(
+                resp["error"]["data"]["ipc_code"], "forbidden",
+                "expected forbidden for {forbidden_tool}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+                "expected MCP_PROFILE_FORBIDDEN for {forbidden_tool}"
+            );
+        }
 
         // 4) ReadonlyAudit 正常调用只读工具仍放行
         let allowed_summary = handle_mcp_jsonrpc_line(

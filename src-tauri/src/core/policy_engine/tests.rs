@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::commands_ch02::{set_masking_mode_inner, V6MaskingMode};
 use crate::core::crypto::KEY_LEN;
@@ -11,17 +11,19 @@ use crate::core::entities::{
     ChangeSource, EntityAttributes, PlatformAccountAttributes, RiskStatus, ServiceType,
 };
 use crate::core::policy_engine::{
-    apply_policy_diff, compute_policy_diff, ensure_baseline_seeded, execute_policy_query_tool,
-    export_policy_pack, get_policy, import_policy_pack, list_impacted_entities, list_policies,
-    policies_resource_summary, refresh_policy_diff_controlled,
-    registration_policy_summary_for_domain, set_user_override,
+    apply_policy_diff, compute_policies_sha256, compute_policy_diff, ensure_baseline_seeded,
+    execute_policy_query_tool, export_policy_pack, get_policy, import_policy_pack,
+    is_valid_iso_date, list_impacted_entities, list_policies, policies_resource_summary,
+    refresh_policy_diff_controlled, registration_policy_summary_for_domain, set_user_override,
+    DAY_MS,
 };
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::repo::{self, platform_policy as repo_policy};
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
-    ApplyPolicyDiffRequest, ExportPolicyPackRequest, ImportPolicyPackRequest, McpClientProfile,
-    PolicyCandidateChangeDto, SetPolicyUserOverrideRequest, UpsertEntityRequest,
+    ApplyPolicyDiffRequest, ExportPolicyPackRequest, ImportPolicyPackRequest, IpcErrorCode,
+    McpClientProfile, PolicyCandidateChangeDto, PolicyEvidenceItemDto, PolicyPackEnvelopeDto,
+    PolicyPackItemDto, SetPolicyUserOverrideRequest, UpsertEntityRequest,
 };
 
 struct MaskingResetGuard;
@@ -482,12 +484,12 @@ fn import_policy_pack_skips_non_object_fact_and_empty_display_name() {
     let sha = compute_policies_sha256(&bad_items).unwrap();
     let pack = PolicyPackEnvelopeDto {
         format_version: 1,
-        generated_at_ms: now_ms,
+        exported_at_ms: now_ms,
         policies: bad_items,
         sha256: sha,
     };
     let pack_json = serde_json::to_string(&pack).unwrap();
-    let resp = import_policy_pack(&db, &pack_json, now_ms).unwrap();
+    let resp = import_policy_pack(&db, &ImportPolicyPackRequest { pack_json }, now_ms).unwrap();
     assert_eq!(resp.imported_count, 0);
     assert_eq!(resp.skipped_count, 3);
 

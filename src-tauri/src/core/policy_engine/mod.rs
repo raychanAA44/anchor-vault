@@ -516,7 +516,13 @@ pub fn apply_policy_diff(
         applied_fields.push(field);
     }
 
-    if applied_fields.is_empty() && !req.changes.is_empty() {
+    if req.changes.is_empty() {
+        return Err(IpcError::validation_failed(
+            "changes 不能为空，拒绝无证据刷新政策验证时间",
+        ));
+    }
+
+    if applied_fields.is_empty() {
         return Err(IpcError {
             code: IpcErrorCode::ValidationFailed,
             message: "所有候选政策变更均未通过防幻觉校验，未执行合并".to_string(),
@@ -557,26 +563,32 @@ pub fn assert_privacy_mask_allows_external_refresh() -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Tier 1 / Tier 2 受控刷新：
-/// * 全防窥态硬拦截返回 `PRIVACY_MASK_BLOCKED`；
-/// * 若调用方显式传入候选变更（例如外部校验链路或离线审核输入），直接走防幻觉硬校验生成字段级 Diff；
-/// * 否则仅在既有 `inward_search` 已显式启用时复用其只读查询（0 新增网络出口），提取带 `source_url` 与 `evidence_quote` 的候选 Diff。
-pub fn refresh_policy_diff_controlled(
+/// 短持锁辅助：读取刷新目标平台政策记录，供调用方释放 DB 锁后执行无锁外部搜索与 Diff 计算。
+pub fn load_policy_record_for_refresh(
     db: &SqlCipherDb,
     platform_query: &str,
+    now_ms: i64,
+) -> Result<PlatformPolicyRecord, IpcError> {
+    ensure_baseline_seeded(db, now_ms)?;
+    repo_policy::find_policy_by_query(db, platform_query)?
+        .ok_or_else(|| IpcError::not_found(format!("未找到平台政策: {}", platform_query.trim())))
+}
+
+/// 无锁态 Tier 1 / Tier 2 受控刷新（基于已读出的 `PlatformPolicyRecord`，不持有任何 DB 锁）：
+/// * 全防窥态硬拦截返回 `PRIVACY_MASK_BLOCKED`；
+/// * 若调用方显式传入候选变更，直接走防幻觉硬校验生成字段级 Diff；
+/// * 否则仅在既有 `inward_search` 已显式启用时复用其只读查询（0 新增网络出口），提取带 `source_url` 与 `evidence_quote` 的候选 Diff。
+pub fn refresh_policy_diff_for_record(
+    rec: &PlatformPolicyRecord,
     explicit_candidates: Option<&[PolicyCandidateChangeDto]>,
     active_mail_otps: &[zeroize::Zeroizing<String>],
     now_ms: i64,
 ) -> Result<PolicyRefreshDiffResponse, IpcError> {
     assert_privacy_mask_allows_external_refresh()?;
-    ensure_baseline_seeded(db, now_ms)?;
-
-    let rec = repo_policy::find_policy_by_query(db, platform_query)?
-        .ok_or_else(|| IpcError::not_found(format!("未找到平台政策: {}", platform_query.trim())))?;
 
     if let Some(cands) = explicit_candidates {
         return Ok(compute_policy_diff(
-            &rec,
+            rec,
             cands,
             "tier1_validated_candidates",
             format!(
@@ -589,7 +601,7 @@ pub fn refresh_policy_diff_controlled(
     let mgr = inward_search::global_inward_search_manager();
     if !mgr.is_enabled() {
         return Ok(compute_policy_diff(
-            &rec,
+            rec,
             &[],
             "offline_baseline",
             "内向受控搜索（inward_search）未启用，当前保持离线基线（零网络出站）；可启用受控搜索或导入 Tier 3 离线政策包"
@@ -623,7 +635,7 @@ pub fn refresh_policy_diff_controlled(
     }
 
     Ok(compute_policy_diff(
-        &rec,
+        rec,
         &candidates,
         "tier2_inward_search",
         format!(
@@ -631,6 +643,19 @@ pub fn refresh_policy_diff_controlled(
             search_resp.hits.len()
         ),
     ))
+}
+
+/// Tier 1 / Tier 2 受控刷新（含读库入口）：
+pub fn refresh_policy_diff_controlled(
+    db: &SqlCipherDb,
+    platform_query: &str,
+    explicit_candidates: Option<&[PolicyCandidateChangeDto]>,
+    active_mail_otps: &[zeroize::Zeroizing<String>],
+    now_ms: i64,
+) -> Result<PolicyRefreshDiffResponse, IpcError> {
+    assert_privacy_mask_allows_external_refresh()?;
+    let rec = load_policy_record_for_refresh(db, platform_query, now_ms)?;
+    refresh_policy_diff_for_record(&rec, explicit_candidates, active_mail_otps, now_ms)
 }
 
 fn format_utc_date_from_ms(ms: i64) -> String {
@@ -744,7 +769,11 @@ pub fn import_policy_pack(
 
     for item in &envelope.policies {
         let pid = repo_policy::normalize_platform_id(&item.platform_id);
-        if pid.is_empty() || !is_valid_iso_date(&item.published_date) {
+        if pid.is_empty()
+            || item.display_name.trim().is_empty()
+            || !item.official_fact.is_object()
+            || !is_valid_iso_date(&item.published_date)
+        {
             skipped_count += 1;
             continue;
         }
@@ -1110,6 +1139,13 @@ pub fn execute_policy_query_tool(
             }))
         }
         "refresh_diff" => {
+            if profile == McpClientProfile::ReadonlyAudit {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "readonly_audit Profile 禁止触发外部平台政策刷新".to_string(),
+                    detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                });
+            }
             let platform = args
                 .get("platform_id")
                 .or_else(|| args.get("platform"))
