@@ -2,6 +2,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { entityTypeLabel } from "../../i18n";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { listEntities } from "../../stores/vaultStore.svelte";
   import type { EntitySummary } from "../../types";
@@ -88,13 +89,24 @@
   function extractErrMsg(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim()) return err.trim();
     if (err && typeof err === "object") {
-      const rec = err as { code?: unknown; message?: unknown; detail?: unknown };
-      const parts: string[] = [];
-      if (typeof rec.detail === "string" && rec.detail.trim()) parts.push(rec.detail.trim());
-      if (typeof rec.message === "string" && rec.message.trim()) parts.push(rec.message.trim());
-      if (parts.length > 0) return parts.join(" · ");
+      const rec = err as { message?: unknown };
+      if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
     }
     return fallback;
+  }
+
+  function routeTierLabel(tier: string): string {
+    if (tier === "L1_LOOPBACK") return zh ? "本地回环" : "Local Loopback";
+    if (tier === "L2_BYOK") return zh ? "外部模型" : "External Model";
+    return tier;
+  }
+
+  function outcomeLabel(outcome: string): string {
+    if (outcome === "ok") return zh ? "成功" : "OK";
+    if (outcome === "blocked") return zh ? "已阻断" : "Blocked";
+    if (outcome === "budget_exceeded") return zh ? "超日预算" : "Budget Cap";
+    if (outcome === "error") return zh ? "失败" : "Error";
+    return zh ? "异常" : "Failed";
   }
 
   function emitDefault(list: AiProviderDto[]): void {
@@ -494,7 +506,7 @@
         <select class="aip-input" bind:value={formCredentialEntityId}>
           <option value="">{zh ? "无凭据（仅本地回环）" : "None (local loopback only)"}</option>
           {#each entities as ent (ent.id)}
-            <option value={ent.id}>{ent.display_name} ({ent.entity_type})</option>
+            <option value={ent.id}>{ent.display_name} · {entityTypeLabel(ent.entity_type)}</option>
           {/each}
         </select>
       </label>
@@ -669,10 +681,10 @@
           {#each traces as tr (tr.id)}
             <li class="aip-trace-row">
               <span class="aip-trace-status" class:ok={tr.outcome === "ok"} class:bad={tr.outcome !== "ok"}>
-                {tr.outcome}
+                {outcomeLabel(tr.outcome)}
               </span>
               <span class="aip-trace-model">{fullMaskBlocked ? "••••••" : tr.model_id}</span>
-              <span>{tr.route_tier}</span>
+              <span>{routeTierLabel(tr.route_tier)}</span>
               <span>{zh ? `Token ${tr.total_tokens}` : `Tokens ${tr.total_tokens}`}</span>
               <span>{tr.latency_ms}ms</span>
               <span>{zh ? `脱敏 ${tr.airlock_redacted_count}` : `Redacted ${tr.airlock_redacted_count}`}</span>

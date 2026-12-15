@@ -1437,7 +1437,7 @@
     <div class="st-body">
       {#if activeTab === "general"}
       <section class="st-section" data-section="01">
-        <div class="st-sec-title">01 · {appState.lang === "zh" ? "工作区与启动" : "Workspace & Startup"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "工作区与启动" : "Workspace & Startup"}</div>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "默认启动视图" : "Default Landing View"}</span>
           <div class="seg">
@@ -1459,7 +1459,7 @@
       {/if}
       {#if activeTab === "security"}
       <section class="st-section" data-section="02">
-        <div class="st-sec-title">01 · {t("settings_security")}</div>
+        <div class="st-sec-title">{t("settings_security")}</div>
         <div class="st-status-row">
           <span class={cipherDot}></span>
           <span>{t("settings_db")}</span>
@@ -1688,7 +1688,7 @@
       {/if}
       {#if activeTab === "general"}
       <section class="st-section st-about" data-section="04">
-        <div class="st-sec-title">02 · {t("settings_about")}</div>
+        <div class="st-sec-title">{t("settings_about")}</div>
         <div class="about-brand">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
@@ -1701,7 +1701,7 @@
       {/if}
       {#if activeTab === "network"}
       <section class="st-section" data-section="05" class:diff-pulse={pulseSection === "05"}>
-        <div class="st-sec-title">01 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
         {#if navigationStore.returnStack.length > 0}
           <div class="st-actions">
             <button class="btn btn-xs" onclick={() => { returnToOrigin(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
@@ -1763,7 +1763,7 @@
       </section>
 
       <section class="st-section" data-section="06" class:diff-pulse={pulseSection === "06"}>
-        <div class="st-sec-title">02 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
         <div class="st-status-row">
           <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
           <span class="f-mono">{hmacLabel}</span>
@@ -1831,7 +1831,15 @@
       </section>
 
       <section class="st-section" data-section="07" class:diff-pulse={pulseSection === "07"}>
-        <div class="st-sec-title">03 · {appState.lang === "zh" ? "本地文件扫描与安全粉碎" : "Local scan & secure shred"}</div>
+        <details class="st-details" open={pulseSection === "07" || shredReceipts.length > 0}>
+          <summary class="st-summary">
+            <span class="st-sec-title">{appState.lang === "zh" ? "本地文件扫描与安全粉碎" : "Local scan & secure shred"}</span>
+            <span class="st-hint f-mono">
+              {appState.lang === "zh"
+                ? `白名单 ${whitelistRoots.length} · 回执 ${shredReceipts.length}`
+                : `${whitelistRoots.length} roots · ${shredReceipts.length} receipts`}
+            </span>
+          </summary>
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
@@ -1937,11 +1945,12 @@
             {/if}
           {/each}
         {/if}
+        </details>
       </section>
       {/if}
       {#if activeTab === "backup"}
       <section class="st-section st-recovery-sec" data-section="00">
-        <div class="st-sec-title">00 · {appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
         <RecoveryFlipCard
           cardId="settings:backup-seal"
           fingerprint={recoveryFingerprint}
@@ -1951,7 +1960,7 @@
         />
       </section>
       <section class="st-section" data-section="08" class:diff-pulse={pulseSection === "08"}>
-        <div class="st-sec-title">01 · {t("backup_snapshots")}</div>
+        <div class="st-sec-title">{t("backup_snapshots")}</div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "保留" : "Retained"}</span>
@@ -2007,7 +2016,8 @@
         {/if}
       </section>
       <section class="st-section" data-section="09">
-        <div class="st-sec-title">02 · {t("backup_avbackup")}</div>
+        <details class="st-details" open={pulseSection === "09"}>
+          <summary class="st-summary"><span class="st-sec-title">{t("backup_avbackup")}</span></summary>
         <div class="st-sub-title">{appState.lang === "zh" ? "导出加密备份包" : "Export backup"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
@@ -2080,9 +2090,11 @@
             <div class="st-snap-meta f-mono">recast {avResDevice ?? "—"} · {avResCount ?? 0} blobs</div>
           </details>
         {/if}
+        </details>
       </section>
       <section class="st-section" data-section="10">
-        <div class="st-sec-title">03 · {t("backup_capsule")}</div>
+        <details class="st-details" open={pulseSection === "10"}>
+          <summary class="st-summary"><span class="st-sec-title">{t("backup_capsule")}</span></summary>
         <div class="st-redline" role="note">
           <span>{appState.lang === "zh" ? "安全红线：邮件正文/附件、验证码、SSH 私钥与浏览器会话态永久禁止导出" : "Red line: mail bodies, verification codes, SSH keys, and browser sessions are never exported"}</span>
         </div>
@@ -2131,10 +2143,11 @@
             <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
           </details>
         {/if}
+        </details>
       </section>
       <DiagnosticExportPanel />
       <section class="st-section" data-section="sync">
-        <div class="st-sec-title">04 · {t("sync_title")}</div>
+        <div class="st-sec-title">{t("sync_title")}</div>
         {#if syncLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {/if}

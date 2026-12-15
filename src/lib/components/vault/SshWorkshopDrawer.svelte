@@ -30,7 +30,7 @@
 
   const zh = $derived(appState.lang === "zh");
   const open = $derived(appState.sshWorkshopOpen);
-  const fullMaskBlocked = $derived(appState.maskingMode === "full");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   let drawerEl = $state<HTMLElement | null>(null);
 
   $effect(() => {
@@ -205,7 +205,7 @@
       }
       displayName = "";
       comment = "";
-      showToast(zh ? "SSH 密钥已无盘生成并直封 .avcb 冷块" : "SSH key generated into encrypted cold blob");
+      showToast(zh ? "SSH 密钥已无盘生成并加密入库" : "SSH key generated and encrypted in vault");
     } finally {
       generating = false;
     }
@@ -264,7 +264,7 @@
   >
     <header class="ssh-head">
       <div class="ssh-head-l">
-        <span class="ssh-kicker f-mono">ZERO-DISK · .AVCB</span>
+        <span class="ssh-kicker f-mono">{zh ? "内存直封 · 零盘落地" : "IN-MEMORY · ZERO-DISK"}</span>
         <h2>{zh ? "无盘 SSH 工坊" : "Diskless SSH Workshop"}</h2>
       </div>
       <button
@@ -279,8 +279,8 @@
 
     <div class="ssh-guard-note">
       {zh
-        ? "私钥全程在 Rust Zeroizing 内存中生成与签名并直封 .avcb 冷块，硬盘零明文落地。"
-        : "Private keys stay in Rust Zeroizing memory and encrypted .avcb blobs only; zero disk plaintext."}
+        ? "私钥全程在受保护内存中生成与签名并直接加密入库，硬盘零明文落地。"
+        : "Private keys stay in protected memory and encrypted vault storage only; zero disk plaintext."}
     </div>
 
     <div class="ssh-agent-bar" data-ssh-agent-panel>
@@ -313,7 +313,7 @@
     </div>
 
     {#if fullMaskBlocked}
-      <div class="ssh-warn" role="alert" data-ssh-fullmask-warn>
+      <div class="ssh-warn" role="alert" data-ssh-fullmask-warn data-error-code="PRIVACY_MASK_BLOCKED">
         <VaultIcon name="warn" size={13} />
         <span>
           {zh
@@ -332,7 +332,7 @@
         class:active={activeTab === "generate"}
         onclick={() => { activeTab = "generate"; errorText = null; }}
       >
-        {zh ? "无盘生成密钥" : "Generate Key"}
+        {zh ? "生成密钥" : "Generate Key"}
       </button>
       <button
         type="button"
@@ -342,7 +342,7 @@
         class:active={activeTab === "sign"}
         onclick={() => { activeTab = "sign"; errorText = null; }}
       >
-        {zh ? "SSHSIG 离线签名" : "SSHSIG Sign"}
+        {zh ? "离线签名" : "SSHSIG Sign"}
       </button>
     </div>
 
@@ -398,12 +398,13 @@
           type="button"
           class="ssh-primary"
           disabled={generating || fullMaskBlocked}
+          title={zh ? "在受保护内存中无盘生成 SSH 密钥并加密入库" : "Generate SSH key in protected memory and encrypt into vault"}
           onclick={handleGenerate}
           data-ssh-generate-btn
         >
           {generating
-            ? (zh ? "正在内存生成并封入冷块..." : "Generating in memory...")
-            : (zh ? "一键无盘生成并封入 .avcb" : "Generate into .avcb")}
+            ? (zh ? "生成中…" : "Generating…")
+            : (zh ? "生成密钥" : "Generate Key")}
         </button>
 
         {#if generatedResult}
@@ -475,12 +476,13 @@
           type="button"
           class="ssh-primary"
           disabled={signing || fullMaskBlocked || sshEntities.length === 0}
+          title={zh ? "在受保护内存中执行 SSHSIG 离线签名" : "Sign payload offline with SSHSIG in protected memory"}
           onclick={handleSign}
           data-ssh-sign-btn
         >
           {signing
-            ? (zh ? "正在内存态签名..." : "Signing in memory...")
-            : (zh ? "执行 SSHSIG 离线签名" : "Sign with SSHSIG")}
+            ? (zh ? "签名中…" : "Signing…")
+            : (zh ? "离线签名" : "Sign Payload")}
         </button>
 
         {#if signResult}

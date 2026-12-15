@@ -38,7 +38,7 @@
   import VaultIcon from "../VaultIcon.svelte";
 
   const zh = $derived(appState.lang === "zh");
-  const fullMaskBlocked = $derived(appState.maskingMode === "full");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const conflictIds = $derived(vaultStore.syncConflictEntityIds);
   let drawerEl = $state<HTMLElement | null>(null);
   let confirmDiscardOpen = $state(false);
@@ -296,8 +296,8 @@
     pairError = null;
     if (fullMaskBlocked) {
       pairError = zh
-        ? "当前处于全防窥遮蔽模式（PRIVACY_MASK_BLOCKED），请先切回标准掩码再生成配对码"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "当前处于全防窥遮蔽模式，请先切回标准掩码再生成配对码"
+        : "Blocked in full privacy mask mode";
       return;
     }
     pairBusy = true;
@@ -306,7 +306,7 @@
       pairNowMs = Date.now();
     } catch (err) {
       pairError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断配对码生成（PRIVACY_MASK_BLOCKED）" : "Blocked by full privacy mask")
+        ? (zh ? "全防窥遮蔽模式已阻断配对码生成" : "Blocked by full privacy mask")
         : extractSyncIpcError(err, zh ? "生成配对码失败" : "Failed to generate pair session");
     } finally {
       pairBusy = false;
@@ -316,7 +316,7 @@
   async function copyPairingUri(): Promise<void> {
     if (!pairSession || appState.locked) return;
     if (fullMaskBlocked) {
-      pairError = zh ? "全防窥遮蔽模式已阻断复制配对 URI（PRIVACY_MASK_BLOCKED）" : "Clipboard copy blocked (PRIVACY_MASK_BLOCKED)";
+      pairError = zh ? "全防窥遮蔽模式已阻断复制配对 URI" : "Clipboard copy blocked in full privacy mask";
       return;
     }
     try {
@@ -374,8 +374,8 @@
     autofillError = null;
     if (fullMaskBlocked) {
       autofillError = zh
-        ? "当前处于全防窥遮蔽模式（PRIVACY_MASK_BLOCKED），已阻断移动端索引导出"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "当前处于全防窥遮蔽模式，已阻断移动端索引导出"
+        : "Blocked in full privacy mask mode";
       return;
     }
     autofillBusy = true;
@@ -389,7 +389,7 @@
       );
     } catch (err) {
       autofillError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断索引导出（PRIVACY_MASK_BLOCKED）" : "Blocked by full privacy mask")
+        ? (zh ? "全防窥遮蔽模式已阻断索引导出" : "Blocked by full privacy mask")
         : extractSyncIpcError(err, zh ? "导出移动端索引失败" : "Failed to export autofill index");
     } finally {
       autofillBusy = false;
@@ -455,7 +455,7 @@
           <div>
             <h3>{zh ? "跨端同步通道与移动端索引" : "Sync Channels & Mobile Index"}</h3>
             <div class="sc-sub f-mono">
-              {zh ? "WebDAV 密文通道 · 一次性扫码配对 · 零 Argon2id 移动索引" : "Encrypted WebDAV · Single-Use LAN Pair · Mobile Index"}
+              {zh ? "WebDAV 密文通道 · 一次性扫码配对 · 移动端加密索引" : "Encrypted WebDAV · Single-Use LAN Pair · Mobile Index"}
             </div>
           </div>
         </div>
@@ -490,8 +490,8 @@
                 ? `检测到 ${conflictIds.length} 项待裁决的多端同步冲突`
                 : `${conflictIds.length} pending sync conflict(s) require resolution`}
             </span>
-            <button type="button" class="btn btn-xs btn-gold" onclick={jumpToConflictDiff}>
-              {zh ? "前往逐字段 Diff 裁决" : "Open Field Diff"}
+            <button type="button" class="btn btn-xs btn-gold" title={zh ? "前往逐字段 Diff 裁决" : "Open field-by-field diff resolution"} onclick={jumpToConflictDiff}>
+              {zh ? "处理冲突" : "Resolve Diff"}
             </button>
           </div>
         {/if}
@@ -512,8 +512,8 @@
           </div>
           <p class="sc-note">
             {zh
-              ? "默认关闭。开启后仅通过 HTTPS 传输加密的 .avdelta / .avblob 分片，绝不上传明文数据库或主密钥。"
-              : "Disabled by default. Transmits only encrypted .avdelta / .avblob chunks over HTTPS."}
+              ? "默认关闭。开启后仅通过 HTTPS 传输端到端加密分片，绝不上传明文数据库或主密钥。"
+              : "Disabled by default. Transmits only end-to-end encrypted chunks over HTTPS."}
           </p>
           {#if webdavError}
             <div class="sc-err f-mono" role="alert">{webdavError}</div>
@@ -571,8 +571,8 @@
             />
           </label>
           <div class="sc-actions">
-            <button type="button" class="btn btn-xs btn-gold" disabled={webdavSaving} onclick={() => void saveWebdavConfig()}>
-              {webdavSaving ? (zh ? "保存中" : "Saving") : (zh ? "保存通道配置" : "Save Channel")}
+            <button type="button" class="btn btn-xs btn-gold" title={zh ? "保存 WebDAV 加密通道配置" : "Save WebDAV channel configuration"} disabled={webdavSaving} onclick={() => void saveWebdavConfig()}>
+              {webdavSaving ? (zh ? "保存中" : "Saving") : (zh ? "保存配置" : "Save Config")}
             </button>
             {#if webdavHasPassword}
               <button type="button" class="btn btn-xs" disabled={webdavSaving} onclick={() => void clearWebdavPassword()}>
@@ -589,10 +589,11 @@
             <button
               type="button"
               class="btn btn-xs btn-gold"
+              title={zh ? "生成一次性局域网扫码配对码（180s 有效）" : "Generate single-use LAN pairing code (180s TTL)"}
               disabled={pairBusy}
               onclick={() => void handleGeneratePairCode()}
             >
-              {pairBusy ? (zh ? "生成中" : "Generating") : (zh ? "生成一次性配对码" : "Generate Pair Code")}
+              {pairBusy ? (zh ? "生成中" : "Generating") : (zh ? "生成配对" : "Pair Code")}
             </button>
           </div>
           <p class="sc-note">
@@ -653,8 +654,8 @@
               <input class="sc-input f-mono" type="text" bind:value={peerFingerprint} placeholder="A1B2-C3D4-E5F6-7890" autocomplete="off" spellcheck={false} />
             </label>
             <div class="sc-actions">
-              <button type="button" class="btn btn-xs btn-gold" disabled={confirmBusy} onclick={() => void handleConfirmPair()}>
-                {confirmBusy ? (zh ? "核对中" : "Verifying") : (zh ? "核对指纹并信任设备" : "Verify & Trust Peer")}
+              <button type="button" class="btn btn-xs btn-gold" title={zh ? "核对对端指纹并信任该设备" : "Verify peer fingerprint and trust device"} disabled={confirmBusy} onclick={() => void handleConfirmPair()}>
+                {confirmBusy ? (zh ? "核对中" : "Verifying") : (zh ? "信任设备" : "Trust Peer")}
               </button>
             </div>
           {/if}
@@ -667,21 +668,22 @@
             <button
               type="button"
               class="btn btn-xs btn-gold"
+              title={zh ? "导出移动端加密自动填充索引" : "Export encrypted mobile autofill index"}
               disabled={autofillBusy}
               onclick={() => void handleExportAutofill()}
             >
-              {autofillBusy ? (zh ? "导出中" : "Exporting") : (zh ? "导出 autofill_index.enc" : "Export autofill_index.enc")}
+              {autofillBusy ? (zh ? "导出中" : "Exporting") : (zh ? "导出索引" : "Export Index")}
             </button>
           </div>
           <p class="sc-note">
             {zh
-              ? "采用独立 HKDF_DOMAIN_AUTOFILL 密钥加密，严格小于 10 MiB，仅含活跃账号密码与可选 TOTP，排除恢复码/CVV/邮件正文。"
-              : "Encrypted with HKDF_DOMAIN_AUTOFILL, strictly under 10 MiB, active logins & optional TOTP only."}
+              ? "使用独立派生密钥加密，体积小于 10 MiB，仅含活跃账号密码与可选 TOTP，排除恢复码/CVV/邮件正文。"
+              : "Encrypted with an isolated key, under 10 MiB, active logins and optional TOTP only."}
           </p>
           {#if fullMaskBlocked}
-            <div class="sc-warn f-mono" role="alert">
+            <div class="sc-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED">
               {zh
-                ? "当前处于全防窥遮蔽态，移动端索引导出已自动锁定（PRIVACY_MASK_BLOCKED）。"
+                ? "当前处于全防窥遮蔽态，移动端索引导出已自动锁定。"
                 : "Full privacy mask active: mobile index export is blocked."}
             </div>
           {/if}

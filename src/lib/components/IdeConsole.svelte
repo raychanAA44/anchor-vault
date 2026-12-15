@@ -62,7 +62,7 @@
   import NetSandboxPanel from "./mcp/NetSandboxPanel.svelte";
   import AiProviderPanel from "./mcp/AiProviderPanel.svelte";
   import PolicyPanel from "./mcp/PolicyPanel.svelte";
-  import { listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
+  import { isLoopbackAiProvider, listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -108,6 +108,7 @@
   ];
 
   const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
 
   // ---- 数字助手状态 ----
   let cmdInput = $state("");
@@ -1240,15 +1241,15 @@
     <div class="ide-bar-right">
       {#if activeAiProvider}
         <span class="probe-badge f-mono">
-          {activeAiProvider.name} · {activeAiProvider.model_id}
+          {activeAiProvider.name} · {fullMaskBlocked && !isLoopbackAiProvider(activeAiProvider.protocol, activeAiProvider.base_url) ? "••••••" : activeAiProvider.model_id}
         </span>
       {:else if vaultStore.ollamaProbe}
         {@const probe = vaultStore.ollamaProbe}
         <span class="probe-badge f-mono" class:off={probe.status === "offline"}>
           {#if probe.status === "online"}
-            {appState.lang === "zh" ? "本机模型" : "Local model"}
+            {zh ? "本机模型" : "Local model"}
           {:else}
-            {appState.lang === "zh" ? "本机规则引擎" : "Local rules"}
+            {zh ? "本机规则引擎" : "Local rules"}
           {/if}
           ({Math.round(probe.latency_ms)}ms)
         </span>

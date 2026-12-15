@@ -16,7 +16,7 @@
   } from "../../ipc/r4NetBridge";
 
   const zh = $derived(appState.lang === "zh");
-  const fullMaskBlocked = $derived(appState.mask);
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const locked = $derived(appState.locked);
 
   let probeStatus = $state<NetProbeStatusDto | null>(null);
@@ -37,12 +37,8 @@
   function extractErrMsg(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim()) return err.trim();
     if (err && typeof err === "object") {
-      const rec = err as { message?: unknown; detail?: unknown; code?: unknown };
-      const parts: string[] = [];
-      if (typeof rec.code === "string" && rec.code.trim()) parts.push(rec.code.trim());
-      if (typeof rec.message === "string" && rec.message.trim()) parts.push(rec.message.trim());
-      if (typeof rec.detail === "string" && rec.detail.trim()) parts.push(rec.detail.trim());
-      if (parts.length > 0) return parts.join(" · ");
+      const rec = err as { message?: unknown };
+      if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
     }
     return fallback;
   }
@@ -93,8 +89,8 @@
     const nextEnabled = !(probeStatus?.enabled ?? false);
     if (nextEnabled && fullMaskBlocked) {
       probeError = zh
-        ? "全防窥遮蔽模式已阻断开启探测（PRIVACY_MASK_BLOCKED）"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "全防窥遮蔽模式已阻断开启探测"
+        : "Blocked in full privacy mask mode";
       return;
     }
     busyProbeToggle = true;
@@ -123,8 +119,8 @@
     if (busyProbeRun || locked || !probeStatus?.enabled) return;
     if (fullMaskBlocked) {
       probeError = zh
-        ? "全防窥遮蔽模式已阻断（PRIVACY_MASK_BLOCKED）"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "全防窥遮蔽模式已阻断执行探测"
+        : "Blocked in full privacy mask mode";
       return;
     }
     const target = probeUrl.trim();
@@ -150,8 +146,8 @@
     const nextEnabled = !(searchStatus?.enabled ?? false);
     if (nextEnabled && fullMaskBlocked) {
       searchError = zh
-        ? "全防窥遮蔽模式已阻断开启检索（PRIVACY_MASK_BLOCKED）"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "全防窥遮蔽模式已阻断开启检索"
+        : "Blocked in full privacy mask mode";
       return;
     }
     busySearchToggle = true;
@@ -187,8 +183,8 @@
     if (busySearchRun || locked || !searchStatus?.enabled) return;
     if (fullMaskBlocked) {
       searchError = zh
-        ? "全防窥遮蔽模式已阻断（PRIVACY_MASK_BLOCKED）"
-        : "Blocked in full privacy mask mode (PRIVACY_MASK_BLOCKED)";
+        ? "全防窥遮蔽模式已阻断安全检索"
+        : "Blocked in full privacy mask mode";
       return;
     }
     const q = searchQuery.trim();
@@ -220,16 +216,16 @@
     <div class="nsp-title-row">
       <span class="nsp-title">{zh ? "受控联网沙盒" : "Network Sandbox"}</span>
       <span class="nsp-sub f-mono">
-        {zh ? "默认关闭 · 禁重定向 · 反 SSRF" : "Default off · No 3xx · Anti-SSRF"}
+        {zh ? "默认关闭 · 禁重定向 · 仅公网" : "Default off · No 3xx · Public only"}
       </span>
     </div>
   </header>
 
   {#if fullMaskBlocked}
-    <div class="nsp-warn" role="status">
+    <div class="nsp-warn" role="status" data-error-code="PRIVACY_MASK_BLOCKED">
       {zh
-        ? "全防窥态已阻断探测与检索（PRIVACY_MASK_BLOCKED），敏感输出已遮罩。"
-        : "Probes and searches blocked in full mask mode (PRIVACY_MASK_BLOCKED)."}
+        ? "全防窥态已阻断探测与检索，敏感输出已遮罩。"
+        : "Probes and searches blocked in full mask mode."}
     </div>
   {/if}
 
@@ -341,7 +337,7 @@
             class="nsp-input"
             type={fullMaskBlocked ? "password" : "text"}
             bind:value={searchQuery}
-            placeholder={zh ? "输入只读检索词（经 Airlock 过闸）" : "Read-only query (Airlock gated)"}
+            placeholder={zh ? "输入只读检索词（自动脱敏）" : "Read-only query (auto-redacted)"}
             aria-label={zh ? "只读检索词" : "Read-only search query"}
             disabled={busySearchRun || locked || fullMaskBlocked}
           />
@@ -364,7 +360,7 @@
     {#if searchResult}
       <div class="nsp-airlock">
         <div class="nsp-airlock-row f-mono">
-          <span class="nsp-k">{zh ? "过闸查询" : "Sanitized"}</span>
+          <span class="nsp-k">{zh ? "脱敏查询" : "Sanitized"}</span>
           <span class="nsp-v">
             {fullMaskBlocked ? "••••••••" : searchResult.sanitized_query}
           </span>
@@ -372,8 +368,8 @@
         {#if searchResult.redacted_count > 0}
           <div class="nsp-warn f-mono">
             {zh
-              ? `Airlock 已脱敏 ${searchResult.redacted_count} 处`
-              : `Airlock redacted ${searchResult.redacted_count} item(s)`}
+              ? `已自动脱敏 ${searchResult.redacted_count} 处`
+              : `Auto-redacted ${searchResult.redacted_count} item(s)`}
           </div>
         {/if}
       </div>
@@ -407,7 +403,6 @@
 
 <style>
   .nsp {
-    margin-top: 8px;
     display: flex;
     flex-direction: column;
     gap: 8px;

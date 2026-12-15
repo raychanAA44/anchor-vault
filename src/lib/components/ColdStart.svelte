@@ -378,9 +378,9 @@
           <section class="cs-pane" data-cs-recovery-gate="true">
             <div class="cs-rec-hd">
               <div>
-                <h2 class="cs-title">{zh ? "Step 1.5 · 24 词主权恢复短语封缄" : "Step 1.5 · Seal 24-Word Recovery Phrase"}</h2>
+                <h2 class="cs-title">{zh ? "24 词主权恢复短语封缄" : "Seal 24-Word Recovery Phrase"}</h2>
                 <div class="cs-rec-sub">
-                  {zh ? "这是唯一离线急救凭据，严禁截图或存云盘。完成 3 词抽查后前端内存立即清零。" : "Offline emergency key only. Memory wipes immediately after 3-word check."}
+                  {zh ? "唯一离线急救凭据，严禁截图或存云盘；3 词核验后内存立即清零。" : "Offline emergency key only. Wipes from memory after 3-word check."}
                 </div>
               </div>
               <button type="button" class="cs-rec-copy" onclick={copyRecoveryPhraseWithLease}>
@@ -510,15 +510,15 @@
               </button>
             </div>
 
-            <label class="cs-toggle-row">
+            <label class="cs-toggle-row" title={zh ? "支持 Touch ID / Windows Hello 快速解锁" : "Supports Touch ID / Windows Hello quick unlock"}>
               <input type="checkbox" bind:checked={biometricReady} />
               <VaultIcon name="shield" size={15} />
-              <span>{zh ? "启用本机生物识别快速解锁（Touch ID / Windows Hello 就绪）" : "Enable local biometric quick unlock (Touch ID / Windows Hello ready)"}</span>
+              <span>{zh ? "启用本机生物识别快速解锁" : "Enable local biometric quick unlock"}</span>
             </label>
             {#if !hasTauriRuntime()}
               <label class="cs-drill-row">
                 <input type="checkbox" bind:checked={recoveryDrillEnabled} data-cs-recovery-drill="true" />
-                <span>{zh ? "演练 24 词主权恢复短语封缄步（Step 1.5）" : "Practice 24-word recovery phrase seal (Step 1.5)"}</span>
+                <span>{zh ? "演练 24 词恢复短语封缄" : "Practice 24-word recovery seal"}</span>
               </label>
             {/if}
           </section>
@@ -627,30 +627,42 @@
               type="button"
               class="cs-btn-primary"
               data-cs-recovery-confirm="true"
+              title={zh ? "确认封缄并进入建档" : "Confirm seal and continue to profile"}
               onclick={confirmRecoveryBackup}
             >
               <VaultIcon name="check" size={14} />
-              <span>{zh ? "确认封缄并进入建档" : "Confirm Seal & Continue"}</span>
+              <span>{zh ? "确认封缄" : "Confirm Seal"}</span>
             </button>
           {:else if step === 1}
             <button
               type="button"
               class="cs-btn-primary"
               disabled={forging}
+              title={zh ? "下一步：建立基础档案" : "Next: Set up primary profile"}
               onclick={() => void handleStep1Next()}
             >
-              <span>{forging ? (zh ? "铸造中…" : "Forging…") : (zh ? "下一步：基础档案" : "Next: Profile")}</span>
+              <span>{forging ? (zh ? "铸造中…" : "Forging…") : (zh ? "下一步" : "Next")}</span>
               <VaultIcon name="arrow_right" size={14} />
             </button>
           {:else if step === 2}
-            <button type="button" class="cs-btn-primary" onclick={() => { step = 3; }}>
-              <span>{zh ? "下一步：选择常用平台" : "Next: Starter Platforms"}</span>
+            <button
+              type="button"
+              class="cs-btn-primary"
+              title={zh ? "下一步：选择常用平台" : "Next: Pick starter platforms"}
+              onclick={() => { step = 3; }}
+            >
+              <span>{zh ? "下一步" : "Next"}</span>
               <VaultIcon name="arrow_right" size={14} />
             </button>
           {:else}
-            <button type="button" class="cs-btn-primary" onclick={handleComplete}>
+            <button
+              type="button"
+              class="cs-btn-primary"
+              title={zh ? "完成初始化并进入首页" : "Finish setup and open Home"}
+              onclick={handleComplete}
+            >
               <VaultIcon name="check" size={14} />
-              <span>{zh ? "完成并进入首页" : "Finish & Open Home"}</span>
+              <span>{zh ? "完成进入" : "Finish"}</span>
             </button>
           {/if}
         </div>
