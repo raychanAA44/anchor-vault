@@ -54,6 +54,32 @@ pub struct AiChatResponse {
     pub sanitized_prompt: String,
 }
 
+/// 阶段 1（短持锁）预备完成后的出网载体；`wire` 保持私有并在阶段 2 消费后立即清零。
+pub struct PreparedAiInvocation {
+    pub provider: AiProviderDto,
+    pub endpoint: ParsedAiEndpoint,
+    pub route_tier: &'static str,
+    pub session_id: Option<String>,
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub sanitized_prompt: String,
+    pub timeout: Duration,
+    wire: Zeroizing<String>,
+}
+
+/// 阶段 2（无锁出网）完成后的执行结果，交由阶段 3 重获短锁写入 Trace。
+#[derive(Debug)]
+pub struct ExecutedAiInvocation {
+    pub provider: AiProviderDto,
+    pub route_tier: &'static str,
+    pub session_id: Option<String>,
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub sanitized_prompt: String,
+    pub latency_ms: u64,
+    pub outcome: Result<(String, u64, u64, u64), IpcError>,
+}
+
 /// 判断 Provider 是否属于 L1 本地回环（仅 `ollama_native` 且目标主机为 `127.0.0.1`/`localhost`/`::1`）。
 pub fn is_l1_loopback_provider(protocol: AiProviderProtocol, base_url: &str) -> bool {
     if protocol != AiProviderProtocol::OllamaNative {
@@ -806,15 +832,15 @@ pub fn enforce_daily_token_budget(
     Ok(used)
 }
 
-/// 统一调用入口：执行全防窥拦截 -> 反 SSRF 校验 -> Token 预算检查 -> 凭据自引用解密 -> Airlock 双向占位脱敏 -> 协议发包 -> Trace 落库。
-pub fn invoke_provider_for_session(
+/// 阶段 1 · 短持锁预备：执行全防窥拦截 -> Ollama 本地模型校验 -> 反 SSRF 校验 -> Token 预算检查 -> 凭据自引用解密 -> Airlock 双向占位脱敏 -> 协议报文构建并立即清零 API Key。
+pub fn prepare_provider_invocation(
     session: &VaultSession,
     provider: &AiProviderDto,
     system_prompt: &str,
     raw_user_prompt: &str,
     session_id: Option<&str>,
     now_ms: i64,
-) -> Result<AiChatResponse, IpcError> {
+) -> Result<PreparedAiInvocation, IpcError> {
     let route_tier = if is_l1_loopback_provider(provider.protocol, &provider.base_url) {
         "L1_LOOPBACK"
     } else {
@@ -879,7 +905,7 @@ pub fn invoke_provider_for_session(
     // 3. 每日 Token 预算软上限校验
     enforce_daily_token_budget(session, provider, now_ms, session_id)?;
 
-    // 4. 运行时凭据自引用解密（Zeroizing 内存态，发完即清零）
+    // 4. 运行时凭据自引用解密（Zeroizing 内存态，组装报文后立刻清零）
     let (api_key_zeroizing, cred_fp) =
         resolve_provider_credential(session, provider.credential_entity_id.as_deref())?;
 
@@ -890,7 +916,7 @@ pub fn invoke_provider_for_session(
         airlock_session::tokenize_for_l2(raw_user_prompt, &active_otps);
     let airlock_redacted_count = (sys_map.len() + user_map.len()) as u32;
 
-    // 6. 构造协议报文并执行出网请求，完成后立刻 drop(api_key_zeroizing)
+    // 6. 构造协议报文并立即 drop(api_key_zeroizing)
     let wire = build_protocol_http_request(
         provider.protocol,
         &endpoint.host,
@@ -904,8 +930,51 @@ pub fn invoke_provider_for_session(
     )?;
     drop(api_key_zeroizing);
 
-    let started = Instant::now();
     let timeout = Duration::from_millis(provider.timeout_ms.clamp(1_000, 120_000));
+    Ok(PreparedAiInvocation {
+        provider: provider.clone(),
+        endpoint,
+        route_tier,
+        session_id: session_id.map(ToString::to_string),
+        cred_sha256_prefix: cred_fp,
+        airlock_redacted_count,
+        sanitized_prompt: sanitized_user,
+        timeout,
+        wire,
+    })
+}
+
+/// 连通性健康探针预备快捷入口。
+pub fn prepare_provider_connection_test(
+    session: &VaultSession,
+    provider: &AiProviderDto,
+    now_ms: i64,
+) -> Result<PreparedAiInvocation, IpcError> {
+    prepare_provider_invocation(
+        session,
+        provider,
+        "You are a connectivity health probe. Reply with PONG.",
+        "PING",
+        None,
+        now_ms,
+    )
+}
+
+/// 阶段 2 · 无锁后台出网：消费 `PreparedAiInvocation`，发送请求后立刻 `drop(wire)` 零化内存，再解析协议响应。
+pub fn execute_prepared_invocation(prepared: PreparedAiInvocation) -> ExecutedAiInvocation {
+    let PreparedAiInvocation {
+        provider,
+        endpoint,
+        route_tier,
+        session_id,
+        cred_sha256_prefix,
+        airlock_redacted_count,
+        sanitized_prompt,
+        timeout,
+        wire,
+    } = prepared;
+
+    let started = Instant::now();
     let raw_resp = send_ai_http_request(
         &endpoint,
         provider.proxy_mode,
@@ -915,13 +984,43 @@ pub fn invoke_provider_for_session(
     );
     drop(wire);
     let latency_ms = started.elapsed().as_millis() as u64;
+    let outcome = raw_resp.and_then(|bytes| parse_protocol_response(provider.protocol, &bytes));
 
-    match raw_resp.and_then(|bytes| parse_protocol_response(provider.protocol, &bytes)) {
+    ExecutedAiInvocation {
+        provider,
+        route_tier,
+        session_id,
+        cred_sha256_prefix,
+        airlock_redacted_count,
+        sanitized_prompt,
+        latency_ms,
+        outcome,
+    }
+}
+
+/// 阶段 3 · 重获短锁写 Trace 并组装响应。
+pub fn finalize_ai_invocation(
+    session: &VaultSession,
+    executed: ExecutedAiInvocation,
+    now_ms: i64,
+) -> Result<AiChatResponse, IpcError> {
+    let ExecutedAiInvocation {
+        provider,
+        route_tier,
+        session_id,
+        cred_sha256_prefix,
+        airlock_redacted_count,
+        sanitized_prompt,
+        latency_ms,
+        outcome,
+    } = executed;
+
+    match outcome {
         Ok((reply_text, prompt_tokens, completion_tokens, total_tokens)) => {
             let _ = repo_ai::insert_ai_trace(
                 &session.db,
                 &NewAiTrace {
-                    session_id,
+                    session_id: session_id.as_deref(),
                     provider_id: Some(&provider.id),
                     protocol: provider.protocol.as_str(),
                     model_id: &provider.model_id,
@@ -931,7 +1030,7 @@ pub fn invoke_provider_for_session(
                     completion_tokens,
                     total_tokens,
                     latency_ms,
-                    cred_sha256_prefix: cred_fp.as_deref(),
+                    cred_sha256_prefix: cred_sha256_prefix.as_deref(),
                     airlock_redacted_count,
                     detail: "AI 推理请求完成",
                     created_at: now_ms,
@@ -939,22 +1038,22 @@ pub fn invoke_provider_for_session(
             );
             Ok(AiChatResponse {
                 text: reply_text,
-                model_id: provider.model_id.clone(),
+                model_id: provider.model_id,
                 prompt_tokens,
                 completion_tokens,
                 total_tokens,
                 latency_ms,
-                cred_sha256_prefix: cred_fp,
+                cred_sha256_prefix,
                 airlock_redacted_count,
                 route_tier: route_tier.to_string(),
-                sanitized_prompt: sanitized_user,
+                sanitized_prompt,
             })
         }
         Err(err) => {
             let _ = repo_ai::insert_ai_trace(
                 &session.db,
                 &NewAiTrace {
-                    session_id,
+                    session_id: session_id.as_deref(),
                     provider_id: Some(&provider.id),
                     protocol: provider.protocol.as_str(),
                     model_id: &provider.model_id,
@@ -964,7 +1063,7 @@ pub fn invoke_provider_for_session(
                     completion_tokens: 0,
                     total_tokens: 0,
                     latency_ms,
-                    cred_sha256_prefix: cred_fp.as_deref(),
+                    cred_sha256_prefix: cred_sha256_prefix.as_deref(),
                     airlock_redacted_count,
                     detail: &err.message,
                     created_at: now_ms,
@@ -975,20 +1074,11 @@ pub fn invoke_provider_for_session(
     }
 }
 
-/// 测试单个已配置 Provider 的连通性并记录 Trace。
-pub fn test_provider_connection(
-    session: &VaultSession,
+/// 将单次推理结果映射为连通性探测响应（安全硬拦透传 `Err`，其余错误返回 `ok: false`）。
+pub fn map_chat_result_to_test_response(
     provider: &AiProviderDto,
-    now_ms: i64,
+    resp: Result<AiChatResponse, IpcError>,
 ) -> Result<TestAiProviderResponse, IpcError> {
-    let resp = invoke_provider_for_session(
-        session,
-        provider,
-        "You are a connectivity health probe. Reply with PONG.",
-        "PING",
-        None,
-        now_ms,
-    );
     match resp {
         Ok(chat) => Ok(TestAiProviderResponse {
             provider_id: provider.id.clone(),
@@ -1019,6 +1109,44 @@ pub fn test_provider_connection(
             })
         }
     }
+}
+
+/// 统一调用入口：执行全防窥拦截 -> 反 SSRF 校验 -> Token 预算检查 -> 凭据自引用解密 -> Airlock 双向占位脱敏 -> 协议发包 -> Trace 落库。
+pub fn invoke_provider_for_session(
+    session: &VaultSession,
+    provider: &AiProviderDto,
+    system_prompt: &str,
+    raw_user_prompt: &str,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Result<AiChatResponse, IpcError> {
+    let prepared = prepare_provider_invocation(
+        session,
+        provider,
+        system_prompt,
+        raw_user_prompt,
+        session_id,
+        now_ms,
+    )?;
+    let executed = execute_prepared_invocation(prepared);
+    finalize_ai_invocation(session, executed, now_ms)
+}
+
+/// 测试单个已配置 Provider 的连通性并记录 Trace。
+pub fn test_provider_connection(
+    session: &VaultSession,
+    provider: &AiProviderDto,
+    now_ms: i64,
+) -> Result<TestAiProviderResponse, IpcError> {
+    let resp = invoke_provider_for_session(
+        session,
+        provider,
+        "You are a connectivity health probe. Reply with PONG.",
+        "PING",
+        None,
+        now_ms,
+    );
+    map_chat_result_to_test_response(provider, resp)
 }
 
 #[cfg(test)]
