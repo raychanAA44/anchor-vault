@@ -1446,3 +1446,59 @@ fn console_routes_via_default_ai_provider_and_persists_sanitized_session_and_tra
     assert_eq!(blocked.degrade_tier, ConsoleDegradeTier::Refused);
     assert!(blocked.summary.contains("AI_DAILY_TOKEN_LIMIT_EXCEEDED"));
 }
+
+#[test]
+fn console_orthogonal_slash_commands_reuse_asset_tools_executor() {
+    let mut h = Harness::new("ortho_slash");
+    let closed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let run = |session: &mut VaultSession, prompt: &str| {
+        run_console_command_with_ollama_port(
+            session,
+            &ConsoleRunRequest {
+                prompt: prompt.to_string(),
+                route_mode: None,
+                target_platform_name: None,
+                target_group_id: None,
+                current_slots: None,
+            },
+            closed_port,
+        )
+        .unwrap()
+    };
+
+    // 1. /audit 复用正交 vault.query(audit)
+    let audit = run(&mut h.session, "/audit");
+    assert_eq!(audit.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(audit
+        .trace_steps
+        .iter()
+        .any(|s| s.contains("vault.query(audit)")));
+
+    // 2. /billing
+    let billing = run(&mut h.session, "/billing");
+    assert_eq!(billing.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(billing.summary.contains("订阅与账单汇总"));
+
+    // 3. /scan --text ... 不回吐明文
+    let secret = "sk-proj-TestSlashCommandSecret1234567890";
+    let scan = run(
+        &mut h.session,
+        &format!("/scan --text OPENAI_API_KEY={secret}"),
+    );
+    assert_eq!(scan.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(scan.summary.contains("Airlock 文本解析完成"));
+    assert!(!scan.summary.contains(secret));
+
+    // 4. /compile python
+    let compile = run(&mut h.session, "/compile python");
+    assert_eq!(compile.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(compile.summary.contains("python 零明文接入代码片段"));
+
+    // 5. /probe ai（无默认 Provider 时平滑返回明确提示）
+    let probe = run(&mut h.session, "/probe ai");
+    assert_eq!(probe.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(probe.summary.contains("vault.probe"));
+}

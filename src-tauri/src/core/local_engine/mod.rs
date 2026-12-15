@@ -1920,6 +1920,166 @@ fn local_query_intent(prompt: &str) -> Option<(LocalToolKind, Option<String>, Co
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrthogonalSlashCommand {
+    Billing,
+    Scan,
+    Compile,
+    Probe,
+}
+
+fn orthogonal_slash_intent(prompt: &str) -> Option<(OrthogonalSlashCommand, Option<String>)> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for (prefix, cmd) in [
+        ("/billing", OrthogonalSlashCommand::Billing),
+        ("/scan", OrthogonalSlashCommand::Scan),
+        ("/compile", OrthogonalSlashCommand::Compile),
+        ("/probe", OrthogonalSlashCommand::Probe),
+    ] {
+        if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
+            let arg = trimmed[prefix.len()..].trim();
+            return Some((cmd, (!arg.is_empty()).then_some(arg.to_string())));
+        }
+    }
+    None
+}
+
+fn handle_orthogonal_slash_command(
+    session: &VaultSession,
+    cmd: OrthogonalSlashCommand,
+    arg: Option<&str>,
+    ollama_status: OllamaProbeStatus,
+    preview: String,
+    redacted_count: u32,
+) -> ConsoleRunResponse {
+    let now_ms = now_millis();
+    let mut trace_steps = vec![
+        format!("01 PROBE ollama={ollama_status:?}"),
+        format!("02 REDACT blocked={redacted_count}"),
+    ];
+
+    let (tool_label, result) = match cmd {
+        OrthogonalSlashCommand::Billing => (
+            "vault.query(billing)",
+            crate::core::mcp_server::asset_tools::vault_query(
+                &session.db,
+                &serde_json::json!({ "mode": "billing" }),
+                &[],
+                now_ms,
+            ),
+        ),
+        OrthogonalSlashCommand::Scan => {
+            let trimmed = arg.unwrap_or("").trim();
+            if trimmed.starts_with("--text ") || trimmed.contains('=') {
+                let text = trimmed.strip_prefix("--text ").unwrap_or(trimmed);
+                (
+                    "vault.scan(parse_text)",
+                    crate::core::mcp_server::asset_tools::vault_scan(
+                        &session.db,
+                        &serde_json::json!({ "mode": "parse_text", "text": text }),
+                        &[],
+                        now_ms,
+                    ),
+                )
+            } else {
+                let payload = if trimmed.is_empty() {
+                    serde_json::json!({ "mode": "project_secrets" })
+                } else {
+                    serde_json::json!({ "mode": "project_secrets", "path": trimmed })
+                };
+                (
+                    "vault.scan(project_secrets)",
+                    crate::core::mcp_server::asset_tools::vault_scan(
+                        &session.db,
+                        &payload,
+                        &[],
+                        now_ms,
+                    ),
+                )
+            }
+        }
+        OrthogonalSlashCommand::Compile => {
+            let mut parts = arg.unwrap_or("").split_whitespace();
+            let target = parts.next().unwrap_or("node");
+            let entity_id = parts.next();
+            let mut payload = serde_json::json!({ "target": target });
+            if let Some(eid) = entity_id {
+                payload["entity_id"] = serde_json::Value::String(eid.to_string());
+            }
+            (
+                "vault.compile",
+                crate::core::mcp_server::asset_tools::vault_compile(&session.db, &payload),
+            )
+        }
+        OrthogonalSlashCommand::Probe => {
+            let trimmed = arg.unwrap_or("").trim();
+            let payload = if trimmed.starts_with("https://") {
+                serde_json::json!({ "mode": "network_health", "url": trimmed })
+            } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ai") {
+                serde_json::json!({ "mode": "ai_provider" })
+            } else {
+                serde_json::json!({ "mode": "ai_provider", "provider_id": trimmed })
+            };
+            (
+                "vault.probe",
+                crate::core::mcp_server::asset_tools::vault_probe(session, &payload, &[], now_ms),
+            )
+        }
+    };
+
+    let summary = match result {
+        Ok(val) => {
+            trace_steps.push(format!("03 ORTHO {tool_label} status=ok"));
+            match cmd {
+                OrthogonalSlashCommand::Billing => {
+                    let count = val["total_count"].as_u64().unwrap_or(0);
+                    let totals = &val["totals_by_currency"];
+                    format!("订阅与账单汇总：共 {count} 项，按币种合计 {totals}")
+                }
+                OrthogonalSlashCommand::Scan => {
+                    if val["mode"] == "parse_text" {
+                        let fmt = &val["format"];
+                        let cnt = val["airlock_redacted_count"].as_u64().unwrap_or(0);
+                        format!("Airlock 文本解析完成：format={fmt}，脱敏拦截 {cnt} 处，未回吐明文")
+                    } else {
+                        let files = val["scanned_files"].as_u64().unwrap_or(0);
+                        let findings = val["findings_count"].as_u64().unwrap_or(0);
+                        format!("白名单项目密钥扫描完成：已扫 {files} 个文件，发现 {findings} 条命中")
+                    }
+                }
+                OrthogonalSlashCommand::Compile => {
+                    let target = val["target"].as_str().unwrap_or("node");
+                    let snippet = val["snippet"].as_str().unwrap_or("");
+                    trace_steps.push(snippet.to_string());
+                    format!("已生成 {target} 零明文接入代码片段（使用 av exec 盲注入）")
+                }
+                OrthogonalSlashCommand::Probe => {
+                    let mode = val["mode"].as_str().unwrap_or("probe");
+                    format!("受控探活完成（mode={mode}）：{val}")
+                }
+            }
+        }
+        Err(err) => {
+            trace_steps.push(format!("03 ORTHO {tool_label} status=err code={:?}", err.code));
+            format!("{tool_label} 未执行：{}", err.message)
+        }
+    };
+
+    ConsoleRunResponse {
+        schema_version: "v1".to_string(),
+        action: ConsoleActionKind::SecurityAudit,
+        degrade_tier: ConsoleDegradeTier::LocalRules,
+        ollama_status,
+        redacted_count,
+        airgap_payload_preview: preview,
+        trace_steps,
+        summary,
+        diffs: Vec::new(),
+        can_inject: false,
+    }
+}
+
 fn detect_platform(prompt: &str, explicit: Option<&str>) -> Option<String> {
     if let Some(explicit) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return Some(explicit.to_string());
@@ -2706,6 +2866,20 @@ pub(crate) fn run_console_command_with_ollama_port(
             format!("02 REDACT blocked={redacted_count}"),
             format!("03 LOCAL tool={kind:?} elapsed={}ms", tool.latency_ms),
         ];
+        if matches!(kind, LocalToolKind::Audit) {
+            if let Ok(ortho) = crate::core::mcp_server::asset_tools::vault_query(
+                &session.db,
+                &serde_json::json!({ "mode": "audit" }),
+                &[],
+                now_millis(),
+            ) {
+                let score = ortho["score"].as_i64().unwrap_or(100);
+                let pending = ortho["pending_proposals"].as_i64().unwrap_or(0);
+                trace_steps.push(format!(
+                    "04 ORTHO vault.query(audit) score={score} pending_proposals={pending}"
+                ));
+            }
+        }
         trace_steps.extend(tool.raw_lines.iter().take(12).cloned());
         return Ok(ConsoleRunResponse {
             schema_version: "v1".to_string(),
@@ -2719,6 +2893,17 @@ pub(crate) fn run_console_command_with_ollama_port(
             diffs: Vec::new(),
             can_inject: false,
         });
+    }
+
+    if let Some((ortho_cmd, ortho_arg)) = orthogonal_slash_intent(prompt) {
+        return Ok(handle_orthogonal_slash_command(
+            session,
+            ortho_cmd,
+            ortho_arg.as_deref(),
+            probe.status,
+            preview,
+            redacted_count,
+        ));
     }
 
     if let Some(search_query) = inward_search_intent(prompt) {
