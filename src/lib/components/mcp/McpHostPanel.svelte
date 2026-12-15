@@ -205,6 +205,13 @@
   }
 
   async function copyMcpConfigSnippet(clientId?: string): Promise<void> {
+    if (appState.locked) return;
+    if (fullMaskBlocked) {
+      panelError = zh
+        ? "防窥模式已暂停复制客户端配置"
+        : "Privacy mask pauses copying client config";
+      return;
+    }
     try {
       await navigator.clipboard.writeText(buildMcpClientConfigSnippet(clientId));
       clearClipboardLease();
@@ -414,6 +421,7 @@
     <button
       type="button"
       class="btn btn-xs"
+      disabled={fullMaskBlocked || appState.locked}
       onclick={() => { void copyMcpConfigSnippet(); }}
     >
       {zh ? "复制配置" : "Copy Config"}
@@ -561,9 +569,11 @@
               <button
                 type="button"
                 class="btn btn-xs"
+                disabled={fullMaskBlocked || appState.locked}
+                title={zh ? "复制该客户端的 mcp.json 配置（不含明文令牌）" : "Copy mcp.json config for this client (zero plaintext token)"}
                 onclick={() => { void copyMcpConfigSnippet(c.client_id); }}
               >
-                {zh ? "复制 mcp.json" : "Copy mcp.json"}
+                {zh ? "复制配置" : "Copy Config"}
               </button>
               <button
                 type="button"

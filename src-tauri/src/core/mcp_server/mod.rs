@@ -1014,18 +1014,6 @@ impl McpHostManager {
             }
         }
         {
-            let mut waiters = self
-                .auth_waiters
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (_, tx) in waiters.drain() {
-                let _ = tx.send(Err(IpcError::new(
-                    IpcErrorCode::Forbidden,
-                    "桌面端已吊销全部 MCP 会话，挂起审批已取消",
-                )));
-            }
-        }
-        {
             let mut tracked = self
                 .client_active_handles
                 .lock()
