@@ -105,6 +105,7 @@ mod entities;
 mod helpers;
 pub mod import_batches;
 mod mail;
+pub mod platform_policy;
 mod shred_whitelist;
 pub mod snapshots;
 pub mod sync_peers;

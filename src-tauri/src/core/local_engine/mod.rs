@@ -1926,6 +1926,7 @@ enum OrthogonalSlashCommand {
     Scan,
     Compile,
     Probe,
+    Policy,
 }
 
 fn orthogonal_slash_intent(prompt: &str) -> Option<(OrthogonalSlashCommand, Option<String>)> {
@@ -1936,6 +1937,7 @@ fn orthogonal_slash_intent(prompt: &str) -> Option<(OrthogonalSlashCommand, Opti
         ("/scan", OrthogonalSlashCommand::Scan),
         ("/compile", OrthogonalSlashCommand::Compile),
         ("/probe", OrthogonalSlashCommand::Probe),
+        ("/policy", OrthogonalSlashCommand::Policy),
     ] {
         if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
             let arg = trimmed[prefix.len()..].trim();
@@ -2026,6 +2028,26 @@ fn handle_orthogonal_slash_command(
                 crate::core::mcp_server::asset_tools::vault_probe(session, &payload, &[], now_ms),
             )
         }
+        OrthogonalSlashCommand::Policy => {
+            let trimmed = arg.unwrap_or("").trim();
+            let payload = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+                serde_json::json!({ "action": "list" })
+            } else if trimmed.eq_ignore_ascii_case("impacted") {
+                serde_json::json!({ "action": "list_impacted" })
+            } else {
+                serde_json::json!({ "action": "get", "platform_id": trimmed })
+            };
+            (
+                "policy.query",
+                crate::core::policy_engine::execute_policy_query_tool(
+                    &session.db,
+                    crate::ipc::McpClientProfile::ReadonlyAudit,
+                    &payload,
+                    &[],
+                    now_ms,
+                ),
+            )
+        }
     };
 
     let summary = match result {
@@ -2057,6 +2079,29 @@ fn handle_orthogonal_slash_command(
                 OrthogonalSlashCommand::Probe => {
                     let mode = val["mode"].as_str().unwrap_or("probe");
                     format!("受控探活完成（mode={mode}）：{val}")
+                }
+                OrthogonalSlashCommand::Policy => {
+                    let act = val["action"].as_str().unwrap_or("list");
+                    if act == "get" {
+                        let p = &val["policy"];
+                        let name = p["display_name"].as_str().unwrap_or("unknown");
+                        let pub_date = p["published_date"].as_str().unwrap_or("-");
+                        let stale = p["is_stale"].as_bool().unwrap_or(false);
+                        let mfa = p["merged_fact"]["mfa_policy"].as_str().unwrap_or("-");
+                        let rot = p["merged_fact"]["recommended_rotation_days"]
+                            .as_u64()
+                            .map(|d| format!("{d}天"))
+                            .unwrap_or_else(|| "-".to_string());
+                        format!(
+                            "平台政策 [{name}]（published={pub_date}, stale={stale}）：MFA={mfa}，建议轮换周期={rot}"
+                        )
+                    } else if act == "list_impacted" {
+                        let cnt = val["count"].as_u64().unwrap_or(0);
+                        format!("平台政策影响面反查完成：命中 {cnt} 个存量实体")
+                    } else {
+                        let cnt = val["count"].as_u64().unwrap_or(0);
+                        format!("平台政策库就绪：共 {cnt} 个平台基线（支持 /policy <platform> 查询详情）")
+                    }
                 }
             }
         }

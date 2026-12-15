@@ -886,6 +886,7 @@ mod tests {
                     "exec.http",
                     "auth.ephemeral",
                     "control.lease",
+                    "policy.query",
                     "control.provider",
                     "control.capabilities",
                 ]

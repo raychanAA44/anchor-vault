@@ -4615,3 +4615,195 @@ pub struct ListAiTracesQuery {
     pub limit: Option<u32>,
 }
 
+// ---------------------------------------------------------------------------
+// Wave R4-11 · 平台政策动态更新引擎（Platform Policy Engine）DTO
+// ---------------------------------------------------------------------------
+
+/// 政策字段级变更证据记录（防幻觉硬校验载体）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyEvidenceItemDto {
+    pub field: String,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 平台政策合并视图 DTO（物理分离 `official_fact` 与 `user_override`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformPolicyViewDto {
+    pub platform_id: String,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub official_fact: serde_json::Value,
+    pub user_override: serde_json::Value,
+    pub merged_fact: serde_json::Value,
+    pub field_provenance: std::collections::BTreeMap<String, String>,
+    pub evidence: Vec<PolicyEvidenceItemDto>,
+    pub published_date: String,
+    pub last_verified_at: i64,
+    pub ttl_days: i64,
+    pub is_stale: bool,
+    pub updated_at: i64,
+}
+
+/// 获取单个平台政策入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetPlatformPolicyRequest {
+    pub platform_id: String,
+}
+
+/// 写入用户实测经验覆写层入参（永不改动 `official_fact_json`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPolicyUserOverrideRequest {
+    pub platform_id: String,
+    pub overrides: serde_json::Value,
+    #[serde(default)]
+    pub merge: bool,
+}
+
+/// 单条候选政策字段变更（用于受控刷新、Diff 预览与人工确认合并）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCandidateChangeDto {
+    pub field: String,
+    pub new_value: serde_json::Value,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 字段级 Diff 项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFieldDiffDto {
+    pub field: String,
+    pub old_official_value: serde_json::Value,
+    pub new_official_value: serde_json::Value,
+    pub has_user_override: bool,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 被防幻觉校验层拒收的候选变更项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRejectedChangeDto {
+    pub field: String,
+    pub reason_code: String,
+    pub reason: String,
+}
+
+/// 受控刷新 Diff 预览结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRefreshDiffResponse {
+    pub platform_id: String,
+    pub tier_used: String,
+    pub current_published_date: String,
+    pub diffs: Vec<PolicyFieldDiffDto>,
+    pub rejected: Vec<PolicyRejectedChangeDto>,
+    pub detail: String,
+}
+
+/// 确认合并字段级 Diff 入参（只更新 `official_fact_json`，永不覆盖 `user_override_json`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPolicyDiffRequest {
+    pub platform_id: String,
+    pub changes: Vec<PolicyCandidateChangeDto>,
+}
+
+/// 确认合并字段级 Diff 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPolicyDiffResponse {
+    pub policy: PlatformPolicyViewDto,
+    pub applied_fields: Vec<String>,
+    pub rejected: Vec<PolicyRejectedChangeDto>,
+}
+
+/// 反查受平台政策影响的存量实体入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPolicyImpactedQuery {
+    #[serde(default)]
+    pub platform_id: Option<String>,
+}
+
+/// 受平台政策规则影响的存量实体命中项（零密料）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyImpactedEntityDto {
+    pub entity_id: String,
+    pub entity_type: String,
+    pub display_name: String,
+    pub platform_id: String,
+    pub platform_name: String,
+    pub severity: String,
+    pub reasons: Vec<String>,
+    pub recommended_action: String,
+}
+
+/// 离线政策包单条平台条目。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPackItemDto {
+    pub platform_id: String,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub official_fact: serde_json::Value,
+    pub evidence: Vec<PolicyEvidenceItemDto>,
+    pub published_date: String,
+    pub ttl_days: i64,
+}
+
+/// Tier 3 离线政策包（带 SHA-256 完整性校验）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPackEnvelopeDto {
+    pub format_version: u32,
+    pub exported_at_ms: i64,
+    pub sha256: String,
+    pub policies: Vec<PolicyPackItemDto>,
+}
+
+/// 导入离线政策包入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPolicyPackRequest {
+    pub pack_json: String,
+}
+
+/// 导入离线政策包响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPolicyPackResponse {
+    pub imported_count: u32,
+    pub skipped_count: u32,
+    pub platform_ids: Vec<String>,
+    pub sha256: String,
+}
+
+/// 导出离线政策包入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPolicyPackRequest {
+    #[serde(default)]
+    pub platform_ids: Option<Vec<String>>,
+}
+
+/// 导出离线政策包响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPolicyPackResponse {
+    pub pack_json: String,
+    pub sha256: String,
+    pub policy_count: u32,
+}
+
+

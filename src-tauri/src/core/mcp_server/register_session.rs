@@ -231,6 +231,13 @@ impl RegisterSessionStore {
             );
         }
 
+        let platform_policy = crate::core::policy_engine::registration_policy_summary_for_domain(
+            db,
+            platform_name,
+            &domain,
+            input.now_ms,
+        );
+
         Ok(json!({
             "session_id": session_id,
             "reserved_entity_id": entity.id,
@@ -241,6 +248,7 @@ impl RegisterSessionStore {
             "generated_password": password.as_str(),
             "requires_human_handover": true,
             "handover_fields": ["bank_card", "phone_sms", "government_id"],
+            "platform_policy": platform_policy,
             "started_at_ms": input.now_ms,
             "expires_at_ms": expires_at_ms,
         }))

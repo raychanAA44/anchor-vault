@@ -509,6 +509,13 @@ pub fn run() {
             commands_ch02::vault_ai_test_provider,
             commands_ch02::vault_ai_list_sessions,
             commands_ch02::vault_ai_list_traces,
+            commands_ch02::vault_policy_list,
+            commands_ch02::vault_policy_get,
+            commands_ch02::vault_policy_set_user_override,
+            commands_ch02::vault_policy_apply_diff,
+            commands_ch02::vault_policy_list_impacted,
+            commands_ch02::vault_policy_import_pack,
+            commands_ch02::vault_policy_export_pack,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

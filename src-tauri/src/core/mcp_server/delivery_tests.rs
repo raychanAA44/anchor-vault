@@ -677,9 +677,9 @@ fn multi_client_lease_isolation_three_profiles_resources_prompts_and_self_healin
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         now_ms,
     );
-    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 7);
-    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 16);
-    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(dev_list["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(adm_list["result"]["tools"].as_array().unwrap().len(), 18);
 
     // DevBlindExec blocked from session.register -> structured self-healing error payload
     let dev_reg_err = handle_mcp_jsonrpc_line(
@@ -751,8 +751,13 @@ fn multi_client_lease_isolation_three_profiles_resources_prompts_and_self_healin
         r#"{"jsonrpc":"2.0","id":6,"method":"resources/list"}"#,
         now_ms,
     );
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 3);
-    for uri in ["av://schema/entities", "av://vault/overview", "av://env/bindings"] {
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+    for uri in [
+        "av://schema/entities",
+        "av://vault/overview",
+        "av://env/bindings",
+        "av://policies/summary",
+    ] {
         let rr = handle_mcp_jsonrpc_line(
             &mgr,
             &provider,

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
@@ -25,6 +25,8 @@ const MIGRATION_0006_PHASE3: &str = include_str!("../migrations/0006_phase3.sql"
 const MIGRATION_0007_V6_SCHEMA: &str = include_str!("../migrations/0007_v6_schema.sql");
 const MIGRATION_0008_AI_PROVIDERS_AND_TRACES: &str =
     include_str!("../migrations/0008_ai_providers_and_traces.sql");
+const MIGRATION_0009_PLATFORM_POLICIES: &str =
+    include_str!("../migrations/0009_platform_policies.sql");
 
 struct Migration {
     version: i64,
@@ -84,6 +86,13 @@ where
         version = apply_migration_0008(
             db,
             MIGRATION_0008_AI_PROVIDERS_AND_TRACES,
+            pre_migration_hook.take(),
+        )?;
+    }
+    if version < 9 {
+        version = apply_migration_0009(
+            db,
+            MIGRATION_0009_PLATFORM_POLICIES,
             pre_migration_hook.take(),
         )?;
     }
@@ -562,6 +571,62 @@ where
         }
 
         Ok(8)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// v9：纯加性 schema（platform_policies：official_fact_json 与 user_override_json 物理分层）。
+/// 绝不存储明文凭据，DDL 与 `_meta.schema_version = 9` 同事务提交。
+fn apply_migration_0009<F>(
+    db: &mut SqlCipherDb,
+    v9_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 9 {
+            return Ok(current);
+        }
+        if current != 8 {
+            return Err(DbError::Migration(format!(
+                "v9 迁移要求前置版本为 8，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v9_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v9 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '9')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v9 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(9)
     })();
 
     match outcome {
@@ -1310,12 +1375,12 @@ mod tests {
         let key = [31u8; KEY_LEN];
 
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 8);
+        assert_eq!(db.initialize().unwrap(), 9);
         assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "8"
+            "9"
         );
         for table in [
             "staging_proposals",
@@ -1409,7 +1474,7 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 8);
+            assert_eq!(db.initialize().unwrap(), 9);
             assert_eq!(
                 db.query_i64("PRAGMA foreign_keys;").unwrap(),
                 1,
@@ -1418,7 +1483,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "8"
+                "9"
             );
 
             let after_proposals = snapshot_table_digest(

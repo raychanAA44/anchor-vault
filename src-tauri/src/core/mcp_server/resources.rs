@@ -38,6 +38,12 @@ pub fn list_resources() -> Value {
                 "name": "Environment & Domain Bindings",
                 "description": "实体可注入环境变量名与域锁定白名单摘要（零密料）",
                 "mimeType": "application/json"
+            },
+            {
+                "uri": "av://policies/summary",
+                "name": "Platform Policies Summary",
+                "description": "内置与已更新的平台安全/轮换/注册政策摘要（官方层 + 用户覆写层合并视图，零密料）",
+                "mimeType": "application/json"
             }
         ]
     })
@@ -50,7 +56,7 @@ pub fn read_resource<P: McpVaultProvider>(
 ) -> Result<Value, IpcError> {
     let mut payload = match uri.trim() {
         "av://schema/entities" => json!({
-            "schema_version": "v8",
+            "schema_version": "v9",
             "entity_types": [
                 "platform_account",
                 "email",
@@ -79,6 +85,7 @@ pub fn read_resource<P: McpVaultProvider>(
         }),
         "av://vault/overview" => provider.vault_overview()?,
         "av://env/bindings" => provider.env_bindings_summary()?,
+        "av://policies/summary" => provider.policies_summary(crate::mail::parser::now_millis())?,
         other => {
             return Err(IpcError::not_found(format!(
                 "未知的 MCP 资源 URI: {other}"

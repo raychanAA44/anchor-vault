@@ -193,6 +193,21 @@ impl McpVaultProvider for AppHandleMcpProvider {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner()).control_provider(profile, args, now_ms)
     }
+
+    fn policies_summary(&self, now_ms: i64) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).policies_summary(now_ms)
+    }
+
+    fn policy_query(
+        &self,
+        profile: crate::ipc::McpClientProfile,
+        args: &Value,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).policy_query(profile, args, now_ms)
+    }
 }
 
 fn validate_mcp_sensitive_preconditions(

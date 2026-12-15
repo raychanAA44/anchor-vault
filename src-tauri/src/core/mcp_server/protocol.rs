@@ -178,6 +178,24 @@ pub trait McpVaultProvider {
     ) -> Result<Value, IpcError> {
         Err(IpcError::not_found("当前 Provider 未实现 control.provider"))
     }
+
+    fn policies_summary(&self, _now_ms: i64) -> Result<Value, IpcError> {
+        Ok(json!({
+            "total_policies": 0,
+            "stale_count": 0,
+            "user_overridden_count": 0,
+            "policies": []
+        }))
+    }
+
+    fn policy_query(
+        &self,
+        _profile: McpClientProfile,
+        _args: &Value,
+        _now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        Err(IpcError::not_found("当前 Provider 未实现 policy.query"))
+    }
 }
 
 pub struct VaultRuntimeMcpProvider<'a> {
@@ -598,6 +616,75 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         self.runtime
             .with_session(|session| asset_tools::control_provider(&session.db, profile, args, now_ms))
     }
+
+    fn policies_summary(&self, now_ms: i64) -> Result<Value, IpcError> {
+        self.runtime
+            .with_session(|session| crate::core::policy_engine::policies_resource_summary(&session.db, now_ms))
+    }
+
+    fn policy_query(
+        &self,
+        profile: McpClientProfile,
+        args: &Value,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        if action == "refresh_diff" {
+            if profile == McpClientProfile::ReadonlyAudit {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "readonly_audit Profile 禁止触发外部平台政策刷新".to_string(),
+                    detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                });
+            }
+            crate::core::policy_engine::assert_privacy_mask_allows_external_refresh()?;
+            let platform = args
+                .get("platform_id")
+                .or_else(|| args.get("platform"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    IpcError::invalid_argument("policy.query(refresh_diff) 缺少 platform_id")
+                })?;
+            let explicit: Option<Vec<crate::ipc::PolicyCandidateChangeDto>> = args
+                .get("candidates")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| IpcError::invalid_argument(format!("candidates 格式非法: {e}")))?;
+            let otps = self.active_mail_otps();
+            let rec = self.runtime.with_session(|session| {
+                crate::core::policy_engine::load_policy_record_for_refresh(
+                    &session.db,
+                    platform,
+                    now_ms,
+                )
+            })?;
+            let diff = crate::core::policy_engine::refresh_policy_diff_for_record(
+                &rec,
+                explicit.as_deref(),
+                &otps,
+                now_ms,
+            )?;
+            return Ok(json!({
+                "action": "refresh_diff",
+                "diff": diff,
+            }));
+        }
+        let otps = self.active_mail_otps();
+        self.runtime.with_session(|session| {
+            crate::core::policy_engine::execute_policy_query_tool(
+                &session.db,
+                profile,
+                args,
+                &otps,
+                now_ms,
+            )
+        })
+    }
 }
 
 /// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
@@ -794,6 +881,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.query"
                 | "vault.compile"
+                | "policy.query"
                 | "control.provider"
                 | "control.capabilities"
         ),
@@ -813,6 +901,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "exec.http"
                 | "auth.ephemeral"
                 | "control.lease"
+                | "policy.query"
                 | "control.provider"
                 | "control.capabilities"
         ),
@@ -833,6 +922,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "session.register"
                 | "auth.ephemeral"
                 | "control.lease"
+                | "policy.query"
                 | "control.provider"
                 | "control.capabilities"
         ),
@@ -1168,6 +1258,32 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
             }
         }));
     }
+
+    tools.push(json!({
+        "name": "policy.query",
+        "description": "查询平台安全/轮换/注册政策合并视图（list/get/list_impacted/refresh_diff/set_user_override），官方事实与用户覆写物理分层",
+        "annotations": {
+            "title": "Query or Update Platform Policies",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "list_impacted", "refresh_diff", "set_user_override"]
+                },
+                "platform_id": { "type": "string" },
+                "domain": { "type": "string" },
+                "overrides": { "type": "object" },
+                "merge": { "type": "boolean" },
+                "candidates": { "type": "array" }
+            }
+        }
+    }));
 
     tools.push(json!({
         "name": "control.provider",
@@ -1927,6 +2043,9 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                 "vault.probe" => provider.vault_probe(&tool_args, now_ms),
                 "vault.stage" => provider.vault_stage(&tool_args),
                 "vault.compile" => provider.vault_compile(&tool_args),
+                "policy.query" => {
+                    provider.policy_query(effective_profile, &tool_args, now_ms)
+                }
                 "control.provider" => {
                     provider.control_provider(effective_profile, &tool_args, now_ms)
                 }
@@ -1946,7 +2065,12 @@ pub fn handle_mcp_jsonrpc_line<P: McpVaultProvider>(
                         "client_name": client.client_name,
                         "profile": effective_profile,
                         "allowed_tools": tool_names,
-                        "resources": ["av://schema/entities", "av://vault/overview", "av://env/bindings"],
+                        "resources": [
+                            "av://schema/entities",
+                            "av://vault/overview",
+                            "av://env/bindings",
+                            "av://policies/summary"
+                        ],
                         "prompts": [
                             "onboard-project-secrets",
                             "register-and-backfill",
@@ -2371,7 +2495,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 17);
         // 帧 3：mail_messages 零权限硬拦截
         assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
         // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
@@ -2626,7 +2750,7 @@ mod tests {
             now_ms,
         );
         let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 16);
+        assert_eq!(dev_tools.len(), 17);
 
         let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
             ("vault.list_entities_summary", true, false, true, false),
@@ -2696,6 +2820,7 @@ mod tests {
                 "vault.check_risk_propagation",
                 "vault.query",
                 "vault.compile",
+                "policy.query",
                 "control.provider",
                 "control.capabilities",
             ]

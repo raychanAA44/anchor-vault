@@ -25,6 +25,7 @@ pub mod ingest;
 pub mod models;
 pub mod native_messaging;
 pub mod paste_compiler;
+pub mod policy_engine;
 pub mod risk;
 pub mod shred_scanner;
 pub mod ssh_agent;

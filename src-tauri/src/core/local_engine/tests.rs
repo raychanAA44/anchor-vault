@@ -1501,4 +1501,14 @@ fn console_orthogonal_slash_commands_reuse_asset_tools_executor() {
     let probe = run(&mut h.session, "/probe ai");
     assert_eq!(probe.degrade_tier, ConsoleDegradeTier::LocalRules);
     assert!(probe.summary.contains("vault.probe"));
+
+    // 6. /policy <platform> 与 /policy list（复用 policy_engine）
+    let pol_list = run(&mut h.session, "/policy");
+    assert_eq!(pol_list.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(pol_list.summary.contains("平台政策库就绪"));
+
+    let pol_openai = run(&mut h.session, "/policy openai");
+    assert_eq!(pol_openai.degrade_tier, ConsoleDegradeTier::LocalRules);
+    assert!(pol_openai.summary.contains("OpenAI"));
+    assert!(pol_openai.summary.contains("90天"));
 }
