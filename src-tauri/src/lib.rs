@@ -452,6 +452,7 @@ pub fn run() {
             commands_ch02::vault_import_rollback_batch,
             commands_ch02::vault_import_export_failed_csv,
             commands_ch02::vault_import_write_template,
+            commands_ch02::vault_import_day1_diagnosis,
             commands_ch02::vault_sync_get_config,
             commands_ch02::vault_sync_update_config,
             commands_ch02::vault_sync_list_peers,

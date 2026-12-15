@@ -1082,6 +1082,8 @@ impl VaultRuntime {
                 "解锁期间金库已锁定，已丢弃本次解锁会话",
             ));
         }
+        // PRD-V1-DAY1-BE 支撑 1：冷启建库/解锁即保证系统内存在唯一且有效的默认主档案
+        let _ = crate::commands::ensure_default_primary_profile(prepared.session.db.conn());
         *guard = VaultSessionState::Unlocked(prepared.session);
         if let Ok(mut secrets) = self.session_secrets.lock() {
             *secrets = Some(prepared.session_keys);

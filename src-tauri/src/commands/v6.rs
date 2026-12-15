@@ -165,6 +165,67 @@ fn ensure_profile(conn: &Connection, name: &str) -> Result<String, IpcError> {
     Ok(id)
 }
 
+/// PRD-V1-DAY1-BE 支撑 1：冷启建库与列表读取时，保证系统内始终存在唯一且有效的默认主档案
+/// （`is_default = 1` 且 `vault_settings.active_profile_id` 指向有效档案），零额外用户初始化动作。
+pub(crate) fn ensure_default_primary_profile(conn: &Connection) -> Result<String, IpcError> {
+    let default_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM profiles WHERE deleted_at IS NULL AND is_default = 1 \
+             ORDER BY created_at LIMIT 1;",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("查询默认主档案失败: {e}")))?;
+
+    let primary_id = match default_id {
+        Some(id) => {
+            // 保证 is_default = 1 的唯一性
+            conn.execute(
+                "UPDATE profiles SET is_default = 0 WHERE deleted_at IS NULL AND is_default = 1 AND id != ?1;",
+                params![id],
+            )
+            .map_err(|e| IpcError::storage(format!("收敛默认主档案唯一性失败: {e}")))?;
+            id
+        }
+        None => {
+            if let Some(existing_id) = first_profile_id(conn)? {
+                conn.execute(
+                    "UPDATE profiles SET is_default = 1 WHERE id = ?1;",
+                    params![existing_id],
+                )
+                .map_err(|e| IpcError::storage(format!("提升默认主档案失败: {e}")))?;
+                existing_id
+            } else {
+                ensure_profile(conn, "主档案")?
+            }
+        }
+    };
+
+    // 若 active_profile_id 为空或指向已删除/不存在的档案，自动回落到默认主档案
+    let active_valid = match active_profile_id(conn)? {
+        Some(active_id) => {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1 AND deleted_at IS NULL);",
+                    params![active_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| IpcError::storage(format!("校验活动档案失败: {e}")))?;
+            exists != 0
+        }
+        None => false,
+    };
+    if !active_valid {
+        conn.execute(
+            "UPDATE vault_settings SET active_profile_id=?1 WHERE id=1;",
+            params![primary_id],
+        )
+        .map_err(|e| IpcError::storage(format!("绑定默认主档案失败: {e}")))?;
+    }
+    Ok(primary_id)
+}
+
 /// 把 ref/元数据写入 `entities.ext_fields_json`（不进 FTS5，不写明文）。
 fn set_entity_ext(
     conn: &Connection,
@@ -373,6 +434,7 @@ pub fn vault_list_profiles(
     let limit = _request.limit.unwrap_or(200).min(1000) as i64;
     _state.with_session(|session| {
         let conn = session.db.conn();
+        ensure_default_primary_profile(conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, is_default, default_currency, accent_color, updated_at \
