@@ -24,6 +24,7 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
 const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
@@ -42,6 +43,8 @@ struct BridgeConfig {
     coding_guard: bool,
     scan_dir: Option<String>,
     json_output: bool,
+    inject_envs: Vec<(String, String)>,
+    exec_command: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +79,7 @@ fn print_usage() {
          Usage:\n\
            anchor-mcp-bridge [--stdio] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
            anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+           anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
            anchor-mcp-bridge --scan <dir> [--json]\n\
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
@@ -109,6 +113,8 @@ where
     let mut coding_guard = false;
     let mut scan_dir: Option<String> = None;
     let mut json_output = false;
+    let mut inject_envs: Vec<(String, String)> = Vec::new();
+    let mut exec_command: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -118,6 +124,36 @@ where
             }
             "--coding-guard" => {
                 coding_guard = true;
+            }
+            "--inject-env" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing KEY=av://... value for --inject-env".to_string())?;
+                let (raw_k, raw_ptr) = val.split_once('=').ok_or_else(|| {
+                    "--inject-env must use KEY=av://<entity_id>/<field> format".to_string()
+                })?;
+                let env_key = raw_k.trim();
+                let valid_key = !env_key.is_empty()
+                    && env_key.len() <= 128
+                    && env_key
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && env_key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid_key {
+                    return Err(format!("invalid environment variable name in --inject-env: {env_key}"));
+                }
+                let ptr = raw_ptr.trim();
+                if !is_valid_av_pointer(ptr) {
+                    return Err(format!("invalid av:// pointer in --inject-env for {env_key}"));
+                }
+                inject_envs.push((env_key.to_string(), ptr.to_string()));
+            }
+            "--" => {
+                exec_command.extend(args);
+                break;
             }
             "--scan" => {
                 let val = args
@@ -171,6 +207,10 @@ where
         }
     }
 
+    if !inject_envs.is_empty() && exec_command.is_empty() {
+        return Err("--inject-env requires `-- <command> [args...]`".to_string());
+    }
+
     let resolved_client_id = client_id.or_else(|| env_lookup(ENV_CLIENT_ID));
     let resolved_token = env_lookup(&token_env_name);
 
@@ -182,6 +222,8 @@ where
         coding_guard,
         scan_dir,
         json_output,
+        inject_envs,
+        exec_command,
     }))
 }
 
@@ -362,6 +404,134 @@ fn send_and_recv_jsonrpc<R: BufRead, W: Write>(
     }
     serde_json::from_str::<Value>(resp_line.trim())
         .map_err(|e| format!("invalid JSON-RPC response for `{step}`: {e}"))
+}
+
+fn format_vault_rpc_error(err: &Value, step: &str) -> String {
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("未知错误");
+    let code_hint = err
+        .get("data")
+        .and_then(|d| d.get("detail").or_else(|| d.get("code")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if code_hint.contains("CRYPTO_LOCKED")
+        || msg.contains("CRYPTO_LOCKED")
+        || msg.contains("锁定")
+        || msg.to_ascii_lowercase().contains("vault is locked")
+    {
+        return "Anchor Vault 金库处于锁定状态，请先解锁桌面金库后再启动该工具。".to_string();
+    }
+    if code_hint.contains("PRIVACY_MASK_BLOCKED")
+        || msg.contains("PRIVACY_MASK_BLOCKED")
+        || msg.contains("防窥")
+    {
+        return "Anchor Vault 当前处于公共防窥模式，已禁止向子进程注入凭据。".to_string();
+    }
+    if code_hint.eq_ignore_ascii_case("MCP_HOST_DISABLED") || msg.contains("未启用") || msg.contains("默认关闭") {
+        return "Anchor Vault 本地 MCP 管道未启用，请在桌面端设置中开启外向 MCP 服务。".to_string();
+    }
+    if code_hint.eq_ignore_ascii_case("MCP_CLIENT_NOT_WHITELISTED") {
+        return format!(
+            "当前 MCP 客户端未通过白名单鉴权，请检查 {ENV_CLIENT_ID} 与 {ENV_HANDSHAKE_TOKEN} 配置。"
+        );
+    }
+    if code_hint.is_empty() {
+        format!("向桌面金库请求凭据失败 ({step}): {msg}")
+    } else {
+        format!("向桌面金库请求凭据失败 ({step} [{code_hint}]): {msg}")
+    }
+}
+
+fn execute_inject_env_sequence<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: &BridgeConfig,
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let init_raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "anchor-mcp-bridge-inject-env",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+    .to_string();
+    let init_frame = inject_initialize_auth(
+        &init_raw,
+        config.client_id.as_deref(),
+        config.handshake_token.as_deref(),
+    );
+    let init_resp = send_and_recv_jsonrpc(reader, writer, &init_frame, "initialize")?;
+    if let Some(err) = init_resp.get("error") {
+        return Err(format_vault_rpc_error(err, "initialize"));
+    }
+
+    let bindings: Vec<Value> = config
+        .inject_envs
+        .iter()
+        .map(|(k, ptr)| json!({ "env_var": k, "pointer": ptr }))
+        .collect();
+    let resolve_frame = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "coding_shield/resolve_env",
+            "params": {
+                "bindings": bindings
+            }
+        })
+    );
+    let resolve_resp =
+        send_and_recv_jsonrpc(reader, writer, &resolve_frame, "coding_shield/resolve_env")?;
+    if let Some(err) = resolve_resp.get("error") {
+        return Err(format_vault_rpc_error(err, "coding_shield/resolve_env"));
+    }
+
+    let resolved_map = resolve_resp
+        .get("result")
+        .and_then(|r| r.get("resolved"))
+        .and_then(|m| m.as_object())
+        .ok_or_else(|| "桌面金库返回的凭据解析响应缺少 resolved 字段".to_string())?;
+
+    let mut out = Vec::with_capacity(config.inject_envs.len());
+    for (env_var, _) in &config.inject_envs {
+        let val = resolved_map
+            .get(env_var)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("桌面金库未返回环境变量 {env_var} 的解析结果"))?;
+        out.push((env_var.clone(), Zeroizing::new(val.to_string())));
+    }
+    Ok(out)
+}
+
+fn spawn_with_injected_env(
+    exec_command: &[String],
+    resolved: Vec<(String, Zeroizing<String>)>,
+) -> Result<i32, String> {
+    let program = exec_command
+        .first()
+        .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&exec_command[1..]);
+    for (k, v) in &resolved {
+        cmd.env(k, v.as_str());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动目标子进程 `{program}` 失败: {e}"))?;
+    drop(resolved);
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待目标子进程 `{program}` 退出失败: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 #[cfg(windows)]
@@ -685,6 +855,26 @@ fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
     res
 }
 
+#[cfg(windows)]
+fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
+    let endpoint = &config.endpoint;
+    let pipe = win_client::OverlappedPipe::connect(endpoint).map_err(|e| {
+        format!(
+            "无法连接 Anchor Vault 本地管道 (`{endpoint}`): {e}。\
+             请确认桌面金库已启动、已解锁、未处于公共防窥模式，且已开启本地 MCP 管道。"
+        )
+    })?;
+    let mut reader = BufReader::new(win_client::PipeReader(std::sync::Arc::clone(&pipe)));
+    let mut writer = win_client::PipeWriter(std::sync::Arc::clone(&pipe));
+    let resolved = execute_inject_env_sequence(&mut reader, &mut writer, config);
+    pipe.cancel_io();
+    drop(reader);
+    drop(writer);
+    drop(pipe);
+    let resolved = resolved?;
+    spawn_with_injected_env(&config.exec_command, resolved)
+}
+
 #[cfg(not(windows))]
 fn run_bridge(config: &BridgeConfig) -> Result<(), String> {
     use std::net::Shutdown;
@@ -765,6 +955,28 @@ fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
     let res = execute_doctor_sequence(&mut reader, &mut writer, config);
     let _ = writer.shutdown(Shutdown::Both);
     res
+}
+
+#[cfg(not(windows))]
+fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let endpoint = &config.endpoint;
+    let stream = UnixStream::connect(endpoint).map_err(|e| {
+        format!(
+            "无法连接 Anchor Vault 本地管道 (`{endpoint}`): {e}。\
+             请确认桌面金库已启动、已解锁、未处于公共防窥模式，且已开启本地 MCP 管道。"
+        )
+    })?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone socket handle: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let resolved = execute_inject_env_sequence(&mut reader, &mut writer, config);
+    let _ = writer.shutdown(Shutdown::Both);
+    let resolved = resolved?;
+    spawn_with_injected_env(&config.exec_command, resolved)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1309,6 +1521,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if !config.inject_envs.is_empty() {
+        match run_inject_env(&config) {
+            Ok(code) => return ExitCode::from(code.clamp(0, 255) as u8),
+            Err(err) => {
+                eprintln!("anchor-mcp-bridge: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     if let Some(scan_dir) = config.scan_dir.as_deref() {
         match run_offline_scan(scan_dir, config.json_output) {
             Ok((code, output)) => {
@@ -1436,6 +1658,8 @@ mod tests {
             coding_guard: false,
             scan_dir: None,
             json_output: false,
+            inject_envs: Vec::new(),
+            exec_command: Vec::new(),
         };
         let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
         assert_eq!(report.client_id, "cursor");
@@ -1541,5 +1765,88 @@ mod tests {
                 "expected forbidden error for {forbidden}, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_args_from_parses_inject_env_and_exec_command() {
+        let cfg = parse_args_from(
+            vec![
+                "--inject-env".to_string(),
+                "OPENAI_API_KEY=av://ent_1/password".to_string(),
+                "--inject-env".to_string(),
+                "GITHUB_TOKEN=av://ent_2/api_key".to_string(),
+                "--".to_string(),
+                "node".to_string(),
+                "server.js".to_string(),
+                "--port".to_string(),
+                "3000".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse ok")
+        .expect("some config");
+        assert_eq!(
+            cfg.inject_envs,
+            vec![
+                ("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string()),
+                ("GITHUB_TOKEN".to_string(), "av://ent_2/api_key".to_string()),
+            ]
+        );
+        assert_eq!(
+            cfg.exec_command,
+            vec![
+                "node".to_string(),
+                "server.js".to_string(),
+                "--port".to_string(),
+                "3000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_env_sequence_resolves_and_formats_locked_errors_in_plain_language() {
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: false,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string())],
+            exec_command: vec!["cmd".to_string()],
+        };
+
+        let ok_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resolved\":{\"OPENAI_API_KEY\":\"sk-test-mem-only\"}}}\n"
+        );
+        let mut reader = Cursor::new(ok_frames.as_bytes());
+        let mut writer = Vec::new();
+        let resolved = execute_inject_env_sequence(&mut reader, &mut writer, &cfg)
+            .expect("inject_env sequence ok");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, "OPENAI_API_KEY");
+        assert_eq!(resolved[0].1.as_str(), "sk-test-mem-only");
+
+        let locked_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32001,\"message\":\"CRYPTO_LOCKED: vault is locked\"}}\n"
+        );
+        let mut locked_reader = Cursor::new(locked_frames.as_bytes());
+        let mut locked_writer = Vec::new();
+        let locked_err = execute_inject_env_sequence(&mut locked_reader, &mut locked_writer, &cfg)
+            .expect_err("locked must fail");
+        assert!(locked_err.contains("锁定"), "got: {locked_err}");
+
+        let mask_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"PRIVACY_MASK_BLOCKED\"}}\n"
+        );
+        let mut mask_reader = Cursor::new(mask_frames.as_bytes());
+        let mut mask_writer = Vec::new();
+        let mask_err = execute_inject_env_sequence(&mut mask_reader, &mut mask_writer, &cfg)
+            .expect_err("privacy mask must fail");
+        assert!(mask_err.contains("公共防窥"), "got: {mask_err}");
     }
 }

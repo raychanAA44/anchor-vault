@@ -2315,6 +2315,158 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 }
             }
         }
+        "coding_shield/resolve_env" => {
+            let Some(client) = session_client.as_ref() else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "请先通过白名单 initialize 握手".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            if manager.client_profile(&client.client_id).is_none() {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            }
+            let boundary = manager.client_session_boundary(&client.client_id);
+            if let Some(locked_pid) = boundary
+                .as_ref()
+                .and_then(|b| b.bound_profile_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(req_pid) = params
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if req_pid != locked_pid {
+                        let err = IpcError::validation_failed(format!(
+                            "SCOPE_VIOLATION: 外部 AI 会话边界已锁死于档案 {locked_pid}，禁止越权访问 {req_pid}"
+                        ));
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                }
+            }
+
+            let Some(bindings) = params.get("bindings").and_then(|v| v.as_array()) else {
+                let err = IpcError::invalid_argument("coding_shield/resolve_env 缺少 bindings 数组");
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+            if bindings.is_empty() || bindings.len() > 64 {
+                let err = IpcError::invalid_argument("bindings 数量必须在 1..=64 之间");
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+
+            let mut resolved_obj = serde_json::Map::new();
+            for item in bindings {
+                let env_var = item
+                    .get("env_var")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let valid_env_name = !env_var.is_empty()
+                    && env_var.len() <= 128
+                    && env_var
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && env_var
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid_env_name {
+                    let err = IpcError::invalid_argument(format!("非法环境变量名: {env_var}"));
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                }
+
+                let pointer_raw = item
+                    .get("pointer")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let parsed = match super::parse_av_pointer(pointer_raw) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let err = IpcError::invalid_argument(msg);
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                };
+                let primary_kind = match parsed.field.as_str() {
+                    "password" | "secret" => SecretKind::Password,
+                    "api_key" => SecretKind::ApiKey,
+                    "oauth_token" | "token" => SecretKind::OauthToken,
+                    other => {
+                        let err = IpcError::invalid_argument(format!(
+                            "av:// 指针字段 `{other}` 不支持环境变量注入"
+                        ));
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                };
+                let secret = match provider
+                    .resolve_secret_for_blind_exec(&parsed.entity_id, &primary_kind)
+                {
+                    Ok(s) => s,
+                    Err(_) if !matches!(primary_kind, SecretKind::Password) => {
+                        match provider.resolve_secret_for_blind_exec(
+                            &parsed.entity_id,
+                            &SecretKind::Password,
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                manager.record_audit(
+                                    now_ms,
+                                    &client.client_id,
+                                    "coding_shield/resolve_env",
+                                    "error",
+                                    "凭据解析失败",
+                                );
+                                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        manager.record_audit(
+                            now_ms,
+                            &client.client_id,
+                            "coding_shield/resolve_env",
+                            "error",
+                            "凭据解析失败",
+                        );
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                };
+                resolved_obj.insert(
+                    env_var.to_string(),
+                    Value::String(secret.as_str().to_string()),
+                );
+            }
+
+            manager.record_audit(
+                now_ms,
+                &client.client_id,
+                "coding_shield/resolve_env",
+                "ok",
+                "按需内存环境变量注入解析完成（零明文落盘）",
+            );
+            jsonrpc_ok(
+                id,
+                json!({
+                    "resolved": resolved_obj,
+                    "count": bindings.len(),
+                }),
+            )
+        }
         _ => jsonrpc_err(
             id,
             -32601,

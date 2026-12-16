@@ -13,22 +13,26 @@ pub mod takeover;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::core::crypto::PwdHmacKey;
+use crate::core::crypto::{self, PwdHmacKey};
+use crate::core::storage::cold::ColdStore;
+use crate::ipc::IpcError;
 
 pub use dlp::{scan_transcript_and_shell_dlp, DlpScanReportDto};
 #[allow(unused_imports)]
 pub use dlp::DlpFindingDto;
 pub use guard::{
     detect_coding_tools, evaluate_coding_guard_event, install_coding_shield,
-    record_guard_intercept_audit, uninstall_coding_shield, CodingToolStatusDto,
+    sync_agents_md_guidance, uninstall_coding_shield, AgentsMdSyncResultDto, CodingToolStatusDto,
     ShieldActionResultDto,
 };
 #[allow(unused_imports)]
-pub use guard::{CodingGuardDecision, CodingGuardRemediation};
+pub use guard::{record_guard_intercept_audit, CodingGuardDecision, CodingGuardRemediation};
 pub use takeover::{
     apply_config_takeover_rewrite, rollback_config_takeover, scan_plaintext_configs,
     stage_config_takeover_proposals, ApplyTakeoverItem, ApplyTakeoverResultDto,
@@ -41,6 +45,7 @@ pub enum CodingToolId {
     ClaudeCode,
     Cursor,
     Windsurf,
+    #[serde(rename = "opencode")]
     OpenCode,
     Codex,
     Cline,
@@ -83,6 +88,55 @@ impl CodingToolId {
             Self::VscodeCopilot,
         ]
     }
+
+    pub fn protection_tier(self) -> ProtectionTier {
+        match self {
+            Self::ClaudeCode | Self::Cursor => ProtectionTier::NativeRuntimeHook,
+            Self::Windsurf
+            | Self::OpenCode
+            | Self::Codex
+            | Self::Cline
+            | Self::VscodeCopilot => ProtectionTier::TakeoverAndGuidance,
+        }
+    }
+
+    pub fn supports_native_hook(self) -> bool {
+        matches!(self.protection_tier(), ProtectionTier::NativeRuntimeHook)
+    }
+
+    pub fn capabilities(self) -> Vec<String> {
+        match self.protection_tier() {
+            ProtectionTier::NativeRuntimeHook => vec![
+                "native_pre_tool_hook".to_string(),
+                "config_takeover".to_string(),
+                "dlp_scan".to_string(),
+            ],
+            ProtectionTier::TakeoverAndGuidance => vec![
+                "config_takeover".to_string(),
+                "agents_md_guidance".to_string(),
+                "dlp_scan".to_string(),
+            ],
+        }
+    }
+
+    pub fn capability_summary(self) -> &'static str {
+        match self.protection_tier() {
+            ProtectionTier::NativeRuntimeHook => {
+                "支持原生运行态拦截钩子（文件读取硬阻断）+ 明文配置接管 + DLP 巡检"
+            }
+            ProtectionTier::TakeoverAndGuidance => {
+                "不支持原生运行态拦截钩子（禁止污染原配置）；支持第三方明文配置接管 + AGENTS.md 规范引导"
+            }
+        }
+    }
+}
+
+/// UX 握手口径：按真实工具能力诚实分级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionTier {
+    NativeRuntimeHook,
+    TakeoverAndGuidance,
 }
 
 /// UX 握手口径四类防护状态。
@@ -246,8 +300,121 @@ impl CodingHostPaths {
     }
 }
 
-pub(crate) fn backups_root(vault_dir: &Path) -> PathBuf {
-    vault_dir.join("coding_shield_backups")
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EncryptedBackupMeta {
+    pub original_path: String,
+    pub existed: bool,
+    pub original_sha256: Option<String>,
+    pub cold_blob_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+pub(crate) fn backup_meta_key(backup_key: &str) -> String {
+    format!("coding_shield_backup:{backup_key}")
+}
+
+pub(crate) fn has_encrypted_backup(conn: &Connection, backup_key: &str) -> bool {
+    let key = backup_meta_key(backup_key);
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _meta WHERE key = ?1);",
+        params![key],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// 将外部配置文件原字节加密写入 ColdStore，并将元信息（仅含冷块 ID 与 SHA-256，零明文）存入 SQLCipher `_meta`。
+pub(crate) fn store_encrypted_backup(
+    conn: &Connection,
+    cold: &ColdStore,
+    backup_key: &str,
+    original_path: &str,
+    existed: bool,
+    raw_bytes: Option<&[u8]>,
+    now_ms: i64,
+) -> Result<String, IpcError> {
+    let meta_key = backup_meta_key(backup_key);
+    if has_encrypted_backup(conn, backup_key) {
+        return Ok(format!("vault://_meta/{meta_key}"));
+    }
+
+    let (original_sha256, cold_blob_id) = if existed {
+        let bytes = raw_bytes.ok_or_else(|| IpcError::storage("加密备份缺少原始配置字节"))?;
+        let sha = crypto::sha256_hex(bytes);
+        let blob = cold
+            .put(bytes, Some("application/octet-stream"))
+            .map_err(IpcError::storage)?;
+        (Some(sha), Some(blob.blob_id))
+    } else {
+        (None, None)
+    };
+
+    let meta = EncryptedBackupMeta {
+        original_path: original_path.to_string(),
+        existed,
+        original_sha256,
+        cold_blob_id,
+        created_at_ms: now_ms,
+    };
+    let meta_json = serde_json::to_string(&meta)
+        .map_err(|e| IpcError::storage(format!("序列化加密备份元信息失败: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, ?2);",
+        params![meta_key, meta_json],
+    )
+    .map_err(|e| IpcError::storage(format!("写入加密备份元信息失败: {e}")))?;
+
+    Ok(format!("vault://_meta/{meta_key}"))
+}
+
+pub(crate) fn load_and_delete_encrypted_backup(
+    conn: &Connection,
+    cold: &ColdStore,
+    backup_key: &str,
+) -> Result<(EncryptedBackupMeta, Option<Zeroizing<Vec<u8>>>), IpcError> {
+    let meta_key = backup_meta_key(backup_key);
+    let raw_meta: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![meta_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取加密备份元信息失败: {e}")))?;
+    let raw_meta = raw_meta.ok_or_else(|| IpcError::not_found("未找到该配置的加密备份记录"))?;
+    let meta: EncryptedBackupMeta = serde_json::from_str(&raw_meta)
+        .map_err(|e| IpcError::storage(format!("解析加密备份元信息失败: {e}")))?;
+
+    let bytes = if meta.existed {
+        let blob_id = meta
+            .cold_blob_id
+            .as_deref()
+            .ok_or_else(|| IpcError::storage("加密备份元信息缺少 cold_blob_id"))?;
+        let decrypted = Zeroizing::new(cold.get(blob_id).map_err(IpcError::storage)?);
+        if let Some(expected_sha) = meta.original_sha256.as_deref() {
+            if crypto::sha256_hex(&decrypted) != expected_sha {
+                return Err(IpcError::validation_failed("加密备份 SHA-256 完整性校验失败"));
+            }
+        }
+        Some(decrypted)
+    } else {
+        None
+    };
+
+    Ok((meta, bytes))
+}
+
+pub(crate) fn finalize_delete_encrypted_backup(
+    conn: &Connection,
+    cold: &ColdStore,
+    backup_key: &str,
+    cold_blob_id: Option<&str>,
+) {
+    let meta_key = backup_meta_key(backup_key);
+    let _ = conn.execute("DELETE FROM _meta WHERE key = ?1;", params![meta_key]);
+    if let Some(blob_id) = cold_blob_id {
+        let _ = cold.delete_blob(blob_id);
+    }
 }
 
 /// 使用主口令派生的 `PwdHmacKey` 计算不可逆短指纹（16 hex chars，零明文）。
@@ -270,20 +437,4 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-pub(crate) fn hex_decode(hex: &str) -> Result<Vec<u8>, crate::ipc::IpcError> {
-    let s = hex.trim();
-    if s.len() % 2 != 0 {
-        return Err(crate::ipc::IpcError::storage("十六进制备份长度非法"));
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for chunk in s.as_bytes().chunks_exact(2) {
-        let part = std::str::from_utf8(chunk)
-            .map_err(|e| crate::ipc::IpcError::storage(format!("十六进制编码非法: {e}")))?;
-        let byte = u8::from_str_radix(part, 16)
-            .map_err(|e| crate::ipc::IpcError::storage(format!("十六进制解析失败: {e}")))?;
-        out.push(byte);
-    }
-    Ok(out)
 }

@@ -97,11 +97,16 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
     let settings_path = claude_dir.join("settings.json");
     fs::write(&settings_path, orig_bytes.as_bytes()).unwrap();
 
-    let detected = detect_coding_tools(&h.vault_dir, &h.host, false);
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
     assert_eq!(detected.len(), 7);
     assert!(detected[0].installed && detected[1].installed);
     assert!(detected[2..].iter().all(|t| !t.installed));
     assert_eq!(detected[0].status, ToolProtectionStatus::Unprotected);
+    assert!(detected[0].supports_native_hook);
+    assert_eq!(detected[0].protection_tier, ProtectionTier::NativeRuntimeHook);
 
     // 装配 Claude Code 护盾
     let res = h
@@ -109,7 +114,7 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
         .with_session(|s| {
             install_coding_shield(
                 s.db.conn(),
-                &h.vault_dir,
+                &s.cold,
                 CodingToolId::ClaudeCode,
                 &h.guard_bin,
                 &h.host,
@@ -118,6 +123,7 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
         })
         .unwrap();
     assert_eq!(res.status, ToolProtectionStatus::Protected);
+    assert!(!h.vault_dir.join("coding_shield_backups").exists());
 
     // 用户原有 hook 与字段完整保留
     let after_install: serde_json::Value =
@@ -125,7 +131,10 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
     assert_eq!(after_install["theme"], "dark");
     assert_eq!(after_install["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
 
-    let detected2 = detect_coding_tools(&h.vault_dir, &h.host, false);
+    let detected2 = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
     assert_eq!(detected2[0].status, ToolProtectionStatus::Protected);
     assert!(detected2[0].backup_available);
 
@@ -170,7 +179,7 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
         .with_session(|s| {
             uninstall_coding_shield(
                 s.db.conn(),
-                &h.vault_dir,
+                &s.cold,
                 CodingToolId::ClaudeCode,
                 &h.host,
                 1_200,
@@ -256,7 +265,7 @@ fn config_takeover_three_keys_staging_nhi_rewrite_and_rollback() {
         .with_session(|s| {
             apply_config_takeover_rewrite(
                 s.db.conn(),
-                &h.vault_dir,
+                &s.cold,
                 &h.guard_bin,
                 &[ApplyTakeoverItem {
                     config_path: mcp_path.to_string_lossy().to_string(),
@@ -318,7 +327,7 @@ fn config_takeover_three_keys_staging_nhi_rewrite_and_rollback() {
         .with_session(|s| {
             apply_config_takeover_rewrite(
                 s.db.conn(),
-                &h.vault_dir,
+                &s.cold,
                 &h.guard_bin,
                 &apply_items,
                 2_100,
@@ -326,6 +335,7 @@ fn config_takeover_three_keys_staging_nhi_rewrite_and_rollback() {
         })
         .unwrap();
     assert_eq!(applied.replaced_keys_count, 3);
+    assert!(!h.vault_dir.join("coding_shield_backups").exists());
 
     let disk_after = fs::read_to_string(&mcp_path).unwrap();
     assert!(!disk_after.contains(s1));
@@ -333,6 +343,9 @@ fn config_takeover_three_keys_staging_nhi_rewrite_and_rollback() {
     assert!(!disk_after.contains(s3));
     assert!(disk_after.contains("--inject-env"));
     assert!(disk_after.contains("av://"));
+    // 物理磁盘全量扫描：目标配置目录与金库目录全部文件均不得残留原明文及其简单编码变体
+    assert_dir_zero_plaintext(&cursor_dir, &[s1, s2, s3]);
+    assert_dir_zero_plaintext(&h.vault_dir, &[s1, s2, s3]);
     let remaining = h
         .runtime
         .with_session(|s| Ok(scan_plaintext_configs(&s.pwd_hmac, &h.host, &[])))
@@ -345,7 +358,7 @@ fn config_takeover_three_keys_staging_nhi_rewrite_and_rollback() {
         .with_session(|s| {
             rollback_config_takeover(
                 s.db.conn(),
-                &h.vault_dir,
+                &s.cold,
                 &mcp_path.to_string_lossy(),
                 2_200,
             )
@@ -543,4 +556,177 @@ fn rejected_takeover_tombstone_prevents_reflow_and_lock_gate_blocks() {
     h.runtime.lock();
     let lock_err = h.runtime.with_session(|_| Ok(())).unwrap_err();
     assert_eq!(lock_err.code, IpcErrorCode::CryptoLocked);
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn b64_encode_std(bytes: &[u8]) -> String {
+    const STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(STD[((n >> 18) & 63) as usize] as char);
+        out.push(STD[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { STD[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { STD[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn assert_dir_zero_plaintext(root: &std::path::Path, secrets: &[&str]) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap_or_default();
+            let lossy = String::from_utf8_lossy(&bytes);
+            for secret in secrets {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "plaintext secret leaked on disk at {}",
+                    path.display()
+                );
+                let hex_lower = hex_encode_lower(secret.as_bytes());
+                assert!(
+                    !lossy.to_ascii_lowercase().contains(&hex_lower),
+                    "hex-encoded secret leaked on disk at {}",
+                    path.display()
+                );
+                let b64_std = b64_encode_std(secret.as_bytes());
+                assert!(
+                    !lossy.contains(&b64_std),
+                    "base64-encoded secret leaked on disk at {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn honest_capability_grading_blocks_polluting_unsupported_tools() {
+    let h = TestHarness::new("honest-grading");
+
+    // 1. 构造 OpenCode、VS Code Copilot 与 Cursor 配置文件
+    let opencode_dir = h.host.home_dir.join(".config").join("opencode");
+    fs::create_dir_all(&opencode_dir).unwrap();
+    let opencode_cfg_path = opencode_dir.join("opencode.json");
+    let opencode_orig = "{\n  \"theme\": \"solarized\",\n  \"model\": \"claude-3-7-sonnet\"\n}\n";
+    fs::write(&opencode_cfg_path, opencode_orig.as_bytes()).unwrap();
+
+    let vscode_dir = h.host.appdata_dir.join("Code").join("User");
+    fs::create_dir_all(&vscode_dir).unwrap();
+    let vscode_cfg_path = vscode_dir.join("settings.json");
+    let vscode_orig = "{\n  \"editor.fontSize\": 14\n}\n";
+    fs::write(&vscode_cfg_path, vscode_orig.as_bytes()).unwrap();
+
+    let cursor_dir = h.host.home_dir.join(".cursor");
+    fs::create_dir_all(&cursor_dir).unwrap();
+
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+
+    assert_eq!(
+        serde_json::to_string(&CodingToolId::OpenCode).unwrap(),
+        "\"opencode\""
+    );
+
+    let cursor = detected.iter().find(|t| t.tool_id == CodingToolId::Cursor.as_str()).unwrap();
+    assert!(cursor.installed);
+    assert!(cursor.supports_native_hook);
+    assert!(!cursor.runtime_hook_active);
+    assert!(cursor.config_zero_plaintext);
+    assert_eq!(cursor.protection_tier, ProtectionTier::NativeRuntimeHook);
+
+    let opencode = detected.iter().find(|t| t.tool_id == CodingToolId::OpenCode.as_str()).unwrap();
+    assert!(opencode.installed);
+    assert!(!opencode.supports_native_hook);
+    assert!(!opencode.runtime_hook_active);
+    assert!(opencode.config_zero_plaintext);
+    assert_eq!(opencode.protection_tier, ProtectionTier::TakeoverAndGuidance);
+    assert!(!opencode.capabilities.contains(&"native_pre_tool_hook".to_string()));
+
+    let vscode = detected.iter().find(|t| t.tool_id == CodingToolId::VscodeCopilot.as_str()).unwrap();
+    assert!(vscode.installed);
+    assert!(!vscode.supports_native_hook);
+    assert!(!vscode.runtime_hook_active);
+    assert!(vscode.config_zero_plaintext);
+    assert_eq!(vscode.protection_tier, ProtectionTier::TakeoverAndGuidance);
+
+    // 2. 尝试给不支持原生钩子的 OpenCode / VS Code Copilot 安装护盾 -> 必须拒绝且零污染原配置
+    for tool in [CodingToolId::OpenCode, CodingToolId::VscodeCopilot] {
+        let err = h
+            .runtime
+            .with_session(|s| {
+                install_coding_shield(s.db.conn(), &s.cold, tool, &h.guard_bin, &h.host, 1_000)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+    }
+    assert_eq!(fs::read_to_string(&opencode_cfg_path).unwrap(), opencode_orig);
+    assert_eq!(fs::read_to_string(&vscode_cfg_path).unwrap(), vscode_orig);
+
+    // 3. Cursor 支持原生钩子，装配写入 version: 1 + hooks.preToolUse 并可用加密备份无损还原
+    let cursor_res = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Cursor,
+                &h.guard_bin,
+                &h.host,
+                1_100,
+            )
+        })
+        .unwrap();
+    assert_eq!(cursor_res.status, ToolProtectionStatus::Protected);
+    let hooks_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cursor_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(hooks_json["version"], 1);
+    assert!(hooks_json["hooks"]["preToolUse"].is_array());
+
+    let unres = h
+        .runtime
+        .with_session(|s| {
+            uninstall_coding_shield(s.db.conn(), &s.cold, CodingToolId::Cursor, &h.host, 1_200)
+        })
+        .unwrap();
+    assert!(unres.restored_exact_bytes);
+    assert!(!cursor_dir.join("hooks.json").exists());
+
+    // 4. AGENTS.md 防读规范同步：写入并保留用户既有内容
+    let proj_dir = h.dir.join("sample-repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let agents_path = proj_dir.join("AGENTS.md");
+    fs::write(&agents_path, "# My Repo Rules\n\nKeep code clean.\n").unwrap();
+
+    let sync_res = h
+        .runtime
+        .with_session(|s| sync_agents_md_guidance(s.db.conn(), &h.host, Some(&proj_dir), true))
+        .unwrap();
+    assert!(sync_res.written);
+    assert!(sync_res.zero_plaintext);
+    let agents_disk = fs::read_to_string(&agents_path).unwrap();
+    assert!(agents_disk.contains("# My Repo Rules"));
+    assert!(agents_disk.contains("<!-- anchor-vault-shield:start -->"));
+    assert!(agents_disk.contains("Do NOT read, open, parse, or cat `.env`"));
 }

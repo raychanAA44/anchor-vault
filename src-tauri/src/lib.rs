@@ -10,6 +10,350 @@ mod commands;
 mod commands_ch02;
 mod core;
 pub use core::coding_shield::evaluate_coding_guard_event;
+
+#[doc(hidden)]
+pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use serde_json::Value;
+    use zeroize::Zeroizing;
+
+    use crate::commands_ch02::{set_masking_mode_for_test, V6MaskingMode};
+    use crate::core::coding_shield::{
+        apply_config_takeover_rewrite, scan_plaintext_configs, stage_config_takeover_proposals,
+        ApplyTakeoverItem, CodingHostPaths,
+    };
+    use crate::core::mcp_server::protocol::{McpVaultProvider, VaultRuntimeMcpProvider};
+    use crate::core::mcp_server::transport::{McpManagerRef, McpTransportServer};
+    use crate::core::mcp_server::{McpHostManager, McpSessionBoundary};
+    use crate::core::staging;
+    use crate::core::storage::keys::VaultKeys;
+    use crate::ipc::{
+        CreateStagingProposalRequest, McpClientProfile, McpPendingAuthDto, ResolveStagingAction,
+        ResolveStagingRequest,
+    };
+
+    struct StaticRuntimeProvider(&'static VaultRuntime);
+    impl McpVaultProvider for StaticRuntimeProvider {
+        fn is_unlocked(&self) -> bool {
+            VaultRuntimeMcpProvider::new(self.0).is_unlocked()
+        }
+        fn assert_not_full_masking(&self) -> Result<(), crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).assert_not_full_masking()
+        }
+        fn list_entities_summary(&self, limit: u32) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).list_entities_summary(limit)
+        }
+        fn get_entity_metadata(&self, entity_id: &str) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).get_entity_metadata(entity_id)
+        }
+        fn check_risk_propagation(&self, entity_id: &str) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).check_risk_propagation(entity_id)
+        }
+        fn propose_change(&self, request: CreateStagingProposalRequest) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).propose_change(request)
+        }
+        fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).resolve_entity_label_for_blind_handle(entity_id)
+        }
+        fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+            VaultRuntimeMcpProvider::new(self.0).active_mail_otps()
+        }
+        fn on_auth_requested(&self, pending: &McpPendingAuthDto) {
+            VaultRuntimeMcpProvider::new(self.0).on_auth_requested(pending);
+        }
+        fn vault_overview(&self) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_overview()
+        }
+        fn env_bindings_summary(&self) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).env_bindings_summary()
+        }
+        fn resolve_secret_for_blind_exec(
+            &self,
+            entity_id: &str,
+            secret_kind: &crate::core::entities::SecretKind,
+        ) -> Result<Zeroizing<String>, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).resolve_secret_for_blind_exec(entity_id, secret_kind)
+        }
+        fn resolve_secret_and_domains_for_http(
+            &self,
+            entity_id: &str,
+            secret_kind: &crate::core::entities::SecretKind,
+        ) -> Result<(Zeroizing<String>, Vec<String>), crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).resolve_secret_and_domains_for_http(entity_id, secret_kind)
+        }
+        fn derive_ephemeral_totp(&self, entity_id: &str, now_ms: i64) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).derive_ephemeral_totp(entity_id, now_ms)
+        }
+        fn register_prepare(
+            &self,
+            manager: &McpHostManager,
+            input: crate::core::mcp_server::register_session::RegisterPrepareInput<'_>,
+        ) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).register_prepare(manager, input)
+        }
+        fn register_wait_otp(
+            &self,
+            manager: &McpHostManager,
+            client_id: &str,
+            session_id: &str,
+            burn_on_miss: bool,
+            now_ms: i64,
+        ) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).register_wait_otp(
+                manager,
+                client_id,
+                session_id,
+                burn_on_miss,
+                now_ms,
+            )
+        }
+        fn register_backfill(
+            &self,
+            manager: &McpHostManager,
+            input: crate::core::mcp_server::register_session::RegisterBackfillInput<'_>,
+        ) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).register_backfill(manager, input)
+        }
+        fn register_abort(&self, manager: &McpHostManager, client_id: &str, session_id: &str) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).register_abort(manager, client_id, session_id)
+        }
+        fn vault_query(&self, args: &Value, now_ms: i64) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_query(args, now_ms)
+        }
+        fn vault_query_scoped(
+            &self,
+            args: &Value,
+            boundary: Option<&McpSessionBoundary>,
+            now_ms: i64,
+        ) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_query_scoped(args, boundary, now_ms)
+        }
+        fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_scan(args, now_ms)
+        }
+        fn vault_probe(&self, args: &Value, now_ms: i64) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_probe(args, now_ms)
+        }
+        fn vault_stage(&self, args: &Value) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_stage(args)
+        }
+        fn vault_compile(&self, args: &Value) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).vault_compile(args)
+        }
+        fn control_provider(&self, profile: McpClientProfile, args: &Value, now_ms: i64) -> Result<Value, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).control_provider(profile, args, now_ms)
+        }
+        fn prepare_browser_autofill(
+            &self,
+            client_id: &str,
+            client_name: &str,
+            args: &Value,
+            boundary: Option<&McpSessionBoundary>,
+        ) -> Result<
+            (
+                crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+                std::sync::mpsc::Receiver<Result<crate::core::agentic_autofill::AgenticAutofillResultDto, crate::ipc::IpcError>>,
+            ),
+            crate::ipc::IpcError,
+        > {
+            VaultRuntimeMcpProvider::new(self.0).prepare_browser_autofill(client_id, client_name, args, boundary)
+        }
+        fn on_browser_autofill_requested(&self, approval: &crate::core::agentic_autofill::AgenticAutofillApprovalDto) {
+            VaultRuntimeMcpProvider::new(self.0).on_browser_autofill_requested(approval);
+        }
+        fn cancel_browser_autofill(&self, request_id: &str, reason: &str) {
+            VaultRuntimeMcpProvider::new(self.0).cancel_browser_autofill(request_id, reason);
+        }
+    }
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("av-e2e-inject-{}-{nanos}", std::process::id()));
+    let vault_dir = root.join("vault");
+    let home_dir = root.join("home");
+    let appdata_dir = root.join("appdata");
+    let local_appdata_dir = root.join("localappdata");
+    let cursor_dir = home_dir.join(".cursor");
+    fs::create_dir_all(&vault_dir).unwrap();
+    fs::create_dir_all(&cursor_dir).unwrap();
+    fs::create_dir_all(&appdata_dir).unwrap();
+    fs::create_dir_all(&local_appdata_dir).unwrap();
+
+    let host = CodingHostPaths {
+        home_dir: home_dir.clone(),
+        appdata_dir,
+        local_appdata_dir,
+    };
+    let secret = "sk-proj-RealSubprocessInject9988776655";
+    let mcp_path = cursor_dir.join("mcp.json");
+
+    #[cfg(windows)]
+    let (child_prog, child_args) = (
+        "powershell",
+        vec![
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            "if ($env:OPENAI_API_KEY -eq ('sk-proj-' + 'RealSubprocessInject9988776655')) { exit 0 } else { exit 42 }".to_string(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let (child_prog, child_args) = (
+        "sh",
+        vec![
+            "-c".to_string(),
+            "[ \"$OPENAI_API_KEY\" = \"sk-proj-\"\"RealSubprocessInject9988776655\" ]".to_string(),
+        ],
+    );
+
+    let orig_mcp = serde_json::json!({
+        "mcpServers": {
+            "e2e-worker": {
+                "command": child_prog,
+                "args": child_args,
+                "env": {
+                    "OPENAI_API_KEY": secret
+                }
+            }
+        }
+    });
+    fs::write(&mcp_path, format!("{}\n", serde_json::to_string_pretty(&orig_mcp).unwrap())).unwrap();
+
+    let keys = VaultKeys::load_or_create_dev(&vault_dir).unwrap();
+    let runtime: &'static VaultRuntime = Box::leak(Box::new(VaultRuntime::open_dev(&vault_dir, keys).unwrap()));
+
+    let findings = runtime.with_session(|s| Ok(scan_plaintext_configs(&s.pwd_hmac, &host, &[]))).unwrap();
+    assert_eq!(findings.len(), 1);
+    let staged = runtime
+        .with_session(|s| stage_config_takeover_proposals(&s.db, &s.cold, &s.pwd_hmac, &host, &[], &[]))
+        .unwrap();
+    assert_eq!(staged.staged_count, 1);
+    let resolved = runtime
+        .with_session(|s| {
+            staging::resolve_staging_proposal_with_pwd_hmac(
+                &s.db,
+                &s.cold,
+                Some(&s.pwd_hmac),
+                &ResolveStagingRequest {
+                    proposal_id: staged.staged_proposal_ids[0].clone(),
+                    action: ResolveStagingAction::Approve,
+                    expected_target_revision: None,
+                    selection: None,
+                    conflict_resolutions: Vec::new(),
+                    note: Some("e2e approve".to_string()),
+                    resolved_by: None,
+                },
+            )
+        })
+        .unwrap();
+
+    let apply_items = vec![ApplyTakeoverItem {
+        config_path: findings[0].config_path.clone(),
+        json_pointer: findings[0].json_pointer.clone(),
+        key_name: findings[0].key_name.clone(),
+        entity_id: resolved.applied_entity_ids[0].clone(),
+        server_name: findings[0].server_name.clone(),
+    }];
+    let applied = runtime
+        .with_session(|s| apply_config_takeover_rewrite(s.db.conn(), &s.cold, bridge_bin, &apply_items, 1_000))
+        .unwrap();
+    assert_eq!(applied.replaced_keys_count, 1);
+    assert!(!vault_dir.join("coding_shield_backups").exists());
+
+    for scan_root in [&cursor_dir, &vault_dir] {
+        let mut stack = vec![scan_root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(entries) = fs::read_dir(&d) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let bytes = fs::read(&p).unwrap_or_default();
+                        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+                    }
+                }
+            }
+        }
+    }
+
+    let rewritten: Value = serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    let srv = &rewritten["mcpServers"]["e2e-worker"];
+    let rewritten_cmd = srv["command"].as_str().unwrap();
+    let rewritten_args: Vec<String> = srv["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let sep_idx = rewritten_args.iter().position(|a| a == "--").unwrap();
+
+    let mgr: &'static McpHostManager = Box::leak(Box::new(McpHostManager::new()));
+    let (_item, handshake_token) = mgr
+        .add_whitelisted_client("cursor-e2e", "Cursor E2E", 1_000)
+        .unwrap();
+    mgr.set_enabled(true, 1_000);
+
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\anchor-vault-mcp-e2e-{}-{nanos}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = format!("/tmp/anchor-vault-mcp-e2e-{}-{nanos}.sock", std::process::id());
+
+    let server = McpTransportServer::new();
+    let bound_ep = server
+        .start_with_endpoint(endpoint, McpManagerRef::Static(mgr), Arc::new(StaticRuntimeProvider(runtime)))
+        .expect("start mcp transport");
+
+    let mut full_args = rewritten_args[..sep_idx].to_vec();
+    full_args.push("--endpoint".to_string());
+    full_args.push(bound_ep);
+    full_args.extend_from_slice(&rewritten_args[sep_idx..]);
+
+    set_masking_mode_for_test(V6MaskingMode::Balanced);
+    let ok_out = Command::new(rewritten_cmd)
+        .args(&full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", "cursor-e2e")
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", handshake_token.as_str())
+        .output()
+        .expect("run rewritten bridge");
+    assert!(
+        ok_out.status.success(),
+        "child process failed (status={:?}, stderr={})",
+        ok_out.status.code(),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&ok_out.stderr).contains(secret));
+
+    set_masking_mode_for_test(V6MaskingMode::Full);
+    let mask_out = Command::new(rewritten_cmd)
+        .args(&full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", "cursor-e2e")
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", handshake_token.as_str())
+        .output()
+        .expect("run bridge under full masking");
+    assert!(!mask_out.status.success());
+    let mask_stderr = String::from_utf8_lossy(&mask_out.stderr);
+    assert!(mask_stderr.contains("公共防窥"), "stderr={mask_stderr}");
+    assert!(!mask_stderr.contains(secret));
+    set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+    runtime.lock();
+    let lock_out = Command::new(rewritten_cmd)
+        .args(&full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", "cursor-e2e")
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", handshake_token.as_str())
+        .output()
+        .expect("run bridge under locked vault");
+    assert!(!lock_out.status.success());
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(lock_stderr.contains("锁定"), "stderr={lock_stderr}");
+    assert!(!lock_stderr.contains(secret));
+
+    server.stop();
+    mgr.stop(2_000);
+    let _ = fs::remove_dir_all(&root);
+}
 #[cfg(test)]
 mod v6_blackbox_tests;
 mod ipc;
@@ -373,6 +717,7 @@ pub fn run() {
             commands_ch02::vault_coding_shield_apply_takeover,
             commands_ch02::vault_coding_shield_rollback_takeover,
             commands_ch02::vault_coding_shield_scan_dlp,
+            commands_ch02::vault_coding_shield_sync_agents_md,
             commands_ch02::vault_export_emergency_kit_pdf,
             commands_ch02::vault_confirm_emergency_kit_verified,
             commands_ch02::vault_emergency_kit_status,

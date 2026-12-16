@@ -371,6 +371,26 @@ pub fn collect_live_cold_blob_ids(db: &SqlCipherDb) -> Result<HashSet<String>, S
                 roots.insert(trimmed.to_string());
             }
         }
+
+        // 编码护盾与配置接管加密备份冷块指针存于 `_meta`，纳入 GC 根集保护。
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT value FROM _meta WHERE key LIKE 'coding_shield_backup:%';")
+            .map_err(|err| format!("查询 _meta.coding_shield_backup 失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("遍历 _meta.coding_shield_backup 失败: {err}"))?;
+        for row in rows {
+            let raw = row.map_err(|err| format!("读取 _meta.coding_shield_backup 失败: {err}"))?;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(blob_id) = val.get("cold_blob_id").and_then(|v| v.as_str()) {
+                    let trimmed = blob_id.trim();
+                    if !trimmed.is_empty() && is_lower_hex_64(trimmed) {
+                        roots.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
     }
 
     Ok(roots)

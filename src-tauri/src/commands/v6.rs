@@ -55,6 +55,12 @@ pub(crate) fn current_masking_mode() -> V6MaskingMode {
         .unwrap_or(V6MaskingMode::Full)
 }
 
+pub(crate) fn set_masking_mode_for_test(mode: V6MaskingMode) {
+    if let Ok(mut guard) = masking_slot().lock() {
+        *guard = mode;
+    }
+}
+
 /// Rust 权威硬阻断。full 掩码模式下敏感明文动作返回 `ValidationFailed` + `PRIVACY_MASK_BLOCKED`。
 /// `kind` 取 "private_copy" / "reveal_secret" / 其他敏感动作标识。
 pub(crate) fn assert_sensitive_action_allowed(

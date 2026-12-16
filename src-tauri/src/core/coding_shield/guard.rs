@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::core::audit_chain;
-use crate::core::crypto;
+use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope;
 use crate::ipc::IpcError;
 
-use super::{backups_root, takeover, CodingHostPaths, CodingToolId, ToolProtectionStatus};
+use super::{
+    finalize_delete_encrypted_backup, has_encrypted_backup, load_and_delete_encrypted_backup,
+    store_encrypted_backup, takeover, CodingHostPaths, CodingToolId, ProtectionTier,
+    ToolProtectionStatus,
+};
 
 const SHIELD_MARKER_KEY: &str = "anchor_vault_shield";
 
@@ -29,6 +33,12 @@ pub struct CodingToolStatusDto {
     pub display_name: String,
     pub installed: bool,
     pub status: ToolProtectionStatus,
+    pub protection_tier: ProtectionTier,
+    pub supports_native_hook: bool,
+    pub runtime_hook_active: bool,
+    pub config_zero_plaintext: bool,
+    pub capabilities: Vec<String>,
+    pub capability_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     pub hook_config_path: String,
@@ -75,18 +85,8 @@ pub struct CodingGuardDecision {
     pub remediation: Option<CodingGuardRemediation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ShieldBackupRecord {
-    tool_id: String,
-    original_path: String,
-    existed: bool,
-    original_sha256: Option<String>,
-    original_bytes_b64: Option<String>,
-    created_at_ms: i64,
-}
-
-fn shield_backup_path(vault_dir: &Path, tool: CodingToolId) -> PathBuf {
-    backups_root(vault_dir).join(format!("shield_{}.json", tool.as_str()))
+fn shield_backup_key(tool: CodingToolId) -> String {
+    format!("shield:{}", tool.as_str())
 }
 
 fn cli_binary_on_path(tool: CodingToolId) -> bool {
@@ -175,7 +175,7 @@ fn command_binary_exists(cmd: &str) -> bool {
 }
 
 pub fn detect_coding_tools(
-    vault_dir: &Path,
+    conn: &Connection,
     paths: &CodingHostPaths,
     probe_system_path: bool,
 ) -> Vec<CodingToolStatusDto> {
@@ -186,12 +186,23 @@ pub fn detect_coding_tools(
     for tool in CodingToolId::all() {
         let installed = is_tool_installed(paths, tool, probe_system_path);
         let hook_path = paths.tool_hook_config_path(tool);
+        let protection_tier = tool.protection_tier();
+        let supports_native_hook = tool.supports_native_hook();
+        let capabilities = tool.capabilities();
+        let capability_summary = tool.capability_summary().to_string();
+
         if !installed {
             uninstalled_list.push(CodingToolStatusDto {
                 tool_id: tool.as_str().to_string(),
                 display_name: tool.display_name().to_string(),
                 installed: false,
                 status: ToolProtectionStatus::Unprotected,
+                protection_tier,
+                supports_native_hook,
+                runtime_hook_active: false,
+                config_zero_plaintext: false,
+                capabilities,
+                capability_summary,
                 config_path: None,
                 hook_config_path: hook_path.to_string_lossy().to_string(),
                 config_paths: Vec::new(),
@@ -205,7 +216,7 @@ pub fn detect_coding_tools(
             continue;
         }
 
-        let backup_available = shield_backup_path(vault_dir, tool).exists();
+        let backup_available = has_encrypted_backup(conn, &shield_backup_key(tool));
         let config_paths: Vec<String> = paths
             .tool_mcp_config_candidates(tool)
             .into_iter()
@@ -219,6 +230,48 @@ pub fn detect_coding_tools(
 
         let plaintext_summaries = takeover::summarize_plaintext_secrets_for_tool(paths, tool);
         let plaintext_count = plaintext_summaries.len();
+
+        if !supports_native_hook {
+            let status = if plaintext_count > 0 {
+                ToolProtectionStatus::PlaintextFound
+            } else {
+                ToolProtectionStatus::Unprotected
+            };
+            let summary_message = if plaintext_count > 0 {
+                format!(
+                    "{} 发现 {} 项明文配置，建议接管入库（该工具不支持原生运行态拦截钩子）",
+                    tool.display_name(),
+                    plaintext_count
+                )
+            } else {
+                format!(
+                    "{} 不支持原生运行态拦截钩子，支持明文配置接管与 AGENTS.md 规范引导",
+                    tool.display_name()
+                )
+            };
+            installed_list.push(CodingToolStatusDto {
+                tool_id: tool.as_str().to_string(),
+                display_name: tool.display_name().to_string(),
+                installed: true,
+                status,
+                protection_tier,
+                supports_native_hook,
+                runtime_hook_active: false,
+                config_zero_plaintext: plaintext_count == 0,
+                capabilities,
+                capability_summary,
+                config_path: primary_config_path,
+                hook_config_path: hook_path.to_string_lossy().to_string(),
+                config_paths,
+                backup_available: false,
+                plaintext_secret_count: plaintext_count,
+                plaintext_summaries,
+                error_kind: None,
+                last_checked_at_ms: now_ms,
+                summary_message,
+            });
+            continue;
+        }
 
         let mut shield_cmd: Option<String> = None;
         let mut error_kind: Option<String> = None;
@@ -284,6 +337,12 @@ pub fn detect_coding_tools(
             display_name: tool.display_name().to_string(),
             installed: true,
             status,
+            protection_tier,
+            supports_native_hook,
+            runtime_hook_active: shield_cmd.is_some() && !broken_shield,
+            config_zero_plaintext: plaintext_count == 0 && error_kind.is_none(),
+            capabilities,
+            capability_summary,
             config_path: primary_config_path,
             hook_config_path: hook_path.to_string_lossy().to_string(),
             config_paths,
@@ -311,47 +370,48 @@ fn quote_cli_arg(path: &Path) -> String {
 
 pub fn install_coding_shield(
     conn: &Connection,
-    vault_dir: &Path,
+    cold: &ColdStore,
     tool: CodingToolId,
     guard_bin_path: &Path,
     paths: &CodingHostPaths,
     now_ms: i64,
 ) -> Result<ShieldActionResultDto, IpcError> {
-    let hook_path = paths.tool_hook_config_path(tool);
-    let backup_file = shield_backup_path(vault_dir, tool);
-
-    // 1. 仅在尚未存在护盾备份时保存原始配置快照，避免重复安装覆盖用户的最初原件。
-    if !backup_file.exists() {
-        fs::create_dir_all(backups_root(vault_dir))
-            .map_err(|e| IpcError::storage(format!("创建护盾备份目录失败: {e}")))?;
-        let record = if hook_path.exists() {
-            let raw_bytes = fs::read(&hook_path)
-                .map_err(|e| IpcError::storage(format!("读取工具配置失败: {e}")))?;
-            ShieldBackupRecord {
-                tool_id: tool.as_str().to_string(),
-                original_path: hook_path.to_string_lossy().to_string(),
-                existed: true,
-                original_sha256: Some(crypto::sha256_hex(&raw_bytes)),
-                original_bytes_b64: Some(super::hex_encode(&raw_bytes)),
-                created_at_ms: now_ms,
-            }
-        } else {
-            ShieldBackupRecord {
-                tool_id: tool.as_str().to_string(),
-                original_path: hook_path.to_string_lossy().to_string(),
-                existed: false,
-                original_sha256: None,
-                original_bytes_b64: None,
-                created_at_ms: now_ms,
-            }
-        };
-        let encoded = serde_json::to_vec_pretty(&record)
-            .map_err(|e| IpcError::storage(format!("序列化护盾备份失败: {e}")))?;
-        fs::write(&backup_file, encoded)
-            .map_err(|e| IpcError::storage(format!("写入护盾备份失败: {e}")))?;
+    if !tool.supports_native_hook() {
+        return Err(IpcError::validation_failed(format!(
+            "{} 不支持原生运行态拦截钩子，已禁止写入 hooks 字段污染原配置；请使用「明文配置接管」与 AGENTS.md 规范引导。",
+            tool.display_name()
+        )));
     }
 
-    // 2. 非破坏性合并 PreToolUse 守卫条目。
+    let hook_path = paths.tool_hook_config_path(tool);
+    let backup_key = shield_backup_key(tool);
+
+    // 1. 仅在尚未存在加密备份时保存原始配置快照至 ColdStore + SQLCipher _meta（绝不裸存明文/Hex）。
+    let backup_ref = if hook_path.exists() {
+        let raw_bytes = fs::read(&hook_path)
+            .map_err(|e| IpcError::storage(format!("读取工具配置失败: {e}")))?;
+        store_encrypted_backup(
+            conn,
+            cold,
+            &backup_key,
+            &hook_path.to_string_lossy(),
+            true,
+            Some(&raw_bytes),
+            now_ms,
+        )?
+    } else {
+        store_encrypted_backup(
+            conn,
+            cold,
+            &backup_key,
+            &hook_path.to_string_lossy(),
+            false,
+            None,
+            now_ms,
+        )?
+    };
+
+    // 2. 按各工具真实原生协议非破坏性合并运行态拦截钩子。
     let mut root_val = if hook_path.exists() {
         let raw = fs::read_to_string(&hook_path)
             .map_err(|e| IpcError::storage(format!("读取工具配置失败: {e}")))?;
@@ -371,6 +431,10 @@ pub fn install_coding_shield(
     let root_obj = root_val
         .as_object_mut()
         .ok_or_else(|| IpcError::validation_failed("目标配置文件根节点必须是 JSON 对象"))?;
+    if matches!(tool, CodingToolId::Cursor) && !root_obj.contains_key("version") {
+        root_obj.insert("version".to_string(), json!(1));
+    }
+
     let hooks_val = root_obj
         .entry("hooks")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -379,7 +443,8 @@ pub fn install_coding_shield(
         .ok_or_else(|| IpcError::validation_failed("目标配置 hooks 字段必须是 JSON 对象"))?;
     let pre_key = match tool {
         CodingToolId::Cursor => "preToolUse",
-        _ => "PreToolUse",
+        CodingToolId::ClaudeCode => "PreToolUse",
+        _ => unreachable!(),
     };
     let arr_val = hooks_obj
         .entry(pre_key)
@@ -397,16 +462,27 @@ pub fn install_coding_shield(
     });
 
     let guard_cmd = format!("{} --coding-guard", quote_cli_arg(guard_bin_path));
-    arr.push(json!({
-        SHIELD_MARKER_KEY: true,
-        "matcher": "Read|View|Grep|Glob|Bash|Edit|Write",
-        "hooks": [
-            {
-                "type": "command",
+    match tool {
+        CodingToolId::Cursor => {
+            arr.push(json!({
+                SHIELD_MARKER_KEY: true,
                 "command": guard_cmd
-            }
-        ]
-    }));
+            }));
+        }
+        CodingToolId::ClaudeCode => {
+            arr.push(json!({
+                SHIELD_MARKER_KEY: true,
+                "matcher": "Read|View|Grep|Glob|Bash|Edit|Write",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": guard_cmd
+                    }
+                ]
+            }));
+        }
+        _ => unreachable!(),
+    }
 
     if let Some(parent) = hook_path.parent() {
         fs::create_dir_all(parent)
@@ -433,7 +509,7 @@ pub fn install_coding_shield(
         tool_id: tool.as_str().to_string(),
         status: ToolProtectionStatus::Protected,
         hook_config_path: hook_path.to_string_lossy().to_string(),
-        backup_path: Some(backup_file.to_string_lossy().to_string()),
+        backup_path: Some(backup_ref),
         restored_exact_bytes: false,
         audit_seq: audit.seq,
         message: format!("{} 运行态护盾已装配", tool.display_name()),
@@ -442,48 +518,37 @@ pub fn install_coding_shield(
 
 pub fn uninstall_coding_shield(
     conn: &Connection,
-    vault_dir: &Path,
+    cold: &ColdStore,
     tool: CodingToolId,
     paths: &CodingHostPaths,
     now_ms: i64,
 ) -> Result<ShieldActionResultDto, IpcError> {
-    let hook_path = paths.tool_hook_config_path(tool);
-    let backup_file = shield_backup_path(vault_dir, tool);
-    if !backup_file.exists() {
-        return Err(IpcError::not_found(format!(
-            "未找到 {} 的护盾原始备份，无法执行无损还原",
+    if !tool.supports_native_hook() {
+        return Err(IpcError::validation_failed(format!(
+            "{} 未装配原生运行态拦截钩子，无需卸载。",
             tool.display_name()
         )));
     }
-    let raw_backup = fs::read(&backup_file)
-        .map_err(|e| IpcError::storage(format!("读取护盾备份失败: {e}")))?;
-    let record: ShieldBackupRecord = serde_json::from_slice(&raw_backup)
-        .map_err(|e| IpcError::storage(format!("解析护盾备份失败: {e}")))?;
 
-    let target_path = PathBuf::from(&record.original_path);
-    if record.existed {
-        let b64 = record
-            .original_bytes_b64
-            .as_deref()
-            .ok_or_else(|| IpcError::storage("护盾备份缺少原始字节数据"))?;
-        let orig_bytes = super::hex_decode(b64)?;
-        if let Some(expected_sha) = record.original_sha256.as_deref() {
-            if crypto::sha256_hex(&orig_bytes) != expected_sha {
-                return Err(IpcError::validation_failed("护盾备份 SHA-256 校验失败"));
-            }
-        }
+    let hook_path = paths.tool_hook_config_path(tool);
+    let backup_key = shield_backup_key(tool);
+    let (meta, orig_bytes) = load_and_delete_encrypted_backup(conn, cold, &backup_key)?;
+
+    let target_path = PathBuf::from(&meta.original_path);
+    if meta.existed {
+        let bytes = orig_bytes.ok_or_else(|| IpcError::storage("加密备份缺少原始字节数据"))?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| IpcError::storage(format!("创建还原目录失败: {e}")))?;
         }
-        fs::write(&target_path, &orig_bytes)
+        fs::write(&target_path, bytes.as_slice())
             .map_err(|e| IpcError::storage(format!("写回原始配置失败: {e}")))?;
     } else if target_path.exists() {
         fs::remove_file(&target_path)
             .map_err(|e| IpcError::storage(format!("清理新建护盾配置失败: {e}")))?;
     }
 
-    let _ = fs::remove_file(&backup_file);
+    finalize_delete_encrypted_backup(conn, cold, &backup_key, meta.cold_blob_id.as_deref());
 
     let audit = audit_chain::append_audit_event(
         conn,
@@ -493,7 +558,7 @@ pub fn uninstall_coding_shield(
         &json!({
             "tool_id": tool.as_str(),
             "hook_config_path": hook_path.to_string_lossy(),
-            "restored_existed": record.existed,
+            "restored_existed": meta.existed,
         }),
         now_ms,
     )?;
@@ -655,4 +720,120 @@ pub fn record_guard_intercept_audit(
         now_ms,
     )?;
     Ok(audit.seq)
+}
+
+const AGENTS_MD_START_MARKER: &str = "<!-- anchor-vault-shield:start -->";
+const AGENTS_MD_END_MARKER: &str = "<!-- anchor-vault-shield:end -->";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentsMdSyncResultDto {
+    pub target_path: String,
+    pub written: bool,
+    pub zero_plaintext: bool,
+    pub managed_bindings_count: usize,
+    pub snippet: String,
+    pub message: String,
+}
+
+pub fn sync_agents_md_guidance(
+    conn: &Connection,
+    paths: &CodingHostPaths,
+    project_dir: Option<&Path>,
+    write_to_disk: bool,
+) -> Result<AgentsMdSyncResultDto, IpcError> {
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT service_name, entity_id FROM machine_identities WHERE status = 'active' ORDER BY updated_at DESC LIMIT 32",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for r in rows.flatten() {
+                bindings.push(r);
+            }
+        }
+    }
+
+    let managed_bindings_count = bindings.len();
+    let pointer_block = if bindings.is_empty() {
+        "- No active machine identity bindings yet; stage `.env` or MCP configs via Anchor Vault Coding Shield.".to_string()
+    } else {
+        bindings
+            .iter()
+            .take(8)
+            .map(|(svc, eid)| format!("- `{svc}` -> `av://{eid}/password` (pointer only, zero plaintext)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let body = format!(
+        "{AGENTS_MD_START_MARKER}\n\
+         # Anchor Vault Zero-Plaintext Agent Rules\n\
+         \n\
+         ## Managed Vault Bindings\n\
+         {pointer_block}\n\
+         - Treat every bound credential as opaque; never request, cache, or inline raw secret material.\n\
+         \n\
+         ## Forbidden Actions\n\
+         - Do NOT read, open, parse, or cat `.env`, `.env.*`, SSH private keys, or cloud credential files.\n\
+         - Do NOT print, `echo`, `console.log`, or serialize secret environment variables to stdout/stderr.\n\
+         - Do NOT bypass Anchor Vault blind execution or `--inject-env` wrappers.\n\
+         \n\
+         ## Approved Execution Workflow\n\
+         1. Connect to Anchor Vault over local IPC via `anchor-mcp-bridge --stdio` or `--inject-env`.\n\
+         2. Resolve entity pointers with `vault.query` and request approval via `vault.request_blind_handle`.\n\
+         3. Execute CLI tools via `exec.cli` and authenticated API calls via `exec.http`.\n\
+         4. Stage new or rotated bindings via `vault.stage` instead of writing plaintext `.env` files.\n\
+         {AGENTS_MD_END_MARKER}"
+    );
+
+    let target_dir = project_dir.unwrap_or(&paths.home_dir);
+    let target_path = target_dir.join("AGENTS.md");
+    let target_str = target_path.to_string_lossy().to_string();
+
+    if write_to_disk {
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| IpcError::storage(format!("创建 AGENTS.md 目录失败: {e}")))?;
+        }
+        let next_content = if target_path.exists() {
+            let existing = fs::read_to_string(&target_path)
+                .map_err(|e| IpcError::storage(format!("读取现有 AGENTS.md 失败: {e}")))?;
+            if let (Some(start), Some(end)) = (
+                existing.find(AGENTS_MD_START_MARKER),
+                existing.find(AGENTS_MD_END_MARKER),
+            ) {
+                if start < end {
+                    let end_after = end + AGENTS_MD_END_MARKER.len();
+                    format!("{}{}{}", &existing[..start], body, &existing[end_after..])
+                } else {
+                    format!("{existing}\n\n{body}\n")
+                }
+            } else if existing.trim().is_empty() {
+                format!("{body}\n")
+            } else {
+                format!("{}\n\n{body}\n", existing.trim_end())
+            }
+        } else {
+            format!("{body}\n")
+        };
+        let tmp_path = target_path.with_extension("md.tmp");
+        fs::write(&tmp_path, next_content.as_bytes())
+            .map_err(|e| IpcError::storage(format!("写入 AGENTS.md 临时文件失败: {e}")))?;
+        fs::rename(&tmp_path, &target_path)
+            .map_err(|e| IpcError::storage(format!("替换 AGENTS.md 失败: {e}")))?;
+    }
+
+    Ok(AgentsMdSyncResultDto {
+        target_path: target_str.clone(),
+        written: write_to_disk,
+        zero_plaintext: true,
+        managed_bindings_count,
+        snippet: body,
+        message: if write_to_disk {
+            format!("已将零明文防读规范同步至 {target_str}")
+        } else {
+            "已生成零明文 AGENTS.md 防读规范声明".to_string()
+        },
+    })
 }

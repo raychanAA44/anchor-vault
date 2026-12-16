@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use super::v6::assert_sensitive_action_allowed;
 use super::*;
 use crate::core::coding_shield::{
-    self, ApplyTakeoverItem, ApplyTakeoverResultDto, CodingHostPaths, CodingToolId,
-    CodingToolStatusDto, DlpScanReportDto, PlaintextConfigFindingDto, RollbackTakeoverResultDto,
-    ShieldActionResultDto, StageConfigTakeoverResultDto,
+    self, AgentsMdSyncResultDto, ApplyTakeoverItem, ApplyTakeoverResultDto, CodingHostPaths,
+    CodingToolId, CodingToolStatusDto, DlpScanReportDto, PlaintextConfigFindingDto,
+    RollbackTakeoverResultDto, ShieldActionResultDto, StageConfigTakeoverResultDto,
 };
 use crate::core::storage::envelope;
 
@@ -43,9 +43,14 @@ pub fn vault_coding_shield_detect(
     state: State<'_, VaultRuntime>,
 ) -> Result<Vec<CodingToolStatusDto>, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_detect")?;
-    let vault_dir = state.data_dir().to_path_buf();
     let paths = CodingHostPaths::detect_from_env();
-    Ok(coding_shield::detect_coding_tools(&vault_dir, &paths, true))
+    state.with_session(|session| {
+        Ok(coding_shield::detect_coding_tools(
+            session.db.conn(),
+            &paths,
+            true,
+        ))
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -54,13 +59,12 @@ pub fn vault_coding_shield_install(
     tool_id: CodingToolId,
 ) -> Result<ShieldActionResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_install")?;
-    let vault_dir = state.data_dir().to_path_buf();
     let paths = CodingHostPaths::detect_from_env();
     let guard_bin = resolve_guard_bridge_bin();
     state.with_session(|session| {
         coding_shield::install_coding_shield(
             session.db.conn(),
-            &vault_dir,
+            &session.cold,
             tool_id,
             &guard_bin,
             &paths,
@@ -75,12 +79,11 @@ pub fn vault_coding_shield_uninstall(
     tool_id: CodingToolId,
 ) -> Result<ShieldActionResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_uninstall")?;
-    let vault_dir = state.data_dir().to_path_buf();
     let paths = CodingHostPaths::detect_from_env();
     state.with_session(|session| {
         coding_shield::uninstall_coding_shield(
             session.db.conn(),
-            &vault_dir,
+            &session.cold,
             tool_id,
             &paths,
             envelope::now_millis(),
@@ -141,12 +144,11 @@ pub fn vault_coding_shield_apply_takeover(
     items: Vec<ApplyTakeoverItem>,
 ) -> Result<ApplyTakeoverResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_apply_takeover")?;
-    let vault_dir = state.data_dir().to_path_buf();
     let bridge_bin = resolve_guard_bridge_bin();
     state.with_session(|session| {
         coding_shield::apply_config_takeover_rewrite(
             session.db.conn(),
-            &vault_dir,
+            &session.cold,
             &bridge_bin,
             &items,
             envelope::now_millis(),
@@ -160,11 +162,10 @@ pub fn vault_coding_shield_rollback_takeover(
     config_path: String,
 ) -> Result<RollbackTakeoverResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_rollback_takeover")?;
-    let vault_dir = state.data_dir().to_path_buf();
     state.with_session(|session| {
         coding_shield::rollback_config_takeover(
             session.db.conn(),
-            &vault_dir,
+            &session.cold,
             &config_path,
             envelope::now_millis(),
         )
@@ -190,6 +191,29 @@ pub fn vault_coding_shield_scan_dlp(
             &session.pwd_hmac,
             &paths,
             &extras,
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_coding_shield_sync_agents_md(
+    state: State<'_, VaultRuntime>,
+    project_dir: Option<String>,
+    write_to_disk: Option<bool>,
+) -> Result<AgentsMdSyncResultDto, IpcError> {
+    require_unlocked_and_unmasked(state.inner(), "coding_shield_sync_agents_md")?;
+    let paths = CodingHostPaths::detect_from_env();
+    let project_path = project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    state.with_session(|session| {
+        coding_shield::sync_agents_md_guidance(
+            session.db.conn(),
+            &paths,
+            project_path.as_deref(),
+            write_to_disk.unwrap_or(true),
         )
     })
 }

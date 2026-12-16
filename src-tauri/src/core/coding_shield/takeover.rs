@@ -23,7 +23,10 @@ use crate::ipc::{
 };
 
 use super::guard::PlaintextSummaryDto;
-use super::{backups_root, short_secret_fingerprint, CodingHostPaths, CodingToolId};
+use super::{
+    finalize_delete_encrypted_backup, load_and_delete_encrypted_backup, short_secret_fingerprint,
+    store_encrypted_backup, CodingHostPaths, CodingToolId,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaintextConfigFindingDto {
@@ -76,14 +79,6 @@ pub struct RollbackTakeoverResultDto {
     pub config_path: String,
     pub restored_exact_bytes: bool,
     pub audit_seq: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TakeoverBackupRecord {
-    original_path: String,
-    original_sha256: String,
-    original_bytes_b64: String,
-    created_at_ms: i64,
 }
 
 struct InternalPlaintextFinding {
@@ -473,9 +468,9 @@ pub fn stage_config_takeover_proposals(
     })
 }
 
-fn takeover_backup_path(vault_dir: &Path, config_path: &Path) -> PathBuf {
+fn takeover_backup_key(config_path: &Path) -> String {
     let key = &crypto::sha256_hex(config_path.to_string_lossy().as_bytes())[..16];
-    backups_root(vault_dir).join(format!("takeover_{key}.json"))
+    format!("takeover:{key}")
 }
 
 fn set_pointer_value(root: &mut Value, pointer: &str, new_val: Value) -> bool {
@@ -552,7 +547,7 @@ fn rewrite_mcp_server_entry(
 
 pub fn apply_config_takeover_rewrite(
     conn: &Connection,
-    vault_dir: &Path,
+    cold: &ColdStore,
     bridge_bin_path: &Path,
     items: &[ApplyTakeoverItem],
     now_ms: i64,
@@ -590,28 +585,22 @@ pub fn apply_config_takeover_rewrite(
     let mut backup_paths = Vec::new();
     let mut replaced_keys_count = 0usize;
 
-    fs::create_dir_all(backups_root(vault_dir))
-        .map_err(|e| IpcError::storage(format!("创建接管备份目录失败: {e}")))?;
-
     for (path_str, file_items) in by_file {
         let path = PathBuf::from(&path_str);
         let raw_bytes = fs::read(&path)
             .map_err(|e| IpcError::storage(format!("读取待接管配置文件失败: {e}")))?;
 
-        let backup_file = takeover_backup_path(vault_dir, &path);
-        if !backup_file.exists() {
-            let record = TakeoverBackupRecord {
-                original_path: path_str.clone(),
-                original_sha256: crypto::sha256_hex(&raw_bytes),
-                original_bytes_b64: super::hex_encode(&raw_bytes),
-                created_at_ms: now_ms,
-            };
-            let encoded = serde_json::to_vec_pretty(&record)
-                .map_err(|e| IpcError::storage(format!("序列化接管备份失败: {e}")))?;
-            fs::write(&backup_file, encoded)
-                .map_err(|e| IpcError::storage(format!("写入接管备份失败: {e}")))?;
-        }
-        backup_paths.push(backup_file.to_string_lossy().to_string());
+        let backup_key = takeover_backup_key(&path);
+        let backup_ref = store_encrypted_backup(
+            conn,
+            cold,
+            &backup_key,
+            &path_str,
+            true,
+            Some(&raw_bytes),
+            now_ms,
+        )?;
+        backup_paths.push(backup_ref);
 
         let raw_str = String::from_utf8(raw_bytes)
             .map_err(|e| IpcError::validation_failed(format!("配置文件非 UTF-8 文本: {e}")))?;
@@ -677,26 +666,17 @@ pub fn apply_config_takeover_rewrite(
 
 pub fn rollback_config_takeover(
     conn: &Connection,
-    vault_dir: &Path,
+    cold: &ColdStore,
     config_path: &str,
     now_ms: i64,
 ) -> Result<RollbackTakeoverResultDto, IpcError> {
     let target = PathBuf::from(config_path);
-    let backup_file = takeover_backup_path(vault_dir, &target);
-    if !backup_file.exists() {
-        return Err(IpcError::not_found("未找到该配置文件的接管备份"));
-    }
-    let raw = fs::read(&backup_file)
-        .map_err(|e| IpcError::storage(format!("读取接管备份失败: {e}")))?;
-    let record: TakeoverBackupRecord = serde_json::from_slice(&raw)
-        .map_err(|e| IpcError::storage(format!("解析接管备份失败: {e}")))?;
-    let orig_bytes = super::hex_decode(&record.original_bytes_b64)?;
-    if crypto::sha256_hex(&orig_bytes) != record.original_sha256 {
-        return Err(IpcError::validation_failed("接管备份 SHA-256 校验失败"));
-    }
-    fs::write(&target, &orig_bytes)
+    let backup_key = takeover_backup_key(&target);
+    let (meta, orig_bytes) = load_and_delete_encrypted_backup(conn, cold, &backup_key)?;
+    let bytes = orig_bytes.ok_or_else(|| IpcError::storage("接管加密备份缺少原始字节数据"))?;
+    fs::write(&target, bytes.as_slice())
         .map_err(|e| IpcError::storage(format!("还原配置文件失败: {e}")))?;
-    let _ = fs::remove_file(&backup_file);
+    finalize_delete_encrypted_backup(conn, cold, &backup_key, meta.cold_blob_id.as_deref());
 
     let audit = audit_chain::append_audit_event(
         conn,
