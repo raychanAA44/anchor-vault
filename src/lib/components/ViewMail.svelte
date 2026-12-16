@@ -2,6 +2,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { appState, showToast } from "../stores/appState.svelte";
+  import { getSidecarHealthV6, type SidecarHealthEntryDto } from "../ipc/v6Bridge";
   import VaultIcon from "./VaultIcon.svelte";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import MailAssetBridge from "./mail/MailAssetBridge.svelte";
@@ -1067,12 +1068,34 @@
     };
   });
 
+  let mailSidecarEntry = $state<SidecarHealthEntryDto | null>(null);
+  let mailSidecarChecking = $state(false);
+  const mailSidecarAbnormal = $derived(
+    mailSidecarEntry !== null &&
+      (mailSidecarEntry.status === "sidecar_missing" ||
+        mailSidecarEntry.status === "sidecar_dacl_blocked"),
+  );
+
+  async function refreshMailSidecarHealth(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked || mailSidecarChecking) return;
+    mailSidecarChecking = true;
+    try {
+      const res = await getSidecarHealthV6();
+      mailSidecarEntry = res.mail_bridge;
+    } catch {
+      /* 静默降级 */
+    } finally {
+      mailSidecarChecking = false;
+    }
+  }
+
   onMount(() => {
     void listEntities({}).catch(() => {});
     void refreshProxyDetails();
     void reloadChannels();
     void reloadMessages();
     void getActiveMailOtp().catch(() => {});
+    void refreshMailSidecarHealth();
     if (hasTauriRuntime()) void listen<MailOtpBannerDto>("vault://mail-otp", (event) => {
       const otp = event.payload;
       if (!otp || typeof otp.session_epoch !== "number") return;
@@ -1109,6 +1132,7 @@
         drawerClientSecret = "";
         oauthCallbackUrl = "";
         oauthState = "";
+        mailSidecarEntry = null;
         clearRemoteImages();
       });
     }
@@ -1159,7 +1183,32 @@
   });
 </script>
 
-<div class="mail-hub" aria-label={t("nav_ma")}>
+<div class="mail-hub" class:has-sidecar-warn={mailSidecarAbnormal} aria-label={t("nav_ma")}>
+  {#if mailSidecarAbnormal && mailSidecarEntry}
+    <div
+      class="mh-sidecar-warn"
+      role="alert"
+      data-mail-sidecar-health={mailSidecarEntry.status}
+    >
+      <span class="mh-sidecar-text">
+        {mailSidecarEntry.status === "sidecar_dacl_blocked"
+          ? (appState.lang === "zh"
+              ? "安装目录权限受限，无法启动本地邮件组件，建议安装在 Program Files 或当前用户目录。"
+              : "Install folder permissions block the local mail component. Move app to Program Files or your user folder.")
+          : (appState.lang === "zh"
+              ? "未检测到本地邮件收发组件，可能被安全软件误删，请恢复安装目录组件后重试（仍可导入离线 .eml 邮件）。"
+              : "Local mail component missing (possibly quarantined by antivirus). Restore app files to sync, or import offline .eml files.")}
+      </span>
+      <button
+        type="button"
+        class="btn btn-xs"
+        disabled={mailSidecarChecking}
+        onclick={() => void refreshMailSidecarHealth()}
+      >
+        {appState.lang === "zh" ? "重试检测" : "Recheck"}
+      </button>
+    </div>
+  {/if}
   <section class="mh-left" aria-label={t("mail_channels")}>
     <div class="mh-head">
       <span class="mh-title">{t("mail_channels")}</span>
@@ -2088,6 +2137,26 @@
     color: var(--warn);
     font-size: 11.5px;
     font-weight: 500;
+  }
+  .mail-hub.has-sidecar-warn {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .mh-sidecar-warn {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 14px;
+    border-bottom: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    background: color-mix(in srgb, var(--warn) 10%, var(--bg-1));
+    color: var(--t-1);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .mh-sidecar-text {
+    flex: 1;
+    min-width: 0;
   }
 
 </style>

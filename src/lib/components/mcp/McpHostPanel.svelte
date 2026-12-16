@@ -10,6 +10,7 @@
   import { claimClipboardLease, clearClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
   import { privateCopy } from "../../stores/vaultStore.svelte";
   import {
+    diagnoseMcpHost,
     extractMcpErrorMessage,
     getMcpStatus,
     isPrivacyMaskBlockedError,
@@ -23,6 +24,7 @@
     subscribeMcpEvents,
     type McpClientProfile,
     type McpClientWhitelistItemDto,
+    type McpDiagnosticDto,
     type McpHostStatusDto,
     type McpLeaseDto,
     type McpPendingAuthDto,
@@ -32,6 +34,7 @@
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
 
   let hostStatus = $state<McpHostStatusDto | null>(null);
+  let diagnostic = $state<McpDiagnosticDto | null>(null);
   let clients = $state<McpClientWhitelistItemDto[]>([]);
   let pendingAuths = $state<McpPendingAuthDto[]>([]);
   let leases = $state<McpLeaseDto[]>([]);
@@ -60,13 +63,46 @@
   let quickPairTool = $state<QuickPairTool>("claude-code");
   let quickPairExpanded = $state<boolean | null>(null);
 
-  const healthVaultUnlocked = $derived(!appState.locked && !(hostStatus?.vault_locked ?? false));
-  const healthHostListening = $derived(Boolean(hostStatus?.enabled));
-  const healthBridgePath = $derived(Boolean(hostStatus?.bridge_executable_path?.trim()));
-  const healthHasClient = $derived(clients.length > 0);
-  const allHealthGreen = $derived(
-    healthVaultUnlocked && healthHostListening && healthBridgePath && healthHasClient,
+  const healthVaultUnlocked = $derived(
+    diagnostic ? !diagnostic.vault_locked : (!appState.locked && !(hostStatus?.vault_locked ?? false)),
   );
+  const healthHostListening = $derived(
+    diagnostic ? diagnostic.host_enabled : Boolean(hostStatus?.enabled),
+  );
+  const bridgeSidecarStatus = $derived(
+    diagnostic?.sidecar_status ?? (hostStatus?.bridge_executable_path?.trim() ? "sidecar_ready" : "sidecar_missing"),
+  );
+  const healthBridgePath = $derived(bridgeSidecarStatus === "sidecar_ready");
+  const healthHasClient = $derived((diagnostic?.whitelisted_clients ?? clients.length) > 0);
+  const allHealthGreen = $derived(
+    healthVaultUnlocked &&
+      healthHostListening &&
+      healthBridgePath &&
+      healthHasClient &&
+      (!diagnostic || diagnostic.state === "ready"),
+  );
+  const diagnosticGuidance = $derived.by(() => {
+    if (!diagnostic || diagnostic.state === "ready") return "";
+    if (zh && diagnostic.hint.trim()) return diagnostic.hint;
+    if (diagnostic.state === "sidecar_missing") {
+      return zh
+        ? "未检测到本地桥接组件，可能被安全软件误删，请恢复安装目录组件后重试。"
+        : "Local bridge component missing (possibly quarantined by antivirus). Restore app files to continue.";
+    }
+    if (diagnostic.state === "sidecar_dacl_blocked") {
+      return zh
+        ? "安装目录权限受限，建议将应用安装在 Program Files 或当前用户目录。"
+        : "Install folder permissions block the local bridge. Move app to Program Files or your user folder.";
+    }
+    if (diagnostic.state === "vault_locked") {
+      return zh
+        ? "金库处于锁定状态，请先解锁后再开启宿主。"
+        : "Vault is locked. Unlock Anchor Vault before enabling the host.";
+    }
+    return zh
+      ? "本地宿主尚未开启，点击右上角「开启宿主」即可开始配对。"
+      : "Local host is off. Click Enable above to start pairing.";
+  });
   const isQuickPairOpen = $derived(
     quickPairExpanded !== null ? quickPairExpanded : !allHealthGreen,
   );
@@ -113,6 +149,7 @@
       leases = [];
       clients = [];
       hostStatus = null;
+      diagnostic = null;
     }
   });
 
@@ -120,13 +157,15 @@
     if (appState.locked) return;
     panelError = null;
     try {
-      const [status, wl, pending, activeLeaseList] = await Promise.all([
+      const [status, wl, pending, activeLeaseList, diag] = await Promise.all([
         getMcpStatus(),
         manageMcpWhitelist({ action: "list" }),
         listMcpPendingAuth(),
         listMcpLeases(),
+        diagnoseMcpHost().catch(() => null),
       ]);
       hostStatus = status;
+      diagnostic = diag;
       clients = wl.clients;
       pendingAuths = pending;
       leases = activeLeaseList;
@@ -178,6 +217,7 @@
     panelError = null;
     try {
       hostStatus = await setMcpEnabled({ enabled: nextEnabled });
+      diagnostic = await diagnoseMcpHost().catch(() => diagnostic);
       showToast(
         nextEnabled
           ? (zh ? "外向 MCP 宿主已开启" : "Outward MCP host enabled")
@@ -227,6 +267,7 @@
       newClientName = "";
       newClientProfile = "readonly_audit";
       hostStatus = await getMcpStatus();
+      diagnostic = await diagnoseMcpHost().catch(() => diagnostic);
       showToast(zh ? `已加入 MCP 白名单：${cname}` : `Added MCP client: ${cname}`);
     } catch (err) {
       if (isPrivacyMaskBlockedError(err)) {
@@ -258,6 +299,7 @@
       });
       clients = resp.clients;
       hostStatus = await getMcpStatus();
+      diagnostic = await diagnoseMcpHost().catch(() => diagnostic);
       showToast(zh ? `已移除白名单：${clientId}` : `Removed client: ${clientId}`);
     } catch (err) {
       panelError = extractMcpErrorMessage(err, zh ? "移除白名单失败" : "Failed to remove client");
@@ -278,7 +320,10 @@
   const MCP_LOCAL_ENDPOINT = resolveLocalEndpoint();
 
   function buildMcpClientConfigSnippet(clientId?: string): string {
-    const command = hostStatus?.bridge_executable_path?.trim() || "anchor-mcp-bridge";
+    const command =
+      diagnostic?.bridge_executable_path?.trim() ||
+      hostStatus?.bridge_executable_path?.trim() ||
+      "anchor-mcp-bridge";
     return JSON.stringify(
       {
         mcpServers: {
@@ -429,10 +474,20 @@
         pendingAuths = [];
         leases = [];
         hostStatus = null;
+        diagnostic = null;
       }
       lastClearSeq = snap.clearSeq;
+      const prevEnabled = hostStatus?.enabled ?? null;
+      const prevLocked = hostStatus?.vault_locked ?? null;
       if (snap.status) {
         hostStatus = snap.status;
+        if (snap.status.enabled !== prevEnabled || snap.status.vault_locked !== prevLocked) {
+          void diagnoseMcpHost()
+            .then((diag) => {
+              diagnostic = diag;
+            })
+            .catch(() => {});
+        }
       }
       const resolveChanged = lastResolveSeq !== -1 && snap.resolveSeq !== lastResolveSeq;
       lastResolveSeq = snap.resolveSeq;
@@ -621,9 +676,15 @@
           </div>
           <div class="mhp-qp-check">
             <span class="mhp-qp-light" class:ok={healthBridgePath}></span>
-            <span class="mhp-qp-check-name">{zh ? "本地桥���路径" : "Bridge Path"}</span>
+            <span class="mhp-qp-check-name">{zh ? "本地桥接组件" : "Local Bridge"}</span>
             <span class="mhp-qp-check-val f-mono">
-              {healthBridgePath ? (zh ? "已就绪" : "Ready") : (zh ? "未检测到" : "Missing")}
+              {#if bridgeSidecarStatus === "sidecar_ready"}
+                {zh ? "已就绪" : "Ready"}
+              {:else if bridgeSidecarStatus === "sidecar_dacl_blocked"}
+                {zh ? "目录权限受限" : "Permission blocked"}
+              {:else}
+                {zh ? "组件缺失（查杀毒软件）" : "Missing (check antivirus)"}
+              {/if}
             </span>
           </div>
           <div class="mhp-qp-check">
@@ -635,7 +696,11 @@
           </div>
         </div>
 
-        {#if allHealthGreen}
+        {#if diagnosticGuidance}
+          <div class="mhp-qp-diag" role="status">
+            {diagnosticGuidance}
+          </div>
+        {:else if allHealthGreen}
           <div class="mhp-qp-ready">
             {zh
               ? "连接就绪：在编码工具中让助手查询或执行凭据，顶部将弹出授权条供您一键放行。"
@@ -1302,6 +1367,15 @@
     border-radius: 6px;
     border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
     background: color-mix(in srgb, var(--ok) 10%, transparent);
+    color: var(--t-1);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  .mhp-qp-diag {
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    background: color-mix(in srgb, var(--warn) 10%, transparent);
     color: var(--t-1);
     font-size: 11px;
     line-height: 1.45;

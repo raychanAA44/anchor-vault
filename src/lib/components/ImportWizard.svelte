@@ -29,6 +29,10 @@
   } from "../stores/vaultStore.svelte";
   import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
   import {
+    getImportDay1DiagnosisV6,
+    type ImportDay1DiagnosisResponse,
+  } from "../ipc/v6Bridge";
+  import {
     auditDispositionState,
     getAuditNowMs,
     summarizeVaultDispositions,
@@ -87,10 +91,20 @@
     const audit = computeVaultSecurityAudit("all", appState.lang);
     void auditDispositionState.dispositions;
     const dispSummary = summarizeVaultDispositions(audit.items, getAuditNowMs());
+    const diag = day1Diagnosis;
+    const weakCount = diag?.weak_password_count ?? 0;
+    const reusedCount = diag?.reused_password_count ?? 0;
+    const riskPlatformCount = diag?.high_risk_platform_count ?? 0;
     return {
-      matchedPolicies: remote?.matched_policies ?? matchedIds.size,
-      highRiskCount: remote?.high_risk_count ?? dispSummary.needsActionCount,
-      paidServiceClues: remote?.paid_service_clues ?? paidIds.size,
+      matchedPolicies: diag?.policy_matched_count ?? remote?.matched_policies ?? matchedIds.size,
+      highRiskCount: diag
+        ? weakCount + reusedCount + riskPlatformCount
+        : (remote?.high_risk_count ?? dispSummary.needsActionCount),
+      paidServiceClues: diag?.paid_service_clue_count ?? remote?.paid_service_clues ?? paidIds.size,
+      weakCount,
+      reusedCount,
+      riskPlatformCount,
+      hasBreakdown: Boolean(diag && (weakCount > 0 || reusedCount > 0 || riskPlatformCount > 0)),
     };
   });
 
@@ -198,6 +212,7 @@
   let excluded = $state<number[]>([]);
   let defaultGroupId = $state("");
   let commitRes = $state<ImportCommitResponse | null>(null);
+  let day1Diagnosis = $state<ImportDay1DiagnosisResponse | null>(null);
   let undoResult = $state<ImportRollbackBatchResponse | null>(null);
   let historyRollback = $state<{ batchId: string; res: ImportRollbackBatchResponse } | null>(null);
   let templatePath = $state<string | null>(null);
@@ -317,6 +332,7 @@
       mappings = res.suggested_mappings.map((m) => ({ ...m }));
       preview = null;
       commitRes = null;
+      day1Diagnosis = null;
       undoResult = null;
       try {
         await previewNext();
@@ -395,9 +411,11 @@
         excluded_row_numbers: [...excluded],
       });
       commitRes = res;
+      day1Diagnosis = null;
       undoResult = null;
       failedExportPath = null;
       await listEntities({}).catch(() => {});
+      day1Diagnosis = await getImportDay1DiagnosisV6(res.batch_id).catch(() => null);
       step = 5;
       startUndoCountdown(res.undo_deadline_ms);
       showToast(`${zh ? "导入完成" : "Import done"} · +${res.created_count + res.updated_count} / skip ${res.skipped_count} / fail ${res.failed_count}`);
@@ -416,6 +434,7 @@
     try {
       const res = await rollbackImportBatch({ batch_id: commitRes.batch_id });
       undoResult = res;
+      day1Diagnosis = null;
       clearUndoTimer();
       undoSecs = 0;
       showToast(zh ? "已撤销本次导入" : "Import reverted");
@@ -485,7 +504,10 @@
     if (!open) {
       if (wasWizardOpen) {
         wasWizardOpen = false;
-        untrack(() => clearUndoTimer());
+        untrack(() => {
+          clearUndoTimer();
+          day1Diagnosis = null;
+        });
       }
       return;
     }
@@ -791,6 +813,13 @@
                   <strong class="iw-day1-v f-mono">{day1Summary.paidServiceClues}</strong>
                 </div>
               </div>
+              {#if day1Summary.hasBreakdown}
+                <div class="iw-day1-note f-mono">
+                  {zh
+                    ? `含弱密码 ${day1Summary.weakCount} · 密码复用 ${day1Summary.reusedCount} · 强风控平台 ${day1Summary.riskPlatformCount}`
+                    : `Weak ${day1Summary.weakCount} · Reused ${day1Summary.reusedCount} · High-risk platforms ${day1Summary.riskPlatformCount}`}
+                </div>
+              {/if}
               <div class="iw-day1-note">
                 {zh
                   ? "全部指标基于刚落盘的本地加密实体实时计算；付费线索仅供提示，不会私自写入账本。"

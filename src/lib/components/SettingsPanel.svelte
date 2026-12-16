@@ -19,7 +19,22 @@
   import { onMount, tick, untrack } from "svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import DiagnosticExportPanel from "./settings/DiagnosticExportPanel.svelte";
-  import { appState, openSyncChannelDrawer, requestVaultLock, setTheme, setSoundPreference, showToast } from "../stores/appState.svelte";
+  import {
+    appState,
+    openSyncChannelDrawer,
+    requestVaultLock,
+    setTheme,
+    setSoundPreference,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../stores/appState.svelte";
+  import {
+    disableBiometricV6,
+    enrollBiometricV6,
+    getBiometricStatusV6,
+    verifyReauthV6,
+    type BiometricStatusDto,
+  } from "../ipc/v6Bridge";
   import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
@@ -73,7 +88,10 @@
   import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SyncConfigDto, SyncPeerDto, SyncScanApplyResponse, SyncDeltaExportResponse, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
   import { formatDisplayPath, t } from "../i18n";
   import { claimClipboardLease } from "../stores/clipboardLease.svelte";
-  import RecoveryFlipCard from "./cards/RecoveryFlipCard.svelte";
+  import RecoveryFlipCard, {
+    type RecoveryReauthRequest,
+    type RecoveryReauthResult,
+  } from "./cards/RecoveryFlipCard.svelte";
 
   function close() {
     clearRotationInputs();
@@ -366,8 +384,135 @@
       rollbackConfirm = false;
       avResConfirm = false;
       rotationOpen = false;
+      biometricPassphrase = "";
+      biometricError = null;
+      biometricReauthOpen = false;
+      if (appState.locked) {
+        biometricStatus = null;
+      }
     }
   });
+
+  let biometricStatus = $state<BiometricStatusDto | null>(null);
+  let biometricReauthOpen = $state(false);
+  let biometricPassphrase = $state("");
+  let biometricBusy = $state(false);
+  let biometricError = $state<string | null>(null);
+
+  async function refreshBiometricStatus(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked) return;
+    try {
+      biometricStatus = await getBiometricStatusV6();
+    } catch {
+      /* 保持现状 */
+    }
+  }
+
+  let wasBiometricTab = false;
+  $effect(() => {
+    const active =
+      !appState.locked &&
+      navigationStore.activeDrawer === "settings" &&
+      (activeTab === "security" || activeTab === "backup");
+    if (!active) {
+      wasBiometricTab = false;
+      return;
+    }
+    if (wasBiometricTab) return;
+    wasBiometricTab = true;
+    untrack(() => {
+      void refreshBiometricStatus();
+    });
+  });
+
+  function startBiometricEnroll(): void {
+    const fullMask = appState.mask || appState.maskingMode === "full";
+    if (fullMask) {
+      showPrivacyMaskBlockedToast("启用生物识别", "Enable Windows Hello");
+      return;
+    }
+    biometricError = null;
+    biometricPassphrase = "";
+    biometricReauthOpen = true;
+  }
+
+  async function confirmBiometricEnroll(): Promise<void> {
+    if (biometricBusy || appState.locked) return;
+    const fullMask = appState.mask || appState.maskingMode === "full";
+    if (fullMask) {
+      showPrivacyMaskBlockedToast("启用生物识别", "Enable Windows Hello");
+      return;
+    }
+    const pwd = biometricPassphrase;
+    if (!pwd.trim()) {
+      biometricError = appState.lang === "zh" ? "请输入主口令以核验身份" : "Enter master passphrase to verify";
+      return;
+    }
+    biometricBusy = true;
+    biometricError = null;
+    try {
+      const reauth = await verifyReauthV6({
+        method: "passphrase",
+        passphrase: pwd,
+        reason: appState.lang === "zh"
+          ? "验证主口令以启用 Windows Hello 快速解锁"
+          : "Verify master passphrase to enable Windows Hello",
+      });
+      if (!reauth.ok) {
+        biometricError = appState.lang === "zh" ? "主口令核验未通过，请重试" : "Passphrase verification failed";
+        return;
+      }
+      biometricStatus = await enrollBiometricV6();
+      biometricPassphrase = "";
+      biometricReauthOpen = false;
+      showToast(appState.lang === "zh" ? "已启用 Windows Hello 快速解锁" : "Windows Hello quick unlock enabled");
+    } catch {
+      biometricError = appState.lang === "zh" ? "启用未成功，请核对主口令或本机认证状态" : "Could not enable Windows Hello; check passphrase or device prompt";
+    } finally {
+      biometricPassphrase = "";
+      biometricBusy = false;
+    }
+  }
+
+  async function handleDisableBiometric(): Promise<void> {
+    if (biometricBusy || appState.locked) return;
+    biometricBusy = true;
+    biometricError = null;
+    try {
+      biometricStatus = await disableBiometricV6();
+      biometricReauthOpen = false;
+      biometricPassphrase = "";
+      showToast(appState.lang === "zh" ? "已关闭 Windows Hello" : "Windows Hello disabled");
+    } catch {
+      biometricError = appState.lang === "zh" ? "关闭失败，请稍后重试" : "Failed to disable Windows Hello";
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
+  async function handleRecoveryReauth(req: RecoveryReauthRequest): Promise<RecoveryReauthResult> {
+    try {
+      const res = await verifyReauthV6({
+        method: req.method,
+        passphrase: req.passphrase,
+        reason: appState.lang === "zh"
+          ? "核验身份以解封 24 词急救短语"
+          : "Verify identity to unseal 24-word recovery phrase",
+      });
+      if (res.ok) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: appState.lang === "zh" ? "身份核验未通过，请重试" : "Verification failed; please try again",
+      };
+    } catch {
+      return {
+        ok: false,
+        error: appState.lang === "zh" ? "身份核验未通过或已取消，请重试" : "Verification failed or cancelled; please try again",
+      };
+    }
+  }
 
   // 外部跳转精确直达：先切 Tab 再 scroll，确保目标 DOM 已挂载。
   let pulseProxyId = $state<string | null>(null);
@@ -1607,10 +1752,72 @@
           <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "密钥派生强度" : "Key derivation"}: {vaultStore.envelopeInfo?.argon2_params ? `${Math.round(vaultStore.envelopeInfo.argon2_params.memory_kib / 1024)} MiB · ${vaultStore.envelopeInfo.argon2_params.iterations}x` : "—"}</div>
         </details>
         <div class="st-status-row">
-          <span class="dot-warn"></span>
+          <span class={biometricStatus?.status === "available_enrolled" ? "dot-ok" : "dot-warn"}></span>
           <span>{appState.lang === "zh" ? "Windows Hello / 生物识别" : "Windows Hello"}</span>
-          <b class="f-mono">{t("disabled_no_dpapi")}</b>
+          {#if biometricStatus?.status === "available_enrolled"}
+            <b class="f-mono">{appState.lang === "zh" ? "已启用" : "Enabled"}</b>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={biometricBusy}
+              onclick={() => void handleDisableBiometric()}
+            >
+              {appState.lang === "zh" ? "关闭验证" : "Disable"}
+            </button>
+          {:else if biometricStatus?.status === "available_not_enrolled"}
+            <b class="f-mono">{appState.lang === "zh" ? "未启用" : "Not enabled"}</b>
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={biometricBusy}
+              onclick={startBiometricEnroll}
+            >
+              {appState.lang === "zh" ? "启用验证" : "Enable"}
+            </button>
+          {:else}
+            <span class="st-hint">
+              {appState.lang === "zh"
+                ? "当前设备暂不支持硬件生物识别（需 Windows Hello 与受信任平台模块）"
+                : "Hardware biometric unlock is unavailable on this device"}
+            </span>
+          {/if}
         </div>
+        {#if biometricReauthOpen && biometricStatus?.status === "available_not_enrolled"}
+          <div class="st-block">
+            <label class="st-field">
+              <span>{appState.lang === "zh" ? "核验当前主口令后绑定 Windows Hello" : "Verify master passphrase to enable"}</span>
+              <input
+                class="st-input f-mono"
+                type="password"
+                bind:value={biometricPassphrase}
+                autocomplete="current-password"
+                placeholder={appState.lang === "zh" ? "输入当前主口令" : "Current master passphrase"}
+                onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void confirmBiometricEnroll(); } }}
+              />
+            </label>
+            {#if biometricError}
+              <div class="st-err f-mono" role="alert">{biometricError}</div>
+            {/if}
+            <div class="st-actions">
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                disabled={biometricBusy}
+                onclick={() => void confirmBiometricEnroll()}
+              >
+                {biometricBusy ? (appState.lang === "zh" ? "核验中" : "Verifying") : (appState.lang === "zh" ? "确认启用" : "Confirm")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                disabled={biometricBusy}
+                onclick={() => { biometricReauthOpen = false; biometricPassphrase = ""; biometricError = null; }}
+              >
+                {appState.lang === "zh" ? "取消" : "Cancel"}
+              </button>
+            </div>
+          </div>
+        {/if}
         <button class="st-lab-row" onclick={() => { rotationOpen = !rotationOpen; rotationError = null; }} aria-expanded={rotationOpen}>
           <span>{appState.lang === "zh" ? "两阶段防变砖主口令轮换" : "Two-phase master key rotation"}</span>
           <span class="lab-go f-mono">{rotationOpen ? "—" : "+"}</span>
@@ -1629,6 +1836,8 @@
                 fingerprint={vaultStore.rotationChallenge.challenge_id}
                 verified={false}
                 words={vaultStore.rotationChallenge.recovery_phrase_words}
+                biometricAvailable={biometricStatus?.status === "available_enrolled"}
+                onVerifyReauth={handleRecoveryReauth}
                 onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
               />
               {#each vaultStore.rotationChallenge.word_positions as pos, qi (pos)}
@@ -1956,6 +2165,8 @@
           fingerprint={recoveryFingerprint}
           verified={recoveryVerified}
           words={vaultStore.rotationChallenge?.recovery_phrase_words ?? (!hasTauriRuntime() ? ["anchor","harbor","quartz","cedar","lantern","velvet","compass","summit","marble","timber","meadow","cobalt","silver","horizon","prism","canyon","amber","voyage","cipher","beacon","glacier","aurora","shield","zenith"] : [])}
+          biometricAvailable={biometricStatus?.status === "available_enrolled"}
+          onVerifyReauth={handleRecoveryReauth}
           onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
         />
       </section>

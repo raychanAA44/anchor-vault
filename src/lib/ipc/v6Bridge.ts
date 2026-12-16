@@ -12,6 +12,7 @@ import { mapLegacyCategoryToDomain } from "../registry/categoryTaxonomy";
 import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
 import type {
   AccountLifecycleStatus,
+  BiometricStatus,
   CurrencyCode,
   EssentialCredential,
   EssentialCredentialKind,
@@ -147,8 +148,132 @@ export interface V6ClearClipboardResponse {
 }
 
 export interface V6BiometricResponse {
-  biometric_status: string;
+  biometric_status: BiometricStatus;
   unlocked: boolean;
+}
+
+export interface BiometricStatusDto {
+  status: BiometricStatus;
+  enrolled: boolean;
+  generation: number;
+  provider: string;
+  detail?: string;
+}
+
+export interface VerifyReauthRequest {
+  method: "passphrase" | "biometric";
+  passphrase?: string;
+  reason?: string;
+}
+
+export interface VerifyReauthResponse {
+  ok: boolean;
+  method: string;
+  verified_at_ms: number;
+  error_code?: string;
+}
+
+export type SidecarHealthStatus =
+  | "sidecar_ready"
+  | "sidecar_missing"
+  | "sidecar_dacl_blocked";
+
+export interface SidecarHealthEntryDto {
+  name: string;
+  status: SidecarHealthStatus | string;
+  path?: string;
+  message?: string;
+}
+
+export interface SidecarIntegrityDto {
+  all_ready: boolean;
+  install_dir: string;
+  mail_bridge: SidecarHealthEntryDto;
+  mcp_bridge: SidecarHealthEntryDto;
+}
+
+export interface ImportDay1PaidClueDto {
+  domain: string;
+  matched_entity_count: number;
+  entity_ids: string[];
+}
+
+export interface ImportDay1PolicyHitDto {
+  platform_id: string;
+  display_name: string;
+  matched_entity_count: number;
+  high_risk: boolean;
+  risk_reasons: string[];
+}
+
+export interface ImportDay1DiagnosisResponse {
+  batch_id?: string;
+  total_imported: number;
+  policy_matched_count: number;
+  high_risk_platform_count: number;
+  weak_password_count: number;
+  reused_password_count: number;
+  reused_password_groups: number;
+  paid_service_clue_count: number;
+  paid_service_domains: ImportDay1PaidClueDto[];
+  policy_hits: ImportDay1PolicyHitDto[];
+  elapsed_ms: number;
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function getBiometricStatusV6(): Promise<BiometricStatusDto> {
+  if (!isTauriRuntime()) {
+    return {
+      status: "hardware_unavailable",
+      enrolled: false,
+      generation: 0,
+      provider: "preview",
+    };
+  }
+  return await invokeV6Command<BiometricStatusDto>("vault_biometric_status");
+}
+
+export async function enrollBiometricV6(): Promise<BiometricStatusDto> {
+  return await invokeV6Command<BiometricStatusDto>("vault_enroll_biometric");
+}
+
+export async function disableBiometricV6(): Promise<BiometricStatusDto> {
+  return await invokeV6Command<BiometricStatusDto>("vault_disable_biometric");
+}
+
+export async function verifyReauthV6(
+  request: VerifyReauthRequest,
+): Promise<VerifyReauthResponse> {
+  return await invokeV6Command<VerifyReauthResponse>("vault_verify_reauth", {
+    request,
+  });
+}
+
+export async function getSidecarHealthV6(): Promise<SidecarIntegrityDto> {
+  if (!isTauriRuntime()) {
+    return {
+      all_ready: true,
+      install_dir: "",
+      mail_bridge: { name: "anchor-mail-bridge", status: "sidecar_ready" },
+      mcp_bridge: { name: "anchor-mcp-bridge", status: "sidecar_ready" },
+    };
+  }
+  return await invokeV6Command<SidecarIntegrityDto>("vault_sidecar_health");
+}
+
+export async function getImportDay1DiagnosisV6(
+  batchId?: string | null,
+): Promise<ImportDay1DiagnosisResponse | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return await invokeV6Command<ImportDay1DiagnosisResponse>(
+    "vault_import_day1_diagnosis",
+    { request: batchId ? { batch_id: batchId } : null },
+  );
 }
 
 export interface V6LifecyclePrefsRequest {

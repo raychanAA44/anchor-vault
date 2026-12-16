@@ -168,11 +168,56 @@ function previewDefaultStatus(enabled = false): McpHostStatusDto {
 let previewStatusState = previewDefaultStatus(false);
 let previewClientsState: McpClientWhitelistItemDto[] = [];
 
+export type McpDiagnosticState =
+  | "ready"
+  | "vault_locked"
+  | "host_disabled"
+  | "sidecar_missing"
+  | "sidecar_dacl_blocked";
+
+export interface McpDiagnosticDto {
+  state: McpDiagnosticState;
+  bridge_executable_path: string;
+  sidecar_status: string;
+  endpoint: string;
+  vault_locked: boolean;
+  host_enabled: boolean;
+  whitelisted_clients: number;
+  hint: string;
+}
+
 export async function getMcpStatus(): Promise<McpHostStatusDto> {
   if (!hasTauriRuntime()) {
     return { ...previewStatusState, recent_audit: [...previewStatusState.recent_audit] };
   }
   return await invoke<McpHostStatusDto>("vault_mcp_status");
+}
+
+export async function diagnoseMcpHost(): Promise<McpDiagnosticDto> {
+  if (!hasTauriRuntime()) {
+    const enabled = previewStatusState.enabled;
+    const locked = previewStatusState.vault_locked;
+    const state: McpDiagnosticState = locked
+      ? "vault_locked"
+      : !enabled
+        ? "host_disabled"
+        : "ready";
+    return {
+      state,
+      bridge_executable_path: previewStatusState.bridge_executable_path ?? "anchor-mcp-bridge",
+      sidecar_status: "sidecar_ready",
+      endpoint: "\\\\.\\pipe\\anchor-vault-mcp",
+      vault_locked: locked,
+      host_enabled: enabled,
+      whitelisted_clients: previewClientsState.length,
+      hint: state === "ready"
+        ? "本地 MCP 命名管道与桥接侧车已全部就绪。"
+        : state === "vault_locked"
+          ? "金库当前处于锁定状态，请先解锁后再开启宿主。"
+          : "MCP 本地宿主尚未开启，开启开关后即可配对。",
+    };
+  }
+  return await invoke<McpDiagnosticDto>("vault_mcp_diagnose");
 }
 
 export async function setMcpEnabled(

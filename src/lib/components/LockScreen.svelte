@@ -11,6 +11,7 @@
     subscribeWindowFocus,
   } from "../windowMode";
   import { isMac } from "../platform";
+  import { getBiometricStatusV6, type BiometricStatusDto } from "../ipc/v6Bridge";
   import VaultIcon from "./VaultIcon.svelte";
   import {
     bootstrap,
@@ -46,6 +47,11 @@
   let showRealInput = $state(false);
   let muted = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let biometricBtnEl = $state<HTMLButtonElement | null>(null);
+  let biometricState = $state<BiometricStatusDto | null>(null);
+  const showBiometricBtn = $derived(
+    !hasTauriRuntime() || biometricState?.status === "available_enrolled",
+  );
   let unlocking = $state(false);
   let errorMsg = $state<string | null>(null);
   let errorShake = $state(false);
@@ -497,20 +503,16 @@
           await completeUnlockSequence();
           return;
         }
-      } catch (raw) {
-        const detail =
-          raw && typeof raw === "object" && "detail" in raw && typeof (raw as { detail?: unknown }).detail === "string"
-            ? (raw as { detail: string }).detail
-            : "";
+      } catch {
         biometricHint = zh
-          ? `${isMac ? "Touch ID" : "Windows Hello"} 诚实降级（${detail || "LOCAL ONLY — no DPAPI/CNG"}），请键入主口令`
-          : `${isMac ? "Touch ID" : "Windows Hello"} unavailable (${detail || "LOCAL ONLY — no DPAPI/CNG"}) · enter passphrase`;
+          ? `${isMac ? "Touch ID" : "Windows Hello"} 已取消或未通过，请输入主口令解锁`
+          : `${isMac ? "Touch ID" : "Windows Hello"} cancelled or failed; enter master passphrase`;
         tick().then(() => focusHudInput());
         return;
       }
       biometricHint = zh
-        ? `${isMac ? "Touch ID" : "Windows Hello"} 不可用或已取消，请键入主口令`
-        : `${isMac ? "Touch ID" : "Windows Hello"} unavailable · enter passphrase`;
+        ? `${isMac ? "Touch ID" : "Windows Hello"} 已取消或未通过，请输入主口令解锁`
+        : `${isMac ? "Touch ID" : "Windows Hello"} cancelled or failed; enter master passphrase`;
       tick().then(() => focusHudInput());
     } finally {
       biometricBusy = false;
@@ -521,6 +523,22 @@
     if (appState.locked && mode === "hud" && stage === "hud" && !hudExiting) {
       inputEl?.focus();
     }
+  }
+
+  function focusDefaultHudTarget(): void {
+    if (
+      appState.locked &&
+      mode === "hud" &&
+      stage === "hud" &&
+      !hudExiting &&
+      hasTauriRuntime() &&
+      biometricState?.status === "available_enrolled" &&
+      biometricBtnEl
+    ) {
+      biometricBtnEl.focus();
+      return;
+    }
+    focusHudInput();
   }
 
   $effect(() => {
@@ -541,10 +559,26 @@
       railPhys = createPhysics();
       stage = "splash";
       dialSnapped = false;
+      biometricState = null;
+
+      if (hasTauriRuntime()) {
+        void getBiometricStatusV6()
+          .then((s) => {
+            if (appState.locked) {
+              biometricState = s;
+              if (stage === "hud" && s.status === "available_enrolled") {
+                void tick().then(() => focusDefaultHudTarget());
+              }
+            }
+          })
+          .catch(() => {
+            biometricState = null;
+          });
+      }
 
       unsubFocus?.();
       unsubFocus = subscribeWindowFocus(() => {
-        focusHudInput();
+        focusDefaultHudTarget();
       });
 
       if (reducedMotion) {
@@ -552,7 +586,7 @@
         stage = "hud";
         tick().then(() => {
           applyRailTransforms();
-          focusHudInput();
+          focusDefaultHudTarget();
         });
       } else {
         scheduleIn(lifecycleTimers, () => {
@@ -563,7 +597,7 @@
           tick().then(() => {
             applyRailTransforms();
             startLoop();
-            focusHudInput();
+            focusDefaultHudTarget();
           });
         }, 860);
       }
@@ -960,9 +994,10 @@
           </div>
 
           <!-- R6.6 紧凑生物识别秒开入口 -->
-          {#if stage === "hud"}
+          {#if stage === "hud" && showBiometricBtn}
             <div class="hud-bio-wrap" role="presentation" onclick={(e) => e.stopPropagation()}>
               <button
+                bind:this={biometricBtnEl}
                 type="button"
                 class="hud-bio-btn"
                 data-lock-biometric="true"

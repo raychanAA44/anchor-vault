@@ -4,13 +4,18 @@
      Step 3：双轨起步 —— 拖拽导入 CSV/1Password/Bitwarden + 12 个热门 BrandLogo 平台瓷砖点选
 -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     appState,
     setMaskingMode,
     setTheme,
     showToast,
   } from "../stores/appState.svelte";
+  import {
+    enrollBiometricV6,
+    getBiometricStatusV6,
+    type BiometricStatusDto,
+  } from "../ipc/v6Bridge";
   import { openImportWizard } from "../stores/navigationStore.svelte";
   import {
     bootstrap,
@@ -51,11 +56,31 @@
   let confirm = $state("");
   let revealMaster = $state(false);
   let chosenMaskMode = $state<MaskingMode>(appState.maskingMode);
-  let biometricReady = $state(true);
+  let biometricStatusDto = $state<BiometricStatusDto | null>(null);
+  let biometricReady = $state(!hasTauriRuntime());
+  const biometricHardwareAvailable = $derived(
+    !hasTauriRuntime() ||
+      biometricStatusDto?.status === "available_not_enrolled" ||
+      biometricStatusDto?.status === "available_enrolled",
+  );
   let forging = $state(false);
   let forgeError = $state<string | null>(null);
   let strengthReport = $state<CheckPassphraseStrengthResponse | null>(null);
   let strengthSeq = 0;
+
+  onMount(() => {
+    if (!hasTauriRuntime()) return;
+    void getBiometricStatusV6()
+      .then((res) => {
+        biometricStatusDto = res;
+        if (res.status === "available_enrolled") {
+          biometricReady = true;
+        }
+      })
+      .catch(() => {
+        biometricStatusDto = null;
+      });
+  });
 
   $effect(() => {
     const pwd = master;
@@ -243,6 +268,23 @@
         await probeEnvelope().catch(() => null);
         await refreshSecurityStatus().catch(() => null);
         await bootstrap().catch(() => null);
+        if (
+          hasTauriRuntime() &&
+          biometricHardwareAvailable &&
+          biometricReady &&
+          biometricStatusDto?.status !== "available_enrolled"
+        ) {
+          try {
+            biometricStatusDto = await enrollBiometricV6();
+            showToast(zh ? "已绑定 Windows Hello 快速解锁" : "Windows Hello quick unlock enabled");
+          } catch {
+            showToast(
+              zh
+                ? "金库已创建，可稍后在设置中启用 Windows Hello"
+                : "Vault created; you can enable Windows Hello later in Settings",
+            );
+          }
+        }
         const words = forged?.recovery_phrase_words ?? [];
         if (words.length >= 24) {
           recoveryWords = [...words];
@@ -523,13 +565,15 @@
               </button>
             </div>
 
-            {#if !hasTauriRuntime()}
-              <!-- BATCH-V1-GATE-UX-B: 桌面端待接入真实设备生物识别探测 IPC，预览态保留演练开关 -->
+            {#if biometricHardwareAvailable}
               <label class="cs-toggle-row" title={zh ? "支持 Touch ID / Windows Hello 快速解锁" : "Supports Touch ID / Windows Hello quick unlock"}>
                 <input type="checkbox" bind:checked={biometricReady} />
                 <VaultIcon name="shield" size={15} />
                 <span>{zh ? "启用本机生物识别快速解锁" : "Enable local biometric quick unlock"}</span>
               </label>
+            {/if}
+
+            {#if !hasTauriRuntime()}
               <label class="cs-drill-row">
                 <input type="checkbox" bind:checked={recoveryDrillEnabled} data-cs-recovery-drill="true" />
                 <span>{zh ? "演练 24 词恢复短语封缄" : "Practice 24-word recovery seal"}</span>

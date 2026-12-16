@@ -2449,7 +2449,11 @@ export interface CommitPasteSlotResponse {
 
 export type EnvelopeFormatVersion = 1 | 2;
 
-export type BiometricStatus = "disabled_no_dpapi";
+export type BiometricStatus =
+  | "available_enrolled"
+  | "available_not_enrolled"
+  | "hardware_unavailable"
+  | "disabled_no_dpapi";
 
 export interface VaultEnvelopeInfo {
   format_version: EnvelopeFormatVersion;
