@@ -567,12 +567,11 @@ pub fn run() {
 /// 优先通过本地 Named Pipe 实时转发到运行中的桌面主进程；若桌面未运行则返回 `desktop_offline` 引导。
 pub fn run_native_messaging_host(_vault_dir: Option<std::path::PathBuf>) -> i32 {
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
+    let mut stdout = std::io::stdout();
     let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
     match crate::core::native_bridge::forward_stdio_to_live_desktop_or_offline(
         &mut reader,
-        &mut writer,
+        &mut stdout,
         None,
     ) {
         Ok(_) => 0,

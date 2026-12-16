@@ -341,7 +341,8 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
 
 fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
     let op = req_val.get("op").and_then(|v| v.as_str()).unwrap_or("");
-    match op {
+    let req_id = req_val.get("req_id").cloned();
+    let mut resp = match op {
         "status_probe" => NativeResponse {
             ok: true,
             version: NATIVE_PROTOCOL_VERSION,
@@ -353,6 +354,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
             items: None,
             fill: None,
             autofill: None,
+            req_id: None,
             error: None,
         },
         "ping" => NativeResponse {
@@ -366,6 +368,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
             items: None,
             fill: None,
             autofill: None,
+            req_id: None,
             error: None,
         },
         "wake_desktop" => {
@@ -382,6 +385,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
                     items: None,
                     fill: None,
                     autofill: None,
+                    req_id: None,
                     error: None,
                 }
             } else {
@@ -395,7 +399,9 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
             if other.is_empty() { None } else { Some(other) },
             IpcError::crypto_locked("Anchor Vault 桌面端未运行或金库已锁定"),
         ),
-    }
+    };
+    resp.req_id = req_id;
+    resp
 }
 
 fn spawn_desktop_app() -> std::io::Result<()> {
@@ -416,8 +422,9 @@ fn spawn_desktop_app() -> std::io::Result<()> {
 }
 
 /// `--native-messaging-host` 模式入口：优先把浏览器 stdin 帧实时转发至活体桌面进程 Named Pipe；
+/// 支持单一持久 `connectNative` 通道下的并发长轮询与快速指令互不阻塞；
 /// 若桌面进程未运行，则按 `desktop_offline` 契约降级响应。
-pub fn forward_stdio_to_live_desktop_or_offline<R: Read, W: Write>(
+pub fn forward_stdio_to_live_desktop_or_offline<R: Read, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     endpoint_override: Option<&str>,
@@ -425,71 +432,88 @@ pub fn forward_stdio_to_live_desktop_or_offline<R: Read, W: Write>(
     let endpoint = endpoint_override
         .map(ToString::to_string)
         .unwrap_or_else(default_native_bridge_endpoint);
+    let writer_mu = std::sync::Mutex::new(writer);
     let mut processed = 0usize;
 
-    loop {
-        let mut first = [0u8; 1];
-        match reader.read(&mut first) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(IpcError::storage(format!(
-                    "读取 Native Messaging 帧头失败: {err}"
-                )))
+    let scope_res: Result<(), IpcError> = std::thread::scope(|scope| {
+        loop {
+            let mut first = [0u8; 1];
+            match reader.read(&mut first) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(IpcError::storage(format!(
+                        "读取 Native Messaging 帧头失败: {err}"
+                    )))
+                }
             }
-        }
-        let mut header = [0u8; 4];
-        header[0] = first[0];
-        if let Err(err) = reader.read_exact(&mut header[1..]) {
-            let resp = NativeResponse::err(
-                None,
-                IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")),
-            );
-            let _ = write_native_frame(writer, &resp);
-            return Err(IpcError::invalid_argument(format!(
-                "Native Messaging 帧头截断: {err}"
-            )));
-        }
-
-        let declared = u32::from_le_bytes(header) as usize;
-        if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
-            let err = IpcError::validation_failed(format!(
-                "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
-            ));
-            let resp = NativeResponse::err(None, err.clone());
-            let _ = write_native_frame(writer, &resp);
-            return Err(err);
-        }
-
-        let mut buf = vec![0u8; 4 + declared];
-        buf[..4].copy_from_slice(&header);
-        if let Err(err) = reader.read_exact(&mut buf[4..]) {
-            let ipc_err = IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}"));
-            let resp = NativeResponse::err(None, ipc_err.clone());
-            let _ = write_native_frame(writer, &resp);
-            return Err(ipc_err);
-        }
-
-        let resp_frame = match forward_single_frame(&endpoint, &buf) {
-            Ok(frame) => frame,
-            Err(_) => {
-                let mut cursor = std::io::Cursor::new(&buf);
-                let req_val = read_native_frame(&mut cursor).unwrap_or(serde_json::Value::Null);
-                let fallback = offline_fallback_response(&req_val);
-                encode_native_frame(&fallback)?
+            let mut header = [0u8; 4];
+            header[0] = first[0];
+            if let Err(err) = reader.read_exact(&mut header[1..]) {
+                let resp = NativeResponse::err(
+                    None,
+                    IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")),
+                );
+                if let Ok(mut w) = writer_mu.lock() {
+                    let _ = write_native_frame(&mut **w, &resp);
+                }
+                return Err(IpcError::invalid_argument(format!(
+                    "Native Messaging 帧头截断: {err}"
+                )));
             }
-        };
 
-        writer
-            .write_all(&resp_frame)
-            .map_err(|e| IpcError::storage(format!("写入 Native Messaging 响应失败: {e}")))?;
-        writer
-            .flush()
-            .map_err(|e| IpcError::storage(format!("刷新 Native Messaging 输出流失败: {e}")))?;
-        processed = processed.saturating_add(1);
-    }
+            let declared = u32::from_le_bytes(header) as usize;
+            if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
+                let err = IpcError::validation_failed(format!(
+                    "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
+                ));
+                let resp = NativeResponse::err(None, err.clone());
+                if let Ok(mut w) = writer_mu.lock() {
+                    let _ = write_native_frame(&mut **w, &resp);
+                }
+                return Err(err);
+            }
 
+            let mut buf = vec![0u8; 4 + declared];
+            buf[..4].copy_from_slice(&header);
+            if let Err(err) = reader.read_exact(&mut buf[4..]) {
+                let ipc_err =
+                    IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}"));
+                let resp = NativeResponse::err(None, ipc_err.clone());
+                if let Ok(mut w) = writer_mu.lock() {
+                    let _ = write_native_frame(&mut **w, &resp);
+                }
+                return Err(ipc_err);
+            }
+
+            processed = processed.saturating_add(1);
+            let ep_ref = &endpoint;
+            let writer_ref = &writer_mu;
+            scope.spawn(move || {
+                let resp_frame = match forward_single_frame(ep_ref, &buf) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        let mut cursor = std::io::Cursor::new(&buf);
+                        let req_val =
+                            read_native_frame(&mut cursor).unwrap_or(serde_json::Value::Null);
+                        let fallback = offline_fallback_response(&req_val);
+                        match encode_native_frame(&fallback) {
+                            Ok(f) => f,
+                            Err(_) => return,
+                        }
+                    }
+                };
+                if let Ok(mut w) = writer_ref.lock() {
+                    let _ = w.write_all(&resp_frame);
+                    let _ = w.flush();
+                }
+            });
+        }
+        Ok(())
+    });
+
+    scope_res?;
     Ok(processed)
 }
 

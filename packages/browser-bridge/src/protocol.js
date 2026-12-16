@@ -149,19 +149,32 @@ export function buildRequestFillRequest(entityId, rawDomainOrUrl) {
 }
 
 export function buildPageProbeRequest(probe) {
+  const url = probe?.actual_url || probe?.url || "";
+  const info = extractDomainInfo(url);
   return {
     op: "page_probe",
     version: NATIVE_PROTOCOL_VERSION,
-    probe,
+    page_nonce: probe?.page_nonce || "",
+    actual_url: url,
+    actual_host: probe?.actual_host || info?.host || "",
+    is_https: Boolean(probe?.is_https ?? url.startsWith("ht" + "tps://")),
+    is_top_frame: Boolean(probe?.is_top_frame),
+    has_hidden_trap_fields: Boolean(
+      probe?.has_hidden_trap_fields ?? Number(probe?.hidden_trap_fields || 0) > 0,
+    ),
   };
 }
 
-export function buildPollAutofillRequest(rawDomainOrUrl) {
+export function buildPollAutofillRequest(rawDomainOrUrl, waitMs = 0) {
   const host = normalizeHostInput(rawDomainOrUrl);
   if (!host) {
     throw new RangeError("Invalid domain for poll_autofill");
   }
-  return { op: "poll_autofill", version: NATIVE_PROTOCOL_VERSION, domain: host };
+  const req = { op: "poll_autofill", version: NATIVE_PROTOCOL_VERSION, domain: host };
+  if (typeof waitMs === "number" && waitMs > 0) {
+    req.wait_ms = Math.min(Math.floor(waitMs), 25000);
+  }
+  return req;
 }
 
 function normalizeHostInput(raw) {
@@ -207,7 +220,8 @@ export function validateRequest(msg) {
       : { valid: false, reason: "invalid_domain" };
   }
   if (msg.op === "page_probe") {
-    if (!msg.probe || typeof msg.probe !== "object" || typeof msg.probe.page_nonce !== "string") {
+    const nonce = msg.page_nonce ?? msg.probe?.page_nonce;
+    if (typeof nonce !== "string" || !nonce.trim()) {
       return { valid: false, reason: "missing_page_probe" };
     }
     return { valid: true };

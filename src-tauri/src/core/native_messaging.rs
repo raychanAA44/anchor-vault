@@ -117,6 +117,8 @@ pub struct NativeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autofill: Option<crate::core::agentic_autofill::PendingBrowserFill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<IpcError>,
 }
 
@@ -133,6 +135,7 @@ impl NativeResponse {
             items: None,
             fill: None,
             autofill: None,
+            req_id: None,
             error: Some(error),
         }
     }
@@ -311,11 +314,14 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
     let Some(obj) = req.as_object() else {
         return NativeResponse::err(None, IpcError::invalid_argument("请求必须为 JSON 对象"));
     };
+    let req_id = obj.get("req_id").cloned();
     let Some(op) = obj.get("op").and_then(|v| v.as_str()) else {
-        return NativeResponse::err(None, IpcError::invalid_argument("缺少必填字段 op"));
+        let mut resp = NativeResponse::err(None, IpcError::invalid_argument("缺少必填字段 op"));
+        resp.req_id = req_id;
+        return resp;
     };
 
-    match op {
+    let mut resp = match op {
         "ping" => NativeResponse {
             ok: true,
             version: NATIVE_PROTOCOL_VERSION,
@@ -333,6 +339,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
             items: None,
             fill: None,
             autofill: None,
+            req_id: None,
             error: None,
         },
         "status_probe" => {
@@ -354,6 +361,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 items: None,
                 fill: None,
                 autofill: None,
+                req_id: None,
                 error: None,
             }
         }
@@ -371,6 +379,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     items: None,
                     fill: None,
                     autofill: None,
+                    req_id: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("wake_desktop"), err),
@@ -378,7 +387,9 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
         }
         "page_probe" => {
             let Some(nonce) = obj.get("page_nonce").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-                return NativeResponse::err(Some("page_probe"), IpcError::invalid_argument("page_probe 缺少 page_nonce"));
+                let mut r = NativeResponse::err(Some("page_probe"), IpcError::invalid_argument("page_probe 缺少 page_nonce"));
+                r.req_id = req_id;
+                return r;
             };
             let actual_url = obj.get("actual_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let actual_host = obj.get("actual_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -416,12 +427,14 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 items: None,
                 fill: None,
                 autofill: pending_fill,
+                req_id: None,
                 error: None,
             }
         }
         "poll_autofill" => {
+            let wait_ms = obj.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0).min(25_000);
             let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
-                crate::core::agentic_autofill::take_approved_fill_for_browser()
+                crate::core::agentic_autofill::wait_approved_fill_for_browser(wait_ms)
             } else {
                 None
             };
@@ -436,27 +449,34 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 items: None,
                 fill: None,
                 autofill: pending_fill,
+                req_id: None,
                 error: None,
             }
         }
         "query_domain" => {
             if !provider.is_unlocked() {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("query_domain"),
                     IpcError::crypto_locked("金库已锁定，拒绝域名匹配查询"),
                 );
+                r.req_id = req_id;
+                return r;
             }
             let Some(raw_domain) = obj.get("domain").and_then(|v| v.as_str()) else {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("query_domain"),
                     IpcError::invalid_argument("query_domain 缺少 domain 字段"),
                 );
+                r.req_id = req_id;
+                return r;
             };
             let Some(domain) = normalize_domain(raw_domain) else {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("query_domain"),
                     IpcError::validation_failed("domain 格式非法或不受支持"),
                 );
+                r.req_id = req_id;
+                return r;
             };
             match provider.query_domain(&domain) {
                 Ok(items) => NativeResponse {
@@ -470,6 +490,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     status: None,
                     message: None,
                     autofill: None,
+                    req_id: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("query_domain"), err),
@@ -477,13 +498,15 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
         }
         "request_fill" => {
             if !provider.is_unlocked() {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("request_fill"),
                     IpcError::crypto_locked("金库已锁定，拒绝凭证填充请求"),
                 );
+                r.req_id = req_id;
+                return r;
             }
             if provider.masking_mode() == NativeMaskingMode::Full {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("request_fill"),
                     IpcError {
                         code: IpcErrorCode::ValidationFailed,
@@ -494,6 +517,8 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                         ),
                     },
                 );
+                r.req_id = req_id;
+                return r;
             }
             let Some(entity_id) = obj
                 .get("entity_id")
@@ -501,22 +526,28 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("request_fill"),
                     IpcError::invalid_argument("request_fill 缺少有效的 entity_id"),
                 );
+                r.req_id = req_id;
+                return r;
             };
             let Some(raw_domain) = obj.get("domain").and_then(|v| v.as_str()) else {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("request_fill"),
                     IpcError::invalid_argument("request_fill 缺少 domain 字段"),
                 );
+                r.req_id = req_id;
+                return r;
             };
             let Some(domain) = normalize_domain(raw_domain) else {
-                return NativeResponse::err(
+                let mut r = NativeResponse::err(
                     Some("request_fill"),
                     IpcError::validation_failed("domain 格式非法或不受支持"),
                 );
+                r.req_id = req_id;
+                return r;
             };
             match provider.request_fill(entity_id, &domain) {
                 Ok(fill) => NativeResponse {
@@ -530,6 +561,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     status: None,
                     message: None,
                     autofill: None,
+                    req_id: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("request_fill"), err),
@@ -544,7 +576,9 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 detail: Some("NATIVE_OP_FORBIDDEN".to_string()),
             },
         ),
-    }
+    };
+    resp.req_id = req_id;
+    resp
 }
 
 /// 端到端处理一条完整 `u32 LE` Native Messaging 请求帧，返回 `u32 LE` 响应帧。

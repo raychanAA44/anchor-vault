@@ -11,8 +11,8 @@
 //! 4. 严格受 R5-1 `McpSessionBoundary` 约束：跨档案账号不可见、不可代填。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -178,9 +178,22 @@ struct AutofillRuntimeStore {
 }
 
 static AUTOFILL_STORE: OnceLock<Mutex<AutofillRuntimeStore>> = OnceLock::new();
+static AUTOFILL_NOTIFY: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 
 fn store() -> &'static Mutex<AutofillRuntimeStore> {
     AUTOFILL_STORE.get_or_init(|| Mutex::new(AutofillRuntimeStore::default()))
+}
+
+fn notify_store() -> &'static (Mutex<u64>, Condvar) {
+    AUTOFILL_NOTIFY.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn signal_autofill_change() {
+    let (lock, cvar) = notify_store();
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
 }
 
 fn now_ms() -> i64 {
@@ -201,6 +214,7 @@ pub fn on_vault_locked_or_full_mask() {
         }
         guard.approved_fills.clear();
     }
+    signal_autofill_change();
 }
 
 pub fn record_page_probe(probe: BrowserPageProbe) {
@@ -214,6 +228,45 @@ pub fn record_page_probe(probe: BrowserPageProbe) {
 
 pub fn take_approved_fill_for_browser() -> Option<PendingBrowserFill> {
     store().lock().ok()?.approved_fills.pop_front()
+}
+
+/// 事件驱动长轮询：若有待填充载荷则立即返回，否则在 `Condvar` 上阻塞等待批准事件（最长 25s）。
+pub fn wait_approved_fill_for_browser(timeout_ms: u64) -> Option<PendingBrowserFill> {
+    if let Some(fill) = take_approved_fill_for_browser() {
+        return Some(fill);
+    }
+    let clamped = timeout_ms.min(25_000);
+    if clamped == 0 {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(clamped);
+    let (lock, cvar) = notify_store();
+    let mut seq = match lock.lock() {
+        Ok(g) => g,
+        Err(_) => return take_approved_fill_for_browser(),
+    };
+    loop {
+        if let Some(fill) = take_approved_fill_for_browser() {
+            return Some(fill);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return None;
+        };
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next_seq, wait_res) = match cvar.wait_timeout(seq, remaining) {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seq = next_seq;
+        if let Some(fill) = take_approved_fill_for_browser() {
+            return Some(fill);
+        }
+        if wait_res.timed_out() {
+            return None;
+        }
+    }
 }
 
 pub fn list_pending_autofills() -> Vec<AgenticAutofillApprovalDto> {
@@ -673,6 +726,7 @@ pub fn execute_approved_autofill(
             totp_code,
         });
     }
+    signal_autofill_change();
 
     let result = AgenticAutofillResultDto {
         filled: true,
@@ -958,5 +1012,54 @@ mod tests {
             AutofillIntent::Credentials, None, Some(probe),
         ).unwrap_err();
         assert_eq!(err.message, AutofillBlockReason::UnauthorizedAgent.user_message());
+    }
+
+    #[test]
+    fn adv11_three_intents_and_long_poll_condvar_wakeup() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        while take_approved_fill_for_browser().is_some() {}
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+        seed_account(
+            &rt,
+            "GitLab",
+            "https://gitlab.com",
+            "dev@gitlab.example",
+            "GitLabPass#99",
+            Some("JBSWY3DPEHPK3PXP"),
+            Vec::new(),
+        );
+
+        // 1. Credentials only
+        let p1 = make_probe("nonce-c1", "https://gitlab.com/users/sign_in", "gitlab.com", true, true, false);
+        let a1 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::Credentials, None, Some(p1)).unwrap();
+        execute_approved_autofill(&rt, &a1.request_id).unwrap();
+        let f1 = wait_approved_fill_for_browser(500).expect("credentials fill");
+        assert_eq!(f1.username.as_deref(), Some("dev@gitlab.example"));
+        assert_eq!(f1.password.as_deref(), Some("GitLabPass#99"));
+        assert!(f1.totp_code.is_none());
+
+        // 2. Totp only
+        let p2 = make_probe("nonce-t2", "https://gitlab.com/users/two_factor", "gitlab.com", true, true, false);
+        let a2 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::Totp, None, Some(p2)).unwrap();
+        execute_approved_autofill(&rt, &a2.request_id).unwrap();
+        let f2 = wait_approved_fill_for_browser(500).expect("totp-only fill");
+        assert!(f2.password.is_none());
+        assert_eq!(f2.totp_code.as_deref().map(str::len), Some(6));
+
+        // 3. CredentialsAndTotp via Condvar wakeup from another thread (< 500ms)
+        let p3 = make_probe("nonce-ct3", "https://gitlab.com/users/sign_in", "gitlab.com", true, true, false);
+        let a3 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::CredentialsAndTotp, None, Some(p3)).unwrap();
+        let req_id = a3.request_id.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || wait_approved_fill_for_browser(5_000));
+        std::thread::sleep(Duration::from_millis(60));
+        execute_approved_autofill(&rt, &req_id).unwrap();
+        let f3 = waiter.join().unwrap().expect("condvar woken fill");
+        assert!(started.elapsed() < Duration::from_millis(1_000));
+        assert_eq!(f3.username.as_deref(), Some("dev@gitlab.example"));
+        assert_eq!(f3.password.as_deref(), Some("GitLabPass#99"));
+        assert_eq!(f3.totp_code.as_deref().map(str::len), Some(6));
     }
 }
