@@ -139,6 +139,25 @@ pub fn vault_sync_scan_and_apply(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn vault_sync_dir_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<engine::CloudDirSyncStatusDto, IpcError> {
+    state.with_session(|session| {
+        let (sync_key, vault_id) = state.derive_sync_context(&session.db)?;
+        let env = SyncEnvironment {
+            db: &session.db,
+            cold: &session.cold,
+            pwd_hmac: &session.pwd_hmac,
+            sync_key: &sync_key,
+            vault_id: &vault_id,
+            data_dir: state.data_dir(),
+            now_ms: envelope::now_millis(),
+        };
+        engine::cloud_dir_sync_status(&env)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn vault_sync_list_conflict_entity_ids(
     state: State<'_, VaultRuntime>,
 ) -> Result<SyncConflictEntityIdsResponse, IpcError> {

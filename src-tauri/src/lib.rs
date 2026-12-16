@@ -466,6 +466,7 @@ pub fn run() {
             commands_ch02::vault_sync_trust_peer,
             commands_ch02::vault_sync_export_delta,
             commands_ch02::vault_sync_scan_and_apply,
+            commands_ch02::vault_sync_dir_status,
             commands_ch02::vault_sync_list_conflict_entity_ids,
             commands_ch02::vault_pick_file,
             commands_ch02::vault_save_file,

@@ -1056,7 +1056,10 @@ fn process_peer_deltas(
             let Some(path) = files.get(&seq_no) else {
                 continue;
             };
-            let envelope = read_delta_envelope(path)?;
+            let Ok(envelope) = read_delta_envelope(path) else {
+                // 云盘半写/占用中的历史分片：体面跳过，等待下次扫描
+                continue;
+            };
             if delta::verify_envelope_self(
                 &envelope,
                 env.vault_id,
@@ -1090,7 +1093,11 @@ fn process_peer_deltas(
             let Some(path) = files.get(&seq_no) else {
                 continue;
             };
-            let envelope = read_delta_envelope(path)?;
+            let Ok(envelope) = read_delta_envelope(path) else {
+                // 云盘半写/未传完的未来分片：体面跳过，不中断本轮扫描
+                response.pending_out_of_order += 1;
+                continue;
+            };
             if delta::verify_envelope_self(
                 &envelope,
                 env.vault_id,
@@ -1130,7 +1137,11 @@ fn process_peer_deltas(
         let Some(path) = files.get(&seq_no) else {
             continue;
         };
-        let envelope = read_delta_envelope(path)?;
+        let Ok(envelope) = read_delta_envelope(path) else {
+            // 云盘未传完的当前顺序分片：体面暂停该 peer 推进，等待传输完成，绝不崩溃或污染主库
+            response.pending_missing_blobs += 1;
+            break;
+        };
         if let Some(existing) = pending.get(&seq_no) {
             if existing.delta_hash != envelope.delta_hash {
                 quarantine_peer(env, peer, response)?;
@@ -2678,5 +2689,234 @@ fn peer_to_dto(row: SyncPeerRow) -> SyncPeerDto {
         fork_quarantined: row.fork_quarantined,
         pending_count: row.pending_count,
         updated_at: row.updated_at,
+    }
+}
+
+/// Wave R5-1 需求 3 · 与 UX 指挥对齐的本地云盘目录加密同步状态契约。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDirSyncStatusDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_dir_path: Option<String>,
+    pub webdav_enabled: bool,
+    pub device_id: String,
+    pub trusted_peer_count: u64,
+    /// `"idle"` | `"dir_offline"` | `"permission_denied"` | `"partial_fragments_waiting"` | `"tampered_fragment_skipped"`
+    pub health_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+    pub pending_conflict_count: u64,
+    pub skipped_partial_count: u64,
+    pub quarantined_peer_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_notice: Option<String>,
+}
+
+/// 探测本地云盘目录同步通道状态（零网络、只读探测目录离线/权限/云盘半写残片/篡改隔离/待审冲突数）。
+pub fn cloud_dir_sync_status(env: &SyncEnvironment<'_>) -> Result<CloudDirSyncStatusDto, IpcError> {
+    let config = load_config(env)?;
+    let identity = identity::ensure_device_identity(env.db, env.cold)?;
+    let peers = peer_repo::list_peers(env.db)?;
+    let trusted_peer_count = peers
+        .iter()
+        .filter(|p| p.device_id != identity.device_id && p.trusted && !p.fork_quarantined)
+        .count() as u64;
+    let quarantined_peer_count = peers.iter().filter(|p| p.fork_quarantined).count() as u64;
+
+    let pending_conflict_count: u64 = env
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(1) FROM staging_proposals WHERE source = 'sync_conflict' AND status = 'pending';",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+
+    if !config.enabled || config.sync_folder_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: config.enabled,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "idle".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: None,
+        });
+    }
+
+    let raw_folder = config.sync_folder_path.as_deref().unwrap_or("");
+    let path = Path::new(raw_folder);
+    if !path.exists() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: true,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "dir_offline".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: Some(
+                "本地同步目录当前离线或未挂载，请检查云盘（OneDrive/iCloud/Dropbox）或共享目录连接".to_string(),
+            ),
+        });
+    }
+
+    if fs::read_dir(path).is_err() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: true,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "permission_denied".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: Some("同步目录读写权限不足，请检查当前用户对该目录的访问权限".to_string()),
+        });
+    }
+
+    let mut skipped_partial_count = 0u64;
+    let deltas_dir = path.join("deltas");
+    if let Ok(entries) = fs::read_dir(&deltas_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.ends_with(".tmp") || fname.ends_with(".part") || fname.ends_with(".partial") {
+                skipped_partial_count += 1;
+                continue;
+            }
+            if fname.ends_with(".avdelta") && read_delta_envelope(&p).is_err() {
+                skipped_partial_count += 1;
+            }
+        }
+    }
+
+    let (health_state, human_notice) = if quarantined_peer_count > 0 {
+        (
+            "tampered_fragment_skipped".to_string(),
+            Some(format!(
+                "检测到 {quarantined_peer_count} 台设备的异常/篡改分片并已自动隔离，主库未受污染"
+            )),
+        )
+    } else if skipped_partial_count > 0 {
+        (
+            "partial_fragments_waiting".to_string(),
+            Some(format!(
+                "检测到 {skipped_partial_count} 个云盘传输中的未完成分片，已体面跳过并等待完整同步"
+            )),
+        )
+    } else {
+        ("idle".to_string(), None)
+    };
+
+    Ok(CloudDirSyncStatusDto {
+        enabled: true,
+        sync_dir_path: config.sync_folder_path,
+        webdav_enabled: config.webdav_enabled,
+        device_id: identity.device_id,
+        trusted_peer_count,
+        health_state,
+        last_sync_at_ms: config.last_sync_at_ms,
+        pending_conflict_count,
+        skipped_partial_count,
+        quarantined_peer_count,
+        human_notice,
+    })
+}
+
+#[cfg(test)]
+mod r5_cloud_dir_tests {
+    use super::*;
+    use crate::core::storage::cold::ColdStore;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use crate::core::crypto::PwdHmacKey;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn r5_cloud_dir_sync_gracefully_skips_partial_fragments_and_reports_health() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "anchor_vault_r5_sync_dir_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_a = root.join("dev_a");
+        let sync_dir = root.join("cloud_sync_folder");
+        fs::create_dir_all(&data_a).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut db = SqlCipherDb::open(&data_a.join("vault.db"), &[0x11u8; 32]).unwrap();
+        db.initialize().unwrap();
+        let cold = ColdStore::new(&data_a, [0x22u8; 32]).unwrap();
+        let pwd_hmac = PwdHmacKey::from_bytes([0x33u8; 32]);
+        let sync_key = [0x44u8; 32];
+        let vault_id = "550e8400-e29b-41d4-a716-446655440000";
+
+        let env = SyncEnvironment {
+            db: &db,
+            cold: &cold,
+            pwd_hmac: &pwd_hmac,
+            sync_key: &sync_key,
+            vault_id,
+            data_dir: &data_a,
+            now_ms: 1_750_000_000_000,
+        };
+
+        // 1) 配置本地云盘同步目录（零 URL、零服务器账号）
+        update_config(
+            &env,
+            UpdateSyncConfigRequest {
+                enabled: Some(true),
+                sync_folder_path: Some(sync_dir.to_string_lossy().to_string()),
+                clear_sync_folder: false,
+                device_name: Some("Laptop-A".to_string()),
+                exclude_mail_messages: None,
+                webdav_enabled: Some(false),
+                webdav_endpoint: None,
+                webdav_username: None,
+                webdav_password: None,
+                clear_webdav_password: false,
+                webdav_tls_pinned_sha256: None,
+            },
+        )
+        .expect("configure local cloud sync dir");
+
+        // 2) 模拟 OneDrive/iCloud 半写残片写入 deltas/
+        let deltas_dir = sync_dir.join("deltas");
+        fs::create_dir_all(&deltas_dir).unwrap();
+        fs::write(deltas_dir.join("peer_b__0000000000000001.avdelta"), b"{\"truncated_half_write").unwrap();
+        fs::write(deltas_dir.join("peer_b__0000000000000002.avdelta.tmp"), b"uploading...").unwrap();
+
+        // 3) 扫描同步体面跳过残片且不崩溃
+        let scan = scan_and_apply(&env).expect("scan_and_apply must not crash on partial fragments");
+        assert_eq!(scan.applied_ops, 0);
+
+        // 4) 状态探测准确识别 partial_fragments_waiting 与残片计数
+        let status = cloud_dir_sync_status(&env).expect("cloud_dir_sync_status");
+        assert_eq!(status.health_state, "partial_fragments_waiting");
+        assert_eq!(status.skipped_partial_count, 2);
+        assert!(status.human_notice.is_some());
+
+        // 5) 模拟云盘目录离线
+        let _ = fs::remove_dir_all(&sync_dir);
+        let offline = cloud_dir_sync_status(&env).expect("offline status");
+        assert_eq!(offline.health_state, "dir_offline");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
