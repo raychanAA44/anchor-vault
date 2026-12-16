@@ -20,7 +20,12 @@ pub fn vault_create_staging_proposal(
     request: CreateStagingProposalRequest,
 ) -> Result<StagingProposal, IpcError> {
     state.with_session(|session| {
-        staging::create_staging_proposal(&session.db, &session.cold, &request)
+        staging::create_staging_proposal_with_tombstone(
+            &session.db,
+            &session.cold,
+            &session.pwd_hmac,
+            &request,
+        )
     })
 }
 

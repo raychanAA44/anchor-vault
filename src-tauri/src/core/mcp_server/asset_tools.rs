@@ -148,6 +148,52 @@ pub fn vault_query(
     active_mail_otps: &[Zeroizing<String>],
     now_ms: i64,
 ) -> Result<Value, IpcError> {
+    vault_query_scoped(db, args, active_mail_otps, now_ms, None)
+}
+
+/// Wave R5-1 · 受外部 AI 会话强隔离边界约束的只读查询入口：
+/// 若会话建立时锁死了 `bound_profile_id`，则：
+/// 1. 请求参数中夹带其它 `profile_id` / `profile` / `"all"` / `"*"` 试探越权时 100% 硬拦截并写入防篡改审计链；
+/// 2. 即使请求省略 `profile_id`，底层查询仍强制只返回该会话绑定的单档案资产。
+pub fn vault_query_scoped(
+    db: &SqlCipherDb,
+    args: &Value,
+    active_mail_otps: &[Zeroizing<String>],
+    now_ms: i64,
+    boundary: Option<&super::McpSessionBoundary>,
+) -> Result<Value, IpcError> {
+    let locked_profile_id = boundary
+        .and_then(|b| b.bound_profile_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(locked_pid) = locked_profile_id {
+        if let Some(requested_pid) = args
+            .get("profile_id")
+            .or_else(|| args.get("profile"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if requested_pid != locked_pid {
+                let _ = crate::core::audit_chain::append_audit_event(
+                    db.conn(),
+                    "mcp_scope_violation",
+                    "mcp_client",
+                    Some(locked_pid),
+                    &json!({
+                        "locked_profile_id": locked_pid,
+                        "attempted_profile_id": requested_pid,
+                    }),
+                    now_ms,
+                );
+                return Err(IpcError::validation_failed(format!(
+                    "SCOPE_VIOLATION: 外部 AI 会话边界已锁死于档案 {locked_pid}，禁止越权访问 {requested_pid}"
+                )));
+            }
+        }
+    }
+
     let mode = args
         .get("mode")
         .and_then(|v| v.as_str())
@@ -156,7 +202,7 @@ pub fn vault_query(
         .to_ascii_lowercase();
 
     let mut out = match mode.as_str() {
-        "entities" => query_entities(db, args)?,
+        "entities" => query_entities(db, args, locked_profile_id)?,
         "topology" => query_topology(db, args)?,
         "audit" => query_audit(db, now_ms)?,
         "billing" => query_billing(db, now_ms)?,
@@ -173,7 +219,11 @@ pub fn vault_query(
     Ok(out)
 }
 
-fn query_entities(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
+fn query_entities(
+    db: &SqlCipherDb,
+    args: &Value,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let keyword = args
         .get("query")
         .or_else(|| args.get("q"))
@@ -209,15 +259,16 @@ fn query_entities(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
     let mut stmt = db
         .conn()
         .prepare(
-            "SELECT id, entity_type, display_name, region_code, tags_json, lifecycle_status, updated_at
+            "SELECT id, entity_type, display_name, region_code, tags_json, lifecycle_status, updated_at, profile_id
              FROM entities
              WHERE archived_at IS NULL
+               AND (?1 IS NULL OR profile_id = ?1)
              ORDER BY updated_at DESC;",
         )
         .map_err(|e| IpcError::storage(format!("查询 entities 失败: {e}")))?;
 
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![locked_profile_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

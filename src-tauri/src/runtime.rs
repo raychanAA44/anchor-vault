@@ -333,6 +333,7 @@ pub struct VaultRuntime {
     #[allow(dead_code)]
     ssh_keygen_busy: Arc<AtomicBool>,
     rotation_challenge: Mutex<Option<RotationChallengeState>>,
+    last_audit_integrity: Mutex<Option<crate::core::audit_chain::AuditIntegrityAlertDto>>,
 }
 
 pub enum VaultSessionState {
@@ -494,6 +495,7 @@ impl VaultRuntime {
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
             rotation_challenge: Mutex::new(None),
+            last_audit_integrity: Mutex::new(None),
         }
     }
 
@@ -554,6 +556,7 @@ impl VaultRuntime {
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
             rotation_challenge: Mutex::new(None),
+            last_audit_integrity: Mutex::new(None),
         })
     }
 
@@ -1084,6 +1087,15 @@ impl VaultRuntime {
         }
         // PRD-V1-DAY1-BE 支撑 1：冷启建库/解锁即保证系统内存在唯一且有效的默认主档案
         let _ = crate::commands::ensure_default_primary_profile(prepared.session.db.conn());
+        // PRD-R5-1-BE 需求 1：每次打开金库自动校验防篡改审计链完整性
+        if let Ok(alert) = crate::core::audit_chain::verify_audit_chain(
+            prepared.session.db.conn(),
+            envelope::now_millis(),
+        ) {
+            if let Ok(mut slot) = self.last_audit_integrity.lock() {
+                *slot = Some(alert);
+            }
+        }
         *guard = VaultSessionState::Unlocked(prepared.session);
         if let Ok(mut secrets) = self.session_secrets.lock() {
             *secrets = Some(prepared.session_keys);
@@ -1095,6 +1107,15 @@ impl VaultRuntime {
         drop(guard);
         let _ = self.touch_activity();
         Ok(())
+    }
+
+    pub fn last_audit_integrity(
+        &self,
+    ) -> Option<crate::core::audit_chain::AuditIntegrityAlertDto> {
+        self.last_audit_integrity
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn replace_envelope(

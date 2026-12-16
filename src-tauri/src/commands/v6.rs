@@ -1703,6 +1703,7 @@ pub fn vault_unlock_with_biometric(
     let hwnd = extract_main_window_hwnd(&app);
     let prepared = state.prepare_unlock_with_biometric(hwnd)?;
     state.install_unlocked(epoch, prepared)?;
+    super::security::emit_audit_integrity_if_broken(&app, state.inner());
     let status = state.biometric_status().status;
     let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "biometric" }));
     Ok(V6BiometricResponse {

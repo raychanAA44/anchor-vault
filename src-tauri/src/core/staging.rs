@@ -568,6 +568,38 @@ pub fn create_staging_proposal(
     insert_proposal_in_tx(db.conn(), cold, request)
 }
 
+/// Wave R5-1：带被拒提案墓碑防回流校验的提案入闸入口（零明文指纹，跨同步与主口令轮换不回流）。
+pub fn create_staging_proposal_with_tombstone(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    pwd_hmac: &PwdHmacKey,
+    request: &CreateStagingProposalRequest,
+) -> Result<StagingProposal, IpcError> {
+    let canonical = serde_json::to_string(&request.payload)
+        .map_err(|e| IpcError::storage(format!("序列化提案载荷失败: {e}")))?;
+    let source_str = serde_json::to_string(&request.source)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let action_str = serde_json::to_string(&request.action)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
+    let fp = crate::core::audit_chain::compute_proposal_tombstone_hmac(
+        pwd_hmac.as_bytes(),
+        &source_str,
+        &action_str,
+        request.target_entity_id.as_deref(),
+        &canonical,
+    );
+    if crate::core::audit_chain::is_proposal_tombstoned(db.conn(), &fp)? {
+        return Err(IpcError::conflict(
+            "PROPOSAL_TOMBSTONED: 该提案已被用户明确拒绝，系统已拦截重复回流",
+        ));
+    }
+    insert_proposal_in_tx(db.conn(), cold, request)
+}
+
 #[allow(dead_code)]
 pub(crate) fn insert_proposal_in_tx(
     conn: &Connection,
@@ -2427,6 +2459,46 @@ pub fn resolve_staging_proposal_with_pwd_hmac(
             now,
             request.note.as_deref(),
         )?;
+        // Wave R5-1：被拒提案只落不可逆 HMAC 指纹墓碑（绝不存明文），并串入防篡改审计链
+        let source_str = serde_json::to_string(&proposal.source)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let action_str = serde_json::to_string(&proposal.action)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        if let Some(hmac_key) = pwd_hmac {
+            if let Ok(canonical) = serde_json::to_string(&proposal.payload) {
+                let fp = crate::core::audit_chain::compute_proposal_tombstone_hmac(
+                    hmac_key.as_bytes(),
+                    &source_str,
+                    &action_str,
+                    proposal.target_entity_id.as_deref(),
+                    &canonical,
+                );
+                crate::core::audit_chain::record_rejected_proposal_tombstone(
+                    &tx,
+                    &fp,
+                    &source_str,
+                    &action_str,
+                    &resolved_by,
+                    now,
+                )?;
+            }
+        }
+        let _ = crate::core::audit_chain::append_audit_event(
+            &tx,
+            "staging_resolve",
+            &resolved_by,
+            Some(&proposal.id),
+            &serde_json::json!({
+                "decision": "reject",
+                "source": source_str,
+                "action": action_str,
+            }),
+            now,
+        );
         proposal.status = StagingStatus::Rejected;
         proposal.resolved_at = Some(now);
         proposal.resolved_by = Some(resolved_by);

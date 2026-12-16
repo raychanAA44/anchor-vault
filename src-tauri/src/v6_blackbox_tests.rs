@@ -34,7 +34,7 @@ fn db_01_migration_is_additive_no_drop() {
 
 #[test]
 fn db_02_schema_version_bumped_to_seven() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 9);
+    assert_eq!(LATEST_SCHEMA_VERSION, 10);
     assert!(
         MIGRATIONS_RS.contains("'7'"),
         "迁移执行器必须写 _meta.schema_version=7"

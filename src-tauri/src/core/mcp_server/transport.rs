@@ -168,6 +168,15 @@ impl McpVaultProvider for SharedMcpVaultProvider {
         self.0.vault_query(args, now_ms)
     }
 
+    fn vault_query_scoped(
+        &self,
+        args: &Value,
+        boundary: Option<&super::McpSessionBoundary>,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.0.vault_query_scoped(args, boundary, now_ms)
+    }
+
     fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
         self.0.vault_scan(args, now_ms)
     }

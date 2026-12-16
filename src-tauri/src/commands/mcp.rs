@@ -666,6 +666,35 @@ pub fn vault_mcp_revoke_all_leases(
     Ok(res)
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindMcpClientBoundaryRequest {
+    pub client_id: String,
+    #[serde(default)]
+    pub bound_profile_id: Option<String>,
+    #[serde(default)]
+    pub bound_project_scope: Option<String>,
+}
+
+/// Wave R5-1 · 为外部 AI 客户端锁死会话档案/项目隔离边界，并同步持久化至加密白名单。
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_mcp_bind_client_boundary(
+    state: State<'_, VaultRuntime>,
+    request: BindMcpClientBoundaryRequest,
+) -> Result<crate::core::mcp_server::McpSessionBoundary, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，无法绑定 MCP 会话边界"));
+    }
+    let mgr = global_mcp_host_manager();
+    let boundary = mgr.bind_client_session_boundary(
+        &request.client_id,
+        request.bound_profile_id,
+        request.bound_project_scope,
+    )?;
+    let _ = persist_whitelist_to_meta(state.inner(), mgr);
+    Ok(boundary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

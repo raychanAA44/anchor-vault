@@ -37,6 +37,54 @@ pub fn vault_security_status(
     security_status(&state)
 }
 
+pub(crate) fn emit_audit_integrity_if_broken(app: &tauri::AppHandle, state: &VaultRuntime) {
+    if let Some(alert) = state.last_audit_integrity() {
+        if alert.status == "broken" {
+            let _ = app.emit("vault://audit-integrity-alert", &alert);
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_audit_chain_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::audit_chain::AuditIntegrityAlertDto, IpcError> {
+    state.with_session(|session| {
+        crate::core::audit_chain::verify_audit_chain(session.db.conn(), envelope::now_millis())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_audit_chain_list(
+    state: State<'_, VaultRuntime>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::core::audit_chain::AuditChainEntryDto>, IpcError> {
+    state.with_session(|session| {
+        crate::core::audit_chain::list_audit_chain_events(session.db.conn(), limit.unwrap_or(100))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_machine_identity_upsert(
+    state: State<'_, VaultRuntime>,
+    request: crate::core::audit_chain::UpsertMachineIdentityRequest,
+) -> Result<crate::core::audit_chain::MachineIdentityDto, IpcError> {
+    state.with_session(|session| {
+        crate::core::audit_chain::upsert_machine_identity(
+            session.db.conn(),
+            &request,
+            envelope::now_millis(),
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_machine_identity_list(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<crate::core::audit_chain::MachineIdentityDto>, IpcError> {
+    state.with_session(|session| crate::core::audit_chain::list_machine_identities(session.db.conn()))
+}
+
 // ---------------------------------------------------------------------------
 // P1B：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 空闲安全偏好
 // ---------------------------------------------------------------------------
@@ -116,6 +164,7 @@ pub async fn vault_forge_master_key(
     let argon2_params = prepared.envelope().argon2_params;
     let recovery_phrase_words = prepared.recovery_phrase_words().to_vec();
     state.install_unlocked(epoch_before, prepared)?;
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(ForgeMasterKeyResponse {
         forged: true,
@@ -176,6 +225,7 @@ pub async fn vault_unlock_with_recovery(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app.clone(), state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,
@@ -205,6 +255,7 @@ pub async fn vault_unlock(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,

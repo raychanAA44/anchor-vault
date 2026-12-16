@@ -154,6 +154,15 @@ pub trait McpVaultProvider {
         Err(IpcError::not_found("当前 Provider 未实现 vault.query"))
     }
 
+    fn vault_query_scoped(
+        &self,
+        args: &Value,
+        _boundary: Option<&super::McpSessionBoundary>,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        self.vault_query(args, now_ms)
+    }
+
     fn vault_scan(&self, _args: &Value, _now_ms: i64) -> Result<Value, IpcError> {
         Err(IpcError::not_found("当前 Provider 未实现 vault.scan"))
     }
@@ -565,6 +574,18 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         let otps = self.active_mail_otps();
         self.runtime
             .with_session(|session| asset_tools::vault_query(&session.db, args, &otps, now_ms))
+    }
+
+    fn vault_query_scoped(
+        &self,
+        args: &Value,
+        boundary: Option<&super::McpSessionBoundary>,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let otps = self.active_mail_otps();
+        self.runtime.with_session(|session| {
+            asset_tools::vault_query_scoped(&session.db, args, &otps, now_ms, boundary)
+        })
     }
 
     fn vault_scan(&self, args: &Value, now_ms: i64) -> Result<Value, IpcError> {
@@ -2089,7 +2110,10 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         ))),
                     }
                 }
-                "vault.query" => provider.vault_query(&tool_args, now_ms),
+                "vault.query" => {
+                    let boundary = manager.client_session_boundary(&client.client_id);
+                    provider.vault_query_scoped(&tool_args, boundary.as_ref(), now_ms)
+                }
                 "vault.scan" => provider.vault_scan(&tool_args, now_ms),
                 "vault.probe" => provider.vault_probe(&tool_args, now_ms),
                 "vault.stage" => provider.vault_stage(&tool_args),

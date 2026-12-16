@@ -42,6 +42,16 @@ const MIN_LEASE_TTL_SECS: u64 = 30;
 const MAX_LEASE_TTL_SECS: u64 = 3600;
 const DEFAULT_LEASE_TTL_SECS: u64 = 300;
 
+/// Wave R5-1 · 外部 AI 会话强隔离边界：鉴权建立时锁死允许访问的档案与项目范围，
+/// 后续请求中任何试图覆盖或越权跨档案的参数均强制拦截或忽略。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct McpSessionBoundary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_project_scope: Option<String>,
+}
+
 /// Wave R4-12 · 持久化到 SQLCipher `_meta`（`mcp_whitelist_v1`）的白名单条目（零明文令牌，仅存加盐 SHA-256 哈希）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedWhitelistEntry {
@@ -52,6 +62,10 @@ pub struct PersistedWhitelistEntry {
     pub token_hash_hex: String,
     pub token_fingerprint: String,
     pub added_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_project_scope: Option<String>,
 }
 
 struct WhitelistedClient {
@@ -62,6 +76,8 @@ struct WhitelistedClient {
     token_fingerprint: String,
     added_at_ms: i64,
     profile: McpClientProfile,
+    bound_profile_id: Option<String>,
+    bound_project_scope: Option<String>,
 }
 
 struct TrackedClientHandle {
@@ -449,6 +465,8 @@ impl McpHostManager {
             token_fingerprint: fingerprint,
             added_at_ms: now_ms,
             profile,
+            bound_profile_id: None,
+            bound_project_scope: None,
         };
         {
             let mut guard = self
@@ -601,6 +619,8 @@ impl McpHostManager {
                 token_hash_hex: c.token_hash_hex.clone(),
                 token_fingerprint: c.token_fingerprint.clone(),
                 added_at_ms: c.added_at_ms,
+                bound_profile_id: c.bound_profile_id.clone(),
+                bound_project_scope: c.bound_project_scope.clone(),
             })
             .collect();
         items.sort_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.client_id.cmp(&b.client_id)));
@@ -637,11 +657,51 @@ impl McpHostManager {
                     token_fingerprint: entry.token_fingerprint,
                     added_at_ms: entry.added_at_ms,
                     profile: entry.profile,
+                    bound_profile_id: entry.bound_profile_id,
+                    bound_project_scope: entry.bound_project_scope,
                 },
             );
             loaded = loaded.saturating_add(1);
         }
         loaded
+    }
+
+    /// Wave R5-1 · 为已授信的外部 AI 客户端锁死会话隔离边界（档案 ID 与项目范围）。
+    pub fn bind_client_session_boundary(
+        &self,
+        client_id: &str,
+        bound_profile_id: Option<String>,
+        bound_project_scope: Option<String>,
+    ) -> Result<McpSessionBoundary, IpcError> {
+        let mut guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let client = guard
+            .get_mut(client_id.trim())
+            .ok_or_else(|| IpcError::not_found(format!("MCP 客户端不存在: {client_id}")))?;
+        client.bound_profile_id = bound_profile_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        client.bound_project_scope = bound_project_scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(McpSessionBoundary {
+            bound_profile_id: client.bound_profile_id.clone(),
+            bound_project_scope: client.bound_project_scope.clone(),
+        })
+    }
+
+    /// Wave R5-1 · 读取外部 AI 客户端会话建立时锁死的隔离边界。
+    pub fn client_session_boundary(&self, client_id: &str) -> Option<McpSessionBoundary> {
+        let guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(client_id.trim()).map(|c| McpSessionBoundary {
+            bound_profile_id: c.bound_profile_id.clone(),
+            bound_project_scope: c.bound_project_scope.clone(),
+        })
     }
 
     /// 常量时间校验客户端白名单与握手令牌（`SHA-256(salt || ":" || token)`），返回 `(client_name, profile)`。

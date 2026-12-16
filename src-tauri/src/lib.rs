@@ -353,6 +353,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands_ch02::vault_initialize_database,
             commands_ch02::vault_security_status,
+            commands_ch02::vault_audit_chain_status,
+            commands_ch02::vault_audit_chain_list,
+            commands_ch02::vault_machine_identity_upsert,
+            commands_ch02::vault_machine_identity_list,
             commands_ch02::vault_probe_envelope,
             commands_ch02::vault_check_passphrase_strength,
             commands_ch02::vault_forge_master_key,
@@ -509,6 +513,7 @@ pub fn run() {
             commands_ch02::vault_mcp_list_leases,
             commands_ch02::vault_mcp_revoke_lease,
             commands_ch02::vault_mcp_revoke_all_leases,
+            commands_ch02::vault_mcp_bind_client_boundary,
             commands_ch02::vault_mcp_diagnose,
             commands_ch02::vault_sidecar_health,
             commands_ch02::vault_net_probe_status,

@@ -5,6 +5,7 @@
 //! 确定性图谱与表格导入解析回归，生产启动路径不引用其任何类型。
 
 pub mod ai_provider;
+pub mod audit_chain;
 pub mod autofill_index;
 pub mod backup;
 pub mod biometric;
