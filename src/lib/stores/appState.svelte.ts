@@ -6,6 +6,7 @@
  */
 
 import type { MaskingMode, VaultSecurityStatus } from "../types";
+import { isMac } from "../platform";
 import { setSoundEnabled } from "../shared-ux/shared-ui";
 
 export type Page = "overview" | "vault" | "register" | "mail" | "graph";
@@ -256,13 +257,34 @@ function closeSyncChannelDrawer() {
   appState.syncChannelDrawerOpen = false;
 }
 
-/** 便捷函数：Toast 轻提示（1.9s 自动消失） */
+/** 便捷函数：Toast 轻提示（默认 1.9s 自动消失） */
 let _toastTimer: ReturnType<typeof setTimeout> | null = null;
-function showToast(text: string) {
+function showToast(text: string, durationMs = 1900) {
   appState.toastText = text;
   appState.toastVisible = true;
   if (_toastTimer) clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => { appState.toastVisible = false; }, 1900);
+  _toastTimer = setTimeout(() => { appState.toastVisible = false; }, Math.max(800, durationMs));
+}
+
+/** 统一公共防窥拦截引导 Toast（附 1 秒直达「解除防窥」动作条，零内部错误码） */
+function showPrivacyMaskBlockedToast(actionZh?: string, actionEn?: string) {
+  const zh = appState.lang === "zh";
+  const shortcut = isMac ? "⌘." : "Ctrl+Alt+L";
+  const msg = zh
+    ? `公共防窥保护中，已暂停${actionZh || "该敏感操作"}（按 ${shortcut} 可解开）`
+    : `Public privacy mask is on; ${actionEn || "this sensitive action"} is paused (${shortcut})`;
+  showToast(msg, 4200);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("vault://toast-action", {
+        detail: {
+          toastText: msg,
+          label: zh ? "解除防窥" : "Unmask",
+          onClick: () => setMaskingMode("head_tail"),
+        },
+      }),
+    );
+  }
 }
 
 /** 顶沿 38px 通知条（通道异常 / 受控连接失败等） */
@@ -329,6 +351,7 @@ export {
   openSyncChannelDrawer,
   closeSyncChannelDrawer,
   showToast,
+  showPrivacyMaskBlockedToast,
   showNotice,
   clearNotice,
   setPendingCount,

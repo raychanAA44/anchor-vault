@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, openSecurityAudit, showToast } from "../stores/appState.svelte";
   import {
     navigationStore,
     closeDrawer,
@@ -23,8 +23,16 @@
     rollbackImportBatch,
     exportFailedImportCsv,
     writeImportTemplate,
+    listEntities,
     listGroups,
+    computeVaultSecurityAudit,
   } from "../stores/vaultStore.svelte";
+  import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
+  import {
+    auditDispositionState,
+    getAuditNowMs,
+    summarizeVaultDispositions,
+  } from "../stores/auditDispositionStore.svelte";
   import type {
     ImportClusterKind,
     ImportColumnMapping,
@@ -40,6 +48,51 @@
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
+
+  const PAID_SERVICE_SUBCATEGORIES = new Set([
+    "ai",
+    "productivity",
+    "video",
+    "music",
+    "cloud_host",
+    "network_domain",
+    "tools",
+    "code",
+  ]);
+
+  const day1Summary = $derived.by(() => {
+    if (step !== 5 || !commitRes || undoResult) return null;
+    const remote = (
+      commitRes as ImportCommitResponse & {
+        day1_summary?: {
+          matched_policies?: number;
+          high_risk_count?: number;
+          paid_service_clues?: number;
+        };
+      }
+    ).day1_summary;
+
+    const matchedIds = new Set<string>();
+    const paidIds = new Set<string>();
+    for (const ent of vaultStore.entities) {
+      const spec = resolvePlatformByDomainOrName(ent.display_name);
+      if (spec) {
+        matchedIds.add(ent.id);
+        if (PAID_SERVICE_SUBCATEGORIES.has(spec.subcategory)) {
+          paidIds.add(ent.id);
+        }
+      }
+    }
+
+    const audit = computeVaultSecurityAudit("all", appState.lang);
+    void auditDispositionState.dispositions;
+    const dispSummary = summarizeVaultDispositions(audit.items, getAuditNowMs());
+    return {
+      matchedPolicies: remote?.matched_policies ?? matchedIds.size,
+      highRiskCount: remote?.high_risk_count ?? dispSummary.needsActionCount,
+      paidServiceClues: remote?.paid_service_clues ?? paidIds.size,
+    };
+  });
 
   const FORMATS: ImportSourceFormat[] = ["csv", "onepassword_1pux", "bitwarden_json", "chrome_csv"];
 
@@ -344,6 +397,7 @@
       commitRes = res;
       undoResult = null;
       failedExportPath = null;
+      await listEntities({}).catch(() => {});
       step = 5;
       startUndoCountdown(res.undo_deadline_ms);
       showToast(`${zh ? "导入完成" : "Import done"} · +${res.created_count + res.updated_count} / skip ${res.skipped_count} / fail ${res.failed_count}`);
@@ -720,6 +774,54 @@
               </div>
             {/if}
           </section>
+          {#if day1Summary}
+            <section class="iw-sec iw-day1-card" data-import-day1-summary="true" aria-label={zh ? "首日资产诊断摘要" : "Day-1 Asset Diagnostic Summary"}>
+              <div class="iw-sec-title">{zh ? "首日资产诊断摘要" : "Day-1 Diagnostic Summary"}</div>
+              <div class="iw-day1-grid">
+                <div class="iw-day1-stat">
+                  <span class="iw-day1-k">{zh ? "已匹配 2026 平台政策" : "2026 Policies Matched"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.matchedPolicies}</strong>
+                </div>
+                <div class="iw-day1-stat" class:is-warn={day1Summary.highRiskCount > 0}>
+                  <span class="iw-day1-k">{zh ? "检出高危风险项" : "High-Risk Items"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.highRiskCount}</strong>
+                </div>
+                <div class="iw-day1-stat">
+                  <span class="iw-day1-k">{zh ? "识别常见付费服务线索" : "Paid Service Clues"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.paidServiceClues}</strong>
+                </div>
+              </div>
+              <div class="iw-day1-note">
+                {zh
+                  ? "全部指标基于刚落盘的本地加密实体实时计算；付费线索仅供提示，不会私自写入账本。"
+                  : "Calculated locally from your imported records; paid clues are read-only hints."}
+              </div>
+              <div class="iw-row">
+                {#if day1Summary.highRiskCount > 0}
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-gold"
+                    onclick={() => {
+                      closeDrawer(true);
+                      openSecurityAudit();
+                    }}
+                  >
+                    {zh ? "处理风险" : "Fix Risks"}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  onclick={() => {
+                    closeDrawer(true);
+                    appState.page = "vault";
+                  }}
+                >
+                  {zh ? "查看资产" : "View Vault"}
+                </button>
+              </div>
+            </section>
+          {/if}
           {#if (commitRes?.failed_rows ?? []).length > 0}
             <section class="iw-sec">
               <div class="iw-sec-title">{zh ? "失败行（已脱敏）" : "Failed rows (masked)"}</div>
@@ -753,6 +855,51 @@
   .drawer-scrim {
     position: fixed; inset: 0;
     background: rgba(0, 0, 0, 0.55); z-index: 160;
+  }
+  .iw-day1-card {
+    background: var(--bg-2);
+    border: 1px solid var(--l-g);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .iw-day1-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .iw-day1-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--bg-1);
+    border: 1px solid var(--l-1);
+  }
+  .iw-day1-stat.is-warn {
+    border-color: var(--l-g);
+  }
+  .iw-day1-k {
+    font-size: 11px;
+    color: var(--t-3);
+    line-height: 1.3;
+  }
+  .iw-day1-v {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--t-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .iw-day1-stat.is-warn .iw-day1-v {
+    color: var(--gold);
+  }
+  .iw-day1-note {
+    font-size: 11px;
+    color: var(--t-3);
+    line-height: 1.45;
   }
   .import-drawer {
     position: fixed; top: 44px; right: 0; bottom: 28px; width: min(680px, 92vw);

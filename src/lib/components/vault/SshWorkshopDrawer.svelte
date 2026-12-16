@@ -3,6 +3,8 @@
   import {
     appState,
     closeSshWorkshop,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
     showToast,
   } from "../../stores/appState.svelte";
   import {
@@ -157,11 +159,10 @@
 
   async function copyWithLease(leaseId: string, value: string, label: string): Promise<void> {
     if (fullMaskBlocked) {
-      const msg = zh
+      errorText = zh
         ? "全防窥模式已开启：高敏复制已阻断，请先切换为标准掩码"
         : "Full privacy mask active: copy blocked";
-      errorText = msg;
-      showToast(msg);
+      showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
       return;
     }
     try {
@@ -191,6 +192,7 @@
       errorText = zh
         ? "全防窥模式已开启：请先退出全防窥再执行无盘密钥生成"
         : "Exit full privacy mask before generating SSH keys";
+      showPrivacyMaskBlockedToast("生成密钥", "Generate SSH key");
       return;
     }
     const name = displayName.trim();
@@ -228,6 +230,7 @@
       errorText = zh
         ? "全防窥模式已开启：离线签名已阻断"
         : "Full privacy mask active: signing blocked";
+      showPrivacyMaskBlockedToast("离线签名", "Offline signing");
       return;
     }
     if (!selectedKeyId) {
@@ -326,11 +329,18 @@
     {#if fullMaskBlocked}
       <div class="ssh-warn" role="alert" data-ssh-fullmask-warn data-error-code="PRIVACY_MASK_BLOCKED">
         <VaultIcon name="warn" size={13} />
-        <span>
+        <span style="flex:1">
           {zh
             ? "当前处于全防窥模式：高敏复制、密钥生成与离线签名已阻断。"
             : "Full privacy mask active: copy, generation, and signing are blocked."}
         </span>
+        <button
+          type="button"
+          class="btn btn-xs"
+          onclick={() => setMaskingMode("head_tail")}
+        >
+          {zh ? "解除防窥" : "Unmask"}
+        </button>
       </div>
     {/if}
 

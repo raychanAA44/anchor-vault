@@ -1,7 +1,12 @@
 <!-- Anchor Vault Wave R4-4 · 受控联网沙盒面板（独立 IP 健康探测 + 内向受控 Search MCP） -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { appState, showToast } from "../../stores/appState.svelte";
+  import {
+    appState,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../../stores/appState.svelte";
   import {
     getInwardSearchStatus,
     getNetProbeStatus,
@@ -91,6 +96,7 @@
       probeError = zh
         ? "全防窥遮蔽模式已阻断开启探测"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("开启探测", "Enable probe");
       return;
     }
     busyProbeToggle = true;
@@ -121,6 +127,7 @@
       probeError = zh
         ? "全防窥遮蔽模式已阻断执行探测"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("执行探测", "Run probe");
       return;
     }
     const target = probeUrl.trim();
@@ -148,6 +155,7 @@
       searchError = zh
         ? "全防窥遮蔽模式已阻断开启检索"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("开启检索", "Enable search");
       return;
     }
     busySearchToggle = true;
@@ -185,6 +193,7 @@
       searchError = zh
         ? "全防窥遮蔽模式已阻断安全检索"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("安全检索", "Run search");
       return;
     }
     const q = searchQuery.trim();
@@ -216,16 +225,25 @@
     <div class="nsp-title-row">
       <span class="nsp-title">{zh ? "受控联网沙盒" : "Network Sandbox"}</span>
       <span class="nsp-sub f-mono">
-        {zh ? "默认关闭 · 禁重定向 · 仅公网" : "Default off · No 3xx · Public only"}
+        {zh ? "默认关闭 · 禁跳转 · 仅公网" : "Default off · No redirect · Public only"}
       </span>
     </div>
   </header>
 
   {#if fullMaskBlocked}
-    <div class="nsp-warn" role="status" data-error-code="PRIVACY_MASK_BLOCKED">
-      {zh
-        ? "全防窥态已阻断探测与检索，敏感输出已遮罩。"
-        : "Probes and searches blocked in full mask mode."}
+    <div class="nsp-warn" role="status" data-error-code="PRIVACY_MASK_BLOCKED" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span>
+        {zh
+          ? "全防窥态已阻断探测与检索，敏感输出已遮罩。"
+          : "Probes and searches blocked in full mask mode."}
+      </span>
+      <button
+        type="button"
+        class="btn btn-xs"
+        onclick={() => setMaskingMode("head_tail")}
+      >
+        {zh ? "解除防窥" : "Unmask"}
+      </button>
     </div>
   {/if}
 

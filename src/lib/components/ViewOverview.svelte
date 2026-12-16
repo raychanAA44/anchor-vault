@@ -8,6 +8,7 @@
     appState,
     openQuickAdd,
     openSecurityAudit,
+    showPrivacyMaskBlockedToast,
     showToast,
   } from "../stores/appState.svelte";
   import {
@@ -222,11 +223,7 @@
     field: "password" | "login" | "totp",
   ): Promise<void> {
     if (fullMaskBlocked && field !== "login") {
-      showToast(
-        zh
-          ? "全防窥态已阻断明文复制"
-          : "Blocked in full privacy mask",
-      );
+      showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
       return;
     }
     const raw =
@@ -256,11 +253,7 @@
 
   async function copyEssentialSecret(cred: EssentialCredential): Promise<void> {
     if (fullMaskBlocked) {
-      showToast(
-        zh
-          ? "全防窥态已阻断明文复制"
-          : "Blocked in full privacy mask",
-      );
+      showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
       return;
     }
     const leaseKey = `ess:${cred.id}`;

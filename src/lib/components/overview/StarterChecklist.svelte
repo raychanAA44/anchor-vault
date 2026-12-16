@@ -112,12 +112,15 @@
               02
             {/if}
           </span>
-          <span class="sc-label">{zh ? "试 30s 隐私复制" : "Try 30s private copy"}</span>
+          <span
+            class="sc-label"
+            title={zh ? "按 ⌘K / Ctrl+K 全局检索凭据，点击复制体验 30 秒自动清空" : "Press ⌘K / Ctrl+K to search and click copy for 30s auto-clear"}
+          >{zh ? "快搜并试隐私复制" : "Search & private copy"}</span>
           {#if !step2Done}
             <button
               type="button"
               class="sc-act-btn"
-              title={zh ? "体验 30s 自动清空隐私复制" : "Try 30s auto-clear private copy"}
+              title={zh ? "按 ⌘K / Ctrl+K 全局检索后点击复制，体验 30 秒自动清空" : "Search via ⌘K / Ctrl+K and try 30s auto-clear copy"}
               onclick={() => {
                 onGuideCopy?.();
               }}
@@ -156,19 +159,9 @@
               04
             {/if}
           </span>
-          <span class="sc-label">{zh ? "接邮箱或体检" : "Connect mail or audit"}</span>
+          <span class="sc-label">{zh ? "体检或配对助手" : "Audit or pair tool"}</span>
           {#if !step4Done}
             <div class="sc-multi-acts">
-              <button
-                type="button"
-                class="sc-act-btn"
-                title={zh ? "前往邮箱中枢接入通道" : "Go to Mail Hub"}
-                onclick={() => {
-                  appState.page = "mail";
-                }}
-              >
-                {zh ? "接邮箱" : "Mail"}
-              </button>
               <button
                 type="button"
                 class="sc-act-btn"
@@ -176,6 +169,17 @@
                 onclick={openSecurityAudit}
               >
                 {zh ? "体检" : "Audit"}
+              </button>
+              <button
+                type="button"
+                class="sc-act-btn"
+                title={zh ? "打开底部控制台配对本地编码工具" : "Open console to pair coding tool"}
+                onclick={() => {
+                  appState.consoleOpen = true;
+                  appState.consoleTab = "mcp";
+                }}
+              >
+                {zh ? "配对助手" : "Pair Tool"}
               </button>
             </div>
           {/if}

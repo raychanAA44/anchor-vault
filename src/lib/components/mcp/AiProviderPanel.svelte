@@ -1,7 +1,12 @@
 <!-- Anchor Vault Wave R4-8 · 统一 AI Provider 引擎与脱敏审计面板 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { appState, showToast } from "../../stores/appState.svelte";
+  import {
+    appState,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../../stores/appState.svelte";
   import { entityTypeLabel } from "../../i18n";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { listEntities } from "../../stores/vaultStore.svelte";
@@ -249,6 +254,7 @@
       panelError = zh
         ? "防窥模式已暂停外部模型配置与测试，仅允许本机服务"
         : "External models paused in privacy mask; local services only";
+      showPrivacyMaskBlockedToast("测试外部模型", "Test external model");
       return;
     }
     busyTestId = p.id;
@@ -283,6 +289,7 @@
       panelError = zh
         ? "防窥模式已暂停删除外部模型，仅允许本机服务"
         : "External model deletion paused in privacy mask";
+      showPrivacyMaskBlockedToast("删除外部模型", "Delete external model");
       return;
     }
     confirmDeleteId = null;
@@ -312,6 +319,7 @@
       panelError = zh
         ? "防窥模式已暂停切换外部模型，仅允许本机服务"
         : "Cannot switch external model under privacy mask";
+      showPrivacyMaskBlockedToast("切换默认模型", "Switch default model");
       return;
     }
     panelError = null;
@@ -419,10 +427,19 @@
   </header>
 
   {#if fullMaskBlocked}
-    <div class="aip-banner warn" data-error-code="PRIVACY_MASK_BLOCKED">
-      {zh
-        ? "防窥模式已暂停外部模型配置与测试，仅允许本机服务"
-        : "External models paused in privacy mask; local services only"}
+    <div class="aip-banner warn" data-error-code="PRIVACY_MASK_BLOCKED" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span>
+        {zh
+          ? "防窥模式已暂停外部模型配置与测试，仅允许本机服务"
+          : "External models paused in privacy mask; local services only"}
+      </span>
+      <button
+        type="button"
+        class="btn btn-xs"
+        onclick={() => setMaskingMode("head_tail")}
+      >
+        {zh ? "解除防窥" : "Unmask"}
+      </button>
     </div>
   {/if}
 

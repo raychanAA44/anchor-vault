@@ -3,7 +3,13 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { appState, clearNotice, showToast } from "../stores/appState.svelte";
+  import {
+    appState,
+    clearNotice,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../stores/appState.svelte";
   import { openTarget } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
   import {
@@ -152,11 +158,7 @@
   ): Promise<void> {
     if (busyRequestId || appState.locked) return;
     if (approve && fullMaskBlocked) {
-      showToast(
-        zh
-          ? "全防窥遮蔽态已阻断批准"
-          : "Approval blocked in full privacy mask",
-      );
+      showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
       return;
     }
     busyRequestId = req.request_id;
@@ -177,11 +179,13 @@
           : (zh ? "已拒绝 MCP 授权请求" : "Rejected MCP authorization request"),
       );
     } catch (err) {
-      showToast(
-        isPrivacyMaskBlockedError(err)
-          ? (zh ? "全防窥遮蔽态已阻断此操作" : "Blocked in full privacy mask")
-          : extractMcpErrorMessage(err, zh ? "处理 MCP 授权失败" : "Failed to resolve MCP auth"),
-      );
+      if (isPrivacyMaskBlockedError(err)) {
+        showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
+      } else {
+        showToast(
+          extractMcpErrorMessage(err, zh ? "处理 MCP 授权失败" : "Failed to resolve MCP auth"),
+        );
+      }
     } finally {
       busyRequestId = null;
     }
@@ -258,6 +262,13 @@
         <span class="nb-mask f-mono" data-error-code="PRIVACY_MASK_BLOCKED">
           {zh ? "防窥已阻断" : "Blocked by mask"}
         </span>
+        <button
+          type="button"
+          class="nb-btn nb-btn-gold"
+          onclick={() => setMaskingMode("head_tail")}
+        >
+          {zh ? "解除防窥" : "Unmask"}
+        </button>
       {/if}
     </div>
     <div class="nb-actions">

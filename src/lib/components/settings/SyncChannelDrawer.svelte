@@ -8,6 +8,8 @@
   import {
     appState,
     closeSyncChannelDrawer,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
     showToast,
   } from "../../stores/appState.svelte";
   import {
@@ -272,6 +274,7 @@
       pairError = zh
         ? "当前处于全防窥遮蔽模式，请先切回标准掩码再生成配对码"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("生成配对码", "Generate pairing code");
       return;
     }
     pairBusy = true;
@@ -279,9 +282,12 @@
       pairSession = await createLanPairSession(180);
       pairNowMs = Date.now();
     } catch (err) {
-      pairError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断配对码生成" : "Blocked by full privacy mask")
-        : extractSyncIpcError(err, zh ? "生成配对码失败" : "Failed to generate pair session");
+      if (isPrivacyMaskBlockedError(err)) {
+        pairError = zh ? "全防窥遮蔽模式已阻断配对码生成" : "Blocked by full privacy mask";
+        showPrivacyMaskBlockedToast("生成配对码", "Generate pairing code");
+      } else {
+        pairError = extractSyncIpcError(err, zh ? "生成配对码失败" : "Failed to generate pair session");
+      }
     } finally {
       pairBusy = false;
     }
@@ -291,6 +297,7 @@
     if (!pairSession || appState.locked) return;
     if (fullMaskBlocked) {
       pairError = zh ? "全防窥遮蔽模式已阻断复制配对 URI" : "Clipboard copy blocked in full privacy mask";
+      showPrivacyMaskBlockedToast("复制配对码", "Copy pairing URI");
       return;
     }
     try {
@@ -360,6 +367,7 @@
       autofillError = zh
         ? "当前处于全防窥遮蔽模式，已阻断移动端索引导出"
         : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("导出索引", "Export index");
       return;
     }
     autofillBusy = true;
@@ -372,9 +380,12 @@
           : `Exported mobile autofill index (${autofillReceipt.entry_count} entries)`,
       );
     } catch (err) {
-      autofillError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "全防窥遮蔽模式已阻断索引导出" : "Blocked by full privacy mask")
-        : extractSyncIpcError(err, zh ? "导出移动端索引失败" : "Failed to export autofill index");
+      if (isPrivacyMaskBlockedError(err)) {
+        autofillError = zh ? "全防窥遮蔽模式已阻断索引导出" : "Blocked by full privacy mask";
+        showPrivacyMaskBlockedToast("导出索引", "Export index");
+      } else {
+        autofillError = extractSyncIpcError(err, zh ? "导出移动端索引失败" : "Failed to export autofill index");
+      }
     } finally {
       autofillBusy = false;
     }
@@ -687,10 +698,19 @@
               : "Encrypted with an isolated key, under 10 MiB, active logins and optional TOTP only."}
           </p>
           {#if fullMaskBlocked}
-            <div class="sc-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED">
-              {zh
-                ? "当前处于全防窥遮蔽态，移动端索引导出已自动锁定。"
-                : "Full privacy mask active: mobile index export is blocked."}
+            <div class="sc-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span>
+                {zh
+                  ? "当前处于全防窥遮蔽态，移动端索引导出已自动锁定。"
+                  : "Full privacy mask active: mobile index export is blocked."}
+              </span>
+              <button
+                type="button"
+                class="btn btn-xs"
+                onclick={() => setMaskingMode("head_tail")}
+              >
+                {zh ? "解除防窥" : "Unmask"}
+              </button>
             </div>
           {/if}
           {#if autofillError}

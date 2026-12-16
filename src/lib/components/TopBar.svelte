@@ -83,59 +83,61 @@
       <span>Anchor Vault</span>
     </div>
 
-    <div class="scope-wrap">
-      <button
-        type="button"
-        class="scope-pill"
-        class:open={scopeOpen}
-        aria-haspopup="listbox"
-        aria-expanded={scopeOpen}
-        aria-label={zh ? "切换档案作用域" : "Switch profile scope"}
-        onclick={() => { scopeOpen = !scopeOpen; }}
-      >
-        <span class="scope-dot" style={`background:${scopeAccent}`}></span>
-        <span class="scope-name">{scopeLabel}</span>
-        <VaultIcon name="chevron_down" size={12} />
-      </button>
+    {#if vaultStore.profiles.length > 1}
+      <div class="scope-wrap">
+        <button
+          type="button"
+          class="scope-pill"
+          class:open={scopeOpen}
+          aria-haspopup="listbox"
+          aria-expanded={scopeOpen}
+          aria-label={zh ? "切换档案作用域" : "Switch profile scope"}
+          onclick={() => { scopeOpen = !scopeOpen; }}
+        >
+          <span class="scope-dot" style={`background:${scopeAccent}`}></span>
+          <span class="scope-name">{scopeLabel}</span>
+          <VaultIcon name="chevron_down" size={12} />
+        </button>
 
-      {#if scopeOpen}
-        <div class="scope-menu" role="listbox" aria-label={zh ? "档案列表" : "Profiles"}>
-          <button
-            type="button"
-            role="option"
-            aria-selected={appState.activeProfileId === "all"}
-            class="scope-opt"
-            class:active={appState.activeProfileId === "all"}
-            onclick={() => selectScope("all")}
-          >
-            <span class="scope-dot" style="background:var(--gold)"></span>
-            <span class="scope-opt-name">{zh ? "全部档案" : "All Profiles"}</span>
-            {#if appState.activeProfileId === "all"}
-              <VaultIcon name="check" size={12} />
-            {/if}
-          </button>
-          {#each vaultStore.profiles as prof (prof.id)}
+        {#if scopeOpen}
+          <div class="scope-menu" role="listbox" aria-label={zh ? "档案列表" : "Profiles"}>
             <button
               type="button"
               role="option"
-              aria-selected={appState.activeProfileId === prof.id}
+              aria-selected={appState.activeProfileId === "all"}
               class="scope-opt"
-              class:active={appState.activeProfileId === prof.id}
-              onclick={() => selectScope(prof.id)}
+              class:active={appState.activeProfileId === "all"}
+              onclick={() => selectScope("all")}
             >
-              <span class="scope-dot" style={`background:${prof.accent_color || "var(--gold)"}`}></span>
-              <span class="scope-opt-name">{prof.name}</span>
-              {#if prof.is_default}
-                <span class="scope-tag">{zh ? "默认" : "Default"}</span>
-              {/if}
-              {#if appState.activeProfileId === prof.id}
+              <span class="scope-dot" style="background:var(--gold)"></span>
+              <span class="scope-opt-name">{zh ? "全部档案" : "All Profiles"}</span>
+              {#if appState.activeProfileId === "all"}
                 <VaultIcon name="check" size={12} />
               {/if}
             </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
+            {#each vaultStore.profiles as prof (prof.id)}
+              <button
+                type="button"
+                role="option"
+                aria-selected={appState.activeProfileId === prof.id}
+                class="scope-opt"
+                class:active={appState.activeProfileId === prof.id}
+                onclick={() => selectScope(prof.id)}
+              >
+                <span class="scope-dot" style={`background:${prof.accent_color || "var(--gold)"}`}></span>
+                <span class="scope-opt-name">{prof.name}</span>
+                {#if prof.is_default}
+                  <span class="scope-tag">{zh ? "默认" : "Default"}</span>
+                {/if}
+                {#if appState.activeProfileId === prof.id}
+                  <VaultIcon name="check" size={12} />
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <!-- 中翼：四主视图游标卡尺导航 -->
@@ -301,7 +303,7 @@
     width: 100%;
     padding: 6px 8px;
     border: 1px solid transparent;
-    border-radius: 3px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-1);
     font-size: 12px;

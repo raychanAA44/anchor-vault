@@ -1,7 +1,12 @@
 <!-- Anchor Vault Wave R4-3 · 外向 MCP Server 宿主控制与 60s 盲句柄审批面板 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { appState, showToast } from "../../stores/appState.svelte";
+  import {
+    appState,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../../stores/appState.svelte";
   import { claimClipboardLease, clearClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
   import { privateCopy } from "../../stores/vaultStore.svelte";
   import {
@@ -43,7 +48,51 @@
   let busyRevoke = $state(false);
   let busyRevokeLeaseId = $state<string | null>(null);
   let busyResolveId = $state<string | null>(null);
+  let busyHealthCheck = $state(false);
   let panelError = $state<string | null>(null);
+
+  type QuickPairTool = "claude-code" | "cursor" | "codex";
+  const QUICK_PAIR_PRESETS: Record<QuickPairTool, { id: string; name: string }> = {
+    "claude-code": { id: "claude-code", name: "Claude Code" },
+    cursor: { id: "cursor", name: "Cursor" },
+    codex: { id: "codex", name: "Codex" },
+  };
+  let quickPairTool = $state<QuickPairTool>("claude-code");
+  let quickPairExpanded = $state<boolean | null>(null);
+
+  const healthVaultUnlocked = $derived(!appState.locked && !(hostStatus?.vault_locked ?? false));
+  const healthHostListening = $derived(Boolean(hostStatus?.enabled));
+  const healthBridgePath = $derived(Boolean(hostStatus?.bridge_executable_path?.trim()));
+  const healthHasClient = $derived(clients.length > 0);
+  const allHealthGreen = $derived(
+    healthVaultUnlocked && healthHostListening && healthBridgePath && healthHasClient,
+  );
+  const isQuickPairOpen = $derived(
+    quickPairExpanded !== null ? quickPairExpanded : !allHealthGreen,
+  );
+
+  function selectQuickPairTool(tool: QuickPairTool): void {
+    quickPairTool = tool;
+    const preset = QUICK_PAIR_PRESETS[tool];
+    const presetIds = new Set(Object.values(QUICK_PAIR_PRESETS).map((p) => p.id));
+    const presetNames = new Set(Object.values(QUICK_PAIR_PRESETS).map((p) => p.name));
+    if (!newClientId.trim() || presetIds.has(newClientId.trim())) {
+      newClientId = preset.id;
+    }
+    if (!newClientName.trim() || presetNames.has(newClientName.trim())) {
+      newClientName = preset.name;
+    }
+  }
+
+  async function runQuickPairHealthCheck(): Promise<void> {
+    if (busyHealthCheck || appState.locked) return;
+    busyHealthCheck = true;
+    try {
+      await refreshAll();
+    } finally {
+      busyHealthCheck = false;
+    }
+  }
 
   let lastClearSeq = -1;
   let lastResolveSeq = -1;
@@ -122,6 +171,7 @@
       panelError = zh
         ? "防窥模式已暂停开启外向 MCP 宿主"
         : "Privacy mask pauses enabling outward MCP host";
+      showPrivacyMaskBlockedToast("开启宿主", "Enable host");
       return;
     }
     busyToggle = true;
@@ -134,9 +184,12 @@
           : (zh ? "外向 MCP 宿主已关闭" : "Outward MCP host stopped"),
       );
     } catch (err) {
-      panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
-        : extractMcpErrorMessage(err, zh ? "切换外向 MCP 宿主失败" : "Failed to toggle MCP host");
+      if (isPrivacyMaskBlockedError(err)) {
+        panelError = zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask";
+        showPrivacyMaskBlockedToast("开启宿主", "Enable host");
+      } else {
+        panelError = extractMcpErrorMessage(err, zh ? "切换外向 MCP 宿主失败" : "Failed to toggle MCP host");
+      }
     } finally {
       busyToggle = false;
     }
@@ -148,6 +201,7 @@
       panelError = zh
         ? "防窥模式已暂停新增白名单"
         : "Privacy mask pauses adding clients";
+      showPrivacyMaskBlockedToast("新增客户端", "Add client");
       return;
     }
     const cid = newClientId.trim();
@@ -175,9 +229,12 @@
       hostStatus = await getMcpStatus();
       showToast(zh ? `已加入 MCP 白名单：${cname}` : `Added MCP client: ${cname}`);
     } catch (err) {
-      panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
-        : extractMcpErrorMessage(err, zh ? "新增白名单失败" : "Failed to add client");
+      if (isPrivacyMaskBlockedError(err)) {
+        panelError = zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask";
+        showPrivacyMaskBlockedToast("新增客户端", "Add client");
+      } else {
+        panelError = extractMcpErrorMessage(err, zh ? "新增白名单失败" : "Failed to add client");
+      }
     } finally {
       busyWhitelist = false;
     }
@@ -189,6 +246,7 @@
       panelError = zh
         ? "防窥模式已暂停移除白名单"
         : "Privacy mask pauses removing clients";
+      showPrivacyMaskBlockedToast("移除客户端", "Remove client");
       return;
     }
     busyWhitelist = true;
@@ -245,6 +303,7 @@
       panelError = zh
         ? "防窥模式已暂停复制客户端配置"
         : "Privacy mask pauses copying client config";
+      showPrivacyMaskBlockedToast("复制配置", "Copy config");
       return;
     }
     try {
@@ -270,6 +329,7 @@
       panelError = zh
         ? "防窥模式已暂停复制握手令牌"
         : "Privacy mask pauses copying handshake token";
+      showPrivacyMaskBlockedToast("复制令牌", "Copy token");
       return;
     }
     try {
@@ -301,6 +361,7 @@
       panelError = zh
         ? "防窥模式已暂停批准盲句柄"
         : "Privacy mask pauses approving blind handle";
+      showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
       return;
     }
     busyResolveId = requestId;
@@ -319,9 +380,12 @@
           : (zh ? "已拒绝 MCP 授权请求" : "Rejected MCP auth request"),
       );
     } catch (err) {
-      panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
-        : extractMcpErrorMessage(err, zh ? "处理授权请求失败" : "Failed to resolve request");
+      if (isPrivacyMaskBlockedError(err)) {
+        panelError = zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask";
+        showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
+      } else {
+        panelError = extractMcpErrorMessage(err, zh ? "处理授权请求失败" : "Failed to resolve request");
+      }
     } finally {
       busyResolveId = null;
     }
@@ -342,9 +406,12 @@
           : `Revoked ${res.revoked_leases_count} leases, ${res.revoked_register_sessions_count} sessions, killed ${res.killed_children_count} children`,
       );
     } catch (err) {
-      panelError = isPrivacyMaskBlockedError(err)
-        ? (zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask")
-        : extractMcpErrorMessage(err, zh ? "吊销全部租约失败" : "Failed to revoke all leases");
+      if (isPrivacyMaskBlockedError(err)) {
+        panelError = zh ? "防窥模式已阻断此操作" : "Blocked by privacy mask";
+        showPrivacyMaskBlockedToast("吊销租约", "Revoke leases");
+      } else {
+        panelError = extractMcpErrorMessage(err, zh ? "吊销全部租约失败" : "Failed to revoke all leases");
+      }
     } finally {
       busyRevoke = false;
     }
@@ -471,6 +538,114 @@
     <span>{zh ? `注册会话 ${hostStatus?.active_register_sessions_count ?? 0}` : `reg ${hostStatus?.active_register_sessions_count ?? 0}`}</span>
   </div>
 
+  <!-- 首日 30 秒快速配对与连接体检卡片 -->
+  <section class="mhp-qp" data-mcp-quick-pair="true" aria-label={zh ? "快速配对与连接体检" : "Quick Pair & Health Check"}>
+    <div class="mhp-qp-head">
+      <div class="mhp-qp-title-row">
+        <span class="mhp-qp-title">{zh ? "快速配对与连接体检" : "Quick Pair & Check"}</span>
+        <span class="mhp-qp-state f-mono" class:ok={allHealthGreen}>
+          {allHealthGreen ? (zh ? "4/4 就绪" : "4/4 Ready") : (zh ? "待完成" : "Setup")}
+        </span>
+      </div>
+      <div class="mhp-qp-head-acts">
+        <button
+          type="button"
+          class="btn btn-xs"
+          disabled={busyHealthCheck || appState.locked}
+          onclick={() => { void runQuickPairHealthCheck(); }}
+        >
+          {zh ? "连接体检" : "Check"}
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs"
+          onclick={() => { quickPairExpanded = !isQuickPairOpen; }}
+        >
+          {isQuickPairOpen ? (zh ? "收起" : "Hide") : (zh ? "展开" : "Show")}
+        </button>
+      </div>
+    </div>
+
+    {#if isQuickPairOpen}
+      <div class="mhp-qp-body">
+        <div class="mhp-qp-step">
+          <span class="mhp-qp-step-label">{zh ? "1. 选择工具" : "1. Tool"}</span>
+          <div class="mhp-qp-pills" role="group" aria-label={zh ? "编码工具预设" : "Coding tool presets"}>
+            {#each (["claude-code", "cursor", "codex"] as const) as toolKey}
+              <button
+                type="button"
+                class="mhp-qp-pill"
+                class:active={quickPairTool === toolKey}
+                onclick={() => selectQuickPairTool(toolKey)}
+              >
+                {QUICK_PAIR_PRESETS[toolKey].name}
+              </button>
+            {/each}
+          </div>
+          <div class="mhp-qp-copy-acts">
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={appState.locked}
+              onclick={() => { void copyMcpConfigSnippet(quickPairTool); }}
+            >
+              {zh ? "复制配置" : "Copy Config"}
+            </button>
+            {#if issuedHandshakeToken}
+              <button
+                type="button"
+                class="btn btn-xs"
+                disabled={appState.locked}
+                onclick={() => { void copyHandshakeToken(); }}
+              >
+                {zh ? "复制令牌" : "Copy Token"}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="mhp-qp-checks">
+          <div class="mhp-qp-check">
+            <span class="mhp-qp-light" class:ok={healthVaultUnlocked}></span>
+            <span class="mhp-qp-check-name">{zh ? "金库状态" : "Vault"}</span>
+            <span class="mhp-qp-check-val f-mono">
+              {healthVaultUnlocked ? (zh ? "已解锁" : "Unlocked") : (zh ? "已锁定" : "Locked")}
+            </span>
+          </div>
+          <div class="mhp-qp-check">
+            <span class="mhp-qp-light" class:ok={healthHostListening}></span>
+            <span class="mhp-qp-check-name">{zh ? "宿主监听" : "Host"}</span>
+            <span class="mhp-qp-check-val f-mono">
+              {healthHostListening ? (zh ? "监听中" : "Listening") : (zh ? "未开启" : "Stopped")}
+            </span>
+          </div>
+          <div class="mhp-qp-check">
+            <span class="mhp-qp-light" class:ok={healthBridgePath}></span>
+            <span class="mhp-qp-check-name">{zh ? "本地桥���路径" : "Bridge Path"}</span>
+            <span class="mhp-qp-check-val f-mono">
+              {healthBridgePath ? (zh ? "已就绪" : "Ready") : (zh ? "未检测到" : "Missing")}
+            </span>
+          </div>
+          <div class="mhp-qp-check">
+            <span class="mhp-qp-light" class:ok={healthHasClient}></span>
+            <span class="mhp-qp-check-name">{zh ? "信任客户端" : "Trusted Client"}</span>
+            <span class="mhp-qp-check-val f-mono">
+              {healthHasClient ? (zh ? `${clients.length} 个` : `${clients.length}`) : (zh ? "未配对" : "None")}
+            </span>
+          </div>
+        </div>
+
+        {#if allHealthGreen}
+          <div class="mhp-qp-ready">
+            {zh
+              ? "连接就绪：在编码工具中让助手查询或执行凭据，顶部将弹出授权条供您一键放行。"
+              : "Ready: ask your coding tool to run a credential check, then approve on the top banner."}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </section>
+
   <div class="mhp-endpoint-bar f-mono">
     <span class="mhp-endpoint-label">{zh ? "本地端点" : "Endpoint"}</span>
     <code class="mhp-endpoint-val">{MCP_LOCAL_ENDPOINT}</code>
@@ -485,10 +660,19 @@
   </div>
 
   {#if fullMaskBlocked}
-    <div class="mhp-mask-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED">
-      {zh
-        ? "防窥模式已暂停开启宿主、白名单变更与授权批准（仍允许停止或吊销）"
-        : "Privacy mask pauses host enable, whitelist edits, and approvals (stop/revoke still allowed)"}
+    <div class="mhp-mask-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span>
+        {zh
+          ? "防窥模式已暂停开启宿主、白名单变更与授权批准（仍允许停止或吊销）"
+          : "Privacy mask pauses host enable, whitelist edits, and approvals (stop/revoke still allowed)"}
+      </span>
+      <button
+        type="button"
+        class="btn btn-xs"
+        onclick={() => setMaskingMode("head_tail")}
+      >
+        {zh ? "解除防窥" : "Unmask"}
+      </button>
     </div>
   {/if}
 
@@ -989,5 +1173,137 @@
     align-items: center;
     gap: 5px;
     flex-shrink: 0;
+  }
+  .mhp-qp {
+    padding: 8px 10px;
+    border: 1px solid var(--l-1);
+    border-radius: 8px;
+    background: var(--bg-1);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mhp-qp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mhp-qp-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .mhp-qp-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--t-1);
+  }
+  .mhp-qp-state {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-0);
+    color: var(--t-3);
+  }
+  .mhp-qp-state.ok {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .mhp-qp-head-acts {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .mhp-qp-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mhp-qp-step {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .mhp-qp-step-label {
+    font-size: 11px;
+    color: var(--t-3);
+  }
+  .mhp-qp-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .mhp-qp-pill {
+    padding: 2px 8px;
+    font-size: 11px;
+    border-radius: 6px;
+    border: 1px solid var(--l-2);
+    background: var(--bg-0);
+    color: var(--t-3);
+    cursor: pointer;
+  }
+  .mhp-qp-pill.active {
+    border-color: var(--l-g);
+    background: var(--act);
+    color: var(--gold);
+  }
+  .mhp-qp-copy-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .mhp-qp-checks {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+  }
+  .mhp-qp-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 7px;
+    border: 1px solid var(--l-1);
+    border-radius: 6px;
+    background: var(--bg-0);
+    font-size: 11px;
+  }
+  .mhp-qp-light {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
+  }
+  .mhp-qp-light.ok {
+    background: var(--ok);
+  }
+  .mhp-qp-check-name {
+    color: var(--t-3);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mhp-qp-check-val {
+    color: var(--t-1);
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+  .mhp-qp-ready {
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
+    background: color-mix(in srgb, var(--ok) 10%, transparent);
+    color: var(--t-1);
+    font-size: 11px;
+    line-height: 1.45;
   }
 </style>

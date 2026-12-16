@@ -136,6 +136,32 @@
 
   const activeSubOptions = $derived(getSubcategoriesForDomain(customDomain));
 
+  const samePlatformCount = $derived.by(() => {
+    const pid = selectedSpec?.id?.trim().toLowerCase() ?? "";
+    const domains = (selectedSpec?.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean);
+    const nameKey = (selectedSpec?.display_name ?? customName).trim().toLowerCase();
+    if (!pid && !nameKey) return 0;
+    const seen = new Set<string>();
+    for (const acc of vaultStore.quickAccounts) {
+      const aPid = (acc.platform_id ?? "").trim().toLowerCase();
+      const aName = (acc.display_name ?? "").trim().toLowerCase();
+      if ((pid && aPid === pid) || (nameKey && aName === nameKey)) {
+        seen.add(`qa:${acc.id}`);
+      }
+    }
+    for (const ent of vaultStore.entities) {
+      if (ent.entity_type !== "platform_account" && ent.entity_type !== "cloud_account") continue;
+      if (seen.has(`qa:${ent.id}`)) continue;
+      const eName = (ent.display_name ?? "").trim().toLowerCase();
+      const hitDomain = domains.some((d) => eName.includes(d));
+      const hitName = Boolean(nameKey && (eName === nameKey || eName.startsWith(`${nameKey} `)));
+      if (hitDomain || hitName) {
+        seen.add(`ent:${ent.id}`);
+      }
+    }
+    return seen.size;
+  });
+
   function resetAndInit() {
     const ctx = appState.quickAddContext;
     targetProfileId =
@@ -382,16 +408,29 @@
               </div>
             </button>
 
-            <!-- 默认档案咬合下拉胶囊 -->
-            <label class="qa-prof-bind">
-              <span class="qa-prof-k">{zh ? "档案" : "Profile"}</span>
-              <select class="qa-select" bind:value={targetProfileId} aria-label={zh ? "归属档案" : "Target profile"}>
-                {#each vaultStore.profiles as prof (prof.id)}
-                  <option value={prof.id}>{prof.name}</option>
-                {/each}
-              </select>
-            </label>
+            <!-- 默认档案咬合下拉胶囊（单档案且无同平台重复时静默隐藏） -->
+            {#if vaultStore.profiles.length > 1 || samePlatformCount >= 1}
+              <label class="qa-prof-bind">
+                <span class="qa-prof-k">{zh ? "档案" : "Profile"}</span>
+                <select class="qa-select" bind:value={targetProfileId} aria-label={zh ? "归属档案" : "Target profile"}>
+                  {#each vaultStore.profiles as prof (prof.id)}
+                    <option value={prof.id}>{prof.name}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
           </div>
+
+          {#if samePlatformCount >= 1}
+            <div class="qa-iso-hint" data-qa-isolation-hint="true" role="status">
+              <VaultIcon name="shield" size={13} />
+              <span>
+                {zh
+                  ? "该平台已有存量账号，可按需启用分组隔离以防关联"
+                  : "Existing account found on this platform; consider group isolation"}
+              </span>
+            </div>
+          {/if}
 
           {#if !selectedSpec}
             <div class="qa-row-2">
@@ -636,6 +675,18 @@
     justify-content: space-between;
     padding: 13px 18px;
     border-bottom: 1px solid var(--l-1);
+  }
+  .qa-iso-hint {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--l-g);
+    background: var(--act);
+    color: var(--gold);
+    font-size: 11.5px;
+    line-height: 1.45;
   }
   .qa-head-l {
     display: flex;

@@ -6,7 +6,12 @@
 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { appState, showToast } from "../../stores/appState.svelte";
+  import {
+    appState,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     exportPolicyPack,
@@ -130,6 +135,7 @@
       panelError = zh
         ? "防窥模式已暂停编辑与保存用户覆写"
         : "Privacy mask pauses editing and saving user overrides";
+      showPrivacyMaskBlockedToast("保存覆写", "Save override");
       return;
     }
     panelError = null;
@@ -207,6 +213,7 @@
       panelError = zh
         ? "全防窥遮蔽态已阻断导入离线政策包"
         : "Import blocked in full privacy mask";
+      showPrivacyMaskBlockedToast("导入政策包", "Import policy pack");
       return;
     }
     const content = (rawJson ?? packImportText).trim();
@@ -307,10 +314,19 @@
   </header>
 
   {#if fullMaskBlocked}
-    <div class="pp-mask-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED">
-      {zh
-        ? "防窥模式已暂停外部刷新与离线政策包导入（仍可只读查看）"
-        : "Privacy mask pauses external refresh and policy pack import (read-only allowed)"}
+    <div class="pp-mask-warn f-mono" role="alert" data-error-code="PRIVACY_MASK_BLOCKED" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span>
+        {zh
+          ? "防窥模式已暂停外部刷新与离线政策包导入（仍可只读查看）"
+          : "Privacy mask pauses external refresh and policy pack import (read-only allowed)"}
+      </span>
+      <button
+        type="button"
+        class="btn btn-xs"
+        onclick={() => setMaskingMode("head_tail")}
+      >
+        {zh ? "解除防窥" : "Unmask"}
+      </button>
     </div>
   {/if}
 

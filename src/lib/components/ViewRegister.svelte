@@ -4,7 +4,7 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, showPrivacyMaskBlockedToast, showToast } from "../stores/appState.svelte";
   import {
     vaultStore,
     hasTauriRuntime,
@@ -15,6 +15,9 @@
     commitQuickRegistration,
     getActiveMailOtp,
     setActiveMailOtp,
+    importEml,
+    upsertEntity,
+    setVaultSubView,
     privateCopy,
     type RegistrationDraftInput,
   } from "../stores/vaultStore.svelte";
@@ -98,7 +101,7 @@
   let lastHandledPulseSeq = $state(0);
   let unlistenOtp: UnlistenFn | null = null;
   let nowMs = $state(Date.now());
-  let recentCreated = $state<{ id: string; name: string; domain: string; login: string }[]>([]);
+  let recentCreated = $state<{ id: string; name: string; domain: string; login: string; isPaid?: boolean }[]>([]);
   let holdProgress = $state(0);
   let commitPulseSeq = $state(0);
 
@@ -225,12 +228,75 @@
     }
   }
 
+  const PAID_SUBCATEGORIES = new Set([
+    "ai",
+    "productivity",
+    "video",
+    "music",
+    "cloud_host",
+    "network_domain",
+    "tools",
+    "code",
+  ]);
+  let noMailTipDismissed = $state(false);
+  let emlImporting = $state(false);
+  let emlInputEl = $state<HTMLInputElement | null>(null);
+
+  async function handleLoadLocalEml(ev: Event): Promise<void> {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    emlImporting = true;
+    try {
+      const rawText = await file.text();
+      if (!rawText.trim()) {
+        showToast(zh ? "所选邮件文件为空" : "Selected email file is empty");
+        return;
+      }
+      if (!hasTauriRuntime()) {
+        showToast(
+          zh
+            ? "预览态已读取本地邮件，连接桌面端即可自动提取验证码"
+            : "Local mail loaded; connect desktop to extract code",
+        );
+        return;
+      }
+      let mailboxId = vaultStore.entities.find((e) => e.entity_type === "email")?.id ?? "";
+      if (!mailboxId) {
+        const candidate = draft.loginIdentifier.trim();
+        const addr = candidate.includes("@") ? candidate : "local-inbox@offline.local";
+        const created = await upsertEntity({
+          display_name: addr,
+          attributes: { kind: "email", address: addr, provider: "local_offline" },
+        });
+        mailboxId = created.id;
+      }
+      const res = await importEml({
+        mailbox_entity_id: mailboxId,
+        filename: file.name,
+        raw_eml_text: rawText,
+      });
+      if (!res) {
+        showToast(zh ? "本地邮件导入失败，请确认文件格式" : "Failed to import local email");
+        return;
+      }
+      await getActiveMailOtp().catch(() => {});
+      showToast(zh ? "已解析本地验证邮件，可在底沿一键复制验证码" : "Verification email parsed");
+    } catch {
+      showToast(zh ? "本地邮件解析失败" : "Failed to parse local email");
+    } finally {
+      emlImporting = false;
+    }
+  }
+
   function handleCommit(): void {
     const record = commitQuickRegistration(draft);
     commitPulseSeq += 1;
     dispatchBehavior("settle", { gestureId: `register:commit:${commitPulseSeq}`, target: record.id });
+    const isPaid = PAID_SUBCATEGORIES.has(selectedSpec.subcategory);
     recentCreated = [
-      { id: record.id, name: record.display_name, domain: record.domain ?? "", login: record.login_identifier ?? "" },
+      { id: record.id, name: record.display_name, domain: record.domain ?? "", login: record.login_identifier ?? "", isPaid },
       ...recentCreated.slice(0, 4),
     ];
     showToast(zh ? `已入库：${record.display_name}` : `Committed: ${record.display_name}`);
@@ -275,7 +341,7 @@
   async function copyPassiveOtp(): Promise<void> {
     if (!passiveOtp) return;
     if (fullMaskBlocked) {
-      showToast(zh ? "公共防窥态已拦截明文复制" : "Blocked in privacy mask mode");
+      showPrivacyMaskBlockedToast("复制验证码", "copying verification code");
       return;
     }
     try {
@@ -357,6 +423,40 @@
     onManualCustom={handleManualCustom}
   />
 
+  {#if vaultStore.mailChannels.length === 0 && !noMailTipDismissed && !passiveOtp}
+    <div class="reg-nomail-lane" data-reg-no-mail-lane="true" role="status">
+      <span class="reg-nomail-text">
+        {zh
+          ? "未配置邮箱也能直接排雷建档；收码时可随时拖入本地验证邮件"
+          : "Pre-check & save works without email; drop a local verification email anytime"}
+      </span>
+      <input
+        bind:this={emlInputEl}
+        type="file"
+        accept=".eml,message/rfc822"
+        class="reg-nomail-file"
+        onchange={(ev) => void handleLoadLocalEml(ev)}
+      />
+      <div class="reg-nomail-acts">
+        <button
+          type="button"
+          class="btn btn-xs btn-gold"
+          disabled={emlImporting}
+          onclick={() => emlInputEl?.click()}
+        >
+          {emlImporting ? (zh ? "解析中" : "Loading") : (zh ? "导入邮件" : "Load Mail")}
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs"
+          onclick={() => { noMailTipDismissed = true; }}
+        >
+          {zh ? "稍后绑定" : "Later"}
+        </button>
+      </div>
+    </div>
+  {/if}
+
   <div class="reg-scroll">
     <div class="reg-body">
       <div class="reg-l2-split">
@@ -391,18 +491,34 @@
           <div class="rr-head">{zh ? "本会话新入库" : "Just Committed"}</div>
           <div class="rr-list">
             {#each recentCreated as item (item.id)}
-              <button
-                type="button"
-                class="rr-row"
-                onclick={() => {
-                  appState.focusVaultId = item.id;
-                  appState.page = "vault";
-                }}
-              >
-                <BrandLogo domain={item.domain} name={item.name} size="xs" />
-                <span class="rr-name">{item.name}</span>
-                <span class="rr-login f-mono">{item.login}</span>
-              </button>
+              <div class="rr-item-wrap">
+                <button
+                  type="button"
+                  class="rr-row"
+                  onclick={() => {
+                    appState.focusVaultId = item.id;
+                    appState.page = "vault";
+                  }}
+                >
+                  <BrandLogo domain={item.domain} name={item.name} size="xs" />
+                  <span class="rr-name">{item.name}</span>
+                  <span class="rr-login f-mono">{item.login}</span>
+                </button>
+                {#if item.isPaid}
+                  <button
+                    type="button"
+                    class="btn btn-xs rr-bill-btn"
+                    title={zh ? "前往订阅账本记录费用" : "Record billing in ledger"}
+                    onclick={() => {
+                      appState.focusVaultId = item.id;
+                      setVaultSubView("ledger");
+                      appState.page = "vault";
+                    }}
+                  >
+                    {zh ? "记账" : "Billing"}
+                  </button>
+                {/if}
+              </div>
             {/each}
           </div>
         </aside>
@@ -586,5 +702,51 @@
   .otp-copy-btn.copied {
     color: var(--ok);
     background: color-mix(in srgb, var(--ok) 12%, transparent);
+  }
+  .reg-nomail-lane {
+    margin-bottom: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--l-1);
+    border-radius: 10px;
+    background: var(--bg-2);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .reg-nomail-text {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--t-2);
+    flex: 1 1 240px;
+  }
+  .reg-nomail-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .reg-nomail-file {
+    display: none;
+  }
+  .rr-item-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .rr-bill-btn {
+    border: 1px solid var(--l-g);
+    background: var(--act);
+    color: var(--gold);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .rr-bill-btn:hover {
+    background: color-mix(in srgb, var(--gold) 16%, transparent);
   }
 </style>
