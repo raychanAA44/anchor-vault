@@ -12,6 +12,7 @@ pub mod biometric;
 pub mod bip39;
 pub mod clipboard;
 pub mod crypto;
+pub mod emergency_kit_pdf;
 pub mod entities;
 pub mod fingerprint;
 pub mod import;

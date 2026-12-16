@@ -85,6 +85,229 @@ pub fn vault_machine_identity_list(
     state.with_session(|session| crate::core::audit_chain::list_machine_identities(session.db.conn()))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportEmergencyKitPdfRequest {
+    pub output_path: String,
+    pub recovery_phrase_words: Vec<String>,
+    #[serde(default)]
+    pub paper_size: crate::core::emergency_kit_pdf::EmergencyKitPaperSize,
+    pub reauth: crate::ipc::VerifyReauthRequest,
+    #[serde(default)]
+    pub confirm_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportEmergencyKitPdfResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub vault_fingerprint: String,
+    pub paper_size: String,
+    pub audit_seq: u64,
+    pub exported_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ms: Option<i64>,
+}
+
+fn extract_main_hwnd_for_security(app: &tauri::AppHandle) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        app.get_webview_window("main")
+            .and_then(|win| win.hwnd().ok())
+            .map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Wave R5-1 需求 2：纯离线导出单页矢量 PDF 急救卡（强制防窥阻断 + 二次人类鉴权 + 零临时明文 + 审计链落盘）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_export_emergency_kit_pdf(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    request: ExportEmergencyKitPdfRequest,
+) -> Result<ExportEmergencyKitPdfResponse, IpcError> {
+    // 1. 锁屏态硬阻断
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止导出急救卡"));
+    }
+    // 2. 公共防窥模式硬阻断（PRIVACY_MASK_BLOCKED）
+    assert_sensitive_action_allowed(state.inner(), "emergency_kit_export")?;
+    // 3. 强制二次人类鉴权（主口令或 Windows Hello）
+    let hwnd = extract_main_hwnd_for_security(&app);
+    state.verify_reauth(&request.reauth, hwnd)?;
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "reauth_verified", "percent": 25 }),
+    );
+
+    // 4. 校验用户指定的目标路径（绝不写入临时目录）
+    let output_path = state.validate_export_output_path(&request.output_path)?;
+    let now_ms = envelope::now_millis();
+    let exported_date_iso = format_utc_date_from_ms(now_ms);
+
+    let vault_id = state
+        .envelope_snapshot()?
+        .and_then(|env| env.vault_id)
+        .unwrap_or_else(|| "offline-vault".to_string());
+
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "rendering_vector_pdf", "percent": 55 }),
+    );
+    let (pdf_bytes, vault_fingerprint) = crate::core::emergency_kit_pdf::render_emergency_kit_pdf(
+        &vault_id,
+        &request.recovery_phrase_words,
+        request.paper_size,
+        &exported_date_iso,
+    )?;
+
+    // 5. 直接写入目标路径（不落系统临时目录明文）
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "writing_atomic", "percent": 80 }),
+    );
+    std::fs::write(&output_path, pdf_bytes.as_slice())
+        .map_err(|e| IpcError::storage(format!("写入矢量 PDF 急救卡失败: {e}")))?;
+    let size_bytes = pdf_bytes.len() as u64;
+
+    // 6. 写入防篡改审计链并同步灾备状态
+    let (audit_seq, verified_at_ms) = state.with_session(|session| {
+        let receipt = crate::core::audit_chain::append_audit_event(
+            session.db.conn(),
+            "emergency_kit_export",
+            "human",
+            None,
+            &serde_json::json!({
+                "paper_size": request.paper_size.label(),
+                "size_bytes": size_bytes,
+                "vault_fingerprint": vault_fingerprint,
+            }),
+            now_ms,
+        )?;
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES ('emergency_kit_exported_at_ms', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                rusqlite::params![now_ms.to_string()],
+            )
+            .map_err(|e| IpcError::storage(format!("写入急救卡导出时间戳失败: {e}")))?;
+        let verified = if request.confirm_verified.unwrap_or(false) {
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO _meta (key, value) VALUES ('emergency_kit_verified_at_ms', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    rusqlite::params![now_ms.to_string()],
+                )
+                .map_err(|e| IpcError::storage(format!("写入灾备核验状态失败: {e}")))?;
+            Some(now_ms)
+        } else {
+            None
+        };
+        Ok((receipt.seq, verified))
+    })?;
+
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "done", "percent": 100 }),
+    );
+    Ok(ExportEmergencyKitPdfResponse {
+        output_path: output_path.to_string_lossy().to_string(),
+        size_bytes,
+        vault_fingerprint,
+        paper_size: request.paper_size.label().to_string(),
+        audit_seq,
+        exported_at_ms: now_ms,
+        verified_at_ms,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_confirm_emergency_kit_verified(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    let now_ms = envelope::now_millis();
+    state.with_session(|session| {
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES ('emergency_kit_verified_at_ms', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                rusqlite::params![now_ms.to_string()],
+            )
+            .map_err(|e| IpcError::storage(format!("写入灾备核验时间戳失败: {e}")))?;
+        let _ = crate::core::audit_chain::append_audit_event(
+            session.db.conn(),
+            "emergency_kit_verified",
+            "human",
+            None,
+            &serde_json::json!({ "verified": true }),
+            now_ms,
+        );
+        read_emergency_kit_status(session.db.conn())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_emergency_kit_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    state.with_session(|session| read_emergency_kit_status(session.db.conn()))
+}
+
+fn read_emergency_kit_status(
+    conn: &rusqlite::Connection,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    use rusqlite::OptionalExtension;
+    let exported_at_ms: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = 'emergency_kit_exported_at_ms';",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取急救卡导出状态失败: {e}")))?
+        .and_then(|s| s.parse::<i64>().ok());
+    let verified_at_ms: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = 'emergency_kit_verified_at_ms';",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取灾备核验状态失败: {e}")))?
+        .and_then(|s| s.parse::<i64>().ok());
+    Ok(crate::core::emergency_kit_pdf::EmergencyKitStatusDto {
+        exported_at_ms,
+        verified_at_ms,
+    })
+}
+
+fn format_utc_date_from_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    // Howard Hinnant civil_from_days algorithm (zero external crate)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 // ---------------------------------------------------------------------------
 // P1B：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 空闲安全偏好
 // ---------------------------------------------------------------------------
