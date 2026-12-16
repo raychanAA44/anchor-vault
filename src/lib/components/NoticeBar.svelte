@@ -12,6 +12,7 @@
   } from "../stores/appState.svelte";
   import { openTarget } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
+  import AgenticAutofillBanner from "./autofill/AgenticAutofillBanner.svelte";
   import {
     extractMcpErrorMessage,
     isPrivacyMaskBlockedError,
@@ -344,6 +345,10 @@
     </div>
   {/if}
 {/if}
+
+<AgenticAutofillBanner
+  stacked={Boolean(appState.notice || (activeMcpAuth && activeMcpSecs > 0))}
+/>
 
 <style>
   .notice-bar {

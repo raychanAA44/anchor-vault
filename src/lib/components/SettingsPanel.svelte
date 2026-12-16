@@ -19,6 +19,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import DiagnosticExportPanel from "./settings/DiagnosticExportPanel.svelte";
+  import BrowserBridgeCard from "./settings/BrowserBridgeCard.svelte";
   import {
     appState,
     openSyncChannelDrawer,
@@ -1894,6 +1895,7 @@
           <button class="btn btn-xs" onclick={lockVault}>{t("settings_lock")}</button>
         </div>
       </section>
+      <BrowserBridgeCard />
       {/if}
       {#if activeTab === "general"}
       <section class="st-section st-about" data-section="04">

@@ -86,6 +86,7 @@
   } from "./lib/stores/vaultStore.svelte";
   import type { MailOtpBannerDto } from "./lib/types";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { enterLockMode, enterMainMode, getWindowMode, subscribeCloseRequested, subscribeVisibilityBlur } from "./lib/windowMode";
   import {
     disposeLifecycleGuard,
@@ -291,6 +292,8 @@
   let unlistenPrivacyMask: UnlistenFn | null = null;
   let unlistenMcpAuth: UnlistenFn | null = null;
   let unlistenMcpStatus: UnlistenFn | null = null;
+  let unlistenUnlocked: UnlistenFn | null = null;
+  let unlistenNativeWake: UnlistenFn | null = null;
 
   /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
   function handleMailOtpEvent(payload: MailOtpBannerDto): void {
@@ -347,6 +350,10 @@
       unlistenMcpAuth = null;
       unlistenMcpStatus?.();
       unlistenMcpStatus = null;
+      unlistenUnlocked?.();
+      unlistenUnlocked = null;
+      unlistenNativeWake?.();
+      unlistenNativeWake = null;
     };
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
@@ -428,6 +435,20 @@
       notifyMcpStatusChanged(event.payload);
     }).then((fn) => {
       unlistenMcpStatus = fn;
+    }).catch(() => {});
+    void listen("vault://unlocked", () => {
+      if (appState.locked) {
+        appState.locked = false;
+        void bootstrap().catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenUnlocked = fn;
+    }).catch(() => {});
+    void listen("vault://native-wake-requested", () => {
+      const win = getCurrentWindow();
+      void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
+    }).then((fn) => {
+      unlistenNativeWake = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
