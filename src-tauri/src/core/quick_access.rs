@@ -197,6 +197,29 @@ pub fn capture_foreground_hwnd() {
     PREV_FOREGROUND_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 }
 
+pub fn ensure_quick_access_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, IpcError> {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    if let Some(existing) = app.get_webview_window(QUICK_ACCESS_WINDOW_LABEL) {
+        return Ok(existing);
+    }
+    WebviewWindowBuilder::new(
+        app,
+        QUICK_ACCESS_WINDOW_LABEL,
+        WebviewUrl::App("index.html?mode=quick-access".into()),
+    )
+    .title("Anchor Vault Quick Access")
+    .inner_size(560.0, 420.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .center()
+    .build()
+    .map_err(|err| IpcError::storage(format!("创建悬浮快取窗口失败：{err}")))
+}
+
 #[cfg(not(windows))]
 pub fn capture_foreground_hwnd() {}
 
@@ -332,14 +355,19 @@ pub fn start_hotkey_listener(
                             restore_foreground_hwnd();
                         } else {
                             capture_foreground_hwnd();
+                            let _ = win.center();
                             let _ = win.show();
                             let _ = win.set_focus();
                             set_ephemeral_visible(true);
                         }
-                    } else if let Some(main_win) = app.get_webview_window("main") {
+                    } else {
                         capture_foreground_hwnd();
-                        let _ = main_win.show();
-                        let _ = main_win.set_focus();
+                        if let Ok(win) = ensure_quick_access_window(&app) {
+                            let _ = win.center();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                            set_ephemeral_visible(true);
+                        }
                     }
                     let _ = app.emit(EVENT_QUICK_ACCESS_STATE_CHANGED, "hotkey_toggled");
                 }

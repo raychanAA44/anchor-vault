@@ -542,7 +542,8 @@ fn audit_covers_all_six_dimensions_with_real_entity_ids() {
         .map(|finding| finding.dimension.as_str())
         .filter(|dimension| dimension.starts_with("dim_"))
         .collect();
-    assert_eq!(distinct_dimensions.len(), 6);
+    assert_eq!(distinct_dimensions.len(), 7);
+    assert!(distinct_dimensions.contains("dim_7_nhi_governance"));
     assert!(response.findings.iter().all(|finding| {
         matches!(
             finding.jump_page.as_deref(),

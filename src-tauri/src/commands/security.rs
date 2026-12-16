@@ -387,6 +387,7 @@ pub async fn vault_forge_master_key(
     let argon2_params = prepared.envelope().argon2_params;
     let recovery_phrase_words = prepared.recovery_phrase_words().to_vec();
     state.install_unlocked(epoch_before, prepared)?;
+    let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "recovery" }));
     emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(ForgeMasterKeyResponse {
@@ -478,6 +479,7 @@ pub async fn vault_unlock(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "passphrase" }));
     emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(UnlockVaultResult {

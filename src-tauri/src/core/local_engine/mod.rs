@@ -978,6 +978,38 @@ fn audit_findings(
         ));
     }
 
+    // 维度 7：机器凭据（NHI）权限漂移、过期/临期、60 天僵尸与孤儿巡检（jump_page 严守 4 主导航 "vault"）。
+    let nhi_items = crate::core::nhi::audit_nhi_for_local_engine(session.db.conn(), now)?;
+    if nhi_items.is_empty() {
+        findings.push(make_finding(
+            "dim_7_nhi_governance",
+            "机器凭据（NHI）巡检",
+            "未发现机器凭据权限漂移、超期/临期、60 天僵尸闲置或孤儿无归属风险",
+            LocalToolSeverity::Ok,
+            None,
+            Some("vault"),
+        ));
+    } else {
+        for (title, detail, sev_str, owner_id) in nhi_items {
+            let sev = if sev_str == "Err" {
+                LocalToolSeverity::Err
+            } else {
+                LocalToolSeverity::Warn
+            };
+            let owner_entity = owner_id
+                .as_deref()
+                .and_then(|eid| entities.iter().find(|e| e.id == eid));
+            findings.push(make_finding(
+                "dim_7_nhi_governance",
+                title,
+                detail,
+                sev,
+                owner_entity,
+                Some("vault"),
+            ));
+        }
+    }
+
     let err_count = findings
         .iter()
         .filter(|finding| finding.severity == LocalToolSeverity::Err)
@@ -1711,7 +1743,7 @@ pub fn run_local_tool(
                 .count();
             (
                 findings,
-                format!("六维本地体检完成：Err {err_count} / Warn {warn_count}"),
+                format!("七维本地体检完成：Err {err_count} / Warn {warn_count}"),
                 Vec::new(),
             )
         }

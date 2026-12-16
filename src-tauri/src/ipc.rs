@@ -4124,6 +4124,10 @@ pub struct McpClientWhitelistItemDto {
     pub added_at_ms: i64,
     #[serde(default)]
     pub profile: McpClientProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_project_scope: Option<String>,
 }
 
 /// Wave R4-2 · 挂起的人工盲句柄授权请求（供 R4-3 38px 授权条与管理面板消费）。

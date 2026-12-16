@@ -743,7 +743,7 @@ pub fn sync_agents_md_guidance(
 ) -> Result<AgentsMdSyncResultDto, IpcError> {
     let mut bindings: Vec<(String, String)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT service_name, entity_id FROM machine_identities WHERE status = 'active' ORDER BY updated_at DESC LIMIT 32",
+        "SELECT display_name, COALESCE(owner_entity_id, id) FROM machine_identities WHERE status = 'active' ORDER BY updated_at DESC LIMIT 32",
     ) {
         if let Ok(rows) = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

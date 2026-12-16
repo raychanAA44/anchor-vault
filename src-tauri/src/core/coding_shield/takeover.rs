@@ -634,6 +634,16 @@ pub fn apply_config_takeover_rewrite(
             }
             if handled {
                 replaced_keys_count += 1;
+                let ptr_literal = format!("av://{}/password", item.entity_id);
+                let _ = crate::core::nhi::register_from_coding_takeover(
+                    conn,
+                    &item.entity_id,
+                    &item.key_name,
+                    item.server_name.as_deref(),
+                    &path_str,
+                    &ptr_literal,
+                    now_ms,
+                );
             }
         }
 

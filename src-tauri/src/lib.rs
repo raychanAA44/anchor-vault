@@ -912,6 +912,11 @@ pub fn run() {
             commands_ch02::vault_browser_bridge_open_extension_dir,
             commands_ch02::vault_agentic_autofill_list,
             commands_ch02::vault_agentic_autofill_resolve,
+            commands_ch02::vault_nhi_ledger_list,
+            commands_ch02::vault_nhi_detail,
+            commands_ch02::vault_nhi_audit_check,
+            commands_ch02::vault_nhi_rotation_playbook,
+            commands_ch02::vault_nhi_rotate_secret,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

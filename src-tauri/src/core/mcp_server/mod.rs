@@ -456,6 +456,8 @@ impl McpHostManager {
             token_fingerprint: fingerprint.clone(),
             added_at_ms: now_ms,
             profile,
+            bound_profile_id: None,
+            bound_project_scope: None,
         };
         let entry = WhitelistedClient {
             client_id: id.to_string(),
@@ -587,6 +589,8 @@ impl McpHostManager {
                 token_fingerprint: c.token_fingerprint.clone(),
                 added_at_ms: c.added_at_ms,
                 profile: c.profile,
+                bound_profile_id: c.bound_profile_id.clone(),
+                bound_project_scope: c.bound_project_scope.clone(),
             })
             .collect();
         items.sort_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.client_id.cmp(&b.client_id)));

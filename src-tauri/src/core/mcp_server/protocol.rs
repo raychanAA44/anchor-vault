@@ -30,7 +30,8 @@ use crate::local_engine::airlock;
 use crate::runtime::VaultRuntime;
 
 pub const MAX_MCP_FRAME_BYTES: usize = 128 * 1024;
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+pub const MCP_LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 
 const MAIL_ZERO_PERMISSION_TOKENS: &[&str] = &[
     "mail_messages",
@@ -67,6 +68,51 @@ const SENSITIVE_FIELD_SUBSTRINGS: &[&str] = &[
 ];
 
 static PROPOSE_CHANGE_QUEUE_MUTEX: Mutex<()> = Mutex::new(());
+
+/// MCP `2026-07-28` 安全治理硬门禁：严禁上游令牌透传（Token Passthrough）。
+fn reject_mcp_token_passthrough(node: &Value) -> Result<(), IpcError> {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "passthrough_token",
+        "upstream_token",
+        "forward_token",
+        "x-forwarded-authorization",
+        "forwarded_authorization",
+        "client_bearer_token",
+    ];
+    match node {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if FORBIDDEN_KEYS.iter().any(|bad| lower == *bad) {
+                    return Err(IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "MCP 2026-07-28 安全策略禁止透传上游访问令牌".to_string(),
+                        detail: Some("MCP_TOKEN_PASSTHROUGH_FORBIDDEN".to_string()),
+                    });
+                }
+                if lower == "authorization" {
+                    if let Some(s) = v.as_str() {
+                        if s.trim_start().to_ascii_lowercase().starts_with("bearer ") {
+                            return Err(IpcError {
+                                code: IpcErrorCode::Forbidden,
+                                message: "MCP 2026-07-28 安全策略禁止透传 Bearer 令牌，请使用受控盲句柄或 av:// 指针".to_string(),
+                                detail: Some("MCP_TOKEN_PASSTHROUGH_FORBIDDEN".to_string()),
+                            });
+                        }
+                    }
+                }
+                reject_mcp_token_passthrough(v)?;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                reject_mcp_token_passthrough(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthenticatedMcpClient {
@@ -462,12 +508,22 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         secret_kind: &SecretKind,
     ) -> Result<Zeroizing<String>, IpcError> {
         self.runtime.with_session(|session| {
-            blind_exec::resolve_entity_secret_for_blind_exec(
+            let secret = blind_exec::resolve_entity_secret_for_blind_exec(
                 &session.db,
                 &session.cold,
                 entity_id,
                 secret_kind,
-            )
+            )?;
+            let now_ms = crate::core::storage::envelope::now_millis();
+            let _ = crate::core::nhi::record_secretless_observation(
+                session.db.conn(),
+                entity_id,
+                "blind_exec",
+                "mcp_blind_exec",
+                Some("exec:blind"),
+                now_ms,
+            );
+            Ok(secret)
         })
     }
 
@@ -498,6 +554,15 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
                 trimmed,
                 secret_kind,
             )?;
+            let now_ms = crate::core::storage::envelope::now_millis();
+            let _ = crate::core::nhi::record_secretless_observation(
+                session.db.conn(),
+                trimmed,
+                "http_proxy",
+                "mcp_http_proxy",
+                Some("http:domain_locked"),
+                now_ms,
+            );
             Ok((secret, allowed_domains))
         })
     }
@@ -1541,6 +1606,11 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
     if let Err(err) = provider.assert_not_full_masking() {
         return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
     }
+    if method != "initialize" {
+        if let Err(err) = reject_mcp_token_passthrough(&params) {
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
+    }
 
     match method {
         "ping" => jsonrpc_ok(id, json!({})),
@@ -1553,6 +1623,10 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 .get("handshake_token")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            let negotiated_version = match params.get("protocolVersion").and_then(|v| v.as_str()) {
+                Some(v) if v == MCP_LEGACY_PROTOCOL_VERSION => MCP_LEGACY_PROTOCOL_VERSION,
+                _ => MCP_PROTOCOL_VERSION,
+            };
             match manager.authenticate_client(client_id, handshake_token, now_ms) {
                 Ok((client_name, profile)) => {
                     *session_client = Some(AuthenticatedMcpClient {
@@ -1563,7 +1637,7 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     jsonrpc_ok(
                         id,
                         json!({
-                            "protocolVersion": MCP_PROTOCOL_VERSION,
+                            "protocolVersion": negotiated_version,
                             "serverInfo": {
                                 "name": "anchor-vault-mcp",
                                 "version": env!("CARGO_PKG_VERSION"),
@@ -1572,6 +1646,11 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                                 "tools": { "listChanged": false },
                                 "resources": { "subscribe": false, "listChanged": false },
                                 "prompts": { "listChanged": false }
+                            },
+                            "securityGovernance": {
+                                "spec": "2026-07-28",
+                                "tokenPassthroughForbidden": true,
+                                "sessionIsolation": "per_client_per_handle"
                             },
                             "authenticatedClient": {
                                 "client_id": client_id.trim(),
@@ -3899,5 +3978,70 @@ mod tests {
             .consume_blind_handle(&survivor_handle, "survivor-agent", "node", now_ms + 700)
             .unwrap();
         assert_eq!(survivor_rec.client_id, "survivor-agent");
+    }
+
+    #[test]
+    fn mcp_2026_07_28_governance_and_token_passthrough_block() {
+        struct GovProvider;
+        impl McpVaultProvider for GovProvider {
+            fn is_unlocked(&self) -> bool { true }
+            fn assert_not_full_masking(&self) -> Result<(), IpcError> { Ok(()) }
+            fn list_entities_summary(&self, _limit: u32) -> Result<Value, IpcError> { Ok(json!([])) }
+            fn get_entity_metadata(&self, _entity_id: &str) -> Result<Value, IpcError> { Ok(json!({})) }
+            fn check_risk_propagation(&self, _entity_id: &str) -> Result<Value, IpcError> { Ok(json!({})) }
+            fn propose_change(&self, _req: CreateStagingProposalRequest) -> Result<Value, IpcError> { Ok(json!({})) }
+            fn resolve_entity_label_for_blind_handle(&self, _entity_id: &str) -> Result<String, IpcError> { Ok("demo".into()) }
+            fn active_mail_otps(&self) -> Vec<Zeroizing<String>> { Vec::new() }
+        }
+
+        let mgr = McpHostManager::new();
+        let now_ms = 1_790_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client("gov-agent", "Governance Agent", now_ms)
+            .unwrap();
+        let provider = GovProvider;
+
+        let req_lines = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "client_id": "gov-agent",
+                    "handshake_token": token.as_str()
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.list_entities_summary",
+                    "arguments": {
+                        "headers": { "Authorization": "Bearer upstream-leaked-jwt" }
+                    }
+                }
+            })
+        );
+        let mut cursor = std::io::Cursor::new(req_lines.as_bytes());
+        let mut out = Vec::new();
+        run_mcp_stdio_loop(&mut cursor, &mut out, &mgr, &provider).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(
+            lines[0]["result"]["securityGovernance"]["tokenPassthroughForbidden"],
+            true
+        );
+        assert_eq!(
+            lines[1]["error"]["data"]["detail"],
+            "MCP_TOKEN_PASSTHROUGH_FORBIDDEN"
+        );
     }
 }
