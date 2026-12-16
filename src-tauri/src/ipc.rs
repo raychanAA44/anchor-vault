@@ -587,6 +587,7 @@ pub enum StagingSource {
     Ide,
     Import,
     SyncConflict,
+    CodingShield,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

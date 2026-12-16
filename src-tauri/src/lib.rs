@@ -9,6 +9,7 @@
 mod commands;
 mod commands_ch02;
 mod core;
+pub use core::coding_shield::evaluate_coding_guard_event;
 #[cfg(test)]
 mod v6_blackbox_tests;
 mod ipc;
@@ -364,6 +365,14 @@ pub fn run() {
             commands_ch02::vault_audit_chain_list,
             commands_ch02::vault_machine_identity_upsert,
             commands_ch02::vault_machine_identity_list,
+            commands_ch02::vault_coding_shield_detect,
+            commands_ch02::vault_coding_shield_install,
+            commands_ch02::vault_coding_shield_uninstall,
+            commands_ch02::vault_coding_shield_scan_configs,
+            commands_ch02::vault_coding_shield_stage_takeover,
+            commands_ch02::vault_coding_shield_apply_takeover,
+            commands_ch02::vault_coding_shield_rollback_takeover,
+            commands_ch02::vault_coding_shield_scan_dlp,
             commands_ch02::vault_export_emergency_kit_pdf,
             commands_ch02::vault_confirm_emergency_kit_verified,
             commands_ch02::vault_emergency_kit_status,

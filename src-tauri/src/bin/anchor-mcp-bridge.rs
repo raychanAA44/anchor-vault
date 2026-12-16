@@ -39,6 +39,7 @@ struct BridgeConfig {
     client_id: Option<String>,
     handshake_token: Option<String>,
     doctor: bool,
+    coding_guard: bool,
     scan_dir: Option<String>,
     json_output: bool,
 }
@@ -105,6 +106,7 @@ where
     let mut client_id: Option<String> = None;
     let mut token_env_name: String = ENV_HANDSHAKE_TOKEN.to_string();
     let mut doctor = false;
+    let mut coding_guard = false;
     let mut scan_dir: Option<String> = None;
     let mut json_output = false;
 
@@ -113,6 +115,9 @@ where
             "--stdio" => {}
             "--doctor" => {
                 doctor = true;
+            }
+            "--coding-guard" => {
+                coding_guard = true;
             }
             "--scan" => {
                 let val = args
@@ -174,6 +179,7 @@ where
         client_id: resolved_client_id,
         handshake_token: resolved_token,
         doctor,
+        coding_guard,
         scan_dir,
         json_output,
     }))
@@ -1289,6 +1295,20 @@ fn main() -> ExitCode {
         }
     };
 
+    if config.coding_guard {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        let _ = io::stdin().read_to_string(&mut raw);
+        let decision = anchor_vault_lib::evaluate_coding_guard_event(&raw);
+        if decision.blocked {
+            if let Ok(json_str) = serde_json::to_string(&decision) {
+                eprintln!("{json_str}");
+            }
+            return ExitCode::from(2);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if let Some(scan_dir) = config.scan_dir.as_deref() {
         match run_offline_scan(scan_dir, config.json_output) {
             Ok((code, output)) => {
@@ -1413,6 +1433,7 @@ mod tests {
             client_id: Some("cursor".to_string()),
             handshake_token: Some("avm_tok".to_string()),
             doctor: true,
+            coding_guard: false,
             scan_dir: None,
             json_output: false,
         };

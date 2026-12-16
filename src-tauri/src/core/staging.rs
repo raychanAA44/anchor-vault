@@ -145,14 +145,24 @@ fn edge_revision(conn: &Connection, edge_id: &str) -> Result<Option<String>, Ipc
 // ---------------------------------------------------------------------------
 
 fn map_proposal(row: &Row<'_>) -> rusqlite::Result<StagingProposal> {
+    let mut source: StagingSource = parse_enum(row.get(1)?, 1)?;
+    let payload: StagingPayload = parse_json(row.get(6)?, 6)?;
+    if source == StagingSource::Ide
+        && payload
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("coding_shield_takeover:"))
+    {
+        source = StagingSource::CodingShield;
+    }
     Ok(StagingProposal {
         id: row.get(0)?,
-        source: parse_enum(row.get(1)?, 1)?,
+        source,
         actor: parse_enum(row.get(2)?, 2)?,
         target_entity_id: row.get(3)?,
         expected_target_revision: row.get(4)?,
         action: parse_enum(row.get(5)?, 5)?,
-        payload: parse_json(row.get(6)?, 6)?,
+        payload,
         diff_summary: parse_json(row.get(7)?, 7)?,
         status: parse_enum(row.get(8)?, 8)?,
         created_at: row.get(9)?,
@@ -257,8 +267,12 @@ pub fn list_staging_proposals(
         filters.push(SqlValue::Text(enum_key(status)?));
     }
     if let Some(source) = &query.source {
-        where_parts.push("source = ?");
-        filters.push(SqlValue::Text(enum_key(source)?));
+        if *source == StagingSource::CodingShield {
+            where_parts.push("source = 'ide' AND payload_json LIKE '%coding_shield_takeover:%'");
+        } else {
+            where_parts.push("source = ?");
+            filters.push(SqlValue::Text(enum_key(source)?));
+        }
     }
     if let Some(target) = &query.target_entity_id {
         validate_id(target, "target_entity_id")?;
@@ -682,13 +696,18 @@ fn insert_proposal_row(
 ) -> Result<(), IpcError> {
     let payload_json = to_json(payload)?;
     let diff_json = to_json(diff_summary)?;
+    let db_source = if request.source == StagingSource::CodingShield {
+        "ide".to_string()
+    } else {
+        enum_key(&request.source)?
+    };
     conn.execute(
         "INSERT INTO staging_proposals (id, source, actor, target_entity_id, \
          expected_target_revision, action, payload_json, diff_summary_json, status, created_at, \
          resolved_at, resolved_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, NULL);",
         params![
             id,
-            enum_key(&request.source)?,
+            db_source,
             enum_key(&request.actor)?,
             request.target_entity_id,
             expected_target_revision,
@@ -2783,6 +2802,64 @@ pub fn resolve_staging_proposal_with_pwd_hmac(
         now,
         request.note.as_deref(),
     )?;
+
+    // Wave R5-3：来自编码护盾配置的提案经人工批准落库时，自动归档为机器身份台账（NHI 供数）并串入防篡改审计链。
+    if matches!(proposal.source, StagingSource::Ide | StagingSource::CodingShield) {
+        let selected_items: Vec<&StagingEntityItem> = proposal
+            .payload
+            .entity_items
+            .iter()
+            .filter(|item| selected_entities.contains(&item.item_id))
+            .collect();
+        for (idx, entity_id) in applied_entity_ids.iter().enumerate() {
+            if let Some(item) = selected_items.get(idx) {
+                let is_machine = item
+                    .tags
+                    .iter()
+                    .any(|t| t == "machine_identity" || t == "coding_shield");
+                if is_machine {
+                    let issuer = item
+                        .tags
+                        .iter()
+                        .find_map(|t| t.strip_prefix("issuer:"))
+                        .unwrap_or("coding_shield")
+                        .to_string();
+                    let display_name = item
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| entity_id.clone());
+                    let _ = crate::core::audit_chain::upsert_machine_identity(
+                        &tx,
+                        &crate::core::audit_chain::UpsertMachineIdentityRequest {
+                            id: Some(format!("nhi_{entity_id}")),
+                            owner_entity_id: Some(entity_id.clone()),
+                            display_name,
+                            issuer,
+                            credential_kind: "api_key".to_string(),
+                            declared_scopes: vec!["coding_shield:inject_env".to_string()],
+                            observed_scopes: vec![],
+                            status: Some("active".to_string()),
+                            expires_at: None,
+                            last_observed_at: Some(now),
+                        },
+                        now,
+                    );
+                }
+            }
+        }
+        let _ = crate::core::audit_chain::append_audit_event(
+            &tx,
+            "staging_resolve",
+            &resolved_by,
+            Some(&proposal.id),
+            &serde_json::json!({
+                "decision": "approve",
+                "source": "ide",
+                "applied_count": applied_entity_ids.len(),
+            }),
+            now,
+        );
+    }
 
     if remaining_items > 0 {
         proposal.payload = remaining;

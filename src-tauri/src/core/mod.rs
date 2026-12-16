@@ -12,6 +12,7 @@ pub mod backup;
 pub mod biometric;
 pub mod bip39;
 pub mod clipboard;
+pub mod coding_shield;
 pub mod crypto;
 pub mod emergency_kit_pdf;
 pub mod entities;

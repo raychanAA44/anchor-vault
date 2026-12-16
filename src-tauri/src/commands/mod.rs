@@ -73,6 +73,7 @@ use crate::{local_engine, ollama, password_pattern};
 
 pub mod ai_provider;
 mod backup;
+mod coding_shield;
 mod dialog;
 mod import;
 mod inward_search;
@@ -93,6 +94,7 @@ mod v6;
 
 pub use ai_provider::*;
 pub use backup::*;
+pub use coding_shield::*;
 pub use dialog::*;
 pub use import::*;
 pub use inward_search::*;
