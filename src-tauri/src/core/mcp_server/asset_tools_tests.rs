@@ -563,8 +563,8 @@ fn tools_list_exposes_all_orthogonal_tools_with_annotations_per_profile() {
 
     for (cid, tok, expected_count) in [
         ("ro", ro_tok.as_str(), 8usize),
-        ("dev", dev_tok.as_str(), 17usize),
-        ("adm", adm_tok.as_str(), 18usize),
+        ("dev", dev_tok.as_str(), 18usize),
+        ("adm", adm_tok.as_str(), 19usize),
     ] {
         let mut sess = None;
         let init = handle_mcp_jsonrpc_line(

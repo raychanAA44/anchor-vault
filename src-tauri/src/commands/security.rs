@@ -495,6 +495,11 @@ pub fn vault_lock(
     state: State<'_, VaultRuntime>,
 ) -> Result<LockVaultResult, IpcError> {
     let result = state.lock();
+    crate::core::quick_access::on_vault_locked_or_full_mask();
+    crate::core::agentic_autofill::on_vault_locked_or_full_mask();
+    if let Some(qa_win) = app.get_webview_window(crate::core::quick_access::QUICK_ACCESS_WINDOW_LABEL) {
+        let _ = qa_win.hide();
+    }
     let _ = app.emit("vault://locked", result.clone());
     let _ = app.emit(
         "vault://clipboard-lease-changed",

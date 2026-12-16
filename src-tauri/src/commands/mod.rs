@@ -81,6 +81,8 @@ mod mcp;
 mod net_probe;
 mod p2b_tools;
 pub mod policy;
+mod native_bridge;
+mod quick_access;
 mod security;
 // 与 `crate::core::staging` 同名会遮蔽核心模块，文件仍保持 `commands/staging.rs`。
 #[path = "staging.rs"]
@@ -99,6 +101,8 @@ pub use mcp::*;
 pub use net_probe::*;
 pub use p2b_tools::*;
 pub use policy::*;
+pub use native_bridge::*;
+pub use quick_access::*;
 pub use security::*;
 pub use staging_commands::*;
 pub use sync::*;

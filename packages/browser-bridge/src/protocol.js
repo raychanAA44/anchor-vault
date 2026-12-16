@@ -2,7 +2,15 @@ export const NATIVE_HOST_NAME = "local.anchor_vault.bridge";
 export const NATIVE_PROTOCOL_VERSION = 1;
 export const MAX_NATIVE_FRAME_BYTES = 65536;
 
-export const ALLOWED_OPS = new Set(["ping", "query_domain", "request_fill"]);
+export const ALLOWED_OPS = new Set([
+  "ping",
+  "status_probe",
+  "wake_desktop",
+  "query_domain",
+  "request_fill",
+  "page_probe",
+  "poll_autofill",
+]);
 
 const MULTI_PART_SUFFIXES = new Set([
   "co.uk", "org.uk", "gov.uk", "ac.uk",
@@ -108,6 +116,14 @@ export function buildPingRequest() {
   return { op: "ping", version: NATIVE_PROTOCOL_VERSION };
 }
 
+export function buildStatusProbeRequest() {
+  return { op: "status_probe", version: NATIVE_PROTOCOL_VERSION };
+}
+
+export function buildWakeDesktopRequest(reason = "browser_extension") {
+  return { op: "wake_desktop", version: NATIVE_PROTOCOL_VERSION, reason };
+}
+
 export function buildQueryDomainRequest(rawDomainOrUrl) {
   const host = normalizeHostInput(rawDomainOrUrl);
   if (!host) {
@@ -130,6 +146,22 @@ export function buildRequestFillRequest(entityId, rawDomainOrUrl) {
     entity_id: entityId.trim(),
     domain: host,
   };
+}
+
+export function buildPageProbeRequest(probe) {
+  return {
+    op: "page_probe",
+    version: NATIVE_PROTOCOL_VERSION,
+    probe,
+  };
+}
+
+export function buildPollAutofillRequest(rawDomainOrUrl) {
+  const host = normalizeHostInput(rawDomainOrUrl);
+  if (!host) {
+    throw new RangeError("Invalid domain for poll_autofill");
+  }
+  return { op: "poll_autofill", version: NATIVE_PROTOCOL_VERSION, domain: host };
 }
 
 function normalizeHostInput(raw) {
@@ -161,7 +193,7 @@ export function validateRequest(msg) {
   if (msg.version !== NATIVE_PROTOCOL_VERSION) {
     return { valid: false, reason: "unsupported_version" };
   }
-  if (msg.op === "query_domain") {
+  if (msg.op === "query_domain" || msg.op === "poll_autofill") {
     return normalizeHostInput(msg.domain)
       ? { valid: true }
       : { valid: false, reason: "invalid_domain" };
@@ -173,6 +205,12 @@ export function validateRequest(msg) {
     return normalizeHostInput(msg.domain)
       ? { valid: true }
       : { valid: false, reason: "invalid_domain" };
+  }
+  if (msg.op === "page_probe") {
+    if (!msg.probe || typeof msg.probe !== "object" || typeof msg.probe.page_nonce !== "string") {
+      return { valid: false, reason: "missing_page_probe" };
+    }
+    return { valid: true };
   }
   return { valid: true };
 }

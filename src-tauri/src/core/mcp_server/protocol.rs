@@ -205,6 +205,32 @@ pub trait McpVaultProvider {
     ) -> Result<Value, IpcError> {
         Err(IpcError::not_found("当前 Provider 未实现 policy.query"))
     }
+
+    fn prepare_browser_autofill(
+        &self,
+        _client_id: &str,
+        _client_name: &str,
+        _args: &Value,
+        _boundary: Option<&super::McpSessionBoundary>,
+    ) -> Result<
+        (
+            crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+            std::sync::mpsc::Receiver<
+                Result<crate::core::agentic_autofill::AgenticAutofillResultDto, IpcError>,
+            >,
+        ),
+        IpcError,
+    > {
+        Err(IpcError::not_found("当前 Provider 未实现 vault.browser_autofill"))
+    }
+
+    fn on_browser_autofill_requested(
+        &self,
+        _approval: &crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+    ) {
+    }
+
+    fn cancel_browser_autofill(&self, _request_id: &str, _reason: &str) {}
 }
 
 pub struct VaultRuntimeMcpProvider<'a> {
@@ -706,6 +732,57 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
             )
         })
     }
+
+    fn prepare_browser_autofill(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        args: &Value,
+        boundary: Option<&super::McpSessionBoundary>,
+    ) -> Result<
+        (
+            crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+            std::sync::mpsc::Receiver<
+                Result<crate::core::agentic_autofill::AgenticAutofillResultDto, IpcError>,
+            >,
+        ),
+        IpcError,
+    > {
+        let target_url = args
+            .get("target_url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IpcError::invalid_argument("vault.browser_autofill 缺少 target_url"))?;
+        let intent_str = args
+            .get("intent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("login");
+        let intent: crate::core::agentic_autofill::AutofillIntent =
+            serde_json::from_value(Value::String(intent_str.to_string()))
+                .map_err(|_| IpcError::invalid_argument("intent 非法"))?;
+        let entity_id_hint = args.get("entity_id").and_then(|v| v.as_str());
+        let page_probe_override: Option<crate::core::agentic_autofill::BrowserPageProbe> = args
+            .get("page_probe")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| IpcError::invalid_argument(format!("page_probe 格式非法: {e}")))?;
+        let default_boundary = super::McpSessionBoundary::default();
+        let effective_boundary = boundary.unwrap_or(&default_boundary);
+        crate::core::agentic_autofill::prepare_agentic_autofill_with_waiter(
+            self.runtime,
+            client_id,
+            client_name,
+            target_url,
+            intent,
+            entity_id_hint,
+            effective_boundary,
+            page_probe_override,
+        )
+    }
+
+    fn cancel_browser_autofill(&self, request_id: &str, reason: &str) {
+        crate::core::agentic_autofill::reject_autofill(self.runtime, request_id, Some(reason));
+    }
 }
 
 /// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
@@ -913,6 +990,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.propose_change"
                 | "vault.request_blind_handle"
+                | "vault.browser_autofill"
                 | "vault.query"
                 | "vault.compile"
                 | "vault.scan"
@@ -933,6 +1011,7 @@ fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bo
                 | "vault.check_risk_propagation"
                 | "vault.propose_change"
                 | "vault.request_blind_handle"
+                | "vault.browser_autofill"
                 | "vault.query"
                 | "vault.compile"
                 | "vault.scan"
@@ -1245,6 +1324,27 @@ fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "scope": { "type": "string" },
                     "delivery_level": { "type": "string", "enum": ["L1", "L2", "L3", "dev_env"] },
                     "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 3600 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.browser_autofill",
+            "description": "零暴露 AI 浏览器代登：经桌面端人工显式审批与真域名防钓鱼核验后，由伴生扩展直接填入浏览器，AI 永不接触明文凭据",
+            "annotations": {
+                "title": "Zero-Exposure Browser Autofill",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_url"],
+                "properties": {
+                    "target_url": { "type": "string" },
+                    "intent": { "type": "string", "enum": ["login", "username_only", "password_only", "totp_only"] },
+                    "entity_id": { "type": "string" },
+                    "wait_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
                 }
             }
         }));
@@ -2114,6 +2214,26 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     let boundary = manager.client_session_boundary(&client.client_id);
                     provider.vault_query_scoped(&tool_args, boundary.as_ref(), now_ms)
                 }
+                "vault.browser_autofill" => {
+                    let boundary = manager.client_session_boundary(&client.client_id);
+                    provider
+                        .prepare_browser_autofill(
+                            &client.client_id,
+                            &client.client_name,
+                            &tool_args,
+                            boundary.as_ref(),
+                        )
+                        .map(|(approval, _rx)| {
+                            provider.on_browser_autofill_requested(&approval);
+                            json!({
+                                "status": "pending_approval",
+                                "request_id": approval.request_id,
+                                "requires_reauth": approval.requires_reauth,
+                                "real_domain_etld1": approval.real_domain.etld1,
+                                "message": "请在 Anchor Vault 桌面端确认或拒绝本次零暴露代登请求",
+                            })
+                        })
+                }
                 "vault.scan" => provider.vault_scan(&tool_args, now_ms),
                 "vault.probe" => provider.vault_probe(&tool_args, now_ms),
                 "vault.stage" => provider.vault_stage(&tool_args),
@@ -2270,6 +2390,17 @@ pub fn run_mcp_stdio_loop_with_heartbeat<R: BufRead, W: Write, P: McpVaultProvid
                     writer,
                     heartbeat,
                 )?)
+            } else if let Some((req_id, tool_args)) = parse_browser_autofill_request(trimmed) {
+                Some(execute_wait_for_approval_browser_autofill(
+                    manager,
+                    provider,
+                    &session_client,
+                    req_id,
+                    &tool_args,
+                    now_ms,
+                    writer,
+                    heartbeat,
+                )?)
             } else {
                 handle_mcp_jsonrpc_line_opt(
                     manager,
@@ -2318,6 +2449,172 @@ fn parse_wait_for_approval_blind_handle_request(line: &str) -> Option<(Value, Va
         return None;
     }
     Some((id, tool_args))
+}
+
+fn parse_browser_autofill_request(line: &str) -> Option<(Value, Value)> {
+    let req: Value = serde_json::from_str(line).ok()?;
+    let id = req.get("id")?.clone();
+    if req.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+        return None;
+    }
+    let params = req.get("params")?;
+    if params.get("name").and_then(|v| v.as_str()) != Some("vault.browser_autofill") {
+        return None;
+    }
+    let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    Some((id, tool_args))
+}
+
+fn execute_wait_for_approval_browser_autofill<W: Write, P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    session_client: &Option<AuthenticatedMcpClient>,
+    id: Value,
+    tool_args: &Value,
+    now_ms: i64,
+    writer: &mut W,
+    heartbeat_interval: std::time::Duration,
+) -> Result<Value, IpcError> {
+    if !manager.is_enabled() {
+        return Ok(jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "外向 MCP Server 默认关闭，请先在桌面端显式启用".to_string(),
+                detail: Some("MCP_HOST_DISABLED".to_string()),
+            },
+        ));
+    }
+    if !provider.is_unlocked() {
+        return Ok(jsonrpc_err(
+            id,
+            -32001,
+            &IpcError::crypto_locked("金库已锁定，拒绝 MCP 请求"),
+        ));
+    }
+    if let Err(err) = provider.assert_not_full_masking() {
+        return Ok(jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err));
+    }
+    let Some(client) = session_client.as_ref() else {
+        return Ok(jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "请先通过白名单 initialize 握手".to_string(),
+                detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+            },
+        ));
+    };
+    let Some(active_profile) = manager.client_profile(&client.client_id) else {
+        return Ok(jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "客户端已从白名单移除或被吊销".to_string(),
+                detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+            },
+        ));
+    };
+    let effective_profile = effective_client_profile(client.profile, active_profile);
+    if !is_tool_allowed_for_profile("vault.browser_autofill", effective_profile) {
+        return Ok(jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: format!(
+                    "当前客户端 Profile ({}) 禁止调用工具: vault.browser_autofill",
+                    profile_slug(effective_profile)
+                ),
+                detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+            },
+        ));
+    }
+    let boundary = manager.client_session_boundary(&client.client_id);
+    let (approval, rx) = match provider.prepare_browser_autofill(
+        &client.client_id,
+        &client.client_name,
+        tool_args,
+        boundary.as_ref(),
+    ) {
+        Ok(pair) => pair,
+        Err(err) => return Ok(jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err)),
+    };
+    provider.on_browser_autofill_requested(&approval);
+
+    let wait_timeout_secs = tool_args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60)
+        .clamp(1, 120);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_timeout_secs);
+    let mut progress_ticks: u64 = 0;
+
+    loop {
+        let now_inst = std::time::Instant::now();
+        if now_inst >= deadline {
+            provider.cancel_browser_autofill(&approval.request_id, "等待桌面端人工审批超时");
+            return Ok(jsonrpc_err(
+                id,
+                -32001,
+                &IpcError {
+                    code: IpcErrorCode::Conflict,
+                    message: format!("等待桌面端人工审批超时 ({wait_timeout_secs}s)，已自动清理挂起请求"),
+                    detail: Some("MCP_APPROVAL_TIMEOUT".to_string()),
+                },
+            ));
+        }
+        let step = deadline.saturating_duration_since(now_inst).min(heartbeat_interval);
+        match rx.recv_timeout(step) {
+            Ok(Ok(result)) => {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "vault.browser_autofill",
+                    "ok",
+                    "桌面端人工审批已批准并完成零暴露直填",
+                );
+                return Ok(jsonrpc_ok(
+                    id,
+                    json!({
+                        "content": [{
+                            "type": "json",
+                            "json": result,
+                        }],
+                        "isError": false,
+                    }),
+                ));
+            }
+            Ok(Err(err)) => {
+                return Ok(jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                progress_ticks = progress_ticks.saturating_add(1);
+                let _ = write_ndjson_frame(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": approval.request_id,
+                            "progress": progress_ticks,
+                            "message": "waiting_for_human_approval"
+                        }
+                    }),
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Ok(jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError::storage("人工审批等待通道已断开"),
+                ));
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2916,7 +3213,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 18);
         // 帧 3：mail_messages 零权限硬拦截
         assert_eq!(lines[2]["error"]["data"]["detail"], "MCP_MAIL_ZERO_PERMISSION");
         // 帧 4：元数据返回且活跃 OTP 618294 与内联密料 InlineLeakSecret#99 均被气闸抹除
@@ -3171,7 +3468,7 @@ mod tests {
             now_ms,
         );
         let dev_tools = dev_list["result"]["tools"].as_array().unwrap();
-        assert_eq!(dev_tools.len(), 17);
+        assert_eq!(dev_tools.len(), 18);
 
         let expected_annotations: &[(&str, bool, bool, bool, bool)] = &[
             ("vault.list_entities_summary", true, false, true, false),

@@ -201,6 +201,36 @@ impl McpVaultProvider for SharedMcpVaultProvider {
     ) -> Result<Value, IpcError> {
         self.0.control_provider(profile, args, now_ms)
     }
+
+    fn prepare_browser_autofill(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        args: &Value,
+        boundary: Option<&super::McpSessionBoundary>,
+    ) -> Result<
+        (
+            crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+            std::sync::mpsc::Receiver<
+                Result<crate::core::agentic_autofill::AgenticAutofillResultDto, IpcError>,
+            >,
+        ),
+        IpcError,
+    > {
+        self.0
+            .prepare_browser_autofill(client_id, client_name, args, boundary)
+    }
+
+    fn on_browser_autofill_requested(
+        &self,
+        approval: &crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+    ) {
+        self.0.on_browser_autofill_requested(approval);
+    }
+
+    fn cancel_browser_autofill(&self, request_id: &str, reason: &str) {
+        self.0.cancel_browser_autofill(request_id, reason);
+    }
 }
 
 struct TransportState {
@@ -895,6 +925,7 @@ mod tests {
                     "exec.http",
                     "auth.ephemeral",
                     "control.lease",
+                    "vault.browser_autofill",
                     "policy.query",
                     "control.provider",
                     "control.capabilities",

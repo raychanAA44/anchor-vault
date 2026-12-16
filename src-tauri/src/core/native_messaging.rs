@@ -53,6 +53,10 @@ impl From<V6MaskingMode> for NativeMaskingMode {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// `query_domain` 返回的非敏感展示摘要（严禁包含密码、CVV、TOTP 等任何密料字段）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +68,8 @@ pub struct NativeAccountSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username_display: Option<String>,
     pub domain: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_totp: bool,
 }
 
 /// `request_fill` 返回的单次显式填充载荷（内存自动清零，Debug 全脱敏）。
@@ -75,6 +81,8 @@ pub struct NativeFillPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
 }
 
 impl std::fmt::Debug for NativeFillPayload {
@@ -95,6 +103,10 @@ pub struct NativeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub masking_mode: Option<NativeMaskingMode>,
@@ -103,19 +115,24 @@ pub struct NativeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<NativeFillPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autofill: Option<crate::core::agentic_autofill::PendingBrowserFill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<IpcError>,
 }
 
 impl NativeResponse {
-    fn err(op: Option<&str>, error: IpcError) -> Self {
+    pub fn err(op: Option<&str>, error: IpcError) -> Self {
         Self {
             ok: false,
             version: NATIVE_PROTOCOL_VERSION,
             op: op.map(ToString::to_string),
+            status: None,
+            message: None,
             locked: None,
             masking_mode: None,
             items: None,
             fill: None,
+            autofill: None,
             error: Some(error),
         }
     }
@@ -127,6 +144,9 @@ pub trait NativeMessagingVaultProvider {
     fn masking_mode(&self) -> NativeMaskingMode;
     fn query_domain(&self, domain: &str) -> Result<Vec<NativeAccountSummary>, IpcError>;
     fn request_fill(&self, entity_id: &str, domain: &str) -> Result<NativeFillPayload, IpcError>;
+    fn wake_desktop(&self, _reason: Option<&str>) -> Result<(), IpcError> {
+        Ok(())
+    }
 }
 
 /// 规范化输入域名或 URL，剥离 scheme、凭据、端口、路径、query 与 fragment。
@@ -300,12 +320,125 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
             ok: true,
             version: NATIVE_PROTOCOL_VERSION,
             op: Some("ping".to_string()),
+            status: Some(if !provider.is_unlocked() {
+                "vault_locked"
+            } else if provider.masking_mode() == NativeMaskingMode::Full {
+                "privacy_mask_full"
+            } else {
+                "ready"
+            }.to_string()),
+            message: None,
             locked: Some(!provider.is_unlocked()),
             masking_mode: Some(provider.masking_mode()),
             items: None,
             fill: None,
+            autofill: None,
             error: None,
         },
+        "status_probe" => {
+            let (st, msg) = if !provider.is_unlocked() {
+                ("vault_locked", "金库已锁定，无法读取当前网站凭据")
+            } else if provider.masking_mode() == NativeMaskingMode::Full {
+                ("privacy_mask_full", "公共防窥模式已开启，已暂停网页自动填充")
+            } else {
+                ("ready", "已连接 Anchor Vault 桌面端")
+            };
+            NativeResponse {
+                ok: true,
+                version: NATIVE_PROTOCOL_VERSION,
+                op: Some("status_probe".to_string()),
+                status: Some(st.to_string()),
+                message: Some(msg.to_string()),
+                locked: Some(!provider.is_unlocked()),
+                masking_mode: Some(provider.masking_mode()),
+                items: None,
+                fill: None,
+                autofill: None,
+                error: None,
+            }
+        }
+        "wake_desktop" => {
+            let reason = obj.get("reason").and_then(|v| v.as_str());
+            match provider.wake_desktop(reason) {
+                Ok(()) => NativeResponse {
+                    ok: true,
+                    version: NATIVE_PROTOCOL_VERSION,
+                    op: Some("wake_desktop".to_string()),
+                    status: Some("woken".to_string()),
+                    message: Some("已唤起 Anchor Vault 桌面端".to_string()),
+                    locked: Some(!provider.is_unlocked()),
+                    masking_mode: Some(provider.masking_mode()),
+                    items: None,
+                    fill: None,
+                    autofill: None,
+                    error: None,
+                },
+                Err(err) => NativeResponse::err(Some("wake_desktop"), err),
+            }
+        }
+        "page_probe" => {
+            let Some(nonce) = obj.get("page_nonce").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return NativeResponse::err(Some("page_probe"), IpcError::invalid_argument("page_probe 缺少 page_nonce"));
+            };
+            let actual_url = obj.get("actual_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let actual_host = obj.get("actual_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let is_https = obj.get("is_https").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_top_frame = obj.get("is_top_frame").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_hidden_trap_fields = obj.get("has_hidden_trap_fields").and_then(|v| v.as_bool()).unwrap_or(false);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            crate::core::agentic_autofill::record_page_probe(
+                crate::core::agentic_autofill::BrowserPageProbe {
+                    page_nonce: nonce.to_string(),
+                    actual_url,
+                    actual_host,
+                    is_https,
+                    is_top_frame,
+                    has_hidden_trap_fields,
+                    captured_at_ms: now_ms,
+                },
+            );
+            let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
+                crate::core::agentic_autofill::take_approved_fill_for_browser()
+            } else {
+                None
+            };
+            NativeResponse {
+                ok: true,
+                version: NATIVE_PROTOCOL_VERSION,
+                op: Some("page_probe".to_string()),
+                status: Some("recorded".to_string()),
+                message: None,
+                locked: Some(!provider.is_unlocked()),
+                masking_mode: Some(provider.masking_mode()),
+                items: None,
+                fill: None,
+                autofill: pending_fill,
+                error: None,
+            }
+        }
+        "poll_autofill" => {
+            let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
+                crate::core::agentic_autofill::take_approved_fill_for_browser()
+            } else {
+                None
+            };
+            NativeResponse {
+                ok: true,
+                version: NATIVE_PROTOCOL_VERSION,
+                op: Some("poll_autofill".to_string()),
+                status: Some(if pending_fill.is_some() { "fill_ready" } else { "idle" }.to_string()),
+                message: None,
+                locked: Some(!provider.is_unlocked()),
+                masking_mode: Some(provider.masking_mode()),
+                items: None,
+                fill: None,
+                autofill: pending_fill,
+                error: None,
+            }
+        }
         "query_domain" => {
             if !provider.is_unlocked() {
                 return NativeResponse::err(
@@ -334,6 +467,9 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     masking_mode: Some(provider.masking_mode()),
                     items: Some(items),
                     fill: None,
+                    status: None,
+                    message: None,
+                    autofill: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("query_domain"), err),
@@ -391,6 +527,9 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     masking_mode: Some(provider.masking_mode()),
                     items: None,
                     fill: Some(fill),
+                    status: None,
+                    message: None,
+                    autofill: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("request_fill"), err),
@@ -570,6 +709,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                             alias_l0: Some(acct.platform_name),
                             username_display: acct.handle,
                             domain: candidate_host,
+                            has_totp: acct.totp_secret_ref.is_some(),
                         });
                     }
                     EntityAttributes::CloudAccount(cloud) => {
@@ -585,6 +725,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                             alias_l0: cloud.account_id.clone(),
                             username_display: cloud.account_id,
                             domain: candidate_host,
+                            has_totp: false,
                         });
                     }
                     _ => {}
@@ -613,7 +754,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
 
         self.runtime.with_session(|session| {
             let detail = repo::get_entity(&session.db, entity_id)?;
-            let (candidate_host, username, secret_ref) = match &detail.entity.attributes {
+            let (candidate_host, username, secret_ref, totp_ref) = match &detail.entity.attributes {
                 EntityAttributes::PlatformAccount(acct) => {
                     let host = acct
                         .login_url
@@ -624,7 +765,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                         .password_ref
                         .as_ref()
                         .ok_or_else(|| IpcError::not_found("目标账号未配置可填充密码密料"))?;
-                    (host, acct.handle.clone(), secret)
+                    (host, acct.handle.clone(), secret, acct.totp_secret_ref.as_ref())
                 }
                 EntityAttributes::CloudAccount(cloud) => {
                     let host = normalize_domain(&cloud.console_url)
@@ -633,7 +774,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                         .root_credential_ref
                         .as_ref()
                         .ok_or_else(|| IpcError::not_found("目标云账号未配置主凭据密料"))?;
-                    (host, cloud.account_id.clone(), secret)
+                    (host, cloud.account_id.clone(), secret, None)
                 }
                 _ => {
                     return Err(IpcError::validation_failed(
@@ -659,6 +800,20 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
             let password = String::from_utf8(raw_bytes.to_vec())
                 .map_err(|_| IpcError::storage("密料冷块不是有效的 UTF-8 文本"))?;
 
+            let totp_code = if let Some(tref) = totp_ref {
+                if let Ok(tbytes) = session.cold.get(&tref.cold_blob_id) {
+                    let seed = Zeroizing::new(String::from_utf8_lossy(&tbytes).to_string());
+                    let unix_secs = (crate::core::storage::envelope::now_millis() / 1000).max(0) as u64;
+                    crate::core::totp::derive_totp_sha1_6(seed.as_str(), unix_secs)
+                        .ok()
+                        .map(|c| c.as_str().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             repo::record_usage_event(
                 &session.db,
                 &RecordUsageEventRequest {
@@ -680,6 +835,7 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
                 domain: candidate_host,
                 username,
                 password,
+                totp_code,
             })
         })
     }
@@ -730,6 +886,7 @@ mod tests {
                     alias_l0: Some("Example Cloud".to_string()),
                     username_display: Some("ops@example.com".to_string()),
                     domain: "login.example.com".to_string(),
+                    has_totp: false,
                 }])
             } else {
                 Ok(Vec::new())
@@ -752,6 +909,7 @@ mod tests {
                 domain: "login.example.com".to_string(),
                 username: Some("ops@example.com".to_string()),
                 password: "s3cr3t-oneshot-fill!".to_string(),
+                totp_code: None,
             })
         }
     }

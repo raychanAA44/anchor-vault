@@ -1598,6 +1598,13 @@ pub fn vault_set_masking_mode(
     request: V6MaskingModeRequest,
 ) -> Result<V6MaskingModeResponse, IpcError> {
     let res = set_masking_mode_inner(request.mode)?;
+    if res.mode == V6MaskingMode::Full {
+        crate::core::quick_access::on_vault_locked_or_full_mask();
+        crate::core::agentic_autofill::on_vault_locked_or_full_mask();
+        if let Some(qa_win) = tauri::Manager::get_webview_window(&app, crate::core::quick_access::QUICK_ACCESS_WINDOW_LABEL) {
+            let _ = qa_win.hide();
+        }
+    }
     let _ = app.emit(
         "vault://privacy-mask-changed",
         serde_json::json!({
@@ -1656,7 +1663,7 @@ pub struct V6BiometricResponse {
     pub unlocked: bool,
 }
 
-fn extract_main_window_hwnd(app: &AppHandle) -> Option<isize> {
+pub(super) fn extract_main_window_hwnd(app: &AppHandle) -> Option<isize> {
     #[cfg(windows)]
     {
         use tauri::Manager;

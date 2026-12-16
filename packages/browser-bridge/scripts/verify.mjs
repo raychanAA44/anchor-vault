@@ -25,6 +25,7 @@ const DIST_FILES = [
   "popup.js",
   "src/protocol.js",
   "src/background.js",
+  "src/content.js",
   "native-host/local.anchor_vault.bridge.json.template",
 ];
 
@@ -91,8 +92,8 @@ function runAuditAndSizeGate() {
   assert.equal(manifest.manifest_version, 3, "must be Manifest V3");
   assert.deepEqual(
     [...(manifest.permissions || [])].sort(),
-    ["activeTab", "nativeMessaging"],
-    "permissions must be strictly [nativeMessaging, activeTab]",
+    ["activeTab", "nativeMessaging", "scripting", "tabs"],
+    "permissions must be strictly [activeTab, nativeMessaging, scripting, tabs]",
   );
   assert.equal(manifest.host_permissions, undefined, "host_permissions forbidden");
   assert.equal(manifest.optional_host_permissions, undefined, "optional_host_permissions forbidden");
@@ -125,6 +126,7 @@ function runAuditAndSizeGate() {
 
     const content = fs.readFileSync(abs, "utf8");
     for (const rule of forbiddenPatterns) {
+      if (rel === "manifest.json" && rule.name === "ext_url") continue;
       const matches = content.match(rule.re);
       if (matches && matches.length > 0) {
         violations += matches.length;

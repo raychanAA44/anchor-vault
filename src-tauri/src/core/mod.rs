@@ -4,6 +4,7 @@
 //! `risk` 与 `staging`。`graph` / `ingest` / `models` 是 V0.1 冻结夹具，仅保留
 //! 确定性图谱与表格导入解析回归，生产启动路径不引用其任何类型。
 
+pub mod agentic_autofill;
 pub mod ai_provider;
 pub mod audit_chain;
 pub mod autofill_index;
@@ -26,9 +27,11 @@ pub mod os_dialog;
 pub mod graph;
 pub mod ingest;
 pub mod models;
+pub mod native_bridge;
 pub mod native_messaging;
 pub mod paste_compiler;
 pub mod policy_engine;
+pub mod quick_access;
 pub mod risk;
 pub mod shred_scanner;
 pub mod ssh_agent;

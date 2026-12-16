@@ -209,6 +209,45 @@ impl McpVaultProvider for AppHandleMcpProvider {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner()).policy_query(profile, args, now_ms)
     }
+
+    fn prepare_browser_autofill(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        args: &Value,
+        boundary: Option<&crate::core::mcp_server::McpSessionBoundary>,
+    ) -> Result<
+        (
+            crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+            std::sync::mpsc::Receiver<
+                Result<crate::core::agentic_autofill::AgenticAutofillResultDto, IpcError>,
+            >,
+        ),
+        IpcError,
+    > {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).prepare_browser_autofill(
+            client_id,
+            client_name,
+            args,
+            boundary,
+        )
+    }
+
+    fn on_browser_autofill_requested(
+        &self,
+        approval: &crate::core::agentic_autofill::AgenticAutofillApprovalDto,
+    ) {
+        let _ = self.app.emit(
+            crate::core::agentic_autofill::EVENT_AGENTIC_AUTOFILL_REQUESTED,
+            approval,
+        );
+    }
+
+    fn cancel_browser_autofill(&self, request_id: &str, reason: &str) {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).cancel_browser_autofill(request_id, reason);
+    }
 }
 
 fn validate_mcp_sensitive_preconditions(
@@ -693,6 +732,52 @@ pub fn vault_mcp_bind_client_boundary(
     )?;
     let _ = persist_whitelist_to_meta(state.inner(), mgr);
     Ok(boundary)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_agentic_autofill_list(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<crate::core::agentic_autofill::AgenticAutofillApprovalDto>, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，无法查看代登审批列表"));
+    }
+    Ok(crate::core::agentic_autofill::list_pending_autofills())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_agentic_autofill_resolve(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    request_id: String,
+    approved: bool,
+    reason: Option<String>,
+    reauth: Option<crate::ipc::VerifyReauthRequest>,
+) -> Result<Option<crate::core::agentic_autofill::AgenticAutofillResultDto>, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，拒绝审批 AI 浏览器代登"));
+    }
+    if !approved {
+        crate::core::agentic_autofill::reject_autofill(
+            state.inner(),
+            &request_id,
+            reason.as_deref(),
+        );
+        return Ok(None);
+    }
+    if let Some(pending) = crate::core::agentic_autofill::get_pending_autofill(&request_id) {
+        if pending.requires_reauth {
+            let req = reauth.ok_or_else(|| {
+                IpcError::new(
+                    crate::ipc::IpcErrorCode::Forbidden,
+                    "该域名为高危或 Punycode 域名，请先完成二次身份核验",
+                )
+            })?;
+            let hwnd = super::v6::extract_main_window_hwnd(&app);
+            state.verify_reauth(&req, hwnd)?;
+        }
+    }
+    let res = crate::core::agentic_autofill::execute_approved_autofill(state.inner(), &request_id)?;
+    Ok(Some(res))
 }
 
 #[cfg(test)]

@@ -40,6 +40,11 @@ fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
     // 无条件推进 session_epoch 并广播：即使当前已是 Locked，也必须在系统休眠 /
     // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
     let result = runtime.lock();
+    crate::core::quick_access::on_vault_locked_or_full_mask();
+    crate::core::agentic_autofill::on_vault_locked_or_full_mask();
+    if let Some(qa_win) = app.get_webview_window(crate::core::quick_access::QUICK_ACCESS_WINDOW_LABEL) {
+        let _ = qa_win.hide();
+    }
     let _ = app.emit("vault://locked", result);
     let _ = app.emit(
         "vault://clipboard-lease-changed",
@@ -346,7 +351,9 @@ pub fn run() {
             let handle = app.handle().clone();
             spawn_idle_watcher(handle.clone());
             #[cfg(windows)]
-            spawn_windows_session_watcher(handle);
+            spawn_windows_session_watcher(handle.clone());
+            let _ = crate::core::quick_access::start_hotkey_listener(handle.clone(), None);
+            crate::core::native_bridge::start_native_bridge_server(handle);
             setup_tray(app)?;
             Ok(())
         })
@@ -539,22 +546,35 @@ pub fn run() {
             commands_ch02::vault_policy_list_impacted,
             commands_ch02::vault_policy_import_pack,
             commands_ch02::vault_policy_export_pack,
+            commands_ch02::vault_quick_access_state,
+            commands_ch02::vault_quick_access_show,
+            commands_ch02::vault_quick_access_hide,
+            commands_ch02::vault_quick_access_search,
+            commands_ch02::vault_quick_access_copy,
+            commands_ch02::vault_quick_access_totp_preview,
+            commands_ch02::vault_quick_access_set_hotkey,
+            commands_ch02::vault_browser_bridge_status,
+            commands_ch02::vault_browser_bridge_register,
+            commands_ch02::vault_browser_bridge_open_extension_dir,
+            commands_ch02::vault_agentic_autofill_list,
+            commands_ch02::vault_agentic_autofill_resolve,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");
 }
 
 /// 伴生浏览器扩展 Native Messaging 宿主模式入口（`--native-messaging-host`）。
-/// 严格零网络监听，经由 `stdin`/`stdout` 处理 `u32 LE` JSON 帧；默认以锁态启动。
-pub fn run_native_messaging_host(vault_dir: Option<std::path::PathBuf>) -> i32 {
-    let resolved_dir = resolve_cli_vault_dir(vault_dir);
-    let runtime = VaultRuntime::new_locked(&resolved_dir, false);
-    let provider = crate::core::native_messaging::VaultRuntimeNativeProvider::new(&runtime);
+/// 优先通过本地 Named Pipe 实时转发到运行中的桌面主进程；若桌面未运行则返回 `desktop_offline` 引导。
+pub fn run_native_messaging_host(_vault_dir: Option<std::path::PathBuf>) -> i32 {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    match crate::core::native_messaging::run_stdio_host_loop(&mut reader, &mut writer, &provider) {
+    match crate::core::native_bridge::forward_stdio_to_live_desktop_or_offline(
+        &mut reader,
+        &mut writer,
+        None,
+    ) {
         Ok(_) => 0,
         Err(_) => 1,
     }
