@@ -6,6 +6,10 @@
  */
 
 import type { MaskingMode, VaultSecurityStatus } from "../types";
+import type {
+  AuditIntegrityAlertDto,
+  EmergencyKitStatusDto,
+} from "../ipc/r5TrustBridge";
 import { isMac } from "../platform";
 import { setSoundEnabled } from "../shared-ux/shared-ui";
 
@@ -120,6 +124,11 @@ const appState = $state({
   // ---- P1A-FE-STORE：预览哨兵与安全态（批 2 接线只读消费） ----
   isPreviewMode: detectPreviewMode(),
   securityStatus: null as VaultSecurityStatus | null,
+
+  // ---- R5-1：防篡改审计预警与急救卡灾备状态（纯内存会话态） ----
+  auditIntegrityAlert: null as AuditIntegrityAlertDto | null,
+  auditAlertMinimized: false,
+  emergencyKitStatus: null as EmergencyKitStatusDto | null,
 });
 
 /** R6.6 全局唯一锁定总线（由 App.svelte 注册 triggerManualLock，供 TopBar/SettingsPanel/lifecycleGuard 统一调用） */
@@ -306,6 +315,21 @@ function setPreviewMode(v: boolean) {
   appState.isPreviewMode = v;
 }
 
+function setAuditIntegrityAlert(alert: AuditIntegrityAlertDto | null) {
+  appState.auditIntegrityAlert = alert;
+  if (alert?.status === "broken") {
+    appState.auditAlertMinimized = false;
+  }
+}
+
+function minimizeAuditIntegrityAlert() {
+  appState.auditAlertMinimized = true;
+}
+
+function setEmergencyKitStatus(status: EmergencyKitStatusDto | null) {
+  appState.emergencyKitStatus = status;
+}
+
 /** 同步保险库安全态（含 locked 镜像，锁屏分支同步清理浮层暂存） */
 function setSecurityStatus(s: VaultSecurityStatus | null) {
   appState.securityStatus = s;
@@ -325,6 +349,9 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
       appState.privacyCurtainActive = false;
       appState.focusVaultId = null;
       appState.consoleDraft = "";
+      appState.auditIntegrityAlert = null;
+      appState.auditAlertMinimized = false;
+      appState.emergencyKitStatus = null;
     }
   }
 }
@@ -357,4 +384,7 @@ export {
   setPendingCount,
   setPreviewMode,
   setSecurityStatus,
+  setAuditIntegrityAlert,
+  minimizeAuditIntegrityAlert,
+  setEmergencyKitStatus,
 };

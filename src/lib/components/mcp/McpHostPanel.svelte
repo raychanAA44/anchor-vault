@@ -8,7 +8,12 @@
     showToast,
   } from "../../stores/appState.svelte";
   import { claimClipboardLease, clearClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
-  import { privateCopy } from "../../stores/vaultStore.svelte";
+  import { privateCopy, vaultStore } from "../../stores/vaultStore.svelte";
+  import {
+    bindMcpClientBoundary,
+    extractR5TrustErrorMessage,
+    type McpSessionBoundary,
+  } from "../../ipc/r5TrustBridge";
   import {
     diagnoseMcpHost,
     extractMcpErrorMessage,
@@ -48,6 +53,79 @@
   let issuedHandshakeToken = $state<string | null>(null);
   let busyToggle = $state(false);
   let busyWhitelist = $state(false);
+  let clientBoundaries = $state<Record<string, McpSessionBoundary>>({});
+  let scopeEditClientId = $state<string | null>(null);
+  let scopeProfileId = $state("");
+  let scopeProject = $state("");
+  let busyScope = $state(false);
+
+  function resolveClientBoundary(c: McpClientWhitelistItemDto): McpSessionBoundary | null {
+    if (clientBoundaries[c.client_id]) {
+      return clientBoundaries[c.client_id];
+    }
+    const raw = c as McpClientWhitelistItemDto & McpSessionBoundary;
+    if (raw.bound_profile_id || raw.bound_project_scope) {
+      return {
+        bound_profile_id: raw.bound_profile_id ?? null,
+        bound_project_scope: raw.bound_project_scope ?? null,
+      };
+    }
+    return null;
+  }
+
+  function formatBoundaryLabel(b: McpSessionBoundary | null): string {
+    if (b?.bound_profile_id) {
+      const pName =
+        vaultStore.profiles.find((p) => p.id === b.bound_profile_id)?.name ??
+        b.bound_profile_id;
+      const base = zh ? `仅限 ${pName}` : `Only ${pName}`;
+      return b.bound_project_scope ? `${base} · ${b.bound_project_scope}` : base;
+    }
+    return zh ? "当前档案范围 · 邮件已隔离" : "Active profile · mail isolated";
+  }
+
+  function openScopeEditor(c: McpClientWhitelistItemDto): void {
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("设置会话范围", "Set session scope");
+      return;
+    }
+    if (scopeEditClientId === c.client_id) {
+      scopeEditClientId = null;
+      return;
+    }
+    const existing = resolveClientBoundary(c);
+    scopeEditClientId = c.client_id;
+    scopeProfileId = existing?.bound_profile_id ?? "";
+    scopeProject = existing?.bound_project_scope ?? "";
+  }
+
+  async function saveClientScope(clientId: string): Promise<void> {
+    if (busyScope || appState.locked) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("设置会话范围", "Set session scope");
+      return;
+    }
+    busyScope = true;
+    try {
+      const res = await bindMcpClientBoundary({
+        client_id: clientId,
+        bound_profile_id: scopeProfileId.trim() || null,
+        bound_project_scope: scopeProject.trim() || null,
+      });
+      clientBoundaries = { ...clientBoundaries, [clientId]: res };
+      scopeEditClientId = null;
+      showToast(zh ? "已锁死该助手访问范围" : "Locked assistant access scope");
+    } catch (err) {
+      showToast(
+        extractR5TrustErrorMessage(
+          err,
+          zh ? "保存会话边界失败" : "Failed to bind session scope",
+        ),
+      );
+    } finally {
+      busyScope = false;
+    }
+  }
   let busyRevoke = $state(false);
   let busyRevokeLeaseId = $state<string | null>(null);
   let busyResolveId = $state<string | null>(null);
@@ -150,6 +228,10 @@
       clients = [];
       hostStatus = null;
       diagnostic = null;
+      clientBoundaries = {};
+      scopeEditClientId = null;
+      scopeProfileId = "";
+      scopeProject = "";
     }
   });
 
@@ -852,6 +934,7 @@
       <div class="mhp-list">
         {#each clients as c (c.client_id)}
           {@const isElevated = c.profile === "dev_blind_exec" || c.profile === "admin_curator"}
+          {@const boundary = resolveClientBoundary(c)}
           <div class="mhp-row">
             <div class="mhp-row-meta">
               <div class="mhp-row-name-line">
@@ -865,12 +948,47 @@
                     {zh ? "只读审计" : "Readonly Audit"}
                   {/if}
                 </span>
+                <span class="mhp-scope-badge" data-mcp-client-scope={c.client_id}>
+                  {formatBoundaryLabel(boundary)}
+                </span>
               </div>
               <span class="mhp-row-sub f-mono">
                 {fullMaskBlocked ? "•••••• · ••••••" : `${c.client_id} · ${c.token_fingerprint.slice(0, 12)}`}
               </span>
+              {#if scopeEditClientId === c.client_id}
+                <div class="mhp-scope-edit">
+                  <select class="mhp-scope-select" bind:value={scopeProfileId}>
+                    <option value="">{zh ? "当前档案（默认）" : "Active profile"}</option>
+                    {#each vaultStore.profiles as prof (prof.id)}
+                      <option value={prof.id}>{prof.name}</option>
+                    {/each}
+                  </select>
+                  <input
+                    type="text"
+                    class="mhp-scope-input f-mono"
+                    bind:value={scopeProject}
+                    placeholder={zh ? "可选项目范围" : "Optional project"}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-gold"
+                    disabled={busyScope}
+                    onclick={() => void saveClientScope(c.client_id)}
+                  >
+                    {zh ? "保存" : "Save"}
+                  </button>
+                </div>
+              {/if}
             </div>
             <div class="mhp-row-acts">
+              <button
+                type="button"
+                class="btn btn-xs"
+                disabled={appState.locked}
+                onclick={() => openScopeEditor(c)}
+              >
+                {zh ? "定范围" : "Scope"}
+              </button>
               <button
                 type="button"
                 class="btn btn-xs"
@@ -1379,5 +1497,30 @@
     color: var(--t-1);
     font-size: 11px;
     line-height: 1.45;
+  }
+  .mhp-scope-badge {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--l-2);
+    color: var(--t-2);
+    background: var(--bg-1);
+  }
+  .mhp-scope-edit {
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .mhp-scope-select,
+  .mhp-scope-input {
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--l-2);
+    background: var(--bg-1);
+    color: var(--t-1);
+    font-size: 11px;
   }
 </style>

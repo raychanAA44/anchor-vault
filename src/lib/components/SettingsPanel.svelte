@@ -24,11 +24,23 @@
     appState,
     openSyncChannelDrawer,
     requestVaultLock,
+    setAuditIntegrityAlert,
+    setEmergencyKitStatus,
     setTheme,
     setSoundPreference,
     showPrivacyMaskBlockedToast,
     showToast,
   } from "../stores/appState.svelte";
+  import {
+    confirmEmergencyKitVerified,
+    exportEmergencyKitPdf,
+    extractR5TrustErrorMessage,
+    getAuditChainStatus,
+    getEmergencyKitStatus,
+    type AuditIntegrityAlertDto,
+    type EmergencyKitPaperSize,
+    type ExportEmergencyKitPdfResponse,
+  } from "../ipc/r5TrustBridge";
   import {
     disableBiometricV6,
     enrollBiometricV6,
@@ -97,6 +109,7 @@
   function close() {
     clearRotationInputs();
     clearPhase3ASecrets();
+    clearReprintSecrets();
     closeDrawer(true);
   }
 
@@ -409,6 +422,136 @@
     }
   }
 
+  let auditStatus = $state<AuditIntegrityAlertDto | null>(null);
+  let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
+  let reprintOpen = $state(false);
+  let reprintWordsInput = $state("");
+  let reprintPassphrase = $state("");
+  let reprintBusy = $state(false);
+  let reprintError = $state<string | null>(null);
+  let reprintReceipt = $state<ExportEmergencyKitPdfResponse | null>(null);
+
+  function clearReprintSecrets(): void {
+    reprintWordsInput = "";
+    reprintPassphrase = "";
+    reprintError = null;
+    reprintOpen = false;
+  }
+
+  $effect(() => {
+    if (appState.locked) {
+      clearReprintSecrets();
+      auditStatus = null;
+    }
+  });
+
+  async function refreshTrustAndKitStatus(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked) return;
+    try {
+      const [audit, kit] = await Promise.all([
+        getAuditChainStatus(),
+        getEmergencyKitStatus(),
+      ]);
+      auditStatus = audit;
+      setAuditIntegrityAlert(audit);
+      setEmergencyKitStatus(kit);
+    } catch {
+      /* ignore transient refresh failure */
+    }
+  }
+
+  function formatKitDate(ms?: number | null): string {
+    if (!ms || !Number.isFinite(ms)) return "";
+    try {
+      return new Date(ms).toLocaleDateString(appState.lang === "zh" ? "zh-CN" : "en-US");
+    } catch {
+      return "";
+    }
+  }
+
+  async function handleConfirmKitFromSettings(): Promise<void> {
+    if (reprintBusy) return;
+    reprintBusy = true;
+    try {
+      const res = await confirmEmergencyKitVerified();
+      setEmergencyKitStatus(res);
+      showToast(appState.lang === "zh" ? "已完成急救卡备份确认" : "Emergency kit verified");
+    } catch (err) {
+      showToast(
+        extractR5TrustErrorMessage(
+          err,
+          appState.lang === "zh" ? "确认核验失败" : "Verification failed",
+        ),
+      );
+    } finally {
+      reprintBusy = false;
+    }
+  }
+
+  async function handleReprintKit(method: "passphrase" | "biometric"): Promise<void> {
+    const zh = appState.lang === "zh";
+    if (reprintBusy || appState.locked) return;
+    if (appState.mask || appState.maskingMode === "full") {
+      showPrivacyMaskBlockedToast("导出急救卡", "Export emergency kit");
+      return;
+    }
+    const rotationWords = vaultStore.rotationChallenge?.recovery_phrase_words ?? [];
+    const words =
+      rotationWords.length === 24
+        ? [...rotationWords]
+        : reprintWordsInput
+            .trim()
+            .split(/[\s,;]+/)
+            .filter(Boolean);
+    if (words.length !== 24) {
+      reprintError = zh ? "请输入或生成完整的 24 词恢复短语" : "Enter all 24 recovery words";
+      return;
+    }
+    if (method === "passphrase" && !reprintPassphrase.trim()) {
+      reprintError = zh ? "请输入主口令完成二次鉴权" : "Enter master passphrase";
+      return;
+    }
+    reprintBusy = true;
+    reprintError = null;
+    try {
+      const saved = await saveFile({
+        title: zh ? "保存离线矢量 PDF 急救卡" : "Save Offline Emergency Kit PDF",
+        default_file_name: "AnchorVault-Emergency-Kit.pdf",
+        default_extension: "pdf",
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!saved?.path) return;
+      const res = await exportEmergencyKitPdf({
+        output_path: saved.path,
+        recovery_phrase_words: words,
+        paper_size: kitPaperSize,
+        reauth:
+          method === "biometric"
+            ? { method: "biometric", reason: zh ? "重印离线急救卡" : "Reprint emergency kit" }
+            : {
+                method: "passphrase",
+                passphrase: reprintPassphrase,
+                reason: zh ? "重印离线急救卡" : "Reprint emergency kit",
+              },
+        confirm_verified: false,
+      });
+      reprintReceipt = res;
+      clearReprintSecrets();
+      setEmergencyKitStatus({
+        exported_at_ms: res.exported_at_ms,
+        verified_at_ms: res.verified_at_ms ?? null,
+      });
+      showToast(zh ? "离线 PDF 急救卡已重印保存" : "Emergency kit PDF saved");
+    } catch (err) {
+      reprintError = extractR5TrustErrorMessage(
+        err,
+        zh ? "导出急救卡失败" : "Failed to export emergency kit",
+      );
+    } finally {
+      reprintBusy = false;
+    }
+  }
+
   let wasBiometricTab = false;
   $effect(() => {
     const active =
@@ -423,6 +566,7 @@
     wasBiometricTab = true;
     untrack(() => {
       void refreshBiometricStatus();
+      void refreshTrustAndKitStatus();
     });
   });
 
@@ -1616,6 +1760,32 @@
           <span>{t("settings_airgap")}</span>
           <b class="f-mono">{outboundLabel}</b>
         </div>
+        <div
+          class="st-status-row"
+          data-audit-chain-health={auditStatus?.status ?? "ok"}
+        >
+          <span class={auditStatus?.status === "broken" ? "dot-err" : "dot-ok"}></span>
+          <span>
+            {#if auditStatus?.status === "broken"}
+              {appState.lang === "zh"
+                ? "本地安全审计记录疑似遭到外部篡改"
+                : "Audit chain anomaly detected"}
+            {:else}
+              {appState.lang === "zh"
+                ? `防篡改审计链完整 · 已保护 ${auditStatus?.checked_count ?? 0} 条关键记录`
+                : `Tamper-evident audit chain intact · ${auditStatus?.checked_count ?? 0} records protected`}
+            {/if}
+          </span>
+          {#if auditStatus?.status === "broken"}
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              onclick={() => { activeTab = "backup"; }}
+            >
+              {appState.lang === "zh" ? "导出备份" : "Backup"}
+            </button>
+          {/if}
+        </div>
 
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "安全偏好" : "Security prefs"}</div>
         <div class="st-row">
@@ -2162,6 +2332,105 @@
       {#if activeTab === "backup"}
       <section class="st-section st-recovery-sec" data-section="00">
         <div class="st-sec-title">{appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
+        <div class="st-status-row">
+          <span class={appState.emergencyKitStatus?.verified_at_ms ? "dot-ok" : "dot-warn"}></span>
+          <span>
+            {#if appState.emergencyKitStatus?.verified_at_ms}
+              {appState.lang === "zh"
+                ? `急救卡已核验（${formatKitDate(appState.emergencyKitStatus.verified_at_ms)}）`
+                : `Emergency kit verified (${formatKitDate(appState.emergencyKitStatus.verified_at_ms)})`}
+            {:else if appState.emergencyKitStatus?.exported_at_ms}
+              {appState.lang === "zh" ? "急救卡已导出，待确认核验" : "Emergency kit exported, pending verification"}
+            {:else}
+              {appState.lang === "zh" ? "尚未导出离线 PDF 急救卡" : "Offline PDF emergency kit not exported"}
+            {/if}
+          </span>
+          {#if appState.emergencyKitStatus?.exported_at_ms && !appState.emergencyKitStatus?.verified_at_ms}
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={reprintBusy}
+              onclick={() => void handleConfirmKitFromSettings()}
+            >
+              {appState.lang === "zh" ? "确认核验" : "Confirm"}
+            </button>
+          {/if}
+        </div>
+
+        <div class="st-block" data-settings-reprint-kit="true">
+          <div class="st-actions">
+            <button
+              type="button"
+              class="btn btn-xs"
+              onclick={() => {
+                reprintOpen = !reprintOpen;
+                reprintError = null;
+              }}
+            >
+              {reprintOpen
+                ? (appState.lang === "zh" ? "收起重印" : "Hide Reprint")
+                : (appState.lang === "zh" ? "重印离线 PDF 急救卡" : "Reprint Offline PDF Kit")}
+            </button>
+          </div>
+          {#if reprintOpen}
+            <div class="st-row">
+              <span class="st-label">{appState.lang === "zh" ? "纸张规格" : "Paper"}</span>
+              <div class="seg">
+                <button type="button" class="seg-b" class:on={kitPaperSize === "a4"} onclick={() => { kitPaperSize = "a4"; }}>A4</button>
+                <button type="button" class="seg-b" class:on={kitPaperSize === "letter"} onclick={() => { kitPaperSize = "letter"; }}>Letter</button>
+              </div>
+            </div>
+            {#if (vaultStore.rotationChallenge?.recovery_phrase_words?.length ?? 0) !== 24}
+              <label class="st-field">
+                <span>{appState.lang === "zh" ? "24 词恢复短语（空格分隔）" : "24 recovery words (space-separated)"}</span>
+                <textarea
+                  class="st-input f-mono"
+                  rows="2"
+                  bind:value={reprintWordsInput}
+                  autocomplete="off"
+                ></textarea>
+              </label>
+            {/if}
+            <label class="st-field">
+              <span>{appState.lang === "zh" ? "主口令二次鉴权" : "Master passphrase re-auth"}</span>
+              <input
+                type="password"
+                class="st-input f-mono"
+                bind:value={reprintPassphrase}
+                autocomplete="current-password"
+              />
+            </label>
+            <div class="st-actions">
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                disabled={reprintBusy}
+                onclick={() => void handleReprintKit("passphrase")}
+              >
+                {reprintBusy ? (appState.lang === "zh" ? "导出中" : "Saving") : (appState.lang === "zh" ? "保存急救卡" : "Save Kit")}
+              </button>
+              {#if biometricStatus?.status === "available_enrolled"}
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  disabled={reprintBusy}
+                  onclick={() => void handleReprintKit("biometric")}
+                >
+                  {appState.lang === "zh" ? "生物识别" : "Biometric"}
+                </button>
+              {/if}
+            </div>
+            {#if reprintError}
+              <div class="st-err f-mono" role="alert">{reprintError}</div>
+            {/if}
+          {/if}
+          {#if reprintReceipt}
+            <div class="st-hint f-mono">
+              {appState.lang === "zh" ? "已保存：" : "Saved: "}{reprintReceipt.output_path} · {reprintReceipt.vault_fingerprint}
+            </div>
+          {/if}
+        </div>
+
         <RecoveryFlipCard
           cardId="settings:backup-seal"
           fingerprint={recoveryFingerprint}

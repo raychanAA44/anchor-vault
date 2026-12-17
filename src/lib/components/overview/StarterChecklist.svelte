@@ -5,8 +5,12 @@
     dismissStarterChecklist,
     openQuickAdd,
     openSecurityAudit,
+    setEmergencyKitStatus,
+    showToast,
     togglePrivacyMask,
   } from "../../stores/appState.svelte";
+  import { confirmEmergencyKitVerified } from "../../ipc/r5TrustBridge";
+  import { openTarget } from "../../stores/navigationStore.svelte";
   import { hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import { clipboardLease } from "../../stores/clipboardLease.svelte";
   import VaultIcon from "../VaultIcon.svelte";
@@ -33,9 +37,30 @@
   );
   const allDone = $derived(doneCount === 4);
   const progressPct = $derived(Math.round((doneCount / 4) * 100));
+  const needsEmergencyKitConfirm = $derived(
+    Boolean(
+      appState.emergencyKitStatus?.exported_at_ms &&
+        !appState.emergencyKitStatus?.verified_at_ms,
+    ),
+  );
+  let kitConfirmBusy = $state(false);
+
+  async function handleConfirmKit(): Promise<void> {
+    if (kitConfirmBusy) return;
+    kitConfirmBusy = true;
+    try {
+      const res = await confirmEmergencyKitVerified();
+      setEmergencyKitStatus(res);
+      showToast(zh ? "已完成急救卡备份确认" : "Emergency kit backup confirmed");
+    } catch {
+      showToast(zh ? "确认失败，请稍后重试" : "Confirmation failed");
+    } finally {
+      kitConfirmBusy = false;
+    }
+  }
 </script>
 
-{#if !appState.locked && !appState.starterChecklistDismissed && !allDone}
+{#if !appState.locked && !appState.starterChecklistDismissed && (!allDone || needsEmergencyKitConfirm)}
   <section
     class="sc-guide"
     data-starter-checklist="true"
@@ -184,6 +209,30 @@
             </div>
           {/if}
         </div>
+
+        {#if needsEmergencyKitConfirm}
+          <div class="sc-item" role="listitem" data-starter-emergency-kit="true">
+            <span class="sc-badge f-mono" aria-hidden="true">05</span>
+            <span class="sc-label">{zh ? "确认急救卡备份" : "Confirm emergency kit"}</span>
+            <div class="sc-multi-acts">
+              <button
+                type="button"
+                class="sc-act-btn sc-act-gold"
+                disabled={kitConfirmBusy}
+                onclick={() => void handleConfirmKit()}
+              >
+                {zh ? "我已核验" : "Confirm"}
+              </button>
+              <button
+                type="button"
+                class="sc-act-btn"
+                onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "00" })}
+              >
+                {zh ? "重印" : "Reprint"}
+              </button>
+            </div>
+          </div>
+        {/if}
       </div>
     {/if}
   </section>

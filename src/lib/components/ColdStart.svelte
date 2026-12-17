@@ -5,12 +5,22 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import {
     appState,
+    setEmergencyKitStatus,
     setMaskingMode,
     setTheme,
+    showPrivacyMaskBlockedToast,
     showToast,
   } from "../stores/appState.svelte";
+  import {
+    confirmEmergencyKitVerified,
+    exportEmergencyKitPdf,
+    extractR5TrustErrorMessage,
+    type EmergencyKitPaperSize,
+    type ExportEmergencyKitPdfResponse,
+  } from "../ipc/r5TrustBridge";
   import {
     enrollBiometricV6,
     getBiometricStatusV6,
@@ -26,6 +36,7 @@
     privateCopy,
     probeEnvelope,
     refreshSecurityStatus,
+    saveFile,
     vaultStore,
   } from "../stores/vaultStore.svelte";
   import { getPlatformSpec } from "../registry/platformRegistry";
@@ -182,6 +193,17 @@
   let recoveryDrillEnabled = $state(false);
   let recoveryWiped = $state(false);
 
+  let kitMode = $state<"pdf" | "manual">("pdf");
+  let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
+  let kitDeferAck = $state(false);
+  let kitReauthPassphrase = $state("");
+  let kitBusy = $state(false);
+  let kitProgressLabel = $state("");
+  let kitError = $state<string | null>(null);
+  let kitReceipt = $state<ExportEmergencyKitPdfResponse | null>(null);
+  let unlistenKitProgress: UnlistenFn | null = null;
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
   function wipeRecoveryWords() {
     recoveryWords = [];
     recoveryAck = false;
@@ -189,6 +211,10 @@
     recoveryVerifyError = null;
     recoveryGateOpen = false;
     recoveryWiped = true;
+    kitDeferAck = false;
+    kitReauthPassphrase = "";
+    kitError = null;
+    kitProgressLabel = "";
   }
 
   async function copyRecoveryPhraseWithLease(): Promise<void> {
@@ -229,9 +255,97 @@
       }
     }
     wipeRecoveryWords();
+    void confirmEmergencyKitVerified()
+      .then((st) => setEmergencyKitStatus(st))
+      .catch(() => null);
     step = 2;
     showToast(zh ? "24 词主权封缄完成 · 前端内存已清零" : "24-word backup sealed & wiped");
   }
+
+  async function handleSaveEmergencyKitPdf(): Promise<void> {
+    if (kitBusy || recoveryWords.length === 0) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("导出急救卡", "Export emergency kit");
+      return;
+    }
+    const pass = master.trim() || kitReauthPassphrase.trim();
+    if (!pass) {
+      kitError = zh ? "请输入主口令以完成身份核验" : "Enter master passphrase to verify";
+      return;
+    }
+    kitBusy = true;
+    kitError = null;
+    kitProgressLabel = "";
+    try {
+      const saved = await saveFile({
+        title: zh ? "保存离线矢量 PDF 急救卡" : "Save Offline Emergency Kit PDF",
+        default_file_name: "AnchorVault-Emergency-Kit.pdf",
+        default_extension: "pdf",
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!saved?.path) {
+        return;
+      }
+      const res = await exportEmergencyKitPdf({
+        output_path: saved.path,
+        recovery_phrase_words: [...recoveryWords],
+        paper_size: kitPaperSize,
+        reauth: {
+          method: "passphrase",
+          passphrase: pass,
+          reason: zh ? "核验身份以生成离线急救卡" : "Verify identity to generate offline emergency kit",
+        },
+        confirm_verified: false,
+      });
+      kitReceipt = res;
+      kitReauthPassphrase = "";
+      setEmergencyKitStatus({
+        exported_at_ms: res.exported_at_ms,
+        verified_at_ms: res.verified_at_ms ?? null,
+      });
+      showToast(zh ? "离线矢量 PDF 急救卡已保存" : "Offline Emergency Kit PDF saved");
+    } catch (err) {
+      kitError = extractR5TrustErrorMessage(
+        err,
+        zh ? "生成离线急救卡失败" : "Failed to export emergency kit PDF",
+      );
+    } finally {
+      kitBusy = false;
+    }
+  }
+
+  function enterVaultAfterKit(): void {
+    if (!kitReceipt) return;
+    master = "";
+    confirm = "";
+    kitReceipt = null;
+    wipeRecoveryWords();
+    step = 2;
+  }
+
+  onMount(() => {
+    if (hasTauriRuntime()) {
+      void listen<{ stage?: string; percent?: number }>(
+        "vault://emergency-kit-progress",
+        (ev) => {
+          const st = ev.payload?.stage ?? "";
+          if (st === "reauth_verified") {
+            kitProgressLabel = zh ? "已核验身份…" : "Verified…";
+          } else if (st === "rendering_vector_pdf") {
+            kitProgressLabel = zh ? "生成矢量 PDF…" : "Rendering PDF…";
+          } else if (st === "writing_atomic") {
+            kitProgressLabel = zh ? "写入目标位置…" : "Writing file…";
+          } else if (st === "done") {
+            kitProgressLabel = zh ? "急救卡已保存" : "Saved";
+          }
+        },
+      )
+        .then((fn) => {
+          unlistenKitProgress = fn;
+        })
+        .catch(() => {});
+    }
+  });
 
   function wipeSecrets() {
     master = "";
@@ -243,9 +357,16 @@
     recoveryVerifyInputs = { 4: "", 12: "", 21: "" };
     recoveryVerifyError = null;
     recoveryGateOpen = false;
+    kitDeferAck = false;
+    kitReauthPassphrase = "";
+    kitReceipt = null;
+    kitError = null;
+    kitProgressLabel = "";
   }
 
   onDestroy(() => {
+    unlistenKitProgress?.();
+    unlistenKitProgress = null;
     wipeSecrets();
   });
 
@@ -435,53 +556,155 @@
               <div>
                 <h2 class="cs-title">{zh ? "24 词主权恢复短语封缄" : "Seal 24-Word Recovery Phrase"}</h2>
                 <div class="cs-rec-sub">
-                  {zh ? "唯一离线急救凭据，严禁截图或存云盘；3 词核验后内存立即清零。" : "Offline emergency key only. Wipes from memory after 3-word check."}
+                  {zh ? "唯一离线急救凭据，严禁截图或上传云盘；封缄后内存立即清零。" : "Offline emergency key only. Wipes from memory once sealed."}
                 </div>
               </div>
-              <button type="button" class="cs-rec-copy" onclick={copyRecoveryPhraseWithLease}>
-                <VaultIcon name="copy" size={12} />
-                <span>{zh ? "复制 24 词（30s 租约）" : "Copy (30s lease)"}</span>
+              {#if kitMode === "manual"}
+                <button type="button" class="cs-rec-copy" onclick={copyRecoveryPhraseWithLease}>
+                  <VaultIcon name="copy" size={12} />
+                  <span>{zh ? "复制 24 词（30s 租约）" : "Copy (30s lease)"}</span>
+                </button>
+              {/if}
+            </div>
+
+            <div class="cs-kit-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kitMode === "pdf"}
+                class="cs-kit-tab"
+                class:on={kitMode === "pdf"}
+                onclick={() => { kitMode = "pdf"; }}
+              >
+                {zh ? "一键生成离线急救卡（推荐）" : "Offline PDF Kit (Recommended)"}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kitMode === "manual"}
+                class="cs-kit-tab"
+                class:on={kitMode === "manual"}
+                onclick={() => { kitMode = "manual"; }}
+              >
+                {zh ? "现场手抄核验" : "Manual 3-Word Check"}
               </button>
             </div>
 
-            <div class="cs-rec-grid" data-cs-recovery-grid="true">
-              {#each recoveryWords as word, idx (idx)}
-                <div class="cs-rec-cell f-mono">
-                  <span class="cs-rec-idx">{String(idx + 1).padStart(2, "0")}</span>
-                  <span class="cs-rec-word">{word}</span>
-                </div>
-              {/each}
-            </div>
+            {#if kitMode === "pdf"}
+              <div class="cs-kit-panel" data-cs-kit-mode="pdf">
+                <p class="cs-kit-desc">
+                  {zh
+                    ? "纯离线生成单页矢量 PDF（含 24 词备份表、指纹校验与离线恢复指引），不落系统临时目录。"
+                    : "Generates a single-page offline vector PDF with 24 words, vault fingerprint, and recovery steps."}
+                </p>
 
-            <div class="cs-rec-verify">
-              <div class="cs-rec-v-title">{zh ? "3 词抽查核验（确认离线抄写准确）" : "3-Word Verification Check"}</div>
-              <div class="cs-rec-v-row">
-                {#each VERIFY_INDICES as vIdx (vIdx)}
-                  <label class="cs-rec-v-item">
-                    <span class="f-mono">#{String(vIdx).padStart(2, "0")}</span>
+                <div class="cs-kit-row">
+                  <span class="cs-kit-lbl">{zh ? "纸张规格" : "Paper"}</span>
+                  <div class="cs-kit-pills">
+                    <button
+                      type="button"
+                      class="cs-kit-pill"
+                      class:on={kitPaperSize === "a4"}
+                      onclick={() => { kitPaperSize = "a4"; }}
+                    >A4</button>
+                    <button
+                      type="button"
+                      class="cs-kit-pill"
+                      class:on={kitPaperSize === "letter"}
+                      onclick={() => { kitPaperSize = "letter"; }}
+                    >Letter</button>
+                  </div>
+                </div>
+
+                {#if !master.trim()}
+                  <div class="cs-kit-row">
+                    <label class="cs-kit-lbl" for="cs-kit-pass">{zh ? "主口令核验" : "Passphrase"}</label>
                     <input
-                      type="text"
+                      id="cs-kit-pass"
+                      type="password"
                       class="cs-input f-mono"
-                      data-cs-verify-word={vIdx}
-                      value={recoveryVerifyInputs[vIdx] ?? ""}
-                      oninput={(e) => {
-                        recoveryVerifyInputs = { ...recoveryVerifyInputs, [vIdx]: (e.currentTarget as HTMLInputElement).value };
-                        recoveryVerifyError = null;
-                      }}
-                      placeholder={zh ? `输入第 ${vIdx} 词` : `Word #${vIdx}`}
-                      autocomplete="off"
+                      bind:value={kitReauthPassphrase}
+                      placeholder={zh ? "输入主口令确认导出" : "Enter passphrase to export"}
+                      autocomplete="current-password"
                     />
-                  </label>
-                {/each}
+                  </div>
+                {/if}
+
+                <label class="cs-rec-ack">
+                  <input type="checkbox" bind:checked={kitDeferAck} />
+                  <span>
+                    {zh
+                      ? "我已妥善保管急救卡，稍后核验"
+                      : "I saved the emergency kit and will verify later"}
+                  </span>
+                </label>
+
+                <div class="cs-kit-actions">
+                  <button
+                    type="button"
+                    class="cs-btn-primary"
+                    disabled={kitBusy}
+                    onclick={() => void handleSaveEmergencyKitPdf()}
+                  >
+                    {kitBusy ? (zh ? "生成中" : "Saving") : (zh ? "保存急救卡" : "Save Kit")}
+                  </button>
+                  {#if kitProgressLabel}
+                    <span class="cs-kit-prog f-mono">{kitProgressLabel}</span>
+                  {/if}
+                </div>
+
+                {#if kitReceipt}
+                  <div class="cs-kit-receipt f-mono" role="status">
+                    <div>{zh ? "已保存：" : "Saved: "}{kitReceipt.output_path}</div>
+                    <div>{zh ? "指纹：" : "Fingerprint: "}{kitReceipt.vault_fingerprint}</div>
+                  </div>
+                {/if}
+                {#if kitError}
+                  <div class="cs-rec-err">{kitError}</div>
+                {/if}
               </div>
-              <label class="cs-rec-ack">
-                <input type="checkbox" bind:checked={recoveryAck} data-cs-recovery-ack="true" />
-                <span>{zh ? "我已离线抄写全部 24 个恢复词并妥善封存" : "I have written down all 24 recovery words offline"}</span>
-              </label>
-              {#if recoveryVerifyError}
-                <div class="cs-rec-err">{recoveryVerifyError}</div>
-              {/if}
-            </div>
+            {:else}
+              <div data-cs-kit-mode="manual">
+                <div class="cs-rec-grid" data-cs-recovery-grid="true">
+                  {#each recoveryWords as word, idx (idx)}
+                    <div class="cs-rec-cell f-mono">
+                      <span class="cs-rec-idx">{String(idx + 1).padStart(2, "0")}</span>
+                      <span class="cs-rec-word">{word}</span>
+                    </div>
+                  {/each}
+                </div>
+
+                <div class="cs-rec-verify">
+                  <div class="cs-rec-v-title">{zh ? "3 词抽查核验（确认离线抄写准确）" : "3-Word Verification Check"}</div>
+                  <div class="cs-rec-v-row">
+                    {#each VERIFY_INDICES as vIdx (vIdx)}
+                      <label class="cs-rec-v-item">
+                        <span class="f-mono">#{String(vIdx).padStart(2, "0")}</span>
+                        <input
+                          type="text"
+                          class="cs-input f-mono"
+                          data-cs-verify-word={vIdx}
+                          value={recoveryVerifyInputs[vIdx] ?? ""}
+                          oninput={(e) => {
+                            recoveryVerifyInputs = { ...recoveryVerifyInputs, [vIdx]: (e.currentTarget as HTMLInputElement).value };
+                            recoveryVerifyError = null;
+                          }}
+                          placeholder={zh ? `输入第 ${vIdx} 词` : `Word #${vIdx}`}
+                          autocomplete="off"
+                        />
+                      </label>
+                    {/each}
+                  </div>
+                  <label class="cs-rec-ack">
+                    <input type="checkbox" bind:checked={recoveryAck} data-cs-recovery-ack="true" />
+                    <span>{zh ? "我已离线抄写全部 24 个恢复词并妥善封存" : "I have written down all 24 recovery words offline"}</span>
+                  </label>
+                  {#if recoveryVerifyError}
+                    <div class="cs-rec-err">{recoveryVerifyError}</div>
+                  {/if}
+                </div>
+              </div>
+            {/if}
           </section>
         {:else if step === 1}
           <section class="cs-pane">
@@ -681,16 +904,29 @@
 
         <div class="cs-foot-right">
           {#if recoveryGateOpen}
-            <button
-              type="button"
-              class="cs-btn-primary"
-              data-cs-recovery-confirm="true"
-              title={zh ? "确认封缄并进入建档" : "Confirm seal and continue to profile"}
-              onclick={confirmRecoveryBackup}
-            >
-              <VaultIcon name="check" size={14} />
-              <span>{zh ? "确认封缄" : "Confirm Seal"}</span>
-            </button>
+            {#if kitMode === "pdf"}
+              <button
+                type="button"
+                class="cs-btn-primary"
+                disabled={!kitReceipt || !kitDeferAck}
+                title={zh ? "保存急救卡后清空内存并继续" : "Enter vault after saving kit"}
+                onclick={enterVaultAfterKit}
+              >
+                <VaultIcon name="check" size={14} />
+                <span>{zh ? "进入工作台" : "Enter Vault"}</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="cs-btn-primary"
+                data-cs-recovery-confirm="true"
+                title={zh ? "确认封缄并进入建档" : "Confirm seal and continue to profile"}
+                onclick={confirmRecoveryBackup}
+              >
+                <VaultIcon name="check" size={14} />
+                <span>{zh ? "确认封缄" : "Confirm Seal"}</span>
+              </button>
+            {/if}
           {:else if step === 1}
             <button
               type="button"
@@ -1226,4 +1462,84 @@
     display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--t-2); cursor: pointer; margin-top: 4px;
   }
   .cs-rec-err { font-size: 11.5px; color: var(--err); font-weight: 500; }
+  .cs-kit-tabs {
+    display: flex;
+    gap: 8px;
+    margin: 8px 0 12px;
+  }
+  .cs-kit-tab {
+    border: 1px solid var(--l-2);
+    background: transparent;
+    color: var(--t-2);
+    font-size: 12px;
+    padding: 5px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .cs-kit-tab.on {
+    border-color: var(--l-g);
+    color: var(--gold);
+    background: var(--act);
+  }
+  .cs-kit-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px;
+    border-radius: 10px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-2);
+  }
+  .cs-kit-desc {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--t-2);
+  }
+  .cs-kit-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cs-kit-lbl {
+    font-size: 12px;
+    color: var(--t-3);
+    min-width: 72px;
+  }
+  .cs-kit-pills {
+    display: flex;
+    gap: 6px;
+  }
+  .cs-kit-pill {
+    border: 1px solid var(--l-2);
+    background: transparent;
+    color: var(--t-2);
+    font-size: 11.5px;
+    padding: 3px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .cs-kit-pill.on {
+    border-color: var(--l-g);
+    color: var(--gold);
+    background: var(--act);
+  }
+  .cs-kit-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .cs-kit-prog {
+    font-size: 11.5px;
+    color: var(--gold);
+  }
+  .cs-kit-receipt {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--ok);
+    background: var(--bg-1);
+    font-size: 11px;
+    color: var(--t-2);
+    word-break: break-all;
+  }
 </style>

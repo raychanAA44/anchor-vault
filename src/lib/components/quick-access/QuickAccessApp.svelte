@@ -2,8 +2,13 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { appState } from "../../stores/appState.svelte";
+  import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import {
+    appState,
+    setTheme,
+    type Lang,
+    type Theme,
+  } from "../../stores/appState.svelte";
   import {
     toRustV6MaskingMode,
     unlockWithBiometricV6,
@@ -304,8 +309,18 @@
     }
   }
 
+  function applyUiPrefs(payload?: { theme?: Theme; lang?: Lang }): void {
+    if (payload?.theme === "dark" || payload?.theme === "light") {
+      setTheme(payload.theme);
+    }
+    if (payload?.lang === "zh" || payload?.lang === "en") {
+      appState.lang = payload.lang;
+    }
+  }
+
   onMount(() => {
     void refreshAll(false);
+    void emit("vault://ui-prefs-request").catch(() => {});
 
     const onBlur = () => {
       if (!unlockBusy) {
@@ -314,6 +329,13 @@
     };
     window.addEventListener("blur", onBlur);
 
+    void listen<{ theme?: Theme; lang?: Lang }>(
+      "vault://ui-prefs-changed",
+      (ev) => {
+        applyUiPrefs(ev.payload);
+      },
+    ).then((fn) => unlisteners.push(fn)).catch(() => {});
+
     void listen<{ event?: string; reason?: string } | string>(
       "vault://quick-access-state-changed",
       (ev) => {
@@ -321,6 +343,7 @@
         const kind =
           typeof raw === "string" ? raw : (raw?.event ?? raw?.reason ?? "");
         if (kind === "shown" || kind === "hotkey_toggled" || kind === "") {
+          void emit("vault://ui-prefs-request").catch(() => {});
           void refreshAll(true);
         }
       },

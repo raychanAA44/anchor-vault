@@ -6,6 +6,7 @@
   import {
     appState,
     clearNotice,
+    minimizeAuditIntegrityAlert,
     setMaskingMode,
     showPrivacyMaskBlockedToast,
     showToast,
@@ -33,9 +34,18 @@
   let loadingRawPayload = $state(false);
   let unsubMcp: (() => void) | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let showAuditDetail = $state(false);
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+  const auditAlert = $derived(
+    !appState.locked &&
+      appState.auditIntegrityAlert?.status === "broken" &&
+      !appState.auditAlertMinimized
+      ? appState.auditIntegrityAlert
+      : null,
+  );
+  const auditAlertVisible = $derived(Boolean(auditAlert));
   const activeMcpAuth = $derived.by(() => {
     if (appState.locked) return null;
     for (const item of mcpRequests) {
@@ -202,10 +212,95 @@
   }
 </script>
 
+{#if auditAlert}
+  <div
+    class="notice-bar audit-alert-bar"
+    data-audit-integrity-banner="true"
+    data-reason-code={auditAlert.reason_code ?? "tampered"}
+    role="alert"
+    aria-live="assertive"
+  >
+    <span class="nb-icon" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+        <path d="M12 3l8 4v5c0 4.8-3.4 8.2-8 9-4.6-.8-8-4.2-8-9V7l8-4Z" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M12 8.5v4.5M12 16h.01" stroke="currentColor" stroke-width="1.6"/>
+      </svg>
+    </span>
+    <div class="nb-copy">
+      <strong>
+        {zh
+          ? "本地安全审计记录疑似遭到外部篡改"
+          : "Local security audit log may have been tampered with"}
+      </strong>
+      {#if auditAlert.human_reason}
+        <span>{auditAlert.human_reason}</span>
+      {/if}
+    </div>
+    <div class="nb-actions">
+      <button
+        type="button"
+        class="nb-btn"
+        aria-expanded={showAuditDetail}
+        onclick={() => { showAuditDetail = !showAuditDetail; }}
+      >
+        {showAuditDetail ? (zh ? "收起异常" : "Hide") : (zh ? "查看异常" : "Inspect")}
+      </button>
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "08" })}
+      >
+        {zh ? "导出备份" : "Backup"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn"
+        onclick={() => {
+          showAuditDetail = false;
+          minimizeAuditIntegrityAlert();
+          showToast(
+            zh
+              ? "已暂且收起，可在「设置 → 安全」查看详情"
+              : "Minimized; view details in Settings > Security",
+          );
+        }}
+      >
+        {zh ? "暂且收起" : "Minimize"}
+      </button>
+    </div>
+  </div>
+  {#if showAuditDetail}
+    <div class="nb-raw-panel audit-detail-panel" role="region">
+      <div class="nb-raw-head">
+        <span>
+          {zh ? "审计链异常详情" : "Audit chain anomaly details"}
+          {#if typeof auditAlert.broken_at_seq === "number"}
+            · #{auditAlert.broken_at_seq}
+          {/if}
+          {#if auditAlert.broken_event_id}
+            · {fullMaskBlocked ? "••••••" : auditAlert.broken_event_id}
+          {/if}
+        </span>
+      </div>
+      {#if auditAlert.human_reason}
+        <div class="audit-detail-line">{auditAlert.human_reason}</div>
+      {/if}
+      {#if auditAlert.recommended_actions.length > 0}
+        <ul class="audit-actions-list">
+          {#each auditAlert.recommended_actions as act (act)}
+            <li>{act}</li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+{/if}
+
 {#if appState.notice}
   <div
     class="notice-bar"
     class:warn={appState.notice.tone === "warn"}
+    class:stacked={auditAlertVisible}
     role="status"
     aria-live="assertive"
   >
@@ -239,7 +334,7 @@
 {#if activeMcpAuth && activeMcpSecs > 0}
   <div
     class="notice-bar mcp-auth-bar"
-    class:stacked={Boolean(appState.notice)}
+    class:stacked={Boolean(appState.notice) || auditAlertVisible}
     role="alert"
     aria-live="assertive"
   >
@@ -347,7 +442,7 @@
 {/if}
 
 <AgenticAutofillBanner
-  stacked={Boolean(appState.notice || (activeMcpAuth && activeMcpSecs > 0))}
+  stacked={Boolean(auditAlertVisible || appState.notice || (activeMcpAuth && activeMcpSecs > 0))}
 />
 
 <style>
@@ -378,6 +473,26 @@
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .nb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .nb-btn-gold { border-color: var(--l-g); color: var(--gold); }
+  .notice-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .audit-alert-bar {
+    border-bottom-color: var(--err);
+    background: var(--bg-1);
+  }
+  .audit-detail-panel {
+    border-bottom-color: var(--err);
+  }
+  .audit-detail-line {
+    font-size: 11.5px;
+    color: var(--t-1);
+    line-height: 1.45;
+  }
+  .audit-actions-list {
+    margin: 0;
+    padding-left: 16px;
+    font-size: 11px;
+    color: var(--t-2);
+    line-height: 1.5;
+  }
   .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
   .mcp-auth-bar.stacked { top: calc(var(--h-topbar) + 38px); }
   .nb-icon.mcp { color: var(--gold); }

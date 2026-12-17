@@ -161,7 +161,7 @@ export const VISUAL_ZH: Record<string, string> = {
   mcp_scope_soul: "读取 vault://soul",
   mcp_scope_write: "提交 Diff 提案",
   mcp_approved: "提案已放行 · 进入待审变更",
-  mcp_rejected: "提案已拒绝",
+  mcp_rejected: "已拒绝，后续不再重复推送该项",
   mcp_none_left: "已处理全部提案",
   mcp_pending_hint: "外部 Agent 仅可读取脱敏拓扑；写入必须人工审批。",
 
@@ -591,7 +591,7 @@ export const VISUAL_EN: Record<string, string> = {
   mcp_scope_soul: "Read vault://soul",
   mcp_scope_write: "Submit diff proposal",
   mcp_approved: "Proposal approved · moved to staging",
-  mcp_rejected: "Proposal rejected",
+  mcp_rejected: "Rejected; this item will not be pushed again",
   mcp_none_left: "All proposals handled",
   mcp_pending_hint: "External agents may read redacted topology only; writes require human approval.",
 

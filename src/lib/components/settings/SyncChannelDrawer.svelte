@@ -19,12 +19,22 @@
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import {
+    exportSyncDelta,
     getSyncConfig,
     hasTauriRuntime,
     listSyncPeers,
+    pickFolder,
     privateCopy,
+    refreshSyncConflictEntityIds,
+    scanAndApplySync,
+    updateSyncConfig,
     vaultStore,
   } from "../../stores/vaultStore.svelte";
+  import {
+    extractR5TrustErrorMessage,
+    getCloudDirSyncStatus,
+    type CloudDirSyncStatusDto,
+  } from "../../ipc/r5TrustBridge";
   import { generateQrSvg } from "../../vault/wifiQr";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
@@ -63,6 +73,9 @@
 
   $effect(() => {
     if (appState.syncChannelDrawerOpen && !appState.locked && !appState.privacyCurtainActive) {
+      untrack(() => {
+        void refreshCloudDirStatus();
+      });
       const tok = sharedOverlayCoordinator.pushOverlay({
         id: "sync-channel-drawer",
         containerEl: drawerEl,
@@ -76,6 +89,108 @@
       confirmDiscardOpen = false;
     }
   });
+
+  // ---- 0. 本机云盘目录首选同步状态（R5-1） ----
+  let dirStatus = $state<CloudDirSyncStatusDto | null>(null);
+  let dirBusy = $state(false);
+  let dirSyncBusy = $state(false);
+  let dirError = $state<string | null>(null);
+
+  const cloudDirHealthNotice = $derived.by(() => {
+    const hs = dirStatus?.health_state;
+    if (hs === "dir_offline") {
+      return zh
+        ? "未找到所选云盘文件夹，可能已被移动或云盘尚未就绪"
+        : "Selected sync folder not found; it may have moved or is offline";
+    }
+    if (hs === "permission_denied") {
+      return zh
+        ? "无法读写该文件夹，请检查系统目录权限"
+        : "Cannot read or write this folder; check OS permissions";
+    }
+    if (hs === "partial_fragments_waiting") {
+      return zh
+        ? "另一台设备正在上传加密分片，已跳过未传完文件，稍后可重试"
+        : "Another device is still uploading encrypted chunks; skipped incomplete files";
+    }
+    if (hs === "tampered_fragment_skipped") {
+      return zh
+        ? "检测到异常或损坏的加密分片，已自动跳过以保护本地数据"
+        : "Detected abnormal or damaged encrypted chunks; skipped to protect local data";
+    }
+    return dirStatus?.human_notice ?? null;
+  });
+
+  async function refreshCloudDirStatus(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked) return;
+    try {
+      dirStatus = await getCloudDirSyncStatus();
+    } catch {
+      /* ignore transient status failure */
+    }
+  }
+
+  async function pickCloudSyncFolder(): Promise<void> {
+    if (dirBusy || appState.locked) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("选择同步文件夹", "Select sync folder");
+      return;
+    }
+    dirBusy = true;
+    dirError = null;
+    try {
+      const res = await pickFolder({ title: zh ? "选择本机云盘同步文件夹" : "Choose cloud sync folder" });
+      if (!res?.path) return;
+      await updateSyncConfig({ enabled: true, sync_folder_path: res.path });
+      await refreshCloudDirStatus();
+      showToast(zh ? "已绑定本机云盘同步目录" : "Cloud sync folder selected");
+    } catch (err) {
+      dirError = extractR5TrustErrorMessage(
+        err,
+        zh ? "选择同步文件夹失败" : "Failed to select sync folder",
+      );
+    } finally {
+      dirBusy = false;
+    }
+  }
+
+  async function runCloudDirSyncNow(): Promise<void> {
+    if (dirSyncBusy || appState.locked) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("立即同步", "Sync now");
+      return;
+    }
+    dirSyncBusy = true;
+    dirError = null;
+    try {
+      await exportSyncDelta();
+      await scanAndApplySync();
+      await refreshCloudDirStatus();
+      await refreshSyncConflictEntityIds();
+      showToast(zh ? "已完成本机云盘加密分片同步" : "Cloud folder sync completed");
+    } catch (err) {
+      dirError = extractR5TrustErrorMessage(
+        err,
+        zh ? "执行目录同步失败" : "Failed to run folder sync",
+      );
+      await refreshCloudDirStatus();
+    } finally {
+      dirSyncBusy = false;
+    }
+  }
+
+  function formatSyncTime(ms?: number | null): string {
+    if (!ms || !Number.isFinite(ms)) return zh ? "尚未同步" : "Never";
+    try {
+      return new Date(ms).toLocaleTimeString(zh ? "zh-CN" : "en-US", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+    } catch {
+      return "";
+    }
+  }
 
   // ---- 1. 受控 WebDAV 加密通道状态 ----
   let webdavEnabled = $state(false);
@@ -478,23 +593,96 @@
             </div>
           </div>
         {/if}
-        {#if conflictIds.length > 0}
-          <div class="sc-conflict-banner" role="alert">
+        {#if (dirStatus?.pending_conflict_count ?? 0) > 0 || conflictIds.length > 0}
+          {@const totalConflicts = Math.max(dirStatus?.pending_conflict_count ?? 0, conflictIds.length)}
+          <div class="sc-conflict-banner" data-sync-conflict-banner="true" role="alert">
             <span class="f-mono">
               {zh
-                ? `检测到 ${conflictIds.length} 项待裁决的多端同步冲突`
-                : `${conflictIds.length} pending sync conflict(s) require resolution`}
+                ? `发现 ${totalConflicts} 项同步冲突 · 前往待审变更对比`
+                : `${totalConflicts} pending sync conflict(s) · review diff`}
             </span>
             <button type="button" class="btn btn-xs btn-gold" title={zh ? "前往逐字段 Diff 裁决" : "Open field-by-field diff resolution"} onclick={jumpToConflictDiff}>
-              {zh ? "处理冲突" : "Resolve Diff"}
+              {zh ? "前往对比" : "Review"}
             </button>
           </div>
         {/if}
 
-        <!-- 区块一：受控 WebDAV 加密通道 -->
-        <section class="sc-card">
+        <!-- 区块一：本机云盘文件夹同步（推荐） -->
+        <section class="sc-card" data-sync-cloud-dir="true">
           <div class="sc-card-head">
-            <span class="sc-card-title">{zh ? "1. 受控 WebDAV 加密通道" : "1. Controlled WebDAV Channel"}</span>
+            <span class="sc-card-title">{zh ? "1. 本机云盘文件夹同步（推荐）" : "1. Local Cloud Folder Sync (Recommended)"}</span>
+            <span class="sc-dir-pill f-mono" class:on={Boolean(dirStatus?.enabled && dirStatus?.sync_dir_path)}>
+              {dirStatus?.enabled && dirStatus?.sync_dir_path
+                ? (zh ? "端到端加密" : "E2E Encrypted")
+                : (zh ? "未配置" : "Not Set")}
+            </span>
+          </div>
+          <p class="sc-note">
+            {zh
+              ? "选择您电脑上的 OneDrive / iCloud / Dropbox / 同步盘文件夹，金库仅向其中写入端到端加密碎片，云盘无法读取任何内容。"
+              : "Pick your OneDrive / iCloud / Dropbox / sync folder. Only end-to-end encrypted fragments are written."}
+          </p>
+
+          {#if dirStatus?.sync_dir_path}
+            <div class="sc-dir-meta f-mono">
+              <div class="sc-path">{dirStatus.sync_dir_path}</div>
+              <div>
+                {zh ? `最近同步：${formatSyncTime(dirStatus.last_sync_at_ms)}` : `Last sync: ${formatSyncTime(dirStatus.last_sync_at_ms)}`} ·
+                {zh ? `可信设备 ${dirStatus.trusted_peer_count} 台` : `${dirStatus.trusted_peer_count} trusted peer(s)`}
+              </div>
+            </div>
+          {/if}
+
+          {#if cloudDirHealthNotice}
+            <div class="sc-dir-warn" data-health-state={dirStatus?.health_state ?? "idle"} role="status">
+              <span>{cloudDirHealthNotice}</span>
+              <div class="sc-dir-warn-acts">
+                {#if dirStatus?.health_state === "dir_offline" || dirStatus?.health_state === "permission_denied"}
+                  <button type="button" class="btn btn-xs" onclick={() => void pickCloudSyncFolder()}>
+                    {zh ? "重新选择" : "Reselect"}
+                  </button>
+                {/if}
+                <button type="button" class="btn btn-xs" onclick={() => void runCloudDirSyncNow()}>
+                  {dirStatus?.health_state === "partial_fragments_waiting"
+                    ? (zh ? "立即重试" : "Retry Now")
+                    : (zh ? "重试" : "Retry")}
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          {#if dirError}
+            <div class="sc-err f-mono" role="alert">{dirError}</div>
+          {/if}
+
+          <div class="sc-actions">
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={dirBusy || fullMaskBlocked}
+              onclick={() => void pickCloudSyncFolder()}
+            >
+              {dirBusy ? (zh ? "选择中" : "Picking") : (zh ? "选文件夹" : "Pick Dir")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={dirSyncBusy || fullMaskBlocked || !dirStatus?.sync_dir_path}
+              onclick={() => void runCloudDirSyncNow()}
+            >
+              {dirSyncBusy ? (zh ? "同步中" : "Syncing") : (zh ? "立即同步" : "Sync Now")}
+            </button>
+          </div>
+        </section>
+
+        <!-- 进阶折叠：自托管 WebDAV 服务器 -->
+        <details class="sc-adv-details">
+          <summary class="sc-adv-summary">
+            {zh ? "进阶：自托管 WebDAV 服务器" : "Advanced: Self-hosted WebDAV Server"}
+          </summary>
+          <section class="sc-card">
+            <div class="sc-card-head">
+              <span class="sc-card-title">{zh ? "受控 WebDAV 加密通道" : "Controlled WebDAV Channel"}</span>
             <button
               type="button"
               class="sc-toggle f-mono"
@@ -575,12 +763,13 @@
               </button>
             {/if}
           </div>
-        </section>
+          </section>
+        </details>
 
-        <!-- 区块二：离线公钥指纹信任配对 -->
+        <!-- 区块二：首次新增设备离线配对 -->
         <section class="sc-card">
           <div class="sc-card-head">
-            <span class="sc-card-title">{zh ? "2. 离线公钥指纹信任配对" : "2. Offline Public-Key Pairing"}</span>
+            <span class="sc-card-title">{zh ? "2. 首次新增设备离线配对" : "2. First-Time Device Pairing"}</span>
             <button
               type="button"
               class="btn btn-xs btn-gold"
@@ -593,8 +782,8 @@
           </div>
           <p class="sc-note">
             {zh
-              ? "离线公钥指纹信任配对（180s 一次性令牌，不含主口令或主密钥；配对后经 WebDAV 或同步目录交换加密分片）。"
-              : "Offline public-key trust pairing (180s single-use token, zero master keys; encrypted chunks sync via WebDAV or sync folder)."}
+              ? "仅首次添加新设备时核对离线公钥指纹二维码；日常数据经上方云盘文件夹或 WebDAV 加密通道自动交换。"
+              : "Use only when adding a new device for the first time; daily data exchanges automatically via the cloud folder or WebDAV above."}
           </p>
           {#if pairError}
             <div class="sc-err f-mono" role="alert">{pairError}</div>
@@ -1009,5 +1198,61 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .sc-dir-pill {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--l-2);
+    color: var(--t-3);
+  }
+  .sc-dir-pill.on {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .sc-dir-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--l-1);
+    background: var(--bg-1);
+    font-size: 11px;
+    color: var(--t-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .sc-dir-warn {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--warn);
+    background: var(--bg-1);
+    color: var(--warn);
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sc-dir-warn-acts {
+    display: flex;
+    gap: 6px;
+  }
+  .sc-adv-details {
+    border: 1px solid var(--l-1);
+    border-radius: 8px;
+    background: var(--bg-2);
+    padding: 8px 10px;
+  }
+  .sc-adv-summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--t-2);
+    user-select: none;
+  }
+  .sc-adv-details .sc-card {
+    margin-top: 8px;
+    border: none;
+    padding: 0;
   }
 </style>
