@@ -13,6 +13,10 @@ use crate::core::entities::{
     Actor, EntityAttributes, EntityType, PlatformAccountAttributes, SecretKind, SecretRef,
     ServiceType,
 };
+use crate::core::mcp_server::{
+    global_mcp_host_manager, persist_whitelist_snapshot_to_conn,
+    restore_whitelist_snapshot_from_conn, McpHostManager,
+};
 use crate::core::staging;
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope;
@@ -172,11 +176,102 @@ fn escape_json_pointer_seg(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }
 
+const BRIDGE_CLIENT_ID_ENV: &str = "ANCHOR_MCP_CLIENT_ID";
+const BRIDGE_HANDSHAKE_TOKEN_ENV: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
+
+/// 判断某条 MCP 服务配置是否由 `anchor-mcp-bridge` 包装（仅此类条目的桥接环境元数据被扫描器忽略）。
+fn is_anchor_mcp_bridge_command(cmd: &str) -> bool {
+    let norm = cmd
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm == "anchor-mcp-bridge"
+        || norm == "anchor-mcp-bridge.exe"
+        || norm.ends_with("/anchor-mcp-bridge")
+        || norm.ends_with("/anchor-mcp-bridge.exe")
+}
+
+/// P0-5 · 从目标配置文件路径推断所属编码工具（用于 `coding_shield:<tool_id>` 身份与最小权限白名单）。
+fn infer_tool_id_from_config_path(config_path: &str) -> CodingToolId {
+    let norm = config_path.replace('\\', "/").to_ascii_lowercase();
+    let host = CodingHostPaths::detect_from_env();
+    for tool in CodingToolId::all() {
+        for cand in host.tool_mcp_config_candidates(tool) {
+            let cand_norm = cand.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if cand_norm == norm {
+                return tool;
+            }
+        }
+    }
+    if norm.contains("cline_mcp_settings") || norm.contains("saoudrizwan.claude-dev") {
+        CodingToolId::Cline
+    } else if norm.contains("/.claude/")
+        || norm.ends_with("/.claude.json")
+        || norm.contains("claude_desktop_config.json")
+    {
+        CodingToolId::ClaudeCode
+    } else if norm.contains("/.cursor/") || norm.contains("cursor/user/globalstorage") {
+        CodingToolId::Cursor
+    } else if norm.contains("windsurf") || norm.contains("/.codeium/") {
+        CodingToolId::Windsurf
+    } else if norm.contains("opencode") {
+        CodingToolId::OpenCode
+    } else if norm.contains("/.codex/") {
+        CodingToolId::Codex
+    } else if norm.contains("/code/user/mcp.json")
+        || norm.contains("vscode")
+        || norm.contains("copilot")
+    {
+        CodingToolId::VscodeCopilot
+    } else {
+        CodingToolId::ClaudeCode
+    }
+}
+
+/// P0-5 · 提取配置 JSON 中全部 `av://<entity_id>/...` 指针引用的实体 ID（去重）。
+fn collect_av_entity_ids(val: &Value) -> Vec<String> {
+    fn walk(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::String(s) => {
+                let mut rest = s.as_str();
+                while let Some(pos) = rest.find("av://") {
+                    let after = &rest[pos + 5..];
+                    let eid = after
+                        .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !eid.is_empty() && !out.iter().any(|x| x == eid) {
+                        out.push(eid.to_string());
+                    }
+                    rest = after;
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(val, &mut out);
+    out
+}
+
 fn walk_json_for_secrets(
     val: &Value,
     pointer: &str,
     server_name: Option<&str>,
     in_env_or_headers: bool,
+    in_bridge_wrapped_env: bool,
     tool: CodingToolId,
     config_path: &Path,
     pwd_hmac: Option<&PwdHmacKey>,
@@ -184,7 +279,19 @@ fn walk_json_for_secrets(
 ) {
     match val {
         Value::Object(map) => {
+            let bridge_command = map
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_anchor_mcp_bridge_command);
             for (k, v) in map {
+                // P0-5 · 防循环：仅忽略 anchor-mcp-bridge 包装条目自身的桥接元数据字段，
+                // 其他真实明文密钥（含同条目 env 内其他 key）仍照常检出。
+                if in_bridge_wrapped_env
+                    && (k.eq_ignore_ascii_case(BRIDGE_CLIENT_ID_ENV)
+                        || k.eq_ignore_ascii_case(BRIDGE_HANDSHAKE_TOKEN_ENV))
+                {
+                    continue;
+                }
                 let next_ptr = format!("{pointer}/{}", escape_json_pointer_seg(k));
                 let next_server = if pointer == "/mcpServers" || pointer == "/mcp" {
                     Some(k.as_str())
@@ -194,6 +301,8 @@ fn walk_json_for_secrets(
                 let next_env = in_env_or_headers
                     || k.eq_ignore_ascii_case("env")
                     || k.eq_ignore_ascii_case("headers");
+                let next_bridge_env =
+                    in_bridge_wrapped_env || (bridge_command && k.eq_ignore_ascii_case("env") && v.is_object());
                 if let Value::String(s) = v {
                     let is_secret = !looks_like_placeholder_or_pointer(s)
                         && (is_sensitive_key_name(k)
@@ -237,6 +346,7 @@ fn walk_json_for_secrets(
                         &next_ptr,
                         next_server,
                         next_env,
+                        next_bridge_env,
                         tool,
                         config_path,
                         pwd_hmac,
@@ -253,6 +363,7 @@ fn walk_json_for_secrets(
                     &next_ptr,
                     server_name,
                     in_env_or_headers,
+                    in_bridge_wrapped_env,
                     tool,
                     config_path,
                     pwd_hmac,
@@ -292,7 +403,7 @@ fn scan_internal(
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        walk_json_for_secrets(&val, "", None, false, tool, &path, pwd_hmac, &mut out);
+        walk_json_for_secrets(&val, "", None, false, false, tool, &path, pwd_hmac, &mut out);
     }
     out
 }
@@ -308,7 +419,7 @@ pub(crate) fn summarize_plaintext_secrets_for_tool(
         }
         if let Ok(raw) = fs::read_to_string(&p) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                walk_json_for_secrets(&val, "", None, false, tool, &p, None, &mut out);
+                walk_json_for_secrets(&val, "", None, false, false, tool, &p, None, &mut out);
             }
         }
     }
@@ -486,6 +597,8 @@ fn rewrite_mcp_server_entry(
     key_name: &str,
     entity_id: &str,
     bridge_bin_path: &Path,
+    shield_client_id: &str,
+    handshake_token: &str,
 ) -> bool {
     let inject_spec = format!("{key_name}=av://{entity_id}/password");
     let bridge_str = bridge_bin_path.to_string_lossy().to_string();
@@ -493,9 +606,6 @@ fn rewrite_mcp_server_entry(
     // 从磁盘 env 中彻底移除明文密钥
     if let Some(env_obj) = srv_obj.get_mut("env").and_then(|v| v.as_object_mut()) {
         env_obj.remove(key_name);
-        if env_obj.is_empty() {
-            srv_obj.remove("env");
-        }
     }
 
     let current_cmd = srv_obj
@@ -526,10 +636,7 @@ fn rewrite_mcp_server_entry(
             next_args.push(inject_spec);
         }
         srv_obj.insert("args".to_string(), json!(next_args));
-        return true;
-    }
-
-    if !current_cmd.is_empty() {
+    } else if !current_cmd.is_empty() {
         let mut wrapped_args = vec![
             "--inject-env".to_string(),
             inject_spec,
@@ -539,18 +646,54 @@ fn rewrite_mcp_server_entry(
         wrapped_args.extend(current_args);
         srv_obj.insert("command".to_string(), Value::String(bridge_str));
         srv_obj.insert("args".to_string(), json!(wrapped_args));
-        return true;
+    } else {
+        return false;
     }
 
-    false
+    // P0-5 · 写入最小权限专用客户端身份与当次签发的一次性握手令牌（严禁写入原明文密钥/通用高权限令牌）
+    let env_val = srv_obj
+        .entry("env".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(env_obj) = env_val.as_object_mut() {
+        env_obj.insert(
+            BRIDGE_CLIENT_ID_ENV.to_string(),
+            Value::String(shield_client_id.to_string()),
+        );
+        env_obj.insert(
+            BRIDGE_HANDSHAKE_TOKEN_ENV.to_string(),
+            Value::String(handshake_token.to_string()),
+        );
+    }
+    true
 }
 
+/// P0-5 · 自动接管改写兼容入口：使用全局 `McpHostManager` 签发/轮换 `coding_shield:<tool_id>` 并持久化白名单快照。
 pub fn apply_config_takeover_rewrite(
     conn: &Connection,
     cold: &ColdStore,
     bridge_bin_path: &Path,
     items: &[ApplyTakeoverItem],
     now_ms: i64,
+) -> Result<ApplyTakeoverResultDto, IpcError> {
+    apply_config_takeover_rewrite_with_manager(
+        conn,
+        cold,
+        bridge_bin_path,
+        items,
+        now_ms,
+        global_mcp_host_manager(),
+    )
+}
+
+/// P0-5 · 自动接管改写：按目标 `tool_id` 签发/更新 `coding_shield:<tool_id>` 最小权限客户端，
+/// 改写 `mcp.json` 为 `anchor-mcp-bridge --inject-env ... -- <原命令>` 并写入专用身份头与一次性握手令牌。
+pub fn apply_config_takeover_rewrite_with_manager(
+    conn: &Connection,
+    cold: &ColdStore,
+    bridge_bin_path: &Path,
+    items: &[ApplyTakeoverItem],
+    now_ms: i64,
+    mgr: &McpHostManager,
 ) -> Result<ApplyTakeoverResultDto, IpcError> {
     if items.is_empty() {
         return Err(IpcError::invalid_argument("接管改写列表不能为空"));
@@ -573,6 +716,27 @@ pub fn apply_config_takeover_rewrite(
         }
     }
 
+    // P0-5 · 进程重启后 manager 可能尚未从 `_meta` 恢复：先幂等加载（同 ID 不覆盖内存），
+    // 确保同 tool 既有 allowed_entity_ids 不被覆盖丢失。
+    restore_whitelist_snapshot_from_conn(conn, mgr)?;
+
+    // P0-5 · 按目标 tool_id 自动签发/轮换最小权限专用客户端（本次接管的 entity_id 并入 allowed_entity_ids）。
+    let mut tool_entities: BTreeMap<&'static str, (CodingToolId, Vec<String>)> = BTreeMap::new();
+    for item in items {
+        let tool = infer_tool_id_from_config_path(&item.config_path);
+        let slot = tool_entities
+            .entry(tool.as_str())
+            .or_insert_with(|| (tool, Vec::new()));
+        slot.1.push(item.entity_id.clone());
+    }
+    let mut shield_tokens: BTreeMap<&'static str, Zeroizing<String>> = BTreeMap::new();
+    for (tool_key, (tool, mut eids)) in tool_entities {
+        eids.sort();
+        eids.dedup();
+        let (_dto, token) = mgr.upsert_coding_shield_client(tool.as_str(), &eids, now_ms)?;
+        shield_tokens.insert(tool_key, token);
+    }
+
     let mut by_file: BTreeMap<String, Vec<&ApplyTakeoverItem>> = BTreeMap::new();
     for item in items {
         by_file
@@ -587,6 +751,12 @@ pub fn apply_config_takeover_rewrite(
 
     for (path_str, file_items) in by_file {
         let path = PathBuf::from(&path_str);
+        let file_tool = infer_tool_id_from_config_path(&path_str);
+        let shield_client_id = crate::core::mcp_server::coding_shield_client_id(file_tool.as_str());
+        let shield_token = shield_tokens
+            .get(file_tool.as_str())
+            .ok_or_else(|| IpcError::storage("Coding Shield 专用客户端握手令牌缺失"))?;
+        let shield_token_str = shield_token.as_str();
         let raw_bytes = fs::read(&path)
             .map_err(|e| IpcError::storage(format!("读取待接管配置文件失败: {e}")))?;
 
@@ -621,6 +791,8 @@ pub fn apply_config_takeover_rewrite(
                             &item.key_name,
                             &item.entity_id,
                             bridge_bin_path,
+                            &shield_client_id,
+                            shield_token_str,
                         ) {
                             handled = true;
                             break;
@@ -654,6 +826,9 @@ pub fn apply_config_takeover_rewrite(
         updated_files.push(path_str);
     }
 
+    // P0-5 · 持久化最新白名单快照（仅加盐哈希，零明文令牌）到 SQLCipher `_meta`。
+    persist_whitelist_snapshot_to_conn(conn, mgr)?;
+
     let audit = audit_chain::append_audit_event(
         conn,
         "coding_config_takeover_apply",
@@ -662,6 +837,7 @@ pub fn apply_config_takeover_rewrite(
         &json!({
             "updated_files": updated_files,
             "replaced_keys_count": replaced_keys_count,
+            "coding_shield_clients": shield_tokens.keys().collect::<Vec<_>>(),
         }),
         now_ms,
     )?;
@@ -681,12 +857,28 @@ pub fn rollback_config_takeover(
     now_ms: i64,
 ) -> Result<RollbackTakeoverResultDto, IpcError> {
     let target = PathBuf::from(config_path);
+    let tool = infer_tool_id_from_config_path(config_path);
+    // P0-5 · 回滚前读取已改写配置里关联的 av:// 实体，用于同步吊销专用客户端授权。
+    let bound_entities: Vec<String> = fs::read_to_string(&target)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|val| collect_av_entity_ids(&val))
+        .unwrap_or_default();
     let backup_key = takeover_backup_key(&target);
     let (meta, orig_bytes) = load_and_delete_encrypted_backup(conn, cold, &backup_key)?;
     let bytes = orig_bytes.ok_or_else(|| IpcError::storage("接管加密备份缺少原始字节数据"))?;
     fs::write(&target, bytes.as_slice())
         .map_err(|e| IpcError::storage(format!("还原配置文件失败: {e}")))?;
     finalize_delete_encrypted_backup(conn, cold, &backup_key, meta.cold_blob_id.as_deref());
+
+    let mgr = global_mcp_host_manager();
+    let revoked_client = crate::core::mcp_server::revoke_coding_shield_entities_everywhere(
+        conn,
+        mgr,
+        tool.as_str(),
+        &bound_entities,
+        now_ms,
+    )?;
 
     let audit = audit_chain::append_audit_event(
         conn,
@@ -695,6 +887,9 @@ pub fn rollback_config_takeover(
         None,
         &json!({
             "config_path": config_path,
+            "tool_id": tool.as_str(),
+            "revoked_entities_count": bound_entities.len(),
+            "revoked_coding_shield_client": revoked_client,
         }),
         now_ms,
     )?;

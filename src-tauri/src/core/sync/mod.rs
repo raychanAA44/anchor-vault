@@ -28,14 +28,50 @@ pub(crate) const MAX_DELTA_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_PEER_BYTES: u64 = 64 * 1024;
 
+/// 仅标准 Cloud Files 过滤标签（`IO_REPARSE_TAG_CLOUD` 及 `CLOUD_1..CLOUD_F`，共 16 个）
+/// 允许按普通目录/文件处理；其余标签（symlink / mount point / 未知）一律拦截（Fail-Closed）。
+pub(crate) fn reparse_tag_is_blocked(tag: u32) -> bool {
+    (tag & !0x0000_F000u32) != 0x9000_001A
+}
+
 #[cfg(windows)]
-pub(crate) fn metadata_is_reparse(metadata: &fs::Metadata) -> bool {
+fn read_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` 是以 NUL 结尾且无内嵌 NUL 的 UTF-16 路径；`data` 为有效可写缓冲区。
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }.ok()?;
+    if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` 来自成功的 FindFirstFileW，必须关闭一次；关闭结果不影响已读出的标签。
+    let _ = unsafe { FindClose(handle) };
+    Some(data.dwReserved0)
+}
+
+#[cfg(windows)]
+pub(crate) fn metadata_is_reparse(path: &Path, metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
+
+    // 无重解析点属性：零系统调用快速路径。
+    if metadata.file_attributes() & 0x400 == 0 {
+        return false;
+    }
+    // 有 0x400 属性才读取 Reparse Tag；读取失败一律按重解析点拦截。
+    read_reparse_tag(path).is_none_or(reparse_tag_is_blocked)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn metadata_is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn metadata_is_reparse(_path: &Path, metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -169,7 +205,7 @@ pub(crate) fn reject_reparse_chain(path: &Path) -> Result<(), IpcError> {
                 ancestor.display()
             ))
         })?;
-        if metadata_is_reparse(&metadata) {
+        if metadata_is_reparse(ancestor, &metadata) {
             return Err(IpcError::invalid_argument(format!(
                 "同步路径禁止经过符号链接/重解析点: {}",
                 ancestor.display()
@@ -340,7 +376,7 @@ pub(crate) fn resolve_sync_root(
     reject_reparse_chain(candidate)?;
     let metadata = fs::symlink_metadata(candidate)
         .map_err(|err| IpcError::invalid_argument(format!("同步目录不可访问: {err}")))?;
-    if !metadata.is_dir() || metadata_is_reparse(&metadata) {
+    if !metadata.is_dir() || metadata_is_reparse(candidate, &metadata) {
         return Err(IpcError::invalid_argument("同步目录必须是普通目录"));
     }
     let canonical = fs::canonicalize(candidate)
@@ -376,7 +412,7 @@ pub(crate) fn ensure_sync_subdir(root: &Path, name: &str) -> Result<PathBuf, Ipc
     let path = root.join(name);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            if metadata_is_reparse(&metadata) || !metadata.is_dir() {
+            if metadata_is_reparse(&path, &metadata) || !metadata.is_dir() {
                 return Err(IpcError::invalid_argument(format!(
                     "同步子目录被链接或非目录占用: {}",
                     path.display()
@@ -388,7 +424,7 @@ pub(crate) fn ensure_sync_subdir(root: &Path, name: &str) -> Result<PathBuf, Ipc
                 .map_err(|err| IpcError::storage(format!("创建同步子目录失败: {err}")))?;
             let metadata = fs::symlink_metadata(&path)
                 .map_err(|err| IpcError::storage(format!("复核同步子目录失败: {err}")))?;
-            if metadata_is_reparse(&metadata) || !metadata.is_dir() {
+            if metadata_is_reparse(&path, &metadata) || !metadata.is_dir() {
                 return Err(IpcError::invalid_argument("同步子目录复核失败"));
             }
         }
@@ -405,7 +441,7 @@ pub(crate) fn read_file_checked(path: &Path, max_bytes: u64) -> Result<Vec<u8>, 
     reject_reparse_chain(path)?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|err| IpcError::storage(format!("读取同步文件元信息失败: {err}")))?;
-    if metadata_is_reparse(&metadata) || !metadata.is_file() {
+    if metadata_is_reparse(path, &metadata) || !metadata.is_file() {
         return Err(IpcError::invalid_argument(format!(
             "同步文件必须是普通文件: {}",
             path.display()
@@ -432,11 +468,11 @@ pub(crate) fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(),
     reject_reparse_chain(parent)?;
     let parent_meta = fs::symlink_metadata(parent)
         .map_err(|err| IpcError::storage(format!("同步父目录不可访问: {err}")))?;
-    if metadata_is_reparse(&parent_meta) || !parent_meta.is_dir() {
+    if metadata_is_reparse(parent, &parent_meta) || !parent_meta.is_dir() {
         return Err(IpcError::invalid_argument("同步父目录必须是普通目录"));
     }
     if let Ok(metadata) = fs::symlink_metadata(path) {
-        if metadata_is_reparse(&metadata) || !metadata.is_file() {
+        if metadata_is_reparse(path, &metadata) || !metadata.is_file() {
             return Err(IpcError::invalid_argument(format!(
                 "同步写入目标必须是普通文件: {}",
                 path.display()
@@ -577,4 +613,3 @@ pub(crate) fn generate_uuid_v4() -> Result<String, IpcError> {
         &hex[20..32]
     ))
 }
-

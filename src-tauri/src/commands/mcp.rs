@@ -11,7 +11,7 @@ use crate::core::mcp_server::{
     blind_exec, global_mcp_host_manager,
     protocol::{McpVaultProvider, VaultRuntimeMcpProvider},
     transport::{self, McpManagerRef},
-    McpHostManager, PersistedWhitelistEntry,
+    McpHostManager,
 };
 use crate::ipc::{
     CreateStagingProposalRequest, ExecBlindHandleRequest, ExecBlindHandleResponse, IpcError,
@@ -97,6 +97,17 @@ impl McpVaultProvider for AppHandleMcpProvider {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner())
             .resolve_secret_for_blind_exec(entity_id, secret_kind)
+    }
+
+    fn resolve_secret_for_blind_exec_for_client(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+        client_id: Option<&str>,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner())
+            .resolve_secret_for_blind_exec_for_client(entity_id, secret_kind, client_id)
     }
 
     fn resolve_secret_and_domains_for_http(
@@ -267,8 +278,6 @@ fn emit_mcp_status_changed(app: &tauri::AppHandle, status: &McpHostStatusDto) {
     let _ = app.emit(EVENT_MCP_STATUS_CHANGED, status);
 }
 
-const META_KEY_MCP_WHITELIST: &str = "mcp_whitelist_v1";
-
 /// Wave R4-12 / v1.0 Gate · 解析同目录下 `anchor-mcp-bridge` 可执行文件真实路径（剥离 Windows `\\?\` 前缀，供前端一键生成 `mcp.json`）。
 pub fn resolve_bridge_executable_path() -> String {
     let bin_name = if cfg!(windows) {
@@ -376,20 +385,8 @@ pub fn persist_whitelist_to_meta(
     runtime: &VaultRuntime,
     mgr: &McpHostManager,
 ) -> Result<(), IpcError> {
-    let snapshot = mgr.export_persisted_whitelist();
-    let encoded = serde_json::to_string(&snapshot)
-        .map_err(|e| IpcError::storage(format!("序列化 MCP 白名单快照失败: {e}")))?;
     runtime.with_session(|session| {
-        session
-            .db
-            .conn()
-            .execute(
-                "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-                [META_KEY_MCP_WHITELIST, encoded.as_str()],
-            )
-            .map_err(|e| IpcError::storage(format!("写入 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))?;
-        Ok(())
+        crate::core::mcp_server::persist_whitelist_snapshot_to_conn(session.db.conn(), mgr)
     })
 }
 
@@ -401,23 +398,9 @@ pub fn restore_whitelist_from_meta_if_needed(
     if runtime.is_locked() {
         return Ok(0);
     }
-    let raw_opt = runtime.with_session(|session| {
-        session
-            .db
-            .query_optional_text(
-                "SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';",
-            )
-            .map_err(|e| IpcError::storage(format!("读取 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))
-    })?;
-    let Some(raw) = raw_opt else {
-        return Ok(0);
-    };
-    if raw.trim().is_empty() {
-        return Ok(0);
-    }
-    let entries: Vec<PersistedWhitelistEntry> = serde_json::from_str(&raw)
-        .map_err(|e| IpcError::storage(format!("解析 _meta.{META_KEY_MCP_WHITELIST} 失败: {e}")))?;
-    Ok(mgr.load_persisted_whitelist(entries))
+    runtime.with_session(|session| {
+        crate::core::mcp_server::restore_whitelist_snapshot_from_conn(session.db.conn(), mgr)
+    })
 }
 
 fn build_mcp_status_dto(

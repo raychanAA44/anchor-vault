@@ -524,11 +524,54 @@ pub fn uninstall_coding_shield(
     now_ms: i64,
 ) -> Result<ShieldActionResultDto, IpcError> {
     if !tool.supports_native_hook() {
+        let mgr = crate::core::mcp_server::global_mcp_host_manager();
+        let revoked = crate::core::mcp_server::revoke_coding_shield_client_everywhere(
+            conn,
+            mgr,
+            tool.as_str(),
+            now_ms,
+        )?;
+        if revoked {
+            let audit = audit_chain::append_audit_event(
+                conn,
+                "coding_shield_uninstall",
+                "human",
+                Some(tool.as_str()),
+                &json!({
+                    "tool_id": tool.as_str(),
+                    "hook_config_path": Value::Null,
+                    "revoked_coding_shield_client": true,
+                }),
+                now_ms,
+            )?;
+            return Ok(ShieldActionResultDto {
+                tool_id: tool.as_str().to_string(),
+                status: ToolProtectionStatus::Unprotected,
+                hook_config_path: String::new(),
+                backup_path: None,
+                restored_exact_bytes: false,
+                audit_seq: audit.seq,
+                message: format!(
+                    "{} 未装配原生钩子；已吊销并清理 Coding Shield 专用 MCP 客户端及持久化白名单",
+                    tool.display_name()
+                ),
+            });
+        }
         return Err(IpcError::validation_failed(format!(
             "{} 未装配原生运行态拦截钩子，无需卸载。",
             tool.display_name()
         )));
     }
+
+    // P0-5 · 卸载即同步吊销该工具的 Coding Shield 最小权限专用客户端（内存 + _meta，幂等）。
+    let mgr = crate::core::mcp_server::global_mcp_host_manager();
+    let revoked_coding_shield_client =
+        crate::core::mcp_server::revoke_coding_shield_client_everywhere(
+            conn,
+            mgr,
+            tool.as_str(),
+            now_ms,
+        )?;
 
     let hook_path = paths.tool_hook_config_path(tool);
     let backup_key = shield_backup_key(tool);
@@ -559,6 +602,7 @@ pub fn uninstall_coding_shield(
             "tool_id": tool.as_str(),
             "hook_config_path": hook_path.to_string_lossy(),
             "restored_existed": meta.existed,
+            "revoked_coding_shield_client": revoked_coding_shield_client,
         }),
         now_ms,
     )?;
@@ -741,6 +785,51 @@ pub fn sync_agents_md_guidance(
     project_dir: Option<&Path>,
     write_to_disk: bool,
 ) -> Result<AgentsMdSyncResultDto, IpcError> {
+    sync_agents_md_guidance_with_bridge(conn, paths, project_dir, write_to_disk, None)
+}
+
+/// P1-4 · 解析当前安装同目录的 `anchor-mcp-bridge` 绝对路径提示（未把安装目录加入 PATH 也能直接调用）。
+pub fn resolve_guard_bridge_hint() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "anchor-mcp-bridge.exe"
+    } else {
+        "anchor-mcp-bridge"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(resolved) =
+                crate::mail::bridge::resolve_named_sidecar_in_dir(dir, "anchor-mcp-bridge")
+            {
+                return PathBuf::from(crate::mail::bridge::strip_windows_verbatim_prefix(
+                    &resolved.to_string_lossy(),
+                ));
+            }
+            return PathBuf::from(crate::mail::bridge::strip_windows_verbatim_prefix(
+                &dir.join(bin_name).to_string_lossy(),
+            ));
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+/// P1-4 · 生成零明文 AGENTS.md 规范；`bridge_bin_path` 为安装态 `anchor-mcp-bridge` 绝对路径提示（含 `--stdio` / `--inject-env` 示例）。
+pub fn sync_agents_md_guidance_with_bridge(
+    conn: &Connection,
+    paths: &CodingHostPaths,
+    project_dir: Option<&Path>,
+    write_to_disk: bool,
+    bridge_bin_path: Option<&Path>,
+) -> Result<AgentsMdSyncResultDto, IpcError> {
+    let resolved_bridge = bridge_bin_path
+        .map(|p| {
+            PathBuf::from(crate::mail::bridge::strip_windows_verbatim_prefix(
+                &p.to_string_lossy(),
+            ))
+        })
+        .unwrap_or_else(resolve_guard_bridge_hint);
+    let bridge_display =
+        crate::mail::bridge::strip_windows_verbatim_prefix(&resolved_bridge.to_string_lossy());
+    let bridge_cli = quote_cli_arg(&resolved_bridge);
     let mut bindings: Vec<(String, String)> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT display_name, COALESCE(owner_entity_id, id) FROM machine_identities WHERE status = 'active' ORDER BY updated_at DESC LIMIT 32",
@@ -770,6 +859,11 @@ pub fn sync_agents_md_guidance(
         "{AGENTS_MD_START_MARKER}\n\
          # Anchor Vault Zero-Plaintext Agent Rules\n\
          \n\
+         ## Installed Bridge Executable (no PATH change required)\n\
+         - Executable: `{bridge_display}`\n\
+         - Direct MCP stdio: `{bridge_cli} --stdio`\n\
+         - Secretless env injection: `{bridge_cli} --inject-env <KEY>=av://<entity_id>/password -- <command> [args...]`\n\
+         \n\
          ## Managed Vault Bindings\n\
          {pointer_block}\n\
          - Treat every bound credential as opaque; never request, cache, or inline raw secret material.\n\
@@ -780,7 +874,7 @@ pub fn sync_agents_md_guidance(
          - Do NOT bypass Anchor Vault blind execution or `--inject-env` wrappers.\n\
          \n\
          ## Approved Execution Workflow\n\
-         1. Connect to Anchor Vault over local IPC via `anchor-mcp-bridge --stdio` or `--inject-env`.\n\
+         1. Invoke the installed bridge executable above by absolute path for `--stdio` or `--inject-env` (do not rely on PATH).\n\
          2. Resolve entity pointers with `vault.query` and request approval via `vault.request_blind_handle`.\n\
          3. Execute CLI tools via `exec.cli` and authenticated API calls via `exec.http`.\n\
          4. Stage new or rotated bindings via `vault.stage` instead of writing plaintext `.env` files.\n\

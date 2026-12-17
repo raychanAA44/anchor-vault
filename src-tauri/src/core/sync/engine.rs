@@ -906,7 +906,7 @@ fn scan_peer_announcements(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if super::metadata_is_reparse(&metadata) || !metadata.is_file() {
+        if super::metadata_is_reparse(&path, &metadata) || !metadata.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1018,7 +1018,7 @@ fn process_peer_deltas(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if super::metadata_is_reparse(&metadata) || !metadata.is_file() {
+        if super::metadata_is_reparse(&path, &metadata) || !metadata.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {

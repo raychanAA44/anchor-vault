@@ -730,3 +730,265 @@ fn honest_capability_grading_blocks_polluting_unsupported_tools() {
     assert!(agents_disk.contains("<!-- anchor-vault-shield:start -->"));
     assert!(agents_disk.contains("Do NOT read, open, parse, or cat `.env`"));
 }
+
+#[test]
+fn agents_md_guidance_embeds_installed_bridge_path_and_invocations() {
+    let h = TestHarness::new("agents_bridge");
+    let proj_dir = h.dir.join("guidance-repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let bridge = h
+        .dir
+        .join("Anchor Vault")
+        .join(if cfg!(windows) {
+            "anchor-mcp-bridge.exe"
+        } else {
+            "anchor-mcp-bridge"
+        });
+    fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    fs::write(&bridge, b"fake sidecar").unwrap();
+
+    let res = h
+        .runtime
+        .with_session(|s| {
+            sync_agents_md_guidance_with_bridge(
+                s.db.conn(),
+                &h.host,
+                Some(&proj_dir),
+                true,
+                Some(&bridge),
+            )
+        })
+        .unwrap();
+    let bridge_str = bridge.to_string_lossy().to_string();
+    assert!(res.snippet.contains(&bridge_str), "snippet={}", res.snippet);
+    assert!(res.snippet.contains("--stdio"));
+    assert!(res.snippet.contains("--inject-env"));
+    assert!(
+        res.snippet
+            .contains(&format!("\"{bridge_str}\" --stdio")),
+        "snippet={}",
+        res.snippet
+    );
+    assert!(res.snippet.contains("av://<entity_id>/password"));
+    let disk = fs::read_to_string(proj_dir.join("AGENTS.md")).unwrap();
+    assert!(disk.contains(&bridge_str));
+    assert!(disk.contains("--stdio"));
+    assert!(disk.contains("--inject-env"));
+}
+
+#[test]
+fn coding_shield_client_restart_merge_and_rollback_keeps_remaining_bindings() {
+    use crate::core::mcp_server::{
+        persist_whitelist_snapshot_to_conn, restore_whitelist_snapshot_from_conn,
+        revoke_coding_shield_entities_everywhere, McpHostManager,
+    };
+    let h = TestHarness::new("shield_restart");
+    let tool = CodingToolId::Cursor;
+    let now = 5_000;
+    let eids_a = vec!["ent_a".to_string()];
+    let eids_b = vec!["ent_b".to_string()];
+
+    // 进程 1：签发 A 并持久化（仅加盐哈希与最小权限约束）
+    let mgr1 = McpHostManager::new();
+    let (dto1, tok1) = mgr1
+        .upsert_coding_shield_client(tool.as_str(), &eids_a, now)
+        .unwrap();
+    assert_eq!(dto1.client_id, "coding_shield:cursor");
+    assert_eq!(
+        mgr1.client_profile("coding_shield:cursor"),
+        Some(crate::ipc::McpClientProfile::ReadonlyAudit)
+    );
+    assert!(mgr1.is_coding_shield_only_client("coding_shield:cursor"));
+    h.runtime
+        .with_session(|s| persist_whitelist_snapshot_to_conn(s.db.conn(), &mgr1))
+        .unwrap();
+
+    // 进程 2（重启）：先从 _meta 恢复，再为同 tool 追加 B -> A 必须保留
+    let mgr2 = McpHostManager::new();
+    let restored2 = h
+        .runtime
+        .with_session(|s| restore_whitelist_snapshot_from_conn(s.db.conn(), &mgr2))
+        .unwrap();
+    assert_eq!(restored2, 1);
+    assert_eq!(
+        mgr2.client_allowed_entity_ids("coding_shield:cursor"),
+        Some(eids_a.clone())
+    );
+    let (_dto2, tok2) = mgr2
+        .upsert_coding_shield_client(tool.as_str(), &eids_b, now + 1)
+        .unwrap();
+    assert_ne!(tok1.as_str(), tok2.as_str());
+    assert_eq!(
+        mgr2.client_allowed_entity_ids("coding_shield:cursor"),
+        Some(vec!["ent_a".to_string(), "ent_b".to_string()])
+    );
+    h.runtime
+        .with_session(|s| persist_whitelist_snapshot_to_conn(s.db.conn(), &mgr2))
+        .unwrap();
+
+    let raw_meta = h
+        .runtime
+        .with_session(|s| {
+            use rusqlite::OptionalExtension;
+            s.db.conn()
+                .query_row(
+                    "SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("读取 _meta.mcp_whitelist_v1 失败: {e}")))
+        })
+        .unwrap()
+        .expect("meta whitelist persisted");
+    assert!(!raw_meta.contains(tok1.as_str()));
+    assert!(!raw_meta.contains(tok2.as_str()));
+    assert!(raw_meta.contains("allowed_entity_ids"));
+    assert!(raw_meta.contains("coding_shield_only"));
+    assert!(raw_meta.contains("token_salt_hex"));
+    assert!(raw_meta.contains("token_hash_hex"));
+
+    // 进程 3（重启后未手工恢复的 fresh manager）：回滚 A 前自动恢复，保留 B 绑定
+    let mgr3 = McpHostManager::new();
+    let removed_a = h
+        .runtime
+        .with_session(|s| {
+            revoke_coding_shield_entities_everywhere(
+                s.db.conn(),
+                &mgr3,
+                tool.as_str(),
+                &eids_a,
+                now + 2,
+            )
+        })
+        .unwrap();
+    assert!(!removed_a);
+    assert_eq!(
+        mgr3.client_allowed_entity_ids("coding_shield:cursor"),
+        Some(eids_b.clone())
+    );
+    assert_eq!(
+        mgr3.client_profile("coding_shield:cursor"),
+        Some(crate::ipc::McpClientProfile::ReadonlyAudit)
+    );
+
+    // 再模拟重启：_meta 仍保留 B 绑定
+    let mgr4 = McpHostManager::new();
+    let restored4 = h
+        .runtime
+        .with_session(|s| restore_whitelist_snapshot_from_conn(s.db.conn(), &mgr4))
+        .unwrap();
+    assert_eq!(restored4, 1);
+    assert_eq!(
+        mgr4.client_allowed_entity_ids("coding_shield:cursor"),
+        Some(eids_b.clone())
+    );
+
+    // 进程 5：回滚最后一个绑定 -> 自动整客户端移除并清 _meta
+    let mgr5 = McpHostManager::new();
+    let removed_b = h
+        .runtime
+        .with_session(|s| {
+            revoke_coding_shield_entities_everywhere(
+                s.db.conn(),
+                &mgr5,
+                tool.as_str(),
+                &eids_b,
+                now + 3,
+            )
+        })
+        .unwrap();
+    assert!(removed_b);
+    assert!(mgr5.client_profile("coding_shield:cursor").is_none());
+    let mgr6 = McpHostManager::new();
+    let restored6 = h
+        .runtime
+        .with_session(|s| restore_whitelist_snapshot_from_conn(s.db.conn(), &mgr6))
+        .unwrap();
+    assert_eq!(restored6, 0);
+    assert!(mgr6.list_whitelisted_clients().is_empty());
+}
+
+#[test]
+fn uninstall_revokes_coding_shield_client_and_persists_meta_audit() {
+    use rusqlite::OptionalExtension;
+
+    let h = TestHarness::new("uninstall_revoke");
+    let mgr = crate::core::mcp_server::global_mcp_host_manager();
+    let tool = CodingToolId::Cursor;
+    let entities = vec!["ent_uninstall_keep".to_string()];
+    let client_id = crate::core::mcp_server::coding_shield_client_id(tool.as_str());
+
+    h.runtime
+        .with_session(|s| {
+            let _ = crate::core::mcp_server::revoke_coding_shield_client_everywhere(
+                s.db.conn(),
+                mgr,
+                tool.as_str(),
+                9_998,
+            );
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                tool,
+                &h.guard_bin,
+                &h.host,
+                10_000,
+            )?;
+            mgr.upsert_coding_shield_client(tool.as_str(), &entities, 10_001)?;
+            crate::core::mcp_server::persist_whitelist_snapshot_to_conn(s.db.conn(), mgr)?;
+            let res = uninstall_coding_shield(s.db.conn(), &s.cold, tool, &h.host, 10_002)?;
+            assert!(res.restored_exact_bytes);
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(mgr.client_profile(&client_id).is_none());
+    assert!(!mgr
+        .list_whitelisted_clients()
+        .iter()
+        .any(|c| c.client_id == client_id));
+
+    let raw_meta: Option<String> = h
+        .runtime
+        .with_session(|s| {
+            s.db.conn()
+                .query_row(
+                    "SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("读取 _meta.mcp_whitelist_v1 失败: {e}")))
+        })
+        .unwrap();
+    assert!(
+        !raw_meta.unwrap_or_default().contains("coding_shield:cursor"),
+        "uninstall must refresh persisted whitelist without the revoked client"
+    );
+
+    let audit_verified = h
+        .runtime
+        .with_session(|s| crate::core::audit_chain::verify_audit_chain(s.db.conn(), 10_010))
+        .unwrap();
+    assert_eq!(audit_verified.status, "ok");
+    let uninstall_summary: String = h
+        .runtime
+        .with_session(|s| {
+            s.db.conn()
+                .query_row(
+                    "SELECT summary_json FROM audit_chain_events \
+                     WHERE action_kind = 'coding_shield_uninstall' AND target_id = 'cursor' \
+                     ORDER BY seq DESC LIMIT 1;",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| IpcError::storage(format!("读取卸载审计事件失败: {e}")))
+        })
+        .unwrap();
+    assert!(
+        uninstall_summary.contains("\"revoked_coding_shield_client\":true"),
+        "summary={uninstall_summary}"
+    );
+    let _ = fs::remove_dir_all(&h.dir);
+}

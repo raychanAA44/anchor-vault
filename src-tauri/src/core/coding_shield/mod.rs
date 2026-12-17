@@ -26,10 +26,11 @@ use crate::ipc::IpcError;
 pub use dlp::{scan_transcript_and_shell_dlp, DlpScanReportDto};
 #[allow(unused_imports)]
 pub use dlp::DlpFindingDto;
+#[allow(unused_imports)]
 pub use guard::{
     detect_coding_tools, evaluate_coding_guard_event, install_coding_shield,
-    sync_agents_md_guidance, uninstall_coding_shield, AgentsMdSyncResultDto, CodingToolStatusDto,
-    ShieldActionResultDto,
+    sync_agents_md_guidance, sync_agents_md_guidance_with_bridge,
+    uninstall_coding_shield, AgentsMdSyncResultDto, CodingToolStatusDto, ShieldActionResultDto,
 };
 #[allow(unused_imports)]
 pub use guard::{record_guard_intercept_audit, CodingGuardDecision, CodingGuardRemediation};

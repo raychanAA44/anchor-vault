@@ -952,3 +952,67 @@ fn unc_device_and_remote_drive_paths_are_rejected_before_fs_access() {
     assert!(super::validate_drive_type(super::DRIVE_NO_ROOT_DIR, "Z:\\").is_err());
     assert!(super::validate_drive_type(super::DRIVE_CDROM, "D:\\").is_err());
 }
+
+#[test]
+fn cloud_files_reparse_tags_are_allowed_and_others_blocked() {
+    // IO_REPARSE_TAG_CLOUD (0x9000001A) 与 CLOUD_1..CLOUD_F (0x9000101A..0x9000F01A) 共 16 个标签放行。
+    for nibble in 0..=0xFu32 {
+        let tag = 0x9000_001A | (nibble << 12);
+        assert!(
+            !super::reparse_tag_is_blocked(tag),
+            "Cloud Files tag {tag:#010X} must be allowed"
+        );
+    }
+    assert!(!super::reparse_tag_is_blocked(0x9000_001A));
+    assert!(!super::reparse_tag_is_blocked(0x9000_F01A));
+
+    // Symlink、Mount Point/Junction 与任何未知标签一律按重解析点拦截。
+    for tag in [
+        0xA000_000C_u32, // IO_REPARSE_TAG_SYMLINK
+        0xA000_0003,     // IO_REPARSE_TAG_MOUNT_POINT
+        0x8000_0000,
+        0x0000_0000,
+        0x9000_001B,
+        0x9001_001A,
+        0xA000_001A,
+        0x9000_F01B,
+    ] {
+        assert!(
+            super::reparse_tag_is_blocked(tag),
+            "non Cloud Files tag {tag:#010X} must be blocked"
+        );
+    }
+}
+
+#[test]
+fn ordinary_directory_chain_is_not_reparse() {
+    let folder = TempSyncFolder::new("ordinary-chain");
+    let nested = folder.path.join("sync").join("nested");
+    fs::create_dir_all(&nested).unwrap();
+
+    super::reject_reparse_chain(&nested).unwrap();
+    let metadata = fs::symlink_metadata(&nested).unwrap();
+    assert!(!super::metadata_is_reparse(&nested, &metadata));
+
+    // fs::canonicalize 在 Windows 上返回 `\\?\` verbatim 路径，同样必须通过。
+    let canonical = fs::canonicalize(&nested).unwrap();
+    super::reject_reparse_chain(&canonical).unwrap();
+    let metadata = fs::symlink_metadata(&canonical).unwrap();
+    assert!(!super::metadata_is_reparse(&canonical, &metadata));
+}
+
+#[cfg(windows)]
+#[test]
+fn reparse_tag_lookup_reads_plain_and_verbatim_paths() {
+    let folder = TempSyncFolder::new("tag-lookup");
+    let nested = folder.path.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+
+    assert_eq!(super::read_reparse_tag(&nested), Some(0));
+    let canonical = fs::canonicalize(&nested).unwrap();
+    assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+    assert_eq!(super::read_reparse_tag(&canonical), Some(0));
+    // 读取失败必须返回 None，由 metadata_is_reparse 按 Fail-Closed 拦截。
+    assert_eq!(super::read_reparse_tag(&folder.path.join("missing")), None);
+    assert_eq!(super::read_reparse_tag(Path::new("bad\0path")), None);
+}

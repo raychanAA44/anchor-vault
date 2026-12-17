@@ -148,6 +148,16 @@ pub trait McpVaultProvider {
         Err(IpcError::not_found("当前 Provider 未实现盲句柄密料解析"))
     }
 
+    /// P0-5 · 按实际调用来源记录 NHI 无密观测（`Some(client_id)` 为 Coding Shield 专用身份；`None` 保持盲执行兼容）。
+    fn resolve_secret_for_blind_exec_for_client(
+        &self,
+        entity_id: &str,
+        secret_kind: &SecretKind,
+        _client_id: Option<&str>,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        self.resolve_secret_for_blind_exec(entity_id, secret_kind)
+    }
+
     fn resolve_secret_and_domains_for_http(
         &self,
         _entity_id: &str,
@@ -502,10 +512,11 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         })
     }
 
-    fn resolve_secret_for_blind_exec(
+    fn resolve_secret_for_blind_exec_for_client(
         &self,
         entity_id: &str,
         secret_kind: &SecretKind,
+        client_id: Option<&str>,
     ) -> Result<Zeroizing<String>, IpcError> {
         self.runtime.with_session(|session| {
             let secret = blind_exec::resolve_entity_secret_for_blind_exec(
@@ -515,16 +526,31 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
                 secret_kind,
             )?;
             let now_ms = crate::core::storage::envelope::now_millis();
+            let (channel, actor, observed_scope) = match client_id
+                .map(str::trim)
+                .filter(|cid| !cid.is_empty())
+            {
+                Some(cid) => ("inject_env", cid, "exec:inject_env"),
+                None => ("blind_exec", "mcp_blind_exec", "exec:blind"),
+            };
             let _ = crate::core::nhi::record_secretless_observation(
                 session.db.conn(),
                 entity_id,
-                "blind_exec",
-                "mcp_blind_exec",
-                Some("exec:blind"),
+                channel,
+                actor,
+                Some(observed_scope),
                 now_ms,
             );
             Ok(secret)
         })
+    }
+
+    fn resolve_secret_for_blind_exec(
+        &self,
+        entity_id: &str,
+        secret_kind: &SecretKind,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        self.resolve_secret_for_blind_exec_for_client(entity_id, secret_kind, None)
     }
 
     fn resolve_secret_and_domains_for_http(
@@ -1600,7 +1626,11 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
         return jsonrpc_err(
             id,
             -32001,
-            &IpcError::crypto_locked("金库已锁定，拒绝 MCP 请求"),
+            &IpcError {
+                code: IpcErrorCode::CryptoLocked,
+                message: "金库已锁定，拒绝 MCP 请求".to_string(),
+                detail: Some("CRYPTO_LOCKED".to_string()),
+            },
         );
     }
     if let Err(err) = provider.assert_not_full_masking() {
@@ -1609,6 +1639,32 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
     if method != "initialize" {
         if let Err(err) = reject_mcp_token_passthrough(&params) {
             return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
+    }
+    // P0-5 · Coding Shield 最小权限专用客户端：仅允许 initialize / ping / coding_shield/resolve_env，
+    // 其余方法（tools/list、tools/call、resources/*、prompts/* 等）一律硬拒并记审计。
+    if method != "initialize" && method != "ping" && method != "coding_shield/resolve_env" {
+        if let Some(client) = session_client.as_ref() {
+            if manager.is_coding_shield_only_client(&client.client_id) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    method,
+                    "blocked",
+                    "MCP_PROFILE_FORBIDDEN",
+                );
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: format!(
+                            "Coding Shield 专用客户端仅允许 initialize / ping / coding_shield/resolve_env，禁止调用: {method}"
+                        ),
+                        detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                    },
+                );
+            }
         }
     }
 
@@ -2481,6 +2537,27 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                     }
                 };
+                // P0-5 · 实体级最小权限校验：allowed_entity_ids 为 Some 时必须命中（Some([]) 全部拒绝）。
+                if let Some(allowed) = manager.client_allowed_entity_ids(&client.client_id) {
+                    if !allowed.iter().any(|eid| eid == &parsed.entity_id) {
+                        manager.record_audit(
+                            now_ms,
+                            &client.client_id,
+                            "coding_shield/resolve_env",
+                            "blocked",
+                            "SCOPE_VIOLATION",
+                        );
+                        let err = IpcError {
+                            code: IpcErrorCode::Forbidden,
+                            message: format!(
+                                "SCOPE_VIOLATION: 客户端 {} 未被授权解析实体 {} 的凭据",
+                                client.client_id, parsed.entity_id
+                            ),
+                            detail: Some("SCOPE_VIOLATION".to_string()),
+                        };
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                }
                 let primary_kind = match parsed.field.as_str() {
                     "password" | "secret" => SecretKind::Password,
                     "api_key" => SecretKind::ApiKey,
@@ -2493,13 +2570,18 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     }
                 };
                 let secret = match provider
-                    .resolve_secret_for_blind_exec(&parsed.entity_id, &primary_kind)
+                    .resolve_secret_for_blind_exec_for_client(
+                        &parsed.entity_id,
+                        &primary_kind,
+                        Some(&client.client_id),
+                    )
                 {
                     Ok(s) => s,
                     Err(_) if !matches!(primary_kind, SecretKind::Password) => {
-                        match provider.resolve_secret_for_blind_exec(
+                        match provider.resolve_secret_for_blind_exec_for_client(
                             &parsed.entity_id,
                             &SecretKind::Password,
+                            Some(&client.client_id),
                         ) {
                             Ok(s) => s,
                             Err(err) => {

@@ -3,18 +3,20 @@
 
 use std::path::PathBuf;
 
+fn is_native_messaging_invocation(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--native-messaging-host" || arg.starts_with("chrome-extension://"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut native_host = false;
+    let native_host = is_native_messaging_invocation(&args);
     let mut mcp_server = false;
     let mut vault_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--native-messaging-host" => {
-                native_host = true;
-            }
             "--mcp-server" => {
                 mcp_server = true;
             }
@@ -42,4 +44,35 @@ fn main() {
     }
 
     anchor_vault_lib::run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_native_messaging_invocation;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn native_messaging_launch_detection_covers_flags_and_browser_origins() {
+        assert!(!is_native_messaging_invocation(&args(&[
+            "--vault-dir",
+            r"D:\Vaults\main",
+        ])));
+        assert!(!is_native_messaging_invocation(&args(&[
+            "--parent-window=12345",
+        ])));
+        assert!(is_native_messaging_invocation(&args(&[
+            "--native-messaging-host",
+        ])));
+        assert!(is_native_messaging_invocation(&args(&[
+            "chrome-extension://cjgdelhagddaoadjnadggempigoedcik/",
+            "--parent-window=424242",
+        ])));
+        assert!(is_native_messaging_invocation(&args(&[
+            "--parent-window=99",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+        ])));
+    }
 }

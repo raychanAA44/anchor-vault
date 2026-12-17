@@ -28,6 +28,9 @@ use crate::runtime::VaultRuntime;
 
 pub const DEFAULT_NATIVE_BRIDGE_PIPE: &str = r"\\.\pipe\anchor-vault-native";
 pub const NATIVE_HOST_NAME: &str = "local.anchor_vault.bridge";
+pub const DEFAULT_EXTENSION_ID: &str = "cjgdelhagddaoadjnadggempigoedcik";
+pub const DEFAULT_EXTENSION_ORIGIN: &str =
+    "chrome-extension://cjgdelhagddaoadjnadggempigoedcik/";
 pub const EVENT_NATIVE_WAKE_REQUESTED: &str = "vault://native-wake-requested";
 
 static DESKTOP_SERVICE_READY: AtomicBool = AtomicBool::new(false);
@@ -585,38 +588,43 @@ pub fn default_manifest_path(base_dir: Option<&Path>) -> PathBuf {
         .join(format!("{NATIVE_HOST_NAME}.json"))
 }
 
-pub fn resolve_extension_dir() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("browser-bridge"));
-            candidates.push(dir.join("packages").join("browser-bridge"));
-            if let Some(p1) = dir.parent() {
-                candidates.push(p1.join("packages").join("browser-bridge"));
-                if let Some(p2) = p1.parent() {
-                    candidates.push(p2.join("packages").join("browser-bridge"));
-                    if let Some(p3) = p2.parent() {
-                        candidates.push(p3.join("packages").join("browser-bridge"));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("packages").join("browser-bridge"));
-        candidates.push(cwd.join("..").join("packages").join("browser-bridge"));
-    }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("packages").join("browser-bridge"));
-
-    for c in &candidates {
-        if c.join("manifest.json").exists() {
+fn resolve_extension_dir_from(candidates: &[PathBuf], fallback: PathBuf) -> PathBuf {
+    for c in candidates {
+        if c.join("manifest.json").is_file() {
             return c.canonicalize().unwrap_or_else(|_| c.clone());
         }
     }
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from("packages/browser-bridge"))
+    fallback
+}
+
+pub fn resolve_extension_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = &exe_dir {
+        // 安装态固定优先命中 exe 同级的 Tauri 资源目录。
+        candidates.push(dir.join("browser-bridge"));
+        candidates.push(dir.join("resources").join("browser-bridge"));
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("packages").join("browser-bridge"));
+            candidates.push(cwd.join("..").join("packages").join("browser-bridge"));
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("packages")
+                .join("browser-bridge"),
+        );
+    }
+    // 找不到时只回退到安装态预期位置，绝不把编译机源码路径当作在线目录返回。
+    let fallback = exe_dir
+        .map(|dir| dir.join("browser-bridge"))
+        .unwrap_or_else(|| PathBuf::from("browser-bridge"));
+    resolve_extension_dir_from(&candidates, fallback)
 }
 
 pub fn normalize_extension_origin(raw: &str) -> Result<String, IpcError> {
@@ -765,15 +773,13 @@ pub fn get_browser_bridge_status(
 
     let locked = runtime.is_locked();
     let masking = current_masking_mode();
-    let health_state = if !manifest_exists || (!chrome_registered && !edge_registered) {
-        "unregistered"
-    } else if locked {
-        "vault_locked"
-    } else if masking == V6MaskingMode::Full {
-        "privacy_mask_full"
-    } else {
-        "ready"
-    };
+    let health_state = browser_bridge_health_state(
+        manifest_exists,
+        chrome_registered,
+        edge_registered,
+        locked,
+        masking,
+    );
 
     let last_hs = LAST_HANDSHAKE_AT_MS.load(Ordering::SeqCst);
     BrowserBridgeStatusDto {
@@ -791,13 +797,37 @@ pub fn get_browser_bridge_status(
     }
 }
 
-pub fn register_native_messaging_host(
-    runtime: &VaultRuntime,
+fn browser_bridge_health_state(
+    manifest_exists: bool,
+    chrome_registered: bool,
+    edge_registered: bool,
+    locked: bool,
+    masking: V6MaskingMode,
+) -> &'static str {
+    if !manifest_exists || (!chrome_registered && !edge_registered) {
+        "unregistered"
+    } else if locked {
+        "vault_locked"
+    } else if masking == V6MaskingMode::Full {
+        "privacy_mask_full"
+    } else {
+        "ready"
+    }
+}
+
+fn build_native_host_origins(
+    existing_origins: Vec<String>,
     extension_ids: Option<Vec<String>>,
-    manifest_base_dir: Option<&Path>,
-) -> Result<BrowserBridgeStatusDto, IpcError> {
-    let manifest_path = default_manifest_path(manifest_base_dir);
-    let mut origins = Vec::new();
+) -> Result<Vec<String>, IpcError> {
+    // 固定发布扩展始终可用；历史已登记源与调用方传入的自定义源仅做去重追加。
+    let default_origin = normalize_extension_origin(DEFAULT_EXTENSION_ID)
+        .unwrap_or_else(|_| DEFAULT_EXTENSION_ORIGIN.to_string());
+    let mut origins = vec![default_origin];
+    for existing in existing_origins {
+        if !origins.contains(&existing) {
+            origins.push(existing);
+        }
+    }
     if let Some(ids) = extension_ids {
         for id in ids {
             let trimmed = id.trim();
@@ -810,13 +840,19 @@ pub fn register_native_messaging_host(
             }
         }
     }
-    if origins.is_empty() {
-        origins = read_manifest_origins(&manifest_path);
-    }
-    if origins.is_empty() {
-        // 默认开发占位 ID（可通过界面填入真实 chrome://extensions ID 后再次一键更新）
-        origins.push("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_string());
-    }
+    Ok(origins)
+}
+
+pub fn register_native_messaging_host(
+    runtime: &VaultRuntime,
+    extension_ids: Option<Vec<String>>,
+    manifest_base_dir: Option<&Path>,
+) -> Result<BrowserBridgeStatusDto, IpcError> {
+    let manifest_path = default_manifest_path(manifest_base_dir);
+    let origins = build_native_host_origins(
+        read_manifest_origins(&manifest_path),
+        extension_ids,
+    )?;
 
     if let Some(parent) = manifest_path.parent() {
         std::fs::create_dir_all(parent)
@@ -905,5 +941,107 @@ mod tests {
         );
         assert!(normalize_extension_origin("bad-id").is_err());
         assert!(normalize_extension_origin("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+    }
+
+    #[test]
+    fn default_extension_id_is_fixed_and_custom_ids_are_appended() {
+        assert_eq!(DEFAULT_EXTENSION_ID.len(), 32);
+        assert!(DEFAULT_EXTENSION_ID.chars().all(|c| ('a'..='p').contains(&c)));
+        assert_eq!(
+            DEFAULT_EXTENSION_ORIGIN,
+            format!("chrome-extension://{DEFAULT_EXTENSION_ID}/")
+        );
+
+        let default_only = build_native_host_origins(Vec::new(), None).unwrap();
+        assert_eq!(default_only, vec![DEFAULT_EXTENSION_ORIGIN.to_string()]);
+
+        let custom = "abcdefghijklmnopabcdefghijklmnop";
+        let with_custom =
+            build_native_host_origins(vec![], Some(vec![custom.to_string(), custom.to_string()]))
+                .unwrap();
+        assert_eq!(with_custom.len(), 2);
+        assert_eq!(with_custom[0], DEFAULT_EXTENSION_ORIGIN);
+        assert_eq!(
+            with_custom[1],
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+        );
+    }
+
+    #[test]
+    fn installed_extension_dir_wins_and_missing_install_never_returns_source_path() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "av-native-extdir-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let install_ext = root.join("install").join("browser-bridge");
+        let repo_ext = root.join("repo").join("packages").join("browser-bridge");
+        fs::create_dir_all(&install_ext).unwrap();
+        fs::create_dir_all(&repo_ext).unwrap();
+        fs::write(install_ext.join("manifest.json"), "{}").unwrap();
+        fs::write(repo_ext.join("manifest.json"), "{}").unwrap();
+
+        let picked = resolve_extension_dir_from(
+            &[install_ext.clone(), repo_ext],
+            root.join("fallback"),
+        );
+        assert_eq!(picked, install_ext.canonicalize().unwrap());
+
+        let missing_install = root.join("empty-install");
+        let expected_fallback = missing_install.join("browser-bridge");
+        let picked = resolve_extension_dir_from(
+            std::slice::from_ref(&expected_fallback),
+            expected_fallback.clone(),
+        );
+        assert_eq!(picked, expected_fallback);
+        assert!(!picked.starts_with(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dev_extension_dir_resolves_runtime_manifest() {
+        let dir = resolve_extension_dir();
+        assert!(dir.join("manifest.json").is_file(), "dir={}", dir.display());
+        assert!(dir.join("src").join("protocol.js").is_file());
+    }
+
+    #[test]
+    fn handshake_health_states_cover_ready_locked_masked_and_offline() {
+        assert_eq!(
+            browser_bridge_health_state(true, true, false, false, V6MaskingMode::Balanced),
+            "ready"
+        );
+        assert_eq!(
+            browser_bridge_health_state(true, true, false, true, V6MaskingMode::Balanced),
+            "vault_locked"
+        );
+        assert_eq!(
+            browser_bridge_health_state(true, true, false, false, V6MaskingMode::Full),
+            "privacy_mask_full"
+        );
+        assert_eq!(
+            browser_bridge_health_state(false, false, false, false, V6MaskingMode::Balanced),
+            "unregistered"
+        );
+
+        let ping = encode_native_frame(&serde_json::json!({
+            "op": "ping",
+            "version": 1
+        }))
+        .unwrap();
+        let mut r = Cursor::new(ping);
+        let mut w = Vec::new();
+        let n = forward_stdio_to_live_desktop_or_offline(
+            &mut r,
+            &mut w,
+            Some(r"\\.\pipe\anchor-vault-native-test-offline-pipe"),
+        )
+        .unwrap();
+        assert_eq!(n, 1);
+        let val = read_native_frame(&mut Cursor::new(w)).unwrap();
+        assert_eq!(val["status"], "desktop_offline");
+        assert_eq!(val["locked"], true);
     }
 }

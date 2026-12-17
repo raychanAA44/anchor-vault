@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -66,6 +67,10 @@ pub struct PersistedWhitelistEntry {
     pub bound_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_project_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_entity_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub coding_shield_only: bool,
 }
 
 struct WhitelistedClient {
@@ -78,6 +83,8 @@ struct WhitelistedClient {
     profile: McpClientProfile,
     bound_profile_id: Option<String>,
     bound_project_scope: Option<String>,
+    allowed_entity_ids: Option<Vec<String>>,
+    coding_shield_only: bool,
 }
 
 struct TrackedClientHandle {
@@ -469,6 +476,8 @@ impl McpHostManager {
             profile,
             bound_profile_id: None,
             bound_project_scope: None,
+            allowed_entity_ids: None,
+            coding_shield_only: false,
         };
         {
             let mut guard = self
@@ -485,6 +494,203 @@ impl McpHostManager {
             &format!("已登记信任 MCP 客户端 (profile={})", profile_slug(profile)),
         );
         Ok((dto, token))
+    }
+
+    /// P0-5 · 为 Coding Shield 接管目标签发/更新最小权限专用客户端 `coding_shield:<tool_id>`。
+    /// 旧客户端注册路径行为不变；本方法强制 `coding_shield_only = true`，按 tool 合并 allowed_entity_ids 并轮换令牌。
+    pub fn upsert_coding_shield_client(
+        &self,
+        tool_id: &str,
+        entity_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(McpClientWhitelistItemDto, Zeroizing<String>), IpcError> {
+        let tool = tool_id.trim();
+        if tool.is_empty()
+            || tool.len() > 80
+            || tool.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(IpcError::invalid_argument(
+                "coding_shield tool_id 须为 1..=80 个非空白字符",
+            ));
+        }
+        let id = coding_shield_client_id(tool);
+        let mut incoming: Vec<String> = entity_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        incoming.sort();
+        incoming.dedup();
+        if incoming.is_empty() {
+            return Err(IpcError::invalid_argument(
+                "coding_shield 客户端至少需要一个 allowed_entity_id",
+            ));
+        }
+        let name = format!("Coding Shield · {tool}");
+        let token = generate_prefixed_token("avm_")?;
+        let token_salt_hex = generate_random_hex(16)?;
+        let token_hash_hex = compute_salted_token_hash_hex(&token_salt_hex, token.as_str());
+        let fingerprint = compute_token_fingerprint(token.as_str());
+        let profile = McpClientProfile::ReadonlyAudit;
+        let dto = McpClientWhitelistItemDto {
+            client_id: id.clone(),
+            client_name: name.clone(),
+            token_fingerprint: fingerprint.clone(),
+            added_at_ms: now_ms,
+            profile,
+            bound_profile_id: None,
+            bound_project_scope: None,
+        };
+        let (existed, merged) = {
+            let mut guard = self
+                .whitelist
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut merged: Vec<String> = guard
+                .get(&id)
+                .and_then(|c| c.allowed_entity_ids.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            merged.extend(incoming);
+            merged.sort();
+            merged.dedup();
+            let existed = guard.contains_key(&id);
+            guard.insert(
+                id.clone(),
+                WhitelistedClient {
+                    client_id: id.clone(),
+                    client_name: name,
+                    token_salt_hex,
+                    token_hash_hex,
+                    token_fingerprint: fingerprint,
+                    added_at_ms: now_ms,
+                    profile,
+                    bound_profile_id: None,
+                    bound_project_scope: None,
+                    allowed_entity_ids: Some(merged.clone()),
+                    coding_shield_only: true,
+                },
+            );
+            (existed, merged)
+        };
+        self.record_audit(
+            now_ms,
+            &id,
+            if existed {
+                "whitelist_update_coding_shield"
+            } else {
+                "whitelist_add_coding_shield"
+            },
+            "ok",
+            &format!(
+                "Coding Shield 专用客户端已签发 (tool_id={tool}, allowed_entities={}, coding_shield_only=true)",
+                merged.len()
+            ),
+        );
+        Ok((dto, token))
+    }
+
+    /// 兼容别名：语义等同于 `upsert_coding_shield_client`。
+    #[allow(dead_code)]
+    pub fn add_coding_shield_client(
+        &self,
+        tool_id: &str,
+        entity_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(McpClientWhitelistItemDto, Zeroizing<String>), IpcError> {
+        self.upsert_coding_shield_client(tool_id, entity_ids, now_ms)
+    }
+
+    /// P0-5 · 是否为 Coding Shield 最小权限专用客户端（只允许 initialize / ping / coding_shield/resolve_env）。
+    pub fn is_coding_shield_only_client(&self, client_id: &str) -> bool {
+        let guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(client_id.trim())
+            .is_some_and(|c| c.coding_shield_only)
+    }
+
+    /// P0-5 · 读取客户端实体级白名单（`None` = 旧客户端不受实体级限制；`Some([])` = 全部拒绝）。
+    pub fn client_allowed_entity_ids(&self, client_id: &str) -> Option<Vec<String>> {
+        let guard = self
+            .whitelist
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(client_id.trim())
+            .and_then(|c| c.allowed_entity_ids.clone())
+    }
+
+    /// P0-5 · 回滚时从 `coding_shield:<tool_id>` 移除实体授权；无剩余实体时移除整个客户端。
+    /// 返回 `true` 表示该客户端已被整移除（不再可用）。
+    pub fn remove_coding_shield_entities(
+        &self,
+        tool_id: &str,
+        entity_ids: &[String],
+        now_ms: i64,
+    ) -> Result<bool, IpcError> {
+        let tool = tool_id.trim();
+        if tool.is_empty() {
+            return Ok(false);
+        }
+        let id = coding_shield_client_id(tool);
+        let remove_ids: std::collections::HashSet<&str> = entity_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (mutated, should_remove) = {
+            let mut guard = self
+                .whitelist
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get_mut(&id) else {
+                return Ok(false);
+            };
+            let Some(allowed) = entry.allowed_entity_ids.as_mut() else {
+                return Ok(false);
+            };
+            let before = allowed.len();
+            allowed.retain(|e| !remove_ids.contains(e.trim()));
+            (before.saturating_sub(allowed.len()) > 0, allowed.is_empty())
+        };
+        if !mutated {
+            return Ok(false);
+        }
+        if should_remove {
+            self.remove_whitelisted_client(&id, now_ms)?;
+            return Ok(true);
+        }
+        self.record_audit(
+            now_ms,
+            &id,
+            "coding_shield_allowed_entities_revoked",
+            "ok",
+            &format!(
+                "回滚接管已撤销实体授权（本次命中 {} 个），保留最小权限专用客户端",
+                remove_ids.len()
+            ),
+        );
+        Ok(false)
+    }
+
+    /// P0-5 · 吊销指定工具的 `coding_shield:<tool_id>` 客户端（不存在时幂等返回 `Ok(false)`）。
+    pub fn revoke_coding_shield_client(&self, tool_id: &str, now_ms: i64) -> Result<bool, IpcError> {
+        let tool = tool_id.trim();
+        if tool.is_empty() {
+            return Ok(false);
+        }
+        let id = coding_shield_client_id(tool);
+        match self.remove_whitelisted_client(&id, now_ms) {
+            Ok(()) => Ok(true),
+            Err(err) if err.code == IpcErrorCode::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Wave R4-7 · 移除信任客户端并同步吊销其全部挂起授权（`pending_auth`）与活跃 `60s` 盲句柄（`blind_handles`）。
@@ -625,6 +831,8 @@ impl McpHostManager {
                 added_at_ms: c.added_at_ms,
                 bound_profile_id: c.bound_profile_id.clone(),
                 bound_project_scope: c.bound_project_scope.clone(),
+                allowed_entity_ids: c.allowed_entity_ids.clone(),
+                coding_shield_only: c.coding_shield_only,
             })
             .collect();
         items.sort_by(|a, b| a.added_at_ms.cmp(&b.added_at_ms).then(a.client_id.cmp(&b.client_id)));
@@ -663,6 +871,8 @@ impl McpHostManager {
                     profile: entry.profile,
                     bound_profile_id: entry.bound_profile_id,
                     bound_project_scope: entry.bound_project_scope,
+                    allowed_entity_ids: entry.allowed_entity_ids,
+                    coding_shield_only: entry.coding_shield_only,
                 },
             );
             loaded = loaded.saturating_add(1);
@@ -1473,6 +1683,143 @@ pub fn stop_global_mcp_server() {
         mgr.stop(crate::mail::parser::now_millis());
     }
     transport::stop_global_mcp_transport();
+}
+
+/// P0-5 · `_meta` 中持久化白名单快照的键名（零明文令牌，仅加盐哈希）。
+pub const MCP_WHITELIST_META_KEY: &str = "mcp_whitelist_v1";
+
+/// P0-5 · Coding Shield 最小权限专用客户端身份 `coding_shield:<tool_id>`。
+pub fn coding_shield_client_id(tool_id: &str) -> String {
+    format!("coding_shield:{}", tool_id.trim())
+}
+
+/// P0-5 · 将当前 manager 白名单快照写入 SQLCipher `_meta`（零明文令牌）。
+pub fn persist_whitelist_snapshot_to_conn(
+    conn: &Connection,
+    mgr: &McpHostManager,
+) -> Result<(), IpcError> {
+    let snapshot = mgr.export_persisted_whitelist();
+    let encoded = serde_json::to_string(&snapshot)
+        .map_err(|e| IpcError::storage(format!("序列化 MCP 白名单快照失败: {e}")))?;
+    conn.execute(
+        "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![MCP_WHITELIST_META_KEY, encoded.as_str()],
+    )
+    .map_err(|e| IpcError::storage(format!("写入 _meta.{MCP_WHITELIST_META_KEY} 失败: {e}")))?;
+    Ok(())
+}
+
+fn read_meta_text_optional(conn: &Connection, key: &str) -> Result<Option<String>, IpcError> {
+    conn.query_row(
+        "SELECT value FROM _meta WHERE key = ?1;",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| IpcError::storage(format!("读取 _meta.{key} 失败: {e}")))
+}
+
+/// P0-5 · 从 SQLCipher `_meta` 恢复白名单快照（含 allowed_entity_ids / coding_shield_only，旧版条目默认兼容）。
+pub fn restore_whitelist_snapshot_from_conn(
+    conn: &Connection,
+    mgr: &McpHostManager,
+) -> Result<usize, IpcError> {
+    let Some(raw) = read_meta_text_optional(conn, MCP_WHITELIST_META_KEY)? else {
+        return Ok(0);
+    };
+    if raw.trim().is_empty() {
+        return Ok(0);
+    }
+    let entries: Vec<PersistedWhitelistEntry> = serde_json::from_str(&raw)
+        .map_err(|e| IpcError::storage(format!("解析 _meta.{MCP_WHITELIST_META_KEY} 失败: {e}")))?;
+    Ok(mgr.load_persisted_whitelist(entries))
+}
+
+/// P0-5 · 将 manager 中指定客户端的最新状态（或删除）同步到 `_meta` 快照；`_meta` 无该键时不动。
+fn sync_client_entry_to_meta(
+    conn: &Connection,
+    mgr: &McpHostManager,
+    client_id: &str,
+) -> Result<bool, IpcError> {
+    let Some(raw) = read_meta_text_optional(conn, MCP_WHITELIST_META_KEY)? else {
+        return Ok(false);
+    };
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut entries: Vec<PersistedWhitelistEntry> = serde_json::from_str(&raw)
+        .map_err(|e| IpcError::storage(format!("解析 _meta.{MCP_WHITELIST_META_KEY} 失败: {e}")))?;
+    let before = serde_json::to_string(&entries).unwrap_or_default();
+    let current = mgr
+        .export_persisted_whitelist()
+        .into_iter()
+        .find(|e| e.client_id == client_id);
+    entries.retain(|e| e.client_id != client_id);
+    if let Some(entry) = current {
+        entries.push(entry);
+    }
+    let after = serde_json::to_string(&entries)
+        .map_err(|e| IpcError::storage(format!("序列化 MCP 白名单快照失败: {e}")))?;
+    if after == before {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        params![MCP_WHITELIST_META_KEY, after.as_str()],
+    )
+    .map_err(|e| IpcError::storage(format!("写入 _meta.{MCP_WHITELIST_META_KEY} 失败: {e}")))?;
+    Ok(true)
+}
+
+/// P0-5 · 回滚接管：从 `coding_shield:<tool_id>` 撤销该配置关联的实体授权并同步内存与 `_meta`；无剩余实体则整客户端移除。
+pub fn revoke_coding_shield_entities_everywhere(
+    conn: &Connection,
+    mgr: &McpHostManager,
+    tool_id: &str,
+    entity_ids: &[String],
+    now_ms: i64,
+) -> Result<bool, IpcError> {
+    let client_id = coding_shield_client_id(tool_id);
+    // 进程重启后 manager 可能尚未从 `_meta` 恢复：先幂等加载（不覆盖同 ID 内存项），
+    // 避免误判为“无该客户端”而丢失同 tool 其他配置的剩余绑定。
+    restore_whitelist_snapshot_from_conn(conn, mgr)?;
+    let removed_from_manager = mgr.remove_coding_shield_entities(tool_id, entity_ids, now_ms)?;
+    let meta_changed = sync_client_entry_to_meta(conn, mgr, &client_id)?;
+    let client_gone = mgr.client_profile(&client_id).is_none();
+    if meta_changed && client_gone && !removed_from_manager {
+        mgr.record_audit(
+            now_ms,
+            &client_id,
+            "whitelist_remove",
+            "ok",
+            "回滚接管：已从持久化 _meta 移除无剩余绑定的 coding_shield 专用客户端",
+        );
+    }
+    Ok(removed_from_manager || (meta_changed && client_gone))
+}
+
+/// P0-5 · 卸载护盾：吊销并移除 `coding_shield:<tool_id>` 客户端并清理 `_meta`（幂等）。
+pub fn revoke_coding_shield_client_everywhere(
+    conn: &Connection,
+    mgr: &McpHostManager,
+    tool_id: &str,
+    now_ms: i64,
+) -> Result<bool, IpcError> {
+    let client_id = coding_shield_client_id(tool_id);
+    let removed_from_manager = mgr.revoke_coding_shield_client(tool_id, now_ms)?;
+    let meta_changed = sync_client_entry_to_meta(conn, mgr, &client_id)?;
+    if meta_changed && mgr.client_profile(&client_id).is_none() && !removed_from_manager {
+        mgr.record_audit(
+            now_ms,
+            &client_id,
+            "whitelist_remove",
+            "ok",
+            "卸载护盾：已从持久化 _meta 清理 coding_shield 专用客户端",
+        );
+    }
+    Ok(removed_from_manager || meta_changed)
 }
 
 #[cfg(test)]

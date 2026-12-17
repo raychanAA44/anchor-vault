@@ -12,6 +12,7 @@ mod core;
 pub use core::coding_shield::evaluate_coding_guard_event;
 
 #[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
 pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     use std::fs;
     use std::process::Command;
@@ -76,6 +77,16 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
             secret_kind: &crate::core::entities::SecretKind,
         ) -> Result<Zeroizing<String>, crate::ipc::IpcError> {
             VaultRuntimeMcpProvider::new(self.0).resolve_secret_for_blind_exec(entity_id, secret_kind)
+        }
+        fn resolve_secret_for_blind_exec_for_client(
+            &self,
+            entity_id: &str,
+            secret_kind: &crate::core::entities::SecretKind,
+            client_id: Option<&str>,
+        ) -> Result<Zeroizing<String>, crate::ipc::IpcError> {
+            VaultRuntimeMcpProvider::new(self.0).resolve_secret_for_blind_exec_for_client(
+                entity_id, secret_kind, client_id,
+            )
         }
         fn resolve_secret_and_domains_for_http(
             &self,
@@ -338,6 +349,226 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     assert!(!mask_stderr.contains(secret));
     set_masking_mode_for_test(V6MaskingMode::Balanced);
 
+    // ===== P0-5 · coding_shield:<tool_id> 最小权限专用客户端（重启恢复 / 实体白名单 / 方法门禁 / 状态熔断） =====
+    let rewritten_env = srv["env"]
+        .as_object()
+        .expect("rewritten mcp.json 必须包含桥接 env 元数据");
+    let shield_client_id = rewritten_env
+        .get("ANCHOR_MCP_CLIENT_ID")
+        .and_then(Value::as_str)
+        .expect("mcp.json env 缺少 ANCHOR_MCP_CLIENT_ID")
+        .to_string();
+    let shield_token = rewritten_env
+        .get("ANCHOR_MCP_HANDSHAKE_TOKEN")
+        .and_then(Value::as_str)
+        .expect("mcp.json env 缺少 ANCHOR_MCP_HANDSHAKE_TOKEN")
+        .to_string();
+    assert_eq!(shield_client_id, "coding_shield:cursor");
+    assert!(!rewritten_env.contains_key("OPENAI_API_KEY"));
+    assert!(!shield_token.is_empty());
+    assert_ne!(shield_token, handshake_token.as_str());
+
+    // 模拟应用重启：全新 McpHostManager 从 SQLCipher _meta 恢复白名单
+    let mgr2: &'static McpHostManager = Box::leak(Box::new(McpHostManager::new()));
+    let restored = crate::commands::restore_whitelist_from_meta_if_needed(runtime, mgr2)
+        .expect("restore whitelist from _meta");
+    assert!(restored >= 1, "restored={restored}");
+    assert!(mgr2
+        .list_whitelisted_clients()
+        .iter()
+        .any(|c| c.client_id == "coding_shield:cursor"));
+    assert_eq!(
+        mgr2.client_profile("coding_shield:cursor"),
+        Some(McpClientProfile::ReadonlyAudit)
+    );
+    assert!(mgr2.is_coding_shield_only_client("coding_shield:cursor"));
+    assert_eq!(
+        mgr2.client_allowed_entity_ids("coding_shield:cursor"),
+        Some(vec![apply_items[0].entity_id.clone()])
+    );
+    mgr2.set_enabled(true, 1_000);
+
+    #[cfg(windows)]
+    let endpoint2 = format!(
+        r"\\.\pipe\anchor-vault-mcp-e2e-shield-{}-{nanos}",
+        std::process::id()
+    );
+    #[cfg(not(windows))]
+    let endpoint2 = format!(
+        "/tmp/anchor-vault-mcp-e2e-shield-{}-{nanos}.sock",
+        std::process::id()
+    );
+    let server2 = McpTransportServer::new();
+    let bound_ep2 = server2
+        .start_with_endpoint(
+            endpoint2,
+            McpManagerRef::Static(mgr2),
+            Arc::new(StaticRuntimeProvider(runtime)),
+        )
+        .expect("start shield mcp transport");
+
+    let mut shield_full_args = rewritten_args[..sep_idx].to_vec();
+    shield_full_args.push("--endpoint".to_string());
+    shield_full_args.push(bound_ep2.clone());
+    shield_full_args.extend_from_slice(&rewritten_args[sep_idx..]);
+
+    set_masking_mode_for_test(V6MaskingMode::Balanced);
+    let shield_inject_ok = Command::new(rewritten_cmd)
+        .args(&shield_full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run coding_shield bridge inject-env");
+    assert!(
+        shield_inject_ok.status.success(),
+        "coding_shield inject failed (status={:?}, stderr={})",
+        shield_inject_ok.status.code(),
+        String::from_utf8_lossy(&shield_inject_ok.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&shield_inject_ok.stderr).contains(secret));
+
+    // NHI 治理视图可见性：resolve_env 成功以实际 client_id（coding_shield:<tool_id>）写入无密调用观测
+    let now_real = crate::core::storage::envelope::now_millis();
+    let ledger = runtime
+        .with_session(|s| crate::core::nhi::list_nhi_ledger(s.db.conn(), now_real))
+        .expect("list nhi ledger");
+    let nhi_row = ledger
+        .iter()
+        .find(|row| row.usage_30d.last_actor.as_deref() == Some("coding_shield:cursor"))
+        .expect("NHI ledger must expose coding_shield:cursor actor");
+    let nhi_identity_id = nhi_row.id.clone();
+    let playbook = runtime
+        .with_session(|s| {
+            crate::core::nhi::build_rotation_playbook(
+                s.db.conn(),
+                &s.cold,
+                &nhi_identity_id,
+                now_real,
+            )
+        })
+        .expect("nhi rotation playbook");
+    assert!(
+        playbook.affected_projects.iter().any(|p| {
+            p.source_kind == "mcp_client" && p.label.contains("coding_shield:cursor")
+        }),
+        "NHI playbook must expose coding_shield:cursor: {:?}",
+        playbook.affected_projects
+    );
+
+    // 同一客户端尝试解析未授权其他 entity_id -> SCOPE_VIOLATION
+    let unauthorized_out = Command::new(rewritten_cmd)
+        .arg("--endpoint")
+        .arg(&bound_ep2)
+        .arg("--inject-env")
+        .arg("OTHER_UNUSED=av://ent_unauthorized_other/password")
+        .arg("--")
+        .arg(child_prog)
+        .args(&child_args)
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run unauthorized entity inject");
+    assert!(!unauthorized_out.status.success());
+    let unauthorized_stderr = String::from_utf8_lossy(&unauthorized_out.stderr).to_string();
+    assert!(
+        unauthorized_stderr.contains("SCOPE_VIOLATION"),
+        "stderr={unauthorized_stderr}"
+    );
+    assert!(!unauthorized_stderr.contains(secret));
+
+    // 真实 bridge --stdio 子进程（Named Pipe -> Vault）：initialize 通过，tools/call / tools/list 必须 MCP_PROFILE_FORBIDDEN
+    let run_raw_stdio = |ep: &str, frames: &[String]| -> (std::process::ExitStatus, String, String) {
+        use std::io::Write as _;
+        let mut child = Command::new(rewritten_cmd)
+            .arg("--stdio")
+            .arg("--endpoint")
+            .arg(ep)
+            .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+            .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn shield stdio bridge");
+        if let Some(mut stdin) = child.stdin.take() {
+            for f in frames {
+                stdin.write_all(f.as_bytes()).expect("write frame");
+                stdin.write_all(b"\n").expect("write newline");
+            }
+            let _ = stdin.flush();
+            // Keep the MCP stdio session open briefly so the bridge can drain pipe responses before EOF.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let out = child.wait_with_output().expect("wait shield stdio bridge");
+        (
+            out.status,
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let init_frame = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"shield-e2e","version":"1"}}}"#.to_string();
+    let call_frame = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault.query","arguments":{}}}"#.to_string();
+    let list_frame = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#.to_string();
+    let (stdio_status, stdio_stdout, stdio_stderr) =
+        run_raw_stdio(&bound_ep2, &[init_frame.clone(), call_frame, list_frame]);
+    assert!(!stdio_stdout.contains(secret), "stdout leaked secret");
+    let responses: Vec<Value> = stdio_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let init_resp = responses
+        .iter()
+        .find(|v| v["id"] == serde_json::json!(1))
+        .unwrap_or_else(|| {
+            panic!(
+                "initialize response missing (status={stdio_status:?}, stdout={stdio_stdout}, stderr={stdio_stderr})"
+            )
+        });
+    assert!(
+        init_resp.get("result").is_some(),
+        "coding_shield initialize must succeed: {init_resp}"
+    );
+    assert_eq!(
+        init_resp["result"]["authenticatedClient"]["client_id"],
+        "coding_shield:cursor"
+    );
+    let tools_call_resp = responses
+        .iter()
+        .find(|v| v["id"] == serde_json::json!(2))
+        .expect("tools/call response");
+    assert_eq!(
+        tools_call_resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+        "resp={tools_call_resp}"
+    );
+    let tools_list_resp = responses
+        .iter()
+        .find(|v| v["id"] == serde_json::json!(3))
+        .expect("tools/list response");
+    assert_eq!(
+        tools_list_resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+        "resp={tools_list_resp}"
+    );
+
+    // 全防窥实时熔断：PRIVACY_MASK_BLOCKED
+    set_masking_mode_for_test(V6MaskingMode::Full);
+    let (_mask_raw_status, mask_raw_stdout, _mask_raw_stderr) =
+        run_raw_stdio(&bound_ep2, &[init_frame.clone()]);
+    let mask_raw_resp: Value = mask_raw_stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == serde_json::json!(1))
+        .expect("masked response");
+    let mask_detail = mask_raw_resp["error"]["data"]["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        mask_detail.contains("PRIVACY_MASK_BLOCKED"),
+        "resp={mask_raw_resp}"
+    );
+    set_masking_mode_for_test(V6MaskingMode::Balanced);
+
     runtime.lock();
     let lock_out = Command::new(rewritten_cmd)
         .args(&full_args)
@@ -350,6 +581,23 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     assert!(lock_stderr.contains("锁定"), "stderr={lock_stderr}");
     assert!(!lock_stderr.contains(secret));
 
+    // 锁屏实时熔断：CRYPTO_LOCKED（coding_shield 专用客户端走同一硬门禁）
+    let (_locked_raw_status, locked_raw_stdout, locked_raw_stderr) =
+        run_raw_stdio(&bound_ep2, &[init_frame]);
+    assert!(!locked_raw_stderr.contains(secret));
+    let locked_raw_resp: Value = locked_raw_stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == serde_json::json!(1))
+        .expect("locked response");
+    assert_eq!(
+        locked_raw_resp["error"]["data"]["code"], "CRYPTO_LOCKED",
+        "resp={locked_raw_resp}"
+    );
+    assert!(!locked_raw_stdout.contains(secret));
+
+    server2.stop();
+    mgr2.stop(2_000);
     server.stop();
     mgr.stop(2_000);
     let _ = fs::remove_dir_all(&root);

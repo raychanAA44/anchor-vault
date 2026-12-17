@@ -220,7 +220,9 @@ pub fn vault_export_emergency_kit_pdf(
         serde_json::json!({ "stage": "done", "percent": 100 }),
     );
     Ok(ExportEmergencyKitPdfResponse {
-        output_path: output_path.to_string_lossy().to_string(),
+        output_path: crate::mail::bridge::strip_windows_verbatim_prefix(
+            &output_path.to_string_lossy(),
+        ),
         size_bytes,
         vault_fingerprint,
         paper_size: request.paper_size.label().to_string(),

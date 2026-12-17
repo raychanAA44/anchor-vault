@@ -114,6 +114,16 @@ impl McpVaultProvider for SharedMcpVaultProvider {
         self.0.resolve_secret_for_blind_exec(entity_id, secret_kind)
     }
 
+    fn resolve_secret_for_blind_exec_for_client(
+        &self,
+        entity_id: &str,
+        secret_kind: &crate::core::entities::SecretKind,
+        client_id: Option<&str>,
+    ) -> Result<Zeroizing<String>, IpcError> {
+        self.0
+            .resolve_secret_for_blind_exec_for_client(entity_id, secret_kind, client_id)
+    }
+
     fn resolve_secret_and_domains_for_http(
         &self,
         entity_id: &str,

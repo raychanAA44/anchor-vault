@@ -78,9 +78,10 @@ fn print_usage() {
         "anchor-mcp-bridge — Anchor Vault local MCP stdio bridge & offline perimeter scanner\n\
          Usage:\n\
            anchor-mcp-bridge [--stdio] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
-           anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
-           anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
-           anchor-mcp-bridge --scan <dir> [--json]\n\
+          anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+          anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
+          anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
+          anchor-mcp-bridge --scan <dir> [--json]\n\
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
            {ENV_HANDSHAKE_TOKEN}   One-time handshake token (overridden by --token-env)\n\

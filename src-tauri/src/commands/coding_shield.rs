@@ -20,22 +20,40 @@ fn require_unlocked_and_unmasked(state: &VaultRuntime, action: &str) -> Result<(
     assert_sensitive_action_allowed(state, action)
 }
 
-fn resolve_guard_bridge_bin() -> PathBuf {
-    let bin_name = if cfg!(windows) {
-        "anchor-mcp-bridge.exe"
-    } else {
-        "anchor-mcp-bridge"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(bin_name);
-            if candidate.exists() {
-                return candidate;
+fn resolve_guard_bridge_bin() -> Result<PathBuf, IpcError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        IpcError::storage(format!(
+            "无法定位当前可执行文件目录，未能校验 anchor-mcp-bridge 侧车组件: {e}"
+        ))
+    })?;
+    let dir = exe.parent().ok_or_else(|| {
+        IpcError::storage("当前可执行文件缺少父目录，未能校验 anchor-mcp-bridge 侧车组件")
+    })?;
+    resolve_guard_bridge_bin_in_dir(dir)
+}
+
+/// P1-4 · 在指定目录内解析并校验 `anchor-mcp-bridge` 侧车（同目录、非重解析点、Windows DACL 白名单）。
+/// 缺失或 DACL 异常一律 fail-closed 返回明确中文错误，绝不静默落盘无效路径。
+pub(crate) fn resolve_guard_bridge_bin_in_dir(dir: &std::path::Path) -> Result<PathBuf, IpcError> {
+    let resolved = crate::mail::bridge::resolve_named_sidecar_in_dir(dir, "anchor-mcp-bridge")
+        .map_err(|err| {
+            let detail = err.detail.clone();
+            IpcError {
+                code: err.code,
+                message: format!(
+                    "未找到可用的 anchor-mcp-bridge 侧车组件，已拒绝写入无效路径（请确认与主程序同目录且未被安全软件隔离）：{}",
+                    err.message
+                ),
+                detail,
             }
-            return candidate;
-        }
-    }
-    PathBuf::from(bin_name)
+        })?;
+    Ok(normalize_guard_bridge_path(&resolved))
+}
+
+fn normalize_guard_bridge_path(resolved: &std::path::Path) -> PathBuf {
+    PathBuf::from(crate::mail::bridge::strip_windows_verbatim_prefix(
+        &resolved.to_string_lossy(),
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -60,7 +78,7 @@ pub fn vault_coding_shield_install(
 ) -> Result<ShieldActionResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_install")?;
     let paths = CodingHostPaths::detect_from_env();
-    let guard_bin = resolve_guard_bridge_bin();
+    let guard_bin = resolve_guard_bridge_bin()?;
     state.with_session(|session| {
         coding_shield::install_coding_shield(
             session.db.conn(),
@@ -144,7 +162,7 @@ pub fn vault_coding_shield_apply_takeover(
     items: Vec<ApplyTakeoverItem>,
 ) -> Result<ApplyTakeoverResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_apply_takeover")?;
-    let bridge_bin = resolve_guard_bridge_bin();
+    let bridge_bin = resolve_guard_bridge_bin()?;
     state.with_session(|session| {
         coding_shield::apply_config_takeover_rewrite(
             session.db.conn(),
@@ -203,17 +221,73 @@ pub fn vault_coding_shield_sync_agents_md(
 ) -> Result<AgentsMdSyncResultDto, IpcError> {
     require_unlocked_and_unmasked(state.inner(), "coding_shield_sync_agents_md")?;
     let paths = CodingHostPaths::detect_from_env();
+    let bridge_bin = resolve_guard_bridge_bin()?;
     let project_path = project_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     state.with_session(|session| {
-        coding_shield::sync_agents_md_guidance(
+        coding_shield::sync_agents_md_guidance_with_bridge(
             session.db.conn(),
             &paths,
             project_path.as_deref(),
             write_to_disk.unwrap_or(true),
+            Some(&bridge_bin),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "av-p14-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_guard_bridge_bin_in_dir_missing_returns_fail_closed_err() {
+        let dir = temp_test_dir("missing");
+        let err = resolve_guard_bridge_bin_in_dir(&dir).expect_err("missing sidecar must fail");
+        assert!(err.message.contains("anchor-mcp-bridge"), "message={}", err.message);
+        assert!(err.message.contains("拒绝"), "message={}", err.message);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_guard_bridge_path_strips_verbatim_and_stays_absolute() {
+        let dir = temp_test_dir("present");
+        let bin_name = if cfg!(windows) {
+            "anchor-mcp-bridge.exe"
+        } else {
+            "anchor-mcp-bridge"
+        };
+        let fake = dir.join(bin_name);
+        fs::write(&fake, b"fake sidecar").expect("write fake sidecar");
+        let canonical = fake.canonicalize().expect("canonicalize fake sidecar");
+        let resolved = normalize_guard_bridge_path(&canonical);
+        assert!(resolved.is_absolute());
+        let resolved_str = resolved.to_string_lossy().to_string();
+        assert!(
+            !resolved_str.starts_with(r"\\?\"),
+            "verbatim prefix leaked: {resolved_str}"
+        );
+        let expected = crate::mail::bridge::strip_windows_verbatim_prefix(
+            &canonical.to_string_lossy(),
+        );
+        assert_eq!(resolved_str, expected);
+        assert!(resolved_str.ends_with(bin_name));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
