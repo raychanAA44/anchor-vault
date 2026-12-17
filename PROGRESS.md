@@ -1,7 +1,8 @@
 # PROGRESS · Anchor Vault (`mm`) 研发进度看板
 
-> **SSOT**：`D:\Obsidian\程序开发\moneymoney\00_master_outline.md`（v4.4）  
+> **现行 SSOT（2026-12-17 对齐）**：`idea/00-AnchorVault现行真源/SPEC.md`（v7.0）、`ARCHITECTURE.md`（v2.0）、`M00–M06` 与《`AnchorVault_AI凭据平台研发总手册_v2.0.md`》；历史 SSOT 锚点 `00_master_outline.md`（v4.4）留存备查。
 > **归档说明**：原 V2.1 协作底座脚本与历史配置已完整归档于分支 `archive/v2.1-collab-hub`（`5624fa1`）。
+> **当前状态快照（2026-12-17 · HEAD `89ad826`）**：Wave R1–R4 与 v1.0 闸口 100% 封板；**Wave R5（v1.5）已合龙出包，待 Judge 干净 Win11 一次性终验后合并 `master`**（`Schema v10`、全量测试 `656 passed / 0 failed / 1 ignored`、`# ALLOW_V4_NET: 11/11`、跟踪 `.exe` 为 `0`）。下一波次 **Wave R6（v2.0）与 Wave R7（v2.5）保持冻结预留，未启动**。最新 v1.5 出包与封板实录见第四节。
 
 ---
 
@@ -90,3 +91,68 @@
   - 所有新改动（含 Gemini UX 回传接线）在独立分支（如 `feat/gemini-ux-wire`）开发，通过 `svelte-check`、`pnpm run build`、`cargo test --lib` 后再合入 `master`。
   - 打包产物（`*.zip` / `*.pdf` / 截图目录 / `*.avbackup` / `*.avsnap`）已由 `.gitignore` 屏蔽，禁止强行 `git add -f`。
 
+---
+
+## 四、v0.8 – v1.5 全栈主线实装进度纠偏与 PC 优先演进路线（截至 2026-12-17 · `89ad826`）
+
+> 本节补齐 2026-12-08 之后已实际封板的全栈主线进度（**不删减前文历史账本**），当前唯一活跃主线分支为 **`feat/v6-1-fullstack-merge @ 89ad826`**（已与 `origin/feat/v6-1-fullstack-merge` 同步；严禁未经真机终验直推 `master`）。
+
+### 4.1 已封板全栈主线（Wave R1–R4-15 + UX-2026 桌面端）
+- [x] **[DONE] 云端 v0.8 R6.1–R6.6 前端合入与 2026 UX 合拢（`bb76fbd` → `74255a8` → `89f5c01` → `139541b` → `cf060df`）**：4 基础资料 + 6 域 23 子类 + 48 平台 2026 政策底座、多态翻转卡与 `FocusCardDeck`、双主题 WCAG AA、共享物理原语内聚迁入 `src/lib/shared-ux/`（`0 @anchor/`、`0 localStorage`）、6 大用户流程闭环及全部剩余面板去噪收口（`cf060df`）。
+- [x] **[DONE] Wave R1–R3 全栈底座与同步内核（`bb76fbd..8d8fc92`）**：SQLCipher 顺序迁移至 `0007_v6_schema.sql`、受控 WebDAV 加密同步、局域网扫码配对、`autofill_index.enc`、`crates/anchor-mobile-ffi` 零 Argon2id 共享内核、`SyncChannelDrawer`、`SshWorkshopDrawer`。
+- [x] **[DONE] Wave R4-1 ~ R4-7 伴生协议、本地推理与外向 MCP（`6fa33e4` → `cb59c18` → `b4d34fb` → `09eceb4` → `51d089e` → `cee5ee2` → `c0e3fc2`）**：`<30KB` `packages/browser-bridge` 与 Native Messaging 宿主、锁态安全 OS SSH Agent、脱敏诊断包、独立 IP 健康探测沙盒与内向 Search MCP、Named Pipe MCP + `anchor-mcp-bridge`、本地 Ollama `/api/chat` 脱敏推理、MCP `2026-07-28` `ToolAnnotations` 与 Profile 权限分级。
+- [x] **[DONE] Wave R4-8 ~ R4-15 统一 AI 引擎、13 正交工具、双层政策引擎与离线 Agent 加固（`d9ec4d1` → `5f9cfac` → `4b2b638` → `02a6d36` → `3757576` → `3185248` → `1dc44ea` → `99c1429`）**：
+  - `Schema v8`（`0008_ai_providers_and_traces.sql`）：统一 BYOK AI Provider（`ollama_native`/`openai_compat`/`anthropic`/`gemini`）+ Airlock 占位盲推理回填 + `AiProviderPanel`；
+  - `Schema v9`（`0009_platform_policies.sql`）：双层平台政策引擎（`official_fact` / `user_override`）+ 防幻觉校验 + `PolicyPanel`；
+  - 域锁 `exec.http` + 4 编码反回显 + `session.register` 四阶段事务机 + 13 正交工具注册表 + 活跃租约管理 + `NoticeBar` 三键授权与原始载荷展开；
+  - `exec.cli` `env_clear()` 环境变量净室 + Windows Job Object 子进程树强杀 + `av://` 统一指针与 `secret_rotated` 零停机哈希审计 + `anchor-mcp-bridge --scan` 离线边防 CLI + L1 死循环熔断器 + Ollama `:cloud` 拦截；
+  - **出网安全红线**：全仓 `# ALLOW_V4_NET:` 严格守恒 **`11/11`**，零引入 `reqwest`/`hyper`/`ureq`/`surf`/`tokio`。
+
+### 4.1.1 v1.0 闸口 100% 封板（`cf060df` → `362b2ad` + `b73d701`）
+- **结论**：v1.0 PC 端收尾闸口已 100% 封板，原 4.2 四项 P0 全部有提交实证，不再挂起。
+- **提交链（按落地顺序）**：
+  - `13caad6` `feat(ux-2026): guard real empty vault on overview and add 4-step collapsible StarterChecklist`（空库新手引导闭环，零 `localStorage`）
+  - `5623d14` `perf(ai-provider): run vault_ai_test_provider network probe off-lock via spawn_blocking`（短持锁 + 非阻塞探测）
+  - `4c897ec` `fix(ux-v1-gate): seal fake biometric reauth, add ISO QR V2-V15 and route sensitive copies via privateCopy`（封住假生物识别再验、ISO QR V2–V15、敏感复制收口 `privateCopy`）
+  - `1343dfa` `fix(v1-gate-be): unify lock/quit daemon teardown and add concurrent Windows SSH Agent named pipe handling`
+  - `39ddb79` `feat(v1-gate-be): implement Windows Hello + CNG TPM KSP biometric unlock and vault_verify_reauth`（真实 Windows Hello / CNG TPM KSP 解包与 `vault_verify_reauth`）
+  - `a4b92c5` `feat(v1-gate-be): bundle Windows sidecars, harden DACL allowlist, and add sidecar health + MCP 4-state diagnostics`
+  - `65e8685` `feat(v1-day1-be): add cold-start default primary profile guarantee and offline vault_import_day1_diagnosis`
+  - `362b2ad` `feat(ux-day1): close day-1 onboarding flow, import diagnosis card, no-mail lane, MCP quick-pair and unmask guidance`
+  - `b73d701` `feat(ux-v1-wire): wire Windows Hello biometric flow, real reauth, sidecar diagnostics and day-1 import report`（随 R5 并行窗口于 12-16 落地，属 v1.0 前端接线）
+- **诚实边界**：代码、单测与构建已封板；Win11 干净宿主机一次性真机终验与合并 `master` 统一并入 v1.5 出包闸口执行，未执行前不宣称真机 PASS。
+
+### 4.1.2 Wave R5（v1.5 · PC 优先首枪）已合龙封板（`adab542` → `89ad826`）
+- **状态**：**已合龙出包，待 Judge 干净 Win11 一次性终验后合并 `master`**。
+- **后端提交链（8 笔）**：
+  - **R5-1 信任底座**：`adab542` `feat(r5-1-be): add schema v10 trust foundation, tamper-evident audit chain, MCP session isolation, and rejected proposal tombstones`；`751ac23` `feat(r5-1-be): add pure-Rust offline vector PDF emergency kit generator with ISO QR and reauth/masking gates`；`899efa5` `feat(r5-1-be): harden local cloud-drive sync against partial fragments and add vault_sync_dir_status`
+  - **R5-2 Quick Access 与零暴露代登**：`a5b140b` `feat(r5-2-be): quick access window, zero-click browser bridge & agentic autofill`；`e141dd2` `fix(r5-2-be-fix): persistent connectNative port, TOTP autofill, HTTPS-only probe & schema v10 test parity`
+  - **R5-3 Secretless Coding Shield**：`16f4aa5` `feat(r5-3-be): implement secretless coding shield, config takeover, and zero-disk DLP scan`；`eee3d28` `fix(r5-3): implement --inject-env, encrypted backups, honest grading & AGENTS.md IPC`
+  - **R5-4 NHI 治理与 MCP 2026-07-28**：`dd9b520` `feat(r5-4-be): NHI governance ledger, dim7 audit, zero-downtime rotation, MCP 2026-07-28 & extension slimming`
+- **前端提交链（4 笔）**：
+  - **R5-1-UX**：`055cc41` `feat(r5-1-ux): wire offline PDF emergency kit, cloud folder sync, audit chain & cross-window theme sync`
+  - **R5-2-UX**：`b163e09` `feat(r5-2-ux): add Quick Access floating window, browser extension setup card and Agentic Autofill approval banner`
+  - **R5-3-UX**：`196b341` `feat(r5-3-ux): add AI coding shield, honest capability tiers, config takeover rollback & zero-disk DLP scan`
+  - **R5-4-UX（全量前端封板）**：`30b5122` `feat(r5-4-ux): add NHI ledger, dim7 security audit, 3-step zero-downtime rotation & MCP 2026-07-28 governance`
+- **出包修复提交（1 笔）**：`89ad826`（当前 HEAD，`feat/v6-1-fullstack-merge`，已推送 `origin/feat/v6-1-fullstack-merge`）`fix(v1.5-bundle): seal Win11 standalone bundle, cloud reparse allowlist, native-host routing & scoped coding-shield identity`
+- **合入门禁实证**：`LATEST_SCHEMA_VERSION = 10`（`src-tauri/src/core/storage/migrations/0010_r5_trust_foundation.sql`：`audit_chain_events`、`rejected_proposal_tombstones`、`machine_identities`）；全量测试 **`656 passed / 0 failed / 1 ignored`**（既有性能基准 ignored）；全仓 `# ALLOW_V4_NET:` **`11/11`**；跟踪 `.exe` **`0`**；`vault_*` 实装 IPC 按 `src-tauri/src/lib.rs:953-1168` 的 `tauri::generate_handler!` 清单逐项实测 **`214`** 条（R5 新增 `35` 条，`214/214` 全部为 `vault_*`，非 `vault_` 前缀命令 `0`）。
+
+### 4.2 v1.0 闸口 P0 收尾清单（已 100% 封板，保留追溯）
+- [x] **`UX2026-ONBOARDING-LOOP-04`**：空库新手引导闭环（`StarterChecklist` + 防空库死循环，零 `localStorage`）→ `13caad6`、`362b2ad`。
+- [x] **`PERF-P2-AI-TEST-ASYNC-01`**：`vault_ai_test_provider` 改为短持锁 + `spawn_blocking` 非阻塞探测 → `5623d14`。
+- [x] **PC 生物识别实装**：消除 `DisabledNoDpapi` 降级桩，实装 Windows Hello（`UserConsentVerifier` + CNG/TPM KSP）与 `vault_verify_reauth` → `39ddb79`、`4c897ec`、`b73d701`；`DisabledNoDpapi` 仅在无硬件能力宿主机诚实降级。
+- [x] **Win11 宿主机一次性真机 GUI 签收**：`L1–L8` + `ADV-01`–`ADV-10` + 托盘驻留 + Named Pipe MCP 实机联调 → 代码与自动化门禁已封板；真机一次性终验并入 v1.5 出包闸口，待 Judge 在干净 Win11 执行后合并 `master`。
+
+### 4.3 演进波次状态（v1.5 已合龙 · Wave R6/R7 保持冻结预留）
+- [x] **[DONE · 已合龙出包，待 Judge 干净 Win11 一次性终验后合并 master] Wave R5（v1.5 · PC 优先首枪）**：`Schema v10`（`audit_chain_events` 哈希链前置审计 + MCP 会话边界 `McpSessionBoundary` 强类型档案/项目作用域 + `rejected_proposal_tombstones` 被拒提案防回流 + `machine_identities` NHI 台账）+ PC 端 **Agentic Autofill** 零暴露浏览器代登（`vault.browser_autofill` + `page_probe` / `poll_autofill`）+ **Secretless Coding Shield**（`anchor-mcp-bridge --coding-guard` / `--inject-env` + 加密冷备份配置接管 + 零落盘 DLP）+ NHI 权限漂移体检第 7 维 / 原地零停机轮换 + MCP `2026-07-28` 安全治理（禁止上游令牌透传）；`ADV-11` / `ADV-12` / `ADV-14` 封板；`Schema v10`、`656 passed / 0 failed / 1 ignored`、`ALLOW_V4_NET 11/11`。
+- [ ] **Wave R6（v2.0 · PC 端完整体 · 冻结预留未启动）**：`Schema v11–v12` + PC 端 **Agentic Spend Guard** 事前消费审批护栏 + 原生 **Passkey/WebAuthn + FIDO CXF v1.0** 无损迁库 + `vault.meta.json` v3（定长 4 槽 **Duress Vault** + **Hybrid PQC `x25519-mlkem768`**）+ **Travel Mode** + **Shamir M-of-N** / 家庭 `ShareGroupKey` 共享子库 / Dead Man's Switch + **SD-JWT VC / ISO mdoc** 选择性披露容器（`ADV-13` / `ADV-15` / `ADV-16`）。
+- [ ] **Wave R7（v2.5 · 移动端合流 · 冻结预留未启动）**：收编独立轨道 `idea/gemini/anchor_vault_mobile/`（`M05 v4.0`），打通 `crates/anchor-mobile-ffi` Android 16 16KB 页对齐与 `<10MB` `AutofillService` / iOS AutoFill 真机验收，同步下放 R5–R6 能力。
+
+### 4.4 v1.5 出包信息（Windows NSIS 正式安装包物理验真）
+
+- **正式安装包**：`D:\.cargo-target\anchor-vault\release\bundle\nsis\Anchor Vault_1.5.0_x64-setup.exe`
+- **大小 / SHA-256**：`11,514,560 B`（`10.98 MiB`）；`E579FFCDB933123F35A0A75EFB9B522B4D3C5D6F18FAAC8F576DE076215B59E9`
+- **构建基线**：`feat/v6-1-fullstack-merge @ 89ad826`（含 `30b5122` 全量前端与 `89ad826` 发行修复）；`sidecar:sync` PASS（`mail-bridge.exe` `2,402,816 B`、`anchor-mcp-bridge.exe` `6,863,872 B`、四符号命中、`browser-bridge` 6 文件 `22,219 B < 30,720 B`）；`tauri build` exit 0，安装包版本 `1.5.0`，makensis 生成于 2026-12-17 09:16:58。
+- **安装包内落位实测（7-Zip 解包）**：`anchor-vault.exe` `33,645,056 B`（FileVersion/ProductVersion `1.5.0`）、`mail-bridge.exe` `2,402,816 B`、`anchor-mcp-bridge.exe` `6,863,872 B`；`browser-bridge/` 6 个运行态文件（`manifest.json` / `popup.html` / `popup.js` / `src/background.js` / `src/content.js` / `src/protocol.js`）合计 `22,219 B`；`verify.mjs` / `.template` / `.gitkeep` 命中 `0`。
+- **NSIS 卸载钩子**：生成的 `D:\.cargo-target\anchor-vault\release\nsis\x64\installer.nsi` 已 `!include` 主仓 `src-tauri\nsis\hooks.nsh` 并在卸载段 `!insertmacro NSIS_HOOK_POSTUNINSTALL`，`makensis` 成功（exit 0）；钩子仅清理 Chrome/Edge HKCU NativeMessagingHosts 与 native-host 本地清单，不触碰金库数据。
+- **诚实边界**：已完成安装包解包与受控安装落盘实测；干净 Win11 宿主机完整 `L1–L8` GUI 真机验收留待 Judge，未执行前不宣称真机 PASS。
