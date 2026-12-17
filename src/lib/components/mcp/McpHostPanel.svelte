@@ -74,15 +74,25 @@
   }
 
   function formatBoundaryLabel(b: McpSessionBoundary | null): string {
-    if (b?.bound_profile_id) {
-      const pName =
-        vaultStore.profiles.find((p) => p.id === b.bound_profile_id)?.name ??
-        b.bound_profile_id;
-      const base = zh ? `仅限 ${pName}` : `Only ${pName}`;
-      return b.bound_project_scope ? `${base} · ${b.bound_project_scope}` : base;
+    if (b?.bound_profile_id || b?.bound_project_scope) {
+      const pName = b.bound_profile_id
+        ? (vaultStore.profiles.find((p) => p.id === b.bound_profile_id)?.name ??
+          b.bound_profile_id)
+        : null;
+      if (pName && b.bound_project_scope) {
+        return zh ? `仅限 ${pName} · ${b.bound_project_scope}` : `Only ${pName} · ${b.bound_project_scope}`;
+      }
+      if (pName) {
+        return zh ? `仅限 ${pName}` : `Only ${pName}`;
+      }
+      return zh ? `仅限项目 · ${b.bound_project_scope}` : `Project only · ${b.bound_project_scope}`;
     }
     return zh ? "当前档案范围 · 邮件已隔离" : "Active profile · mail isolated";
   }
+
+  const scopedClientsCount = $derived(
+    clients.filter((c) => resolveClientBoundary(c) !== null).length,
+  );
 
   function openScopeEditor(c: McpClientWhitelistItemDto): void {
     if (fullMaskBlocked) {
@@ -827,12 +837,32 @@
     <div class="mhp-err f-mono" role="alert">{panelError}</div>
   {/if}
 
+  <!-- MCP 2026-07-28 禁透传治理与最小权限边界卡片 -->
+  <section class="mhp-gov" data-mcp-governance="2026-07-28" aria-label={zh ? "MCP 2026-07-28 安全治理" : "MCP 2026-07-28 Security Governance"}>
+    <div class="mhp-gov-head">
+      <span class="mhp-gov-title">{zh ? "MCP 2026-07-28 禁透传治理" : "MCP 2026-07-28 Governance"}</span>
+      <span class="mhp-gov-pill f-mono">{zh ? "已强制启用" : "Enforced"}</span>
+    </div>
+    <p class="mhp-gov-desc">
+      {zh
+        ? "禁止外部助手透传上游访问令牌或 Bearer 凭据；所有调用均按单客户端会话隔离，仅通过受控盲句柄或安全引用执行。"
+        : "Blocks upstream token passthrough and raw Bearer forwarding. Every client runs in an isolated session using controlled blind handles or safe references."}
+    </p>
+    <div class="mhp-badges f-mono">
+      <span class="mhp-badge ok">{zh ? "禁透传：硬门禁开启" : "Token passthrough: Blocked"}</span>
+      <span class="mhp-badge">{zh ? `已定范围客户端 ${scopedClientsCount}/${clients.length}` : `Scoped clients ${scopedClientsCount}/${clients.length}`}</span>
+      <span class="mhp-badge wall" data-wall="mail_messages" title="mail_messages">
+        {zh ? "邮件数据：零权限隔离" : "Mail data: Zero-permission wall"}
+      </span>
+    </div>
+  </section>
+
   <!-- 正交工具能力域与邮件数据零权限隔离 -->
   <details class="mhp-details">
     <summary class="mhp-summary f-mono">
       {zh
-        ? "外向能力契约（5 大能力域 · 邮件数据零权限隔离）"
-        : "Outward Tool Scope (5 domains · Mail isolated)"}
+        ? "外向能力契约（5 大能力域 · 兼容 2024-11-05）"
+        : "Outward Tool Scope (5 domains · 2024-11-05 compatible)"}
     </summary>
     <div class="mhp-badges f-mono">
       <span class="mhp-badge" title="vault.query · vault.scan · vault.probe · vault.compile">
@@ -849,9 +879,6 @@
       </span>
       <span class="mhp-badge" title="control.provider · control.lease · control.capabilities">
         {zh ? "控制治理" : "Control & Governance"}
-      </span>
-      <span class="mhp-badge wall" data-wall="mail_messages" title="mail_messages">
-        {zh ? "邮件数据：零权限隔离" : "Mail data: Zero-permission wall"}
       </span>
     </div>
   </details>
@@ -1242,6 +1269,44 @@
   .mhp-badge.wall {
     border-color: var(--err);
     color: var(--err);
+  }
+  .mhp-badge.ok {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .mhp-gov {
+    padding: 7px 9px;
+    border: 1px solid var(--l-g);
+    border-radius: 8px;
+    background: var(--bg-1);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .mhp-gov-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mhp-gov-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--t-1);
+  }
+  .mhp-gov-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--ok);
+    color: var(--ok);
+    background: var(--bg-0);
+  }
+  .mhp-gov-desc {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--t-3);
   }
   .mhp-add-row {
     display: grid;

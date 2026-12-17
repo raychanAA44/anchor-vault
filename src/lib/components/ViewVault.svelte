@@ -37,7 +37,9 @@
   import BillingEditorSection from "./vault/BillingEditorSection.svelte";
   import VaultLedgerView from "./vault/VaultLedgerView.svelte";
   import RecoveryKitDrawer from "./vault/RecoveryKitDrawer.svelte";
+  import NhiLedgerWorkspace from "./vault/NhiLedgerWorkspace.svelte";
   import ViewGraph from "./ViewGraph.svelte";
+  import { nhiState, refreshNhiLedger } from "../stores/nhiState.svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
   const zh = $derived(appState.lang === "zh");
@@ -54,6 +56,7 @@
     | { kind: "base"; id: BaseCategory }
     | { kind: "all_services" }
     | { kind: "domain"; id: ServiceDomain }
+    | { kind: "nhi" }
     | { kind: "archive" };
 
   let activeBucket = $state<NavBucket>({ kind: "all_services" });
@@ -145,6 +148,26 @@
     }
     appState.focusVaultId = null;
   });
+
+  $effect(() => {
+    if (nhiState.focusVaultNhiSeq > 0) {
+      setVaultSubView("directory");
+      activeBucket = { kind: "nhi" };
+      activeSubcategory = "all";
+      filterCardId = null;
+      historyOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!appState.locked && nhiState.items.length === 0 && !nhiState.loadingLedger) {
+      void refreshNhiLedger();
+    }
+  });
+
+  const nhiRiskCount = $derived(
+    nhiState.items.filter((x) => x.risk_flags.length > 0).length,
+  );
 
   const scopedLedger = $derived(getScopedLedgerReport(appState.activeProfileId, "CNY"));
 
@@ -560,6 +583,25 @@
         {/if}
 
         <div class="vv-nav-group">
+          <div class="vv-nav-title">{zh ? "机器身份" : "MACHINE IDENTITIES"}</div>
+          <button
+            type="button"
+            class="vv-nav-item"
+            class:active={activeBucket.kind === "nhi"}
+            data-nav-nhi="true"
+            onclick={() => selectBucket({ kind: "nhi" })}
+          >
+            <span class="vv-nhi-label">
+              {zh ? "机器凭据 (NHI)" : "Machine Keys (NHI)"}
+              {#if nhiRiskCount > 0}
+                <span class="vv-nhi-dot" aria-hidden="true"></span>
+              {/if}
+            </span>
+            <span class="vv-cnt f-mono">{nhiState.items.length}</span>
+          </button>
+        </div>
+
+        <div class="vv-nav-group">
           <div class="vv-nav-title">{zh ? "服务域" : "SERVICE DOMAINS"}</div>
           <button
             type="button"
@@ -612,6 +654,9 @@
         </div>
       </aside>
 
+      {#if activeBucket.kind === "nhi"}
+        <NhiLedgerWorkspace />
+      {:else}
       <!-- 中栏：库内即时检索 + 渐进式二级子类胶囊 + 实体行 -->
       <section class="vv-mid" aria-label={zh ? "资产列表" : "Asset list"}>
         {#if activeBucket.kind !== "base"}
@@ -944,6 +989,7 @@
           </div>
         {/if}
       </main>
+      {/if}
     </div>
   {/if}
 
@@ -1040,6 +1086,19 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .vv-nhi-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .vv-nhi-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
   }
   .vv-nav-title {
     font-size: 11px;

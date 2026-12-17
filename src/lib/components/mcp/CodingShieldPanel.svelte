@@ -40,6 +40,7 @@
     registerStagedFindings,
     type CodingShieldSection,
   } from "../../stores/codingShieldState.svelte";
+  import { openNhiRotationByOwnerEntity } from "../../stores/nhiState.svelte";
 
   interface Props {
     onStageCreated?: () => void;
@@ -1447,10 +1448,11 @@
                             <button
                               type="button"
                               class="btn btn-xs btn-gold"
-                              onclick={() => jumpToVaultEntity(hit.matched_entity_id!)}
+                              disabled={appState.locked || fullMaskBlocked}
+                              onclick={() => { void openNhiRotationByOwnerEntity(hit.matched_entity_id!, "dlp"); }}
                             >
                               {zh
-                                ? `轮换：${hit.matched_entity_title ?? hit.matched_entity_name ?? "金库凭据"}`
+                                ? `三步轮换：${hit.matched_entity_title ?? hit.matched_entity_name ?? "金库凭据"}`
                                 : `Rotate: ${hit.matched_entity_title ?? hit.matched_entity_name ?? "Credential"}`}
                             </button>
                           {:else}

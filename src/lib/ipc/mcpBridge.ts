@@ -27,6 +27,8 @@ export interface McpClientWhitelistItemDto {
   token_fingerprint: string;
   added_at_ms: number;
   profile?: McpClientProfile;
+  bound_profile_id?: string | null;
+  bound_project_scope?: string | null;
 }
 
 export interface McpPendingAuthDto {

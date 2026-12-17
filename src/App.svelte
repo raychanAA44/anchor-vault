@@ -31,6 +31,8 @@
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
   import SyncChannelDrawer from "./lib/components/settings/SyncChannelDrawer.svelte";
   import SshWorkshopDrawer from "./lib/components/vault/SshWorkshopDrawer.svelte";
+  import NhiRotationDrawer from "./lib/components/vault/NhiRotationDrawer.svelte";
+  import { clearNhiTransientState } from "./lib/stores/nhiState.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
   import {
@@ -251,6 +253,7 @@
     appState.consoleDraft = "";
     clearClipboardLease();
     clearMcpTransientState();
+    clearNhiTransientState();
     setAuditIntegrityAlert(null);
     setEmergencyKitStatus(null);
     sharedOverlayCoordinator.clearAllOverlays();
@@ -1086,6 +1089,7 @@
   <SecurityAuditDrawer />
   <SyncChannelDrawer />
   <SshWorkshopDrawer />
+  <NhiRotationDrawer />
   <ColdStart />
   <LockScreen />
 

@@ -56,35 +56,39 @@
     };
   });
 
-  function polar(idx: number, ratio: number): { x: number; y: number } {
-    const angle = (idx * 60 - 90) * (Math.PI / 180);
+  const axisCount = $derived(Math.max(3, axes.length));
+
+  function polar(idx: number, ratio: number, count: number): { x: number; y: number } {
+    const angle = (idx * (360 / count) - 90) * (Math.PI / 180);
     return {
       x: CX + Math.cos(angle) * OUTER_R * ratio,
       y: CY + Math.sin(angle) * OUTER_R * ratio,
     };
   }
 
-  function hexPoints(ratio: number): string {
-    return Array.from({ length: 6 }, (_, i) => {
-      const p = polar(i, ratio);
+  function polyPoints(ratio: number, count: number): string {
+    return Array.from({ length: count }, (_, i) => {
+      const p = polar(i, ratio, count);
       return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
     }).join(" ");
   }
 
   const normalizedAxes = $derived.by(() => {
-    const list = axes.slice(0, 6);
+    const list = axes;
+    const count = Math.max(3, list.length);
     return list.map((ax, i) => {
       const clamped = Math.max(0.28, Math.min(1, ax.integrity));
-      const pt = polar(i, clamped);
-      const outer = polar(i, 1);
-      const lbl = polar(i, 1.28);
+      const pt = polar(i, clamped, count);
+      const outer = polar(i, 1, count);
+      const lbl = polar(i, 1.28, count);
+      const sinVal = Math.sin((i * (360 / count) - 90) * (Math.PI / 180));
       const anchor =
         Math.abs(lbl.x - CX) < 12
           ? "middle"
           : lbl.x > CX
             ? "start"
             : "end";
-      const dy = i === 0 ? -4 : i === 3 ? 11 : 4;
+      const dy = sinVal < -0.75 ? -4 : sinVal > 0.75 ? 10 : 4;
       return {
         ...ax,
         index: i,
@@ -141,7 +145,7 @@
     height="256"
     shape-rendering="geometricPrecision"
     role="img"
-    aria-label={zh ? `本地安全 6 轴秩序雷达，评分 ${score}` : `Local 6-axis security radar, score ${score}`}
+    aria-label={zh ? `本地安全 ${axisCount} 轴秩序雷达，评分 ${score}` : `Local ${axisCount}-axis security radar, score ${score}`}
   >
     <!-- 瑞士天文台精密刻度外环 -->
     <circle
@@ -163,10 +167,10 @@
       />
     {/each}
 
-    <!-- 同心六边形校准网格 -->
+    <!-- 同心多边形校准网格 -->
     {#each RINGS as r, ri (ri)}
       <polygon
-        points={hexPoints(r)}
+        points={polyPoints(r, axisCount)}
         fill="none"
         stroke={gridStroke}
         stroke-width={ri === 2 ? "1" : "0.75"}

@@ -6,7 +6,12 @@
 -->
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { appState, closeSecurityAudit, openQuickAdd, showToast } from "../stores/appState.svelte";
+  import {
+    appState,
+    closeSecurityAudit,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../stores/appState.svelte";
   import {
     dispatchBehavior,
     EquilibriumSweep,
@@ -23,6 +28,13 @@
     resolveFindingDisposition,
     summarizeVaultDispositions,
   } from "../stores/auditDispositionStore.svelte";
+  import {
+    nhiState,
+    openNhiRotationModal,
+    openVaultNhiDetail,
+    refreshNhiAudit,
+  } from "../stores/nhiState.svelte";
+  import type { NhiAuditFindingDto } from "../ipc/r5NhiBridge";
   import { securityAuditLevelLabel } from "../i18n";
   import VaultIcon from "./VaultIcon.svelte";
   import SecurityChronometerRadar, {
@@ -31,6 +43,7 @@
   import type { SecurityAuditItem } from "../types";
 
   const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   let drawerEl = $state<HTMLElement | null>(null);
   let sweepActive = $state(false);
   let sweepKey = $state(0);
@@ -38,6 +51,9 @@
 
   $effect(() => {
     if (appState.securityAuditOpen) {
+      if (!appState.locked) {
+        void refreshNhiAudit();
+      }
       const tok = sharedOverlayCoordinator.pushOverlay({
         id: "security-audit-drawer",
         containerEl: drawerEl,
@@ -52,11 +68,41 @@
 
   const report = $derived(computeVaultSecurityAudit(appState.activeProfileId, appState.lang));
 
+  const nhiFindings = $derived(nhiState.auditReport?.findings ?? []);
+
+  const nhiFindingByItemId = $derived.by(() => {
+    const map = new Map<string, NhiAuditFindingDto>();
+    for (const f of nhiFindings) {
+      map.set(`nhi:${f.identity_id}:${f.risk_kind}`, f);
+    }
+    return map;
+  });
+
+  const nhiAuditItems = $derived.by<SecurityAuditItem[]>(() => {
+    return nhiFindings.map((f) => ({
+      id: `nhi:${f.identity_id}:${f.risk_kind}`,
+      rule_id: "dim_7_nhi_governance",
+      severity: f.severity === "Err" ? "high" : "medium",
+      title: f.title,
+      detail: f.detail,
+      entity_id: f.owner_entity_id ?? f.identity_id,
+      entity_name: `${f.display_name} · ${f.issuer}`,
+      action_label: zh ? "查看台账" : "Inspect NHI",
+    }));
+  });
+
+  const combinedItems = $derived<SecurityAuditItem[]>([
+    ...report.items,
+    ...nhiAuditItems,
+  ]);
+
+  const evaluatedRulesCount = $derived(report.evaluated_rules.length + 1);
+
   // Reactive evaluation tied to auditDispositionState
   const enrichedItems = $derived.by(() => {
     void auditDispositionState.dispositions;
     const nowMs = getAuditNowMs();
-    return report.items.map((item) => ({
+    return combinedItems.map((item) => ({
       item,
       effective: resolveFindingDisposition(item, nowMs),
     }));
@@ -64,7 +110,7 @@
 
   const summary = $derived.by(() => {
     void auditDispositionState.dispositions;
-    return summarizeVaultDispositions(report.items, getAuditNowMs());
+    return summarizeVaultDispositions(combinedItems, getAuditNowMs());
   });
 
   const effectiveScore = $derived.by(() => {
@@ -92,6 +138,7 @@
     { ruleId: "cross-profile-conflict", labelZh: "档案隔离", labelEn: "Isolation" },
     { ruleId: "recovery-backup", labelZh: "找回备援", labelEn: "Recovery" },
     { ruleId: "mfa-posture", labelZh: "多因护盾", labelEn: "MFA" },
+    { ruleId: "dim_7_nhi_governance", labelZh: "机器凭据", labelEn: "NHI" },
   ] as const;
 
   const radarAxes = $derived.by<RadarAxisPoint[]>(() => {
@@ -133,11 +180,25 @@
   });
 
   function handleAction(item: SecurityAuditItem) {
+    const nhiHit = nhiFindingByItemId.get(item.id);
+    if (nhiHit) {
+      void openVaultNhiDetail(nhiHit.identity_id, nhiHit.owner_entity_id);
+      return;
+    }
     if (item.entity_id) {
       appState.focusVaultId = item.entity_id;
     }
     closeSecurityAudit();
     appState.page = "vault";
+  }
+
+  function handleNhiRotate(finding: NhiAuditFindingDto) {
+    if (appState.locked) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("三步零停机轮换", "Zero-downtime rotation");
+      return;
+    }
+    openNhiRotationModal(finding.identity_id, "audit");
   }
 
   function handleDispose(item: SecurityAuditItem, state: "accepted" | "deferred") {
@@ -227,11 +288,39 @@
         <span>{zh ? "待处理" : "Pending"} <b><StaticNumericTransition value={summary.needsActionCount} /></b></span>
         <span>{zh ? "已接受" : "Accepted"} <b><StaticNumericTransition value={summary.acceptedCount} /></b></span>
         <span>{zh ? "已延期" : "Deferred"} <b><StaticNumericTransition value={summary.deferredCount} /></b></span>
-        <span>{zh ? "本地规则" : "Rules"} <b><StaticNumericTransition value={report.evaluated_rules.length} /></b></span>
+        <span>{zh ? "本地规则" : "Rules"} <b><StaticNumericTransition value={evaluatedRulesCount} /></b></span>
       </div>
 
       <div class="sa-body">
-        {#if report.items.length === 0}
+        <div class="sa-nhi-bar" data-audit-dim7="true">
+          <div class="sa-nhi-meta">
+            <span class="sa-nhi-title">
+              {zh ? "第 7 维 · 机器凭据与授权漂移" : "Dim 7 · Machine Identity & Drift"}
+            </span>
+            <span class="sa-nhi-sub f-mono">
+              {#if nhiState.loadingAudit}
+                {zh ? "巡检中..." : "Scanning..."}
+              {:else if nhiState.auditError}
+                {nhiState.auditError}
+              {:else if nhiState.auditReport}
+                {zh
+                  ? `已核验 ${nhiState.auditReport.checked_count} 项 · 高危 ${nhiState.auditReport.err_count} / 提醒 ${nhiState.auditReport.warn_count}`
+                  : `Checked ${nhiState.auditReport.checked_count} · ${nhiState.auditReport.err_count} err / ${nhiState.auditReport.warn_count} warn`}
+              {:else}
+                {zh ? "未检出异常" : "Clean"}
+              {/if}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="sa-mini-btn"
+            onclick={() => { void openVaultNhiDetail(); }}
+          >
+            {zh ? "打开 NHI 台账" : "Open NHI Ledger"}
+          </button>
+        </div>
+
+        {#if combinedItems.length === 0}
           <div class="sa-empty" data-audit-zero-state="true">
             <VaultIcon name="check" size={18} />
             <span>{zh ? summary.statusLabelZh : summary.statusLabelEn}</span>
@@ -247,6 +336,7 @@
             {@const item = row.item}
             {@const eff = row.effective}
             {@const isOverridden = eff.state === "accepted" || eff.state === "deferred"}
+            {@const nhiHit = nhiFindingByItemId.get(item.id)}
             <article
               class="sa-item"
               class:sev-high={item.severity === "high" && !isOverridden}
@@ -268,7 +358,7 @@
               </div>
               <p class="sa-item-detail">{item.detail}</p>
               <div class="sa-item-foot">
-                <span class="sa-item-ent f-mono">{item.entity_name ?? "—"}</span>
+                <span class="sa-item-ent f-mono">{fullMaskBlocked && nhiHit ? "••••••" : (item.entity_name ?? "—")}</span>
                 <div class="sa-item-acts">
                   {#if isOverridden}
                     <button
@@ -295,6 +385,16 @@
                       onclick={() => handleDispose(item, "deferred")}
                     >
                       {zh ? "延期 30 天" : "Defer 30d"}
+                    </button>
+                  {/if}
+                  {#if nhiHit?.can_zero_downtime_rotate}
+                    <button
+                      type="button"
+                      class="sa-rot-btn"
+                      data-audit-rotate={nhiHit.identity_id}
+                      onclick={() => handleNhiRotate(nhiHit)}
+                    >
+                      {zh ? "三步轮换" : "Rotate"}
                     </button>
                   {/if}
                   <button type="button" class="sa-act-btn" onclick={() => handleAction(item)}>
@@ -414,6 +514,46 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .sa-nhi-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    border: 1px solid var(--l-1);
+    border-radius: 9px;
+    background: var(--bg-1);
+  }
+  .sa-nhi-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .sa-nhi-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--t-1);
+  }
+  .sa-nhi-sub {
+    font-size: 10.5px;
+    color: var(--t-3);
+  }
+  .sa-rot-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--l-g);
+    background: var(--act);
+    color: var(--gold);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .sa-rot-btn:hover {
+    border-color: var(--gold);
   }
   .sa-empty {
     display: flex;
