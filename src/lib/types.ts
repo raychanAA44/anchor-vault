@@ -1175,7 +1175,8 @@ export type StagingSource =
   "mcp" |
   "ide" |
   "import" |
-  "sync_conflict";
+  "sync_conflict" |
+  "coding_shield";
 
 export type StagingAction =
   "create" |

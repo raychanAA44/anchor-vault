@@ -58,10 +58,14 @@
   } from "../types";
   import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
   import VernierTabs from "./shared/VernierTabs.svelte";
-  import McpHostPanel from "./mcp/McpHostPanel.svelte";
-  import NetSandboxPanel from "./mcp/NetSandboxPanel.svelte";
-  import AiProviderPanel from "./mcp/AiProviderPanel.svelte";
-  import PolicyPanel from "./mcp/PolicyPanel.svelte";
+  import McpLeftHub from "./mcp/McpLeftHub.svelte";
+  import {
+    clearCodingShieldTransientState,
+    getCodingTakeoverHandoffInfo,
+    isCodingShieldProposal,
+    recordApprovedCodingTakeover,
+    requestCodingShieldSection,
+  } from "../stores/codingShieldState.svelte";
   import { isLoopbackAiProvider, listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
@@ -725,6 +729,7 @@
   function proposalSourceLabel(src: string): string {
     const zh = appState.lang === "zh";
     if (src === "sync_conflict") return zh ? "多端同步冲突" : "Sync conflict";
+    if (src === "coding_shield") return zh ? "编码护盾托管" : "Coding shield takeover";
     if (src === "mcp") return zh ? "外部助手提案" : "Assistant proposal";
     if (src === "import") return zh ? "批量导入提案" : "Import proposal";
     if (src === "mail_discovery") return zh ? "邮件漏录发现" : "Mail discovery";
@@ -941,10 +946,15 @@
       });
       await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
       if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      recordApprovedCodingTakeover(p ?? res.proposal, res.applied_entity_ids);
       appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
       finishConsoleRun(streamRunId, "completed", `approved ${id}`);
       clearSelection(id);
-      showToast(t("mcp_approved"));
+      showToast(
+        isCodingShieldProposal(p ?? res.proposal)
+          ? (zh ? "已批准入库 · 可在上方前往应用无明文改写或回滚" : "Approved in vault · click above to apply rewrite or rollback")
+          : t("mcp_approved"),
+      );
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
       const msg = errText(raw);
@@ -984,6 +994,7 @@
       });
       await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
       if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      recordApprovedCodingTakeover(p ?? res.proposal, res.applied_entity_ids, entitySel);
       appendConsoleChunk(streamRunId, { kind: "stdout", text: `partial ok remaining=${res.remaining_items}` });
       finishConsoleRun(streamRunId, "completed", `partial ${id}`);
       // 依据后端残余 payload 重置勾选：已应用条目绝不保留。
@@ -1053,6 +1064,7 @@
         });
         await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
         if (isScannerApprovedTarget(p.source, res.receipt)) markScannerApproved(p.id);
+        recordApprovedCodingTakeover(p, res.applied_entity_ids);
         appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
         finishConsoleRun(streamRunId, "completed", `approved ${p.id}`);
         ok += 1;
@@ -1179,10 +1191,12 @@
   }
 
   let activeAiProvider = $state<AiProviderDto | null>(null);
-  let mcpLeftView = $state<"host" | "sandbox" | "ai" | "policy">("host");
 
   $effect(() => {
-    if (appState.locked) activeAiProvider = null;
+    if (appState.locked) {
+      activeAiProvider = null;
+      clearCodingShieldTransientState();
+    }
   });
 
   onMount(() => {
@@ -1523,29 +1537,10 @@
     {:else}
       <div class="mcp-pane">
         <aside class="mcp-left">
-          <div class="mcp-seg" role="tablist" aria-label={zh ? "外部协议左栏视图" : "External protocol view"}>
-            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "host"} aria-selected={mcpLeftView === "host"} onclick={() => { mcpLeftView = "host"; }}>
-              {zh ? "MCP 宿主" : "MCP Host"}
-            </button>
-            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "sandbox"} aria-selected={mcpLeftView === "sandbox"} onclick={() => { mcpLeftView = "sandbox"; }}>
-              {zh ? "联网沙盒" : "Net Sandbox"}
-            </button>
-            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "ai"} aria-selected={mcpLeftView === "ai"} onclick={() => { mcpLeftView = "ai"; }}>
-              {zh ? "AI 模型" : "AI Models"}
-            </button>
-            <button type="button" role="tab" class="mcp-seg-btn" class:on={mcpLeftView === "policy"} aria-selected={mcpLeftView === "policy"} onclick={() => { mcpLeftView = "policy"; }}>
-              {zh ? "平台政策" : "Policies"}
-            </button>
-          </div>
-          {#if mcpLeftView === "host"}
-            <McpHostPanel />
-          {:else if mcpLeftView === "sandbox"}
-            <NetSandboxPanel />
-          {:else if mcpLeftView === "policy"}
-            <PolicyPanel />
-          {:else}
-            <AiProviderPanel onDefaultChange={(p) => { activeAiProvider = p; }} />
-          {/if}
+          <McpLeftHub
+            onDefaultAiChange={(p) => { activeAiProvider = p; }}
+            onStageCreated={() => { void reloadStaging(); }}
+          />
         </aside>
 
         <section class="mcp-right">
@@ -1564,6 +1559,17 @@
           </div>
           {#if stagingError}
             <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
+          {/if}
+          {#if getCodingTakeoverHandoffInfo(zh)}
+            {@const csHandoff = getCodingTakeoverHandoffInfo(zh)!}
+            <div class="scanner-direct" data-coding-takeover-handoff="true">
+              <span class="scanner-direct-tip f-mono">{csHandoff.text}</span>
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                onclick={() => requestCodingShieldSection("takeover")}
+              >{csHandoff.ctaLabel}</button>
+            </div>
           {/if}
           {#if scannerApprovedIds.length > 0}
             <div class="scanner-direct">
@@ -1587,6 +1593,13 @@
                   <span class="tag tag-w">{zh ? "待审批" : "Pending"}</span>
                 </div>
                 <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${zh ? "项变更" : "items"}`}</div>
+                {#if isCodingShieldProposal(p)}
+                  <p class="prop-desc">
+                    {zh
+                      ? "批准入库后，可在左侧将配置改写为 anchor-mcp-bridge --inject-env 零明文内存注入，原文件将加密备份。"
+                      : "After approval, rewrite config on the left to anchor-mcp-bridge --inject-env memory injection with encrypted backup."}
+                  </p>
+                {/if}
                 {#if p.diff_summary.warnings?.length}
                   <p class="prop-desc">{p.diff_summary.warnings.join(" / ")}</p>
                 {/if}
@@ -2042,16 +2055,6 @@
     min-height: 0; overflow-y: auto; border-right: 1px solid var(--l-1);
     background: var(--bg-in); padding: 8px 12px; display: flex; flex-direction: column; gap: 8px;
   }
-  .mcp-seg {
-    display: inline-flex; gap: 4px; padding: 3px; border-radius: 7px;
-    background: var(--bg-1); border: 1px solid var(--l-1); align-self: flex-start;
-  }
-  .mcp-seg-btn {
-    border: 0; background: transparent; color: var(--t-3); font-size: 11px; font-weight: 500;
-    padding: 3px 9px; border-radius: 5px; cursor: pointer;
-  }
-  .mcp-seg-btn:hover { color: var(--t-1); background: var(--hov); }
-  .mcp-seg-btn.on { background: var(--bg-3); color: var(--gold); font-weight: 600; }
   .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 36px; display: flex; flex-direction: column; }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
