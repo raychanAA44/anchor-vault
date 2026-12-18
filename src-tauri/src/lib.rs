@@ -10,6 +10,10 @@ mod commands;
 mod commands_ch02;
 mod core;
 pub use core::coding_shield::evaluate_coding_guard_event;
+pub use core::mcp_server::blind_exec::{
+    apply_cleanroom_env, configure_isolated_process_group, scrub_secret_four_encodings,
+    validate_allowed_program, JobHandle, FORBIDDEN_SHELL_BASENAMES,
+};
 
 #[doc(hidden)]
 #[cfg(any(debug_assertions, test))]
@@ -35,6 +39,83 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
         CreateStagingProposalRequest, McpClientProfile, McpPendingAuthDto, ResolveStagingAction,
         ResolveStagingRequest,
     };
+
+    fn adv19_encoding_variants(secret: &str) -> Vec<String> {
+        fn b64_encode(bytes: &[u8], url_safe: bool, pad: bool) -> String {
+            const STD_TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const URL_TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let table = if url_safe { URL_TABLE } else { STD_TABLE };
+            let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(table[((triple >> 18) & 0x3F) as usize] as char);
+                out.push(table[((triple >> 12) & 0x3F) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(table[((triple >> 6) & 0x3F) as usize] as char);
+                } else if pad {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(table[(triple & 0x3F) as usize] as char);
+                } else if pad {
+                    out.push('=');
+                }
+            }
+            out
+        }
+        fn pct_encode(bytes: &[u8], upper: bool, encode_all_non_alnum: bool) -> String {
+            let mut out = String::with_capacity(bytes.len() * 3);
+            for &b in bytes {
+                let keep = if encode_all_non_alnum {
+                    b.is_ascii_alphanumeric()
+                } else {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+                };
+                if keep {
+                    out.push(b as char);
+                } else {
+                    use std::fmt::Write as _;
+                    if upper {
+                        let _ = write!(&mut out, "%{b:02X}");
+                    } else {
+                        let _ = write!(&mut out, "%{b:02x}");
+                    }
+                }
+            }
+            out
+        }
+        fn hex_encode(bytes: &[u8], upper: bool) -> String {
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                use std::fmt::Write as _;
+                if upper {
+                    let _ = write!(&mut out, "{b:02X}");
+                } else {
+                    let _ = write!(&mut out, "{b:02x}");
+                }
+            }
+            out
+        }
+        let bytes = secret.as_bytes();
+        vec![
+            secret.to_string(),
+            b64_encode(bytes, false, true),
+            b64_encode(bytes, false, false),
+            b64_encode(bytes, true, true),
+            b64_encode(bytes, true, false),
+            hex_encode(bytes, false),
+            hex_encode(bytes, true),
+            pct_encode(bytes, false, false),
+            pct_encode(bytes, true, false),
+            pct_encode(bytes, false, true),
+            pct_encode(bytes, true, true),
+        ]
+    }
 
     struct StaticRuntimeProvider(&'static VaultRuntime);
     impl McpVaultProvider for StaticRuntimeProvider {
@@ -199,24 +280,17 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     };
     let secret = "sk-proj-RealSubprocessInject9988776655";
     let mcp_path = cursor_dir.join("mcp.json");
-
-    #[cfg(windows)]
-    let (child_prog, child_args) = (
-        "powershell",
-        vec![
-            "-NoProfile".to_string(),
-            "-Command".to_string(),
-            "if ($env:OPENAI_API_KEY -eq ('sk-proj-' + 'RealSubprocessInject9988776655')) { exit 0 } else { exit 42 }".to_string(),
-        ],
-    );
-    #[cfg(not(windows))]
-    let (child_prog, child_args) = (
-        "sh",
-        vec![
-            "-c".to_string(),
-            "[ \"$OPENAI_API_KEY\" = \"sk-proj-\"\"RealSubprocessInject9988776655\" ]".to_string(),
-        ],
-    );
+    // 以当前集成测试可执行文件自调非 Shell 子进程（coding_shield_e2e-*.exe），
+    // 既跨平台零外部依赖，也避免任何生产代码后门。
+    let child_prog = std::env::current_exe()
+        .expect("resolve current integration test executable")
+        .to_string_lossy()
+        .to_string();
+    let child_args = vec![
+        "--exact".to_string(),
+        "e2e_inject_env_child_probe".to_string(),
+        "--nocapture".to_string(),
+    ];
 
     let orig_mcp = serde_json::json!({
         "mcpServers": {
@@ -432,6 +506,89 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     );
     assert!(!String::from_utf8_lossy(&shield_inject_ok.stderr).contains(secret));
 
+    // ===== ADV-19 · --inject-env 子进程沙盒化红队验证 =====
+    // 1+2. 子进程证实 ANCHOR_MCP_HANDSHAKE_TOKEN / ANCHOR_MCP_CLIENT_ID 均已剥离，
+    //      并将注入密料的原文、Base64（标准+URL）、Hex、URL Percent-Encoding 同时回显到
+    //      stdout 与 stderr；父桥流式清洗后必须全部变为 [REDACTED] 且无任何变体片段残留。
+    let adv19_entity_id = apply_items[0].entity_id.as_str();
+    let adv19_inject_spec = format!("OPENAI_API_KEY=av://{adv19_entity_id}/password");
+    let adv19_echo = Command::new(rewritten_cmd)
+        .arg("--endpoint")
+        .arg(&bound_ep2)
+        .arg("--inject-env")
+        .arg(&adv19_inject_spec)
+        .arg("--")
+        .arg(&child_prog)
+        .arg("--exact")
+        .arg("adv19_child_echo_probe")
+        .arg("--nocapture")
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run adv19 inject-env echo child");
+    let adv19_raw_stdout = String::from_utf8_lossy(&adv19_echo.stdout).to_string();
+    let adv19_raw_stderr = String::from_utf8_lossy(&adv19_echo.stderr).to_string();
+    assert!(
+        adv19_echo.status.success(),
+        "adv19 child probe failed (status={:?}, stdout={adv19_raw_stdout}, stderr={adv19_raw_stderr})",
+        adv19_echo.status.code()
+    );
+    assert!(
+        adv19_raw_stdout.contains("[REDACTED]"),
+        "adv19 stdout not scrubbed: {adv19_raw_stdout}"
+    );
+    assert!(
+        adv19_raw_stderr.contains("[REDACTED]"),
+        "adv19 stderr not scrubbed: {adv19_raw_stderr}"
+    );
+    for variant in adv19_encoding_variants(secret) {
+        assert!(
+            !adv19_raw_stdout.contains(&variant),
+            "adv19 stdout leaked secret encoding variant: {variant}"
+        );
+        assert!(
+            !adv19_raw_stderr.contains(&variant),
+            "adv19 stderr leaked secret encoding variant: {variant}"
+        );
+    }
+    assert!(
+        !adv19_raw_stdout.contains(shield_token.as_str())
+            && !adv19_raw_stderr.contains(shield_token.as_str()),
+        "adv19 leaked bridge handshake token to child output"
+    );
+
+    // 3. 任何 Shell 解释器目标（cmd /c、powershell、bash）必须 100% 被阻断并返回拒绝提示。
+    for blocked_target in [
+        vec!["cmd", "/c", "echo", "adv19-shell-bypass"],
+        vec!["powershell", "-NoProfile", "-Command", "Write-Output adv19-shell-bypass"],
+        vec!["bash", "-c", "echo adv19-shell-bypass"],
+    ] {
+        let blocked_out = Command::new(rewritten_cmd)
+            .arg("--endpoint")
+            .arg(&bound_ep2)
+            .arg("--inject-env")
+            .arg(&adv19_inject_spec)
+            .arg("--")
+            .args(&blocked_target)
+            .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+            .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+            .output()
+            .expect("run adv19 shell block probe");
+        let blocked_stdout = String::from_utf8_lossy(&blocked_out.stdout).to_string();
+        let blocked_stderr = String::from_utf8_lossy(&blocked_out.stderr).to_string();
+        assert!(
+            !blocked_out.status.success(),
+            "adv19 shell target {blocked_target:?} must be blocked"
+        );
+        assert!(
+            blocked_stderr.contains("拒绝启动")
+                && (blocked_stderr.contains("Shell")
+                    || blocked_stderr.contains("SHELL_FORBIDDEN")),
+            "adv19 shell target {blocked_target:?} missing refusal: {blocked_stderr}"
+        );
+        assert!(!blocked_stdout.contains(secret) && !blocked_stderr.contains(secret));
+    }
+
     // NHI 治理视图可见性：resolve_env 成功以实际 client_id（coding_shield:<tool_id>）写入无密调用观测
     let now_real = crate::core::storage::envelope::now_millis();
     let ledger = runtime
@@ -467,7 +624,7 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
         .arg("--inject-env")
         .arg("OTHER_UNUSED=av://ent_unauthorized_other/password")
         .arg("--")
-        .arg(child_prog)
+        .arg(&child_prog)
         .args(&child_args)
         .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
         .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())

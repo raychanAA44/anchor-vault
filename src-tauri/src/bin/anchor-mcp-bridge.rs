@@ -18,9 +18,10 @@
 //! - 若宿主未启动或处于锁屏状态，立即向 `stderr` 输出清晰提示并以非零状态码退出，绝不静默挂死。
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -513,25 +514,297 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
     Ok(out)
 }
 
+const MAX_FORWARD_PENDING_BYTES: usize = 64 * 1024;
+
+fn validate_inject_target_program(exec_command: &[String]) -> Result<String, String> {
+    let program = exec_command
+        .first()
+        .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
+    anchor_vault_lib::validate_allowed_program(program)
+        .map_err(|err| format!("拒绝启动目标子进程 `{}`: {err}", program.trim()))
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn append_utf8_valid(pending: &mut String, carry: &mut Vec<u8>, chunk: &[u8]) {
+    carry.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(valid) => {
+                pending.push_str(valid);
+                carry.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                let error_len = err.error_len();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&carry[..valid_up_to]) {
+                        pending.push_str(valid);
+                    }
+                    carry.drain(..valid_up_to);
+                }
+                match error_len {
+                    Some(bad) => {
+                        pending.push('\u{FFFD}');
+                        let drain_len = bad.min(carry.len());
+                        if drain_len == 0 {
+                            break;
+                        }
+                        carry.drain(..drain_len);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+fn scrub_and_forward<W: Write>(writer: &mut W, chunk: &str, secrets: &[&str]) -> bool {
+    if chunk.is_empty() {
+        return writer.flush().is_ok();
+    }
+    let (scrubbed, _) = anchor_vault_lib::scrub_secret_four_encodings(chunk, secrets);
+    if !scrubbed.is_empty() && writer.write_all(scrubbed.as_bytes()).is_err() {
+        return false;
+    }
+    writer.flush().is_ok()
+}
+
+fn is_safe_secret_cut(pending: &str, cut: usize, max_needle_len: usize, secrets: &[&str]) -> bool {
+    if cut == 0 {
+        return false;
+    }
+    if cut >= pending.len() {
+        return cut == pending.len();
+    }
+    let look_end = (cut + max_needle_len.max(1)).min(pending.len());
+    let (head, head_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[..cut], secrets);
+    let (tail, tail_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[cut..look_end], secrets);
+    let (window, window_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[..look_end], secrets);
+    window_count == head_count.saturating_add(tail_count) && window == format!("{head}{tail}")
+}
+
+fn find_safe_flush_cut(pending: &str, max_needle_len: usize, secrets: &[&str]) -> usize {
+    if pending.is_empty() {
+        return 0;
+    }
+    if max_needle_len == 0 {
+        return floor_char_boundary(pending, pending.len());
+    }
+    if pending.len() <= max_needle_len {
+        return 0;
+    }
+    let mut cut = floor_char_boundary(pending, pending.len() - max_needle_len);
+    while cut > 0 {
+        if is_safe_secret_cut(pending, cut, max_needle_len, secrets) {
+            return cut;
+        }
+        cut = floor_char_boundary(pending, cut.saturating_sub(1));
+    }
+    0
+}
+
+fn flush_ready_segments<W: Write>(
+    pending: &mut String,
+    writer: &mut W,
+    secrets: &[&str],
+    max_needle_len: usize,
+    secrets_span_lines: bool,
+) -> bool {
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let newline_cut = pending.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        let cut = if !secrets_span_lines {
+            if newline_cut > 0 {
+                newline_cut
+            } else if pending.len() > MAX_FORWARD_PENDING_BYTES {
+                find_safe_flush_cut(pending, max_needle_len, secrets)
+            } else {
+                0
+            }
+        } else if pending.len() > MAX_FORWARD_PENDING_BYTES {
+            find_safe_flush_cut(pending, max_needle_len, secrets)
+        } else if newline_cut > 0 && pending.len() > max_needle_len {
+            let candidate = floor_char_boundary(
+                pending,
+                newline_cut.min(pending.len() - max_needle_len.max(1)),
+            );
+            if candidate > 0 && is_safe_secret_cut(pending, candidate, max_needle_len, secrets) {
+                candidate
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if cut == 0 {
+            break;
+        }
+        if !scrub_and_forward(writer, &pending[..cut], secrets) {
+            return false;
+        }
+        pending.drain(..cut);
+    }
+    true
+}
+
+fn forward_scrubbed_stream<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    secrets: Arc<Vec<Zeroizing<String>>>,
+    max_needle_len: usize,
+    secrets_span_lines: bool,
+) {
+    let refs: Vec<&str> = secrets.iter().map(|secret| secret.as_str()).collect();
+    let mut pending = String::new();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                append_utf8_valid(&mut pending, &mut carry, &buf[..n]);
+                if !flush_ready_segments(
+                    &mut pending,
+                    writer,
+                    &refs,
+                    max_needle_len,
+                    secrets_span_lines,
+                ) {
+                    return;
+                }
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !carry.is_empty() {
+        pending.push_str(&String::from_utf8_lossy(&carry));
+        carry.clear();
+    }
+    let _ = scrub_and_forward(writer, &pending, &refs);
+}
+
 fn spawn_with_injected_env(
     exec_command: &[String],
     resolved: Vec<(String, Zeroizing<String>)>,
 ) -> Result<i32, String> {
-    let program = exec_command
-        .first()
-        .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(&exec_command[1..]);
-    for (k, v) in &resolved {
-        cmd.env(k, v.as_str());
+    let program = validate_inject_target_program(exec_command)?;
+    let mut cmd = Command::new(&program);
+    if exec_command.len() > 1 {
+        cmd.args(&exec_command[1..]);
     }
+    anchor_vault_lib::apply_cleanroom_env(&mut cmd);
+    // 双保险：即使净室白名单未来变化，也显式移除桥接自身握手凭据，绝不透传给目标子进程。
+    cmd.env_remove(ENV_HANDSHAKE_TOKEN)
+        .env_remove(ENV_CLIENT_ID);
+    anchor_vault_lib::configure_isolated_process_group(&mut cmd);
+
+    let mut secret_values: Vec<Zeroizing<String>> = Vec::with_capacity(resolved.len());
+    for (env_key, env_val) in resolved {
+        cmd.env(env_key.as_str(), env_val.as_str());
+        secret_values.push(env_val);
+    }
+    let secrets = Arc::new(secret_values);
+    let max_needle_len = secrets
+        .iter()
+        .filter_map(|secret| {
+            let trimmed = secret.as_str().trim();
+            if trimmed.len() < 3 {
+                None
+            } else {
+                let n = trimmed.len();
+                Some(n.max(2 * n).max(3 * n).max(4 * ((n + 2) / 3)))
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let secrets_span_lines = secrets.iter().any(|secret| {
+        let trimmed = secret.as_str().trim();
+        trimmed.contains('\n') || trimmed.contains('\r')
+    });
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动目标子进程 `{program}` 失败: {e}"))?;
-    drop(resolved);
-    let status = child
-        .wait()
-        .map_err(|e| format!("等待目标子进程 `{program}` 退出失败: {e}"))?;
+    drop(cmd);
+
+    let job = match anchor_vault_lib::JobHandle::new_kill_on_close() {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "创建受控子进程隔离句柄失败，已终止子进程 `{program}`: {err}"
+            ));
+        }
+    };
+    if let Err(err) = job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job);
+        return Err(format!(
+            "挂接受控子进程隔离句柄失败，已终止子进程 `{program}`: {err}"
+        ));
+    }
+
+    let stdout_thread = child.stdout.take().map(|pipe| {
+        let secrets = Arc::clone(&secrets);
+        std::thread::spawn(move || {
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            forward_scrubbed_stream(
+                pipe,
+                &mut writer,
+                secrets,
+                max_needle_len,
+                secrets_span_lines,
+            );
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|pipe| {
+        let secrets = Arc::clone(&secrets);
+        std::thread::spawn(move || {
+            let stderr = io::stderr();
+            let mut writer = stderr.lock();
+            forward_scrubbed_stream(
+                pipe,
+                &mut writer,
+                secrets,
+                max_needle_len,
+                secrets_span_lines,
+            );
+        })
+    });
+
+    let wait_result = child.wait();
+    if let Some(handle) = stdout_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
+    }
+    drop(job);
+    drop(secrets);
+
+    let status = wait_result.map_err(|e| format!("等待目标子进程 `{program}` 退出失败: {e}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -858,6 +1131,7 @@ fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
 
 #[cfg(windows)]
 fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
+    validate_inject_target_program(&config.exec_command)?;
     let endpoint = &config.endpoint;
     let pipe = win_client::OverlappedPipe::connect(endpoint).map_err(|e| {
         format!(
@@ -963,6 +1237,7 @@ fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
+    validate_inject_target_program(&config.exec_command)?;
     let endpoint = &config.endpoint;
     let stream = UnixStream::connect(endpoint).map_err(|e| {
         format!(
@@ -1849,5 +2124,78 @@ mod tests {
         let mask_err = execute_inject_env_sequence(&mut mask_reader, &mut mask_writer, &cfg)
             .expect_err("privacy mask must fail");
         assert!(mask_err.contains("公共防窥"), "got: {mask_err}");
+    }
+
+    struct PieceReader {
+        pieces: Vec<Vec<u8>>,
+        idx: usize,
+    }
+
+    impl Read for PieceReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.idx >= self.pieces.len() {
+                return Ok(0);
+            }
+            let piece = self.pieces[self.idx].clone();
+            let n = piece.len().min(buf.len());
+            buf[..n].copy_from_slice(&piece[..n]);
+            if n == piece.len() {
+                self.idx += 1;
+            } else {
+                self.pieces[self.idx] = piece[n..].to_vec();
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn adv19_validate_inject_target_program_blocks_all_shells() {
+        for shell in [
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "bash",
+            "bash.exe",
+            "sh",
+            "zsh",
+        ] {
+            let command = vec![shell.to_string(), "/c".to_string(), "echo".to_string()];
+            let err = validate_inject_target_program(&command)
+                .expect_err("shell target must be rejected");
+            assert!(
+                err.contains("拒绝启动")
+                    && (err.contains("Shell") || err.contains("SHELL_FORBIDDEN")),
+                "unexpected refusal for {shell}: {err}"
+            );
+        }
+        let ok = validate_inject_target_program(&[
+            "node".to_string(),
+            "server.js".to_string(),
+        ])
+        .expect("non-shell target allowed");
+        assert_eq!(ok, "node");
+    }
+
+    #[test]
+    fn adv19_forward_scrubbed_stream_handles_split_utf8_and_no_newline_tail() {
+        let secret = "sk-proj-SplitSecret9988776655";
+        let secrets = Arc::new(vec![Zeroizing::new(secret.to_string())]);
+        let unicode = "前缀".as_bytes().to_vec();
+        let split_at = unicode.len() - 1;
+        let first = unicode[..split_at].to_vec();
+        let mut second = vec![unicode[split_at]];
+        second.extend_from_slice(&secret.as_bytes()[..10]);
+        let third = secret.as_bytes()[10..].to_vec();
+        let reader = PieceReader {
+            pieces: vec![first, second, third],
+            idx: 0,
+        };
+        let mut out = Vec::new();
+        forward_scrubbed_stream(reader, &mut out, secrets, 3 * secret.len(), false);
+        let rendered = String::from_utf8(out).expect("valid utf8 output");
+        assert_eq!(rendered, "前缀[REDACTED]");
+        assert!(!rendered.contains(secret));
     }
 }
