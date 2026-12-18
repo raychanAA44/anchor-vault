@@ -480,7 +480,31 @@ fn publish_self_announcement(
 // 导出
 // ---------------------------------------------------------------------------
 
-pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse, IpcError> {
+/// RD-R5.5-04 三段式导出快照（阶段 1 产物，全部 owned，可移入 `spawn_blocking`）。
+pub(crate) struct PreparedExport {
+    skipped: bool,
+    config: SyncConfigDto,
+    state: ExportState,
+    root: PathBuf,
+    deltas_dir: PathBuf,
+    blobs_dir: PathBuf,
+    file_name: Option<String>,
+    delta_bytes: Vec<u8>,
+    /// `(blob_file_name, ciphertext_sha256, sealed_bytes)`
+    sealed_blobs: Vec<(String, String, Vec<u8>)>,
+    peer_file_name: String,
+    client: Option<WebDavClient>,
+    seq_no: u64,
+    delta_hash: Option<String>,
+    op_count: u64,
+    blob_count: u64,
+}
+
+/// 导出阶段 1（须在会话锁内调用）：加载配置/身份/基线、计算 ops、加密冷块并
+/// 构建签名信封，产出 owned 快照。无变更时产出 `skipped` 快照（不建 WebDAV 客户端）。
+pub(crate) fn prepare_export_delta(
+    env: &SyncEnvironment<'_>,
+) -> Result<PreparedExport, IpcError> {
     let mut config = load_config(env)?;
     let identity = identity::ensure_device_identity(env.db, env.cold)?;
     if !config.enabled {
@@ -652,29 +676,37 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
 
     if ops.is_empty() {
         config.last_sync_at_ms = Some(now_ms);
-        persist_config(env.db.conn(), &config)?;
-        return Ok(SyncDeltaExportResponse {
-            exported_seq: state.last_seq,
-            delta_file_name: None,
+        let exported_seq = state.last_seq;
+        return Ok(PreparedExport {
+            skipped: true,
+            config,
+            state,
+            root,
+            deltas_dir,
+            blobs_dir,
+            file_name: None,
+            delta_bytes: Vec::new(),
+            sealed_blobs: Vec::new(),
+            peer_file_name: format!("{}.peer.json", identity.device_id),
+            client: None,
+            seq_no: exported_seq,
             delta_hash: None,
             op_count: 0,
             blob_count: 0,
-            skipped_no_changes: true,
         });
     }
 
     let blob_ids = collect_export_blob_ids(&ops);
     let mut transfers = Vec::new();
-    let mut sealed_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut sealed_blobs: Vec<(String, String, Vec<u8>)> = Vec::new();
     for blob_id in blob_ids {
         let plaintext = env
             .cold
             .get(&blob_id)
             .map_err(|err| IpcError::storage(format!("读取待同步冷块失败: {err}")))?;
         let (ciphertext_sha256, bytes) = delta::seal_blob(env.sync_key, &blob_id, &plaintext)?;
-        delta::write_blob_ciphertext(&blobs_dir, &ciphertext_sha256, &bytes)?;
         let blob_name = blob_file_name(&ciphertext_sha256)?;
-        sealed_blobs.push((blob_name, bytes));
+        sealed_blobs.push((blob_name, ciphertext_sha256.clone(), bytes));
         transfers.push(BlobTransfer {
             blob_id,
             ciphertext_sha256,
@@ -711,48 +743,116 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
     let file_name = delta_file_name(&identity.device_id, seq_no)?;
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|err| IpcError::storage(format!("序列化 delta 失败: {err}")))?;
-    write_file_atomic_checked_in(&root, &deltas_dir.join(&file_name), &bytes)?;
-
-    // 若启用了 WebDAV 通道：严格按先 peer/blob 后 delta 的顺序推送密文分片，保证远端一致性。
-    if let Some(client) = build_webdav_client_if_enabled(env, &config)? {
-        client.ensure_collections()?;
-        let peer_file_name = format!("{}.peer.json", identity.device_id);
-        let peer_path = ensure_sync_subdir(&root, "peers")?.join(&peer_file_name);
-        let peer_bytes = read_file_checked_in(&root, &peer_path, MAX_PEER_BYTES)?;
-        client.put_file(&format!("peers/{peer_file_name}"), &peer_bytes)?;
-        for (blob_name, blob_bytes) in &sealed_blobs {
-            client.put_file(&format!("blobs/{blob_name}"), blob_bytes)?;
-        }
-        client.put_file(&format!("deltas/{file_name}"), &bytes)?;
-    }
+    // WebDAV 客户端在阶段 1 锁内构造（纯 CPU + 凭据解密，无网络），随快照移入阶段 2。
+    let peer_file_name = format!("{}.peer.json", identity.device_id);
+    let client = build_webdav_client_if_enabled(env, &config)?;
+    let delta_hash = envelope.delta_hash.clone();
+    let op_count = ops.len() as u64;
+    let blob_count = transfers.len() as u64;
 
     state.vault_id = env.vault_id.to_string();
     state.device_id = identity.device_id.clone();
     state.last_seq = seq_no;
-    state.last_hash = Some(envelope.delta_hash.clone());
+    state.last_hash = Some(delta_hash.clone());
     state.entities = next_entities;
     state.edges = next_edges;
     config.last_export_seq = seq_no;
     config.last_sync_at_ms = Some(now_ms);
+
+    Ok(PreparedExport {
+        skipped: false,
+        config,
+        state,
+        root,
+        deltas_dir,
+        blobs_dir,
+        file_name: Some(file_name),
+        delta_bytes: bytes,
+        sealed_blobs,
+        peer_file_name,
+        client,
+        seq_no,
+        delta_hash: Some(delta_hash),
+        op_count,
+        blob_count,
+    })
+}
+
+/// 导出阶段 2（锁外执行）：先将 blob/delta 密文原子写入本地同步目录，
+/// 再（启用时）锁外推送 WebDAV：先 peer/blob 后 delta。失败不提交任何 DB 状态，
+/// 可安全重试（同 seq 文件名幂等覆盖）。
+pub(crate) fn execute_export_upload(prep: &PreparedExport) -> Result<(), IpcError> {
+    if prep.skipped {
+        return Ok(());
+    }
+    for (_blob_name, ciphertext_sha256, bytes) in &prep.sealed_blobs {
+        delta::write_blob_ciphertext(&prep.blobs_dir, ciphertext_sha256, bytes)?;
+    }
+    if let Some(file_name) = &prep.file_name {
+        write_file_atomic_checked_in(
+            &prep.root,
+            &prep.deltas_dir.join(file_name),
+            &prep.delta_bytes,
+        )?;
+    }
+    if let Some(client) = &prep.client {
+        client.ensure_collections()?;
+        let peer_path = ensure_sync_subdir(&prep.root, "peers")?.join(&prep.peer_file_name);
+        let peer_bytes = read_file_checked_in(&prep.root, &peer_path, MAX_PEER_BYTES)?;
+        client.put_file(&format!("peers/{}", prep.peer_file_name), &peer_bytes)?;
+        for (blob_name, _sha, blob_bytes) in &prep.sealed_blobs {
+            client.put_file(&format!("blobs/{blob_name}"), blob_bytes)?;
+        }
+        if let Some(file_name) = &prep.file_name {
+            client.put_file(&format!("deltas/{file_name}"), &prep.delta_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// 导出阶段 3（须在会话锁内且 epoch 已核验后调用）：单事务提交导出基线与配置。
+pub(crate) fn commit_export_delta(
+    env: &SyncEnvironment<'_>,
+    prep: &PreparedExport,
+) -> Result<SyncDeltaExportResponse, IpcError> {
+    if prep.skipped {
+        persist_config(env.db.conn(), &prep.config)?;
+        return Ok(SyncDeltaExportResponse {
+            exported_seq: prep.seq_no,
+            delta_file_name: None,
+            delta_hash: None,
+            op_count: 0,
+            blob_count: 0,
+            skipped_no_changes: true,
+        });
+    }
 
     let tx = env
         .db
         .conn()
         .unchecked_transaction()
         .map_err(|err| IpcError::storage(format!("导出状态事务开启失败: {err}")))?;
-    persist_export_state(&tx, &state)?;
-    persist_config(&tx, &config)?;
+    persist_export_state(&tx, &prep.state)?;
+    persist_config(&tx, &prep.config)?;
     tx.commit()
         .map_err(|err| IpcError::storage(format!("导出状态提交失败: {err}")))?;
 
     Ok(SyncDeltaExportResponse {
-        exported_seq: seq_no,
-        delta_file_name: Some(file_name),
-        delta_hash: Some(envelope.delta_hash),
-        op_count: ops.len() as u64,
-        blob_count: transfers.len() as u64,
+        exported_seq: prep.seq_no,
+        delta_file_name: prep.file_name.clone(),
+        delta_hash: prep.delta_hash.clone(),
+        op_count: prep.op_count,
+        blob_count: prep.blob_count,
         skipped_no_changes: false,
     })
+}
+
+/// 同步薄壳：严格按阶段 1 → 2 → 3 顺序组合，供既有同步单测与本地路径复用。
+#[allow(dead_code)]
+pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse, IpcError> {
+    let prep = prepare_export_delta(env)?;
+    execute_export_upload(&prep)?;
+    commit_export_delta(env, &prep)
 }
 
 fn collect_export_blob_ids(ops: &[DeltaOp]) -> BTreeSet<String> {
@@ -813,24 +913,76 @@ fn persist_export_state(conn: &Connection, state: &ExportState) -> Result<(), Ip
 // 扫描与应用
 // ---------------------------------------------------------------------------
 
-pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse, IpcError> {
-    let mut config = load_config(env)?;
+/// RD-R5.5-04 三段式拉取快照（阶段 1 产物，全部 owned）。
+pub(crate) struct PreparedPull {
+    enabled: bool,
+    config: SyncConfigDto,
+    identity: DeviceIdentity,
+    root: PathBuf,
+    client: Option<WebDavClient>,
+}
+
+/// 拉取阶段 1（须在会话锁内调用）：加载配置/身份、解析同步根并在锁内构建客户端。
+/// 未启用或未配置目录时产出 `enabled: false` 快照，阶段 2/3 直接空响应。
+pub(crate) fn prepare_pull(
+    env: &SyncEnvironment<'_>,
+) -> Result<PreparedPull, IpcError> {
+    let config = load_config(env)?;
     let identity = identity::ensure_device_identity(env.db, env.cold)?;
-    let mut response = SyncScanApplyResponse::default();
     if !config.enabled {
-        return Ok(response);
+        return Ok(PreparedPull {
+            enabled: false,
+            config,
+            identity,
+            root: PathBuf::new(),
+            client: None,
+        });
     }
     let Some(raw_folder) = config.sync_folder_path.as_deref() else {
-        return Ok(response);
+        return Ok(PreparedPull {
+            enabled: false,
+            config,
+            identity,
+            root: PathBuf::new(),
+            client: None,
+        });
     };
     let root = resolve_sync_root(raw_folder, env.data_dir, false)?;
     ensure_sync_subdir(&root, "peers")?;
     ensure_sync_subdir(&root, "deltas")?;
     ensure_sync_subdir(&root, "blobs")?;
+    let client = build_webdav_client_if_enabled(env, &config)?;
+    Ok(PreparedPull {
+        enabled: true,
+        config,
+        identity,
+        root,
+        client,
+    })
+}
 
-    if let Some(client) = build_webdav_client_if_enabled(env, &config)? {
-        pull_from_webdav(&client, &identity, &root)?;
+/// 拉取阶段 2（锁外执行）：密文分片原子落入本地同步缓存。期间锁屏中止时
+/// 已落盘分片可由下次解锁扫描幂等消费，零半写污染。
+pub(crate) fn execute_pull(prep: &PreparedPull) -> Result<(), IpcError> {
+    if let Some(client) = &prep.client {
+        pull_from_webdav(client, &prep.identity, &prep.root)?;
     }
+    Ok(())
+}
+
+/// 拉取阶段 3（须在会话锁内且 epoch 已核验后调用）：扫描对端公告并逐 peer 应用增量，
+/// 最后回写 `last_sync_at_ms`。
+pub(crate) fn commit_pull(
+    env: &SyncEnvironment<'_>,
+    prep: &PreparedPull,
+) -> Result<SyncScanApplyResponse, IpcError> {
+    if !prep.enabled {
+        return Ok(SyncScanApplyResponse::default());
+    }
+    let mut config = prep.config.clone();
+    let identity = &prep.identity;
+    let root = &prep.root;
+    let mut response = SyncScanApplyResponse::default();
 
     scan_peer_announcements(env, &identity, &root, &mut response)?;
 
@@ -888,6 +1040,14 @@ pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse
     config.last_sync_at_ms = Some(env.now_ms);
     persist_config(env.db.conn(), &config)?;
     Ok(response)
+}
+
+/// 同步薄壳：严格按阶段 1 → 2 → 3 顺序组合，供既有同步单测与本地路径复用。
+#[allow(dead_code)]
+pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse, IpcError> {
+    let prep = prepare_pull(env)?;
+    execute_pull(&prep)?;
+    commit_pull(env, &prep)
 }
 
 fn scan_peer_announcements(

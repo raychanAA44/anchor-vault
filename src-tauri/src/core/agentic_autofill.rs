@@ -19,16 +19,19 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::commands_ch02::{current_masking_mode, V6MaskingMode};
 use crate::core::audit_chain;
-use crate::core::entities::EntityAttributes;
+use crate::core::entities::{EntityAttributes, ServiceType};
 use crate::core::mcp_server::McpSessionBoundary;
 use crate::core::native_messaging::{domains_match, extract_etld1, normalize_domain};
-use crate::core::storage::sqlcipher::repo;
+use crate::core::policy_engine;
+use crate::core::storage::sqlcipher::{repo, SqlCipherDb};
 use crate::core::totp;
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::runtime::VaultRuntime;
 
 pub const EVENT_AGENTIC_AUTOFILL_REQUESTED: &str = "vault://agentic-autofill-requested";
 pub const PAGE_PROBE_TTL_MS: i64 = 60_000;
+/// 键控探针池容量上限（RD-R5.5-04）：超出时淘汰 `captured_at_ms` 最旧条目。
+pub const PAGE_PROBE_POOL_MAX: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,7 +173,8 @@ pub struct PendingAutofillContext {
 }
 #[derive(Default)]
 struct AutofillRuntimeStore {
-    latest_probe: Option<BrowserPageProbe>,
+    /// RD-R5.5-04 键控探针池：键为 `(etld1, page_nonce)`，多标签页探针互不覆盖。
+    page_probes: HashMap<(String, String), BrowserPageProbe>,
     consumed_nonces: HashSet<String>,
     pending_contexts: HashMap<String, PendingAutofillContext>,
     waiters: HashMap<String, std::sync::mpsc::Sender<Result<AgenticAutofillResultDto, IpcError>>>,
@@ -205,7 +209,7 @@ fn now_ms() -> i64 {
 
 pub fn on_vault_locked_or_full_mask() {
     if let Ok(mut guard) = store().lock() {
-        guard.latest_probe = None;
+        guard.page_probes.clear();
         guard.pending_contexts.clear();
         for (_, tx) in guard.waiters.drain() {
             let _ = tx.send(Err(IpcError::crypto_locked(
@@ -217,22 +221,62 @@ pub fn on_vault_locked_or_full_mask() {
     signal_autofill_change();
 }
 
+/// 探针池键：`(etld1, page_nonce)`。`actual_host` 先规范化再归约 eTLD+1，
+/// 与 `prepare_agentic_autofill` 按 `agent_host` 的 eTLD+1 筛选口径一致。
+fn probe_pool_key(probe: &BrowserPageProbe) -> (String, String) {
+    let host = normalize_domain(&probe.actual_host)
+        .unwrap_or_else(|| probe.actual_host.trim().to_ascii_lowercase());
+    (extract_etld1(&host), probe.page_nonce.clone())
+}
+
 pub fn record_page_probe(probe: BrowserPageProbe) {
     if let Ok(mut guard) = store().lock() {
         if guard.consumed_nonces.len() > 512 {
             guard.consumed_nonces.clear();
         }
-        guard.latest_probe = Some(probe);
+        // 先按 TTL 淘汰过期项；仍达容量上限时驱逐最旧条目（同键覆写不触发驱逐）。
+        let now = now_ms();
+        guard
+            .page_probes
+            .retain(|_, p| now - p.captured_at_ms <= PAGE_PROBE_TTL_MS);
+        let key = probe_pool_key(&probe);
+        if !guard.page_probes.contains_key(&key) {
+            while guard.page_probes.len() >= PAGE_PROBE_POOL_MAX {
+                let oldest = guard
+                    .page_probes
+                    .iter()
+                    .min_by_key(|(_, p)| p.captured_at_ms)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        guard.page_probes.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        guard.page_probes.insert(key, probe);
     }
 }
 
-pub fn take_approved_fill_for_browser() -> Option<PendingBrowserFill> {
-    store().lock().ok()?.approved_fills.pop_front()
+/// 按域精准出队（RD-R5.5-04）：仅弹出与调用方域名（host 或 eTLD+1）匹配的载荷，
+/// 未匹配项留在队列供对应标签页领取，杜绝多标签页抢单丢包。
+pub fn take_approved_fill_for_browser(domain_etld1: &str) -> Option<PendingBrowserFill> {
+    let mut guard = store().lock().ok()?;
+    let idx = guard
+        .approved_fills
+        .iter()
+        .position(|f| domains_match(&f.domain, domain_etld1))?;
+    guard.approved_fills.remove(idx)
 }
 
 /// 事件驱动长轮询：若有待填充载荷则立即返回，否则在 `Condvar` 上阻塞等待批准事件（最长 25s）。
-pub fn wait_approved_fill_for_browser(timeout_ms: u64) -> Option<PendingBrowserFill> {
-    if let Some(fill) = take_approved_fill_for_browser() {
+/// 被别域批准唤醒时继续等待直至本域载荷到达或超时（不误取别域载荷）。
+pub fn wait_approved_fill_for_browser(
+    domain_etld1: &str,
+    timeout_ms: u64,
+) -> Option<PendingBrowserFill> {
+    if let Some(fill) = take_approved_fill_for_browser(domain_etld1) {
         return Some(fill);
     }
     let clamped = timeout_ms.min(25_000);
@@ -243,10 +287,10 @@ pub fn wait_approved_fill_for_browser(timeout_ms: u64) -> Option<PendingBrowserF
     let (lock, cvar) = notify_store();
     let mut seq = match lock.lock() {
         Ok(g) => g,
-        Err(_) => return take_approved_fill_for_browser(),
+        Err(_) => return take_approved_fill_for_browser(domain_etld1),
     };
     loop {
-        if let Some(fill) = take_approved_fill_for_browser() {
+        if let Some(fill) = take_approved_fill_for_browser(domain_etld1) {
             return Some(fill);
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -260,7 +304,7 @@ pub fn wait_approved_fill_for_browser(timeout_ms: u64) -> Option<PendingBrowserF
             Err(poisoned) => poisoned.into_inner(),
         };
         seq = next_seq;
-        if let Some(fill) = take_approved_fill_for_browser() {
+        if let Some(fill) = take_approved_fill_for_browser(domain_etld1) {
             return Some(fill);
         }
         if wait_res.timed_out() {
@@ -309,16 +353,132 @@ fn block_with_audit(
     IpcError::new(IpcErrorCode::Forbidden, reason.user_message())
 }
 
-fn is_high_risk_domain(etld1: &str) -> bool {
+fn policy_mfa_is_high_risk(official_fact_json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(official_fact_json) else {
+        return false;
+    };
+    let Some(mfa) = value.get("mfa_policy").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    mfa.starts_with("mandatory") || mfa.starts_with("recommended_totp")
+}
+
+/// 高危判定单真源（RD-R5.5-04，替代原两处 8 子串硬编码表）：
+/// 1. 实体服务域（`entities.service_domain`，大小写不敏感）命中
+///    `finance` / `cloud` / `infrastructure` / `dev_ops`；
+/// 2. 实体类型：`CloudAccount`，或 `PlatformAccount` 的 `service_type` 属
+///    金融 / 云 / 基础设施 / DevOps / AI 类；
+/// 3. `platform_policies` 政策驱动：命中基线政策且 `mfa_policy` 为
+///    `mandatory*` / `recommended_totp*`（含按政策域名 eTLD+1 归约命中，如 `aws.amazon.com`）；
+/// 4. 金融域兜底：eTLD+1 首标签的整词（`-`/`_` 分隔）命中银行/支付类词元
+///    （覆盖未填 `service_domain` 的 `chase.com` 等），普通域（`example.org`）返回 `false`。
+pub(crate) fn is_high_risk_entity_or_domain(
+    db: &SqlCipherDb,
+    service_domain: Option<&str>,
+    attrs: &EntityAttributes,
+    etld1: &str,
+) -> bool {
+    if let Some(sd) = service_domain {
+        match sd.trim().to_ascii_lowercase().as_str() {
+            "finance" | "cloud" | "infrastructure" | "dev_ops" => return true,
+            _ => {}
+        }
+    }
+    match attrs {
+        EntityAttributes::CloudAccount(_) => return true,
+        EntityAttributes::PlatformAccount(acct)
+            if matches!(
+                acct.service_type,
+                ServiceType::FinancePayments
+                    | ServiceType::CloudServers
+                    | ServiceType::AiCompute
+                    | ServiceType::DevOps
+                    | ServiceType::NetworkProxies
+            ) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+
+    let _ = policy_engine::ensure_baseline_seeded(db, now_ms());
+    let mut policy_high_risk = false;
+    if let Ok(Some(rec)) = repo::platform_policy::find_policy_by_query(db, etld1) {
+        policy_high_risk = policy_mfa_is_high_risk(&rec.official_fact_json);
+    }
+    if !policy_high_risk {
+        // `find_policy_by_query` 按完整 host 后缀匹配；按 eTLD+1 补查政策域名，
+        // 使 `aws.amazon.com` 等子域政策能以 `amazon.com` 命中。
+        if let Ok(records) = repo::platform_policy::list_policies(db) {
+            for rec in &records {
+                let Ok(domains) = serde_json::from_str::<Vec<String>>(&rec.domains_json) else {
+                    continue;
+                };
+                if domains.iter().any(|d| extract_etld1(d) == etld1)
+                    && policy_mfa_is_high_risk(&rec.official_fact_json)
+                {
+                    policy_high_risk = true;
+                    break;
+                }
+            }
+        }
+    }
+    if policy_high_risk {
+        return true;
+    }
+
+    domain_token_fallback(&etld1.to_ascii_lowercase())
+}
+
+/// 金融/支付域整词兜底（排除末尾 TLD 标签）：词元整词命中，或词元以高危词尾收尾
+/// （`mybank` 以 `bank` 收尾）；`payroll` 既非整词 `pay` 也不以 `pay` 收尾，不误判；
+/// 普通域 `notes.example.org` 全不命中。
+fn domain_token_fallback(lower_etld1: &str) -> bool {
+    const HIGH_RISK_TOKENS: &[&str] = &[
+        "bank",
+        "pay",
+        "finance",
+        "stripe",
+        "paypal",
+        "chase",
+        "apple",
+        "wellsfargo",
+        "citibank",
+        "hsbc",
+        "barclays",
+    ];
+    let labels: Vec<&str> = lower_etld1.split('.').collect();
+    let host_labels = if labels.len() > 1 {
+        &labels[..labels.len() - 1]
+    } else {
+        &labels[..]
+    };
+    host_labels.iter().any(|label| {
+        label.split(['-', '_']).any(|token| {
+            HIGH_RISK_TOKENS
+                .iter()
+                .any(|risk| token == *risk || token.ends_with(risk))
+        })
+    })
+}
+
+/// 域名统一高危判定（无 DB 场景）：基线政策域名 eTLD+1 归约命中（`mfa_policy`
+/// 为 `mandatory*` / `recommended_totp*`）或金融整词兜底命中。
+/// 供 trait 默认实现（无实体/DB 上下文的提供方）与实体单真源共享同一口径。
+pub(crate) fn is_high_risk_domain_unified(etld1: &str) -> bool {
     let lower = etld1.to_ascii_lowercase();
-    lower.contains("bank")
-        || lower.contains("pay")
-        || lower.contains("stripe")
-        || lower.contains("aws")
-        || lower.contains("cloudflare")
-        || lower.contains("github")
-        || lower.contains("google")
-        || lower.contains("apple")
+    for rec in policy_engine::builtin_baseline_seeds(now_ms()) {
+        if !policy_mfa_is_high_risk(&rec.official_fact_json) {
+            continue;
+        }
+        let Ok(domains) = serde_json::from_str::<Vec<String>>(&rec.domains_json) else {
+            continue;
+        };
+        if domains.iter().any(|d| extract_etld1(d) == lower) {
+            return true;
+        }
+    }
+    domain_token_fallback(&lower)
 }
 
 /// 双边防钓鱼 + 防注入交叉核验：
@@ -361,7 +521,30 @@ pub fn prepare_agentic_autofill(
         let candidate = if let Some(p) = override_probe {
             p
         } else {
-            guard.latest_probe.take().ok_or_else(|| {
+            // RD-R5.5-04：按 agent 目标 eTLD+1 在键控探针池中选取同域、未过期、
+            // 未消费的最新探针并消费移除；绝不误取其他标签页域的探针。
+            let agent_etld1 = extract_etld1(&agent_host);
+            let ts0 = now_ms();
+            let mut candidates: Vec<((String, String), i64)> = guard
+                .page_probes
+                .iter()
+                .filter(|((etld1, nonce), p)| {
+                    etld1 == &agent_etld1
+                        && !nonce.trim().is_empty()
+                        && ts0 - p.captured_at_ms <= PAGE_PROBE_TTL_MS
+                })
+                .map(|(k, p)| (k.clone(), p.captured_at_ms))
+                .collect();
+            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut picked = None;
+            for (key, _) in candidates {
+                if guard.consumed_nonces.contains(&key.1) {
+                    continue;
+                }
+                picked = guard.page_probes.remove(&key);
+                break;
+            }
+            picked.ok_or_else(|| {
                 IpcError::new(IpcErrorCode::Forbidden, AutofillBlockReason::ReplayOrExpiredNonce.user_message())
             })?
         };
@@ -418,13 +601,13 @@ pub fn prepare_agentic_autofill(
     let hint_lower = account_hint.map(|s| s.trim().to_ascii_lowercase());
     let bound_profile = boundary.bound_profile_id.as_deref();
 
-    let (matched_id, matched_label, has_pw, has_totp, cross_profile_blocked) =
+    let (matched_id, matched_label, has_pw, has_totp, cross_profile_blocked, matched_high_risk) =
         runtime.with_session(|session| {
             let mut stmt = session
                 .db
                 .conn()
                 .prepare(
-                    "SELECT id, display_name, attributes_json
+                    "SELECT id, display_name, attributes_json, service_domain
                      FROM entities
                      WHERE archived_at IS NULL
                        AND COALESCE(lifecycle_status, 'active') NOT IN ('archived', 'deleted_upstream')
@@ -439,13 +622,14 @@ pub fn prepare_agentic_autofill(
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(|e| IpcError::storage(format!("读取代填候选账号失败: {e}")))?;
 
             let mut any_domain_match_blocked_by_boundary = false;
             for row in rows.flatten() {
-                let (eid, display_name, attrs_json) = row;
+                let (eid, display_name, attrs_json, entity_service_domain) = row;
                 let Ok(attrs) = serde_json::from_str::<EntityAttributes>(&attrs_json) else {
                     continue;
                 };
@@ -497,9 +681,15 @@ pub fn prepare_agentic_autofill(
                     }
                 }
 
-                return Ok((Some(eid), label, has_pw, has_totp, false));
+                let matched_high_risk = is_high_risk_entity_or_domain(
+                    &session.db,
+                    entity_service_domain.as_deref(),
+                    &attrs,
+                    &extract_etld1(&real_host),
+                );
+                return Ok((Some(eid), label, has_pw, has_totp, false, matched_high_risk));
             }
-            Ok((None, String::new(), false, false, any_domain_match_blocked_by_boundary))
+            Ok((None, String::new(), false, false, any_domain_match_blocked_by_boundary, false))
         })?;
 
     let matched_entity_id = match matched_id {
@@ -547,7 +737,7 @@ pub fn prepare_agentic_autofill(
     }
 
     let real_domain = split_domain_for_ui(&real_host);
-    let requires_reauth = real_domain.is_punycode || is_high_risk_domain(&real_domain.etld1);
+    let requires_reauth = real_domain.is_punycode || matched_high_risk;
     let ts = now_ms();
     let request_id = format!("af_{ts}_{}", &probe.page_nonce.chars().take(8).collect::<String>());
     let scope_summary = match &boundary.bound_profile_id {
@@ -926,7 +1116,8 @@ mod tests {
         assert!(!receipt_json.contains("UltraSecretBankPass#2026"));
         assert!(!receipt_json.contains("JBSWY3DPEHPK3PXP"));
 
-        let browser_fill = take_approved_fill_for_browser().expect("queued for browser");
+        let browser_fill =
+            take_approved_fill_for_browser("bank-example.com").expect("queued for browser");
         assert_eq!(browser_fill.password.as_deref(), Some("UltraSecretBankPass#2026"));
         assert_eq!(browser_fill.totp_code.as_deref().map(str::len), Some(6));
     }
@@ -1017,7 +1208,7 @@ mod tests {
     #[test]
     fn adv11_three_intents_and_long_poll_condvar_wakeup() {
         let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
-        while take_approved_fill_for_browser().is_some() {}
+        while take_approved_fill_for_browser("gitlab.com").is_some() {}
         let dir = temp_vault_dir();
         let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
         let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
@@ -1035,7 +1226,7 @@ mod tests {
         let p1 = make_probe("nonce-c1", "https://gitlab.com/users/sign_in", "gitlab.com", true, true, false);
         let a1 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::Credentials, None, Some(p1)).unwrap();
         execute_approved_autofill(&rt, &a1.request_id).unwrap();
-        let f1 = wait_approved_fill_for_browser(500).expect("credentials fill");
+        let f1 = wait_approved_fill_for_browser("gitlab.com", 500).expect("credentials fill");
         assert_eq!(f1.username.as_deref(), Some("dev@gitlab.example"));
         assert_eq!(f1.password.as_deref(), Some("GitLabPass#99"));
         assert!(f1.totp_code.is_none());
@@ -1044,7 +1235,7 @@ mod tests {
         let p2 = make_probe("nonce-t2", "https://gitlab.com/users/two_factor", "gitlab.com", true, true, false);
         let a2 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::Totp, None, Some(p2)).unwrap();
         execute_approved_autofill(&rt, &a2.request_id).unwrap();
-        let f2 = wait_approved_fill_for_browser(500).expect("totp-only fill");
+        let f2 = wait_approved_fill_for_browser("gitlab.com", 500).expect("totp-only fill");
         assert!(f2.password.is_none());
         assert_eq!(f2.totp_code.as_deref().map(str::len), Some(6));
 
@@ -1053,7 +1244,7 @@ mod tests {
         let a3 = prepare_agentic_autofill(&rt, "ag1", "Agent", &McpSessionBoundary::default(), "gitlab.com", AutofillIntent::CredentialsAndTotp, None, Some(p3)).unwrap();
         let req_id = a3.request_id.clone();
         let started = Instant::now();
-        let waiter = std::thread::spawn(move || wait_approved_fill_for_browser(5_000));
+        let waiter = std::thread::spawn(move || wait_approved_fill_for_browser("gitlab.com", 5_000));
         std::thread::sleep(Duration::from_millis(60));
         execute_approved_autofill(&rt, &req_id).unwrap();
         let f3 = waiter.join().unwrap().expect("condvar woken fill");
@@ -1061,5 +1252,327 @@ mod tests {
         assert_eq!(f3.username.as_deref(), Some("dev@gitlab.example"));
         assert_eq!(f3.password.as_deref(), Some("GitLabPass#99"));
         assert_eq!(f3.totp_code.as_deref().map(str::len), Some(6));
+    }
+
+    #[test]
+    fn rd5504_probe_pool_capacity_evicts_oldest_and_ttl_rejects_expired() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        let base = now_ms();
+        // 直接向探针池注入 32 条同域探针（时间戳递增），再经正常入口录入第 33 条，
+        // 应淘汰最旧一条（poolcap-0），池内其余条目不受影响。
+        {
+            let mut guard = store().lock().unwrap();
+            for i in 0..PAGE_PROBE_POOL_MAX {
+                let nonce = format!("poolcap-{i}");
+                guard.page_probes.insert(
+                    ("poolcap.dev".to_string(), nonce.clone()),
+                    BrowserPageProbe {
+                        page_nonce: nonce,
+                        actual_url: "https://x.poolcap.dev/login".to_string(),
+                        actual_host: "x.poolcap.dev".to_string(),
+                        is_https: true,
+                        is_top_frame: true,
+                        has_hidden_trap_fields: false,
+                        captured_at_ms: base - 30_000 + (i as i64) * 100,
+                    },
+                );
+            }
+        }
+        record_page_probe(BrowserPageProbe {
+            page_nonce: "poolcap-new".to_string(),
+            actual_url: "https://x.poolcap.dev/login".to_string(),
+            actual_host: "x.poolcap.dev".to_string(),
+            is_https: true,
+            is_top_frame: true,
+            has_hidden_trap_fields: false,
+            captured_at_ms: base,
+        });
+        {
+            let guard = store().lock().unwrap();
+            assert!(
+                !guard
+                    .page_probes
+                    .contains_key(&("poolcap.dev".to_string(), "poolcap-0".to_string())),
+                "容量上限应淘汰最旧探针 poolcap-0"
+            );
+            assert!(
+                guard
+                    .page_probes
+                    .contains_key(&("poolcap.dev".to_string(), "poolcap-new".to_string())),
+                "新探针应已入池"
+            );
+            assert!(
+                guard
+                    .page_probes
+                    .contains_key(&("poolcap.dev".to_string(), "poolcap-31".to_string())),
+                "非最旧探针应保留"
+            );
+        }
+
+        // TTL：过期探针经 prepare(None) 应被拒绝（ReplayOrExpiredNonce），
+        // 同域新鲜探针应可正常消费。使用独占 eTLD+1 避免与其他并行测试的全局池串扰。
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+        seed_account(
+            &rt,
+            "TTL Probe",
+            "https://login.ttlprobe.dev/signin",
+            "ttl@ttlprobe.dev",
+            "TtlPass#77",
+            None,
+            Vec::new(),
+        );
+        record_page_probe(BrowserPageProbe {
+            page_nonce: "poolttl-expired".to_string(),
+            actual_url: "https://login.ttlprobe.dev/signin".to_string(),
+            actual_host: "login.ttlprobe.dev".to_string(),
+            is_https: true,
+            is_top_frame: true,
+            has_hidden_trap_fields: false,
+            captured_at_ms: now_ms() - PAGE_PROBE_TTL_MS - 1_000,
+        });
+        let err = prepare_agentic_autofill(
+            &rt,
+            "ag1",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "login.ttlprobe.dev",
+            AutofillIntent::Credentials,
+            None,
+            None,
+        )
+        .expect_err("过期探针必须被拒绝");
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(
+            err.message,
+            AutofillBlockReason::ReplayOrExpiredNonce.user_message()
+        );
+
+        record_page_probe(make_probe(
+            "poolttl-fresh",
+            "https://login.ttlprobe.dev/signin",
+            "login.ttlprobe.dev",
+            true,
+            true,
+            false,
+        ));
+        let approval = prepare_agentic_autofill(
+            &rt,
+            "ag1",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "login.ttlprobe.dev",
+            AutofillIntent::Credentials,
+            None,
+            None,
+        )
+        .expect("新鲜同域探针应被消费并放行");
+        assert_eq!(approval.matched_account_label, "ttl@ttlprobe.dev");
+        assert!(!approval.requires_reauth);
+    }
+
+    #[test]
+    fn rd5504_dual_tab_long_poll_per_domain_no_cross_delivery() {
+        // 标签页 A（alpha-site.com）与 B（beta-site.org）并发长轮询：
+        // 顺序批准 B 再批准 A，断言各自仅拿到本域载荷（零错配、零丢包）。
+        let waiter_a =
+            std::thread::spawn(|| wait_approved_fill_for_browser("alpha-site.com", 5_000));
+        let waiter_b =
+            std::thread::spawn(|| wait_approved_fill_for_browser("beta-site.org", 5_000));
+        std::thread::sleep(Duration::from_millis(150));
+
+        let push = |request_id: &str, nonce: &str, domain: &str, user: &str, pass: &str| {
+            if let Ok(mut guard) = store().lock() {
+                guard.approved_fills.push_back(PendingBrowserFill {
+                    request_id: request_id.to_string(),
+                    page_nonce: nonce.to_string(),
+                    domain: domain.to_string(),
+                    username: Some(user.to_string()),
+                    password: Some(pass.to_string()),
+                    totp_code: None,
+                });
+            }
+            signal_autofill_change();
+        };
+        // 先批准 B（别域），再批准 A：A 的 waiter 被唤醒后不得误取 B 的载荷。
+        push("rd5504-req-b", "rd5504-nonce-b", "auth.beta-site.org", "b-user", "B-pass-1");
+        std::thread::sleep(Duration::from_millis(80));
+        push("rd5504-req-a", "rd5504-nonce-a", "login.alpha-site.com", "a-user", "A-pass-1");
+
+        let fill_b = waiter_b.join().unwrap().expect("B 应拿到本域载荷");
+        let fill_a = waiter_a.join().unwrap().expect("A 应拿到本域载荷");
+        assert_eq!(fill_b.domain, "auth.beta-site.org");
+        assert_eq!(fill_b.username.as_deref(), Some("b-user"));
+        assert_eq!(fill_b.password.as_deref(), Some("B-pass-1"));
+        assert_eq!(fill_a.domain, "login.alpha-site.com");
+        assert_eq!(fill_a.username.as_deref(), Some("a-user"));
+        assert_eq!(fill_a.password.as_deref(), Some("A-pass-1"));
+        assert!(
+            take_approved_fill_for_browser("alpha-site.com").is_none(),
+            "A 的载荷被取出后不应残留错配载荷"
+        );
+        assert!(
+            take_approved_fill_for_browser("beta-site.org").is_none(),
+            "B 的载荷被取出后不应残留错配载荷"
+        );
+    }
+
+    #[test]
+    fn rd5504_high_risk_policy_and_service_domain_matrix() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+
+        let platform_acct =
+            |service_type: &str| -> EntityAttributes {
+                serde_json::from_value(serde_json::json!({
+                    "kind": "platform_account",
+                    "platform_name": "Matrix",
+                    "service_type": service_type,
+                    "login_url": "https://login.example.org",
+                    "handle": "matrix-user"
+                }))
+                .unwrap()
+            };
+        let social = platform_acct("social_custom");
+        let finance_type = platform_acct("finance_payments");
+        let ai_type = platform_acct("ai_compute");
+        let cloud_acct: EntityAttributes = serde_json::from_value(serde_json::json!({
+            "kind": "cloud_account",
+            "console_url": "https://console.example.org"
+        }))
+        .unwrap();
+
+        let results: Vec<(&str, bool)> = rt
+            .with_session(|session| {
+                let cases: Vec<(&str, Option<&str>, &EntityAttributes, &str, bool)> = vec![
+                    ("chase-fallback", None, &social, "chase.com", true),
+                    ("openai-policy", None, &social, "openai.com", true),
+                    ("aws-policy-etld1", None, &social, "amazon.com", true),
+                    ("notes-ordinary", None, &social, "example.org", false),
+                    ("sd-finance", Some("finance"), &social, "example.org", true),
+                    ("sd-cloud", Some("Cloud"), &social, "example.org", true),
+                    ("sd-infra", Some("infrastructure"), &social, "example.org", true),
+                    ("sd-devops", Some("dev_ops"), &social, "example.org", true),
+                    ("sd-media", Some("media"), &social, "example.org", false),
+                    ("type-finance", None, &finance_type, "example.org", true),
+                    ("type-ai", None, &ai_type, "example.org", true),
+                    ("type-cloud-account", None, &cloud_acct, "example.org", true),
+                ];
+                Ok(cases
+                    .iter()
+                    .map(|(name, sd, attrs, etld1, _)| {
+                        (
+                            *name,
+                            is_high_risk_entity_or_domain(&session.db, *sd, attrs, etld1),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .zip(cases.iter().map(|c| c.4))
+                    .map(|((name, got), expected)| {
+                        assert_eq!(got, expected, "high-risk case {name}");
+                        (name, got)
+                    })
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(results.len(), 12);
+        assert!(results.iter().filter(|(_, high)| *high).count() >= 10);
+
+        // 端到端 prepare：chase.com（无 service_domain、social_custom）与 openai.com
+        // （平台政策）应 requires_reauth=true；普通 notes.example.org 应为 false。
+        seed_account(
+            &rt,
+            "Chase",
+            "https://www.chase.com/signin",
+            "chase-user",
+            "ChasePass#11",
+            Some("JBSWY3DPEHPK3PXP"),
+            Vec::new(),
+        );
+        seed_account(
+            &rt,
+            "OpenAI Matrix",
+            "https://platform.openai.com/login",
+            "oai-user",
+            "OaiPass#11",
+            Some("JBSWY3DPEHPK3PXP"),
+            Vec::new(),
+        );
+        seed_account(
+            &rt,
+            "Notes",
+            "https://notes.example.org/login",
+            "notes-user",
+            "NotesPass#11",
+            Some("JBSWY3DPEHPK3PXP"),
+            Vec::new(),
+        );
+
+        let chase_probe = make_probe(
+            "rd5504-chase-1",
+            "https://www.chase.com/signin",
+            "www.chase.com",
+            true,
+            true,
+            false,
+        );
+        let chase_approval = prepare_agentic_autofill(
+            &rt,
+            "ag1",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "www.chase.com",
+            AutofillIntent::CredentialsAndTotp,
+            None,
+            Some(chase_probe),
+        )
+        .unwrap();
+        assert!(chase_approval.requires_reauth, "chase.com 应强制二次核验");
+
+        let oai_probe = make_probe(
+            "rd5504-openai-1",
+            "https://platform.openai.com/login",
+            "platform.openai.com",
+            true,
+            true,
+            false,
+        );
+        let oai_approval = prepare_agentic_autofill(
+            &rt,
+            "ag1",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "platform.openai.com",
+            AutofillIntent::CredentialsAndTotp,
+            None,
+            Some(oai_probe),
+        )
+        .unwrap();
+        assert!(oai_approval.requires_reauth, "openai.com（平台政策）应强制二次核验");
+
+        let notes_probe = make_probe(
+            "rd5504-notes-1",
+            "https://notes.example.org/login",
+            "notes.example.org",
+            true,
+            true,
+            false,
+        );
+        let notes_approval = prepare_agentic_autofill(
+            &rt,
+            "ag1",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "notes.example.org",
+            AutofillIntent::CredentialsAndTotp,
+            None,
+            Some(notes_probe),
+        )
+        .unwrap();
+        assert!(!notes_approval.requires_reauth, "普通域不应强制二次核验");
     }
 }

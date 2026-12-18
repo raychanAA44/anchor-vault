@@ -6,6 +6,7 @@
 //! 响应体禁含 password/cvv/totp_secret/backup_codes 明文，只回 ref / 掩码 / 末四位。
 //! 仅确无宿主能力（biometric）保留 `not_implemented` + 具体缺口；其余一律真实 SQL。
 
+#[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,13 +42,29 @@ pub enum V6MaskingMode {
     Off,
 }
 
+#[cfg(not(test))]
 static MASKING_MODE: OnceLock<Mutex<V6MaskingMode>> = OnceLock::new();
 
+#[cfg(not(test))]
 fn masking_slot() -> &'static Mutex<V6MaskingMode> {
     MASKING_MODE.get_or_init(|| Mutex::new(V6MaskingMode::Balanced))
 }
 
-/// 读取当前进程内 V6 防窥掩码模式（只读，供内部模块如 Native Messaging 门控复用）。
+// RD-R5.5-04-CLOSEOUT：测试构建下 masking 改为线程局部，消除并行单测
+// 全局 setter 竞态；生产构建（#[cfg(not(test))]）仍走进程全局互斥锁，零行为变更。
+#[cfg(test)]
+thread_local! {
+    static TEST_MASKING_MODE: std::cell::Cell<V6MaskingMode> =
+        const { std::cell::Cell::new(V6MaskingMode::Balanced) };
+}
+
+/// 读取当前 V6 防窥掩码模式（只读，供内部模块如 Native Messaging 门控复用）。
+#[cfg(test)]
+pub(crate) fn current_masking_mode() -> V6MaskingMode {
+    TEST_MASKING_MODE.with(|cell| cell.get())
+}
+
+#[cfg(not(test))]
 pub(crate) fn current_masking_mode() -> V6MaskingMode {
     masking_slot()
         .lock()
@@ -55,6 +72,12 @@ pub(crate) fn current_masking_mode() -> V6MaskingMode {
         .unwrap_or(V6MaskingMode::Full)
 }
 
+#[cfg(test)]
+pub(crate) fn set_masking_mode_for_test(mode: V6MaskingMode) {
+    TEST_MASKING_MODE.with(|cell| cell.set(mode));
+}
+
+#[cfg(not(test))]
 pub(crate) fn set_masking_mode_for_test(mode: V6MaskingMode) {
     if let Ok(mut guard) = masking_slot().lock() {
         *guard = mode;
@@ -67,10 +90,16 @@ pub(crate) fn assert_sensitive_action_allowed(
     _state: &VaultRuntime,
     kind: &str,
 ) -> Result<(), IpcError> {
-    let mode = masking_slot()
-        .lock()
-        .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
-    if *mode == V6MaskingMode::Full {
+    #[cfg(test)]
+    let mode = current_masking_mode();
+    #[cfg(not(test))]
+    let mode = {
+        let guard = masking_slot()
+            .lock()
+            .map_err(|_| IpcError::storage("V6 掩码模式锁已中毒"))?;
+        *guard
+    };
+    if mode == V6MaskingMode::Full {
         return Err(IpcError {
             code: IpcErrorCode::ValidationFailed,
             message: format!("full 掩码模式下禁止明文操作: {kind}"),
@@ -1584,6 +1613,18 @@ pub struct V6MaskingModeResponse {
     pub reveal_blocked: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn set_masking_mode_inner(mode: V6MaskingMode) -> Result<V6MaskingModeResponse, IpcError> {
+    TEST_MASKING_MODE.with(|cell| cell.set(mode));
+    let blocked = mode == V6MaskingMode::Full;
+    Ok(V6MaskingModeResponse {
+        mode,
+        private_copy_blocked: blocked,
+        reveal_blocked: blocked,
+    })
+}
+
+#[cfg(not(test))]
 pub(crate) fn set_masking_mode_inner(mode: V6MaskingMode) -> Result<V6MaskingModeResponse, IpcError> {
     let mut guard = masking_slot()
         .lock()

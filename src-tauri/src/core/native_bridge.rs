@@ -611,6 +611,12 @@ impl NativeMessagingVaultProvider for AppNativeProvider {
         load_bridge_pair_secret(state.inner())
     }
 
+    fn is_high_risk_fill(&self, entity_id: &str, domain: &str) -> bool {
+        let state = self.app.state::<VaultRuntime>();
+        crate::core::native_messaging::VaultRuntimeNativeProvider::new(state.inner())
+            .is_high_risk_fill(entity_id, domain)
+    }
+
     fn request_high_risk_confirmation(
         &self,
         entity_id: &str,
