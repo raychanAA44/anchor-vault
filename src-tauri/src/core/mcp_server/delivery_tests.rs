@@ -40,6 +40,7 @@ use crate::core::entities::{
 };
 use crate::core::mcp_server::blind_exec::{
     execute_blind_command, kill_all_active_children, scrub_secret_four_encodings,
+    test_active_children_guard,
 };
 use crate::core::mcp_server::http_proxy::{
     assert_host_matches_whitelist, execute_domain_locked_http, execute_http_over_plain_stream,
@@ -150,6 +151,7 @@ fn blind_exec_four_encoding_anti_echo_scrubs_raw_base64_url_hex() {
 
 #[test]
 fn blind_exec_kill_all_active_children_terminates_running_child() {
+    let _guard = test_active_children_guard();
     let secret = Zeroizing::new("KillSwitchSecret-9988!".to_string());
     let handle = thread::spawn(move || {
         #[cfg(windows)]

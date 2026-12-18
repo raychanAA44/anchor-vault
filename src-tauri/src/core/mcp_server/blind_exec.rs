@@ -1006,6 +1006,15 @@ pub fn execute_blind_command_with_rotation(
 }
 
 #[cfg(test)]
+pub(crate) fn test_active_children_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GUARD
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod cleanroom_tests {
     use super::*;
 
@@ -1055,6 +1064,7 @@ mod cleanroom_tests {
 
     #[test]
     fn execute_blind_command_clears_host_env_and_scrubs_injected_secret() {
+        let _guard = test_active_children_guard();
         const SENTINEL_KEY: &str = "AV_HOST_LEAK_SENTINEL";
         const SENTINEL_VAL: &str = "host_secret_value_r414";
         const INJECTED_KEY: &str = "AV_TEST_BLIND_SECRET";
