@@ -3932,28 +3932,52 @@ mod tests {
         let err = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap_err();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         expire_cooldown(&dir);
+        let before_ms = envelope::now_millis();
         let err = VaultRuntime::prepare_unlock(&dir, "wrong passphrase 2!").unwrap_err();
+        let after_ms = envelope::now_millis();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
         assert_eq!(envelope.failed_attempts, 6);
+        assert!(envelope.active_cooldown_secs(after_ms).is_some());
+        // 毫秒夹逼：冷却时间戳由 prepare_unlock 入口时刻（Argon2id 之前捕获）
+        // 写入，必落在调用窗口内，与并发负载无关。
+        let until = envelope
+            .cooldown_until_ms
+            .expect("第 6 次应持久化冷却时间戳");
+        assert!(
+            until >= before_ms + 15_000 && until <= after_ms + 15_000,
+            "第 6 次冷却窗口应为 15s: until={until} before={before_ms} after={after_ms}"
+        );
+        assert_eq!(envelope.active_cooldown_secs(until - 15_000), Some(15));
         assert!(envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .is_some());
-        let retry = envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .unwrap();
-        assert!(retry <= 15 && retry >= 14, "第 6 次应为 15s，实际 {retry}");
+            .active_cooldown_secs(before_ms)
+            .is_some_and(|s| s >= 15));
+        assert!(envelope
+            .active_cooldown_secs(after_ms)
+            .is_some_and(|s| s <= 15));
 
         // 第 7 次：提升到 60s。
         expire_cooldown(&dir);
+        let before_ms = envelope::now_millis();
         let err = VaultRuntime::prepare_unlock(&dir, "wrong passphrase 3!").unwrap_err();
+        let after_ms = envelope::now_millis();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
         assert_eq!(envelope.failed_attempts, 7);
-        let retry = envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .unwrap();
-        assert!(retry <= 60 && retry >= 59, "第 7 次应为 60s，实际 {retry}");
+        let until = envelope
+            .cooldown_until_ms
+            .expect("第 7 次应持久化冷却时间戳");
+        assert!(
+            until >= before_ms + 60_000 && until <= after_ms + 60_000,
+            "第 7 次冷却窗口应为 60s: until={until} before={before_ms} after={after_ms}"
+        );
+        assert_eq!(envelope.active_cooldown_secs(until - 60_000), Some(60));
+        assert!(envelope
+            .active_cooldown_secs(before_ms)
+            .is_some_and(|s| s >= 60));
+        assert!(envelope
+            .active_cooldown_secs(after_ms)
+            .is_some_and(|s| s <= 60));
 
         // 正确口令解锁后清空计数。
         expire_cooldown(&dir);
