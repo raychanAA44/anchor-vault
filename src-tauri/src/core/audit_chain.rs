@@ -23,7 +23,7 @@ pub struct AuditIntegrityAlertDto {
     pub broken_at_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken_event_id: Option<String>,
-    /// `"hash_mismatch"` | `"prev_hash_gap"` | `"missing_genesis"`
+    /// `"hash_mismatch"` | `"prev_hash_gap"` | `"missing_genesis"` | `"verification_error"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +45,32 @@ pub struct AuditChainEntryDto {
     pub prev_hash: String,
     pub entry_hash: String,
     pub occurred_at: i64,
+}
+
+fn audit_integrity_recommendations() -> Vec<String> {
+    vec![
+        "立即核查本机运行环境，确认金库数据库文件是否曾被外部程序修改".to_string(),
+        "导出当前审计链记录留作安全取证，并检查近期高敏操作记录".to_string(),
+        "如确认存在异常篡改，请从最近可信快照恢复并立即轮换主口令".to_string(),
+    ]
+}
+
+/// 校验过程本身失败（审计表缺失、结构异常或读取失败）时返回 fail-closed 告警，
+/// 不得让调用方把“无法校验”静默视为完好。
+pub fn verification_error_alert(now_ms: i64) -> AuditIntegrityAlertDto {
+    AuditIntegrityAlertDto {
+        status: "broken".to_string(),
+        checked_count: 0,
+        broken_at_seq: None,
+        broken_event_id: None,
+        reason_code: Some("verification_error".to_string()),
+        human_reason: Some(
+            "审计链校验无法完成（审计表缺失、结构异常或存储读取失败），无法确认审计记录完整"
+                .to_string(),
+        ),
+        recommended_actions: audit_integrity_recommendations(),
+        verified_at_ms: now_ms,
+    }
 }
 
 /// R5-4 机器身份台账只读/写入结构体。
@@ -278,11 +304,7 @@ pub fn verify_audit_chain(
     let mut expected_seq = 1u64;
     let mut expected_prev_hash = GENESIS_PREV_HASH.to_string();
 
-    let default_recommendations = vec![
-        "立即核查本机运行环境，确认金库数据库文件是否曾被外部程序修改".to_string(),
-        "导出当前审计链记录留作安全取证，并检查近期高敏操作记录".to_string(),
-        "如确认存在异常篡改，请从最近可信快照恢复并立即轮换主口令".to_string(),
-    ];
+    let default_recommendations = audit_integrity_recommendations();
 
     for row in rows {
         let entry = row.map_err(|e| IpcError::storage(format!("解析审计行失败: {e}")))?;
@@ -793,5 +815,17 @@ mod tests {
         assert_eq!(alert.status, "ok");
         assert_eq!(alert.checked_count, 1);
     }
-}
 
+    #[test]
+    fn verification_error_alert_is_fail_closed() {
+        let alert = verification_error_alert(777);
+        assert_eq!(alert.status, "broken");
+        assert_eq!(alert.checked_count, 0);
+        assert_eq!(alert.broken_at_seq, None);
+        assert_eq!(alert.broken_event_id, None);
+        assert_eq!(alert.reason_code.as_deref(), Some("verification_error"));
+        assert!(alert.human_reason.is_some());
+        assert_eq!(alert.recommended_actions.len(), 3);
+        assert_eq!(alert.verified_at_ms, 777);
+    }
+}

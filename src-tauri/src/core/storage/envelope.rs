@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use argon2::Params;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::core::bip39;
 use crate::core::crypto::{
@@ -97,7 +97,7 @@ impl EnvelopeError {
 }
 
 /// 持久化信封结构（`vault.envelope` 的 JSON 真源）。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct VaultEnvelope {
     pub version: u32,
@@ -134,7 +134,7 @@ pub struct VaultEnvelope {
 }
 
 /// v2 双槽之一；密文字段在 `Debug` 中一律脱敏。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct EnvelopeV2Slot {
     pub kdf_salt_b64: String,

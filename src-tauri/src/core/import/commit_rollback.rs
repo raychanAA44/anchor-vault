@@ -696,17 +696,11 @@ impl<'a> Planner<'a> {
         let id = new_import_id("ent")?;
         let mut attributes = source.unwrap_or_else(|| {
             let mut parts = display_name.split_whitespace();
-            let first = parts.next().map(str::to_string);
-            let last = {
-                let rest = parts.collect::<Vec<_>>().join(" ");
-                (!rest.is_empty()).then_some(rest)
-            };
-            super::IdentityInput {
-                chinese_name: None,
-                first_name: first,
-                last_name: last,
-                ..super::IdentityInput::default()
-            }
+            let mut identity = super::IdentityInput::default();
+            identity.first_name = parts.next().map(str::to_string);
+            let rest = parts.collect::<Vec<_>>().join(" ");
+            identity.last_name = (!rest.is_empty()).then_some(rest);
+            identity
         });
         if attributes.chinese_name.is_none()
             && attributes.first_name.is_none()
@@ -718,16 +712,16 @@ impl<'a> Planner<'a> {
             id.clone(),
             safe_display(&display_name),
             EntityAttributes::Identity(IdentityAttributes {
-                chinese_name: attributes.chinese_name,
-                first_name: attributes.first_name,
-                last_name: attributes.last_name,
+                chinese_name: attributes.chinese_name.take(),
+                first_name: attributes.first_name.take(),
+                last_name: attributes.last_name.take(),
                 subject_type: SubjectType::NaturalPerson,
-                date_of_birth: attributes.date_of_birth,
+                date_of_birth: attributes.date_of_birth.take(),
                 incorporation_date: None,
-                nationality: attributes.nationality,
+                nationality: attributes.nationality.take(),
                 primary_address_id: address_id.map(str::to_string),
                 documents: Vec::new(),
-                notes: attributes.notes,
+                notes: attributes.notes.take(),
             }),
             self.now,
         );

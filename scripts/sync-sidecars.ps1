@@ -40,12 +40,14 @@ $sidecars = @(
         Bin = 'mail-bridge'
         Built = 'mail-bridge.exe'
         RelativeDest = 'src-tauri/binaries/mail-bridge-x86_64-pc-windows-msvc.exe'
+        Feature = $null
     },
     [pscustomobject]@{
         Package = 'anchor-vault'
         Bin = 'anchor-mcp-bridge'
         Built = 'anchor-mcp-bridge.exe'
         RelativeDest = 'src-tauri/binaries/anchor-mcp-bridge-x86_64-pc-windows-msvc.exe'
+        Feature = 'sidecar-build'
     }
 )
 
@@ -54,7 +56,11 @@ foreach ($sidecar in $sidecars) {
     # 从 src-tauri 目录调用以自动读取 BUILDING.md 固定的 .cargo/config.toml（ASCII target 与链接告警抑制）。
     Push-Location -LiteralPath (Join-Path $repoRoot 'src-tauri')
     try {
-        & cargo build --release -p $sidecar.Package --bin $sidecar.Bin
+        $cargoArgs = @('build', '--release', '-p', $sidecar.Package, '--bin', $sidecar.Bin)
+        if (-not [string]::IsNullOrWhiteSpace($sidecar.Feature)) {
+            $cargoArgs += @('--features', $sidecar.Feature)
+        }
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release -p $($sidecar.Package) --bin $($sidecar.Bin) 失败，退出码 $LASTEXITCODE"
         }

@@ -1158,7 +1158,7 @@ pub struct PassphraseStrengthReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct RecoverySlot {
     pub slot_id: String,
@@ -3893,7 +3893,7 @@ pub struct SyncConfigDto {
     pub webdav_tls_pinned_sha256: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSyncConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4860,5 +4860,4 @@ pub struct ExportPolicyPackResponse {
     pub sha256: String,
     pub policy_count: u32,
 }
-
 

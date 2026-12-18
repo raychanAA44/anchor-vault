@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::core::entities::FingerprintAlgo;
 use crate::core::fingerprint;
@@ -55,7 +56,7 @@ impl ImportRecordKind {
 }
 
 /// 解析后的地址输入（允许字段缺失，提交时补全占位）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct AddressInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -101,7 +102,7 @@ impl AddressInput {
 }
 
 /// 解析后的银行卡输入。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CardInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -127,7 +128,7 @@ impl CardInput {
 }
 
 /// 解析后的身份输入。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct IdentityInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chinese_name: Option<String>,
@@ -169,8 +170,10 @@ impl IdentityInput {
 }
 
 /// 单条规范化导入记录（仍含敏感明文，仅供内存内提交使用）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct ImportRecord {
+    /// 非敏枚举判别式（无秘密载荷），不参与擦除。
+    #[zeroize(skip)]
     pub kind: ImportRecordKind,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

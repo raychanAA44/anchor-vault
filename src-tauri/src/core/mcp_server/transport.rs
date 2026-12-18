@@ -397,10 +397,12 @@ impl Drop for ActiveConnectionGuard {
 
 #[cfg(windows)]
 mod win_pipe {
+    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
+    use std::sync::{Mutex, OnceLock};
 
     pub type Handle = isize;
     pub const INVALID_HANDLE_VALUE: Handle = -1;
@@ -410,6 +412,7 @@ mod win_pipe {
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     const PIPE_BUF_SIZE: u32 = 65_536;
 
@@ -473,30 +476,71 @@ mod win_pipe {
             .collect()
     }
 
-    pub struct PipeHandle(Handle);
+    fn live_counts() -> &'static Mutex<HashMap<String, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_instance_count(pipe_name: &str) -> usize {
+        live_counts()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(pipe_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn server_open_mode(first_instance: bool) -> u32 {
+        if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        }
+    }
+
+    pub struct PipeHandle(Handle, String);
 
     // SAFETY: Windows HANDLE 可跨线程移交所有权；单个连接仅由单线程同步请求-响应访问。
     unsafe impl Send for PipeHandle {}
 
     impl PipeHandle {
         pub fn create_server(pipe_name: &str) -> io::Result<Self> {
+            Self::create_server_inner(pipe_name, false)
+        }
+
+        /// 测试/显式首实例入口：无条件带 FILE_FLAG_FIRST_PIPE_INSTANCE。
+        #[cfg(test)]
+        pub fn create_first_server(pipe_name: &str) -> io::Result<Self> {
+            Self::create_server_inner(pipe_name, true)
+        }
+
+        fn create_server_inner(pipe_name: &str, force_first: bool) -> io::Result<Self> {
             let wide = encode_wide(pipe_name);
+            let mut counts = live_counts()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let has_live_instance = counts.get(pipe_name).copied().unwrap_or(0) > 0;
+            let first_instance = force_first || !has_live_instance;
+            let mut security =
+                crate::core::native_bridge::pipe_security::PipeSecurity::new()?;
             let h = unsafe {
                 CreateNamedPipeW(
                     wide.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
+                    server_open_mode(first_instance),
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     PIPE_BUF_SIZE,
                     PIPE_BUF_SIZE,
                     0,
-                    ptr::null_mut(),
+                    security.as_mut_ptr(),
                 )
             };
             if h == INVALID_HANDLE_VALUE || h == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(h))
+            *counts.entry(pipe_name.to_string()).or_insert(0) += 1;
+            Ok(Self(h, pipe_name.to_string()))
         }
 
         pub fn connect(&self) -> io::Result<()> {
@@ -534,7 +578,7 @@ mod win_pipe {
             if h == INVALID_HANDLE_VALUE || h == 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(h))
+            Ok(Self(h, String::new()))
         }
     }
 
@@ -603,11 +647,32 @@ mod win_pipe {
 
     impl Drop for PipeHandle {
         fn drop(&mut self) {
+            // 与 create_server_inner 共用同一把 live_counts 锁：先递减计数，
+            // 再在同一临界区内 CloseHandle，避免并发 Create 读到旧计数漏带首实例标志。
+            let mut counts_guard = if self.1.is_empty() {
+                None
+            } else {
+                Some(
+                    live_counts()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            };
+            if let (Some(counts), false) = (counts_guard.as_mut(), self.1.is_empty()) {
+                if let Some(count) = counts.get_mut(&self.1) {
+                    if *count <= 1 {
+                        counts.remove(&self.1);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
             if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
                 unsafe {
                     let _ = CloseHandle(self.0 as *mut std::ffi::c_void);
                 }
             }
+            drop(counts_guard);
         }
     }
 }
@@ -1011,5 +1076,70 @@ mod tests {
         server.stop();
         assert!(!server.is_running());
         assert!(server.endpoint().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_pipe_first_instance_claim_rejects_squatters_and_allows_same_server_followups() {
+        assert_eq!(win_pipe::server_open_mode(true), 0x0008_0003);
+        assert_eq!(win_pipe::server_open_mode(false), 0x0000_0003);
+        let name = format!(
+            r"\\.\pipe\anchor-vault-mcp-sec-test-{}-{}",
+            std::process::id(),
+            crate::mail::parser::now_millis()
+        );
+        let first = win_pipe::PipeHandle::create_first_server(&name).expect("first claim");
+        let duplicate = win_pipe::PipeHandle::create_first_server(&name)
+            .err()
+            .expect("duplicate first-instance claim must be rejected");
+        assert_eq!(duplicate.raw_os_error(), Some(5));
+        let next = win_pipe::PipeHandle::create_server(&name)
+            .expect("same server follow-up instance");
+        drop(next);
+        drop(first);
+        let reclaimed =
+            win_pipe::PipeHandle::create_first_server(&name).expect("reclaim after close");
+        drop(reclaimed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mcp_pipe_live_instance_count_tracks_and_serializes_create_drop() {
+        use std::sync::{Arc, Barrier};
+
+        let name = format!(
+            r"\\.\pipe\anchor-vault-mcp-count-test-{}-{}",
+            std::process::id(),
+            crate::mail::parser::now_millis()
+        );
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
+        let first = win_pipe::PipeHandle::create_server(&name).expect("first");
+        assert_eq!(win_pipe::live_instance_count(&name), 1);
+        let second = win_pipe::PipeHandle::create_server(&name).expect("second");
+        assert_eq!(win_pipe::live_instance_count(&name), 2);
+        drop(second);
+        assert_eq!(win_pipe::live_instance_count(&name), 1);
+        drop(first);
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let barrier = Arc::clone(&barrier);
+            let name = name.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..32 {
+                    let pipe = win_pipe::PipeHandle::create_server(&name)
+                        .expect("concurrent create");
+                    std::thread::yield_now();
+                    drop(pipe);
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("worker join");
+        }
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
     }
 }

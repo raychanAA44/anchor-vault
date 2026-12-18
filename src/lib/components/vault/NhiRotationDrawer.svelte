@@ -12,6 +12,7 @@
     showToast,
   } from "../../stores/appState.svelte";
   import { registerEscHandler } from "../../stores/navigationStore.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import {
     extractNhiErrorMessage,
@@ -212,13 +213,32 @@
     }
   }
 
+  const hasUnsavedDraft = $derived(
+    !appState.locked &&
+      nhiState.rotationDrawerOpen &&
+      !result &&
+      (step > 1 ||
+        Boolean(newSecret.trim()) ||
+        Boolean(reasonInput.trim()) ||
+        Boolean(reauthPassphrase.trim()) ||
+        confirmedPrepared),
+  );
+
   onMount(() => {
-    const unregister = registerEscHandler("nhi-rotation-drawer", () => {
+    const unregisterEsc = registerEscHandler("nhi-rotation-drawer", () => {
       if (!nhiState.rotationDrawerOpen) return false;
       handleClose();
       return true;
     });
-    return unregister;
+    const unregisterDirty = registerDirtyGuard(
+      "nhi-rotation-drawer",
+      zh ? "机器凭据零停机轮换" : "NHI secret rotation",
+      () => hasUnsavedDraft,
+    );
+    return () => {
+      unregisterEsc();
+      unregisterDirty();
+    };
   });
 </script>
 

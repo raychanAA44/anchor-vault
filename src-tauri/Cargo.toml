@@ -15,6 +15,14 @@ path = "src/main.rs"
 [[bin]]
 name = "anchor-mcp-bridge"
 path = "src/bin/anchor-mcp-bridge.rs"
+# Tauri v2 会把主包内非主程序的 [[bin]] 自动并入安装包，与 bundle.externalBin 重复。
+# required-features 使其不被默认 Tauri 打包候选选中；default 开启以保持 cargo build/test 原行为。
+# 注意：不要向 `tauri build` 显式传入 `--features sidecar-build`，否则自动候选会重新出现。
+required-features = ["sidecar-build"]
+
+[features]
+default = ["sidecar-build"]
+sidecar-build = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

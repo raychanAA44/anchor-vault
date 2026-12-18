@@ -2,6 +2,7 @@
 
 use super::*;
 use super::v6::assert_sensitive_action_allowed;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::core::storage::envelope;
 use crate::ipc::{
     PrepareRotationChallengeResponse, VaultEnvelopeInfo, VaultRotateMasterKeyRequest,
@@ -49,8 +50,12 @@ pub(crate) fn emit_audit_integrity_if_broken(app: &tauri::AppHandle, state: &Vau
 pub fn vault_audit_chain_status(
     state: State<'_, VaultRuntime>,
 ) -> Result<crate::core::audit_chain::AuditIntegrityAlertDto, IpcError> {
+    let now_ms = envelope::now_millis();
     state.with_session(|session| {
-        crate::core::audit_chain::verify_audit_chain(session.db.conn(), envelope::now_millis())
+        Ok(
+            crate::core::audit_chain::verify_audit_chain(session.db.conn(), now_ms)
+                .unwrap_or_else(|_| crate::core::audit_chain::verification_error_alert(now_ms)),
+        )
     })
 }
 
@@ -85,12 +90,14 @@ pub fn vault_machine_identity_list(
     state.with_session(|session| crate::core::audit_chain::list_machine_identities(session.db.conn()))
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ExportEmergencyKitPdfRequest {
     pub output_path: String,
     pub recovery_phrase_words: Vec<String>,
+    /// 非敏纸张规格枚举（无秘密载荷），不参与擦除。
     #[serde(default)]
+    #[zeroize(skip)]
     pub paper_size: crate::core::emergency_kit_pdf::EmergencyKitPaperSize,
     pub reauth: crate::ipc::VerifyReauthRequest,
     #[serde(default)]
@@ -152,7 +159,7 @@ pub fn vault_export_emergency_kit_pdf(
 
     let vault_id = state
         .envelope_snapshot()?
-        .and_then(|env| env.vault_id)
+        .and_then(|env| env.vault_id.clone())
         .unwrap_or_else(|| "offline-vault".to_string());
 
     let _ = app.emit(
@@ -1023,6 +1030,12 @@ mod tests {
     use crate::core::storage::envelope::VaultEnvelope;
     use crate::ipc::{Argon2Params, IpcErrorCode};
     use crate::runtime::VaultRuntime;
+
+    #[test]
+    fn p1_11_emergency_kit_request_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<ExportEmergencyKitPdfRequest>();
+    }
 
     const PASS: &str = "Security Preflight Pass 9!";
 

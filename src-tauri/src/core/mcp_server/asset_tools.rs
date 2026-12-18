@@ -141,6 +141,118 @@ fn sanitize_value_airlock(node: &mut Value, active_mail_otps: &[Zeroizing<String
     }
 }
 
+fn entity_in_locked_profile(db: &SqlCipherDb, entity_id: &str, locked_profile_id: &str) -> bool {
+    db.conn()
+        .query_row(
+            "SELECT 1 FROM entities WHERE id = ?1 AND archived_at IS NULL AND profile_id = ?2 LIMIT 1;",
+            params![entity_id, locked_profile_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+
+fn query_overview(
+    db: &SqlCipherDb,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT entity_type, COUNT(*) FROM entities \
+             WHERE archived_at IS NULL AND (?1 IS NULL OR profile_id = ?1) \
+             GROUP BY entity_type;",
+        )
+        .map_err(|e| IpcError::storage(format!("查询金库概览失败: {e}")))?;
+    let rows = stmt
+        .query_map(params![locked_profile_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|e| IpcError::storage(format!("读取金库概览行失败: {e}")))?;
+    let mut by_type = serde_json::Map::new();
+    let mut total: i64 = 0;
+    for (kind, count) in rows.flatten() {
+        total = total.saturating_add(count);
+        by_type.insert(kind, json!(count));
+    }
+    let edges_total: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM edges e \
+             JOIN entities ef ON ef.id = e.from_entity_id \
+             JOIN entities et ON et.id = e.to_entity_id \
+             WHERE (?1 IS NULL OR (ef.profile_id = ?1 AND et.profile_id = ?1));",
+            params![locked_profile_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let pending_proposals: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(1) FROM staging_proposals sp \
+             LEFT JOIN entities e ON e.id = sp.target_entity_id \
+             WHERE sp.status = 'pending' AND (?1 IS NULL OR e.profile_id = ?1);",
+            params![locked_profile_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(json!({
+        "entities_total": total,
+        "by_type": Value::Object(by_type),
+        "edges_total": edges_total,
+        "pending_proposals": pending_proposals,
+    }))
+}
+
+/// 实体环境变量绑定摘要：档案边界在 SQL 层先过滤再 LIMIT，避免先 LIMIT 200 再过滤造成漏项/计数漂移。
+pub fn env_bindings_summary_scoped(
+    db: &SqlCipherDb,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT id, entity_type, display_name, attributes_json FROM entities \
+             WHERE archived_at IS NULL AND entity_type != 'email' \
+               AND (?1 IS NULL OR profile_id = ?1) \
+             ORDER BY updated_at DESC LIMIT 200;",
+        )
+        .map_err(|e| IpcError::storage(format!("查询环境绑定摘要失败: {e}")))?;
+    let rows = stmt
+        .query_map(params![locked_profile_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| IpcError::storage(format!("读取环境绑定摘要行失败: {e}")))?;
+    let mut bindings = Vec::new();
+    for (id, entity_type, display_name, attr_raw) in rows.flatten() {
+        let attr_val: Value = serde_json::from_str(&attr_raw).unwrap_or(Value::Null);
+        let allowed_domains = http_proxy::extract_entity_allowed_domains(&attr_val);
+        let env_hint = display_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_string();
+        let env_var_hint = if env_hint.is_empty() {
+            "AV_SECRET".to_string()
+        } else {
+            format!("AV_{env_hint}")
+        };
+        bindings.push(json!({
+            "entity_id": id,
+            "entity_type": entity_type,
+            "display_name": display_name,
+            "env_var_hint": env_var_hint,
+            "allowed_domains": allowed_domains,
+        }));
+    }
+    Ok(json!({ "bindings": bindings, "count": bindings.len() }))
+}
+
 /// 1. `vault.query`（L0）：统一多维只读查询（零密料、零邮件正文）。
 pub fn vault_query(
     db: &SqlCipherDb,
@@ -201,13 +313,57 @@ pub fn vault_query_scoped(
         .trim()
         .to_ascii_lowercase();
 
+    if let Some(locked_pid) = locked_profile_id {
+        if matches!(mode.as_str(), "topology" | "rotation_impact") {
+            if let Some(eid) = args
+                .get("entity_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !entity_in_locked_profile(db, eid, locked_pid) {
+                    let _ = crate::core::audit_chain::append_audit_event(
+                        db.conn(),
+                        "mcp_scope_violation",
+                        "mcp_client",
+                        Some(locked_pid),
+                        &json!({
+                            "locked_profile_id": locked_pid,
+                            "attempted_entity_id": eid,
+                            "mode": mode,
+                        }),
+                        now_ms,
+                    );
+                    return Err(IpcError::validation_failed(format!(
+                        "SCOPE_VIOLATION: 外部 AI 会话边界已锁死于档案 {locked_pid}，禁止访问其它档案实体 {eid}"
+                    )));
+                }
+            }
+        }
+    }
+
     let mut out = match mode.as_str() {
         "entities" => query_entities(db, args, locked_profile_id)?,
-        "topology" => query_topology(db, args)?,
-        "audit" => query_audit(db, now_ms)?,
-        "billing" => query_billing(db, now_ms)?,
-        "recovery" => query_recovery(db)?,
-        "rotation_impact" => query_rotation_impact(db, args)?,
+        "topology" => query_topology(db, args, locked_profile_id)?,
+        "audit" => query_audit(db, now_ms, locked_profile_id)?,
+        "billing" => query_billing(db, now_ms, locked_profile_id)?,
+        "recovery" => query_recovery(db, locked_profile_id)?,
+        "rotation_impact" => query_rotation_impact(db, args, locked_profile_id)?,
+        "overview" => query_overview(db, locked_profile_id)?,
+        "env_bindings" => env_bindings_summary_scoped(db, locked_profile_id)?,
+        "risk_propagation" => {
+            let entity_id = args
+                .get("entity_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    IpcError::invalid_argument("vault.query(risk_propagation) 缺少 entity_id")
+                })?;
+            let report = risk::compute_risk_propagation_scoped(db, entity_id, locked_profile_id)?;
+            serde_json::to_value(report)
+                .map_err(|e| IpcError::storage(format!("序列化风险传导报告失败: {e}")))?
+        }
         other => {
             return Err(IpcError::invalid_argument(format!(
                 "不支持的 vault.query mode: {other}"
@@ -250,6 +406,11 @@ fn query_entities(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let exact_id = args
+        .get("exact_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
@@ -263,12 +424,13 @@ fn query_entities(
              FROM entities
              WHERE archived_at IS NULL
                AND (?1 IS NULL OR profile_id = ?1)
+               AND (?2 IS NULL OR id = ?2)
              ORDER BY updated_at DESC;",
         )
         .map_err(|e| IpcError::storage(format!("查询 entities 失败: {e}")))?;
 
     let rows = stmt
-        .query_map(params![locked_profile_id], |row| {
+        .query_map(params![locked_profile_id, exact_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -334,7 +496,11 @@ fn query_entities(
     }))
 }
 
-fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
+fn query_topology(
+    db: &SqlCipherDb,
+    args: &Value,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let entity_id = args
         .get("entity_id")
         .and_then(|v| v.as_str())
@@ -348,7 +514,14 @@ fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
         .clamp(1, 2) as usize;
 
     let root = repo::get_entity(db, entity_id)?;
-    let risk_report = risk::compute_risk_propagation(db, entity_id)?;
+    if let Some(locked_pid) = locked_profile_id {
+        if !entity_in_locked_profile(db, &root.entity.id, locked_pid) {
+            return Err(IpcError::validation_failed(format!(
+                "SCOPE_VIOLATION: 实体 {entity_id} 不属于已锁定档案 {locked_pid}"
+            )));
+        }
+    }
+    let risk_report = risk::compute_risk_propagation_scoped(db, entity_id, locked_profile_id)?;
 
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -378,9 +551,15 @@ fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                 ))
-            })
-            .map_err(|e| IpcError::storage(format!("读取拓扑边失败: {e}")))?;
+        })
+        .map_err(|e| IpcError::storage(format!("读取拓扑边失败: {e}")))?;
         for (eid, src, dst, rel) in rows.flatten() {
+            let neighbor_ref = if src == cur { dst.as_str() } else { src.as_str() };
+            if let Some(locked_pid) = locked_profile_id {
+                if !entity_in_locked_profile(db, neighbor_ref, locked_pid) {
+                    continue;
+                }
+            }
             if seen_edge_ids.insert(eid.clone()) {
                 collected_edges.push(json!({
                     "id": eid,
@@ -389,7 +568,7 @@ fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
                     "relation": rel,
                 }));
             }
-            let neighbor = if src == cur { dst } else { src };
+            let neighbor = neighbor_ref.to_string();
             if visited.insert(neighbor.clone()) {
                 queue.push_back((neighbor, depth + 1));
             }
@@ -399,8 +578,9 @@ fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
     let mut nodes = Vec::new();
     for nid in &visited {
         if let Ok(row) = db.conn().query_row(
-            "SELECT id, entity_type, display_name, lifecycle_status FROM entities WHERE id = ?1;",
-            params![nid],
+            "SELECT id, entity_type, display_name, lifecycle_status FROM entities \
+             WHERE id = ?1 AND (?2 IS NULL OR profile_id = ?2);",
+            params![nid, locked_profile_id],
             |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -431,14 +611,18 @@ fn query_topology(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
     }))
 }
 
-fn query_audit(db: &SqlCipherDb, now_ms: i64) -> Result<Value, IpcError> {
+fn query_audit(
+    db: &SqlCipherDb,
+    now_ms: i64,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let stale_cutoff = now_ms - STALE_CREDENTIAL_DAYS * DAY_MS;
 
     let total_entities: i64 = db
         .conn()
         .query_row(
-            "SELECT COUNT(1) FROM entities WHERE archived_at IS NULL;",
-            [],
+            "SELECT COUNT(1) FROM entities WHERE archived_at IS NULL AND (?1 IS NULL OR profile_id = ?1);",
+            params![locked_profile_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -446,8 +630,10 @@ fn query_audit(db: &SqlCipherDb, now_ms: i64) -> Result<Value, IpcError> {
     let pending_proposals: i64 = db
         .conn()
         .query_row(
-            "SELECT COUNT(1) FROM staging_proposals WHERE status = 'pending';",
-            [],
+            "SELECT COUNT(1) FROM staging_proposals sp \
+             LEFT JOIN entities e ON e.id = sp.target_entity_id \
+             WHERE sp.status = 'pending' AND (?1 IS NULL OR e.profile_id = ?1);",
+            params![locked_profile_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
@@ -459,10 +645,11 @@ fn query_audit(db: &SqlCipherDb, now_ms: i64) -> Result<Value, IpcError> {
         "SELECT pwd_hmac, COUNT(1) AS cnt
          FROM entities
          WHERE archived_at IS NULL AND pwd_hmac IS NOT NULL AND pwd_hmac != ''
+           AND (?1 IS NULL OR profile_id = ?1)
          GROUP BY pwd_hmac
          HAVING cnt > 1;",
     ) {
-        if let Ok(rows) = stmt.query_map([], |r| Ok(r.get::<_, i64>(1)?)) {
+        if let Ok(rows) = stmt.query_map(params![locked_profile_id], |r| Ok(r.get::<_, i64>(1)?)) {
             for cnt in rows.flatten() {
                 reuse_groups += 1;
                 findings.push(json!({
@@ -479,9 +666,10 @@ fn query_audit(db: &SqlCipherDb, now_ms: i64) -> Result<Value, IpcError> {
         "SELECT id, display_name, entity_type
          FROM entities
          WHERE archived_at IS NULL AND updated_at > 0 AND updated_at < ?1
+           AND (?2 IS NULL OR profile_id = ?2)
          ORDER BY updated_at ASC LIMIT 30;",
     ) {
-        if let Ok(rows) = stmt.query_map(params![stale_cutoff], |r| {
+        if let Ok(rows) = stmt.query_map(params![stale_cutoff, locked_profile_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -522,19 +710,24 @@ fn query_audit(db: &SqlCipherDb, now_ms: i64) -> Result<Value, IpcError> {
     }))
 }
 
-fn query_billing(db: &SqlCipherDb, _now_ms: i64) -> Result<Value, IpcError> {
+fn query_billing(
+    db: &SqlCipherDb,
+    _now_ms: i64,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let mut stmt = db
         .conn()
         .prepare(
             "SELECT id, entity_type, display_name, attributes_json, lifecycle_status
              FROM entities
              WHERE archived_at IS NULL
+               AND (?1 IS NULL OR profile_id = ?1)
              ORDER BY updated_at DESC;",
         )
         .map_err(|e| IpcError::storage(format!("查询 billing 实体失败: {e}")))?;
 
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![locked_profile_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -600,19 +793,23 @@ fn query_billing(db: &SqlCipherDb, _now_ms: i64) -> Result<Value, IpcError> {
     }))
 }
 
-fn query_recovery(db: &SqlCipherDb) -> Result<Value, IpcError> {
+fn query_recovery(
+    db: &SqlCipherDb,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let mut stmt = db
         .conn()
         .prepare(
             "SELECT id, entity_type, display_name, attributes_json
              FROM entities
              WHERE archived_at IS NULL
+               AND (?1 IS NULL OR profile_id = ?1)
              ORDER BY updated_at DESC;",
         )
         .map_err(|e| IpcError::storage(format!("查询 recovery 实体失败: {e}")))?;
 
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![locked_profile_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -679,7 +876,11 @@ fn query_recovery(db: &SqlCipherDb) -> Result<Value, IpcError> {
     }))
 }
 
-fn query_rotation_impact(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcError> {
+fn query_rotation_impact(
+    db: &SqlCipherDb,
+    args: &Value,
+    locked_profile_id: Option<&str>,
+) -> Result<Value, IpcError> {
     let entity_id = args
         .get("entity_id")
         .and_then(|v| v.as_str())
@@ -690,7 +891,14 @@ fn query_rotation_impact(db: &SqlCipherDb, args: &Value) -> Result<Value, IpcErr
         })?;
 
     let detail = repo::get_entity(db, entity_id)?;
-    let report = risk::compute_risk_propagation(db, entity_id)?;
+    if let Some(locked_pid) = locked_profile_id {
+        if !entity_in_locked_profile(db, &detail.entity.id, locked_pid) {
+            return Err(IpcError::validation_failed(format!(
+                "SCOPE_VIOLATION: 实体 {entity_id} 不属于已锁定档案 {locked_pid}"
+            )));
+        }
+    }
+    let report = risk::compute_risk_propagation_scoped(db, entity_id, locked_profile_id)?;
 
     let mut steps = vec![
         format!("1. 为 {} ({}) 生成新凭据并暂存轮换提案", detail.entity.display_name, detail.entity.id),

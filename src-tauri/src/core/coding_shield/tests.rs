@@ -138,11 +138,18 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
     assert_eq!(detected2[0].status, ToolProtectionStatus::Protected);
     assert!(detected2[0].backup_available);
 
-    // ADV-12：硬拦截 .env / 私钥 / 云凭据，并输出机器可读替代指引
+    // ADV-12：硬拦截 .env / 私钥 / 云凭据 / 重定向切词 / 宿主配置 / 环境变量导出，并输出机器可读替代指引
     for blocked_event in [
         r#"{"tool_name":"Read","tool_input":{"file_path":"D:/proj/.env"}}"#,
         r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.ssh/id_rsa"}}"#,
         r#"{"tool_name":"Bash","tool_input":{"command":"cat ~/.aws/credentials"}}"#,
+        r#"{"tool_name":"Bash","tool_input":{"command":"cat<.env"}}"#,
+        r#"{"tool_name":"Bash","tool_input":{"command":"echo $(cat .env)"}}"#,
+        r#"{"tool_name":"Bash","tool_input":{"command":"printenv"}}"#,
+        r#"{"tool_name":"Bash","tool_input":{"command":"Get-ChildItem Env:"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.cursor/mcp.json"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.claude.json"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"D:/vault/vault.bio_slot.json"}}"#,
     ] {
         let dec = evaluate_coding_guard_event(blocked_event);
         assert!(dec.blocked, "must block: {blocked_event}");
@@ -156,6 +163,15 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
         assert!(rem.suggested_tools.contains(&"exec.cli".to_string()));
         assert_eq!(rem.pointer_format, "av://<entity_id>/<field>");
     }
+
+    // Fail-Closed：畸形 Hook JSON 必须拒绝放行
+    let malformed = evaluate_coding_guard_event("{not-valid-json");
+    assert!(malformed.blocked);
+    assert_eq!(malformed.decision, "block");
+    assert_eq!(
+        malformed.reason_code.as_deref(),
+        Some("ANCHOR_VAULT_SECRETLESS_MALFORMED_HOOK")
+    );
 
     // 放行安全模板与源码
     for allowed_event in [

@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { appState, showToast } from "../../stores/appState.svelte";
+  import { appState, showPrivacyMaskBlockedToast } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
@@ -59,11 +59,7 @@
 
   function startEdit(field: EditableAccountField, currentVal: string) {
     if (fullMaskBlocked && field === "password_value") {
-      showToast(
-        zh
-          ? "全防窥态已阻断编辑明文密码（PRIVACY_MASK_BLOCKED）"
-          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
-      );
+      showPrivacyMaskBlockedToast("编辑明文密码", "Edit plaintext password");
       return;
     }
     editingField = field;
@@ -100,11 +96,7 @@
 
   function copyVal(leaseKey: string, val: string, label: string) {
     if (fullMaskBlocked) {
-      showToast(
-        zh
-          ? "全防窥态已阻断明文复制（PRIVACY_MASK_BLOCKED）"
-          : "Blocked in full privacy mask (PRIVACY_MASK_BLOCKED)",
-      );
+      showPrivacyMaskBlockedToast("复制明文字段", "Copy plaintext field");
       return;
     }
     if (!val) return;

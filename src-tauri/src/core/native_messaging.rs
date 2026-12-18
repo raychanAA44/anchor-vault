@@ -28,11 +28,13 @@ pub const MAX_NATIVE_FRAME_BYTES: usize = 65_536;
 /// Native Messaging 协议版本号。
 pub const NATIVE_PROTOCOL_VERSION: u8 = 1;
 
-/// 常见双段公共后缀，用于零依赖 eTLD+1 归约（与 `protocol.js` 同构）。
+/// 常见公共后缀（含共享托管多租户边界），用于零依赖 eTLD+1 归约（与 `protocol.js` 同构）。
 const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "co.jp",
-    "ne.jp", "or.jp", "com.au", "net.au", "org.au", "com.hk", "com.tw", "com.sg", "co.kr",
-    "com.br",
+    "s3.amazonaws.com", "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn",
+    "gov.cn", "co.jp", "ne.jp", "or.jp", "com.au", "net.au", "org.au", "com.hk", "com.tw",
+    "com.sg", "co.kr", "com.br", "github.io", "vercel.app", "netlify.app", "pages.dev",
+    "workers.dev", "herokuapp.com", "web.app", "firebaseapp.com", "azurewebsites.net",
+    "cloudfront.net",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,18 +215,50 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
 /// 从已规范化的 host 提取 eTLD+1 归约键（与 `protocol.js` 同构）。
 pub fn extract_etld1(host: &str) -> String {
     let labels: Vec<&str> = host.split('.').collect();
+    // S3 虚拟主机端点（s3.amazonaws.com / s3.<region> / dualstack / s3-<region> /
+    // website / .com.cn 及带点桶）以完整主机为租户键，不同 bucket/region/alias 不归一为同一站；
+    // 未知 amazonaws S3 形态 fail-closed 同样保留完整主机。
+    let aws_root = if labels.len() >= 3
+        && labels[labels.len() - 3] == "amazonaws"
+        && labels[labels.len() - 2] == "com"
+        && labels[labels.len() - 1] == "cn"
+    {
+        3
+    } else if labels.len() >= 2
+        && labels[labels.len() - 2] == "amazonaws"
+        && labels[labels.len() - 1] == "com"
+    {
+        2
+    } else {
+        0
+    };
+    if aws_root > 0
+        && labels[..labels.len() - aws_root]
+            .iter()
+            .any(|l| l.starts_with("s3"))
+    {
+        return host.to_string();
+    }
+    for suffix in MULTI_PART_PUBLIC_SUFFIXES {
+        let n = suffix.matches('.').count() + 1;
+        if labels.len() >= n {
+            let tail = labels[labels.len() - n..].join(".");
+            if tail == *suffix {
+                if labels.len() == n {
+                    return host.to_string();
+                }
+                return format!("{}.{}", labels[labels.len() - n - 1], tail);
+            }
+        }
+    }
     if labels.len() <= 2 {
         return host.to_string();
     }
-    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if MULTI_PART_PUBLIC_SUFFIXES.contains(&last2.as_str()) && labels.len() >= 3 {
-        return format!(
-            "{}.{}",
-            labels[labels.len() - 3],
-            last2
-        );
-    }
-    last2
+    format!(
+        "{}.{}",
+        labels[labels.len() - 2],
+        labels[labels.len() - 1]
+    )
 }
 
 /// 判断两个已规范化域名是否属于同一主机或同一 eTLD+1 站点。
@@ -1252,5 +1286,89 @@ mod tests {
         assert_eq!(locked_resp["error"]["code"], "crypto_locked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etld1_shared_hosting_tenant_boundaries_and_legacy_suffixes() {
+        // 共享托管后缀必须作为租户边界：alice.suffix 与 bob.suffix 不同站，子域归属租户。
+        for suffix in [
+            "github.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev",
+            "herokuapp.com", "web.app", "firebaseapp.com", "azurewebsites.net", "cloudfront.net",
+        ] {
+            let alice = format!("alice.{suffix}");
+            let bob = format!("bob.{suffix}");
+            let login = format!("login.{alice}");
+            assert_eq!(extract_etld1(&alice), alice, "{suffix}");
+            assert_eq!(extract_etld1(&login), alice, "{suffix}");
+            assert!(domains_match(&alice, &login), "{suffix}");
+            assert!(!domains_match(&alice, &bob), "{suffix}");
+        }
+        // S3 虚拟主机端点：租户键为完整主机；不同 bucket/region/alias/带点桶都不同站。
+        for ep in [
+            "s3.amazonaws.com",
+            "s3.us-east-1.amazonaws.com",
+            "s3.us-east-1.amazonaws.com.cn",
+            "s3.dualstack.us-east-1.amazonaws.com",
+            "s3.dualstack.us-east-1.amazonaws.com.cn",
+            "s3-us-west-2.amazonaws.com",
+            "s3.website.amazonaws.com",
+            "s3.website-us-east-1.amazonaws.com",
+            "s3.website.us-east-1.amazonaws.com",
+            "s3-website.us-east-1.amazonaws.com",
+            "s3-website-us-east-1.amazonaws.com",
+            "s3-accelerate.amazonaws.com",
+        ] {
+            let alice = format!("alice.{ep}");
+            let evil = format!("evil.{ep}");
+            assert_eq!(extract_etld1(&alice), alice, "{ep}");
+            assert_eq!(extract_etld1(&evil), evil, "{ep}");
+            assert!(!domains_match(&alice, &evil), "{ep}");
+            let dotted = format!("x.{alice}");
+            assert_eq!(extract_etld1(&dotted), dotted, "{ep}");
+            assert!(!domains_match(&alice, &dotted), "{ep}");
+        }
+        for (a, b) in [
+            ("alice.s3.amazonaws.com", "evil.s3.amazonaws.com"),
+            ("alice.s3.us-east-1.amazonaws.com", "evil.s3.us-east-1.amazonaws.com"),
+            ("alice.s3.us-east-1.amazonaws.com", "alice.s3.eu-west-1.amazonaws.com"),
+            ("alice.s3.amazonaws.com", "alice.s3.us-east-1.amazonaws.com"),
+            ("alice.s3.us-east-1.amazonaws.com", "alice.s3.dualstack.us-east-1.amazonaws.com"),
+            ("alice.s3.us-east-1.amazonaws.com", "alice.s3-website-us-east-1.amazonaws.com"),
+            ("alice.s3.us-east-1.amazonaws.com.cn", "alice.s3.cn-north-1.amazonaws.com.cn"),
+            ("alice.s3.us-east-1.amazonaws.com.cn", "evil.s3.us-east-1.amazonaws.com.cn"),
+            ("alice.s3.eu-west-1.amazonaws.com", "evil.s3.us-east-1.amazonaws.com"),
+            ("my.bucket.s3.amazonaws.com", "evil.bucket.s3.amazonaws.com"),
+            ("my.bucket.s3.amazonaws.com", "my.bucket.s3.us-east-1.amazonaws.com"),
+            ("my.bucket.s3.us-east-1.amazonaws.com", "my.bucket.s3.eu-west-1.amazonaws.com"),
+            ("my.bucket.s3.amazonaws.com", "sub.my.bucket.s3.amazonaws.com"),
+            ("bucket-a.s3.amazonaws.com", "sub.bucket-a.s3.amazonaws.com"),
+            ("alice.s3-website.eu-west-1.amazonaws.com", "evil.s3-website.eu-west-1.amazonaws.com"),
+            ("alice.s3.website.amazonaws.com", "evil.s3.website.amazonaws.com"),
+            ("alice.s3.website-us-east-1.amazonaws.com", "evil.s3.website-us-east-1.amazonaws.com"),
+        ] {
+            assert!(!domains_match(a, b), "{a} vs {b}");
+        }
+        for h in [
+            "my.bucket.s3.amazonaws.com",
+            "my.bucket.s3.us-east-1.amazonaws.com",
+            "sub.my.bucket.s3.amazonaws.com",
+            "s3.amazonaws.com",
+            "s3.us-east-1.amazonaws.com",
+            "s3.amazonaws.com.cn",
+            "s3.us-east-1.amazonaws.com.cn",
+        ] {
+            assert_eq!(extract_etld1(h), h);
+        }
+        assert!(domains_match("alice.s3.us-east-1.amazonaws.com", "alice.s3.us-east-1.amazonaws.com"));
+        assert!(domains_match("my.bucket.s3.us-east-1.amazonaws.com", "my.bucket.s3.us-east-1.amazonaws.com"));
+        assert!(!domains_match("bucket-a.s3.amazonaws.com.evil.com", "bucket-a.s3.amazonaws.com"));
+        // 既有 co.uk 等双段后缀规则与普通域名不回归。
+        assert_eq!(extract_etld1("portal.service.co.uk"), "service.co.uk");
+        assert_eq!(extract_etld1("service.co.uk"), "service.co.uk");
+        assert!(domains_match("portal.service.co.uk", "service.co.uk"));
+        assert!(!domains_match("portal.other.co.uk", "portal.service.co.uk"));
+        assert_eq!(extract_etld1("login.example.com"), "example.com");
+        assert!(domains_match("login.example.com", "example.com"));
+        assert!(!domains_match("example.com.evil.com", "example.com"));
     }
 }

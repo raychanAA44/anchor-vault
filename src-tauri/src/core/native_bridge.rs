@@ -58,6 +58,310 @@ pub fn default_native_bridge_endpoint() -> String {
     }
 }
 
+/// Windows Named Pipe 服务端安全描述符：仅当前用户、SYSTEM 与 Administrators 可访问。
+/// 使用显式保护 DACL（`D:P`），不继承其它 ACE；每次建管道独立构造并随句柄创建后释放。
+#[cfg(windows)]
+pub(crate) mod pipe_security {
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(crate) fn current_user_sid_string() -> io::Result<String> {
+        unsafe {
+            let mut token = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if needed == 0 {
+                let err = io::Error::last_os_error();
+                let _ = CloseHandle(token);
+                return Err(err);
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            if GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                let err = io::Error::last_os_error();
+                let _ = CloseHandle(token);
+                return Err(err);
+            }
+            let sid = ptr::read_unaligned(buffer.as_ptr() as *const *mut c_void);
+            let mut sid_string: *mut u16 = ptr::null_mut();
+            if ConvertSidToStringSidW(sid, &mut sid_string) == 0 || sid_string.is_null() {
+                let err = io::Error::last_os_error();
+                let _ = CloseHandle(token);
+                return Err(err);
+            }
+            let mut len = 0usize;
+            while *sid_string.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, len));
+            let _ = LocalFree(sid_string as *mut c_void);
+            let _ = CloseHandle(token);
+            Ok(text)
+        }
+    }
+
+    pub(crate) fn current_user_sddl() -> io::Result<String> {
+        let sid = current_user_sid_string()?;
+        Ok(format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})"
+        ))
+    }
+
+    pub(crate) struct PipeSecurity {
+        attrs: SecurityAttributes,
+        sd: *mut c_void,
+    }
+
+    // SAFETY: SecurityAttributes/SD 内存只在 CreateNamedPipeW 调用期间只读传入；
+    // 句柄创建完成后由 Drop 统一 LocalFree，不跨线程共享可变状态。
+    unsafe impl Send for PipeSecurity {}
+
+    impl PipeSecurity {
+        pub(crate) fn new() -> io::Result<Self> {
+            let sddl = encode_wide(&current_user_sddl()?);
+            let mut sd = ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || sd.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let attrs = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd,
+                b_inherit_handle: 0,
+            };
+            Ok(Self { attrs, sd })
+        }
+
+        pub(crate) fn as_mut_ptr(&mut self) -> *mut c_void {
+            &mut self.attrs as *mut _ as *mut c_void
+        }
+
+        #[cfg(test)]
+        pub(crate) fn dacl_sddl(&self) -> io::Result<String> {
+            const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd: *mut c_void,
+                    revision: u32,
+                    security_information: u32,
+                    string_sd: *mut *mut u16,
+                    string_sd_len: *mut u32,
+                ) -> i32;
+            }
+            let mut text: *mut u16 = ptr::null_mut();
+            let ok = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    self.sd,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 || text.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0usize;
+            unsafe {
+                while *text.add(len) != 0 {
+                    len += 1;
+                }
+                let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                let _ = LocalFree(text as *mut c_void);
+                Ok(out)
+            }
+        }
+    }
+
+    impl Drop for PipeSecurity {
+        fn drop(&mut self) {
+            if !self.sd.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.sd);
+                }
+            }
+        }
+    }
+}
+
+/// 桌面 GUI 单实例与既有窗口唤起（仅 Windows）。
+/// Native Host / MCP stdio 分支在 `main` 中早退，不经过这里，因此不会占用 GUI 互斥量。
+#[cfg(windows)]
+pub(crate) mod single_instance {
+    use std::io;
+    use std::sync::OnceLock;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE,
+    };
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, MUTEX_ALL_ACCESS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    pub(crate) const DESKTOP_SINGLE_INSTANCE_MUTEX: &str =
+        r"Local\AnchorVault.Desktop.SingleInstance.v1";
+    pub(crate) const DESKTOP_WINDOW_TITLE: &str = "Anchor Vault";
+
+    static DESKTOP_INSTANCE: OnceLock<InstanceMutex> = OnceLock::new();
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(crate) struct InstanceMutex(HANDLE);
+
+    // SAFETY: HANDLE 只是内核对象句柄；静态仅保存所有权，关闭发生在进程退出/Drop。
+    unsafe impl Send for InstanceMutex {}
+    unsafe impl Sync for InstanceMutex {}
+
+    impl Drop for InstanceMutex {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// 尝试获取命名互斥量；`Ok(None)` 表示其它进程/实例已持有。
+    pub(crate) fn try_acquire_named(name: &str) -> io::Result<Option<InstanceMutex>> {
+        let wide = encode_wide(name);
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+            .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+        let last_error = unsafe { GetLastError() };
+        if last_error == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Ok(None);
+        }
+        Ok(Some(InstanceMutex(handle)))
+    }
+
+    pub(crate) fn is_running_named(name: &str) -> bool {
+        let wide = encode_wide(name);
+        match unsafe { OpenMutexW(MUTEX_ALL_ACCESS, false, PCWSTR(wide.as_ptr())) } {
+            Ok(handle) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn desktop_instance_running() -> bool {
+        DESKTOP_INSTANCE.get().is_some() || is_running_named(DESKTOP_SINGLE_INSTANCE_MUTEX)
+    }
+
+    /// GUI 启动入口调用：首个实例拿到互斥量后在整个进程生命周期持有。
+    pub(crate) fn acquire_desktop_single_instance() -> bool {
+        if DESKTOP_INSTANCE.get().is_some() {
+            return true;
+        }
+        match try_acquire_named(DESKTOP_SINGLE_INSTANCE_MUTEX) {
+            Ok(Some(mutex)) => {
+                let _ = DESKTOP_INSTANCE.set(mutex);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 唤起既有桌面主窗口：最小化/托盘隐藏时恢复显示并尝试置前。
+    pub(crate) fn focus_existing_desktop_window() -> bool {
+        let title = encode_wide(DESKTOP_WINDOW_TITLE);
+        let hwnd = match unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            Ok(hwnd) if !hwnd.is_invalid() => hwnd,
+            _ => return false,
+        };
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserBridgeStatusDto {
     pub desktop_service_ready: bool,
@@ -129,12 +433,14 @@ impl NativeMessagingVaultProvider for AppNativeProvider {
 
 #[cfg(windows)]
 mod win_pipe {
+    use std::collections::HashMap;
     use std::io::{self, Read, Write};
+    use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_NO_DATA};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -151,29 +457,82 @@ mod win_pipe {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub struct PipeHandle(windows::Win32::Foundation::HANDLE);
+    fn live_counts() -> &'static Mutex<HashMap<String, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_instance_count(pipe_name: &str) -> usize {
+        live_counts()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(pipe_name)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 仅当本进程当前没有任何同名实例存活时才用 FIRST 标志抢占首实例；
+    /// 同一服务端后续实例（连接后补位）不加该标志，否则会被系统以 ERROR_ACCESS_DENIED 拒绝。
+    fn pipe_open_mode(first_instance: bool) -> windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES {
+        if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_mode_flags(first_instance: bool) -> u32 {
+        pipe_open_mode(first_instance).0
+    }
+
+    pub struct PipeHandle(
+        windows::Win32::Foundation::HANDLE,
+        String,
+    );
 
     unsafe impl Send for PipeHandle {}
 
     impl PipeHandle {
         pub fn create_server(pipe_name: &str) -> io::Result<Self> {
+            Self::create_server_inner(pipe_name, false)
+        }
+
+        /// 测试/显式首实例入口：无条件带 FILE_FLAG_FIRST_PIPE_INSTANCE。
+        #[cfg(test)]
+        pub fn create_first_server(pipe_name: &str) -> io::Result<Self> {
+            Self::create_server_inner(pipe_name, true)
+        }
+
+        fn create_server_inner(pipe_name: &str, force_first: bool) -> io::Result<Self> {
             let wide = encode_wide(pipe_name);
+            let mut counts = live_counts()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let has_live_instance = counts.get(pipe_name).copied().unwrap_or(0) > 0;
+            let first_instance = force_first || !has_live_instance;
+            let mut security = super::pipe_security::PipeSecurity::new()?;
             let h = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
+                    pipe_open_mode(first_instance),
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     PIPE_BUF_SIZE,
                     PIPE_BUF_SIZE,
                     0,
-                    None,
+                    Some(
+                        security.as_mut_ptr()
+                            as *const windows::Win32::Security::SECURITY_ATTRIBUTES,
+                    ),
                 )
             };
             if h.is_invalid() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(h))
+            *counts.entry(pipe_name.to_string()).or_insert(0) += 1;
+            Ok(Self(h, pipe_name.to_string()))
         }
 
         pub fn wait_client(&self) -> io::Result<()> {
@@ -204,7 +563,7 @@ mod win_pipe {
             if h.is_invalid() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(h))
+            Ok(Self(h, String::new()))
         }
     }
 
@@ -257,11 +616,32 @@ mod win_pipe {
 
     impl Drop for PipeHandle {
         fn drop(&mut self) {
+            // 与 create_server_inner 共用同一把 live_counts 锁：先递减计数，
+            // 再在同一临界区内 CloseHandle，避免并发 Create 读到旧计数漏带首实例标志。
+            let mut counts_guard = if self.1.is_empty() {
+                None
+            } else {
+                Some(
+                    live_counts()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            };
+            if let (Some(counts), false) = (counts_guard.as_mut(), self.1.is_empty()) {
+                if let Some(count) = counts.get_mut(&self.1) {
+                    if *count <= 1 {
+                        counts.remove(&self.1);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
             if !self.0.is_invalid() {
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
             }
+            drop(counts_guard);
         }
     }
 }
@@ -408,6 +788,12 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
 }
 
 fn spawn_desktop_app() -> std::io::Result<()> {
+    #[cfg(windows)]
+    if single_instance::desktop_instance_running() {
+        // 已有 GUI 实例（哪怕管道暂时不可达）优先唤起既有窗口，绝不再拉起第二个桌面进程。
+        let _ = single_instance::focus_existing_desktop_window();
+        return Ok(());
+    }
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
     #[cfg(windows)]
@@ -1043,5 +1429,113 @@ mod tests {
         let val = read_native_frame(&mut Cursor::new(w)).unwrap();
         assert_eq!(val["status"], "desktop_offline");
         assert_eq!(val["locked"], true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_dacl_is_user_only_and_first_instance_claim_is_exclusive() {
+        let sid = pipe_security::current_user_sid_string().expect("current user sid");
+        let sddl = pipe_security::current_user_sddl().expect("current user sddl");
+        assert!(sddl.starts_with("D:P("));
+        assert!(sddl.contains("(A;;GA;;;SY)"));
+        assert!(sddl.contains("(A;;GA;;;BA)"));
+        assert!(sddl.contains(&format!("(A;;GA;;;{sid})")));
+        assert!(!sddl.contains(";;;WD)"));
+        assert!(!sddl.contains(";;;AU)"));
+
+        let security = pipe_security::PipeSecurity::new().expect("pipe security");
+        let round = security.dacl_sddl().expect("dacl round trip");
+        assert!(round.starts_with("D:P"));
+        // 管理员账号的 SID 回读时可能被系统折叠为 SDDL 别名（如 LA），只校验 ACE 数量与拒绝面。
+        assert_eq!(round.matches("(A;;GA;;;").count(), 3, "round={round}");
+        assert!(round.contains("(A;;GA;;;SY)"));
+        assert!(round.contains("(A;;GA;;;BA)"));
+        assert!(!round.contains(";;;WD)"));
+
+        let name = format!(
+            r"\\.\pipe\anchor-vault-native-sec-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        let first = win_pipe::PipeHandle::create_first_server(&name).expect("first instance");
+        let duplicate = win_pipe::PipeHandle::create_first_server(&name)
+            .err()
+            .expect("duplicate first-instance claim must be rejected");
+        assert_eq!(duplicate.raw_os_error(), Some(5));
+        let next = win_pipe::PipeHandle::create_server(&name)
+            .expect("same server may create follow-up instances");
+        assert_eq!(win_pipe::open_mode_flags(true) & 0x0008_0000, 0x0008_0000);
+        assert_eq!(win_pipe::open_mode_flags(false) & 0x0008_0000, 0);
+        drop(next);
+        drop(first);
+        let reclaimed =
+            win_pipe::PipeHandle::create_first_server(&name).expect("reclaim after close");
+        drop(reclaimed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_live_instance_count_tracks_and_serializes_create_drop() {
+        use std::sync::{Arc, Barrier};
+
+        let name = format!(
+            r"\\.\pipe\anchor-vault-count-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
+        let first = win_pipe::PipeHandle::create_server(&name).expect("first");
+        assert_eq!(win_pipe::live_instance_count(&name), 1);
+        let second = win_pipe::PipeHandle::create_server(&name).expect("second");
+        assert_eq!(win_pipe::live_instance_count(&name), 2);
+        drop(second);
+        assert_eq!(win_pipe::live_instance_count(&name), 1);
+        drop(first);
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let barrier = Arc::clone(&barrier);
+            let name = name.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..32 {
+                    let pipe = win_pipe::PipeHandle::create_server(&name)
+                        .expect("concurrent create");
+                    std::thread::yield_now();
+                    drop(pipe);
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("worker join");
+        }
+        assert_eq!(win_pipe::live_instance_count(&name), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_single_instance_mutex_is_exclusive_and_released_on_drop() {
+        assert!(single_instance::DESKTOP_SINGLE_INSTANCE_MUTEX.starts_with(r"Local\"));
+        assert_eq!(single_instance::DESKTOP_WINDOW_TITLE, "Anchor Vault");
+        let name = format!(
+            r"Local\AnchorVault.Test.SingleInstance.{}.{}",
+            std::process::id(),
+            now_millis()
+        );
+        let first = single_instance::try_acquire_named(&name)
+            .expect("create mutex")
+            .expect("first claim");
+        assert!(single_instance::is_running_named(&name));
+        assert!(single_instance::try_acquire_named(&name)
+            .expect("open existing")
+            .is_none());
+        drop(first);
+        assert!(!single_instance::is_running_named(&name));
+        let again = single_instance::try_acquire_named(&name)
+            .expect("recreate")
+            .expect("reclaim after drop");
+        drop(again);
     }
 }

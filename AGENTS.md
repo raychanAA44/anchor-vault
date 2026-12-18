@@ -1,31 +1,35 @@
-# Anchor Vault (mm) · 开发宪法（v6.1 · SSOT）
+# Anchor Vault (mm) · 开发宪法（v7.0 · Schema v10 · SSOT）
 
 > **致所有 Coding Agents**：编写、修改或审查任何代码之前，必须通读并无条件遵守本文件。
-> 唯一权威规格真源（SSOT）位于 `00-AnchorVault现行真源/`，裁决优先级：`SPEC.md (v6.1)` $>$ `ARCHITECTURE.md (v1.2)` $>$ `M01 (v6.1)` / `M02 (v2.1)` / `M05 (v3.1)` $>$ `impl_contracts/`（`M02 v1.2` / `M01 IPC v1.3`）。
+> 唯一权威规格真源（SSOT）位于 `idea/00-AnchorVault现行真源/`，裁决优先级：`SPEC.md (v7.0)` $>$ `ARCHITECTURE.md (v2.0)` $>$ `M00 (v1.3)` / `M01 (v6.1)` / `M02 (v3.0)` / `M04 (v4.0)` / `M05 (v4.0)` / `M06 (v1.0)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.2+` / `M01 IPC v1.3.1` / `M03-M05 v1.0+`）。
 
 ---
 
 ## 一、产品北极星（不可偏移）
 
-**Anchor Vault** 是一款**纯离线优先（Zero Outbound by Default）**、贴合现代电子消费习惯的个人数字生活与凭据中枢。
-技术栈：`Tauri 2.0 (Rust Edition 2021/2024)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4` + `SQLCipher (WAL + FTS5)` + `SHA-256 内容寻址加密冷块`。
-主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）。
+**Anchor Vault** 是一款**纯离线优先（Zero Outbound by Default）**、面向个人与开发者的人机共治离线主权身份与凭据控制面。
+技术栈：`Tauri 2.0 (Rust Edition 2021/2024)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4` + `SQLCipher (WAL + FTS5, LATEST_SCHEMA_VERSION = 10)` + `SHA-256 内容寻址加密冷块（cold/）`。
+主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）；底层 `tauri::generate_handler!` 实装 **`214` 条 `vault_*` IPC 命令**（`src-tauri/src/lib.rs:974-1189`，非 `vault_` 前缀 `0` 条）。
 
 ---
 
 ## 二、一票否决红线（Hard Vetoes）
 
 ### 2.1 安全、加密与网络红线
-1. **严格默认零外连**：`tauri.conf.json` CSP 锁死 `default-src 'self'; connect-src 'none'`；前端 `src/**` 严禁 `fetch`、`XMLHttpRequest`、`WebSocket`、外链 CDN 字体及任何外链图片 URL（48 平台 `BrandLogo` 全部走本地内联矢量 SVG）；受控联网统一收口于 `net_gate/`（每处标注 `# ALLOW_V4_NET: <purpose_id>`）或独立审计 `mail-bridge` crate。
-2. **SQLCipher 单真源 + 冷热物理隔离**：仅允许 `rusqlite (bundled-sqlcipher)`，严禁明文 SQLite；Argon2id + HKDF 四域隔离；高敏结构体派生 `ZeroizeOnDrop`；**严禁将 `password / cvv / totp_secret / backup_codes / recovery_key_single / payment_pin / essentials.secret_value_enc / 邮件正文与 OTP` 写入 FTS5**。
-3. **Anti-InfoStealer 与零信任写入闸**：禁止读取第三方浏览器 `Cookies` 或调用 DPAPI 盗取凭据；外部 MCP、扫描器与批量导入统一落入 `staging_proposals` 经人工核准落盘。
-4. **全生命周期防泄密铁律**：
+1. **严格默认零外连与 11/11 出网白名单守恒**：`tauri.conf.json` CSP 锁死 `default-src 'self'; connect-src 'none'`；前端 `src/**` 严禁 `fetch`、`XMLHttpRequest`、`WebSocket`、外链 CDN 字体及任何外链图片 URL（48 平台 `BrandLogo` 全部走本地内联矢量 SVG）。Rust 侧严禁引入 `reqwest`、`hyper`、`ureq`、`surf`、`tokio`；全仓受控出网精确守恒于 **`11/11` `# ALLOW_V4_NET:`**（`src-tauri/src/core/` 6 处：`ollama.rs`、`sync/webdav.rs`、`net_probe.rs`、`inward_search.rs`、`ai_provider/mod.rs`、`mcp_server/http_proxy.rs` + `crates/mail-bridge/src/` 5 处：`http.rs`、`imap_fetcher.rs`、`socks5.rs`），严禁私增出网点。
+2. **SQLCipher 单真源 + 冷热物理隔离**：仅允许 `rusqlite (bundled-sqlcipher-vendored-openssl)`，严禁明文 SQLite；Argon2id + HKDF 域隔离；核心文件为 `vault.envelope`、`vault.db`、`cold/`、`snapshots/`；高敏结构体派生 `ZeroizeOnDrop`；**严禁将 `password / cvv / totp_secret / backup_codes / recovery_key_single / payment_pin / essentials.secret_value_enc / 邮件正文与 OTP` 写入 FTS5**。
+3. **锁外网络 I/O 与默认 Fail-Closed 铁律**：
+   - **严禁在持有 `VaultRuntime::with_session` 互斥锁期间执行任何同步网络 I/O**（所有受控联网探测、WebDAV 同步、AI 连通测试必须采用「短持锁拍快照 → `spawn_blocking` 锁外 I/O → 核验 `session_epoch` 后短持锁提交」模式）；
+   - **所有本地命名管道（`\\.\pipe\anchor-vault-mcp` / `\\.\pipe\anchor-vault-native`）、`PreToolUse` Hook（`--coding-guard`）与反 SSRF 校验默认 Fail-Closed**：畸形 JSON、未认证会话、非法路径或未知方法一律拒绝，绝不降级放行；
+   - `--inject-env` 与 `exec.cli` 子进程必须执行环境变量洁净室（强制剥离 `ANCHOR_MCP_HANDSHAKE_TOKEN` / `ANCHOR_MCP_CLIENT_ID`）、Shell 解释器拦截、进程树级联强杀与 4 编码反回显清洗。
+4. **Anti-InfoStealer 与零信任写入闸**：禁止读取第三方浏览器 `Cookies` 或调用 DPAPI 盗取凭据；外部 MCP、扫描器与批量导入统一落入 `staging_proposals` 经人工核准落盘；被拒提案写 `rejected_proposal_tombstones` 防回流；高敏变更与销毁严格走 `audit_chain_events` 哈希链「先落盘、后销毁」。
+5. **全生命周期防泄密铁律**：
    - 所有锁定触发路径必须收口至唯一 `requestVaultLock()` 总线，同步清空全部敏感状态数组（含 `profiles / essentials / subscriptions / registrationTemplates`）、浮层、Toast 与 `clipboardLease`；
    - 冷启铸造返回 24 词后必须走 Step 1.5 抽查并立即清零内存；
    - 锁屏 HUD 按 `Esc` 先清密码再最小化，绝不绕过锁定；
    - 失焦/切后台激活零模糊纯色隐私幕布；窗口关闭拦截未保存脏态并在退出前强制清零剪贴板。
 
-### 2.2 v6.1 视觉气质、横切面纪律与反巨石铁律
+### 2.2 v6.1/v7.0 视觉气质、横切面纪律与反巨石铁律
 1. **两级聚合类目 + 48 平台 2026 政策底座**：基础资料（4 项）与 6 大一级服务域（23 二级子类）严格隔离，动态消费 `platformRegistry.ts` 与 `platformPolicies.ts`（无密码/短信优先平台不强填假密码、Claude 拦截 VoIP、找回抽屉 5 态分流）。
 2. **多态载体与四态生命周期**：物理翻转卡严格守界，普通账号用 `ServicePassCard`；严禁常驻虚线占位框与重黑框套重黑框；`0` 值区块静默隐藏。
 3. **横切面开发硬纪律**：新增敏感数组必入 `doResetStore()`；新增模态/抽屉必入 `closeTopmost()` `Esc` 退栈；新增可编辑表单必挂 `registerDirtyGuard()`；新增密码/PIN 输入必联动 `maskingMode === 'full'`。
@@ -35,6 +39,6 @@
 
 ## 三、提交前倒置自检清单（Judge Gate）
 
-- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2`（`schema_version = 2`）、`M01 IPC 契约 v1.3`（10 项 `IpcErrorCode`）100% 一致；冻结文件 `0 B` 改动。
-- [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 全生命周期闭环（24 词清零、切后台纯色幕布、锁屏全数组擦除、关闭脏态拦截）通过。
-- [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `LOCAL ONLY`。
+- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 10`，`0010_r5_trust_foundation.sql`）、`M01 IPC 契约 v1.3.1`（`214` 条 `vault_*`、10 项 `IpcErrorCode`）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
+- [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 与 `ADV-01`–`ADV-20` 对应门禁通过；全新安装数据目录默认落 `LocalAppData`（向下兼容 Roaming 存量库）。
+- [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。

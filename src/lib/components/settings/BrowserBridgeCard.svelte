@@ -1,6 +1,7 @@
 <!-- Anchor Vault R5-2 · 全局悬浮快取热键 + 浏览器伴生扩展一键配置 -->
 <script lang="ts">
   import { onMount } from "svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     appState,
     setMaskingMode,
@@ -31,8 +32,17 @@
 
   let bridgeStatus = $state<BrowserBridgeStatusDto | null>(null);
   let extensionIdsInput = $state("");
+  let savedExtensionIdsInput = $state("");
   let bridgeBusy = $state(false);
   let statusError = $state("");
+
+  $effect(() => {
+    if (appState.locked) {
+      extensionIdsInput = "";
+      savedExtensionIdsInput = "";
+      statusError = "";
+    }
+  });
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(
@@ -172,6 +182,7 @@
       const ids = parseExtensionIds(extensionIdsInput);
       const next = await registerBrowserBridge(ids);
       bridgeStatus = next;
+      savedExtensionIdsInput = extensionIdsInput.trim();
       showToast(
         zh
           ? "已完成 Chrome / Edge 本机桥接配置"
@@ -192,8 +203,19 @@
     await refreshAll();
   }
 
+  const hasUnsavedBridgeDraft = $derived(
+    !appState.locked &&
+      (Boolean(qaState && hotkeyInput.trim() && hotkeyInput.trim() !== qaState.hotkey) ||
+        extensionIdsInput.trim() !== savedExtensionIdsInput),
+  );
+
   onMount(() => {
     void refreshAll();
+    return registerDirtyGuard(
+      "browser-bridge-card",
+      zh ? "悬浮快取与扩展配置" : "Quick Access & Bridge",
+      () => hasUnsavedBridgeDraft,
+    );
   });
 </script>
 

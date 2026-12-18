@@ -14,6 +14,7 @@
     showToast,
   } from "../../stores/appState.svelte";
   import { openTarget } from "../../stores/navigationStore.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import {
     applyConfigTakeover,
@@ -163,6 +164,10 @@
       confirmRollbackPath = null;
       lastStageSummary = null;
       panelError = null;
+      extraPathInput = "";
+      dlpExtraPathInput = "";
+      agentsProjectDir = "";
+      customRollbackPath = "";
       dlpExtraPaths = [];
     }
   });
@@ -683,10 +688,26 @@
     return idx > 0 ? filePath.slice(0, idx) : filePath;
   }
 
+  const hasUnsavedCodingDraft = $derived(
+    !appState.locked &&
+      (Boolean(extraPathInput.trim()) ||
+        Boolean(dlpExtraPathInput.trim()) ||
+        Boolean(agentsProjectDir.trim()) ||
+        Boolean(customRollbackPath.trim()) ||
+        codingShieldState.readyToApply.length > 0 ||
+        confirmToolAction !== null ||
+        confirmRollbackPath !== null),
+  );
+
   onMount(() => {
     if (!appState.locked && !fullMaskBlocked && codingShieldState.tools.length === 0) {
       void refreshTools(true);
     }
+    return registerDirtyGuard(
+      "coding-shield-panel",
+      zh ? "AI 编码护盾" : "AI Coding Shield",
+      () => hasUnsavedCodingDraft,
+    );
   });
 </script>
 

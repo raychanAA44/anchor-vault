@@ -244,18 +244,30 @@ fn resolve_autofill_output_path(
     {
         if matches!(
             file_name.as_str(),
-            "vault.db" | "vault.db-wal" | "vault.db-shm" | "vault.envelope.json"
+            "vault.db"
+                | "vault.db-wal"
+                | "vault.db-shm"
+                | "vault.envelope"
+                | "vault.envelope.bak"
+                | "vault.envelope.pending"
+                | "vault.envelope.json"
+                | "vault.bio_slot.json"
+                | "vault.lock"
         ) {
             return Err(IpcError::invalid_argument(
                 "autofill_index 输出路径禁止覆盖金库核心文件",
             ));
         }
     }
-    let protected_dirs = [data_dir.join("blobs"), data_dir.join("snapshots")];
+    let protected_dirs = [
+        data_dir.join("cold"),
+        data_dir.join("blobs"),
+        data_dir.join("snapshots"),
+    ];
     for protected in &protected_dirs {
         if candidate == *protected || candidate.starts_with(protected) {
             return Err(IpcError::invalid_argument(
-                "autofill_index 输出路径禁止写入金库受保护子目录（blobs/snapshots）",
+                "autofill_index 输出路径禁止写入金库受保护子目录（cold/blobs/snapshots）",
             ));
         }
     }
@@ -532,7 +544,13 @@ mod tests {
         for bad_path in [
             "../escape/autofill_index.enc".to_string(),
             dir.0.join("vault.db").to_string_lossy().to_string(),
+            dir.0.join("vault.envelope").to_string_lossy().to_string(),
+            dir.0.join("vault.envelope.bak").to_string_lossy().to_string(),
+            dir.0.join("vault.envelope.pending").to_string_lossy().to_string(),
             dir.0.join("vault.envelope.json").to_string_lossy().to_string(),
+            dir.0.join("vault.bio_slot.json").to_string_lossy().to_string(),
+            dir.0.join("vault.lock").to_string_lossy().to_string(),
+            dir.0.join("cold").join("autofill_index.enc").to_string_lossy().to_string(),
             dir.0.join("blobs").join("autofill_index.enc").to_string_lossy().to_string(),
         ] {
             let err = export_autofill_index_inner(

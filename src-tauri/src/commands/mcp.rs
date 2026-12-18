@@ -69,6 +69,16 @@ impl McpVaultProvider for AppHandleMcpProvider {
         VaultRuntimeMcpProvider::new(state.inner()).propose_change(request)
     }
 
+    fn vault_query_scoped(
+        &self,
+        args: &Value,
+        boundary: Option<&crate::core::mcp_server::McpSessionBoundary>,
+        now_ms: i64,
+    ) -> Result<Value, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        VaultRuntimeMcpProvider::new(state.inner()).vault_query_scoped(args, boundary, now_ms)
+    }
+
     fn resolve_entity_label_for_blind_handle(&self, entity_id: &str) -> Result<String, IpcError> {
         let state = self.app.state::<VaultRuntime>();
         VaultRuntimeMcpProvider::new(state.inner()).resolve_entity_label_for_blind_handle(entity_id)
@@ -698,6 +708,38 @@ pub struct BindMcpClientBoundaryRequest {
     pub bound_project_scope: Option<String>,
 }
 
+/// HOTFIX-v1.5-JUDGE-BE-01 · P1-9：边界变更必须同步落 `_meta`，失败时回滚内存并返回真实错误。
+pub fn bind_client_session_boundary_persisted(
+    runtime: &VaultRuntime,
+    mgr: &McpHostManager,
+    client_id: &str,
+    bound_profile_id: Option<String>,
+    bound_project_scope: Option<String>,
+) -> Result<crate::core::mcp_server::McpSessionBoundary, IpcError> {
+    let previous = mgr.client_session_boundary(client_id);
+    let boundary = mgr.bind_client_session_boundary(
+        client_id,
+        bound_profile_id,
+        bound_project_scope,
+    )?;
+    if let Err(persist_err) = persist_whitelist_to_meta(runtime, mgr) {
+        if let Some(prev) = previous {
+            if let Err(rollback_err) = mgr.bind_client_session_boundary(
+                client_id,
+                prev.bound_profile_id,
+                prev.bound_project_scope,
+            ) {
+                return Err(IpcError::storage(format!(
+                    "MCP 客户端会话边界持久化失败: {}；内存边界回滚失败: {}",
+                    persist_err.message, rollback_err.message
+                )));
+            }
+        }
+        return Err(persist_err);
+    }
+    Ok(boundary)
+}
+
 /// Wave R5-1 · 为外部 AI 客户端锁死会话档案/项目隔离边界，并同步持久化至加密白名单。
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_mcp_bind_client_boundary(
@@ -708,13 +750,13 @@ pub fn vault_mcp_bind_client_boundary(
         return Err(IpcError::crypto_locked("金库已锁定，无法绑定 MCP 会话边界"));
     }
     let mgr = global_mcp_host_manager();
-    let boundary = mgr.bind_client_session_boundary(
+    bind_client_session_boundary_persisted(
+        state.inner(),
+        mgr,
         &request.client_id,
         request.bound_profile_id,
         request.bound_project_scope,
-    )?;
-    let _ = persist_whitelist_to_meta(state.inner(), mgr);
-    Ok(boundary)
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -965,5 +1007,100 @@ mod tests {
         assert!(mgr
             .revoke_lease_by_id(&leases[0].lease_id, now_ms + 1000)
             .is_err());
+    }
+
+    #[test]
+    fn boundary_persist_failure_returns_error_rolls_back_memory_and_recovers_after_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_mcp_boundary_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let mgr = McpHostManager::new();
+        let now_ms = 1_762_200_000_000;
+        mgr.add_whitelisted_client_with_profile(
+            "boundary-client",
+            "Boundary Client",
+            crate::ipc::McpClientProfile::DevBlindExec,
+            now_ms,
+        )
+        .expect("add client");
+        let before = mgr.client_session_boundary("boundary-client");
+        assert_eq!(before, Some(Default::default()));
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .execute_batch(
+                        "CREATE TRIGGER hotfix_v15_fail_meta_persist \
+                         BEFORE INSERT ON _meta \
+                         WHEN NEW.key = 'mcp_whitelist_v1' \
+                         BEGIN SELECT RAISE(ABORT, 'forced_meta_persist_failure'); END;",
+                    )
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .expect("install failure trigger");
+
+        let err = bind_client_session_boundary_persisted(
+            &runtime,
+            &mgr,
+            "boundary-client",
+            Some("profile-a".to_string()),
+            Some("project-a".to_string()),
+        )
+        .expect_err("persistence failure must propagate");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Storage);
+        assert!(
+            err.message.contains("forced_meta_persist_failure"),
+            "unexpected persistence error: {}",
+            err.message
+        );
+        assert_eq!(mgr.client_session_boundary("boundary-client"), before);
+        let missing = runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .query_optional_text("SELECT value FROM _meta WHERE key = 'mcp_whitelist_v1';")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .expect("read meta");
+        assert!(missing.is_none());
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .execute_batch("DROP TRIGGER hotfix_v15_fail_meta_persist;")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .expect("remove failure trigger");
+        let bound = bind_client_session_boundary_persisted(
+            &runtime,
+            &mgr,
+            "boundary-client",
+            Some("profile-a".to_string()),
+            Some("project-a".to_string()),
+        )
+        .expect("retry persists");
+        assert_eq!(bound.bound_profile_id.as_deref(), Some("profile-a"));
+        assert_eq!(bound.bound_project_scope.as_deref(), Some("project-a"));
+        let restored = McpHostManager::new();
+        assert_eq!(
+            restore_whitelist_from_meta_if_needed(&runtime, &restored).unwrap(),
+            1
+        );
+        assert_eq!(
+            restored.client_session_boundary("boundary-client"),
+            Some(bound)
+        );
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,15 +11,16 @@ use crate::core::entities::{
     SecretKind, SecretRef, ServiceType,
 };
 use crate::core::mcp_server::asset_tools::{
-    clear_stage_idempotency_cache_for_test, control_provider, vault_compile, vault_query,
-    vault_scan, vault_stage,
+    clear_stage_idempotency_cache_for_test, control_provider, env_bindings_summary_scoped,
+    vault_compile, vault_query, vault_query_scoped, vault_scan, vault_stage,
 };
 use crate::core::mcp_server::protocol::{
     handle_mcp_jsonrpc_line, McpVaultProvider, VaultRuntimeMcpProvider,
 };
-use crate::core::mcp_server::McpHostManager;
+use crate::core::mcp_server::{McpHostManager, McpSessionBoundary};
 use crate::core::storage::keys::VaultKeys;
 use crate::core::storage::sqlcipher::repo;
+use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::core::storage::sqlcipher::repo::ai_provider as repo_ai;
 use crate::ipc::{
     AiProviderProtocol, AiProviderSyncScope, AiProxyMode, AllowedMetadataFieldPath,
@@ -602,4 +603,188 @@ fn tools_list_exposes_all_orthogonal_tools_with_annotations_per_profile() {
     }
 
     assert!(provider.is_unlocked());
+}
+
+struct TempScopedDb {
+    dir: std::path::PathBuf,
+    db: SqlCipherDb,
+}
+
+impl TempScopedDb {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_r4_10_scope_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scope temp dir");
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[0x44u8; 32]).expect("open scope db");
+        db.initialize().expect("migrate scope db");
+        Self { dir, db }
+    }
+}
+
+impl Drop for TempScopedDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// FIX-P0-A · ADV-14：绑定档案 prf_work 的外部 Agent 在六个 vault.query 模式下
+/// 均不得窥探 prf_personal 的名称、拓扑、账单、恢复缺口、审计统计或轮换影响。
+#[test]
+fn vault_query_scoped_six_modes_isolate_cross_profile_metadata() {
+    let t = TempScopedDb::new("six_modes");
+    let now = 1_760_000_000_000i64;
+    let old = now - 200 * 86_400_000i64;
+    let attrs_a1 = r#"{"kind":"platform_account","platform_name":"Work Alpha","service_type":"social_custom","totp_secret_ref":{"kind":"totp_secret","cold_blob_id":"blob_a_totp"},"backup_codes_ref":{"kind":"backup_codes","cold_blob_id":"blob_a_backup"},"subscription":{"plan":"Pro","amount_minor":1250,"currency":"USD","cycle":"monthly"}}"#;
+    let attrs_a2 = r#"{"kind":"platform_account","platform_name":"Work Beta","service_type":"social_custom"}"#;
+    let attrs_b1 = r#"{"kind":"platform_account","platform_name":"Personal SecretBank","service_type":"social_custom","subscription":{"plan":"PrivateBankPlan","amount_minor":9900,"currency":"EUR","cycle":"yearly"}}"#;
+    let attrs_b2 = r#"{"kind":"platform_account","platform_name":"Personal Vault","service_type":"social_custom","totp_secret_ref":{"kind":"totp_secret","cold_blob_id":"blob_b_totp"},"backup_codes_ref":{"kind":"backup_codes","cold_blob_id":"blob_b_backup"}}"#;
+    t.db.conn()
+        .execute(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+             VALUES ('ent_a1', 'platform_account', 'Work Alpha', 'banned', ?1, 'prf_work', ?5, ?5), \
+                    ('ent_a2', 'platform_account', 'Work Beta', 'normal', ?4, 'prf_work', ?5, ?5), \
+                    ('ent_b1', 'platform_account', 'Personal SecretBank', 'normal', ?2, 'prf_personal', ?5, ?6), \
+                    ('ent_b2', 'platform_account', 'Personal Vault', 'normal', ?3, 'prf_personal', ?5, ?6);",
+            params![attrs_a1, attrs_b1, attrs_b2, attrs_a2, now, old],
+        )
+        .expect("seed profiles");
+    t.db.conn()
+        .execute(
+            "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, created_at) VALUES \
+             ('edge_a1_a2', 'ent_a1', 'ent_a2', 'owns', ?1), \
+             ('edge_a1_b1', 'ent_a1', 'ent_b1', 'owns', ?1), \
+             ('edge_b1_b2', 'ent_b1', 'ent_b2', 'owns', ?1);",
+            params![now],
+        )
+        .expect("seed edges");
+    t.db.conn()
+        .execute(
+            "INSERT INTO staging_proposals (id, source, actor, target_entity_id, expected_target_revision, action, payload_json, status, created_at) VALUES \
+             ('prop_a_pending', 'mcp', 'agent', 'ent_a1', 'rev_a1', 'update', '{}', 'pending', ?1), \
+             ('prop_b_pending', 'mcp', 'agent', 'ent_b1', 'rev_b1', 'update', '{}', 'pending', ?1);",
+            params![now],
+        )
+        .expect("seed proposals");
+
+    let boundary = McpSessionBoundary {
+        bound_profile_id: Some("prf_work".to_string()),
+        bound_project_scope: None,
+    };
+    let query = |args: serde_json::Value| {
+        vault_query_scoped(&t.db, &args, &[], now + 100, Some(&boundary))
+    };
+
+    // 1) entities
+    let entities = query(json!({ "mode": "entities" })).expect("entities scoped");
+    let entities_text = entities.to_string();
+    assert_eq!(entities["count"], 2, "entities={entities}");
+    assert!(entities_text.contains("Work Alpha") && entities_text.contains("Work Beta"));
+    assert!(!entities_text.contains("Personal") && !entities_text.contains("ent_b"));
+
+    // 2) topology：跨档案边 ent_a1 -> ent_b1 必须被裁掉，且拒绝对 ent_b1 起查
+    let topology = query(json!({ "mode": "topology", "entity_id": "ent_a1", "depth": 2 }))
+        .expect("topology scoped");
+    let topology_text = topology.to_string();
+    assert!(topology_text.contains("ent_a2"), "topology={topology}");
+    assert!(!topology_text.contains("Personal") && !topology_text.contains("ent_b"));
+    let err = query(json!({ "mode": "topology", "entity_id": "ent_b1" }))
+        .expect_err("foreign topology root must fail closed");
+    assert!(err.message.contains("SCOPE_VIOLATION"), "err={}", err.message);
+
+    // 3) audit：只统计 A 内复用组/待审提案/陈旧凭据，不泄露 B 名称
+    let audit = query(json!({ "mode": "audit" })).expect("audit scoped");
+    let audit_text = audit.to_string();
+    assert_eq!(audit["total_entities"], 2, "audit={audit}");
+    assert_eq!(audit["pending_proposals"], 1, "audit={audit}");
+    assert_eq!(audit["stale_count"], 0, "audit={audit}");
+    assert!(!audit_text.contains("Personal") && !audit_text.contains("ent_b"));
+    let unlocked_audit = vault_query(&t.db, &json!({ "mode": "audit" }), &[], now)
+        .expect("unlocked audit");
+    assert_eq!(unlocked_audit["stale_count"], 2, "unlocked_audit={unlocked_audit}");
+    assert!(unlocked_audit.to_string().contains("Personal SecretBank"));
+
+    // 4) billing：仅 A 账单进入合计
+    let billing = query(json!({ "mode": "billing" })).expect("billing scoped");
+    let billing_text = billing.to_string();
+    assert_eq!(billing["total_count"], 1, "billing={billing}");
+    assert!(billing_text.contains("USD") && !billing_text.contains("EUR"), "billing={billing}");
+    assert!(!billing_text.contains("Personal") && !billing_text.contains("ent_b"));
+
+    // 5) recovery：仅 A 缺口，不含 B 名称
+    let recovery = query(json!({ "mode": "recovery" })).expect("recovery scoped");
+    let recovery_text = recovery.to_string();
+    assert_eq!(recovery["total_checked"], 2, "recovery={recovery}");
+    assert_eq!(recovery["gap_count"], 1, "recovery={recovery}");
+    assert!(recovery_text.contains("Work Beta"), "recovery={recovery}");
+    assert!(!recovery_text.contains("Personal") && !recovery_text.contains("ent_b"));
+
+    // 6) rotation_impact：只列 A 受影响实体，且拒绝对 B 起查
+    let rotation = query(json!({ "mode": "rotation_impact", "entity_id": "ent_a1" }))
+        .expect("rotation scoped");
+    let rotation_text = rotation.to_string();
+    assert!(rotation_text.contains("ent_a2"), "rotation={rotation}");
+    assert!(!rotation_text.contains("Personal") && !rotation_text.contains("ent_b"));
+    let err = query(json!({ "mode": "rotation_impact", "entity_id": "ent_b1" }))
+        .expect_err("foreign rotation root must fail closed");
+    assert!(err.message.contains("SCOPE_VIOLATION"), "err={}", err.message);
+
+    // 未绑定 boundary 的内部调用保持全量可用（不削弱既有合法调用）
+    let all = vault_query(&t.db, &json!({ "mode": "entities" }), &[], now)
+        .expect("internal unscoped query");
+    assert_eq!(all["count"], 4, "internal={all}");
+}
+
+/// FIX-P0-A red-team：`av://env/bindings` 必须先按档案 WHERE 再 LIMIT 200，
+/// 其他档案的 205 条新实体不得挤掉绑定档案 A 的 3 条较旧绑定。
+#[test]
+fn env_bindings_summary_scoped_filters_profile_before_limit() {
+    let t = TempScopedDb::new("bindings_limit");
+    let now = 1_760_000_100_000i64;
+    for idx in 0..205 {
+        t.db.conn()
+            .execute(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+                 VALUES (?1, 'platform_account', ?2, 'normal', '{}', 'prf_other', ?3, ?3);",
+                params![
+                    format!("ent_other_{idx}"),
+                    format!("Other Noise {idx}"),
+                    now + 10_000 + idx
+                ],
+            )
+            .expect("seed other profile entity");
+    }
+    for idx in 0..3 {
+        t.db.conn()
+            .execute(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+                 VALUES (?1, 'platform_account', ?2, 'normal', '{}', 'prf_work', ?3, ?3);",
+                params![
+                    format!("ent_work_{idx}"),
+                    format!("Work Binding {idx}"),
+                    now + idx
+                ],
+            )
+            .expect("seed work profile entity");
+    }
+
+    let scoped = env_bindings_summary_scoped(&t.db, Some("prf_work")).expect("scoped bindings");
+    assert_eq!(scoped["count"], 3, "scoped={scoped}");
+    let items = scoped["bindings"].as_array().expect("bindings array");
+    assert_eq!(items.len(), 3);
+    assert!(items
+        .iter()
+        .all(|b| b["entity_id"].as_str().is_some_and(|id| id.starts_with("ent_work_"))));
+    let scoped_text = scoped.to_string();
+    assert!(!scoped_text.contains("Other Noise"));
+
+    let unscoped = env_bindings_summary_scoped(&t.db, None).expect("unscoped bindings");
+    assert_eq!(unscoped["count"], 200, "legacy LIMIT 200 behavior");
+    assert!(!unscoped.to_string().contains("Work Binding"));
 }

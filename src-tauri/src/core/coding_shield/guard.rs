@@ -642,8 +642,25 @@ fn classify_sensitive_target(candidate: &str) -> Option<&'static str> {
         return None;
     }
 
-    // 提取路径末段（兼容命令字符串里的多个 token）
-    for raw_tok in trimmed.split(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '=' || c == ';') {
+    // 0. 拦截直接导出进程环境变量的命令
+    if trimmed.contains("printenv")
+        || trimmed.contains("get-childitem env:")
+        || trimmed.contains("gci env:")
+        || trimmed.contains("ls env:")
+        || trimmed.contains("dir env:")
+        || trimmed.contains("$env:")
+    {
+        return Some("env_dump_command");
+    }
+
+    // 提取路径末段（兼容命令字符串里的重定向/子壳/管道等全部 Shell 分隔符）
+    for raw_tok in trimmed.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '=' | ';' | '<' | '>' | '(' | ')' | '|' | '&' | '`' | '$' | ','
+            )
+    }) {
         let tok = raw_tok.trim();
         if tok.is_empty() {
             continue;
@@ -687,19 +704,29 @@ fn classify_sensitive_target(candidate: &str) -> Option<&'static str> {
         {
             return Some("cloud_or_rc_credentials");
         }
+
+        // 4. AI 编码宿主配置与金库核心密封槽（防代理读取自身握手令牌或生物识别槽）
+        if matches!(
+            fname,
+            "mcp.json" | ".claude.json" | "opencode.json" | "vault.bio_slot.json" | "vault.envelope"
+        ) {
+            return Some("mcp_or_vault_config");
+        }
     }
     None
 }
 
-/// 评估来自 AI 编码工具 `PreToolUse` Hook 的输入 JSON。
+/// 评估来自 AI 编码工具 `PreToolUse` Hook 的输入 JSON（零信任 Fail-Closed）。
 pub fn evaluate_coding_guard_event(raw_json: &str) -> CodingGuardDecision {
     let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
         return CodingGuardDecision {
-            decision: "allow".to_string(),
-            blocked: false,
-            reason_code: None,
-            reason: None,
-            blocked_target_kind: None,
+            decision: "block".to_string(),
+            blocked: true,
+            reason_code: Some("ANCHOR_VAULT_SECRETLESS_MALFORMED_HOOK".to_string()),
+            reason: Some(
+                "Hook 输入 JSON 解析失败，按零信任 Fail-Closed 策略拒绝放行。".to_string(),
+            ),
+            blocked_target_kind: Some("malformed_hook_payload".to_string()),
             remediation: None,
         };
     };

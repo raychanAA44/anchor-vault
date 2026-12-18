@@ -328,13 +328,18 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
         .env("ANCHOR_MCP_HANDSHAKE_TOKEN", handshake_token.as_str())
         .output()
         .expect("run rewritten bridge");
+    // HOTFIX-v1.5-JUDGE-BE-01 P0-B：普通白名单客户端不得再用 coding_shield/resolve_env 解析密料。
     assert!(
-        ok_out.status.success(),
-        "child process failed (status={:?}, stderr={})",
-        ok_out.status.code(),
-        String::from_utf8_lossy(&ok_out.stderr)
+        !ok_out.status.success(),
+        "普通白名单客户端调用 coding_shield/resolve_env 必须被拒绝（status={:?}）",
+        ok_out.status.code()
     );
-    assert!(!String::from_utf8_lossy(&ok_out.stderr).contains(secret));
+    let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(
+        ok_stderr.contains("MCP_PROFILE_FORBIDDEN"),
+        "stderr={ok_stderr}"
+    );
+    assert!(!ok_stderr.contains(secret));
 
     set_masking_mode_for_test(V6MaskingMode::Full);
     let mask_out = Command::new(rewritten_cmd)
@@ -623,7 +628,7 @@ use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Listener, Manager};
 
 use crate::core::storage::envelope;
 use crate::runtime::VaultRuntime;
@@ -935,9 +940,24 @@ mod win32_session {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if !crate::core::native_bridge::single_instance::acquire_desktop_single_instance() {
+        // 已有 GUI 实例：只唤醒/聚焦既有主窗口，不再创建第二个桌面窗口。
+        let _ = crate::core::native_bridge::single_instance::focus_existing_desktop_window();
+        return;
+    }
     tauri::Builder::default()
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            // 存量库位于 Roaming 时无缝兼容；全新安装默认落入 LocalAppData 避免漫游同步外泄。
+            let roaming_dir = app.path().app_data_dir()?;
+            let local_dir = app.path().app_local_data_dir()?;
+            let data_dir = if roaming_dir.join("vault.envelope").exists()
+                || roaming_dir.join("vault.db").exists()
+            {
+                roaming_dir
+            } else {
+                local_dir
+            };
             let runtime = VaultRuntime::new_locked(&data_dir, cfg!(debug_assertions));
             app.manage(runtime);
 
@@ -946,6 +966,16 @@ pub fn run() {
             #[cfg(windows)]
             spawn_windows_session_watcher(handle.clone());
             let _ = crate::core::quick_access::start_hotkey_listener(handle.clone(), None);
+            // 首启锁态下先用默认热键；每次解锁后从已解锁会话的 `_meta` 读取用户热键并热切换。
+            let hotkey_restore_handle = handle.clone();
+            let _ = app.listen("vault://unlocked", move |_| {
+                let runtime = hotkey_restore_handle.state::<VaultRuntime>();
+                let saved = crate::core::quick_access::load_saved_hotkey(runtime.inner());
+                let _ = crate::core::quick_access::start_hotkey_listener(
+                    hotkey_restore_handle.clone(),
+                    Some(saved),
+                );
+            });
             crate::core::native_bridge::start_native_bridge_server(handle);
             setup_tray(app)?;
             Ok(())

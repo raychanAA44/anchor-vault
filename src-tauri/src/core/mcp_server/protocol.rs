@@ -213,9 +213,21 @@ pub trait McpVaultProvider {
     fn vault_query_scoped(
         &self,
         args: &Value,
-        _boundary: Option<&super::McpSessionBoundary>,
+        boundary: Option<&super::McpSessionBoundary>,
         now_ms: i64,
     ) -> Result<Value, IpcError> {
+        if boundary
+            .and_then(|b| b.bound_profile_id.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "当前 Provider 未实现会话档案边界隔离的 vault.query，拒绝绑定档案查询"
+                    .to_string(),
+                detail: Some("MCP_SCOPE_UNSUPPORTED".to_string()),
+            });
+        }
         self.vault_query(args, now_ms)
     }
 
@@ -465,51 +477,8 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
     }
 
     fn env_bindings_summary(&self) -> Result<Value, IpcError> {
-        self.runtime.with_session(|session| {
-            let mut stmt = session
-                .db
-                .conn()
-                .prepare(
-                    "SELECT id, entity_type, display_name, attributes_json FROM entities \
-                     WHERE archived_at IS NULL AND entity_type != 'email' \
-                     ORDER BY updated_at DESC LIMIT 200;",
-                )
-                .map_err(|e| IpcError::storage(format!("查询环境绑定摘要失败: {e}")))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| IpcError::storage(format!("读取环境绑定摘要行失败: {e}")))?;
-            let mut bindings = Vec::new();
-            for (id, entity_type, display_name, attr_raw) in rows.flatten() {
-                let attr_val: Value = serde_json::from_str(&attr_raw).unwrap_or(Value::Null);
-                let allowed_domains = http_proxy::extract_entity_allowed_domains(&attr_val);
-                let env_hint = display_name
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
-                    .collect::<String>()
-                    .trim_matches('_')
-                    .to_string();
-                let env_var_hint = if env_hint.is_empty() {
-                    "AV_SECRET".to_string()
-                } else {
-                    format!("AV_{env_hint}")
-                };
-                bindings.push(json!({
-                    "entity_id": id,
-                    "entity_type": entity_type,
-                    "display_name": display_name,
-                    "env_var_hint": env_var_hint,
-                    "allowed_domains": allowed_domains,
-                }));
-            }
-            Ok(json!({ "bindings": bindings, "count": bindings.len() }))
-        })
+        self.runtime
+            .with_session(|session| asset_tools::env_bindings_summary_scoped(&session.db, None))
     }
 
     fn resolve_secret_for_blind_exec_for_client(
@@ -1601,6 +1570,119 @@ pub fn handle_mcp_jsonrpc_line_opt<P: McpVaultProvider>(
     ))
 }
 
+fn boundary_locked_profile_id(boundary: Option<&super::McpSessionBoundary>) -> Option<&str> {
+    boundary
+        .and_then(|b| b.bound_profile_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn scope_violation_for_entity(entity_id: &str, locked_profile_id: &str) -> IpcError {
+    IpcError::validation_failed(format!(
+        "SCOPE_VIOLATION: 外部 AI 会话边界已锁死于档案 {locked_profile_id}，禁止访问其它档案实体 {entity_id}"
+    ))
+}
+
+fn entity_visible_via_provider<P: McpVaultProvider>(
+    provider: &P,
+    boundary: Option<&super::McpSessionBoundary>,
+    entity_id: &str,
+    now_ms: i64,
+) -> Result<bool, IpcError> {
+    let scoped = provider.vault_query_scoped(
+        &json!({ "mode": "entities", "exact_id": entity_id, "limit": 1 }),
+        boundary,
+        now_ms,
+    )?;
+    Ok(scoped
+        .get("items")
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("id").and_then(|v| v.as_str()) == Some(entity_id))
+        }))
+}
+
+/// 绑定会话档案时强校验实体归属；未绑定档案保持既有内部/旧白名单调用语义。
+fn ensure_entity_visible_in_locked_profile<P: McpVaultProvider>(
+    provider: &P,
+    boundary: Option<&super::McpSessionBoundary>,
+    entity_id: &str,
+    now_ms: i64,
+) -> Result<(), IpcError> {
+    let Some(locked_pid) = boundary_locked_profile_id(boundary) else {
+        return Ok(());
+    };
+    let trimmed = entity_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if entity_visible_via_provider(provider, boundary, trimmed, now_ms)? {
+        Ok(())
+    } else {
+        Err(scope_violation_for_entity(trimmed, locked_pid))
+    }
+}
+
+fn ensure_argument_entities_visible_in_locked_profile<P: McpVaultProvider>(
+    provider: &P,
+    boundary: Option<&super::McpSessionBoundary>,
+    args: &Value,
+    now_ms: i64,
+) -> Result<(), IpcError> {
+    if boundary_locked_profile_id(boundary).is_none() {
+        return Ok(());
+    }
+    if let Some(entity_id) = args.get("entity_id").and_then(|v| v.as_str()) {
+        ensure_entity_visible_in_locked_profile(provider, boundary, entity_id, now_ms)?;
+    }
+    if let Some(ids) = args.get("entity_ids").and_then(|v| v.as_array()) {
+        for id in ids {
+            if let Some(entity_id) = id.as_str() {
+                ensure_entity_visible_in_locked_profile(provider, boundary, entity_id, now_ms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn session_scoped_entities_summary<P: McpVaultProvider>(
+    provider: &P,
+    boundary: Option<&super::McpSessionBoundary>,
+    limit: u32,
+    now_ms: i64,
+) -> Result<Value, IpcError> {
+    if boundary_locked_profile_id(boundary).is_none() {
+        return provider.list_entities_summary(limit);
+    }
+    let capped = limit.clamp(1, 200);
+    let scoped = provider.vault_query_scoped(
+        &json!({ "mode": "entities", "limit": capped }),
+        boundary,
+        now_ms,
+    )?;
+    let items: Vec<Value> = scoped
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .map(|item| {
+                    json!({
+                        "id": item.get("id").cloned().unwrap_or(Value::Null),
+                        "entity_type": item.get("entity_type").cloned().unwrap_or(Value::Null),
+                        "display_name": item.get("display_name").cloned().unwrap_or(Value::Null),
+                        "tags": item.get("tags").cloned().unwrap_or_else(|| json!([])),
+                        "lifecycle_status": item.get("lifecycle_status").cloned().unwrap_or(Value::Null),
+                        "updated_at": item.get("updated_at").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "items": items, "count": items.len() }))
+}
+
 fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
     manager: &McpHostManager,
     provider: &P,
@@ -1772,6 +1854,45 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
             let active_otps = provider.active_mail_otps();
+            let session_boundary = manager.client_session_boundary(&client.client_id);
+            if boundary_locked_profile_id(session_boundary.as_ref()).is_some() {
+                let scoped_mode = match uri.trim() {
+                    "av://vault/overview" => Some("overview"),
+                    "av://env/bindings" => Some("env_bindings"),
+                    _ => None,
+                };
+                if let Some(mode) = scoped_mode {
+                    return match provider.vault_query_scoped(
+                        &json!({ "mode": mode }),
+                        session_boundary.as_ref(),
+                        now_ms,
+                    ) {
+                    Ok(payload) => match serde_json::to_string_pretty(&payload) {
+                        Ok(clean) => jsonrpc_ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri.trim(),
+                                    "mimeType": "application/json",
+                                    "text": clean,
+                                }]
+                            }),
+                        ),
+                        Err(err) => {
+                            let ipc_err = IpcError::storage(format!(
+                                "序列化 MCP 资源失败: {err}"
+                            ));
+                            jsonrpc_err(
+                                id,
+                                map_ipc_error_to_rpc_code(&ipc_err),
+                                &ipc_err,
+                            )
+                        }
+                    },
+                        Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+                    };
+                }
+            }
             match resources::read_resource(uri, provider, &active_otps) {
                 Ok(res) => jsonrpc_ok(id, res),
                 Err(err) => jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
@@ -1949,13 +2070,20 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
             }
 
             let active_otps = provider.active_mail_otps();
+            let session_boundary = manager.client_session_boundary(&client.client_id);
             let result = match tool_name {
                 "vault.list_entities_summary" => {
                     let limit = tool_args
                         .get("limit")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(50) as u32;
-                    provider.list_entities_summary(limit).map(|mut val| {
+                    session_scoped_entities_summary(
+                        provider,
+                        session_boundary.as_ref(),
+                        limit,
+                        now_ms,
+                    )
+                    .map(|mut val| {
                         sanitize_json_with_airlock(&mut val, &active_otps);
                         val
                     })
@@ -1965,7 +2093,14 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         .get("entity_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    provider.get_entity_metadata(entity_id).map(|mut val| {
+                    ensure_entity_visible_in_locked_profile(
+                        provider,
+                        session_boundary.as_ref(),
+                        entity_id,
+                        now_ms,
+                    )
+                    .and_then(|()| provider.get_entity_metadata(entity_id))
+                    .map(|mut val| {
                         sanitize_json_with_airlock(&mut val, &active_otps);
                         val
                     })
@@ -1975,7 +2110,27 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         .get("entity_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    provider.check_risk_propagation(entity_id).map(|mut val| {
+                    ensure_entity_visible_in_locked_profile(
+                        provider,
+                        session_boundary.as_ref(),
+                        entity_id,
+                        now_ms,
+                    )
+                    .and_then(|()| {
+                        if boundary_locked_profile_id(session_boundary.as_ref()).is_some() {
+                            provider.vault_query_scoped(
+                                &json!({
+                                    "mode": "risk_propagation",
+                                    "entity_id": entity_id
+                                }),
+                                session_boundary.as_ref(),
+                                now_ms,
+                            )
+                        } else {
+                            provider.check_risk_propagation(entity_id)
+                        }
+                    })
+                    .map(|mut val| {
                         sanitize_json_with_airlock(&mut val, &active_otps);
                         val
                     })
@@ -2015,6 +2170,12 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     serde_json::from_value::<SecretKind>(secret_kind_val)
                         .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
                         .and_then(|kind| {
+                            ensure_entity_visible_in_locked_profile(
+                                provider,
+                                session_boundary.as_ref(),
+                                entity_id,
+                                now_ms,
+                            )?;
                             blind_exec::validate_blind_secret_kind(&kind)?;
                             let label = provider.resolve_entity_label_for_blind_handle(entity_id)?;
                             let pending = manager.enqueue_pending_auth(
@@ -2260,7 +2421,13 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                                 .get("entity_id")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default();
-                            provider.derive_ephemeral_totp(entity_id, now_ms)
+                            ensure_entity_visible_in_locked_profile(
+                                provider,
+                                session_boundary.as_ref(),
+                                entity_id,
+                                now_ms,
+                            )
+                            .and_then(|()| provider.derive_ephemeral_totp(entity_id, now_ms))
                         }
                         "dev_env" => {
                             let scope = tool_args
@@ -2370,9 +2537,21 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         })
                 }
                 "vault.scan" => provider.vault_scan(&tool_args, now_ms),
-                "vault.probe" => provider.vault_probe(&tool_args, now_ms),
+                "vault.probe" => ensure_argument_entities_visible_in_locked_profile(
+                    provider,
+                    session_boundary.as_ref(),
+                    &tool_args,
+                    now_ms,
+                )
+                .and_then(|()| provider.vault_probe(&tool_args, now_ms)),
                 "vault.stage" => provider.vault_stage(&tool_args),
-                "vault.compile" => provider.vault_compile(&tool_args),
+                "vault.compile" => ensure_argument_entities_visible_in_locked_profile(
+                    provider,
+                    session_boundary.as_ref(),
+                    &tool_args,
+                    now_ms,
+                )
+                .and_then(|()| provider.vault_compile(&tool_args)),
                 "policy.query" => {
                     provider.policy_query(effective_profile, &tool_args, now_ms)
                 }
@@ -2473,6 +2652,31 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     },
                 );
             }
+            // P0-B · Coding Shield 专用解析通道：仅持有非空实体白名单的
+            // `coding_shield_only` 专用客户端可用；普通白名单客户端（含 ReadonlyAudit 等）一律拒绝并记审计。
+            let allowed_entities = manager
+                .is_coding_shield_only_client(&client.client_id)
+                .then(|| manager.client_allowed_entity_ids(&client.client_id))
+                .flatten()
+                .filter(|ids| !ids.is_empty());
+            let Some(allowed_entities) = allowed_entities else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "MCP_PROFILE_FORBIDDEN",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: format!(
+                        "Coding Shield 专用解析通道拒绝非专用或缺少实体白名单的客户端: {}",
+                        client.client_id
+                    ),
+                    detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
             let boundary = manager.client_session_boundary(&client.client_id);
             if let Some(locked_pid) = boundary
                 .as_ref()
@@ -2537,26 +2741,27 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                         return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                     }
                 };
-                // P0-5 · 实体级最小权限校验：allowed_entity_ids 为 Some 时必须命中（Some([]) 全部拒绝）。
-                if let Some(allowed) = manager.client_allowed_entity_ids(&client.client_id) {
-                    if !allowed.iter().any(|eid| eid == &parsed.entity_id) {
-                        manager.record_audit(
-                            now_ms,
-                            &client.client_id,
-                            "coding_shield/resolve_env",
-                            "blocked",
-                            "SCOPE_VIOLATION",
-                        );
-                        let err = IpcError {
-                            code: IpcErrorCode::Forbidden,
-                            message: format!(
-                                "SCOPE_VIOLATION: 客户端 {} 未被授权解析实体 {} 的凭据",
-                                client.client_id, parsed.entity_id
-                            ),
-                            detail: Some("SCOPE_VIOLATION".to_string()),
-                        };
-                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                    }
+                // P0-5 · 实体级最小权限校验：专用客户端必须命中 allowed_entity_ids 白名单。
+                if !allowed_entities
+                    .iter()
+                    .any(|eid| eid == &parsed.entity_id)
+                {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        "coding_shield/resolve_env",
+                        "blocked",
+                        "SCOPE_VIOLATION",
+                    );
+                    let err = IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: format!(
+                            "SCOPE_VIOLATION: 客户端 {} 未被授权解析实体 {} 的凭据",
+                            client.client_id, parsed.entity_id
+                        ),
+                        detail: Some("SCOPE_VIOLATION".to_string()),
+                    };
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                 }
                 let primary_kind = match parsed.field.as_str() {
                     "password" | "secret" => SecretKind::Password,
@@ -4125,5 +4330,802 @@ mod tests {
             lines[1]["error"]["data"]["detail"],
             "MCP_TOKEN_PASSTHROUGH_FORBIDDEN"
         );
+    }
+
+    #[test]
+    fn mcp_adv14_bound_session_isolates_six_query_modes_summary_and_metadata() {
+        let dir = temp_vault_dir("adv14_bound_scope");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let now_ms = 1_800_000_000_000i64;
+        let stale_ms = now_ms - 200 * 86_400_000i64;
+        let a_id = seed_platform_account(&runtime, "Work Alpha", "AlphaSecret!2026");
+        let b_id = seed_platform_account(&runtime, "Personal SecretBank", "BetaSecret!2026");
+        runtime
+            .with_session(|session| {
+                let conn = session.db.conn();
+                conn.execute(
+                    "UPDATE entities SET profile_id = 'prf_work', status = 'banned', \
+                     attributes_json = json_set(attributes_json, \
+                       '$.subscription', json('{\"plan\":\"Pro\",\"amount_minor\":1250,\"currency\":\"USD\",\"cycle\":\"monthly\"}'), \
+                       '$.totp_secret_ref', json('{\"kind\":\"totp_secret\",\"cold_blob_id\":\"blob_a_totp\"}'), \
+                       '$.backup_codes_ref', json('{\"kind\":\"backup_codes\",\"cold_blob_id\":\"blob_a_backup\"}')) \
+                     WHERE id = ?1;",
+                    rusqlite::params![a_id.as_str()],
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))?;
+                conn.execute(
+                    "UPDATE entities SET profile_id = 'prf_personal', updated_at = ?1, \
+                     attributes_json = json_set(attributes_json, \
+                       '$.subscription', json('{\"plan\":\"PrivateBankPlan\",\"amount_minor\":9900,\"currency\":\"EUR\",\"cycle\":\"yearly\"}')) \
+                     WHERE id = ?2;",
+                    rusqlite::params![stale_ms, b_id.as_str()],
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, created_at) \
+                     VALUES ('edge_adv14_cross', ?1, ?2, 'owns', ?3);",
+                    rusqlite::params![a_id.as_str(), b_id.as_str(), now_ms],
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mgr = McpHostManager::new();
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(
+                "bound-a",
+                "Bound A",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        mgr.bind_client_session_boundary("bound-a", Some("prf_work".to_string()), None)
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "bound-a", "handshake_token": token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(init["result"]["authenticatedClient"]["profile"], "dev_blind_exec");
+
+        let call_tool = |session: &mut Option<AuthenticatedMcpClient>,
+                         id: i64,
+                         name: &str,
+                         arguments: Value| {
+            handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                })
+                .to_string(),
+                now_ms,
+            )
+        };
+
+        let query_cases: Vec<(&str, Value)> = vec![
+            ("entities", json!({ "mode": "entities" })),
+            ("topology", json!({ "mode": "topology", "entity_id": a_id, "depth": 2 })),
+            ("audit", json!({ "mode": "audit" })),
+            ("billing", json!({ "mode": "billing" })),
+            ("recovery", json!({ "mode": "recovery" })),
+            (
+                "rotation_impact",
+                json!({ "mode": "rotation_impact", "entity_id": a_id }),
+            ),
+        ];
+        for (idx, (mode, arguments)) in query_cases.into_iter().enumerate() {
+            let resp = call_tool(&mut session, 10 + idx as i64, "vault.query", arguments);
+            assert!(resp.get("error").is_none(), "mode={mode} resp={resp}");
+            assert_eq!(resp["result"]["isError"], false, "mode={mode} resp={resp}");
+            let payload = &resp["result"]["content"][0]["json"];
+            let text = payload.to_string();
+            assert!(
+                !text.contains("Personal SecretBank") && !text.contains(&b_id),
+                "mode={mode} leaked cross-profile metadata: {text}"
+            );
+            match mode {
+                "entities" => {
+                    assert_eq!(payload["count"], 1, "entities={payload}");
+                    assert_eq!(payload["items"][0]["id"], a_id.as_str());
+                }
+                "topology" => {
+                    assert_eq!(payload["entity_id"], a_id.as_str(), "topology={payload}");
+                    assert_eq!(payload["node_count"], 1, "topology={payload}");
+                }
+                "audit" => {
+                    assert_eq!(payload["total_entities"], 1, "audit={payload}");
+                    assert_eq!(payload["stale_count"], 0, "audit={payload}");
+                }
+                "billing" => {
+                    assert_eq!(payload["total_count"], 1, "billing={payload}");
+                    assert!(text.contains("USD") && !text.contains("EUR"), "billing={payload}");
+                }
+                "recovery" => {
+                    assert_eq!(payload["total_checked"], 1, "recovery={payload}");
+                    assert_eq!(payload["gap_count"], 0, "recovery={payload}");
+                }
+                "rotation_impact" => {
+                    assert_eq!(payload["entity_id"], a_id.as_str(), "rotation={payload}");
+                    assert!(
+                        payload["impacted_entities"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().all(|id| id != &json!(b_id))),
+                        "rotation={payload}"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 显式跨档案探测与跨档案实体查询均 fail-closed，不泄露 B 名称。
+        let probe_profile = call_tool(
+            &mut session,
+            30,
+            "vault.query",
+            json!({ "mode": "entities", "profile_id": "prf_personal" }),
+        );
+        assert!(probe_profile.get("error").is_some(), "probe={probe_profile}");
+        assert!(
+            probe_profile["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SCOPE_VIOLATION"),
+            "probe={probe_profile}"
+        );
+        let probe_topology = call_tool(
+            &mut session,
+            31,
+            "vault.query",
+            json!({ "mode": "topology", "entity_id": b_id }),
+        );
+        assert!(probe_topology.get("error").is_some(), "probe={probe_topology}");
+        assert!(!probe_topology.to_string().contains("Personal SecretBank"));
+
+        // 实体摘要：仅包含绑定档案 A 的实体
+        let summary = call_tool(
+            &mut session,
+            40,
+            "vault.list_entities_summary",
+            json!({ "limit": 10 }),
+        );
+        assert!(summary.get("error").is_none(), "summary={summary}");
+        let summary_payload = &summary["result"]["content"][0]["json"];
+        assert_eq!(summary_payload["count"], 1, "summary={summary_payload}");
+        assert_eq!(summary_payload["items"][0]["id"], a_id.as_str());
+        assert!(!summary_payload.to_string().contains("Personal SecretBank"));
+
+        // 实体元数据：A 可见，B 拒绝
+        let meta_a = call_tool(
+            &mut session,
+            41,
+            "vault.get_entity_metadata",
+            json!({ "entity_id": a_id }),
+        );
+        assert!(meta_a.get("error").is_none(), "meta_a={meta_a}");
+        assert_eq!(
+            meta_a["result"]["content"][0]["json"]["display_name"],
+            "Work Alpha"
+        );
+        let meta_b = call_tool(
+            &mut session,
+            42,
+            "vault.get_entity_metadata",
+            json!({ "entity_id": b_id }),
+        );
+        assert!(meta_b.get("error").is_some(), "meta_b should fail: {meta_b}");
+        assert!(!meta_b.to_string().contains("Personal SecretBank"));
+
+        // 风险传导：A 的报告过滤跨档案来源/受影响实体，B 本身不可查询
+        let risk_a = call_tool(
+            &mut session,
+            43,
+            "vault.check_risk_propagation",
+            json!({ "entity_id": a_id }),
+        );
+        assert!(risk_a.get("error").is_none(), "risk_a={risk_a}");
+        let risk_payload = &risk_a["result"]["content"][0]["json"];
+        assert!(!risk_payload.to_string().contains(&b_id), "risk_a={risk_payload}");
+        assert!(!risk_payload.to_string().contains("Personal SecretBank"));
+        let risk_b = call_tool(
+            &mut session,
+            44,
+            "vault.check_risk_propagation",
+            json!({ "entity_id": b_id }),
+        );
+        assert!(risk_b.get("error").is_some(), "risk_b should fail: {risk_b}");
+        assert!(!risk_b.to_string().contains("Personal SecretBank"));
+
+        // 资源 av://env/bindings 的实体摘要同样按绑定档案过滤
+        let env_res = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "resources/read",
+                "params": { "uri": "av://env/bindings" }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(env_res.get("error").is_none(), "env_res={env_res}");
+        let env_text = env_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(env_text.contains(&a_id), "env_bindings should include A: {env_text}");
+        assert!(
+            !env_text.contains("Personal SecretBank") && !env_text.contains(&b_id),
+            "env_bindings leaked B: {env_text}"
+        );
+
+        let overview_res = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "resources/read",
+                "params": { "uri": "av://vault/overview" }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(overview_res.get("error").is_none(), "overview_res={overview_res}");
+        let overview_text = overview_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let overview: Value = serde_json::from_str(overview_text).expect("overview json");
+        assert_eq!(overview["entities_total"], 1, "overview={overview}");
+        assert_eq!(overview["edges_total"], 0, "overview={overview}");
+        assert_eq!(overview["pending_proposals"], 0, "overview={overview}");
+        assert!(!overview_text.contains("Personal"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_coding_shield_resolve_env_rejects_ordinary_clients_and_missing_whitelist() {
+        let dir = temp_vault_dir("p0b_resolve_env");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "ShieldTarget", "ShieldSecret!2026");
+        let now_ms = 1_800_000_000_500i64;
+        let mgr = McpHostManager::new();
+        mgr.set_enabled(true, now_ms);
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let pointer = format!("av://entity/{entity_id}/password");
+        let resolve_frame = |id: i64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "coding_shield/resolve_env",
+                "params": {
+                    "bindings": [
+                        { "env_var": "TARGET_SECRET", "pointer": pointer }
+                    ]
+                }
+            })
+            .to_string()
+        };
+
+        // 普通白名单客户端（只读审计 / 盲执行等）一律 MCP_PROFILE_FORBIDDEN + 审计
+        for (idx, (client_id, profile)) in [
+            ("ordinary-ro", McpClientProfile::ReadonlyAudit),
+            ("ordinary-dev", McpClientProfile::DevBlindExec),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (_dto, token) = mgr
+                .add_whitelisted_client_with_profile(client_id, "Ordinary Client", profile, now_ms)
+                .unwrap();
+            let mut session = None;
+            let init = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "client_id": client_id, "handshake_token": token.as_str() }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert!(init.get("error").is_none(), "init={init}");
+            let resp = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &resolve_frame(2 + idx as i64),
+                now_ms,
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+                "resp={resp}"
+            );
+            assert_eq!(resp["error"]["code"], -32001, "resp={resp}");
+            assert!(!resp.to_string().contains("ShieldSecret"));
+            let status = mgr.status(false, now_ms + 5);
+            assert!(
+                status.recent_audit.iter().any(|e| {
+                    e.client_id == client_id
+                        && e.action == "coding_shield/resolve_env"
+                        && e.outcome == "blocked"
+                        && e.detail == "MCP_PROFILE_FORBIDDEN"
+                }),
+                "missing audit for {client_id}: {:?}",
+                status.recent_audit
+            );
+        }
+
+        // 专用 coding_shield:<tool_id> 客户端保留正常解析路径
+        let (_dto, shield_token) = mgr
+            .upsert_coding_shield_client("cursor", &[entity_id.clone()], now_ms)
+            .unwrap();
+        let mut shield_session = None;
+        let shield_init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut shield_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": { "client_id": "coding_shield:cursor", "handshake_token": shield_token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(shield_init.get("error").is_none(), "shield_init={shield_init}");
+        let ok = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut shield_session,
+            &resolve_frame(11),
+            now_ms,
+        );
+        assert!(ok.get("error").is_none(), "dedicated resolve failed: {ok}");
+        assert_eq!(ok["result"]["resolved"]["TARGET_SECRET"], "ShieldSecret!2026");
+        assert_eq!(ok["result"]["count"], 1);
+
+        // 多 tool 合并白名单 + 重启恢复后仍可正常解析
+        let entity2 = seed_platform_account(&runtime, "ShieldTargetTwo", "ShieldSecretTwo!2026");
+        let (_dto, rotated_token) = mgr
+            .upsert_coding_shield_client("cursor", &[entity2.clone()], now_ms + 1)
+            .unwrap();
+        let merged = mgr
+            .client_allowed_entity_ids("coding_shield:cursor")
+            .expect("merged whitelist");
+        assert!(
+            merged.contains(&entity_id) && merged.contains(&entity2),
+            "merged={merged:?}"
+        );
+        let persisted = mgr.export_persisted_whitelist();
+        let restored = McpHostManager::new();
+        restored.set_enabled(true, now_ms + 2);
+        assert!(restored.load_persisted_whitelist(persisted) >= 1);
+        assert!(restored.is_coding_shield_only_client("coding_shield:cursor"));
+        assert_eq!(
+            restored.client_allowed_entity_ids("coding_shield:cursor"),
+            Some(merged)
+        );
+        let mut restored_session = None;
+        let restored_init = handle_mcp_jsonrpc_line(
+            &restored,
+            &provider,
+            &mut restored_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "initialize",
+                "params": { "client_id": "coding_shield:cursor", "handshake_token": rotated_token.as_str() }
+            })
+            .to_string(),
+            now_ms + 2,
+        );
+        assert!(restored_init.get("error").is_none(), "restored_init={restored_init}");
+        let multi_bindings = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "coding_shield/resolve_env",
+            "params": {
+                "bindings": [
+                    { "env_var": "ENTITY_ONE", "pointer": pointer },
+                    { "env_var": "ENTITY_TWO", "pointer": format!("av://entity/{entity2}/password") }
+                ]
+            }
+        })
+        .to_string();
+        let multi = handle_mcp_jsonrpc_line(
+            &restored,
+            &provider,
+            &mut restored_session,
+            &multi_bindings,
+            now_ms + 2,
+        );
+        assert!(multi.get("error").is_none(), "multi resolve failed: {multi}");
+        assert_eq!(multi["result"]["resolved"]["ENTITY_ONE"], "ShieldSecret!2026");
+        assert_eq!(
+            multi["result"]["resolved"]["ENTITY_TWO"],
+            "ShieldSecretTwo!2026"
+        );
+        assert_eq!(multi["result"]["count"], 2);
+
+        // 缺白名单 / 空白名单的 coding_shield_only 条目恢复后也必须拒绝并记审计
+        use sha2::{Digest, Sha256};
+        let make_entry = |client_id: &str,
+                          salt: &str,
+                          token_value: &str,
+                          allowed: Option<Vec<String>>| {
+            let mut hasher = Sha256::new();
+            hasher.update(format!("{salt}:{token_value}").as_bytes());
+            let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            crate::core::mcp_server::PersistedWhitelistEntry {
+                client_id: client_id.to_string(),
+                client_name: "Restored Shield Without Whitelist".to_string(),
+                profile: McpClientProfile::ReadonlyAudit,
+                token_salt_hex: salt.to_string(),
+                token_hash_hex: hash,
+                token_fingerprint: "deadbeef0000".to_string(),
+                added_at_ms: now_ms + 3,
+                bound_profile_id: None,
+                bound_project_scope: None,
+                allowed_entity_ids: allowed,
+                coding_shield_only: true,
+            }
+        };
+        let null_token = "null-whitelist-token";
+        let empty_token = "empty-whitelist-token";
+        let entries = vec![
+            make_entry("coding_shield:nullwhitelist", "salt-null", null_token, None),
+            make_entry(
+                "coding_shield:emptywhitelist",
+                "salt-empty",
+                empty_token,
+                Some(Vec::new()),
+            ),
+        ];
+        assert_eq!(mgr.load_persisted_whitelist(entries), 2);
+        for (idx, (cid, tok)) in [
+            ("coding_shield:nullwhitelist", null_token),
+            ("coding_shield:emptywhitelist", empty_token),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sess = None;
+            let init = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut sess,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 30 + idx as i64,
+                    "method": "initialize",
+                    "params": { "client_id": cid, "handshake_token": tok }
+                })
+                .to_string(),
+                now_ms + 4,
+            );
+            assert!(init.get("error").is_none(), "init {cid}={init}");
+            let resp = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut sess,
+                &resolve_frame(40 + idx as i64),
+                now_ms + 4,
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+                "cid={cid} resp={resp}"
+            );
+            assert!(!resp.to_string().contains("ShieldSecret"));
+            let status = mgr.status(false, now_ms + 6);
+            assert!(
+                status.recent_audit.iter().any(|e| {
+                    e.client_id == cid
+                        && e.action == "coding_shield/resolve_env"
+                        && e.outcome == "blocked"
+                        && e.detail == "MCP_PROFILE_FORBIDDEN"
+                }),
+                "missing audit for {cid}: {:?}",
+                status.recent_audit
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_vault_query_scoped_trait_default_fails_closed_for_bound_profile() {
+        struct DefaultScopedProvider;
+        impl McpVaultProvider for DefaultScopedProvider {
+            fn is_unlocked(&self) -> bool {
+                true
+            }
+            fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn list_entities_summary(&self, _limit: u32) -> Result<Value, IpcError> {
+                Ok(json!({ "items": [], "count": 0 }))
+            }
+            fn get_entity_metadata(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn check_risk_propagation(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn propose_change(
+                &self,
+                _request: CreateStagingProposalRequest,
+            ) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn resolve_entity_label_for_blind_handle(
+                &self,
+                _entity_id: &str,
+            ) -> Result<String, IpcError> {
+                Ok("demo".to_string())
+            }
+            fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+                Vec::new()
+            }
+            fn vault_query(&self, args: &Value, _now_ms: i64) -> Result<Value, IpcError> {
+                Ok(json!({ "delegated": true, "args": args }))
+            }
+        }
+
+        let provider = DefaultScopedProvider;
+        let legacy = provider
+            .vault_query_scoped(&json!({ "mode": "entities" }), None, 0)
+            .expect("无 boundary 保留旧调用");
+        assert_eq!(legacy["delegated"], true);
+
+        let unbound_boundary = crate::core::mcp_server::McpSessionBoundary {
+            bound_profile_id: None,
+            bound_project_scope: None,
+        };
+        assert!(provider
+            .vault_query_scoped(&json!({}), Some(&unbound_boundary), 0)
+            .is_ok());
+        let blank_boundary = crate::core::mcp_server::McpSessionBoundary {
+            bound_profile_id: Some("   ".to_string()),
+            bound_project_scope: None,
+        };
+        assert!(provider
+            .vault_query_scoped(&json!({}), Some(&blank_boundary), 0)
+            .is_ok());
+
+        let bound = crate::core::mcp_server::McpSessionBoundary {
+            bound_profile_id: Some("prf_work".to_string()),
+            bound_project_scope: None,
+        };
+        let err = provider
+            .vault_query_scoped(
+                &json!({ "mode": "entities", "profile_id": "prf_personal" }),
+                Some(&bound),
+                0,
+            )
+            .expect_err("trait 默认实现必须对绑定档案 fail-closed");
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(err.detail.as_deref(), Some("MCP_SCOPE_UNSUPPORTED"));
+        assert!(err.message.contains("拒绝"));
+    }
+
+    #[test]
+    fn mcp_adv14_check_risk_propagation_recomputes_scoped_world_without_b_influence() {
+        fn seed_world(runtime: &VaultRuntime, include_b: bool) {
+            let now = 1_760_100_000_000i64;
+            runtime
+                .with_session(|session| {
+                    let conn = session.db.conn();
+                    let map_err = |e: rusqlite::Error| IpcError::storage(e.to_string());
+                    conn.execute(
+                        "INSERT INTO groups (id, name, cross_group_isolation, sort_order, created_at) \
+                         VALUES ('grp_a_iso', 'Alpha Isolation', 1, 0, ?1);",
+                        rusqlite::params![now],
+                    )
+                    .map_err(map_err)?;
+                    let attrs_a1 = r#"{"kind":"platform_account","platform_name":"Alpha One","service_type":"social_custom","primary_email_id":"ent_shared_mail"}"#;
+                    let attrs_a2 = r#"{"kind":"platform_account","platform_name":"Alpha Two","service_type":"social_custom","primary_email_id":"ent_shared_mail"}"#;
+                    conn.execute(
+                        "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+                         VALUES ('ent_risk_a1', 'platform_account', 'Alpha One', 'banned', ?1, 'prf_work', ?3, ?3), \
+                                ('ent_risk_a2', 'platform_account', 'Alpha Two', 'normal', ?2, 'prf_work', ?3, ?3);",
+                        rusqlite::params![attrs_a1, attrs_a2, now],
+                    )
+                    .map_err(map_err)?;
+                    conn.execute(
+                        "INSERT INTO entity_groups (entity_id, group_id) VALUES ('ent_risk_a1', 'grp_a_iso');",
+                        [],
+                    )
+                    .map_err(map_err)?;
+                    if include_b {
+                        conn.execute(
+                            "INSERT INTO groups (id, name, cross_group_isolation, sort_order, created_at) \
+                             VALUES ('grp_b_iso', 'Beta Isolation', 1, 0, ?1);",
+                            rusqlite::params![now],
+                        )
+                        .map_err(map_err)?;
+                        let attrs_b1 = r#"{"kind":"platform_account","platform_name":"Beta One","service_type":"social_custom","primary_email_id":"ent_shared_mail"}"#;
+                        let attrs_b2 = r#"{"kind":"platform_account","platform_name":"Beta Two","service_type":"social_custom","primary_email_id":"ent_shared_mail"}"#;
+                        conn.execute(
+                            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, profile_id, created_at, updated_at) \
+                             VALUES ('ent_risk_b1', 'platform_account', 'Beta One', 'banned', ?1, 'prf_personal', ?3, ?3), \
+                                    ('ent_risk_b2', 'platform_account', 'Beta Two', 'normal', ?2, 'prf_personal', ?3, ?3);",
+                            rusqlite::params![attrs_b1, attrs_b2, now],
+                        )
+                        .map_err(map_err)?;
+                        conn.execute(
+                            "INSERT INTO entity_groups (entity_id, group_id) VALUES \
+                             ('ent_risk_b1', 'grp_b_iso'), ('ent_risk_b2', 'grp_b_iso');",
+                            [],
+                        )
+                        .map_err(map_err)?;
+                        conn.execute(
+                            "INSERT INTO edges (id, from_entity_id, to_entity_id, relation, created_at) \
+                             VALUES ('edge_risk_cross', 'ent_risk_a1', 'ent_risk_b1', 'owns', ?1);",
+                            rusqlite::params![now],
+                        )
+                        .map_err(map_err)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        fn normalize_timestamps(mut report: Value) -> Value {
+            if let Some(sources) = report.get_mut("sources").and_then(Value::as_array_mut) {
+                for source in sources {
+                    if let Some(obj) = source.as_object_mut() {
+                        obj.insert("propagated_at".to_string(), json!(0));
+                    }
+                }
+            }
+            report
+        }
+
+        fn request_bound_risk_report(runtime: &VaultRuntime, now_ms: i64) -> Value {
+            let mgr = McpHostManager::new();
+            mgr.set_enabled(true, now_ms);
+            let (_dto, token) = mgr
+                .add_whitelisted_client_with_profile(
+                    "risk-bound",
+                    "Risk Bound",
+                    McpClientProfile::DevBlindExec,
+                    now_ms,
+                )
+                .unwrap();
+            mgr.bind_client_session_boundary("risk-bound", Some("prf_work".to_string()), None)
+                .unwrap();
+            let provider = VaultRuntimeMcpProvider::new(runtime);
+            let mut session = None;
+            let init = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "client_id": "risk-bound", "handshake_token": token.as_str() }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert!(init.get("error").is_none(), "init={init}");
+            let resp = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault.check_risk_propagation",
+                        "arguments": { "entity_id": "ent_risk_a1" }
+                    }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert!(resp.get("error").is_none(), "risk resp={resp}");
+            assert_eq!(resp["result"]["isError"], false, "risk resp={resp}");
+            resp["result"]["content"][0]["json"].clone()
+        }
+
+        let dir_a = temp_vault_dir("adv14_risk_a_only");
+        let keys_a = VaultKeys::load_or_create_dev(&dir_a).unwrap();
+        let runtime_a = VaultRuntime::open_dev(&dir_a, keys_a).unwrap();
+        seed_world(&runtime_a, false);
+
+        let dir_ab = temp_vault_dir("adv14_risk_a_plus_b");
+        let keys_ab = VaultKeys::load_or_create_dev(&dir_ab).unwrap();
+        let runtime_ab = VaultRuntime::open_dev(&dir_ab, keys_ab).unwrap();
+        seed_world(&runtime_ab, true);
+
+        let now_ms = 1_760_100_000_500i64;
+        let report_a = request_bound_risk_report(&runtime_a, now_ms);
+        let report_ab = request_bound_risk_report(&runtime_ab, now_ms);
+
+        // A 自身风险仍完整报出（高危 tier / 自身风险源 / 受影响 A 实体 / 隐式关联计数）
+        assert_eq!(report_a["tier"], "err", "A own risk must remain visible: {report_a}");
+        assert_eq!(report_a["cross_group_conflict"], false, "A-only conflict must stay false");
+        assert_eq!(report_a["implicit_link_count"], 1, "A-only implicit count: {report_a}");
+        assert!(
+            report_a["sources"]
+                .as_array()
+                .expect("sources array")
+                .iter()
+                .any(|s| s["source_entity_id"] == "ent_risk_a1"),
+            "A own risk source must remain: {report_a}"
+        );
+        assert!(
+            report_a["affected_entity_ids"]
+                .as_array()
+                .expect("affected array")
+                .iter()
+                .any(|id| id == "ent_risk_a2"),
+            "A in-profile affected entity must remain: {report_a}"
+        );
+
+        // 绑定 A 的报告在存在 B 污染源/跨档案边/跨隔离分组共享键时与仅有 A 数据逐字段一致。
+        let normalized_a = normalize_timestamps(report_a.clone());
+        let normalized_ab = normalize_timestamps(report_ab.clone());
+        assert_eq!(
+            normalized_a, normalized_ab,
+            "bound A report must equal A-only report field-by-field; A={report_a} AB={report_ab}"
+        );
+        let text_ab = report_ab.to_string();
+        assert!(
+            !text_ab.contains("ent_risk_b") && !text_ab.contains("Beta"),
+            "B identifiers leaked into bound A report: {text_ab}"
+        );
+
+        // 反证：同一 A+B 库若不按档案过滤，B 确实会污染这些聚合字段。
+        let unscoped_ab = runtime_ab
+            .with_session(|session| {
+                asset_tools::vault_query_scoped(
+                    &session.db,
+                    &json!({ "mode": "risk_propagation", "entity_id": "ent_risk_a1" }),
+                    &[],
+                    now_ms,
+                    None,
+                )
+            })
+            .unwrap();
+        assert_ne!(
+            normalize_timestamps(unscoped_ab.clone()),
+            normalized_a,
+            "test fixture must be potent enough to contaminate unscoped report"
+        );
+        assert_eq!(unscoped_ab["cross_group_conflict"], true);
+        assert!(unscoped_ab["implicit_link_count"].as_u64().unwrap_or(0) >= 2);
+        assert!(unscoped_ab.to_string().contains("ent_risk_b1"));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_ab);
     }
 }

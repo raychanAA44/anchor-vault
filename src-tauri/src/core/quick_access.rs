@@ -1,8 +1,8 @@
 //! Wave R5-2 · Req 1: 全局悬浮快取条（Quick Access）纯离线后端内核
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
@@ -103,6 +103,53 @@ static HOTKEY_CONFLICT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static CURRENT_HOTKEY: OnceLock<Mutex<String>> = OnceLock::new();
 static HOTKEY_GENERATION: AtomicU64 = AtomicU64::new(1);
 static EPHEMERAL_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+struct ActiveHotkeyListener {
+    thread_id: Arc<AtomicU32>,
+    handle: std::thread::JoinHandle<()>,
+    hotkey: String,
+}
+
+#[cfg(windows)]
+static ACTIVE_HOTKEY_LISTENER: Mutex<Option<ActiveHotkeyListener>> = Mutex::new(None);
+
+#[cfg(any(windows, test))]
+fn should_reuse_hotkey_listener(
+    same_hotkey: bool,
+    listener_alive: bool,
+    has_conflict: bool,
+) -> bool {
+    same_hotkey && listener_alive && !has_conflict
+}
+
+/// 串行化热键监听器的“判定 → 停旧 → 派生新线程 → 安装 handle”整个临界区。
+/// 调用方回调不得反向获取该槽位锁；新线程启动路径也不得回读此锁，避免自锁。
+#[cfg(any(windows, test))]
+fn with_hotkey_listener_slot<L, E>(
+    active: &Mutex<Option<L>>,
+    reuse: impl FnOnce(&L) -> bool,
+    stop_old: impl FnOnce(L),
+    commit: impl FnOnce(),
+    spawn_new: impl FnOnce() -> Result<L, E>,
+) -> Result<bool, E> {
+    let mut guard = active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        if reuse(existing) {
+            commit();
+            return Ok(true);
+        }
+    }
+    if let Some(old) = guard.take() {
+        stop_old(old);
+    }
+    let listener = spawn_new()?;
+    commit();
+    *guard = Some(listener);
+    Ok(false)
+}
 
 fn hotkey_conflict_slot() -> &'static Mutex<Option<String>> {
     HOTKEY_CONFLICT.get_or_init(|| Mutex::new(None))
@@ -294,16 +341,38 @@ pub fn start_hotkey_listener(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_QUICK_ACCESS_HOTKEY);
     let parsed = parse_hotkey(hotkey_str)?;
-    if let Ok(mut slot) = current_hotkey_slot().lock() {
-        *slot = parsed.canonical.clone();
-    }
-    let gen = HOTKEY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let parsed_clone = parsed.clone();
+    let canonical = parsed.canonical.clone();
+    with_hotkey_listener_slot(
+        &ACTIVE_HOTKEY_LISTENER,
+        |existing| {
+            should_reuse_hotkey_listener(
+                existing.hotkey == canonical,
+                !existing.handle.is_finished(),
+                current_hotkey_conflict().is_some(),
+            )
+        },
+        |old| {
+            // 必须先推进代次再停旧线程：若旧线程尚未启动，它看到代次不一致会直接退出，
+            // 不会在 stop 之后才向系统注册热键并成为孤儿。
+            let _ = HOTKEY_GENERATION.fetch_add(1, Ordering::SeqCst);
+            stop_hotkey_listener(old);
+        },
+        || {
+            if let Ok(mut slot) = current_hotkey_slot().lock() {
+                *slot = canonical.clone();
+            }
+        },
+        || {
+            let gen = HOTKEY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+            let parsed_clone = parsed.clone();
+            let thread_id = Arc::new(AtomicU32::new(0));
+            let thread_id_for_thread = Arc::clone(&thread_id);
 
-    std::thread::Builder::new()
-        .name("anchor-quick-access-hotkey".to_string())
-        .spawn(move || {
+            let handle = std::thread::Builder::new()
+                .name("anchor-quick-access-hotkey".to_string())
+                .spawn(move || {
             use tauri::{Emitter, Manager};
+            use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::Input::KeyboardAndMouse::{
                 RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
             };
@@ -312,9 +381,19 @@ pub fn start_hotkey_listener(
             };
 
             const HOTKEY_ID: i32 = 0xA521;
+            thread_id_for_thread.store(
+                unsafe { GetCurrentThreadId() },
+                Ordering::SeqCst,
+            );
+            if HOTKEY_GENERATION.load(Ordering::SeqCst) != gen {
+                return;
+            }
             let mut msg = MSG::default();
             unsafe {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            if HOTKEY_GENERATION.load(Ordering::SeqCst) != gen {
+                return;
             }
 
             let reg_res = unsafe {
@@ -376,10 +455,32 @@ pub fn start_hotkey_listener(
             unsafe {
                 let _ = UnregisterHotKey(None, HOTKEY_ID);
             }
-        })
-        .map_err(|err| IpcError::storage(format!("启动全局热键监听线程失败：{err}")))?;
+                })
+                .map_err(|err| {
+                    IpcError::storage(format!("启动全局热键监听线程失败：{err}"))
+                })?;
+            Ok::<ActiveHotkeyListener, IpcError>(ActiveHotkeyListener {
+                thread_id,
+                handle,
+                hotkey: canonical.clone(),
+            })
+        },
+    )?;
 
     Ok(parsed.canonical)
+}
+
+#[cfg(windows)]
+fn stop_hotkey_listener(listener: ActiveHotkeyListener) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    let thread_id = listener.thread_id.load(Ordering::SeqCst);
+    if thread_id != 0 && !listener.handle.is_finished() {
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    let _ = listener.handle.join();
 }
 
 #[cfg(not(windows))]
@@ -1068,5 +1169,166 @@ mod tests {
         on_vault_locked_or_full_mask();
         let locked_state = get_quick_access_state(&rt);
         assert_eq!(locked_state.status, QuickAccessStatus::Locked);
+    }
+
+    #[test]
+    fn hotkey_listener_reuse_only_for_live_unchanged_conflict_free_registration() {
+        assert!(should_reuse_hotkey_listener(true, true, false));
+        assert!(!should_reuse_hotkey_listener(false, true, false));
+        assert!(!should_reuse_hotkey_listener(true, false, false));
+        assert!(!should_reuse_hotkey_listener(true, true, true));
+    }
+
+    #[test]
+    fn saved_hotkey_is_restored_after_reopen_and_missing_meta_falls_back_silently() {
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+        let initial = current_hotkey_string();
+        assert_eq!(load_saved_hotkey(&rt), initial);
+
+        let saved = save_hotkey(&rt, "ctrl + alt + k").unwrap();
+        assert_eq!(saved, "Ctrl+Alt+K");
+        assert_eq!(current_hotkey_string(), "Ctrl+Alt+K");
+        assert_eq!(load_saved_hotkey(&rt), "Ctrl+Alt+K");
+        drop(rt);
+
+        let keys2 = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt2 = VaultRuntime::open_dev(&dir.0, keys2).unwrap();
+        assert_eq!(load_saved_hotkey(&rt2), "Ctrl+Alt+K");
+        rt2.lock();
+        assert_eq!(load_saved_hotkey(&rt2), "Ctrl+Alt+K");
+    }
+
+    struct FakeHotkeyListener {
+        hotkey: String,
+        stop_tx: std::sync::mpsc::Sender<()>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    fn spawn_fake_listener(
+        hotkey: &str,
+        live: &Arc<std::sync::atomic::AtomicUsize>,
+        spawns: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> FakeHotkeyListener {
+        live.fetch_add(1, Ordering::SeqCst);
+        spawns.fetch_add(1, Ordering::SeqCst);
+        // 放大判定与安装之间的窗口：无控制锁时并发调用会双派生。
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (stop_tx, rx) = std::sync::mpsc::channel::<()>();
+        let live_clone = Arc::clone(live);
+        let handle = std::thread::spawn(move || {
+            let _: Result<(), ()> = rx.recv().map_err(|_| ());
+            live_clone.fetch_sub(1, Ordering::SeqCst);
+        });
+        FakeHotkeyListener {
+            hotkey: hotkey.to_string(),
+            stop_tx,
+            handle,
+        }
+    }
+
+    fn stop_fake_listener(listener: FakeHotkeyListener) {
+        let _ = listener.stop_tx.send(());
+        let _ = listener.handle.join();
+    }
+
+    #[test]
+    fn concurrent_hotkey_transitions_install_only_one_listener_and_clean_up() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        // 同 hotkey：并发两次只允许派生一个监听线程，另一个必须复用。
+        for _ in 0..8 {
+            let active: Arc<Mutex<Option<FakeHotkeyListener>>> = Arc::new(Mutex::new(None));
+            let live = Arc::new(AtomicUsize::new(0));
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let commits = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(2));
+            let mut workers = Vec::new();
+            for _ in 0..2 {
+                let active = Arc::clone(&active);
+                let live = Arc::clone(&live);
+                let spawns = Arc::clone(&spawns);
+                let commits = Arc::clone(&commits);
+                let barrier = Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let hotkey = "Ctrl+Shift+Space";
+                    with_hotkey_listener_slot(
+                        &active,
+                        |existing| {
+                            existing.hotkey == hotkey && !existing.handle.is_finished()
+                        },
+                        stop_fake_listener,
+                        || {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                        },
+                        || Ok::<_, ()>(spawn_fake_listener(hotkey, &live, &spawns)),
+                    )
+                    .unwrap()
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join().unwrap();
+            }
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            assert_eq!(spawns.load(Ordering::SeqCst), 1);
+            assert_eq!(commits.load(Ordering::SeqCst), 2);
+            let final_listener = active
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one active listener");
+            stop_fake_listener(final_listener);
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            assert!(active.lock().unwrap().is_none());
+        }
+
+        // 不同 hotkey：串行替换，最终仅一个活跃，旧监听全部 stop/join 清理。
+        for _ in 0..8 {
+            let active: Arc<Mutex<Option<FakeHotkeyListener>>> = Arc::new(Mutex::new(None));
+            let live = Arc::new(AtomicUsize::new(0));
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let commits = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(2));
+            let mut workers = Vec::new();
+            for hotkey in ["Ctrl+Alt+K", "Ctrl+Alt+J"] {
+                let active = Arc::clone(&active);
+                let live = Arc::clone(&live);
+                let spawns = Arc::clone(&spawns);
+                let commits = Arc::clone(&commits);
+                let barrier = Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    with_hotkey_listener_slot(
+                        &active,
+                        |existing| {
+                            existing.hotkey == hotkey && !existing.handle.is_finished()
+                        },
+                        stop_fake_listener,
+                        || {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                        },
+                        || Ok::<_, ()>(spawn_fake_listener(hotkey, &live, &spawns)),
+                    )
+                    .unwrap()
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join().unwrap();
+            }
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            assert_eq!(spawns.load(Ordering::SeqCst), 2);
+            assert_eq!(commits.load(Ordering::SeqCst), 2);
+            let final_listener = active
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one final listener");
+            stop_fake_listener(final_listener);
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            assert!(active.lock().unwrap().is_none());
+        }
     }
 }

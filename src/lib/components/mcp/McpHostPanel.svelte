@@ -94,6 +94,44 @@
     clients.filter((c) => resolveClientBoundary(c) !== null).length,
   );
 
+  const governanceStatus = $derived.by<{
+    pill: string;
+    gateBadge: string;
+    tone: "ok" | "warn" | "err" | "neutral";
+  }>(() => {
+    if (appState.locked || hostStatus?.vault_locked) {
+      return {
+        pill: zh ? "已锁屏暂停" : "Paused (Locked)",
+        gateBadge: zh ? "禁透传：解锁后生效" : "Token passthrough: On unlock",
+        tone: "warn",
+      };
+    }
+    if (
+      panelError ||
+      (diagnostic &&
+        (diagnostic.state === "sidecar_missing" ||
+          diagnostic.state === "sidecar_dacl_blocked"))
+    ) {
+      return {
+        pill: zh ? "连接异常" : "Bridge Issue",
+        gateBadge: zh ? "禁透传：桥接未就绪" : "Token passthrough: Bridge unavailable",
+        tone: "err",
+      };
+    }
+    if (hostStatus?.enabled) {
+      return {
+        pill: zh ? "监听强制生效" : "Active & Enforced",
+        gateBadge: zh ? "禁透传：硬门禁生效中" : "Token passthrough: Enforced",
+        tone: "ok",
+      };
+    }
+    return {
+      pill: zh ? "宿主未开启" : "Standby (Host Off)",
+      gateBadge: zh ? "禁透传：开启宿主后生效" : "Token passthrough: Ready on enable",
+      tone: "neutral",
+    };
+  });
+
   function openScopeEditor(c: McpClientWhitelistItemDto): void {
     if (fullMaskBlocked) {
       showPrivacyMaskBlockedToast("设置会话范围", "Set session scope");
@@ -838,10 +876,15 @@
   {/if}
 
   <!-- MCP 2026-07-28 禁透传治理与最小权限边界卡片 -->
-  <section class="mhp-gov" data-mcp-governance="2026-07-28" aria-label={zh ? "MCP 2026-07-28 安全治理" : "MCP 2026-07-28 Security Governance"}>
+  <section
+    class="mhp-gov"
+    data-mcp-governance="2026-07-28"
+    data-mcp-governance-state={governanceStatus.tone}
+    aria-label={zh ? "MCP 2026-07-28 安全治理" : "MCP 2026-07-28 Security Governance"}
+  >
     <div class="mhp-gov-head">
       <span class="mhp-gov-title">{zh ? "MCP 2026-07-28 禁透传治理" : "MCP 2026-07-28 Governance"}</span>
-      <span class="mhp-gov-pill f-mono">{zh ? "已强制启用" : "Enforced"}</span>
+      <span class="mhp-gov-pill f-mono" data-tone={governanceStatus.tone}>{governanceStatus.pill}</span>
     </div>
     <p class="mhp-gov-desc">
       {zh
@@ -849,7 +892,12 @@
         : "Blocks upstream token passthrough and raw Bearer forwarding. Every client runs in an isolated session using controlled blind handles or safe references."}
     </p>
     <div class="mhp-badges f-mono">
-      <span class="mhp-badge ok">{zh ? "禁透传：硬门禁开启" : "Token passthrough: Blocked"}</span>
+      <span
+        class="mhp-badge"
+        class:ok={governanceStatus.tone === "ok"}
+        class:wall={governanceStatus.tone === "err"}
+        class:warn={governanceStatus.tone === "warn"}
+      >{governanceStatus.gateBadge}</span>
       <span class="mhp-badge">{zh ? `已定范围客户端 ${scopedClientsCount}/${clients.length}` : `Scoped clients ${scopedClientsCount}/${clients.length}`}</span>
       <span class="mhp-badge wall" data-wall="mail_messages" title="mail_messages">
         {zh ? "邮件数据：零权限隔离" : "Mail data: Zero-permission wall"}
@@ -1274,6 +1322,10 @@
     border-color: var(--ok);
     color: var(--ok);
   }
+  .mhp-badge.warn {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
   .mhp-gov {
     padding: 7px 9px;
     border: 1px solid var(--l-g);
@@ -1298,9 +1350,21 @@
     font-size: 10px;
     padding: 1px 6px;
     border-radius: 5px;
-    border: 1px solid var(--ok);
-    color: var(--ok);
+    border: 1px solid var(--l-2);
+    color: var(--t-3);
     background: var(--bg-0);
+  }
+  .mhp-gov-pill[data-tone="ok"] {
+    border-color: var(--ok);
+    color: var(--ok);
+  }
+  .mhp-gov-pill[data-tone="warn"] {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+  .mhp-gov-pill[data-tone="err"] {
+    border-color: var(--err);
+    color: var(--err);
   }
   .mhp-gov-desc {
     margin: 0;

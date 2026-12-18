@@ -66,6 +66,8 @@ impl Drop for ProxyEndpointFrame {
     }
 }
 
+impl ZeroizeOnDrop for ProxyEndpointFrame {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailAuthMode {
@@ -165,6 +167,8 @@ impl Drop for SyncChannelFrame {
     }
 }
 
+impl ZeroizeOnDrop for SyncChannelFrame {}
+
 /// Framed NDJSON envelope shared with the sidecar.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeFrame {
@@ -220,7 +224,7 @@ impl BridgeFrame {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct BridgeFetchedMessage {
     pub uid: u32,
     pub raw_eml: Vec<u8>,
@@ -234,7 +238,7 @@ pub struct BridgeSyncOutcome {
     pub skipped_count: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct OAuthTokenOutcome {
     pub access_token: zeroize::Zeroizing<String>,
     pub refresh_token: Option<zeroize::Zeroizing<String>>,
@@ -1117,7 +1121,7 @@ impl Drop for ActiveBridge {
         self.terminate_and_wait();
     }
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct OAuthTokenFrame {
     pub provider: String,
     pub token_endpoint: String,
@@ -1186,7 +1190,7 @@ impl std::fmt::Debug for OAuthTokenFrame {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct WorkerSyncFrame {
     pub channel_id: String,
     pub endpoint_url: String,

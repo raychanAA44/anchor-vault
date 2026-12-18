@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::core::audit_chain::{self, MachineIdentityDto, UpsertMachineIdentityRequest};
 use crate::core::entities::{SecretKind, SecretRef};
-use crate::core::storage::cold::ColdStore;
+use crate::core::storage::cold::{ColdStore, InFlightColdGuard};
 use crate::ipc::{IpcError, VerifyReauthRequest};
 
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1130,12 +1130,88 @@ pub fn build_rotation_playbook(
     })
 }
 
+/// 轮换期间持有的新冷块租约：任一写入或提交失败时回收本次新建的孤儿块，
+/// 既避免 GC 在事务提交前误删活块，也确保回滚后不留下未引用冷块。
+struct PendingNhiColdBlob<'a> {
+    cold: &'a ColdStore,
+    blob_id: Option<String>,
+    created: bool,
+    _lease: Option<InFlightColdGuard>,
+}
+
+impl<'a> PendingNhiColdBlob<'a> {
+    fn new(cold: &'a ColdStore) -> Self {
+        Self {
+            cold,
+            blob_id: None,
+            created: false,
+            _lease: None,
+        }
+    }
+
+    fn track(&mut self, blob_id: String, created: bool, lease: InFlightColdGuard) {
+        self.blob_id = Some(blob_id);
+        self.created = created;
+        self._lease = Some(lease);
+    }
+
+    fn disarm(&mut self) {
+        self.blob_id = None;
+        self.created = false;
+        self._lease = None;
+    }
+}
+
+impl Drop for PendingNhiColdBlob<'_> {
+    fn drop(&mut self) {
+        if self.created {
+            if let Some(blob_id) = self.blob_id.take() {
+                let _ = self.cold.delete_blob(&blob_id);
+            }
+        }
+    }
+}
+
 /// 执行零停机换钥：原地更新金库加密密料（保持 `av://` 指针不变）、收紧声明范围、写入防篡改审计链并自动消警。
+/// 冷块发布、实体密料替换、NHI 台账更新与审计链追加统一收敛在单个 `BEGIN IMMEDIATE` 事务内。
 pub fn rotate_nhi_secret(
     conn: &Connection,
     cold: &ColdStore,
     req: &RotateNhiSecretRequest,
     now_ms: i64,
+) -> Result<RotateNhiSecretResultDto, IpcError> {
+    if req.reauth.is_none() {
+        return Err(IpcError::new(
+            crate::ipc::IpcErrorCode::Forbidden,
+            "执行机器凭据零停机轮换前必须完成二次身份复验，请输入主口令",
+        ));
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| IpcError::storage(format!("开启 NHI 轮换事务失败: {e}")))?;
+    let mut pending_cold = PendingNhiColdBlob::new(cold);
+    match rotate_nhi_secret_in_tx(&tx, cold, req, now_ms, &mut pending_cold) {
+        Ok(result) => {
+            tx.commit()
+                .map_err(|e| IpcError::storage(format!("提交 NHI 轮换事务失败: {e}")))?;
+            pending_cold.disarm();
+            Ok(result)
+        }
+        Err(err) => {
+            // 先回滚 SQLCipher 写入，再在返回时由 pending_cold 回收本次新建冷块。
+            drop(tx);
+            Err(err)
+        }
+    }
+}
+
+/// 事务内版本：只接受调用方已开启的事务连接，自身不取锁、不开事务、不提前提交，
+/// 避免与审计链 / 台账 helper 形成嵌套事务或半提交。
+fn rotate_nhi_secret_in_tx(
+    conn: &Connection,
+    cold: &ColdStore,
+    req: &RotateNhiSecretRequest,
+    now_ms: i64,
+    pending_cold: &mut PendingNhiColdBlob<'_>,
 ) -> Result<RotateNhiSecretResultDto, IpcError> {
     let new_secret = Zeroizing::new(req.new_secret.trim().to_string());
     if new_secret.is_empty() {
@@ -1157,10 +1233,17 @@ pub fn rotate_nhi_secret(
     let usage_before = compute_usage_30d(conn, &identity, now_ms);
     let flags_before = evaluate_risk_flags(&identity, owner_info.as_ref(), &usage_before, now_ms);
 
-    // 1. 将新密钥加密写入 ColdStore，并计算非敏 12-hex 指纹前缀
-    let new_blob_ref = cold
-        .put(new_secret.as_bytes(), Some("text/plain"))
+    // 1. 将新密钥加密写入 ColdStore，并计算非敏 12-hex 指纹前缀；持租约到事务提交之后
+    let expected_blob_id = crate::core::crypto::sha256_hex(new_secret.as_bytes());
+    let blob_existed_before = cold.path_for(&expected_blob_id).is_file();
+    let (new_blob_ref, cold_lease) = cold
+        .put_leased(new_secret.as_bytes(), Some("text/plain"))
         .map_err(|e| IpcError::storage(format!("写入新密料冷块失败: {e}")))?;
+    pending_cold.track(
+        new_blob_ref.blob_id.clone(),
+        !blob_existed_before && new_blob_ref.blob_id == expected_blob_id,
+        cold_lease,
+    );
     let new_blob_id = new_blob_ref.blob_id;
     let full_sha256 = compute_sha256_prefix(new_secret.as_str(), 64);
     let new_fingerprint_prefix = full_sha256[..12].to_string();
@@ -1310,6 +1393,50 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    fn test_rotate_reauth() -> VerifyReauthRequest {
+        VerifyReauthRequest {
+            method: "passphrase".to_string(),
+            passphrase: Some("core-unit-test-only".to_string()),
+            reason: None,
+        }
+    }
+
+    fn seed_atomic_rotation_fixture(
+        tv: &TestVault,
+        entity_id: &str,
+        identity_id: &str,
+        old_secret: &str,
+        now_ms: i64,
+    ) -> MachineIdentityDto {
+        tv.insert_api_entity(entity_id, "Atomic Rotation", old_secret, now_ms - DAY_MS);
+        audit_chain::upsert_machine_identity(
+            tv.db.conn(),
+            &UpsertMachineIdentityRequest {
+                id: Some(identity_id.to_string()),
+                owner_entity_id: Some(entity_id.to_string()),
+                display_name: "Atomic Rotation Key".to_string(),
+                issuer: "OpenAI".to_string(),
+                credential_kind: "api_key".to_string(),
+                declared_scopes: vec!["read".to_string(), "write".to_string()],
+                observed_scopes: vec!["read".to_string()],
+                status: Some("active".to_string()),
+                expires_at: Some(now_ms + 30 * DAY_MS),
+                last_observed_at: Some(now_ms - DAY_MS),
+            },
+            now_ms - DAY_MS,
+        )
+        .expect("seed machine identity")
+    }
+
+    fn entity_attributes_json(conn: &Connection, entity_id: &str) -> String {
+        conn.query_row(
+            "SELECT attributes_json FROM entities WHERE id = ?1;",
+            params![entity_id],
+            |r| r.get(0),
+        )
+        .expect("read entity attributes")
+    }
+
     struct TestVault {
         dir: PathBuf,
         db: SqlCipherDb,
@@ -1451,7 +1578,7 @@ mod tests {
                 new_declared_scopes: Some(vec!["read:models".to_string()]),
                 new_expires_at_ms: Some(now_ms + 90 * DAY_MS),
                 reason: Some("shrink_scope_after_drift".to_string()),
-                reauth: None,
+                reauth: Some(test_rotate_reauth()),
             },
             now_ms,
         )
@@ -1541,5 +1668,279 @@ mod tests {
         mutated.expires_at = Some(now_ms - 2 * DAY_MS);
         let hash_after = compute_finding_snapshot_hash(&mutated, NhiRiskKind::Expired);
         assert_ne!(hash_before, hash_after, "snapshot_hash must change on state mutation");
+    }
+
+    #[test]
+    fn r5_4_rotate_rejects_missing_reauth_without_any_write() {
+        let tv = TestVault::new("rotate_missing_reauth");
+        let now_ms = 1_790_000_000_000i64;
+        let old_secret = "sk-old-missing-reauth-11111111";
+        let new_secret = "sk-new-missing-reauth-22222222";
+        let mid =
+            seed_atomic_rotation_fixture(&tv, "ent_missing", "mid_missing", old_secret, now_ms);
+        let entity_before = entity_attributes_json(tv.db.conn(), "ent_missing");
+        let mid_before = load_machine_identity_by_id(tv.db.conn(), &mid.id)
+            .unwrap();
+        let audit_before: i64 = tv
+            .db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM audit_chain_events;", [], |r| r.get(0))
+            .unwrap();
+        let new_blob_id = crate::core::crypto::sha256_hex(new_secret.as_bytes());
+
+        let err = rotate_nhi_secret(
+            tv.db.conn(),
+            &tv.cold,
+            &RotateNhiSecretRequest {
+                identity_id: mid.id.clone(),
+                new_secret: new_secret.to_string(),
+                new_declared_scopes: Some(vec!["read".to_string()]),
+                new_expires_at_ms: Some(now_ms + 90 * DAY_MS),
+                reason: None,
+                reauth: None,
+            },
+            now_ms,
+        )
+        .expect_err("missing reauth must be rejected");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Forbidden);
+        assert!(err.message.contains("二次身份复验"), "err={err:?}");
+        assert!(err.message.contains("主口令"), "err={err:?}");
+        assert_eq!(
+            entity_attributes_json(tv.db.conn(), "ent_missing"),
+            entity_before
+        );
+        assert_eq!(
+            load_machine_identity_by_id(tv.db.conn(), &mid.id).unwrap(),
+            mid_before
+        );
+        let audit_after: i64 = tv
+            .db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM audit_chain_events;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audit_after, audit_before);
+        assert!(!tv.cold.path_for(&new_blob_id).is_file());
+    }
+
+    #[test]
+    fn r5_4_rotate_rolls_back_entity_identity_audit_and_new_cold_blob_on_midstep_failure() {
+        let tv = TestVault::new("rotate_rollback");
+        let now_ms = 1_790_000_000_000i64;
+        let old_secret = "sk-old-atomic-rollback-11111111";
+        let new_secret = "sk-new-atomic-rollback-22222222";
+        let mid =
+            seed_atomic_rotation_fixture(&tv, "ent_rollback", "mid_rollback", old_secret, now_ms);
+        let conn = tv.db.conn();
+        let entity_before = entity_attributes_json(conn, "ent_rollback");
+        let old_blob_id = serde_json::from_str::<Value>(&entity_before).unwrap()
+            ["password_ref"]["cold_blob_id"]
+            .as_str()
+            .expect("seed password_ref blob id")
+            .to_string();
+        let mid_before = load_machine_identity_by_id(conn, &mid.id)
+            .unwrap();
+        let audit_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit_chain_events;", [], |r| r.get(0))
+            .unwrap();
+        let new_blob_id = crate::core::crypto::sha256_hex(new_secret.as_bytes());
+        assert!(!tv.cold.path_for(&new_blob_id).is_file());
+
+        // 在最后一步审计链追加强制失败：验证冷块、实体、台账、审计全部无半成品。
+        conn.execute_batch(
+            "CREATE TRIGGER fail_nhi_rotate_audit \
+             BEFORE INSERT ON audit_chain_events \
+             WHEN NEW.action_kind = 'nhi_secret_rotated' \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;",
+        )
+        .expect("install failure trigger");
+
+        let err = rotate_nhi_secret(
+            tv.db.conn(),
+            &tv.cold,
+            &RotateNhiSecretRequest {
+                identity_id: mid.id.clone(),
+                new_secret: new_secret.to_string(),
+                new_declared_scopes: Some(vec!["read".to_string()]),
+                new_expires_at_ms: Some(now_ms + 90 * DAY_MS),
+                reason: Some("injected_rollback".to_string()),
+                reauth: Some(test_rotate_reauth()),
+            },
+            now_ms,
+        )
+        .expect_err("audit failure must abort rotation");
+        assert!(
+            err.message.contains("写入防篡改审计链失败"),
+            "err={err:?}"
+        );
+        assert!(
+            err.message.contains("injected audit failure"),
+            "err={err:?}"
+        );
+
+        assert_eq!(entity_attributes_json(conn, "ent_rollback"), entity_before);
+        assert_eq!(
+            load_machine_identity_by_id(conn, &mid.id).unwrap(),
+            mid_before
+        );
+        let audit_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM audit_chain_events;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audit_after, audit_before);
+        let integrity = audit_chain::verify_audit_chain(conn, now_ms).unwrap();
+        assert!(
+            integrity.status == "ok" || integrity.status == "empty",
+            "audit chain must remain intact: {integrity:?}"
+        );
+        assert_eq!(
+            tv.cold.get(&old_blob_id).expect("old blob intact"),
+            old_secret.as_bytes()
+        );
+        assert!(
+            !tv.cold.path_for(&new_blob_id).is_file(),
+            "rolled-back rotation must not leave the new cold blob"
+        );
+        let resolved = resolve_entity_secret_for_blind_exec(
+            &tv.db,
+            &tv.cold,
+            "ent_rollback",
+            &SecretKind::Password,
+        )
+        .expect("old secret must remain usable after rollback");
+        assert_eq!(resolved.as_str(), old_secret);
+        assert_eq!(
+            audit_nhi_governance(conn, now_ms).unwrap().err_count,
+            0
+        );
+    }
+
+    #[test]
+    fn r5_4_rotate_commits_all_writes_and_links_audit_chain() {
+        let tv = TestVault::new("rotate_commit");
+        let now_ms = 1_790_000_000_000i64;
+        let old_secret = "sk-old-atomic-commit-11111111";
+        let new_secret = "sk-new-atomic-commit-22222222";
+        let mid =
+            seed_atomic_rotation_fixture(&tv, "ent_commit", "mid_commit", old_secret, now_ms);
+        let conn = tv.db.conn();
+        let entity_before = entity_attributes_json(conn, "ent_commit");
+        let old_blob_id = serde_json::from_str::<Value>(&entity_before).unwrap()
+            ["password_ref"]["cold_blob_id"]
+            .as_str()
+            .expect("seed password_ref blob id")
+            .to_string();
+        let last_before: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT seq, entry_hash FROM audit_chain_events ORDER BY seq DESC LIMIT 1;",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+
+        let rot = rotate_nhi_secret(
+            tv.db.conn(),
+            &tv.cold,
+            &RotateNhiSecretRequest {
+                identity_id: mid.id.clone(),
+                new_secret: new_secret.to_string(),
+                new_declared_scopes: Some(vec!["read".to_string()]),
+                new_expires_at_ms: Some(now_ms + 90 * DAY_MS),
+                reason: Some("scheduled_commit".to_string()),
+                reauth: Some(test_rotate_reauth()),
+            },
+            now_ms,
+        )
+        .expect("rotate commit");
+        let new_blob_id = crate::core::crypto::sha256_hex(new_secret.as_bytes());
+        assert_eq!(rot.identity_id, mid.id);
+        assert_eq!(rot.owner_entity_id, "ent_commit");
+        assert_eq!(rot.new_fingerprint_prefix, new_blob_id[..12]);
+        assert_eq!(rot.rotated_at_ms, now_ms);
+        assert!(tv.cold.path_for(&new_blob_id).is_file());
+        assert!(
+            tv.cold.path_for(&old_blob_id).is_file(),
+            "rotation replaces reference without deleting old cold blob eagerly"
+        );
+        let resolved = resolve_entity_secret_for_blind_exec(
+            &tv.db,
+            &tv.cold,
+            "ent_commit",
+            &SecretKind::Password,
+        )
+        .expect("new secret committed");
+        assert_eq!(resolved.as_str(), new_secret);
+
+        let updated = load_machine_identity_by_id(conn, &mid.id)
+            .unwrap();
+        assert_eq!(updated.declared_scopes, vec!["read".to_string()]);
+        assert_eq!(updated.expires_at, Some(now_ms + 90 * DAY_MS));
+        assert_eq!(updated.updated_at, now_ms);
+
+        let events = audit_chain::list_audit_chain_events(conn, 20).unwrap();
+        let appended = events
+            .iter()
+            .find(|entry| entry.seq == rot.audit_seq)
+            .expect("rotation audit event committed");
+        assert_eq!(appended.action_kind, "nhi_secret_rotated");
+        assert_eq!(appended.entry_hash, rot.audit_entry_hash);
+        assert_eq!(appended.occurred_at, now_ms);
+        match last_before {
+            Some((last_seq, last_hash)) => {
+                assert_eq!(rot.audit_seq, last_seq as u64 + 1);
+                assert_eq!(appended.prev_hash, last_hash);
+            }
+            None => {
+                assert_eq!(rot.audit_seq, 1);
+                assert_eq!(appended.prev_hash, audit_chain::GENESIS_PREV_HASH);
+            }
+        }
+        assert_eq!(
+            audit_chain::verify_audit_chain(conn, now_ms)
+                .unwrap()
+                .status,
+            "ok"
+        );
+
+        // 连续第二次轮换：新审计项必须咬合首条轮换记录的 entry_hash，且序号单调递增。
+        let third_secret = "sk-new-atomic-commit-33333333";
+        let rot2 = rotate_nhi_secret(
+            conn,
+            &tv.cold,
+            &RotateNhiSecretRequest {
+                identity_id: mid.id.clone(),
+                new_secret: third_secret.to_string(),
+                new_declared_scopes: Some(vec!["read".to_string()]),
+                new_expires_at_ms: Some(now_ms + 60 * DAY_MS),
+                reason: Some("second_rotation".to_string()),
+                reauth: Some(test_rotate_reauth()),
+            },
+            now_ms + 1_000,
+        )
+        .expect("second rotate commit");
+        assert_eq!(rot2.audit_seq, rot.audit_seq + 1);
+        let events2 = audit_chain::list_audit_chain_events(conn, 20).unwrap();
+        let appended2 = events2
+            .iter()
+            .find(|entry| entry.seq == rot2.audit_seq)
+            .expect("second rotation audit event committed");
+        assert_eq!(appended2.prev_hash, rot.audit_entry_hash);
+        assert_eq!(appended2.entry_hash, rot2.audit_entry_hash);
+        assert_eq!(
+            resolve_entity_secret_for_blind_exec(
+                &tv.db,
+                &tv.cold,
+                "ent_commit",
+                &SecretKind::Password,
+            )
+            .expect("second secret committed")
+            .as_str(),
+            third_secret
+        );
+        assert_eq!(
+            audit_chain::verify_audit_chain(conn, now_ms + 1_000)
+                .unwrap()
+                .status,
+            "ok"
+        );
     }
 }

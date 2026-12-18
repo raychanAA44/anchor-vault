@@ -1087,14 +1087,16 @@ impl VaultRuntime {
         }
         // PRD-V1-DAY1-BE 支撑 1：冷启建库/解锁即保证系统内存在唯一且有效的默认主档案
         let _ = crate::commands::ensure_default_primary_profile(prepared.session.db.conn());
-        // PRD-R5-1-BE 需求 1：每次打开金库自动校验防篡改审计链完整性
-        if let Ok(alert) = crate::core::audit_chain::verify_audit_chain(
-            prepared.session.db.conn(),
-            envelope::now_millis(),
-        ) {
-            if let Ok(mut slot) = self.last_audit_integrity.lock() {
-                *slot = Some(alert);
-            }
+        // PRD-R5-1-BE 需求 1：每次打开金库自动校验防篡改审计链完整性；
+        // 校验过程自身出错也必须 fail-closed 记录为 broken，不能静默放过。
+        let audit_now_ms = envelope::now_millis();
+        let audit_alert =
+            crate::core::audit_chain::verify_audit_chain(prepared.session.db.conn(), audit_now_ms)
+                .unwrap_or_else(|_| {
+                    crate::core::audit_chain::verification_error_alert(audit_now_ms)
+                });
+        if let Ok(mut slot) = self.last_audit_integrity.lock() {
+            *slot = Some(audit_alert);
         }
         *guard = VaultSessionState::Unlocked(prepared.session);
         if let Ok(mut secrets) = self.session_secrets.lock() {
@@ -4680,6 +4682,46 @@ mod tests {
         runtime.lock();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unlock_records_fail_closed_alert_when_audit_verification_errors() {
+        let dir = temp_dir("audit_verify_fail_closed");
+        let passphrase = "correct horse battery staple";
+        write_test_vault_files(&dir, passphrase, [23u8; KEY_LEN]);
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        let baseline = runtime
+            .last_audit_integrity()
+            .expect("startup verification must be recorded");
+        assert_ne!(baseline.status, "broken");
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute_batch("DROP TABLE audit_chain_events;")
+                    .map_err(|e| IpcError::storage(format!("drop audit table: {e}")))?;
+                Ok(())
+            })
+            .unwrap();
+        runtime.lock();
+
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        runtime
+            .install_unlocked(runtime.session_epoch(), prepared)
+            .unwrap();
+        let alert = runtime
+            .last_audit_integrity()
+            .expect("failed verification must still record an alert");
+        assert_eq!(alert.status, "broken");
+        assert_eq!(alert.reason_code.as_deref(), Some("verification_error"));
+        assert_eq!(alert.checked_count, 0);
+        assert!(!alert.recommended_actions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -7446,5 +7488,3 @@ mod p3a_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-
-

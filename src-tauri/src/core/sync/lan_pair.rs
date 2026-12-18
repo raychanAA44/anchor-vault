@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::core::crypto;
 use crate::core::storage::cold::ColdStore;
@@ -27,7 +28,7 @@ pub const MIN_PAIR_TTL_SECS: u64 = 30;
 pub const MAX_PAIR_TTL_SECS: u64 = 300;
 const MAX_ACTIVE_SESSIONS: usize = 16;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
 struct ActivePairSession {
     pair_token: String,
     vault_id: String,
@@ -337,6 +338,12 @@ mod tests {
     use crate::core::storage::envelope::base64_encode;
     use ed25519_dalek::SigningKey;
     use std::path::PathBuf;
+
+    #[test]
+    fn p1_11_active_pair_session_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<ActivePairSession>();
+    }
 
     struct TestDir(PathBuf);
     impl TestDir {

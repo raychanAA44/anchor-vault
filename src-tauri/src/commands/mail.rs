@@ -181,6 +181,8 @@ impl Drop for MailCredentialBundle {
     }
 }
 
+impl zeroize::ZeroizeOnDrop for MailCredentialBundle {}
+
 fn mail_protocol_key(protocol: MailChannelProtocol) -> Result<String, IpcError> {
     serde_json::to_value(protocol)
         .ok()
@@ -565,7 +567,7 @@ fn sync_mail_channel_blocking(
     let pairs: Vec<(u32, Vec<u8>)> = fetched
         .messages
         .into_iter()
-        .map(|message| (message.uid, message.raw_eml))
+        .map(|mut message| (message.uid, std::mem::take(&mut message.raw_eml)))
         .collect();
     let run = state.with_session(|session| {
         state.ensure_session_epoch(epoch)?;
@@ -1856,6 +1858,17 @@ pub(crate) fn ensure_proxy_for_isolated_group(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod zeroize_contract_tests {
+    use super::*;
+
+    #[test]
+    fn p1_11_mail_credential_bundle_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MailCredentialBundle>();
+    }
 }
 
 #[cfg(test)]

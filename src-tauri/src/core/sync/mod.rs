@@ -75,6 +75,261 @@ pub(crate) fn metadata_is_reparse(_path: &Path, metadata: &fs::Metadata) -> bool
     metadata.file_type().is_symlink()
 }
 
+/// 打开句柄后的属性/重解析标签白名单：要求类型精确匹配，重解析点仅复用既有 Cloud Files 放行策略。
+#[cfg(any(windows, test))]
+pub(crate) fn handle_attributes_are_allowed(
+    attributes: u32,
+    reparse_tag: u32,
+    expect_directory: bool,
+) -> bool {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_DEVICE: u32 = 0x40;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if attributes & FILE_ATTRIBUTE_DEVICE != 0 {
+        return false;
+    }
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != expect_directory {
+        return false;
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return !reparse_tag_is_blocked(reparse_tag);
+    }
+    true
+}
+
+/// 句柄最终路径必须位于预期 canonical 根或其子路径下；拒绝 `..`/相对与空根。
+#[cfg(any(windows, test))]
+pub(crate) fn windows_final_path_within_root(final_path: &Path, canonical_root: &Path) -> bool {
+    fn normalize(raw: &str) -> Option<String> {
+        if raw.is_empty() || raw.contains('\0') {
+            return None;
+        }
+        let mut path = raw.replace('/', "\\");
+        if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+            path = format!("\\\\{rest}");
+        } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+            path = rest.to_string();
+        } else if let Some(rest) = path.strip_prefix("\\??\\") {
+            path = rest.to_string();
+        } else if let Some(rest) = path.strip_prefix("\\\\.\\") {
+            path = rest.to_string();
+        }
+        if path.split('\\').any(|segment| segment == "." || segment == "..") {
+            return None;
+        }
+        let trimmed = path.trim_end_matches('\\');
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed.to_ascii_lowercase())
+    }
+
+    let final_norm = normalize(&final_path.to_string_lossy());
+    let root_norm = normalize(&canonical_root.to_string_lossy());
+    let (Some(final_norm), Some(root_norm)) = (final_norm, root_norm) else {
+        return false;
+    };
+    final_norm == root_norm
+        || final_norm
+            .strip_prefix(&root_norm)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+#[cfg(windows)]
+mod win32_handle {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, FileDispositionInfo, DELETE, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_RENAME_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE, SetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    };
+
+    use super::{handle_attributes_are_allowed, windows_final_path_within_root};
+    use crate::ipc::IpcError;
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetInformationFile(
+            file_handle: *mut core::ffi::c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    fn final_path_by_handle(handle: HANDLE, label: &Path) -> Result<PathBuf, IpcError> {
+        let mut capacity = 512usize;
+        loop {
+            let mut buffer = vec![0u16; capacity];
+            // SAFETY: handle 为有效文件句柄；buffer 可写且长度为 capacity。
+            let len = unsafe { GetFinalPathNameByHandleW(handle, &mut buffer, FILE_NAME_NORMALIZED) };
+            if len == 0 {
+                return Err(IpcError::storage(format!(
+                    "同步句柄最终路径查询失败: {}",
+                    label.display()
+                )));
+            }
+            let len = len as usize;
+            if len < capacity {
+                let end = buffer[..len]
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(len);
+                if end == 0 {
+                    return Err(IpcError::storage(format!(
+                        "同步句柄最终路径为空: {}",
+                        label.display()
+                    )));
+                }
+                return Ok(PathBuf::from(OsString::from_wide(&buffer[..end])));
+            }
+            if len > 32_768 {
+                return Err(IpcError::storage(format!(
+                    "同步句柄最终路径过长: {}",
+                    label.display()
+                )));
+            }
+            capacity = len.saturating_add(1);
+        }
+    }
+
+    pub(super) fn validate_open_handle(
+        file: &File,
+        canonical_root: &Path,
+        label: &Path,
+        expect_directory: bool,
+    ) -> Result<(), IpcError> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: handle 有效；tag_info 与 FileAttributeTagInfo 输出结构匹配。
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                &mut tag_info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        }
+        .map_err(|err| {
+            IpcError::storage(format!("同步句柄属性复核失败: {} ({err})", label.display()))
+        })?;
+        if !handle_attributes_are_allowed(
+            tag_info.FileAttributes,
+            tag_info.ReparseTag,
+            expect_directory,
+        ) {
+            return Err(IpcError::invalid_argument(format!(
+                "同步路径句柄为重解析点或非法类型: {}",
+                label.display()
+            )));
+        }
+        let final_path = final_path_by_handle(handle, label)?;
+        if !windows_final_path_within_root(&final_path, canonical_root) {
+            return Err(IpcError::invalid_argument(format!(
+                "同步路径句柄最终路径越出同步根: {}",
+                label.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_temp_file(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .access_mode(
+                GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0 | SYNCHRONIZE.0,
+            )
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .open(path)
+    }
+
+    pub(super) fn open_validated_directory(
+        path: &Path,
+        canonical_root: &Path,
+    ) -> Result<File, IpcError> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .map_err(|err| IpcError::storage(format!("同步父目录句柄打开失败: {err}")))?;
+        validate_open_handle(&dir, canonical_root, path, true)?;
+        Ok(dir)
+    }
+
+    pub(super) fn discard_open_file(file: &File) {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: file 为带 DELETE 权限的临时文件句柄；info 字段与请求类匹配。
+        unsafe {
+            let _ = SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            );
+        }
+    }
+
+    pub(super) fn rename_open_file_over(
+        temp_file: &File,
+        parent_dir: &File,
+        target_name: &str,
+    ) -> Result<(), IpcError> {
+        let name: Vec<u16> = OsStr::new(target_name).encode_wide().collect();
+        if name.is_empty() || name.contains(&0) {
+            return Err(IpcError::invalid_argument("同步文件发布名非法"));
+        }
+        let name_bytes = name.len() * 2;
+        let buffer_size = std::mem::size_of::<FILE_RENAME_INFO>() + name_bytes;
+        let words = buffer_size.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        let info = storage.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        // SAFETY: storage 按 8 字节对齐且足够容纳 FILE_RENAME_INFO 与文件名；
+        // 源句柄已按句柄复核、父目录句柄已复核位于同步根内，目标仅使用单层文件名；
+        // FileRenameInformation(10) 是 Windows 以目录句柄为根的原生重命名接口。
+        let result = unsafe {
+            info.write(FILE_RENAME_INFO::default());
+            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = HANDLE(parent_dir.as_raw_handle());
+            (*info).FileNameLength = name_bytes as u32;
+            let dst = std::ptr::addr_of_mut!((*info).FileName) as *mut u16;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+            let mut io_status = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            NtSetInformationFile(
+                temp_file.as_raw_handle(),
+                &mut io_status,
+                info as *mut core::ffi::c_void,
+                buffer_size as u32,
+                10,
+            )
+        };
+        if result < 0 {
+            return Err(IpcError::storage(format!(
+                "发布同步文件失败: NTSTATUS {result:#010X}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) const DRIVE_UNKNOWN: u32 = 0;
 pub(crate) const DRIVE_NO_ROOT_DIR: u32 = 1;
 pub(crate) const DRIVE_REMOVABLE: u32 = 2;
@@ -438,6 +693,37 @@ pub(crate) fn ensure_sync_subdir(root: &Path, name: &str) -> Result<PathBuf, Ipc
 }
 
 pub(crate) fn read_file_checked(path: &Path, max_bytes: u64) -> Result<Vec<u8>, IpcError> {
+    read_file_checked_in(legacy_sync_root(path)?, path, max_bytes)
+}
+
+pub(crate) fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+    write_file_atomic_checked_in(legacy_sync_root(path)?, path, bytes)
+}
+
+fn legacy_sync_root(path: &Path) -> Result<&Path, IpcError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| IpcError::invalid_argument("同步文件缺少所属子目录"))?;
+    let root = parent
+        .parent()
+        .ok_or_else(|| IpcError::invalid_argument("同步文件缺少同步根目录"))?;
+    if !parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| SYNC_DIRS.contains(&name))
+    {
+        return Err(IpcError::invalid_argument("同步文件不在受控同步子目录内"));
+    }
+    Ok(root)
+}
+
+pub(crate) fn read_file_checked_in(
+    canonical_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, IpcError> {
+    use std::io::Read;
+
     reject_reparse_chain(path)?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|err| IpcError::storage(format!("读取同步文件元信息失败: {err}")))?;
@@ -453,10 +739,46 @@ pub(crate) fn read_file_checked(path: &Path, max_bytes: u64) -> Result<Vec<u8>, 
             path.display()
         )));
     }
-    fs::read(path).map_err(|err| IpcError::storage(format!("读取同步文件失败: {err}")))
+    let file = fs::File::open(path)
+        .map_err(|err| IpcError::storage(format!("读取同步文件失败: {err}")))?;
+    #[cfg(windows)]
+    win32_handle::validate_open_handle(&file, canonical_root, path, false)?;
+    #[cfg(not(windows))]
+    let _ = canonical_root;
+    let handle_metadata = file
+        .metadata()
+        .map_err(|err| IpcError::storage(format!("读取同步句柄元信息失败: {err}")))?;
+    if !handle_metadata.is_file() {
+        return Err(IpcError::invalid_argument(format!(
+            "同步文件句柄必须是普通文件: {}",
+            path.display()
+        )));
+    }
+    if handle_metadata.len() > max_bytes {
+        return Err(IpcError::invalid_argument(format!(
+            "同步文件超过大小上限: {}",
+            path.display()
+        )));
+    }
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| IpcError::storage(format!("读取同步文件失败: {err}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(IpcError::invalid_argument(format!(
+            "同步文件超过大小上限: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
-pub(crate) fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+pub(crate) fn write_file_atomic_checked_in(
+    canonical_root: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), IpcError> {
     let parent = path
         .parent()
         .ok_or_else(|| IpcError::invalid_argument("同步文件缺少父目录"))?;
@@ -479,7 +801,56 @@ pub(crate) fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(),
             )));
         }
     }
+    write_file_replace(canonical_root, parent, file_name, bytes)
+}
 
+#[cfg(windows)]
+fn write_file_replace(
+    canonical_root: &Path,
+    parent: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(), IpcError> {
+    use std::io::Write;
+
+    let suffix = crypto::random_bytes::<8>()
+        .map(|bytes| crypto::hex_encode(&bytes))
+        .map_err(|err| IpcError::storage(format!("生成临时文件名失败: {err}")))?;
+    let temp = parent.join(format!(".{file_name}.tmp-{suffix}"));
+    let mut file = win32_handle::create_temp_file(&temp)
+        .map_err(|err| IpcError::storage(format!("创建临时同步文件失败: {err}")))?;
+    if let Err(err) = win32_handle::validate_open_handle(&file, canonical_root, &temp, false) {
+        win32_handle::discard_open_file(&file);
+        return Err(err);
+    }
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        win32_handle::discard_open_file(&file);
+        return Err(IpcError::storage(format!("写入同步文件失败: {err}")));
+    }
+    let parent_dir = match win32_handle::open_validated_directory(parent, canonical_root) {
+        Ok(dir) => dir,
+        Err(err) => {
+            win32_handle::discard_open_file(&file);
+            return Err(err);
+        }
+    };
+    if let Err(err) = win32_handle::rename_open_file_over(&file, &parent_dir, file_name) {
+        win32_handle::discard_open_file(&file);
+        return Err(err);
+    }
+    drop(parent_dir);
+    drop(file);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn write_file_replace(
+    _canonical_root: &Path,
+    parent: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(), IpcError> {
+    let path = parent.join(file_name);
     let suffix = crypto::random_bytes::<8>()
         .map(|bytes| crypto::hex_encode(&bytes))
         .map_err(|err| IpcError::storage(format!("生成临时文件名失败: {err}")))?;
@@ -497,12 +868,12 @@ pub(crate) fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(),
         }
     }
     if path.exists() {
-        if let Err(err) = fs::remove_file(path) {
+        if let Err(err) = fs::remove_file(&path) {
             let _ = fs::remove_file(&temp);
             return Err(IpcError::storage(format!("替换旧同步文件失败: {err}")));
         }
     }
-    if let Err(err) = fs::rename(&temp, path) {
+    if let Err(err) = fs::rename(&temp, &path) {
         let _ = fs::remove_file(&temp);
         return Err(IpcError::storage(format!("发布同步文件失败: {err}")));
     }

@@ -28,6 +28,26 @@ use super::{parse_blob_file_name, parse_delta_file_name, validate_device_id};
 const TEST_SYNC_KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
 const TEST_VAULT_ID: &str = "vault_test_sync_001";
 
+fn update_config_request(
+    enabled: Option<bool>,
+    sync_folder_path: Option<String>,
+    device_name: Option<String>,
+) -> UpdateSyncConfigRequest {
+    UpdateSyncConfigRequest {
+        enabled,
+        sync_folder_path,
+        clear_sync_folder: false,
+        device_name,
+        exclude_mail_messages: None,
+        webdav_enabled: None,
+        webdav_endpoint: None,
+        webdav_username: None,
+        webdav_password: None,
+        clear_webdav_password: false,
+        webdav_tls_pinned_sha256: None,
+    }
+}
+
 struct SyncDeviceHarness {
     root: PathBuf,
     vault_dir: PathBuf,
@@ -79,12 +99,11 @@ impl SyncDeviceHarness {
         let env = self.env(now_ms);
         update_config(
             &env,
-            UpdateSyncConfigRequest {
-                enabled: Some(true),
-                sync_folder_path: Some(folder.to_string_lossy().to_string()),
-                device_name: Some(name.to_string()),
-                ..Default::default()
-            },
+            update_config_request(
+                Some(true),
+                Some(folder.to_string_lossy().to_string()),
+                Some(name.to_string()),
+            ),
         )
         .unwrap();
     }
@@ -830,38 +849,34 @@ fn path_traversal_bad_names_and_vault_dir_are_rejected() {
     // 相对路径与 .. 穿越
     assert!(update_config(
         &dev.env(1_000),
-        UpdateSyncConfigRequest {
-            sync_folder_path: Some("relative/dir".to_string()),
-            ..Default::default()
-        }
+        update_config_request(None, Some("relative/dir".to_string()), None)
     )
     .is_err());
     let traversal = format!("{}\\..\\escape", dev.root.display());
     assert!(update_config(
         &dev.env(1_000),
-        UpdateSyncConfigRequest {
-            sync_folder_path: Some(traversal),
-            ..Default::default()
-        }
+        update_config_request(None, Some(traversal), None)
     )
     .is_err());
     // 禁止指向或包含金库 data_dir
     assert!(update_config(
         &dev.env(1_000),
-        UpdateSyncConfigRequest {
-            sync_folder_path: Some(dev.vault_dir.to_string_lossy().to_string()),
-            ..Default::default()
-        }
+        update_config_request(
+            None,
+            Some(dev.vault_dir.to_string_lossy().to_string()),
+            None
+        )
     )
     .is_err());
     let sub_inside_vault = dev.vault_dir.join("sync_sub");
     fs::create_dir_all(&sub_inside_vault).unwrap();
     assert!(update_config(
         &dev.env(1_000),
-        UpdateSyncConfigRequest {
-            sync_folder_path: Some(sub_inside_vault.to_string_lossy().to_string()),
-            ..Default::default()
-        }
+        update_config_request(
+            None,
+            Some(sub_inside_vault.to_string_lossy().to_string()),
+            None
+        )
     )
     .is_err());
     // 非法文件名与设备 ID 校验
@@ -881,10 +896,11 @@ fn path_traversal_bad_names_and_vault_dir_are_rejected() {
     if created.is_ok() {
         assert!(update_config(
             &dev.env(1_000),
-            UpdateSyncConfigRequest {
-                sync_folder_path: Some(link_path.to_string_lossy().to_string()),
-                ..Default::default()
-            }
+            update_config_request(
+                None,
+                Some(link_path.to_string_lossy().to_string()),
+                None
+            )
         )
         .is_err());
     }
@@ -924,10 +940,7 @@ fn unc_device_and_remote_drive_paths_are_rejected_before_fs_access() {
 
         assert!(update_config(
             &dev.env(1_000),
-            UpdateSyncConfigRequest {
-                sync_folder_path: Some(bad_unc.to_string()),
-                ..Default::default()
-            }
+            update_config_request(None, Some(bad_unc.to_string()), None)
         )
         .is_err());
     }
@@ -1015,4 +1028,183 @@ fn reparse_tag_lookup_reads_plain_and_verbatim_paths() {
     // 读取失败必须返回 None，由 metadata_is_reparse 按 Fail-Closed 拦截。
     assert_eq!(super::read_reparse_tag(&folder.path.join("missing")), None);
     assert_eq!(super::read_reparse_tag(Path::new("bad\0path")), None);
+}
+
+#[test]
+fn handle_attributes_policy_blocks_untrusted_and_allows_cloud_only() {
+    const NORMAL: u32 = 0x80;
+    const DIRECTORY: u32 = 0x10;
+    const DEVICE: u32 = 0x40;
+    const REPARSE: u32 = 0x400;
+
+    assert!(super::handle_attributes_are_allowed(NORMAL, 0, false));
+    assert!(super::handle_attributes_are_allowed(NORMAL | 0x20, 0, false));
+    for nibble in 0..=0xFu32 {
+        let tag = 0x9000_001A | (nibble << 12);
+        assert!(super::handle_attributes_are_allowed(
+            NORMAL | REPARSE,
+            tag,
+            false
+        ));
+        assert!(super::handle_attributes_are_allowed(
+            DIRECTORY | REPARSE,
+            tag,
+            true
+        ));
+    }
+    for tag in [0xA000_000C_u32, 0xA000_0003, 0x8000_0000, 0] {
+        assert!(!super::handle_attributes_are_allowed(
+            NORMAL | REPARSE,
+            tag,
+            false
+        ));
+        assert!(!super::handle_attributes_are_allowed(
+            DIRECTORY | REPARSE,
+            tag,
+            true
+        ));
+    }
+    assert!(!super::handle_attributes_are_allowed(DIRECTORY, 0, false));
+    assert!(super::handle_attributes_are_allowed(DIRECTORY, 0, true));
+    assert!(!super::handle_attributes_are_allowed(NORMAL, 0, true));
+    assert!(!super::handle_attributes_are_allowed(
+        DEVICE | NORMAL,
+        0,
+        false
+    ));
+    assert!(!super::handle_attributes_are_allowed(
+        DIRECTORY | DEVICE,
+        0,
+        true
+    ));
+    assert!(!super::handle_attributes_are_allowed(
+        NORMAL | REPARSE,
+        0,
+        false
+    ));
+}
+
+#[test]
+fn final_path_membership_uses_canonical_root_boundary() {
+    let root = Path::new(r"\\?\C:\SyncRoot");
+    assert!(super::windows_final_path_within_root(
+        Path::new(r"\\?\C:\SyncRoot\peers\a.peer.json"),
+        root
+    ));
+    assert!(super::windows_final_path_within_root(
+        Path::new(r"c:\syncroot\peers\a"),
+        root
+    ));
+    assert!(super::windows_final_path_within_root(
+        Path::new(r"C:/SyncRoot/a"),
+        root
+    ));
+    assert!(super::windows_final_path_within_root(
+        Path::new(r"\\?\C:\SyncRoot"),
+        root
+    ));
+    assert!(!super::windows_final_path_within_root(
+        Path::new(r"\\?\C:\SyncRoot2\a"),
+        root
+    ));
+    assert!(!super::windows_final_path_within_root(
+        Path::new(r"\\?\D:\SyncRoot\a"),
+        root
+    ));
+    assert!(!super::windows_final_path_within_root(
+        Path::new(r"\\?\C:\SyncRoot\..\outside"),
+        root
+    ));
+    assert!(!super::windows_final_path_within_root(
+        Path::new(r"relative\a"),
+        root
+    ));
+    assert!(!super::windows_final_path_within_root(
+        Path::new(r"\\?\C:\SyncRoot\a"),
+        Path::new("")
+    ));
+    assert!(super::windows_final_path_within_root(
+        Path::new(r"\\?\UNC\server\share\sync\peers\a"),
+        Path::new(r"\\server\share\sync")
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn opened_handle_requires_final_path_inside_expected_root_and_replaces_atomically() {
+    let folder = TempSyncFolder::new("handle-ok");
+    let peers = folder.path.join("peers");
+    fs::create_dir_all(&peers).unwrap();
+    let root = fs::canonicalize(&folder.path).unwrap();
+    let file = peers.join("normal.peer.json");
+
+    super::write_file_atomic_checked_in(&root, &file, b"first").unwrap();
+    assert_eq!(super::read_file_checked_in(&root, &file, 64).unwrap(), b"first");
+    super::write_file_atomic_checked_in(&root, &file, b"second").unwrap();
+    assert_eq!(
+        super::read_file_checked_in(&root, &file, 64).unwrap(),
+        b"second"
+    );
+
+    let names: Vec<String> = fs::read_dir(&peers)
+        .unwrap()
+        .filter_map(|entry| {
+            entry
+                .ok()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    assert_eq!(names, vec!["normal.peer.json".to_string()]);
+
+    let other = TempSyncFolder::new("handle-other");
+    let other_root = fs::canonicalize(&other.path).unwrap();
+    let read_err = super::read_file_checked_in(&other_root, &file, 64).unwrap_err();
+    assert!(
+        read_err.message.contains("最终路径越出"),
+        "unexpected: {}",
+        read_err.message
+    );
+    let write_err = super::write_file_atomic_checked_in(&other_root, &file, b"escape").unwrap_err();
+    assert!(
+        write_err.message.contains("最终路径越出"),
+        "unexpected: {}",
+        write_err.message
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"second");
+    assert_eq!(fs::read_dir(&peers).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn handle_recheck_rejects_junction_escape_after_open() {
+    let root_folder = TempSyncFolder::new("handle-junction-root");
+    let outside = TempSyncFolder::new("handle-junction-outside");
+    fs::write(outside.path.join("victim.txt"), b"outside-secret").unwrap();
+    let junction = root_folder.path.join("peers");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside.path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(status, Ok(status) if status.success()) {
+        return;
+    }
+
+    let root = fs::canonicalize(&root_folder.path).unwrap();
+    let path = junction.join("victim.txt");
+    let precheck_rejected = super::read_file_checked_in(&root, &path, 1024).is_err();
+    let opened = fs::File::open(&path).unwrap();
+    let handle_err =
+        super::win32_handle::validate_open_handle(&opened, &root, &path, false).unwrap_err();
+    drop(opened);
+    let _ = fs::remove_dir(&junction);
+
+    assert!(precheck_rejected);
+    assert!(
+        handle_err.message.contains("最终路径越出"),
+        "unexpected: {}",
+        handle_err.message
+    );
 }

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use zip::ZipArchive;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::ipc::{
     ImportColumnMapping, ImportErrorCode, ImportProbeResponse, ImportSampleRow,
@@ -144,6 +145,7 @@ fn read_utf8_file(path: &Path) -> Result<String, IpcError> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct CsvTable {
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
@@ -275,7 +277,7 @@ fn parse_csv(
     column_mappings: &[ImportColumnMapping],
 ) -> Result<ParsedImport, IpcError> {
     let text = read_utf8_file(path)?;
-    let table = read_csv_table(&text)?;
+    let mut table = read_csv_table(&text)?;
     if table.headers.is_empty() {
         return Err(IpcError::validation_failed("CSV 缺少表头"));
     }
@@ -314,7 +316,7 @@ fn parse_csv(
     Ok(ParsedImport {
         format,
         total_rows: table.rows.len() as u64,
-        columns: table.headers,
+        columns: std::mem::take(&mut table.headers),
         suggested_mappings: suggested,
         sample_rows,
         records,
@@ -420,8 +422,10 @@ fn sample_cells(
 // 统一记录草稿 → 校验
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
 struct RecordDraft {
+    /// 非敏枚举判别式（无秘密载荷），不参与擦除。
+    #[zeroize(skip)]
     kind_hint: Option<ImportRecordKind>,
     display_name: Option<String>,
     platform_name: Option<String>,
@@ -1388,13 +1392,10 @@ fn bitwarden_record(
                 notes: None,
             };
             if draft.display_name.is_none() {
-                draft.display_name = IdentityInput {
-                    chinese_name: None,
-                    first_name: draft.first_name.clone(),
-                    last_name: draft.last_name.clone(),
-                    ..IdentityInput::default()
-                }
-                .display_name();
+                let mut identity = IdentityInput::default();
+                identity.first_name = draft.first_name.clone();
+                identity.last_name = draft.last_name.clone();
+                draft.display_name = identity.display_name();
             }
         }
         _ => {
@@ -1593,6 +1594,13 @@ mod tests {
     use crate::core::import::test_support::{now_ms, ImportHarness};
     use crate::core::import::commit_rollback::commit_parsed_import;
     use crate::ipc::{ImportCommitRequest, ImportTargetField};
+
+    #[test]
+    fn p1_11_import_scratch_structs_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<RecordDraft>();
+        assert_zeroize_on_drop::<CsvTable>();
+    }
 
     fn csv_text() -> String {
         [

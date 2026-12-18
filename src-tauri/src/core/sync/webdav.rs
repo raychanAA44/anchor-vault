@@ -1243,12 +1243,15 @@ mod tests {
             UpdateSyncConfigRequest {
                 enabled: Some(true),
                 sync_folder_path: Some(dev.sync_cache_dir.to_string_lossy().to_string()),
+                clear_sync_folder: false,
                 device_name: Some("OfflineNode".to_string()),
+                exclude_mail_messages: None,
                 webdav_enabled: Some(false),
                 webdav_endpoint: Some("https://127.0.0.1:1/unreachable".to_string()),
                 webdav_username: Some("syncuser".to_string()),
                 webdav_password: Some("WebDav-Top-Secret-Never-Leak".to_string()),
-                ..Default::default()
+                clear_webdav_password: false,
+                webdav_tls_pinned_sha256: None,
             },
         )
         .unwrap();
@@ -1282,12 +1285,15 @@ mod tests {
                 UpdateSyncConfigRequest {
                     enabled: Some(true),
                     sync_folder_path: Some(dev.sync_cache_dir.to_string_lossy().to_string()),
+                    clear_sync_folder: false,
                     device_name: Some(name.to_string()),
+                    exclude_mail_messages: None,
                     webdav_enabled: Some(true),
                     webdav_endpoint: Some(server.endpoint.clone()),
                     webdav_username: Some("dav_user".to_string()),
                     webdav_password: Some("dav_pass_99".to_string()),
-                    ..Default::default()
+                    clear_webdav_password: false,
+                    webdav_tls_pinned_sha256: None,
                 },
             )
             .unwrap();
