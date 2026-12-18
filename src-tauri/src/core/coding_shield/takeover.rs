@@ -592,6 +592,135 @@ fn set_pointer_value(root: &mut Value, pointer: &str, new_val: Value) -> bool {
     false
 }
 
+/// 剥离常见的 `cmd /c <real_bin> [args...]` 包装，让合法 MCP Server 经接管后直接由桥接拉起真实可执行文件；
+/// 若参数包含 Shell 元字符/内建命令/嵌套 Shell，则保持原样，交由运行期 Shell 阻断 Fail-Closed 处理。
+fn strip_windows_cmd_c_wrapper(cmd: &str, args: Vec<String>) -> (String, Vec<String>) {
+    let normalized = cmd
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    if base != "cmd" && base != "cmd.exe" {
+        return (cmd.to_string(), args);
+    }
+
+    let is_benign_switch = |arg: &str| {
+        matches!(
+            arg,
+            "/d" | "/s"
+                | "/q"
+                | "/a"
+                | "/u"
+                | "/f"
+                | "/e:on"
+                | "/e:off"
+                | "/f:on"
+                | "/f:off"
+                | "/v:on"
+                | "/v:off"
+        )
+    };
+    let contains_cmd_meta = |text: &str| {
+        text.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\r' | '\n'
+            )
+        })
+    };
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let lower = args[idx].trim().to_ascii_lowercase();
+        if lower == "/c" {
+            let rest = &args[idx + 1..];
+            let Some(bin_raw) = rest.first() else {
+                break;
+            };
+            let bin = bin_raw.trim();
+            if bin.is_empty()
+                || bin.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'')
+                || contains_cmd_meta(bin)
+                || contains_cmd_meta(&rest[1..].join(" "))
+            {
+                break;
+            }
+            let bin_base = bin
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or(bin)
+                .to_ascii_lowercase();
+            let is_shell_or_builtin = crate::core::mcp_server::blind_exec::FORBIDDEN_SHELL_BASENAMES
+                .iter()
+                .any(|shell| *shell == bin_base.as_str())
+                || matches!(
+                    bin_base.as_str(),
+                    "call"
+                        | "cd"
+                        | "chdir"
+                        | "cls"
+                        | "copy"
+                        | "del"
+                        | "dir"
+                        | "echo"
+                        | "erase"
+                        | "for"
+                        | "goto"
+                        | "if"
+                        | "md"
+                        | "mkdir"
+                        | "move"
+                        | "pause"
+                        | "popd"
+                        | "pushd"
+                        | "rd"
+                        | "rem"
+                        | "ren"
+                        | "rename"
+                        | "rmdir"
+                        | "set"
+                        | "setlocal"
+                        | "shift"
+                        | "start"
+                        | "time"
+                        | "title"
+                        | "type"
+                        | "ver"
+                        | "verify"
+                        | "vol"
+                        | "exit"
+                        | "break"
+                        | "assoc"
+                        | "attrib"
+                        | "chcp"
+                        | "color"
+                        | "date"
+                        | "endlocal"
+                        | "ftype"
+                        | "path"
+                        | "prompt"
+                        | "subst"
+                        | "tree"
+                );
+            if is_shell_or_builtin {
+                break;
+            }
+            let mut direct_args = Vec::with_capacity(rest.len());
+            direct_args.push(bin.to_string());
+            direct_args.extend_from_slice(&rest[1..]);
+            return (bin.to_string(), direct_args);
+        }
+        if is_benign_switch(&lower) && idx < 3 {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    (cmd.to_string(), args)
+}
+
 fn rewrite_mcp_server_entry(
     srv_obj: &mut Map<String, Value>,
     key_name: &str,
@@ -622,6 +751,7 @@ fn rewrite_mcp_server_entry(
                 .collect()
         })
         .unwrap_or_default();
+    let (current_cmd, current_args) = strip_windows_cmd_c_wrapper(&current_cmd, current_args);
 
     if current_cmd == bridge_str {
         // 已包装过：在 `--` 之前幂等追加 `--inject-env <spec>`
@@ -899,4 +1029,59 @@ pub fn rollback_config_takeover(
         restored_exact_bytes: true,
         audit_seq: audit.seq,
     })
+}
+
+#[cfg(test)]
+mod adv19_cmd_wrapper_tests {
+    use super::strip_windows_cmd_c_wrapper;
+
+    #[test]
+    fn adv19_strip_cmd_c_wrapper_for_real_mcp_server() {
+        let (cmd, args) = strip_windows_cmd_c_wrapper(
+            "cmd.exe",
+            vec![
+                "/c".to_string(),
+                "npx.cmd".to_string(),
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string(),
+            ],
+        );
+        assert_eq!(cmd, "npx.cmd");
+        assert_eq!(
+            args,
+            vec![
+                "npx.cmd".to_string(),
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn adv19_cmd_c_wrapper_keeps_shell_script_fail_closed() {
+        let builtin = vec!["/c".to_string(), "echo".to_string(), "hi".to_string()];
+        let (cmd, args) = strip_windows_cmd_c_wrapper("cmd", builtin.clone());
+        assert_eq!(cmd, "cmd");
+        assert_eq!(args, builtin);
+
+        let chained = vec![
+            "/c".to_string(),
+            "npx.cmd".to_string(),
+            "&&".to_string(),
+            "whoami".to_string(),
+        ];
+        let (cmd2, args2) = strip_windows_cmd_c_wrapper("CMD", chained.clone());
+        assert_eq!(cmd2, "CMD");
+        assert_eq!(args2, chained);
+
+        let nested = vec![
+            "/c".to_string(),
+            "powershell".to_string(),
+            "-Command".to_string(),
+            "whoami".to_string(),
+        ];
+        let (cmd3, args3) = strip_windows_cmd_c_wrapper("C:\\Windows\\System32\\cmd.exe", nested.clone());
+        assert_eq!(cmd3, "C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(args3, nested);
+    }
 }

@@ -771,6 +771,64 @@ pub fn evaluate_coding_guard_event(raw_json: &str) -> CodingGuardDecision {
     }
 }
 
+#[cfg(test)]
+mod adv19_guard_unit_tests {
+    use super::evaluate_coding_guard_event;
+
+    #[test]
+    fn adv19_coding_guard_fail_closed_matrix() {
+        let cases = [
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"cat<.env"}}"#,
+                "env_file",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"echo $(cat .env)"}}"#,
+                "env_file",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"printenv"}}"#,
+                "env_dump_command",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"Get-ChildItem Env:"}}"#,
+                "env_dump_command",
+            ),
+            (
+                r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.cursor/mcp.json"}}"#,
+                "mcp_or_vault_config",
+            ),
+            (
+                r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.claude.json"}}"#,
+                "mcp_or_vault_config",
+            ),
+            (
+                r#"{"tool_name":"Read","tool_input":{"file_path":"D:/proj/opencode.json"}}"#,
+                "mcp_or_vault_config",
+            ),
+            (
+                r#"{"tool_name":"Read","tool_input":{"file_path":"D:/vault/vault.bio_slot.json"}}"#,
+                "mcp_or_vault_config",
+            ),
+            (
+                r#"{"tool_name":"Read","tool_input":{"file_path":"D:/vault/vault.envelope"}}"#,
+                "mcp_or_vault_config",
+            ),
+            ("{not-valid-json", "malformed_hook_payload"),
+        ];
+        for (payload, expected_kind) in cases {
+            let decision = evaluate_coding_guard_event(payload);
+            assert!(decision.blocked, "must block payload: {payload}");
+            assert_eq!(decision.decision, "block");
+            assert_eq!(
+                decision.blocked_target_kind.as_deref(),
+                Some(expected_kind),
+                "unexpected kind for: {payload}"
+            );
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn record_guard_intercept_audit(
     conn: &Connection,

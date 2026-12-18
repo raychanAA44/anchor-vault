@@ -34,7 +34,7 @@ const FORBIDDEN_ENV_VARS: &[&str] = &[
     "PATHEXT",
 ];
 
-const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
+pub const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
     "cmd",
     "cmd.exe",
     "powershell",
@@ -42,13 +42,21 @@ const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
     "pwsh",
     "pwsh.exe",
     "sh",
+    "sh.exe",
     "bash",
+    "bash.exe",
     "zsh",
+    "zsh.exe",
     "dash",
+    "dash.exe",
     "fish",
+    "fish.exe",
     "ksh",
+    "ksh.exe",
     "csh",
+    "csh.exe",
     "tcsh",
+    "tcsh.exe",
     "wsl",
     "wsl.exe",
 ];
@@ -540,10 +548,55 @@ mod win_job {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub struct JobHandle {
+    pgid: std::sync::atomic::AtomicI32,
+}
+
+#[cfg(unix)]
+impl JobHandle {
+    pub fn new_kill_on_close() -> Result<Self, String> {
+        Ok(Self {
+            pgid: std::sync::atomic::AtomicI32::new(0),
+        })
+    }
+
+    /// 记录受控子进程的进程组 ID；调用方须在 spawn 前经
+    /// `configure_isolated_process_group` 设置 `CommandExt::process_group(0)`，
+    /// 使子进程 PID 即其独立进程组 PGID。
+    pub fn assign_child(&self, child: &Child) -> Result<(), String> {
+        let pid = i32::try_from(child.id())
+            .map_err(|_| "子进程 PID 超出 i32 范围，无法记录进程组".to_string())?;
+        if pid <= 0 {
+            return Err("子进程 PID 非法，无法记录进程组".to_string());
+        }
+        self.pgid
+            .store(pid, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        let pgid = *self.pgid.get_mut();
+        if pgid > 0 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // SAFETY: 负 PID 通知内核向整个独立进程组发送 SIGKILL；失败返回非零但不阻塞释放路径。
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub struct JobHandle;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 impl JobHandle {
     pub fn new_kill_on_close() -> Result<Self, String> {
         Ok(Self)
@@ -553,6 +606,17 @@ impl JobHandle {
         Ok(())
     }
 }
+
+/// Unix 下为受控子进程配置独立进程组，确保 `JobHandle::drop` 能按进程组级联 SIGKILL；
+/// Windows 由 Job Object 内核级联回收，无需额外配置。
+#[cfg(unix)]
+pub fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+pub fn configure_isolated_process_group(_cmd: &mut Command) {}
 
 struct ManagedBlindChild {
     child: Child,
@@ -723,7 +787,7 @@ const CLEANROOM_ENV_WHITELIST: &[&str] = &[
 const CLEANROOM_ENV_WHITELIST: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
 /// 子进程环境变量净室：先 `env_clear()` 清除宿主全部环境变量，仅回填 OS 最小运行白名单。
-fn apply_cleanroom_env(cmd: &mut Command) {
+pub fn apply_cleanroom_env(cmd: &mut Command) {
     cmd.env_clear();
     for key in CLEANROOM_ENV_WHITELIST {
         if let Some(val) = std::env::var_os(key) {
@@ -749,6 +813,7 @@ pub fn execute_blind_command(
     let mut cmd = Command::new(&clean_program);
     cmd.args(args);
     apply_cleanroom_env(&mut cmd);
+    configure_isolated_process_group(&mut cmd);
     cmd.env(&clean_env, secret.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
