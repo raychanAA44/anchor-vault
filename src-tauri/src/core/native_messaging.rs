@@ -212,13 +212,6 @@ fn normalize_https_origin_host(raw: &str) -> Option<String> {
     normalize_domain(host)
 }
 
-fn is_high_risk_etld1(etld1: &str) -> bool {
-    let lower = etld1.to_ascii_lowercase();
-    ["bank", "pay", "stripe", "aws", "cloudflare", "github", "google", "apple"]
-        .iter()
-        .any(|k| lower.contains(k))
-}
-
 /// 常见公共后缀（含共享托管多租户边界），用于零依赖 eTLD+1 归约（与 `protocol.js` 同构）。
 const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
     "s3.amazonaws.com", "co.uk", "org.uk", "gov.uk", "ac.uk", "com.cn", "net.cn", "org.cn",
@@ -358,6 +351,13 @@ pub trait NativeMessagingVaultProvider {
         _probe: &crate::core::agentic_autofill::BrowserPageProbe,
     ) -> Result<Option<String>, IpcError> {
         Ok(None)
+    }
+    /// 高危填充判定（RD-R5.5-04 单真源）：默认走统一域名判定（基线平台政策 +
+    /// 金融整词兜底，见 `agentic_autofill::is_high_risk_domain_unified`）；
+    /// 绑定真实金库的提供方覆写为查库实体判定（`service_domain` / 实体类型 / 平台政策）。
+    /// 默认实现保证未覆写的既有提供方继续 Fail-Closed 地走二次确认。
+    fn is_high_risk_fill(&self, _entity_id: &str, domain: &str) -> bool {
+        crate::core::agentic_autofill::is_high_risk_domain_unified(&extract_etld1(domain))
     }
 }
 
@@ -741,6 +741,8 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
             };
             let actual_url = obj.get("actual_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let actual_host = obj.get("actual_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            // RD-R5.5-04：按上报探针的合法 host 归约 eTLD+1 精准出队；无效 host 不出队。
+            let probe_etld1 = normalize_domain(&actual_host).map(|h| extract_etld1(&h));
             let is_https = obj.get("is_https").and_then(|v| v.as_bool()).unwrap_or(false);
             let is_top_frame = obj.get("is_top_frame").and_then(|v| v.as_bool()).unwrap_or(false);
             let has_hidden_trap_fields = obj.get("has_hidden_trap_fields").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -756,7 +758,9 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
             record_page_probe_binding(probe.clone());
             crate::core::agentic_autofill::record_page_probe(probe);
             let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
-                crate::core::agentic_autofill::take_approved_fill_for_browser()
+                probe_etld1
+                    .as_deref()
+                    .and_then(crate::core::agentic_autofill::take_approved_fill_for_browser)
             } else {
                 None
             };
@@ -777,9 +781,24 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
             }
         }
         "poll_autofill" => {
+            // RD-R5.5-04：强制提取并规范化 domain（缺失/非法 Fail-Closed 不出队），
+            // 仅等待并弹出匹配该 eTLD+1 的载荷，杜绝多标签页抢单丢包。
+            let Some(domain_host) = obj
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_domain)
+            else {
+                let mut r = NativeResponse::err(
+                    Some("poll_autofill"),
+                    IpcError::invalid_argument("poll_autofill 缺少合法 domain"),
+                );
+                r.req_id = req_id;
+                return r;
+            };
+            let domain_etld1 = extract_etld1(&domain_host);
             let wait_ms = obj.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(0).min(25_000);
             let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
-                crate::core::agentic_autofill::wait_approved_fill_for_browser(wait_ms)
+                crate::core::agentic_autofill::wait_approved_fill_for_browser(&domain_etld1, wait_ms)
             } else {
                 None
             };
@@ -945,7 +964,7 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
                     return r;
                 }
             };
-            if is_high_risk_etld1(&extract_etld1(&domain)) {
+            if provider.is_high_risk_fill(entity_id, &domain) {
                 let mut r = match provider.request_high_risk_confirmation(entity_id, &domain, &probe) {
                     Ok(Some(request_id)) => NativeResponse {
                         ok: true,
@@ -1011,6 +1030,8 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
 }
 
 /// 端到端处理一条完整 `u32 LE` Native Messaging 请求帧，返回 `u32 LE` 响应帧（未认证会话）。
+/// 全部调用方为同文件单测（生产路径走 `handle_native_frame_with_session`），故 `cfg(test)`。
+#[cfg(test)]
 pub fn handle_native_frame<P: NativeMessagingVaultProvider>(
     provider: &P,
     frame: &[u8],
@@ -1079,6 +1100,8 @@ fn read_request_frame_raw<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, Ip
 /// * 帧边界读到 0 字节（干净 EOF）立即返回 `Ok(processed_frames)`；
 /// * 单帧格式错误或超限写回标准错误响应帧后安全退出，防止恶意字节流导致死循环或 OOM；
 /// * 每条 stdio 会话独立维护 `NativeBridgeSession`（默认未认证 Fail-Closed）。
+/// 全部调用方为同文件单测，故 `cfg(test)`（与下函数一并标注避免连带死代码）。
+#[cfg(test)]
 pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
     reader: &mut R,
     writer: &mut W,
@@ -1088,6 +1111,7 @@ pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
 }
 
 /// 与 `run_stdio_host_loop` 相同，但使用调用方提供的连接级认证会话（供集成/对抗测试注入）。
+#[cfg(test)]
 pub fn run_stdio_host_loop_with_session<R: Read, W: Write, P: NativeMessagingVaultProvider>(
     reader: &mut R,
     writer: &mut W,
@@ -1367,6 +1391,44 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
 
     fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
         crate::core::native_bridge::load_bridge_pair_secret(self.runtime)
+    }
+
+    fn is_high_risk_fill(&self, entity_id: &str, domain: &str) -> bool {
+        let etld1 = extract_etld1(domain);
+        let found = self.runtime.with_session(|session| {
+            let row = session.db.conn().query_row(
+                "SELECT service_domain, attributes_json FROM entities WHERE id = ?1;",
+                [entity_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                    ))
+                },
+            );
+            Ok(match row {
+                Ok((service_domain, attrs_json)) => {
+                    let attrs = serde_json::from_str::<
+                        crate::core::entities::EntityAttributes,
+                    >(&attrs_json)
+                    .ok();
+                    attrs.map(|attrs| {
+                        crate::core::agentic_autofill::is_high_risk_entity_or_domain(
+                            &session.db,
+                            service_domain.as_deref(),
+                            &attrs,
+                            &etld1,
+                        )
+                    })
+                }
+                Err(_) => None,
+            })
+        });
+        match found {
+            Ok(Some(high)) => high,
+            // 查不到实体/锁定等回退统一域名判定，仍 Fail-Closed 走二次确认口径。
+            _ => crate::core::agentic_autofill::is_high_risk_domain_unified(&etld1),
+        }
     }
 
     fn request_high_risk_confirmation(
@@ -2190,5 +2252,196 @@ mod tests {
         let dumped = serde_json::to_string(&r2).unwrap();
         assert!(!dumped.contains("s3cr3t-oneshot-fill!"));
         assert!(!dumped.contains("ops@example.com"));
+    }
+
+    struct PollTempDir(std::path::PathBuf);
+    impl PollTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "av_nm_{tag}_{}_{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for PollTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_poll_account(rt: &VaultRuntime) {
+        rt.with_session(|s| {
+            let pw_blob = s
+                .cold
+                .put(b"PollPass#4242", Some("text/plain"))
+                .unwrap();
+            let attrs: crate::core::entities::EntityAttributes =
+                serde_json::from_value(json!({
+                    "kind": "platform_account",
+                    "platform_name": "GammaPoll",
+                    "service_type": "social_custom",
+                    "login_url": "https://login.gamma-poll.com/signin",
+                    "handle": "gamma-poll-user",
+                    "password_ref": {
+                        "kind": "password",
+                        "cold_blob_id": pw_blob.blob_id,
+                        "hint": null
+                    }
+                }))
+                .unwrap();
+            crate::core::storage::sqlcipher::repo::upsert_entity(
+                &s.db,
+                &s.cold,
+                &crate::ipc::UpsertEntityRequest {
+                    id: None,
+                    display_name: "GammaPoll".to_string(),
+                    region_code: None,
+                    group_ids: Vec::new(),
+                    status: None,
+                    tags: Vec::new(),
+                    attributes: attrs,
+                    change_source: Some(crate::core::entities::ChangeSource::ManualEdit),
+                    note: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rd5504_poll_autofill_domain_gate_and_per_domain_delivery() {
+        use crate::core::storage::keys::VaultKeys;
+        let dir = PollTempDir::new("poll");
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+        seed_poll_account(&rt);
+
+        let probe = crate::core::agentic_autofill::BrowserPageProbe {
+            page_nonce: "rd5504-poll-nonce".to_string(),
+            actual_url: "https://login.gamma-poll.com/signin".to_string(),
+            actual_host: "login.gamma-poll.com".to_string(),
+            is_https: true,
+            is_top_frame: true,
+            has_hidden_trap_fields: false,
+            captured_at_ms: now_ms(),
+        };
+        // 全局 masking 仅在 prepare 紧前置 Balanced 以收窄与其他并行测试的竞态窗口。
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let approval = crate::core::agentic_autofill::prepare_agentic_autofill(
+            &rt,
+            "ag-poll",
+            "Agent",
+            &crate::core::mcp_server::McpSessionBoundary::default(),
+            "login.gamma-poll.com",
+            crate::core::agentic_autofill::AutofillIntent::Credentials,
+            None,
+            Some(probe),
+        )
+        .unwrap();
+        crate::core::agentic_autofill::execute_approved_autofill(&rt, &approval.request_id)
+            .unwrap();
+
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
+
+        // 缺 domain：Fail-Closed InvalidArgument，且不取走已批准载荷。
+        let miss = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "poll_autofill", "version": 1, "wait_ms": 10 }),
+            &session,
+        );
+        assert!(!miss.ok);
+        assert_eq!(
+            miss.error.as_ref().unwrap().code,
+            IpcErrorCode::InvalidArgument
+        );
+        assert!(miss.autofill.is_none());
+
+        // 错域轮询：idle 且不误取 gamma-poll 载荷（载荷留队待对域领取）。
+        let wrong = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "poll_autofill", "version": 1, "domain": "delta-poll.org", "wait_ms": 30 }),
+            &session,
+        );
+        assert!(wrong.ok);
+        assert_eq!(wrong.status.as_deref(), Some("idle"));
+        assert!(wrong.autofill.is_none());
+
+        // 对域轮询：精准投递本域载荷。
+        let right = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "poll_autofill", "version": 1, "domain": "login.gamma-poll.com", "wait_ms": 500 }),
+            &session,
+        );
+        assert!(right.ok);
+        assert_eq!(right.status.as_deref(), Some("fill_ready"));
+        let delivered = right.autofill.expect("对域载荷应被投递");
+        assert_eq!(delivered.domain, "login.gamma-poll.com");
+        assert_eq!(delivered.username.as_deref(), Some("gamma-poll-user"));
+    }
+
+    #[test]
+    fn rd5504_request_fill_high_risk_unified_domain_policy_never_leaks() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
+
+        // chase.com：统一域名兜底高危 → 必须二次确认且零密料直出。
+        record_test_probe("nonce-chase-1", "www.chase.com", now_ms());
+        let r = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "www.chase.com",
+            "https://www.chase.com",
+            Some("nonce-chase-1"),
+        );
+        assert!(!r.ok);
+        assert_eq!(
+            r.error.as_ref().unwrap().detail.as_deref(),
+            Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED")
+        );
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.high_risk_requests.load(Ordering::SeqCst), 1);
+
+        // openai.com：基线平台政策（recommended_totp）高危 → 同样二次确认。
+        record_test_probe("nonce-oai-1", "platform.openai.com", now_ms());
+        let r2 = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "platform.openai.com",
+            "https://platform.openai.com",
+            Some("nonce-oai-1"),
+        );
+        assert!(!r2.ok);
+        assert_eq!(
+            r2.error.as_ref().unwrap().detail.as_deref(),
+            Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED")
+        );
+        assert_eq!(provider.high_risk_requests.load(Ordering::SeqCst), 2);
+        assert!(!serde_json::to_string(&r2).unwrap().contains("s3cr3t-oneshot-fill!"));
+
+        // 普通域 notes.example.org：不走高危确认（Mock 按域不匹配返回普通 Forbidden）。
+        record_test_probe("nonce-notes-1", "notes.example.org", now_ms());
+        let r3 = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "notes.example.org",
+            "https://notes.example.org",
+            Some("nonce-notes-1"),
+        );
+        assert!(!r3.ok);
+        assert_ne!(
+            r3.error.as_ref().unwrap().detail.as_deref(),
+            Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED")
+        );
+        assert_eq!(provider.high_risk_requests.load(Ordering::SeqCst), 2);
     }
 }
