@@ -51,13 +51,11 @@ if (hasForm()) chrome.runtime.sendMessage({ type: "bridge:content_probe", probe:
 chrome.runtime.onMessage.addListener((m, s, send) => {
   if (m?.type === "bridge:collect_probe") { send(hasForm() ? collectProbe(m.nonce) : null); return false; }
   if (m?.type === "bridge:inject_fill") {
-    // 第一阶段只收无密料的 arm（grant + 目标 Origin）；先做同步 sender/顶层/HTTPS 校验并清空消息字段。
     const origin = typeof m.origin === "string" ? m.origin : "", grant = typeof m.grant === "string" ? m.grant : "";
     const senderOk = s?.id === chrome.runtime.id;
     const ok0 = senderOk && grant && isHttps() && top === self && origin && location.origin === origin;
     m.grant = ""; m.origin = "";
     if (!ok0) { send(blocked()); return false; }
-    // 第二阶段异步回问 background：用可信 sender.tab 与当前活动标签 URL 复核；等待期间本上下文不持有任何密料。
     chrome.runtime.sendMessage({ type: "bridge:confirm_fill", grant }, (resp) => {
       let r = blocked();
       const stillOk = senderOk && resp?.ok === true && isHttps() && top === self && location.origin === origin;

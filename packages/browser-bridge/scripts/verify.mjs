@@ -3,9 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
+import { createHmac, randomBytes } from "node:crypto";
 
 import {
   MAX_NATIVE_FRAME_BYTES,
+  buildAuthChallengeRequest,
+  buildAuthVerifyRequest,
   buildPingRequest,
   buildQueryDomainRequest,
   buildRequestFillRequest,
@@ -141,13 +144,39 @@ function runProtocolTests() {
   assert.equal(httpsSite(`${schemeHttp}alice.github.io`), null);
   assert.equal(httpsSite("chrome://extensions"), null);
 
-  // 5. 请求与响应契约校验
+  // 5. 请求与响应契约校验（含 auth_challenge/auth_verify 与 request_fill 防重放绑定）
   const qReq = buildQueryDomainRequest(`${schemeHttps}app.github.com/settings`);
   assert.deepEqual(qReq, { op: "query_domain", version: 1, domain: "app.github.com" });
   assert.equal(validateRequest(qReq).valid, true);
 
-  const fReq = buildRequestFillRequest("ent_1", "app.github.com");
+  const originOk = `${schemeHttps}app.github.com`;
+  const fReq = buildRequestFillRequest("ent_1", "app.github.com", originOk, "nonce-1");
+  assert.deepEqual(fReq, {
+    op: "request_fill",
+    version: 1,
+    entity_id: "ent_1",
+    domain: "app.github.com",
+    origin: originOk,
+    page_nonce: "nonce-1",
+  });
   assert.equal(validateRequest(fReq).valid, true);
+  assert.equal(validateRequest({ ...fReq, page_nonce: "" }).valid, false);
+  assert.equal(validateRequest({ ...fReq, page_nonce: undefined }).valid, false);
+  assert.equal(validateRequest({ ...fReq, origin: undefined }).valid, false);
+  assert.equal(validateRequest({ ...fReq, origin: `${schemeHttps}evil.example` }).valid, false);
+  assert.equal(validateRequest({ ...fReq, origin: `${schemeHttp}app.github.com` }).valid, false);
+  assert.throws(() => buildRequestFillRequest("ent_1", "app.github.com", `https://evil.example`, "n"));
+  assert.throws(() => buildRequestFillRequest("ent_1", "app.github.com", originOk, ""));
+
+  const authReq = buildAuthChallengeRequest();
+  assert.deepEqual(authReq, { op: "auth_challenge", version: 1 });
+  assert.equal(validateRequest(authReq).valid, true);
+  const verifyReq = buildAuthVerifyRequest("ab".repeat(32));
+  assert.deepEqual(verifyReq, { op: "auth_verify", version: 1, proof: "ab".repeat(32) });
+  assert.equal(validateRequest(verifyReq).valid, true);
+  assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "ab" }).valid, false);
+  assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "zz".repeat(32) }).valid, false);
+
   assert.equal(validateRequest({ op: "write_vault", version: 1 }).valid, false);
   assert.equal(validateRequest({ op: "read_cookies", version: 1 }).valid, false);
 
@@ -156,6 +185,10 @@ function runProtocolTests() {
   assert.equal(validateResponse({ ok: false }).valid, false);
   assert.equal(validateResponse({ ok: true, op: "query_domain", items: [] }).valid, true);
   assert.equal(validateResponse({ ok: true, op: "query_domain" }).valid, false);
+  assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd".repeat(32) }).valid, true);
+  assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd" }).valid, false);
+  assert.equal(validateResponse({ ok: true, op: "request_fill", status: "confirmation_required" }).valid, true);
+  assert.equal(validateResponse({ ok: true, op: "request_fill" }).valid, false);
 }
 
 function runAuditAndSizeGate() {
@@ -164,8 +197,8 @@ function runAuditAndSizeGate() {
   assert.equal(manifest.manifest_version, 3, "must be Manifest V3");
   assert.deepEqual(
     [...(manifest.permissions || [])].sort(),
-    ["activeTab", "nativeMessaging", "scripting", "tabs"],
-    "permissions must be strictly [activeTab, nativeMessaging, scripting, tabs]",
+    ["activeTab", "nativeMessaging", "scripting", "storage", "tabs"],
+    "permissions must be strictly [activeTab, nativeMessaging, scripting, storage, tabs]",
   );
   assert.equal(manifest.host_permissions, undefined, "host_permissions forbidden");
   assert.equal(manifest.optional_host_permissions, undefined, "optional_host_permissions forbidden");
@@ -177,7 +210,8 @@ function runAuditAndSizeGate() {
     { name: "ext_url", re: new RegExp("ht" + "tps?:\\/\\/", "gi") },
     { name: "perm_all_urls", re: new RegExp("<all_" + "urls>", "g") },
     { name: "perm_host_permissions", re: new RegExp("host_" + "permissions", "g") },
-    { name: "api_storage", re: new RegExp("chrome\\.sto" + "rage|localSto" + "rage|sessionSto" + "rage", "g") },
+    { name: "api_local_storage", re: new RegExp("localSto" + "rage|sessionSto" + "rage", "g") },
+    { name: "api_storage_nonlocal", re: new RegExp("chrome\\.sto" + "rage\\.(?!local\\b)", "g") },
     { name: "api_cookies", re: new RegExp("chrome\\.coo" + "kies", "g") },
     { name: "api_webrequest", re: new RegExp("webRe" + "quest", "g") },
     { name: "css_transition_all", re: /transition\s*:\s*all/gi },
@@ -227,23 +261,56 @@ async function runHardeningTests() {
 
   // --- background.js: 活动标签复核 + 两阶段 grant 确认 + 响应不含密料/TOTP ---
   const calls = [], sent = [], listeners = [];
+  const storage = { bridge_pair_secret: "11".repeat(32) };
   let tabs = [], handler = null, reply = { filledPass: true }, sendHook = null;
+  let serverSecret = "11".repeat(32), pendingNonce = null, portDisc = null;
   const port = {
     onMessage: { addListener: (f) => { port.emit = f; } },
-    onDisconnect: { addListener() {} },
+    onDisconnect: { addListener: (f) => { portDisc = f; } },
     postMessage: async (m) => {
       calls.push(m);
-      const r = await handler(m);
+      let r;
+      if (m.op === "auth_challenge") {
+        pendingNonce = randomBytes(32).toString("hex");
+        r = { ok: true, op: "auth_challenge", status: "challenge_issued", nonce: pendingNonce };
+      } else if (m.op === "auth_verify") {
+        const expect = pendingNonce ? createHmac("sha256", Buffer.from(serverSecret, "hex")).update(pendingNonce).digest("hex") : "";
+        const valid = Boolean(pendingNonce) && m.proof === expect;
+        pendingNonce = null;
+        r = valid
+          ? { ok: true, op: "auth_verify", status: "authenticated" }
+          : { ok: false, op: "auth_verify", error: { code: "forbidden", message: "NATIVE_BRIDGE_AUTH_FAILED" } };
+      } else {
+        r = await handler(m);
+      }
       if (r) port.emit({ ...r, req_id: m.req_id });
     },
-    disconnect() {},
+    disconnect() { const f = portDisc; portDisc = null; if (f) f(); },
+  };
+  const probeFor = (id, m) => {
+    const t = tabs.find((x) => x.id === id), u = new URL(t?.url || "https://invalid.example/");
+    return {
+      actual_url: t?.url || "", actual_host: u.hostname, is_https: u.protocol === "https:",
+      is_top_frame: true, has_hidden_trap_fields: false, page_nonce: m.nonce || "nonce-x", captured_at_ms: Date.now(),
+    };
   };
   globalThis.chrome = {
     runtime: { id: "ext", lastError: null, onMessage: { addListener: (f) => listeners.push(f) }, connectNative: () => port },
+    storage: {
+      local: {
+        get: async (k) => ({ [k]: storage[k] }),
+        set: async (o) => Object.assign(storage, o),
+        remove: async (k) => { delete storage[k]; },
+      },
+    },
     tabs: {
       query: async () => tabs.filter((t) => t.active),
       get: async (id) => tabs.find((t) => t.id === id),
-      sendMessage: async (id, m, opt) => { sent.push({ id, m: { ...m }, opt }); return sendHook ? sendHook(id, m) : reply; },
+      sendMessage: async (id, m, opt) => {
+        sent.push({ id, m: { ...m }, opt });
+        if (m.type === "bridge:collect_probe") return probeFor(id, m);
+        return sendHook ? sendHook(id, m) : reply;
+      },
       onActivated: { addListener() {} },
       onUpdated: { addListener() {} },
     },
@@ -261,6 +328,8 @@ async function runHardeningTests() {
     reply = { filledPass: true, filledUser: true, filledTotp: false };
     sendHook = null;
   };
+  const injects = () => sent.filter((x) => x.m?.type === "bridge:inject_fill");
+  const probes = () => sent.filter((x) => x.m?.type === "bridge:collect_probe");
   const ask = (msg, sender = popup) => new Promise((resolve) => listeners[0](msg, sender, resolve));
   const fillMsg = { type: "bridge:request_fill", entityId: "ent_1", domain: AD };
 
@@ -288,8 +357,17 @@ async function runHardeningTests() {
   assert.equal(confirmResp.username, "alice@example.test");
   assert.equal(confirmResp.password, "P@ssw0rd!");
   assert.equal(confirmResp.totp_code, "654321");
-  assert.equal(sent.length, 1); assert.equal(sent[0].id, 7); assert.equal(sent[0].m.origin, A);
-  assert.equal(sent[0].opt?.frameId, 0, "tabs.sendMessage must target top frame");
+  assert.equal(probes().length, 1);
+  assert.equal(injects().length, 1);
+  const inj = injects()[0];
+  assert.equal(inj.id, 7); assert.equal(inj.m.origin, A);
+  assert.equal(inj.opt?.frameId, 0, "tabs.sendMessage must target top frame");
+  assert.equal(inj.opt?.frameId, probes()[0].opt?.frameId);
+  const rf = calls.find((m) => m.op === "request_fill");
+  assert.equal(rf.origin, A);
+  assert.equal(rf.page_nonce, probes()[0].m.nonce);
+  assert.ok(calls.some((m) => m.op === "page_probe"));
+  assert.ok(calls.some((m) => m.op === "auth_challenge") && calls.some((m) => m.op === "auth_verify"));
   assert.equal(Object.hasOwn(r.fill, "totp_code"), false, "request_fill response must not echo TOTP");
   assert.equal(Object.hasOwn(r.fill, "password"), false);
   assert.equal(Object.hasOwn(r.fill, "username"), false);
@@ -306,7 +384,7 @@ async function runHardeningTests() {
   };
   r = await ask(fillMsg);
   assert.equal(confirmResp, false, "tab switched before confirm must fail");
-  assert.equal(r.ok, false); assert.equal(sent.length, 1);
+  assert.equal(r.ok, false); assert.equal(injects().length, 1);
   assert.ok(!JSON.stringify(r).includes("P@ssw0rd!"));
 
   // 确认时活动 tab 已跳转到异站（旧 tab 仍 active 但 URL origin 变了）：拒绝。
@@ -319,7 +397,7 @@ async function runHardeningTests() {
   };
   r = await ask(fillMsg);
   assert.equal(confirmResp, false, "navigation before confirm must fail");
-  assert.equal(r.ok, false); assert.equal(sent.length, 1);
+  assert.equal(r.ok, false); assert.equal(injects().length, 1);
 
   // 伪造 sender.tab.id（同扩展 id 但非 grant 目标 tab）领取密料：拒绝并消耗一次性 grant。
   reset(AL);
@@ -355,13 +433,13 @@ async function runHardeningTests() {
     return { filledPass: true };
   };
   r = await ask({ ...fillMsg, domain: ED });
-  assert.equal(r.ok, true); assert.equal(r.injected, true); assert.equal(sent.length, 1);
-  assert.equal(sent[0].m.origin, X); assert.equal(confirmResp?.ok, true);
+  assert.equal(r.ok, true); assert.equal(r.injected, true); assert.equal(injects().length, 1);
+  assert.equal(injects()[0].m.origin, X); assert.equal(confirmResp?.ok, true);
 
   // 金库返回的凭据域名与活动标签不一致：拒绝注入
   reset(AL, fillRes(BD));
   r = await ask(fillMsg);
-  assert.equal(r.ok, false); assert.equal(sent.length, 0);
+  assert.equal(r.ok, false); assert.equal(injects().length, 0);
 
   // 等待金库响应期间用户切到其它标签页：拒绝注入
   reset(AL, async (m) => {
@@ -369,17 +447,17 @@ async function runHardeningTests() {
     return { ok: true, op: m.op, fill: fill() };
   });
   r = await ask(fillMsg);
-  assert.equal(r.ok, false); assert.equal(sent.length, 0);
+  assert.equal(r.ok, false); assert.equal(injects().length, 0);
 
   // 等待金库响应期间页面跳转到异站：拒绝注入
   reset(AL, async (m) => { tabs[0].url = EL; return { ok: true, op: m.op, fill: fill() }; });
   r = await ask(fillMsg);
-  assert.equal(r.ok, false); assert.equal(sent.length, 0);
+  assert.equal(r.ok, false); assert.equal(injects().length, 0);
 
   // 同站子域跳转也会使已绑定的 Origin 失效：拒绝注入
   reset(XL, async (m) => { tabs[0].url = YL; return { ok: true, op: m.op, fill: fill(ED) }; });
   r = await ask({ ...fillMsg, domain: ED });
-  assert.equal(r.ok, false); assert.equal(sent.length, 0);
+  assert.equal(r.ok, false); assert.equal(injects().length, 0);
 
   // poll_autofill 路径在返回时切标签：拒绝注入且响应脱敏
   reset(AL, async () => {
@@ -387,8 +465,41 @@ async function runHardeningTests() {
     return { ok: true, op: "poll_autofill", autofill: { request_id: "r", page_nonce: "n", domain: AD, username: "u", password: "P@ssw0rd!", totp_code: null } };
   });
   r = await ask({ type: "bridge:poll_autofill", domain: AD });
-  assert.equal(r.ok, false); assert.equal(sent.length, 0);
+  assert.equal(r.ok, false); assert.equal(injects().length, 0);
   assert.ok(!JSON.stringify(r).includes("P@ssw0rd!"));
+
+  // --- ADV-17: unpaired / wrong pair secret / reset re-auth ---
+  reset(AL);
+  delete storage.bridge_pair_secret;
+  assert.equal((await ask({ type: "bridge:auth_reset" }, popup)).ok, true);
+  r = await ask(fillMsg);
+  assert.equal(r.ok, false); assert.equal(r.status, "unpaired");
+  assert.equal(r.error?.message, "NATIVE_BRIDGE_UNPAIRED");
+  assert.equal(calls.length, 0, "unpaired must not touch native host");
+  assert.equal(injects().length, 0);
+
+  reset(AL);
+  storage.bridge_pair_secret = "22".repeat(32);
+  await ask({ type: "bridge:auth_reset" }, popup);
+  r = await ask(fillMsg);
+  assert.equal(r.ok, false); assert.equal(r.error?.message, "NATIVE_BRIDGE_AUTH_FAILED");
+  assert.equal(calls.some((m) => m.op === "request_fill" || m.op === "page_probe"), false);
+  assert.equal(injects().length, 0);
+
+  reset(AL);
+  storage.bridge_pair_secret = "11".repeat(32);
+  await ask({ type: "bridge:auth_reset" }, popup);
+  r = await ask(fillMsg);
+  assert.equal(r.ok, true); assert.equal(injects().length, 1);
+  assert.ok(calls.some((m) => m.op === "auth_challenge") && calls.some((m) => m.op === "auth_verify"));
+
+  // high-risk confirmation_required response must not echo credentials
+  reset(AL, async (m) => m.op === "request_fill" ? { ok: true, op: "request_fill", status: "confirmation_required", message: "desktop confirm" } : { ok: true, op: m.op });
+  r = await ask(fillMsg);
+  assert.equal(r.ok, true); assert.equal(r.status, "confirmation_required");
+  assert.equal(injects().length, 0);
+  assert.ok(!JSON.stringify(r).includes("P@ssw0rd!"));
+  serverSecret = "11".repeat(32);
 
   // --- content.js: arm 无密料；异步 confirm 通过前不持有密料；回调后复检 Origin；拒填清密料 ---
   const contentCode = fs.readFileSync(path.join(pkgRoot, "src/content.js"), "utf8");

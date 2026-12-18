@@ -10,17 +10,18 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
+use zeroize::Zeroizing;
 
 use crate::commands_ch02::{current_masking_mode, V6MaskingMode};
 use crate::core::native_messaging::{
-    encode_native_frame, read_native_frame, run_stdio_host_loop,
-    write_native_frame, NativeMaskingMode, NativeMessagingVaultProvider, NativeResponse,
-    MAX_NATIVE_FRAME_BYTES, NATIVE_PROTOCOL_VERSION,
+    encode_native_frame, read_native_frame, run_bridge_host_loop, write_native_frame,
+    NativeMaskingMode, NativeMessagingVaultProvider, NativeResponse, MAX_NATIVE_FRAME_BYTES,
+    NATIVE_PROTOCOL_VERSION,
 };
 use crate::core::storage::envelope::now_millis;
 use crate::ipc::IpcError;
@@ -56,6 +57,175 @@ pub fn default_native_bridge_endpoint() -> String {
         }
         format!("/tmp/anchor-vault-native-{}.sock", std::process::id())
     }
+}
+
+// ---------------------------------------------------------------------------
+// R5.5 ADV-17 · 256-bit 双向配对密钥（ColdStore 加密落盘，_meta 仅存 cold_blob_id）
+// ---------------------------------------------------------------------------
+
+pub const BRIDGE_PAIR_SECRET_LEN: usize = 32;
+
+struct CachedPairSecret {
+    epoch: u64,
+    /// 按金库数据目录隔离：`session_epoch` 是实例内计数（新实例自 0/1 起），
+    /// 仅以 epoch 作键会跨 VaultRuntime 实例误命中他库密钥（多实例并行下必现）。
+    data_dir: PathBuf,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+static PAIR_SECRET_CACHE: OnceLock<Mutex<Option<CachedPairSecret>>> = OnceLock::new();
+
+fn pair_secret_cache() -> &'static Mutex<Option<CachedPairSecret>> {
+    PAIR_SECRET_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 锁屏 / 全防窥：同步清零本会话配对密钥内存缓存（幂等）。
+pub fn on_vault_locked() {
+    if let Ok(mut guard) = pair_secret_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// 读取当前解锁会话有效的 256-bit 配对密钥；锁屏、会话代次变更或未配对一律返回 `None`。
+pub fn load_bridge_pair_secret(runtime: &VaultRuntime) -> Option<Zeroizing<[u8; 32]>> {
+    if runtime.is_locked() {
+        on_vault_locked();
+        return None;
+    }
+    let epoch = runtime.session_epoch();
+    let data_dir = runtime.data_dir();
+    if let Ok(mut guard) = pair_secret_cache().lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.epoch == epoch && cached.data_dir.as_path() == data_dir {
+                return Some(cached.secret.clone());
+            }
+        }
+        *guard = None;
+    }
+    let secret = runtime
+        .with_session(|session| -> Result<Option<Zeroizing<[u8; 32]>>, IpcError> {
+            let blob_id = session
+                .db
+                .query_optional_text(
+                    "SELECT value FROM _meta WHERE key = 'browser_bridge_pair_blob_id';",
+                )
+                .map_err(|e| IpcError::storage(format!("读取桥接配对密钥指针失败: {e}")))?;
+            let Some(blob_id) = blob_id else {
+                return Ok(None);
+            };
+            let raw = Zeroizing::new(
+                session
+                    .cold
+                    .get(&blob_id)
+                    .map_err(|e| IpcError::storage(format!("解封桥接配对密钥冷块失败: {e}")))?,
+            );
+            if raw.len() != BRIDGE_PAIR_SECRET_LEN {
+                return Err(IpcError::storage("桥接配对密钥冷块长度非法"));
+            }
+            let mut out = [0u8; BRIDGE_PAIR_SECRET_LEN];
+            out.copy_from_slice(&raw);
+            Ok(Some(Zeroizing::new(out)))
+        })
+        .ok()?;
+    if let Some(secret) = &secret {
+        if let Ok(mut guard) = pair_secret_cache().lock() {
+            if !runtime.is_locked() && runtime.session_epoch() == epoch {
+                *guard = Some(CachedPairSecret {
+                    epoch,
+                    data_dir: data_dir.to_path_buf(),
+                    secret: secret.clone(),
+                });
+            } else {
+                *guard = None;
+            }
+        }
+    }
+    secret
+}
+
+/// 轮换 256-bit 配对密钥：冷块加密落盘 → `_meta` 写 `cold_blob_id` → 删除旧冷块。
+/// 金库锁定时返回 `Ok(None)`（不轮换、不暴露任何旧密钥）。
+pub(crate) fn rotate_bridge_pair_secret(
+    runtime: &VaultRuntime,
+) -> Result<Option<Zeroizing<[u8; 32]>>, IpcError> {
+    if runtime.is_locked() {
+        on_vault_locked();
+        return Ok(None);
+    }
+    let secret = Zeroizing::new(
+        crate::core::crypto::random_bytes::<BRIDGE_PAIR_SECRET_LEN>()
+            .map_err(|e| IpcError::storage(format!("生成桥接配对密钥失败: {e}")))?,
+    );
+    let epoch = runtime.session_epoch();
+    runtime.with_session(|session| -> Result<(), IpcError> {
+        let blob = session
+            .cold
+            .put(&secret[..], Some("application/octet-stream"))
+            .map_err(|e| IpcError::storage(format!("加密写入桥接配对密钥失败: {e}")))?;
+        let old_blob = session
+            .db
+            .query_optional_text(
+                "SELECT value FROM _meta WHERE key = 'browser_bridge_pair_blob_id';",
+            )
+            .map_err(|e| IpcError::storage(format!("读取旧桥接配对密钥指针失败: {e}")))?;
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES ('browser_bridge_pair_blob_id', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                rusqlite::params![blob.blob_id],
+            )
+            .map_err(|e| IpcError::storage(format!("写入桥接配对密钥指针失败: {e}")))?;
+        if let Some(old) = old_blob {
+            if old != blob.blob_id {
+                let _ = session.cold.delete_blob(&old);
+            }
+        }
+        Ok(())
+    })?;
+    if let Ok(mut guard) = pair_secret_cache().lock() {
+        if !runtime.is_locked() && runtime.session_epoch() == epoch {
+            *guard = Some(CachedPairSecret {
+                epoch,
+                data_dir: runtime.data_dir().to_path_buf(),
+                secret: secret.clone(),
+            });
+        } else {
+            *guard = None;
+        }
+    }
+    Ok(Some(secret))
+}
+
+/// 高危域填充：在桌面端审批队列排队二次确认请求（返回的审批 DTO 不含任何密料）。
+pub fn prepare_bridge_high_risk_confirmation(
+    runtime: &VaultRuntime,
+    entity_id: &str,
+    domain: &str,
+    probe: &crate::core::agentic_autofill::BrowserPageProbe,
+) -> Result<Option<crate::core::agentic_autofill::AgenticAutofillApprovalDto>, IpcError> {
+    let approval = crate::core::agentic_autofill::prepare_agentic_autofill(
+        runtime,
+        "native_bridge",
+        "Anchor Vault Browser Bridge",
+        &crate::core::mcp_server::McpSessionBoundary::default(),
+        domain,
+        crate::core::agentic_autofill::AutofillIntent::CredentialsAndTotp,
+        None,
+        Some(probe.clone()),
+    )?;
+    if approval.matched_entity_id != entity_id {
+        crate::core::agentic_autofill::reject_autofill(
+            runtime,
+            &approval.request_id,
+            Some("高危域二次确认匹配账号与请求实体不一致"),
+        );
+        return Err(IpcError::not_found(
+            "高危域二次确认未匹配到请求的账号实体，已拒绝",
+        ));
+    }
+    Ok(Some(approval))
 }
 
 /// Windows Named Pipe 服务端安全描述符：仅当前用户、SYSTEM 与 Administrators 可访问。
@@ -376,6 +546,12 @@ pub struct BrowserBridgeStatusDto {
     /// `unregistered` | `ready` | `vault_locked` | `privacy_mask_full`
     pub health_state: String,
     pub last_handshake_at_ms: Option<i64>,
+    /// 仅 `vault_browser_bridge_register` 本次响应回显一次（供用户复制到扩展配对），后续 `status` 永不含明文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_secret_once: Option<String>,
+    /// 当前是否已有可用的 256-bit 配对密钥（锁屏/未知时缺省）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<bool>,
 }
 
 struct AppNativeProvider {
@@ -429,6 +605,29 @@ impl NativeMessagingVaultProvider for AppNativeProvider {
         );
         Ok(())
     }
+
+    fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
+        let state = self.app.state::<VaultRuntime>();
+        load_bridge_pair_secret(state.inner())
+    }
+
+    fn request_high_risk_confirmation(
+        &self,
+        entity_id: &str,
+        domain: &str,
+        probe: &crate::core::agentic_autofill::BrowserPageProbe,
+    ) -> Result<Option<String>, IpcError> {
+        let state = self.app.state::<VaultRuntime>();
+        let approval =
+            prepare_bridge_high_risk_confirmation(state.inner(), entity_id, domain, probe)?;
+        if let Some(approval) = &approval {
+            let _ = self.app.emit(
+                crate::core::agentic_autofill::EVENT_AGENTIC_AUTOFILL_REQUESTED,
+                approval,
+            );
+        }
+        Ok(approval.map(|a| a.request_id))
+    }
 }
 
 #[cfg(windows)]
@@ -437,15 +636,20 @@ mod win_pipe {
     use std::io::{self, Read, Write};
     use std::sync::{Mutex, OnceLock};
 
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_NO_DATA};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_OPERATION_ABORTED,
+    };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
+    use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
+    use windows::Win32::System::Threading::CreateEventW;
     use windows::core::PCWSTR;
 
     const PIPE_BUF_SIZE: u32 = 65_536;
@@ -472,13 +676,73 @@ mod win_pipe {
             .unwrap_or(0)
     }
 
+    /// 手动重置事件的 RAII 守卫：每次异步操作独占一个事件，Drop 时关闭，杜绝句柄泄漏与跨线程共用。
+    struct EventGuard(HANDLE);
+
+    impl EventGuard {
+        fn new() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|_| io::Error::last_os_error())?;
+            if handle.is_invalid() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+
+        fn handle(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for EventGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn new_overlapped(event: &EventGuard) -> OVERLAPPED {
+        OVERLAPPED {
+            hEvent: event.handle(),
+            ..Default::default()
+        }
+    }
+
+    /// 等待一次已发起的 overlapped 操作完成并取回实际传输字节数。
+    /// 调用方（读路径）负责将 ERROR_BROKEN_PIPE / ERROR_NO_DATA /
+    /// ERROR_OPERATION_ABORTED(995，CancelIoEx 正常唤醒) 映射为 EOF。
+    fn finish_overlapped(handle: HANDLE, overlapped: &mut OVERLAPPED) -> io::Result<u32> {
+        let mut transferred: u32 = 0;
+        let result = unsafe {
+            GetOverlappedResult(handle, std::ptr::addr_of!(*overlapped), &mut transferred, true)
+        };
+        if result.is_err() {
+            let err = unsafe { GetLastError() };
+            return Err(io::Error::from_raw_os_error(err.0 as i32));
+        }
+        Ok(transferred)
+    }
+
+    fn is_pipe_eof(err: &io::Error) -> bool {
+        err.raw_os_error().is_some_and(|code| {
+            code == ERROR_BROKEN_PIPE.0 as i32
+                || code == ERROR_NO_DATA.0 as i32
+                || code == ERROR_OPERATION_ABORTED.0 as i32
+        })
+    }
+
     /// 仅当本进程当前没有任何同名实例存活时才用 FIRST 标志抢占首实例；
     /// 同一服务端后续实例（连接后补位）不加该标志，否则会被系统以 ERROR_ACCESS_DENIED 拒绝。
+    /// 服务端与客户端均开启 FILE_FLAG_OVERLAPPED，使同一句柄上读/写线程的
+    /// ReadFile/WriteFile 不再被同步 FileObject 锁串行挂起。
     fn pipe_open_mode(first_instance: bool) -> windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES {
         if first_instance {
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED
         } else {
-            PIPE_ACCESS_DUPLEX
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
         }
     }
 
@@ -493,10 +757,36 @@ mod win_pipe {
     );
 
     unsafe impl Send for PipeHandle {}
+    // SAFETY: 全双工 Named Pipe 句柄允许一个线程阻塞 ReadFile、另一线程并发 WriteFile；
+    // 两个线程各自独占读/写方向，写入侧由外部 Mutex 串行化整帧写。
+    unsafe impl Sync for PipeHandle {}
 
     impl PipeHandle {
         pub fn create_server(pipe_name: &str) -> io::Result<Self> {
             Self::create_server_inner(pipe_name, false)
+        }
+
+        /// 取消该管道句柄上的全部在途阻塞 I/O，供 stdin EOF 时安全唤醒泵线程。
+        pub fn cancel_io(&self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::System::IO::CancelIoEx(self.0, None);
+                }
+            }
+        }
+
+        /// 对端客户端进程 PID（内核按连接句柄返回，用于进程链强校验）。
+        pub fn client_process_id(&self) -> io::Result<u32> {
+            let mut pid = 0u32;
+            unsafe { GetNamedPipeClientProcessId(self.0, &mut pid) }
+                .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+            if pid == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "named pipe client pid unavailable",
+                ));
+            }
+            Ok(pid)
         }
 
         /// 测试/显式首实例入口：无条件带 FILE_FLAG_FIRST_PIPE_INSTANCE。
@@ -536,14 +826,21 @@ mod win_pipe {
         }
 
         pub fn wait_client(&self) -> io::Result<()> {
-            let res = unsafe { ConnectNamedPipe(self.0, None) };
-            if res.is_err() {
-                let err = unsafe { GetLastError().0 };
-                if err != ERROR_PIPE_CONNECTED_CODE {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
+            let event = EventGuard::new()?;
+            let mut overlapped = new_overlapped(&event);
+            let res = unsafe { ConnectNamedPipe(self.0, Some(&mut overlapped)) };
+            if res.is_ok() {
+                return Ok(());
             }
-            Ok(())
+            let err = unsafe { GetLastError().0 };
+            if err == ERROR_PIPE_CONNECTED_CODE {
+                return Ok(());
+            }
+            if err == ERROR_IO_PENDING.0 {
+                finish_overlapped(self.0, &mut overlapped)?;
+                return Ok(());
+            }
+            Err(io::Error::from_raw_os_error(err as i32))
         }
 
         pub fn open_client(pipe_name: &str) -> io::Result<Self> {
@@ -555,7 +852,7 @@ mod win_pipe {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    FILE_FLAG_OVERLAPPED,
                     None,
                 )
             }
@@ -573,16 +870,32 @@ mod win_pipe {
                 return Ok(0);
             }
             let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let event = EventGuard::new()?;
+            let mut overlapped = new_overlapped(&event);
             let mut read_bytes: u32 = 0;
-            let res = unsafe { ReadFile(self.0, Some(&mut buf[..to_read as usize]), Some(&mut read_bytes), None) };
-            if res.is_err() {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    return Ok(0);
-                }
-                return Err(io::Error::from_raw_os_error(err.0 as i32));
+            let res = unsafe {
+                ReadFile(
+                    self.0,
+                    Some(&mut buf[..to_read as usize]),
+                    Some(&mut read_bytes),
+                    Some(&mut overlapped),
+                )
+            };
+            if res.is_ok() {
+                return Ok(read_bytes as usize);
             }
-            Ok(read_bytes as usize)
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                return match finish_overlapped(self.0, &mut overlapped) {
+                    Ok(transferred) => Ok(transferred as usize),
+                    Err(e) if is_pipe_eof(&e) => Ok(0),
+                    Err(e) => Err(e),
+                };
+            }
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_OPERATION_ABORTED {
+                return Ok(0);
+            }
+            Err(io::Error::from_raw_os_error(err.0 as i32))
         }
     }
 
@@ -592,24 +905,30 @@ mod win_pipe {
                 return Ok(0);
             }
             let to_write = buf.len().min(u32::MAX as usize) as u32;
+            let event = EventGuard::new()?;
+            let mut overlapped = new_overlapped(&event);
             let mut written: u32 = 0;
-            let res = unsafe { WriteFile(self.0, Some(&buf[..to_write as usize]), Some(&mut written), None) };
-            if res.is_err() {
-                let err = unsafe { GetLastError() };
-                return Err(io::Error::from_raw_os_error(err.0 as i32));
+            let res = unsafe {
+                WriteFile(
+                    self.0,
+                    Some(&buf[..to_write as usize]),
+                    Some(&mut written),
+                    Some(&mut overlapped),
+                )
+            };
+            if res.is_ok() {
+                return Ok(written as usize);
             }
-            Ok(written as usize)
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                return finish_overlapped(self.0, &mut overlapped).map(|n| n as usize);
+            }
+            Err(io::Error::from_raw_os_error(err.0 as i32))
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            let res = unsafe { FlushFileBuffers(self.0) };
-            if res.is_err() {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    return Ok(());
-                }
-                return Err(io::Error::from_raw_os_error(err.0 as i32));
-            }
+            // 全双工 Named Pipe 禁用 FlushFileBuffers：它会硬阻塞直到对端读完管道缓冲，
+            // 双向并发写时极易互锁；WriteFile 本身直接落内核管道缓冲区，无用户态缓存需要刷新。
             Ok(())
         }
     }
@@ -643,6 +962,143 @@ mod win_pipe {
             }
             drop(counts_guard);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R5.5 ADV-17 · Windows 宿主进程链核验（同安装 anchor-vault.exe + 受信浏览器父进程）
+// ---------------------------------------------------------------------------
+
+/// 受信浏览器父进程白名单（小写 exe 基名）。
+pub(crate) const TRUSTED_BRIDGE_PARENTS: &[&str] =
+    &["chrome.exe", "msedge.exe", "brave.exe", "arc.exe"];
+
+fn normalize_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn exe_basename(path: &str) -> String {
+    let norm = normalize_exe_path(path);
+    norm.rsplit('\\').next().unwrap_or("").to_string()
+}
+
+/// 纯判定（可单测 / 可注入）：对端必须为同安装路径 `anchor-vault.exe`，
+/// 且父进程基名位于受信浏览器白名单。
+pub(crate) fn verify_peer_chain_decision(
+    expected_exe: &str,
+    peer_exe: &str,
+    parent_exe: &str,
+    child_pid: u32,
+    parent_pid: u32,
+) -> Result<(), &'static str> {
+    if child_pid == 0 || parent_pid == 0 || child_pid == parent_pid {
+        return Err("invalid_pid_chain");
+    }
+    let expected = normalize_exe_path(expected_exe);
+    let peer = normalize_exe_path(peer_exe);
+    if expected.is_empty() || peer != expected {
+        return Err("peer_exe_mismatch");
+    }
+    let expected_base = exe_basename(&expected);
+    if expected_base != "anchor-vault.exe" && expected_base != "anchor-vault" {
+        return Err("expected_exe_not_anchor_vault");
+    }
+    let parent_base = exe_basename(parent_exe);
+    if !TRUSTED_BRIDGE_PARENTS.iter().any(|b| *b == parent_base) {
+        return Err("untrusted_parent_browser");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod peer_guard {
+    use std::ffi::c_void;
+    use std::io;
+
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        #[link_name = "CloseHandle"]
+        fn ToolhelpCloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    fn query_process_image_path(pid: u32) -> io::Result<String> {
+        let handle: HANDLE =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let res = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        };
+        let _ = unsafe { CloseHandle(handle) };
+        res.map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        let raw = String::from_utf16_lossy(&buf[..len as usize]);
+        Ok(crate::mail::bridge::strip_windows_verbatim_prefix(&raw))
+    }
+
+    fn parent_pid_of(pid: u32) -> io::Result<u32> {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        let invalid = -1isize as *mut c_void;
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == invalid {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+        while ok {
+            if entry.th32_process_id == pid {
+                let ppid = entry.th32_parent_process_id;
+                unsafe { ToolhelpCloseHandle(snap) };
+                return Ok(ppid);
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+        }
+        unsafe { ToolhelpCloseHandle(snap) };
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "process not present in toolhelp snapshot",
+        ))
+    }
+
+    /// 采集真实对端进程链并执行纯判定（失败时生产服务端直接断开连接）。
+    pub(super) fn verify_named_pipe_peer(
+        pipe: &super::win_pipe::PipeHandle,
+    ) -> Result<(), &'static str> {
+        let pid = pipe.client_process_id().map_err(|_| "client_pid_unavailable")?;
+        let peer_exe = query_process_image_path(pid).map_err(|_| "peer_image_unavailable")?;
+        let ppid = parent_pid_of(pid).map_err(|_| "parent_pid_unavailable")?;
+        let parent_exe = query_process_image_path(ppid).map_err(|_| "parent_image_unavailable")?;
+        let expected = std::env::current_exe()
+            .map(|p| crate::mail::bridge::strip_windows_verbatim_prefix(&p.to_string_lossy()))
+            .unwrap_or_else(|_| "anchor-vault.exe".to_string());
+        super::verify_peer_chain_decision(&expected, &peer_exe, &parent_exe, pid, ppid)
     }
 }
 
@@ -682,7 +1138,13 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
         if pipe.wait_client().is_err() {
             continue;
         }
+        // R5.5 ADV-17：仅放行同一安装 anchor-vault.exe（受信浏览器所生）的命名管道连接。
+        let peer_ok = peer_guard::verify_named_pipe_peer(&pipe).is_ok();
         next_pipe = win_pipe::PipeHandle::create_server(&endpoint).ok();
+        if !peer_ok {
+            drop(pipe);
+            continue;
+        }
         let app_clone = app.clone();
         let _ = thread::Builder::new()
             .name("anchor-native-client".to_string())
@@ -690,7 +1152,7 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
                 let provider = AppNativeProvider { app: app_clone };
                 let mut reader = &pipe;
                 let mut writer = &pipe;
-                let _ = run_stdio_host_loop(&mut reader, &mut writer, &provider);
+                let _ = run_bridge_host_loop(&mut reader, &mut writer, &provider);
             });
     }
 }
@@ -717,7 +1179,7 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
                 let provider = AppNativeProvider { app: app_clone };
                 let mut reader = &stream;
                 let mut writer = &stream;
-                let _ = run_stdio_host_loop(&mut reader, &mut writer, &provider);
+                let _ = run_bridge_host_loop(&mut reader, &mut writer, &provider);
             });
     }
 }
@@ -738,6 +1200,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
             fill: None,
             autofill: None,
             req_id: None,
+            nonce: None,
             error: None,
         },
         "ping" => NativeResponse {
@@ -752,6 +1215,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
             fill: None,
             autofill: None,
             req_id: None,
+            nonce: None,
             error: None,
         },
         "wake_desktop" => {
@@ -769,6 +1233,7 @@ fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
                     fill: None,
                     autofill: None,
                     req_id: None,
+                    nonce: None,
                     error: None,
                 }
             } else {
@@ -811,7 +1276,7 @@ fn spawn_desktop_app() -> std::io::Result<()> {
 }
 
 /// `--native-messaging-host` 模式入口：优先把浏览器 stdin 帧实时转发至活体桌面进程 Named Pipe；
-/// 支持单一持久 `connectNative` 通道下的并发长轮询与快速指令互不阻塞；
+/// 升级为单一持久连接复用（连接级配对认证态跨帧保持）+ 并发响应泵，长轮询不阻塞快速指令；
 /// 若桌面进程未运行，则按 `desktop_offline` 契约降级响应。
 pub fn forward_stdio_to_live_desktop_or_offline<R: Read, W: Write + Send>(
     reader: &mut R,
@@ -821,102 +1286,108 @@ pub fn forward_stdio_to_live_desktop_or_offline<R: Read, W: Write + Send>(
     let endpoint = endpoint_override
         .map(ToString::to_string)
         .unwrap_or_else(default_native_bridge_endpoint);
-    let writer_mu = std::sync::Mutex::new(writer);
     let mut processed = 0usize;
-
-    let scope_res: Result<(), IpcError> = std::thread::scope(|scope| {
-        loop {
-            let mut first = [0u8; 1];
-            match reader.read(&mut first) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    return Err(IpcError::storage(format!(
-                        "读取 Native Messaging 帧头失败: {err}"
-                    )))
-                }
-            }
-            let mut header = [0u8; 4];
-            header[0] = first[0];
-            if let Err(err) = reader.read_exact(&mut header[1..]) {
-                let resp = NativeResponse::err(
-                    None,
-                    IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")),
-                );
-                if let Ok(mut w) = writer_mu.lock() {
-                    let _ = write_native_frame(&mut **w, &resp);
-                }
-                return Err(IpcError::invalid_argument(format!(
-                    "Native Messaging 帧头截断: {err}"
-                )));
-            }
-
-            let declared = u32::from_le_bytes(header) as usize;
-            if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
-                let err = IpcError::validation_failed(format!(
-                    "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
-                ));
+    loop {
+        let frame = match read_stdio_frame_raw(reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(processed),
+            Err(err) => {
                 let resp = NativeResponse::err(None, err.clone());
-                if let Ok(mut w) = writer_mu.lock() {
-                    let _ = write_native_frame(&mut **w, &resp);
-                }
+                let _ = write_native_frame(writer, &resp);
                 return Err(err);
             }
-
-            let mut buf = vec![0u8; 4 + declared];
-            buf[..4].copy_from_slice(&header);
-            if let Err(err) = reader.read_exact(&mut buf[4..]) {
-                let ipc_err =
-                    IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}"));
-                let resp = NativeResponse::err(None, ipc_err.clone());
-                if let Ok(mut w) = writer_mu.lock() {
-                    let _ = write_native_frame(&mut **w, &resp);
-                }
-                return Err(ipc_err);
+        };
+        processed = processed.saturating_add(1);
+        match connect_desktop_conn(&endpoint) {
+            Ok(conn) => {
+                return proxy_desktop_session(reader, writer, conn, frame, processed);
             }
-
-            processed = processed.saturating_add(1);
-            let ep_ref = &endpoint;
-            let writer_ref = &writer_mu;
-            scope.spawn(move || {
-                let resp_frame = match forward_single_frame(ep_ref, &buf) {
-                    Ok(frame) => frame,
-                    Err(_) => {
-                        let mut cursor = std::io::Cursor::new(&buf);
-                        let req_val =
-                            read_native_frame(&mut cursor).unwrap_or(serde_json::Value::Null);
-                        let fallback = offline_fallback_response(&req_val);
-                        match encode_native_frame(&fallback) {
-                            Ok(f) => f,
-                            Err(_) => return,
-                        }
-                    }
-                };
-                if let Ok(mut w) = writer_ref.lock() {
-                    let _ = w.write_all(&resp_frame);
-                    let _ = w.flush();
-                }
-            });
+            Err(_) => {
+                let req_val = decode_frame_json(&frame);
+                let fallback = offline_fallback_response(&req_val);
+                let resp = encode_native_frame(&fallback)
+                    .map_err(|e| IpcError::storage(e.message))?;
+                writer.write_all(&resp).map_err(|e| {
+                    IpcError::storage(format!("写入 Native Messaging 帧失败: {e}"))
+                })?;
+                writer.flush().map_err(|e| {
+                    IpcError::storage(format!("刷新 Native Messaging 输出流失败: {e}"))
+                })?;
+            }
         }
-        Ok(())
-    });
+    }
+}
 
-    scope_res?;
-    Ok(processed)
+fn decode_frame_json(frame: &[u8]) -> serde_json::Value {
+    let mut cursor = std::io::Cursor::new(frame);
+    read_native_frame(&mut cursor).unwrap_or(serde_json::Value::Null)
+}
+
+fn read_stdio_frame_raw<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, IpcError> {
+    let mut first = [0u8; 1];
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(IpcError::storage(format!(
+                    "读取 Native Messaging 帧头失败: {err}"
+                )))
+            }
+        }
+    }
+    let mut header = [0u8; 4];
+    header[0] = first[0];
+    reader
+        .read_exact(&mut header[1..])
+        .map_err(|err| IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")))?;
+    let declared = u32::from_le_bytes(header) as usize;
+    if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
+        return Err(IpcError::validation_failed(format!(
+            "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
+        )));
+    }
+    let mut buf = vec![0u8; 4 + declared];
+    buf[..4].copy_from_slice(&header);
+    reader
+        .read_exact(&mut buf[4..])
+        .map_err(|err| IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}")))?;
+    Ok(Some(buf))
 }
 
 #[cfg(windows)]
-fn forward_single_frame(endpoint: &str, frame: &[u8]) -> std::io::Result<Vec<u8>> {
-    let pipe = win_pipe::PipeHandle::open_client(endpoint)?;
-    let mut w = &pipe;
-    w.write_all(frame)?;
-    w.flush()?;
+type DesktopConn = win_pipe::PipeHandle;
+#[cfg(not(windows))]
+type DesktopConn = std::os::unix::net::UnixStream;
 
-    let mut r = &pipe;
-    let mut hdr = [0u8; 4];
-    r.read_exact(&mut hdr)?;
-    let len = u32::from_le_bytes(hdr) as usize;
+fn connect_desktop_conn(endpoint: &str) -> std::io::Result<DesktopConn> {
+    #[cfg(windows)]
+    {
+        win_pipe::PipeHandle::open_client(endpoint)
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::net::UnixStream::connect(endpoint)
+    }
+}
+
+fn read_conn_frame<C>(conn: &C) -> std::io::Result<Option<Vec<u8>>>
+where
+    for<'a> &'a C: Read,
+{
+    let mut r = conn;
+    let mut header = [0u8; 4];
+    loop {
+        match r.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    r.read_exact(&mut header[1..])?;
+    let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > MAX_NATIVE_FRAME_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -924,31 +1395,129 @@ fn forward_single_frame(endpoint: &str, frame: &[u8]) -> std::io::Result<Vec<u8>
         ));
     }
     let mut out = vec![0u8; 4 + len];
-    out[..4].copy_from_slice(&hdr);
+    out[..4].copy_from_slice(&header);
     r.read_exact(&mut out[4..])?;
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn write_conn_frame<C>(conn: &C, frame: &[u8]) -> std::io::Result<()>
+where
+    for<'a> &'a C: Write,
+{
+    let mut w = conn;
+    w.write_all(frame)?;
+    w.flush()
+}
+
+fn write_out_frame<W: Write>(out_mu: &std::sync::Mutex<&mut W>, frame: &[u8]) {
+    if let Ok(mut w) = out_mu.lock() {
+        let _ = w.write_all(frame);
+        let _ = w.flush();
+    }
+}
+
+fn write_offline_fallback<W: Write>(out_mu: &std::sync::Mutex<&mut W>, frame: &[u8]) {
+    let req_val = decode_frame_json(frame);
+    let fallback = offline_fallback_response(&req_val);
+    if let Ok(resp) = encode_native_frame(&fallback) {
+        write_out_frame(out_mu, &resp);
+    }
+}
+
+#[cfg(windows)]
+fn cancel_blocking_read(_thread: &std::thread::Thread, conn: &win_pipe::PipeHandle) {
+    conn.cancel_io();
 }
 
 #[cfg(not(windows))]
-fn forward_single_frame(endpoint: &str, frame: &[u8]) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(endpoint)?;
-    stream.write_all(frame)?;
-    stream.flush()?;
+fn cancel_blocking_read(_thread: &std::thread::Thread, conn: &std::os::unix::net::UnixStream) {
+    let _ = conn.shutdown(std::net::Shutdown::Both);
+}
 
-    let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr)?;
-    let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > MAX_NATIVE_FRAME_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid response frame length",
-        ));
-    }
-    let mut out = vec![0u8; 4 + len];
-    out[..4].copy_from_slice(&hdr);
-    stream.read_exact(&mut out[4..])?;
-    Ok(out)
+fn proxy_desktop_session<R: Read, W: Write + Send>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: DesktopConn,
+    first_frame: Vec<u8>,
+    processed_so_far: usize,
+) -> Result<usize, IpcError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let out_mu = std::sync::Mutex::new(writer);
+    let online = AtomicBool::new(true);
+    let sent = AtomicUsize::new(0);
+    let recv = AtomicUsize::new(0);
+    let out_ref = &out_mu;
+    let online_ref = &online;
+    let sent_ref = &sent;
+    let recv_ref = &recv;
+    let conn_ref = &conn;
+
+    std::thread::scope(|scope| -> Result<usize, IpcError> {
+        let pump = scope.spawn(move || loop {
+            match read_conn_frame(conn_ref) {
+                Ok(Some(resp)) => {
+                    write_out_frame(out_ref, &resp);
+                    recv_ref.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {
+                    online_ref.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        let mut processed = processed_so_far;
+        let mut loop_err: Option<IpcError> = None;
+        if write_conn_frame(conn_ref, &first_frame).is_ok() {
+            sent_ref.fetch_add(1, Ordering::SeqCst);
+        } else {
+            online_ref.store(false, Ordering::SeqCst);
+            write_offline_fallback(out_ref, &first_frame);
+        }
+        loop {
+            let frame = match read_stdio_frame_raw(reader) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(err) => {
+                    let resp = NativeResponse::err(None, err.clone());
+                    if let Ok(resp_frame) = encode_native_frame(&resp) {
+                        write_out_frame(out_ref, &resp_frame);
+                    }
+                    loop_err = Some(err);
+                    break;
+                }
+            };
+            processed = processed.saturating_add(1);
+            if online.load(Ordering::SeqCst) && write_conn_frame(conn_ref, &frame).is_ok() {
+                sent_ref.fetch_add(1, Ordering::SeqCst);
+            } else {
+                online_ref.store(false, Ordering::SeqCst);
+                write_offline_fallback(out_ref, &frame);
+            }
+        }
+        if loop_err.is_none() {
+            // stdin EOF：短暂等待在途响应落盘，再中断泵线程阻塞读取以安全退出
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+            while recv.load(Ordering::SeqCst) < sent.load(Ordering::SeqCst)
+                && online.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        for _ in 0..20 {
+            if pump.is_finished() {
+                break;
+            }
+            cancel_blocking_read(pump.thread(), conn_ref);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = pump.join();
+        match loop_err {
+            Some(err) => Err(err),
+            None => Ok(processed),
+        }
+    })
 }
 
 pub fn resolve_native_host_exe_path() -> String {
@@ -1180,6 +1749,8 @@ pub fn get_browser_bridge_status(
         allowed_origins,
         health_state: health_state.to_string(),
         last_handshake_at_ms: if last_hs > 0 { Some(last_hs) } else { None },
+        pair_secret_once: None,
+        paired: Some(load_bridge_pair_secret(runtime).is_some()),
     }
 }
 
@@ -1264,7 +1835,14 @@ pub fn register_native_messaging_host(
     write_hkcu_native_host(&chrome_subkey, &manifest_str)?;
     write_hkcu_native_host(&edge_subkey, &manifest_str)?;
 
-    Ok(get_browser_bridge_status(runtime, manifest_base_dir))
+    // 本地桥接配对加固：每次一键注册轮换 256-bit 双向配对密钥并仅在本次响应回显一次
+    let rotated = rotate_bridge_pair_secret(runtime)?;
+    let mut dto = get_browser_bridge_status(runtime, manifest_base_dir);
+    if let Some(secret) = rotated {
+        dto.pair_secret_once = Some(crate::core::crypto::hex_encode(&secret[..]));
+        dto.paired = Some(true);
+    }
+    Ok(dto)
 }
 
 #[cfg(test)]
@@ -1537,5 +2115,290 @@ mod tests {
             .expect("recreate")
             .expect("reclaim after drop");
         drop(again);
+    }
+
+    #[test]
+    fn adv17_process_chain_decision_accepts_same_exe_with_trusted_browser_parent() {
+        let expected = r"C:\Program Files\Anchor Vault\anchor-vault.exe";
+        for browser in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"C:\Program Files\Arc\arc.exe",
+        ] {
+            assert!(verify_peer_chain_decision(expected, expected, browser, 4242, 1000).is_ok());
+        }
+        // 大小写 / 斜杠 / \\?\ 前缀规范化后仍判定同一路径
+        assert!(verify_peer_chain_decision(
+            expected,
+            r"\\?\c:/program files/anchor vault/ANCHOR-VAULT.EXE",
+            r"D:\Chrome\Chrome.EXE",
+            4242,
+            1000,
+        )
+        .is_ok());
+
+        // 非法客户端进程链一律拒绝
+        assert_eq!(
+            verify_peer_chain_decision(
+                expected,
+                r"C:\Temp\evil\anchor-vault.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                4242,
+                1000,
+            ),
+            Err("peer_exe_mismatch")
+        );
+        assert_eq!(
+            verify_peer_chain_decision(expected, expected, r"C:\Windows\explorer.exe", 4242, 1000),
+            Err("untrusted_parent_browser")
+        );
+        assert_eq!(
+            verify_peer_chain_decision(
+                expected,
+                expected,
+                r"C:\Windows\System32\powershell.exe",
+                4242,
+                1000,
+            ),
+            Err("untrusted_parent_browser")
+        );
+        assert_eq!(
+            verify_peer_chain_decision(
+                r"C:\Other\notepad.exe",
+                r"C:\Other\notepad.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                4242,
+                1000,
+            ),
+            Err("expected_exe_not_anchor_vault")
+        );
+        assert_eq!(
+            verify_peer_chain_decision(expected, expected, r"C:\x\chrome.exe", 4242, 4242),
+            Err("invalid_pid_chain")
+        );
+    }
+
+    #[test]
+    fn adv17_pair_secret_is_coldstore_encrypted_and_cache_zeroizes_on_lock() {
+        use crate::core::storage::keys::VaultKeys;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_adv17_pair_test_{}_{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+
+        assert!(load_bridge_pair_secret(&runtime).is_none());
+        let status_before = get_browser_bridge_status(&runtime, Some(&dir));
+        assert_eq!(status_before.paired, Some(false));
+        assert!(status_before.pair_secret_once.is_none());
+
+        let secret = rotate_bridge_pair_secret(&runtime)
+            .unwrap()
+            .expect("secret while unlocked");
+        let secret_hex = crate::core::crypto::hex_encode(&secret[..]);
+        assert_eq!(secret_hex.len(), 64);
+
+        // 仅 _meta 存 cold_blob_id（64-hex）；冷块文件加密，不含 32B 原始密钥明文
+        let (blob_id, blob_present_and_encrypted, meta_count) = runtime
+            .with_session(|session| {
+                let blob_id: String = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT value FROM _meta WHERE key = 'browser_bridge_pair_blob_id';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let path = session.cold.path_for(&blob_id);
+                let bytes = std::fs::read(&path).unwrap();
+                let has_raw_secret = bytes.windows(32).any(|w| w == &secret[..]);
+                let meta_count: i64 = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM _meta WHERE key LIKE '%pair%';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                Ok::<_, IpcError>((blob_id, path.is_file() && !has_raw_secret, meta_count))
+            })
+            .unwrap();
+        assert_eq!(blob_id.len(), 64);
+        assert!(blob_present_and_encrypted, "cold blob must be present + encrypted");
+        assert_eq!(meta_count, 1, "only cold_blob_id pointer stored in _meta");
+        assert!(!blob_id.contains(&secret_hex));
+
+        let cached = load_bridge_pair_secret(&runtime).expect("cached secret");
+        assert_eq!(&cached[..], &secret[..]);
+        let status = get_browser_bridge_status(&runtime, Some(&dir));
+        assert_eq!(status.paired, Some(true));
+        assert!(status.pair_secret_once.is_none(), "status must never echo secret");
+
+        // 锁屏：配对密钥缓存同步清零，状态不再声称 paired
+        runtime.lock();
+        assert!(load_bridge_pair_secret(&runtime).is_none());
+        let status_locked = get_browser_bridge_status(&runtime, Some(&dir));
+        assert_eq!(status_locked.paired, Some(false));
+        assert!(status_locked.pair_secret_once.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adv17_windows_named_pipe_unpaired_forbidden_and_hmac_auth_flow() {
+        use crate::core::native_messaging::{decode_native_frame, run_bridge_host_loop};
+        use crate::core::storage::keys::VaultKeys;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_adv17_pipe_test_{}_{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let secret = rotate_bridge_pair_secret(&runtime).unwrap().expect("secret");
+        let pipe_name = format!(
+            r"\\.\pipe\anchor-vault-adv17-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        let server_pipe =
+            win_pipe::PipeHandle::create_first_server(&pipe_name).expect("create test pipe");
+
+        std::thread::scope(|scope| {
+            let srv = scope.spawn(|| {
+                server_pipe.wait_client().expect("client connect");
+                let provider =
+                    crate::core::native_messaging::VaultRuntimeNativeProvider::new(&runtime);
+                let mut r = &server_pipe;
+                let mut w = &server_pipe;
+                run_bridge_host_loop(&mut r, &mut w, &provider)
+            });
+            let client = win_pipe::PipeHandle::open_client(&pipe_name).expect("open client");
+            let mut cw = &client;
+            let mut cr = &client;
+            let mut call = |req: serde_json::Value| -> serde_json::Value {
+                let frame = encode_native_frame(&req).unwrap();
+                cw.write_all(&frame).unwrap();
+                cw.flush().unwrap();
+                let mut hdr = [0u8; 4];
+                cr.read_exact(&mut hdr).unwrap();
+                let len = u32::from_le_bytes(hdr) as usize;
+                let mut buf = vec![0u8; 4 + len];
+                buf[..4].copy_from_slice(&hdr);
+                cr.read_exact(&mut buf[4..]).unwrap();
+                decode_native_frame(&buf).unwrap()
+            };
+
+            // 1) 同用户未配对进程直连：敏感指令 100% Forbidden(UNAUTHENTICATED) 且零密料
+            for req in [
+                serde_json::json!({ "op": "query_domain", "version": 1, "domain": "app.example.com" }),
+                serde_json::json!({ "op": "request_fill", "version": 1, "entity_id": "ent_1", "domain": "app.example.com" }),
+                serde_json::json!({ "op": "poll_autofill", "version": 1, "domain": "app.example.com" }),
+                serde_json::json!({ "op": "page_probe", "version": 1, "page_nonce": "probe-unauth", "actual_url": "https://app.example.com", "actual_host": "app.example.com", "is_https": true, "is_top_frame": true }),
+            ] {
+                let r = call(req);
+                assert_eq!(r["ok"], false);
+                assert_eq!(r["error"]["code"], "forbidden");
+                assert_eq!(r["error"]["detail"], "NATIVE_BRIDGE_UNAUTHENTICATED");
+            }
+
+            // 2) 错误 HMAC 被拒并销毁挑战；旧挑战不可重放
+            let ch = call(serde_json::json!({ "op": "auth_challenge", "version": 1 }));
+            assert_eq!(ch["ok"], true);
+            let nonce = ch["nonce"].as_str().expect("challenge nonce").to_string();
+            assert_eq!(nonce.len(), 64);
+            let bad = call(serde_json::json!({ "op": "auth_verify", "version": 1, "proof": "a".repeat(64) }));
+            assert_eq!(bad["ok"], false);
+            let proof = crate::core::crypto::hmac_sha256_hex(&secret, nonce.as_bytes());
+            let replay = call(serde_json::json!({ "op": "auth_verify", "version": 1, "proof": proof }));
+            assert_eq!(replay["ok"], false);
+
+            // 3) 合法 auth_challenge -> auth_verify (HMAC-SHA256) 通过后放行
+            let ch2 = call(serde_json::json!({ "op": "auth_challenge", "version": 1 }));
+            let nonce2 = ch2["nonce"].as_str().expect("nonce2").to_string();
+            let proof2 = crate::core::crypto::hmac_sha256_hex(&secret, nonce2.as_bytes());
+            let ok = call(serde_json::json!({ "op": "auth_verify", "version": 1, "proof": proof2 }));
+            assert_eq!(ok["ok"], true);
+            assert_eq!(ok["status"], "authenticated");
+            let q2 = call(serde_json::json!({ "op": "query_domain", "version": 1, "domain": "app.example.com" }));
+            assert_eq!(q2["ok"], true);
+            assert_eq!(q2["items"].as_array().unwrap().len(), 0);
+
+            drop(client);
+            let count = srv.join().expect("server join").expect("loop result");
+            assert_eq!(count, 10);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adv17_windows_forward_stdio_reuses_single_persistent_connection() {
+        use crate::core::native_messaging::run_bridge_host_loop;
+        use crate::core::storage::keys::VaultKeys;
+
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_adv17_fwd_test_{}_{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let _ = rotate_bridge_pair_secret(&runtime).unwrap().expect("secret");
+        let pipe_name = format!(
+            r"\\.\pipe\anchor-vault-adv17-fwd-{}-{}",
+            std::process::id(),
+            now_millis()
+        );
+        let server_pipe = win_pipe::PipeHandle::create_first_server(&pipe_name).unwrap();
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "ping", "version": 1, "req_id": "r1" })).unwrap(),
+        );
+        input.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "status_probe", "version": 1, "req_id": "r2" })).unwrap(),
+        );
+        input.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "auth_challenge", "version": 1, "req_id": "r3" })).unwrap(),
+        );
+        let mut out = Vec::new();
+        std::thread::scope(|scope| {
+            let srv = scope.spawn(|| {
+                server_pipe.wait_client().expect("connect");
+                let provider =
+                    crate::core::native_messaging::VaultRuntimeNativeProvider::new(&runtime);
+                let mut r = &server_pipe;
+                let mut w = &server_pipe;
+                run_bridge_host_loop(&mut r, &mut w, &provider)
+            });
+            let mut reader = Cursor::new(input);
+            let n = forward_stdio_to_live_desktop_or_offline(&mut reader, &mut out, Some(&pipe_name))
+                .unwrap();
+            assert_eq!(n, 3);
+            let count = srv.join().unwrap().unwrap();
+            assert_eq!(count, 3);
+        });
+        let mut cur = Cursor::new(out);
+        let mut ops = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let v = read_native_frame(&mut cur).unwrap();
+            ops.insert(v["req_id"].as_str().unwrap().to_string(), v);
+        }
+        assert_eq!(ops["r1"]["ok"], true);
+        assert_eq!(ops["r2"]["status"], "ready");
+        assert_eq!(ops["r3"]["ok"], true);
+        assert_eq!(ops["r3"]["nonce"].as_str().map(str::len), Some(64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

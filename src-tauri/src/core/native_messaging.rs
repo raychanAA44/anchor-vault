@@ -10,7 +10,10 @@
 //!   - 全部未知或写入类指令一律返回 `IpcErrorCode::Forbidden`；
 //!   - 零网络套接字（ADV-01）。
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -27,6 +30,194 @@ pub const MAX_NATIVE_FRAME_BYTES: usize = 65_536;
 
 /// Native Messaging 协议版本号。
 pub const NATIVE_PROTOCOL_VERSION: u8 = 1;
+
+/// 桥接配对挑战随机数长度（256-bit）。
+pub const AUTH_NONCE_BYTES: usize = 32;
+
+/// `page_probe` -> `request_fill` 一次性防重放窗口（60s）。
+pub const FILL_NONCE_TTL_MS: i64 = 60_000;
+
+/// 未完成配对认证的敏感指令统一拒绝 detail（Fail-Closed）。
+pub const NATIVE_BRIDGE_UNAUTHENTICATED_DETAIL: &str = "NATIVE_BRIDGE_UNAUTHENTICATED";
+
+const MAX_PAGE_PROBES: usize = 256;
+
+/// 每条连接 / stdio 会话独立的认证状态：默认未认证（Fail-Closed）。
+pub struct NativeBridgeSession {
+    authenticated: AtomicBool,
+    pending_nonce: Mutex<Option<Zeroizing<[u8; AUTH_NONCE_BYTES]>>>,
+}
+
+impl Default for NativeBridgeSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeBridgeSession {
+    pub fn new() -> Self {
+        Self {
+            authenticated: AtomicBool::new(false),
+            pending_nonce: Mutex::new(None),
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::SeqCst)
+    }
+
+    /// 清除认证态与待验挑战（挑战随机数随 `Zeroizing` 立即清零）。
+    pub fn revoke(&self) {
+        self.authenticated.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.pending_nonce.lock() {
+            *guard = None;
+        }
+    }
+
+    fn issue_challenge(&self) -> Result<String, IpcError> {
+        let nonce = crate::core::crypto::random_bytes::<AUTH_NONCE_BYTES>()
+            .map_err(|e| IpcError::storage(format!("生成桥接认证挑战随机数失败: {e}")))?;
+        let hex = crate::core::crypto::hex_encode(&nonce);
+        let mut guard = self
+            .pending_nonce
+            .lock()
+            .map_err(|_| IpcError::storage("桥接认证挑战锁已中毒"))?;
+        *guard = Some(Zeroizing::new(nonce));
+        Ok(hex)
+    }
+
+    /// 校验 `HMAC-SHA256(bridge_pair_secret, nonce_hex)`（常量时间比对）；无论成败立即销毁挑战防重放。
+    /// 协议真源为扩展客户端（`background.js` 的 `hmacHex(sec, ch.nonce)`）：对挑战的
+    /// 十六进制字符串 UTF-8 字节计算 HMAC，而非对原始随机字节计算。
+    fn verify_proof(&self, proof_hex: &str, secret: &[u8; 32]) -> bool {
+        let nonce = match self.pending_nonce.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => return false,
+        };
+        let Some(nonce) = nonce else {
+            return false;
+        };
+        let nonce_hex = crate::core::crypto::hex_encode(&nonce[..]);
+        let expected = crate::core::crypto::hmac_sha256(secret, nonce_hex.as_bytes());
+        let expected_hex = crate::core::crypto::hex_encode(&expected);
+        let ok = constant_time_eq(proof_hex.as_bytes(), expected_hex.as_bytes());
+        if ok {
+            self.authenticated.store(true, Ordering::SeqCst);
+        }
+        ok
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct RecordedPageProbe {
+    probe: crate::core::agentic_autofill::BrowserPageProbe,
+    consumed: bool,
+}
+
+static PAGE_PROBES: OnceLock<Mutex<HashMap<String, RecordedPageProbe>>> = OnceLock::new();
+
+fn page_probe_store() -> &'static Mutex<HashMap<String, RecordedPageProbe>> {
+    PAGE_PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// 记录由 `page_probe` 上报的 60s 一次性防重放探针（服务端时钟计时）。
+fn record_page_probe_binding(probe: crate::core::agentic_autofill::BrowserPageProbe) {
+    let now = now_ms();
+    let Ok(mut store) = page_probe_store().lock() else {
+        return;
+    };
+    store.retain(|_, entry| {
+        !entry.consumed && now.saturating_sub(entry.probe.captured_at_ms) <= FILL_NONCE_TTL_MS
+    });
+    if store.len() >= MAX_PAGE_PROBES {
+        store.clear();
+    }
+    store.insert(
+        probe.page_nonce.clone(),
+        RecordedPageProbe {
+            probe,
+            consumed: false,
+        },
+    );
+}
+
+/// 校验并一次性消费 `request_fill` 携带的 `page_nonce`（缺失/过期/重放/跨站一律拒绝）。
+fn consume_fill_probe_nonce(
+    page_nonce: &str,
+    domain_host: &str,
+) -> Result<crate::core::agentic_autofill::BrowserPageProbe, IpcError> {
+    let now = now_ms();
+    let mut store = page_probe_store()
+        .lock()
+        .map_err(|_| IpcError::storage("桥接探针表锁已中毒"))?;
+    store.retain(|_, entry| {
+        !entry.consumed && now.saturating_sub(entry.probe.captured_at_ms) <= FILL_NONCE_TTL_MS
+    });
+    let Some(entry) = store.get_mut(page_nonce) else {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "填充页面防重放令牌无效、已过期或已被消费".to_string(),
+            detail: Some("NATIVE_BRIDGE_PAGE_NONCE_INVALID".to_string()),
+        });
+    };
+    let probe = entry.probe.clone();
+    entry.consumed = true;
+    if !domains_match(&probe.actual_host, domain_host) {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "填充页面探针域名与目标账号域名不一致".to_string(),
+            detail: Some("NATIVE_BRIDGE_ORIGIN_MISMATCH".to_string()),
+        });
+    }
+    Ok(probe)
+}
+
+fn normalize_https_origin_host(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let prefix = t.get(..8)?;
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = t[8..].trim_end_matches('/');
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('/')
+    {
+        return None;
+    }
+    let host = match rest.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => rest,
+    };
+    normalize_domain(host)
+}
+
+fn is_high_risk_etld1(etld1: &str) -> bool {
+    let lower = etld1.to_ascii_lowercase();
+    ["bank", "pay", "stripe", "aws", "cloudflare", "github", "google", "apple"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
 
 /// 常见公共后缀（含共享托管多租户边界），用于零依赖 eTLD+1 归约（与 `protocol.js` 同构）。
 const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
@@ -121,6 +312,8 @@ pub struct NativeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub req_id: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<IpcError>,
 }
 
@@ -138,6 +331,7 @@ impl NativeResponse {
             fill: None,
             autofill: None,
             req_id: None,
+            nonce: None,
             error: Some(error),
         }
     }
@@ -151,6 +345,19 @@ pub trait NativeMessagingVaultProvider {
     fn request_fill(&self, entity_id: &str, domain: &str) -> Result<NativeFillPayload, IpcError>;
     fn wake_desktop(&self, _reason: Option<&str>) -> Result<(), IpcError> {
         Ok(())
+    }
+    /// 当前已解锁会话中受 ColdStore 加密保护的 256-bit 桥接配对密钥（锁定/未配对返回 None）。
+    fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
+        None
+    }
+    /// 高危域填充：在桌面端排队二次确认请求；`Ok(None)` 表示无法确认（调用方必须拒绝直出密料）。
+    fn request_high_risk_confirmation(
+        &self,
+        _entity_id: &str,
+        _domain: &str,
+        _probe: &crate::core::agentic_autofill::BrowserPageProbe,
+    ) -> Result<Option<String>, IpcError> {
+        Ok(None)
     }
 }
 
@@ -340,10 +547,21 @@ pub fn write_native_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Re
         .map_err(|e| IpcError::storage(format!("刷新 Native Messaging 输出流失败: {e}")))
 }
 
-/// 处理已解析的 Native Messaging 请求 JSON 对象（严格门控：锁态 / 全防窥 / 白名单指令）。
+/// 处理已解析的 Native Messaging 请求 JSON 对象（未认证敏感指令一律 Fail-Closed）。
+/// 保留无会话便捷入口供单次调用；长连接生产路径统一走 `_with_session` 版本，故显式允许 dead_code。
+#[allow(dead_code)]
 pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
     provider: &P,
     req: &serde_json::Value,
+) -> NativeResponse {
+    handle_native_request_value_with_session(provider, req, &NativeBridgeSession::new())
+}
+
+/// 带连接级认证态的 Native Messaging 请求处理器。
+pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>(
+    provider: &P,
+    req: &serde_json::Value,
+    session: &NativeBridgeSession,
 ) -> NativeResponse {
     let Some(obj) = req.as_object() else {
         return NativeResponse::err(None, IpcError::invalid_argument("请求必须为 JSON 对象"));
@@ -354,8 +572,101 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
         resp.req_id = req_id;
         return resp;
     };
+    let sensitive = matches!(op, "query_domain" | "request_fill" | "poll_autofill" | "page_probe");
+    if sensitive && !session.is_authenticated() {
+        let mut r = NativeResponse::err(
+            Some(op),
+            IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "本地桥接连接未完成配对认证，已拒绝敏感指令".to_string(),
+                detail: Some(NATIVE_BRIDGE_UNAUTHENTICATED_DETAIL.to_string()),
+            },
+        );
+        r.req_id = req_id;
+        return r;
+    }
 
     let mut resp = match op {
+        "auth_challenge" => match session.issue_challenge() {
+            Ok(nonce) => NativeResponse {
+                ok: true,
+                version: NATIVE_PROTOCOL_VERSION,
+                op: Some("auth_challenge".to_string()),
+                status: Some("challenge_issued".to_string()),
+                message: None,
+                locked: Some(!provider.is_unlocked()),
+                masking_mode: None,
+                items: None,
+                fill: None,
+                autofill: None,
+                req_id: None,
+                nonce: Some(nonce),
+                error: None,
+            },
+            Err(err) => NativeResponse::err(Some("auth_challenge"), err),
+        },
+        "auth_verify" => {
+            let proof = obj
+                .get("proof")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if proof.len() != 64 || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let mut r = NativeResponse::err(
+                    Some("auth_verify"),
+                    IpcError::invalid_argument("auth_verify 缺少有效的 64 位 hex proof"),
+                );
+                r.req_id = req_id;
+                return r;
+            }
+            let Some(secret) = provider.bridge_pair_secret() else {
+                let mut r = if !provider.is_unlocked() {
+                    NativeResponse::err(
+                        Some("auth_verify"),
+                        IpcError::crypto_locked("金库已锁定，无法校验桥接配对挑战"),
+                    )
+                } else {
+                    NativeResponse::err(
+                        Some("auth_verify"),
+                        IpcError {
+                            code: IpcErrorCode::Forbidden,
+                            message: "尚未生成桥接配对密钥，请先在桌面端一键注册".to_string(),
+                            detail: Some("NATIVE_BRIDGE_UNPAIRED".to_string()),
+                        },
+                    )
+                };
+                r.req_id = req_id;
+                return r;
+            };
+            if session.verify_proof(&proof, &secret) {
+                NativeResponse {
+                    ok: true,
+                    version: NATIVE_PROTOCOL_VERSION,
+                    op: Some("auth_verify".to_string()),
+                    status: Some("authenticated".to_string()),
+                    message: None,
+                    locked: Some(false),
+                    masking_mode: Some(provider.masking_mode()),
+                    items: None,
+                    fill: None,
+                    autofill: None,
+                    req_id: None,
+                    nonce: None,
+                    error: None,
+                }
+            } else {
+                let mut r = NativeResponse::err(
+                    Some("auth_verify"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "桥接配对挑战校验失败或已重放".to_string(),
+                        detail: Some("NATIVE_BRIDGE_AUTH_FAILED".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
+        }
         "ping" => NativeResponse {
             ok: true,
             version: NATIVE_PROTOCOL_VERSION,
@@ -374,6 +685,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
             fill: None,
             autofill: None,
             req_id: None,
+            nonce: None,
             error: None,
         },
         "status_probe" => {
@@ -396,6 +708,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 fill: None,
                 autofill: None,
                 req_id: None,
+                nonce: None,
                 error: None,
             }
         }
@@ -414,6 +727,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     fill: None,
                     autofill: None,
                     req_id: None,
+                    nonce: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("wake_desktop"), err),
@@ -430,21 +744,17 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
             let is_https = obj.get("is_https").and_then(|v| v.as_bool()).unwrap_or(false);
             let is_top_frame = obj.get("is_top_frame").and_then(|v| v.as_bool()).unwrap_or(false);
             let has_hidden_trap_fields = obj.get("has_hidden_trap_fields").and_then(|v| v.as_bool()).unwrap_or(false);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            crate::core::agentic_autofill::record_page_probe(
-                crate::core::agentic_autofill::BrowserPageProbe {
-                    page_nonce: nonce.to_string(),
-                    actual_url,
-                    actual_host,
-                    is_https,
-                    is_top_frame,
-                    has_hidden_trap_fields,
-                    captured_at_ms: now_ms,
-                },
-            );
+            let probe = crate::core::agentic_autofill::BrowserPageProbe {
+                page_nonce: nonce.to_string(),
+                actual_url,
+                actual_host,
+                is_https,
+                is_top_frame,
+                has_hidden_trap_fields,
+                captured_at_ms: now_ms(),
+            };
+            record_page_probe_binding(probe.clone());
+            crate::core::agentic_autofill::record_page_probe(probe);
             let pending_fill = if provider.is_unlocked() && provider.masking_mode() != NativeMaskingMode::Full {
                 crate::core::agentic_autofill::take_approved_fill_for_browser()
             } else {
@@ -462,6 +772,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 fill: None,
                 autofill: pending_fill,
                 req_id: None,
+                nonce: None,
                 error: None,
             }
         }
@@ -484,6 +795,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 fill: None,
                 autofill: pending_fill,
                 req_id: None,
+                nonce: None,
                 error: None,
             }
         }
@@ -525,6 +837,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     message: None,
                     autofill: None,
                     req_id: None,
+                    nonce: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("query_domain"), err),
@@ -583,6 +896,87 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                 r.req_id = req_id;
                 return r;
             };
+            let Some(origin_raw) = obj.get("origin").and_then(|v| v.as_str()) else {
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError::invalid_argument("request_fill 缺少 origin 字段"),
+                );
+                r.req_id = req_id;
+                return r;
+            };
+            let Some(origin_host) = normalize_https_origin_host(origin_raw) else {
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError::validation_failed("request_fill 的 origin 必须为 HTTPS Origin"),
+                );
+                r.req_id = req_id;
+                return r;
+            };
+            if extract_etld1(&origin_host) != extract_etld1(&domain) {
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "填充请求 Origin 与目标账号域名 eTLD+1 不一致".to_string(),
+                        detail: Some("NATIVE_BRIDGE_ORIGIN_MISMATCH".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
+            let Some(page_nonce) = obj
+                .get("page_nonce")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+            else {
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError::invalid_argument("request_fill 缺少 page_nonce"),
+                );
+                r.req_id = req_id;
+                return r;
+            };
+            let probe = match consume_fill_probe_nonce(page_nonce, &domain) {
+                Ok(probe) => probe,
+                Err(err) => {
+                    let mut r = NativeResponse::err(Some("request_fill"), err);
+                    r.req_id = req_id;
+                    return r;
+                }
+            };
+            if is_high_risk_etld1(&extract_etld1(&domain)) {
+                let mut r = match provider.request_high_risk_confirmation(entity_id, &domain, &probe) {
+                    Ok(Some(request_id)) => NativeResponse {
+                        ok: true,
+                        version: NATIVE_PROTOCOL_VERSION,
+                        op: Some("request_fill".to_string()),
+                        locked: Some(false),
+                        masking_mode: Some(provider.masking_mode()),
+                        items: None,
+                        fill: None,
+                        status: Some("confirmation_required".to_string()),
+                        message: Some(format!(
+                            "高危域名填充已请求桌面端二次确认（请求 {request_id}），确认前不会返回任何凭据"
+                        )),
+                        autofill: None,
+                        req_id: None,
+                        nonce: None,
+                        error: None,
+                    },
+                    Ok(None) => NativeResponse::err(
+                        Some("request_fill"),
+                        IpcError {
+                            code: IpcErrorCode::Forbidden,
+                            message: "高危域名填充需在桌面端完成二次确认，已拒绝直出凭据".to_string(),
+                            detail: Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED".to_string()),
+                        },
+                    ),
+                    Err(err) => NativeResponse::err(Some("request_fill"), err),
+                };
+                r.req_id = req_id;
+                return r;
+            }
             match provider.request_fill(entity_id, &domain) {
                 Ok(fill) => NativeResponse {
                     ok: true,
@@ -596,6 +990,7 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
                     message: None,
                     autofill: None,
                     req_id: None,
+                    nonce: None,
                     error: None,
                 },
                 Err(err) => NativeResponse::err(Some("request_fill"), err),
@@ -615,15 +1010,24 @@ pub fn handle_native_request_value<P: NativeMessagingVaultProvider>(
     resp
 }
 
-/// 端到端处理一条完整 `u32 LE` Native Messaging 请求帧，返回 `u32 LE` 响应帧。
+/// 端到端处理一条完整 `u32 LE` Native Messaging 请求帧，返回 `u32 LE` 响应帧（未认证会话）。
 pub fn handle_native_frame<P: NativeMessagingVaultProvider>(
     provider: &P,
     frame: &[u8],
 ) -> Vec<u8> {
+    handle_native_frame_with_session(provider, frame, &NativeBridgeSession::new())
+}
+
+/// 端到端处理一条完整 `u32 LE` Native Messaging 请求帧（使用指定连接级认证会话）。
+pub fn handle_native_frame_with_session<P: NativeMessagingVaultProvider>(
+    provider: &P,
+    frame: &[u8],
+    session: &NativeBridgeSession,
+) -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(frame);
     let response = match read_native_frame(&mut cursor) {
         Ok(value) if cursor.position() as usize == frame.len() => {
-            handle_native_request_value(provider, &value)
+            handle_native_request_value_with_session(provider, &value, session)
         }
         Ok(_) => NativeResponse::err(
             None,
@@ -637,21 +1041,12 @@ pub fn handle_native_frame<P: NativeMessagingVaultProvider>(
     })
 }
 
-/// 持续消费浏览器 Native Messaging `stdin`/`stdout` 字节流，直至对端正常 EOF 关闭。
-///
-/// * 帧边界读到 0 字节（干净 EOF）立即返回 `Ok(processed_frames)`；
-/// * 单帧格式错误或超限写回标准错误响应帧后安全退出，防止恶意字节流导致死循环或 OOM。
-pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
-    reader: &mut R,
-    writer: &mut W,
-    provider: &P,
-) -> Result<usize, IpcError> {
-    let mut processed = 0usize;
+fn read_request_frame_raw<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, IpcError> {
+    let mut first = [0u8; 1];
     loop {
-        let mut first = [0u8; 1];
         match reader.read(&mut first) {
-            Ok(0) => break,
-            Ok(_) => {}
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 return Err(IpcError::storage(format!(
@@ -659,39 +1054,58 @@ pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
                 )))
             }
         }
-        let mut header = [0u8; 4];
-        header[0] = first[0];
-        if let Err(err) = reader.read_exact(&mut header[1..]) {
-            let resp = NativeResponse::err(
-                None,
-                IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")),
-            );
-            let _ = write_native_frame(writer, &resp);
-            return Err(IpcError::invalid_argument(format!(
-                "Native Messaging 帧头截断: {err}"
-            )));
-        }
+    }
+    let mut header = [0u8; 4];
+    header[0] = first[0];
+    reader
+        .read_exact(&mut header[1..])
+        .map_err(|err| IpcError::invalid_argument(format!("Native Messaging 帧头截断: {err}")))?;
+    let declared = u32::from_le_bytes(header) as usize;
+    if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
+        return Err(IpcError::validation_failed(format!(
+            "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
+        )));
+    }
+    let mut buf = vec![0u8; 4 + declared];
+    buf[..4].copy_from_slice(&header);
+    reader
+        .read_exact(&mut buf[4..])
+        .map_err(|err| IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}")))?;
+    Ok(Some(buf))
+}
 
-        let declared = u32::from_le_bytes(header) as usize;
-        if declared == 0 || declared > MAX_NATIVE_FRAME_BYTES {
-            let err = IpcError::validation_failed(format!(
-                "Native Messaging 帧长度越界（允许 1..={MAX_NATIVE_FRAME_BYTES}，实际 {declared}）"
-            ));
-            let resp = NativeResponse::err(None, err.clone());
-            let _ = write_native_frame(writer, &resp);
-            return Err(err);
-        }
+/// 持续消费浏览器 Native Messaging `stdin`/`stdout` 字节流，直至对端正常 EOF 关闭。
+///
+/// * 帧边界读到 0 字节（干净 EOF）立即返回 `Ok(processed_frames)`；
+/// * 单帧格式错误或超限写回标准错误响应帧后安全退出，防止恶意字节流导致死循环或 OOM；
+/// * 每条 stdio 会话独立维护 `NativeBridgeSession`（默认未认证 Fail-Closed）。
+pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
+    reader: &mut R,
+    writer: &mut W,
+    provider: &P,
+) -> Result<usize, IpcError> {
+    run_stdio_host_loop_with_session(reader, writer, provider, &NativeBridgeSession::new())
+}
 
-        let mut buf = vec![0u8; 4 + declared];
-        buf[..4].copy_from_slice(&header);
-        if let Err(err) = reader.read_exact(&mut buf[4..]) {
-            let ipc_err = IpcError::invalid_argument(format!("Native Messaging 帧体截断: {err}"));
-            let resp = NativeResponse::err(None, ipc_err.clone());
-            let _ = write_native_frame(writer, &resp);
-            return Err(ipc_err);
-        }
-
-        let response_frame = handle_native_frame(provider, &buf);
+/// 与 `run_stdio_host_loop` 相同，但使用调用方提供的连接级认证会话（供集成/对抗测试注入）。
+pub fn run_stdio_host_loop_with_session<R: Read, W: Write, P: NativeMessagingVaultProvider>(
+    reader: &mut R,
+    writer: &mut W,
+    provider: &P,
+    session: &NativeBridgeSession,
+) -> Result<usize, IpcError> {
+    let mut processed = 0usize;
+    loop {
+        let buf = match read_request_frame_raw(reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(err) => {
+                let resp = NativeResponse::err(None, err.clone());
+                let _ = write_native_frame(writer, &resp);
+                return Err(err);
+            }
+        };
+        let response_frame = handle_native_frame_with_session(provider, &buf, session);
         writer
             .write_all(&response_frame)
             .map_err(|e| IpcError::storage(format!("写入 Native Messaging 帧失败: {e}")))?;
@@ -700,6 +1114,49 @@ pub fn run_stdio_host_loop<R: Read, W: Write, P: NativeMessagingVaultProvider>(
             .map_err(|e| IpcError::storage(format!("刷新 Native Messaging 输出流失败: {e}")))?;
         processed = processed.saturating_add(1);
     }
+    Ok(processed)
+}
+
+/// 本地桌面管道连接循环：同一长连接内逐帧并发处理（长轮询不阻塞快速指令），
+/// 共享连接级 `NativeBridgeSession`（配对认证态跨帧保持）。
+pub fn run_bridge_host_loop<R: Read, W: Write + Send, P: NativeMessagingVaultProvider + Sync>(
+    reader: &mut R,
+    writer: &mut W,
+    provider: &P,
+) -> Result<usize, IpcError> {
+    let session = NativeBridgeSession::new();
+    let writer_mu = Mutex::new(writer);
+    let mut processed = 0usize;
+    let scope_res: Result<(), IpcError> = std::thread::scope(|scope| -> Result<(), IpcError> {
+        loop {
+            let buf = match read_request_frame_raw(reader) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(err) => {
+                    let resp = NativeResponse::err(None, err.clone());
+                    if let Ok(mut w) = writer_mu.lock() {
+                        let _ = write_native_frame(&mut **w, &resp);
+                    }
+                    return Err(err);
+                }
+            };
+            processed = processed.saturating_add(1);
+            let session_ref = &session;
+            let writer_ref = &writer_mu;
+            scope.spawn(move || {
+                let response = handle_native_frame_with_session(provider, &buf, session_ref);
+                if let Ok(mut w) = writer_ref.lock() {
+                    let _ = w.write_all(&response);
+                    let _ = w.flush();
+                }
+            });
+        }
+        Ok(())
+    });
+    // 连接拆除时显式吊销认证态并清零待验挑战（Zeroizing 随 guard=None 立即清零）；
+    // 仅在循环退出后执行，不改变任何在途请求的逐帧判定语义。
+    session.revoke();
+    scope_res?;
     Ok(processed)
 }
 
@@ -907,6 +1364,22 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
             })
         })
     }
+
+    fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
+        crate::core::native_bridge::load_bridge_pair_secret(self.runtime)
+    }
+
+    fn request_high_risk_confirmation(
+        &self,
+        entity_id: &str,
+        domain: &str,
+        probe: &crate::core::agentic_autofill::BrowserPageProbe,
+    ) -> Result<Option<String>, IpcError> {
+        crate::core::native_bridge::prepare_bridge_high_risk_confirmation(
+            self.runtime, entity_id, domain, probe,
+        )
+        .map(|approval| approval.map(|a| a.request_id))
+    }
 }
 
 #[cfg(test)]
@@ -922,6 +1395,9 @@ mod tests {
         unlocked: AtomicBool,
         masking: NativeMaskingMode,
         fill_audits: AtomicU32,
+        high_risk_requests: AtomicU32,
+        pair_secret: Zeroizing<[u8; 32]>,
+        allow_high_risk_queue: bool,
     }
 
     impl MockNativeProvider {
@@ -930,8 +1406,70 @@ mod tests {
                 unlocked: AtomicBool::new(unlocked),
                 masking,
                 fill_audits: AtomicU32::new(0),
+                high_risk_requests: AtomicU32::new(0),
+                pair_secret: Zeroizing::new([0x11u8; 32]),
+                allow_high_risk_queue: false,
             }
         }
+    }
+
+    fn authed_session<P: NativeMessagingVaultProvider>(provider: &P) -> NativeBridgeSession {
+        let session = NativeBridgeSession::new();
+        let ch = handle_native_request_value_with_session(
+            provider,
+            &json!({ "op": "auth_challenge", "version": 1 }),
+            &session,
+        );
+        assert!(ch.ok, "challenge must succeed: {ch:?}");
+        let nonce = ch.nonce.expect("challenge nonce");
+        assert_eq!(nonce.len(), 64);
+        let secret = provider.bridge_pair_secret().expect("pair secret");
+        let proof = crate::core::crypto::hmac_sha256_hex(&secret, nonce.as_bytes());
+        let vr = handle_native_request_value_with_session(
+            provider,
+            &json!({ "op": "auth_verify", "version": 1, "proof": proof }),
+            &session,
+        );
+        assert!(vr.ok, "verify must succeed: {vr:?}");
+        assert!(session.is_authenticated());
+        session
+    }
+
+    fn mock_authed_session(provider: &MockNativeProvider) -> NativeBridgeSession {
+        authed_session(provider)
+    }
+
+    fn record_test_probe(nonce: &str, host: &str, captured_at_ms: i64) {
+        record_page_probe_binding(crate::core::agentic_autofill::BrowserPageProbe {
+            page_nonce: nonce.to_string(),
+            actual_url: format!("https://{host}/login"),
+            actual_host: host.to_string(),
+            is_https: true,
+            is_top_frame: true,
+            has_hidden_trap_fields: false,
+            captured_at_ms,
+        });
+    }
+
+    fn mock_fill_request(
+        provider: &MockNativeProvider,
+        session: &NativeBridgeSession,
+        entity_id: &str,
+        domain: &str,
+        origin: &str,
+        page_nonce: Option<&str>,
+    ) -> NativeResponse {
+        let mut req = json!({
+            "op": "request_fill",
+            "version": 1,
+            "entity_id": entity_id,
+            "domain": domain,
+            "origin": origin
+        });
+        if let Some(nonce) = page_nonce {
+            req["page_nonce"] = json!(nonce);
+        }
+        handle_native_request_value_with_session(provider, &req, session)
     }
 
     impl NativeMessagingVaultProvider for MockNativeProvider {
@@ -980,6 +1518,24 @@ mod tests {
                 totp_code: None,
             })
         }
+
+        fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
+            Some(self.pair_secret.clone())
+        }
+
+        fn request_high_risk_confirmation(
+            &self,
+            _entity_id: &str,
+            _domain: &str,
+            _probe: &crate::core::agentic_autofill::BrowserPageProbe,
+        ) -> Result<Option<String>, IpcError> {
+            self.high_risk_requests.fetch_add(1, Ordering::SeqCst);
+            if self.allow_high_risk_queue {
+                Ok(Some("af_mock_high_risk".to_string()))
+            } else {
+                Ok(None)
+            }
+        }
     }
 
     #[test]
@@ -1019,6 +1575,7 @@ mod tests {
     #[test]
     fn locked_vault_blocks_query_and_fill_but_allows_ping() {
         let provider = MockNativeProvider::new(false, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
 
         let ping_req = encode_native_frame(&json!({ "op": "ping", "version": 1 })).unwrap();
         let ping_resp: NativeResponse =
@@ -1033,22 +1590,22 @@ mod tests {
             "domain": "sub.example.com"
         }))
         .unwrap();
-        let query_resp: NativeResponse =
-            serde_json::from_value(decode_native_frame(&handle_native_frame(&provider, &query_req)).unwrap())
-                .unwrap();
+        let query_resp: NativeResponse = serde_json::from_value(
+            decode_native_frame(&handle_native_frame_with_session(&provider, &query_req, &session))
+                .unwrap(),
+        )
+        .unwrap();
         assert!(!query_resp.ok);
         assert_eq!(query_resp.error.unwrap().code, IpcErrorCode::CryptoLocked);
 
-        let fill_req = encode_native_frame(&json!({
-            "op": "request_fill",
-            "version": 1,
-            "entity_id": "ent_acct_1",
-            "domain": "login.example.com"
-        }))
-        .unwrap();
-        let fill_resp: NativeResponse =
-            serde_json::from_value(decode_native_frame(&handle_native_frame(&provider, &fill_req)).unwrap())
-                .unwrap();
+        let fill_resp = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-locked"),
+        );
         assert!(!fill_resp.ok);
         assert_eq!(fill_resp.error.unwrap().code, IpcErrorCode::CryptoLocked);
         assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
@@ -1057,19 +1614,18 @@ mod tests {
     #[test]
     fn full_masking_mode_blocks_request_fill_with_validation_failed_and_privacy_mask_blocked() {
         let provider = MockNativeProvider::new(true, NativeMaskingMode::Full);
+        let session = mock_authed_session(&provider);
 
-        let fill_req = encode_native_frame(&json!({
-            "op": "request_fill",
-            "version": 1,
-            "entity_id": "ent_acct_1",
-            "domain": "login.example.com"
-        }))
-        .unwrap();
-        let resp: NativeResponse =
-            serde_json::from_value(decode_native_frame(&handle_native_frame(&provider, &fill_req)).unwrap())
-                .unwrap();
+        let resp = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-masked"),
+        );
         assert!(!resp.ok);
-        let err = resp.error.expect("error payload");
+        let err = resp.error.as_ref().expect("error payload");
         assert_eq!(err.code, IpcErrorCode::ValidationFailed);
         assert!(
             err.detail
@@ -1085,6 +1641,7 @@ mod tests {
     #[test]
     fn unlocked_query_domain_returns_summaries_without_secrets_and_request_fill_returns_oneshot() {
         let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
 
         let query_req = encode_native_frame(&json!({
             "op": "query_domain",
@@ -1092,7 +1649,7 @@ mod tests {
             "domain": "https://user:pass@app.example.com/login?next=1"
         }))
         .unwrap();
-        let query_frame = handle_native_frame(&provider, &query_req);
+        let query_frame = handle_native_frame_with_session(&provider, &query_req, &session);
         let query_val = decode_native_frame(&query_frame).unwrap();
         let query_str = query_val.to_string();
         assert!(!query_str.contains("s3cr3t-oneshot-fill!"));
@@ -1107,17 +1664,16 @@ mod tests {
         assert_eq!(items[0].entity_id, "ent_acct_1");
         assert_eq!(items[0].username_display.as_deref(), Some("ops@example.com"));
 
-        let fill_req = encode_native_frame(&json!({
-            "op": "request_fill",
-            "version": 1,
-            "entity_id": "ent_acct_1",
-            "domain": "app.example.com"
-        }))
-        .unwrap();
-        let fill_resp: NativeResponse =
-            serde_json::from_value(decode_native_frame(&handle_native_frame(&provider, &fill_req)).unwrap())
-                .unwrap();
-        assert!(fill_resp.ok);
+        record_test_probe("nonce-ok-1", "app.example.com", now_ms());
+        let fill_resp = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "app.example.com",
+            "https://app.example.com",
+            Some("nonce-ok-1"),
+        );
+        assert!(fill_resp.ok, "fill failed: {fill_resp:?}");
         let fill = fill_resp.fill.unwrap();
         assert_eq!(fill.entity_id, "ent_acct_1");
         assert_eq!(fill.password.as_str(), "s3cr3t-oneshot-fill!");
@@ -1238,6 +1794,10 @@ mod tests {
             .unwrap();
 
         let provider = VaultRuntimeNativeProvider::new(&runtime);
+        let secret = crate::core::native_bridge::rotate_bridge_pair_secret(&runtime)
+            .unwrap()
+            .expect("pair secret rotated while unlocked");
+        assert_eq!(crate::core::crypto::hex_encode(&secret[..]).len(), 64);
         let hits = provider.query_domain("app.example.com").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entity_id, active_id);
@@ -1249,7 +1809,24 @@ mod tests {
         assert_eq!(zero, 0);
         assert!(empty_out.is_empty());
 
-        // stdio 宿主循环：解锁态多帧顺序往返（ping + query_domain）
+        // stdio 宿主循环：未认证连接对 query_domain Fail-Closed
+        let mut unauth_in = Vec::new();
+        unauth_in.extend_from_slice(
+            &encode_native_frame(&serde_json::json!({ "op": "query_domain", "domain": "app.example.com" }))
+                .unwrap(),
+        );
+        let mut unauth_cursor = std::io::Cursor::new(unauth_in);
+        let mut unauth_out = Vec::new();
+        let unauth_count =
+            run_stdio_host_loop(&mut unauth_cursor, &mut unauth_out, &provider).unwrap();
+        assert_eq!(unauth_count, 1);
+        let unauth_resp = read_native_frame(&mut std::io::Cursor::new(unauth_out)).unwrap();
+        assert_eq!(unauth_resp["ok"], false);
+        assert_eq!(unauth_resp["error"]["code"], "forbidden");
+        assert_eq!(unauth_resp["error"]["detail"], "NATIVE_BRIDGE_UNAUTHENTICATED");
+
+        // stdio 宿主循环：完成配对握手后解锁态多帧顺序往返（ping + query_domain）
+        let session = authed_session(&provider);
         let mut multi_in = Vec::new();
         multi_in.extend_from_slice(&encode_native_frame(&serde_json::json!({ "op": "ping" })).unwrap());
         multi_in.extend_from_slice(
@@ -1258,7 +1835,8 @@ mod tests {
         );
         let mut cursor_in = std::io::Cursor::new(multi_in);
         let mut out_bytes = Vec::new();
-        let count = run_stdio_host_loop(&mut cursor_in, &mut out_bytes, &provider).unwrap();
+        let count = run_stdio_host_loop_with_session(&mut cursor_in, &mut out_bytes, &provider, &session)
+            .unwrap();
         assert_eq!(count, 2);
 
         let mut resp_cursor = std::io::Cursor::new(out_bytes);
@@ -1269,8 +1847,9 @@ mod tests {
         assert_eq!(r2["ok"], true);
         assert_eq!(r2["items"].as_array().unwrap().len(), 1);
 
-        // 锁态下 stdio 宿主循环：ping 报 locked，query_domain 返回 CRYPTO_LOCKED
+        // 锁态下同一已认证会话：query_domain 返回 CRYPTO_LOCKED
         runtime.lock();
+        assert!(crate::core::native_bridge::load_bridge_pair_secret(&runtime).is_none());
         let mut locked_in = Vec::new();
         locked_in.extend_from_slice(
             &encode_native_frame(&serde_json::json!({ "op": "query_domain", "domain": "app.example.com" }))
@@ -1279,7 +1858,8 @@ mod tests {
         let mut locked_cursor = std::io::Cursor::new(locked_in);
         let mut locked_out = Vec::new();
         let locked_count =
-            run_stdio_host_loop(&mut locked_cursor, &mut locked_out, &provider).unwrap();
+            run_stdio_host_loop_with_session(&mut locked_cursor, &mut locked_out, &provider, &session)
+                .unwrap();
         assert_eq!(locked_count, 1);
         let locked_resp = read_native_frame(&mut std::io::Cursor::new(locked_out)).unwrap();
         assert_eq!(locked_resp["ok"], false);
@@ -1370,5 +1950,245 @@ mod tests {
         assert_eq!(extract_etld1("login.example.com"), "example.com");
         assert!(domains_match("login.example.com", "example.com"));
         assert!(!domains_match("example.com.evil.com", "example.com"));
+    }
+
+    #[test]
+    fn adv17_unpaired_sensitive_ops_forbidden_and_zero_secret_leak() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = NativeBridgeSession::new();
+        let ops = [
+            json!({ "op": "query_domain", "version": 1, "domain": "login.example.com" }),
+            json!({ "op": "request_fill", "version": 1, "entity_id": "ent_acct_1", "domain": "login.example.com" }),
+            json!({ "op": "poll_autofill", "version": 1, "domain": "login.example.com" }),
+            json!({ "op": "page_probe", "version": 1, "page_nonce": "probe-unauth", "actual_url": "https://login.example.com", "actual_host": "login.example.com", "is_https": true, "is_top_frame": true }),
+        ];
+        for req in ops {
+            let resp = handle_native_request_value_with_session(&provider, &req, &session);
+            assert!(!resp.ok, "op {} must be forbidden unauthenticated", req["op"]);
+            let err = resp.error.as_ref().expect("error payload");
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+            assert_eq!(err.detail.as_deref(), Some("NATIVE_BRIDGE_UNAUTHENTICATED"));
+            let dumped = serde_json::to_string(&resp).unwrap();
+            assert!(!dumped.contains("s3cr3t-oneshot-fill!"));
+            assert!(!dumped.contains("ops@example.com"));
+        }
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
+
+        // 非敏指令未认证仍放行（仅认证握手与健康探测）
+        for op in ["ping", "status_probe", "wake_desktop"] {
+            let resp = handle_native_request_value_with_session(
+                &provider,
+                &json!({ "op": op, "version": 1 }),
+                &session,
+            );
+            assert!(resp.ok, "non-sensitive op {op} must stay allowed");
+        }
+        let ch = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "auth_challenge", "version": 1 }),
+            &session,
+        );
+        assert!(ch.ok);
+        assert_eq!(ch.nonce.as_deref().map(str::len), Some(64));
+    }
+
+    #[test]
+    fn adv17_auth_hmac_valid_wrong_and_nonce_replay_rejected() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = NativeBridgeSession::new();
+        let challenge = |s: &NativeBridgeSession| {
+            let r = handle_native_request_value_with_session(
+                &provider,
+                &json!({ "op": "auth_challenge", "version": 1 }),
+                s,
+            );
+            assert!(r.ok);
+            r.nonce.expect("nonce")
+        };
+        // 错误 HMAC：必须拒绝且会话仍未认证
+        let nonce = challenge(&session);
+        let wrong = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "auth_verify", "version": 1, "proof": "0".repeat(64) }),
+            &session,
+        );
+        assert!(!wrong.ok);
+        let err = wrong.error.unwrap();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(err.detail.as_deref(), Some("NATIVE_BRIDGE_AUTH_FAILED"));
+        assert!(!session.is_authenticated());
+        // 失败后原挑战已立即销毁，即使补发正确 HMAC 也不得复用
+        let late_proof = crate::core::crypto::hmac_sha256_hex(&provider.pair_secret, nonce.as_bytes());
+        let late = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "auth_verify", "version": 1, "proof": late_proof }),
+            &session,
+        );
+        assert!(!late.ok);
+
+        // 合法挑战-响应（HMAC-SHA256）通过后可访问敏感指令
+        let nonce2 = challenge(&session);
+        let proof2 = crate::core::crypto::hmac_sha256_hex(&provider.pair_secret, nonce2.as_bytes());
+        let ok = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "auth_verify", "version": 1, "proof": proof2 }),
+            &session,
+        );
+        assert!(ok.ok);
+        assert_eq!(ok.status.as_deref(), Some("authenticated"));
+        assert!(session.is_authenticated());
+
+        // 重放同一个 auth_verify 请求必须拒绝（挑战已一次性销毁）
+        let replay = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "auth_verify", "version": 1, "proof": proof2 }),
+            &session,
+        );
+        assert!(!replay.ok);
+        assert_eq!(replay.error.unwrap().code, IpcErrorCode::Forbidden);
+
+        let query = handle_native_request_value_with_session(
+            &provider,
+            &json!({ "op": "query_domain", "version": 1, "domain": "login.example.com" }),
+            &session,
+        );
+        assert!(query.ok);
+        assert_eq!(query.items.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn adv17_request_fill_requires_fresh_origin_bound_page_nonce() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
+
+        // 缺 page_nonce 必拒
+        let missing = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            None,
+        );
+        assert!(!missing.ok);
+        assert_eq!(missing.error.unwrap().code, IpcErrorCode::InvalidArgument);
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
+
+        // origin 与目标域名 eTLD+1 不一致必拒
+        record_test_probe("nonce-origin-mismatch", "login.example.com", now_ms());
+        let mismatch = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://evil.example.net",
+            Some("nonce-origin-mismatch"),
+        );
+        assert!(!mismatch.ok);
+        assert_eq!(mismatch.error.unwrap().code, IpcErrorCode::Forbidden);
+
+        // 过期（>60s）或未登记的 page_nonce 必拒
+        record_test_probe("nonce-expired", "login.example.com", now_ms() - 61_000);
+        let expired = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-expired"),
+        );
+        assert!(!expired.ok);
+        assert_eq!(expired.error.unwrap().detail.as_deref(), Some("NATIVE_BRIDGE_PAGE_NONCE_INVALID"));
+
+        let unknown = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-never-recorded"),
+        );
+        assert!(!unknown.ok);
+        assert_eq!(unknown.error.unwrap().code, IpcErrorCode::Forbidden);
+
+        // 合法一次性 page_nonce + 匹配 Origin：放行一次
+        record_test_probe("nonce-valid-once", "login.example.com", now_ms());
+        let ok = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-valid-once"),
+        );
+        assert!(ok.ok, "valid nonce fill failed: {ok:?}");
+        assert_eq!(
+            ok.fill.as_ref().unwrap().password.as_str(),
+            "s3cr3t-oneshot-fill!"
+        );
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 1);
+
+        // 重放同一 page_nonce 必拒
+        let replay = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-valid-once"),
+        );
+        assert!(!replay.ok);
+        assert_eq!(
+            replay.error.unwrap().detail.as_deref(),
+            Some("NATIVE_BRIDGE_PAGE_NONCE_INVALID")
+        );
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn adv17_high_risk_domain_requires_desktop_confirmation_never_leaks() {
+        // 未排队桌面确认时：高危域必须拒绝直出凭据
+        let blocked = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&blocked);
+        record_test_probe("nonce-bank-1", "app.mybank.com", now_ms());
+        let r = mock_fill_request(
+            &blocked,
+            &session,
+            "ent_acct_1",
+            "app.mybank.com",
+            "https://app.mybank.com",
+            Some("nonce-bank-1"),
+        );
+        assert!(!r.ok);
+        let err = r.error.as_ref().unwrap();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED")
+        );
+        assert_eq!(blocked.fill_audits.load(Ordering::SeqCst), 0);
+        assert_eq!(blocked.high_risk_requests.load(Ordering::SeqCst), 1);
+        assert!(!serde_json::to_string(&r).unwrap().contains("s3cr3t-oneshot-fill!"));
+
+        // 已排队桌面确认：响应仅要求二次确认，绝不携带密料
+        let mut queued = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        queued.allow_high_risk_queue = true;
+        let session2 = mock_authed_session(&queued);
+        record_test_probe("nonce-bank-2", "app.mybank.com", now_ms());
+        let r2 = mock_fill_request(
+            &queued,
+            &session2,
+            "ent_acct_1",
+            "app.mybank.com",
+            "https://app.mybank.com",
+            Some("nonce-bank-2"),
+        );
+        assert!(r2.ok);
+        assert_eq!(r2.status.as_deref(), Some("confirmation_required"));
+        assert!(r2.fill.is_none());
+        assert_eq!(queued.fill_audits.load(Ordering::SeqCst), 0);
+        let dumped = serde_json::to_string(&r2).unwrap();
+        assert!(!dumped.contains("s3cr3t-oneshot-fill!"));
+        assert!(!dumped.contains("ops@example.com"));
     }
 }
