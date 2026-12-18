@@ -72,6 +72,23 @@ fn seed_account(
     with_totp: bool,
     stale_days: Option<i64>,
 ) -> String {
+    // Deterministic test entity ID: slug + short monotonic sequence. The
+    // sequence never forms a long consecutive-digit run, so the generated
+    // ID can never collide with the Airlock PAN scan (13+ digits) that
+    // flaked vault_compile_*_agents_md ~1/20 with random ent_<32hex> IDs.
+    static NEXT_SEED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_SEED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let slug: String = display_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let entity_id = format!("ent_{slug}_{seq}");
     runtime
         .with_session(|session| {
             let pwd_plain = format!("SuperSecretPwd!2026_{display_name}");
@@ -96,7 +113,7 @@ fn seed_account(
                 &session.db,
                 &session.cold,
                 &UpsertEntityRequest {
-                    id: None,
+                    id: Some(entity_id.clone()),
                     display_name: display_name.to_string(),
                     region_code: Some("US".to_string()),
                     group_ids: Vec::new(),
