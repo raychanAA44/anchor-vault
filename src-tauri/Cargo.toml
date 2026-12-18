@@ -79,9 +79,12 @@ native-tls = "0.2"
 anchor-mobile-ffi = { path = "../crates/anchor-mobile-ffi" }
 
 [target.'cfg(windows)'.dependencies]
-# v1.0 Gate · PC Windows Hello (UserConsentVerifier) + CNG/TPM KSP (NCrypt)，复用 Cargo.lock 既有 0.62.2，零 tokio。
+# Wave R5.5 · PC Windows Hello Passport KSP (KeyCredentialManager) + 旧 TPM 键清理，复用 Cargo.lock 既有 0.62.2，零 tokio/零网络。
 windows = { version = "0.62", features = [
+    "Security_Credentials",
     "Security_Credentials_UI",
+    "Security_Cryptography",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

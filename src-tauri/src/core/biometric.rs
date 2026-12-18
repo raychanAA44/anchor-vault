@@ -1,19 +1,25 @@
-//! Anchor Vault v1.0 · PC 硬件生物识别解锁与高敏二次核验（Windows Hello + CNG/TPM KSP）。
+//! Anchor Vault · PC 硬件生物识别解锁与高敏二次核验（Windows Hello Passport KSP）。
 //!
-//! 安全红线：
-//! 1. 严禁裸 DPAPI 存明文 DEK；所有硬件槽必须通过 CNG 硬件平台密钥存储提供程序
-//!    (`Microsoft Platform Crypto Provider`, TPM 2.0) 生成不可导出 RSA-2048 密钥，
-//!    使用 RSA-OAEP SHA-256 封装随机 32 字节 BioKEK，再用 XChaCha20-Poly1305 + AAD(vault_id, generation)
-//!    封装 `db_key || cold_root_key`。
-//! 2. 严禁引入 `tokio`；WinRT `UserConsentVerifier` 异步调用统一使用 `windows-future` 同步 `.join()`。
-//! 3. 任何主口令/密钥轮换推进 `generation` 后，旧生物识别槽立即失效并返回 `slot_invalidated`。
-//! 4. 状态枚举与错误码严格冻结，绝不向前端暴露原始 Win32/HRESULT 栈信息。
+//! 安全红线（v2 硬绑定）：
+//! 1. 严禁裸 DPAPI 存明文 DEK；严禁回退到无用户存在保护的旧 v1 裸 TPM RSA 静默解封。
+//! 2. v2 槽位通过 OS 内核级 `Windows.Security.Credentials.KeyCredentialManager`
+//!    （Microsoft Passport KSP）创建不可导出硬件密钥。绑定/解封均由
+//!    `RequestSignAsync(challenge)` 触发内核级 Windows Hello 用户存在校验：
+//!    `HKDF-SHA256(ikm = sig, salt = unwrap_salt, info = kdf_domain|vault_id|generation)`
+//!    派生 `UnwrapKey`，再用 XChaCha20-Poly1305（AAD 绑定 vault_id/generation/v2）
+//!    封装随机 32 字节 `BioKEK`，最后以 `BioKEK` 封装 `db_key || cold_root_key`。
+//!    Passport KSP 默认 RSA-2048 PKCS#1 v1.5 + SHA-256 为确定性签名，同 challenge
+//!    恒定产出同签名，用于 `sig_sha256_b64` 一致性门禁。
+//! 3. 严禁引入 `tokio`；WinRT 异步调用统一使用既有 `windows-future` `.join()`。
+//! 4. 主口令/密钥轮换推进 `generation` 后旧槽立即失效；旧 v1 槽位按安全策略废弃并清理旧键。
+//! 5. 状态枚举与错误码严格冻结，绝不向前端暴露原始 Win32/HRESULT 栈信息。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -23,8 +29,24 @@ use crate::core::storage::envelope::{self, VaultEnvelope};
 use crate::ipc::{BiometricStatus, BiometricStatusDto, IpcError, IpcErrorCode};
 
 pub const BIO_SLOT_FILENAME: &str = "vault.bio_slot.json";
+/// 旧 v1 裸 TPM RSA 槽位使用的 CNG 存储提供程序（仅用于 best-effort 清理遗留键）。
 pub const TPM_KSP_PROVIDER_NAME: &str = "Microsoft Platform Crypto Provider";
-const BIO_SLOT_VERSION: u32 = 1;
+/// v2 Windows Hello Passport KSP 绑定标识。
+pub const PASSPORT_KSP_PROVIDER_NAME: &str = "windows_hello_passport_ksp";
+/// v2 HKDF 域隔离前缀。
+pub const PASSPORT_KDF_DOMAIN_V2: &str = "anchor-vault:bio-passport-unwrap:v2";
+/// 非 Windows 平台诚实降级 provider 标识（Wave R6 macOS LAContext 预留扩展点）。
+pub const UNSUPPORTED_PLATFORM_PROVIDER: &str = "unsupported_platform";
+
+const BIO_SLOT_VERSION: u32 = 2;
+const LEGACY_BIO_SLOT_VERSION: u32 = 1;
+const PASSPORT_CHALLENGE_LEN: usize = 32;
+const PASSPORT_SALT_LEN: usize = 32;
+const SIG_SHA256_LEN: usize = 32;
+/// Passport KSP RSA-2048 PKCS#1 v1.5 SHA-256 确定性签名最小长度（拒绝随机化 ECDSA 短签名）。
+const MIN_HARDWARE_SIG_LEN: usize = 256;
+const MAX_HARDWARE_SIG_LEN: usize = 1024;
+const AEAD_TAG_LEN: usize = 16;
 
 /// 冻结的生物识别业务错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +97,12 @@ impl BiometricError {
     }
 }
 
-/// 磁盘持久化生物识别硬件槽（无明文密钥，绑定 vault_id + generation）。
+fn slot_invalid(message: impl Into<String>) -> BiometricError {
+    BiometricError::new(BiometricErrorCode::SlotInvalidated, message)
+}
+
+/// 磁盘持久化生物识别硬件槽 v2（无明文密钥，绑定 vault_id + generation + 硬件签名）。
+/// `Option` 字段带 serde default 以向前反序列化旧 v1 槽位并在解封时 Fail-Closed 拒绝。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BiometricSlotFile {
@@ -84,8 +111,24 @@ pub struct BiometricSlotFile {
     pub generation: u64,
     pub key_name: String,
     pub provider: String,
-    pub sealed_kek_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrap_salt_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_kek_nonce_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_kek_ct_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_sha256_b64: Option<String>,
+    /// v1 遗留字段：仅用于识别旧槽位并 Fail-Closed 拒绝，v2 永不写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_kek_b64: Option<String>,
+    #[serde(default)]
     pub nonce_b64: String,
+    #[serde(default)]
     pub wrapped_keys_b64: String,
     pub created_at_ms: i64,
 }
@@ -98,23 +141,28 @@ impl std::fmt::Debug for BiometricSlotFile {
             .field("generation", &self.generation)
             .field("key_name", &self.key_name)
             .field("provider", &self.provider)
-            .field("sealed_kek_b64", &"<redacted>")
+            .field("kdf_domain", &self.kdf_domain)
+            .field("sealed_kek_ct_b64", &"<redacted>")
             .field("wrapped_keys_b64", &"<redacted>")
             .finish()
     }
 }
 
-/// 硬件生物识别与 TPM KSP 抽象（生产接 Windows Hello + NCrypt，测试期可无硬件确定性注入）。
+/// 硬件签名驱动的生物识别硬绑定原语（Windows 走 Passport KSP，测试期可注入 Mock）。
 pub trait BiometricBackend: Send + Sync {
     fn check_hardware_ready(&self) -> Result<(), BiometricError>;
-    fn request_user_consent(&self, hwnd: Option<isize>, message: &str)
-        -> Result<(), BiometricError>;
-    fn seal_kek(&self, key_name: &str, kek: &[u8; KEY_LEN]) -> Result<Vec<u8>, BiometricError>;
-    fn unseal_kek(
+    /// 创建绑定当前 OS 用户与硬件（TPM/Passport KSP）的不可导出密钥。
+    fn create_hardware_bound_key(&self, key_name: &str) -> Result<(), BiometricError>;
+    /// 经内核级用户存在校验对 challenge 签名；用户取消/失败/静默进程均无法取得签名。
+    fn sign_with_user_presence(
         &self,
         key_name: &str,
-        sealed_kek: &[u8],
-    ) -> Result<Zeroizing<[u8; KEY_LEN]>, BiometricError>;
+        challenge: &[u8],
+        hwnd: Option<isize>,
+        reason: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, BiometricError>;
+    /// 高敏二次人类核验（OS Windows Hello 窗口绑定主窗 HWND，不返回秘密）。
+    fn verify_user_presence(&self, hwnd: Option<isize>, reason: &str) -> Result<(), BiometricError>;
     fn delete_key(&self, key_name: &str);
     fn provider_name(&self) -> &'static str;
 }
@@ -137,6 +185,8 @@ pub fn derive_slot_vault_id(envelope: &VaultEnvelope) -> String {
     crypto::hex_encode(&digest[..16])
 }
 
+/// 硬件密钥名沿用既有派生域名：v2 Passport KSP 与旧 v1 TPM 持久化键共用标识，
+/// 以便禁用/重绑时按同一 key_name 清理遗留 TPM 键。
 pub fn derive_tpm_key_name(vault_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"anchor-vault/tpm-key/v1:");
@@ -145,8 +195,12 @@ pub fn derive_tpm_key_name(vault_id: &str) -> String {
     format!("AnchorVault.BioSlot.{}", crypto::hex_encode(&digest[..8]))
 }
 
-fn slot_aad(vault_id: &str, generation: u64) -> Vec<u8> {
-    format!("anchor-vault/bio-slot/v1:{vault_id}:{generation}").into_bytes()
+fn sealed_kek_aad(vault_id: &str, generation: u64) -> Vec<u8> {
+    format!("anchor-vault:bio-passport-seal-kek:v2|{vault_id}|{generation}").into_bytes()
+}
+
+fn wrapped_keys_aad(vault_id: &str, generation: u64) -> Vec<u8> {
+    format!("anchor-vault:bio-slot-wrap-keys:v2|{vault_id}|{generation}").into_bytes()
 }
 
 pub fn load_bio_slot(data_dir: &Path) -> Option<BiometricSlotFile> {
@@ -164,7 +218,8 @@ fn save_bio_slot_atomic(data_dir: &Path, slot: &BiometricSlotFile) -> Result<(),
     let tmp = data_dir.join(format!("{BIO_SLOT_FILENAME}.tmp"));
     let json = serde_json::to_vec_pretty(slot)
         .map_err(|e| IpcError::storage(format!("序列化生物识别槽失败: {e}")))?;
-    fs::write(&tmp, &json).map_err(|e| IpcError::storage(format!("写入生物识别槽临时文件失败: {e}")))?;
+    fs::write(&tmp, &json)
+        .map_err(|e| IpcError::storage(format!("写入生物识别槽临时文件失败: {e}")))?;
     #[cfg(windows)]
     {
         if path.exists() {
@@ -176,6 +231,73 @@ fn save_bio_slot_atomic(data_dir: &Path, slot: &BiometricSlotFile) -> Result<(),
     Ok(())
 }
 
+fn slot_structurally_v2(slot: &BiometricSlotFile) -> bool {
+    slot.version == BIO_SLOT_VERSION
+        && slot.provider == PASSPORT_KSP_PROVIDER_NAME
+        && slot.kdf_domain.as_deref() == Some(PASSPORT_KDF_DOMAIN_V2)
+        && slot.challenge_b64.is_some()
+        && slot.unwrap_salt_b64.is_some()
+        && slot.sealed_kek_nonce_b64.is_some()
+        && slot.sealed_kek_ct_b64.is_some()
+        && slot.sig_sha256_b64.is_some()
+        && !slot.nonce_b64.is_empty()
+        && !slot.wrapped_keys_b64.is_empty()
+}
+
+/// 确定性签名门禁：Passport KSP 默认 RSA-2048 PKCS#1 v1.5 SHA-256 为确定性签名
+/// （同 challenge 恒定同签名），拒绝空签名、短签名（如随机化 ECDSA）与退化等值字节。
+fn validate_hardware_signature(sig: &[u8]) -> Result<(), BiometricError> {
+    if !(MIN_HARDWARE_SIG_LEN..=MAX_HARDWARE_SIG_LEN).contains(&sig.len())
+        || sig.iter().all(|b| *b == sig[0])
+    {
+        return Err(BiometricError::new(
+            BiometricErrorCode::HardwareUnavailable,
+            "Windows Hello Passport 硬件签名不满足确定性 RSA-2048 契约，已拒绝绑定/解封",
+        ));
+    }
+    Ok(())
+}
+
+fn derive_passport_unwrap_key(
+    sig: &[u8],
+    salt: &[u8; PASSPORT_SALT_LEN],
+    vault_id: &str,
+    generation: u64,
+    kdf_domain: &str,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, BiometricError> {
+    if kdf_domain != PASSPORT_KDF_DOMAIN_V2 {
+        return Err(slot_invalid("生物识别槽 KDF 域标识非法，已拒绝解封"));
+    }
+    let info = format!("{kdf_domain}|{vault_id}|{generation}");
+    let hk = Hkdf::<Sha256>::new(Some(salt), sig);
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(info.as_bytes(), out.as_mut())
+        .map_err(|_| slot_invalid("Windows Hello 硬件解封密钥派生失败"))?;
+    Ok(out)
+}
+
+fn decode_b64_field(value: Option<&str>, label: &str) -> Result<Vec<u8>, BiometricError> {
+    let text = value
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| slot_invalid(format!("生物识别槽缺少必要字段 {label}")))?;
+    envelope::base64_decode(text)
+        .map_err(|_| slot_invalid(format!("生物识别槽字段 {label} Base64 损坏")))
+}
+
+fn decode_fixed_b64(
+    value: Option<&str>,
+    expected_len: usize,
+    label: &str,
+) -> Result<Vec<u8>, BiometricError> {
+    let bytes = decode_b64_field(value, label)?;
+    if bytes.len() != expected_len {
+        return Err(slot_invalid(format!(
+            "生物识别槽字段 {label} 长度非法（期望 {expected_len} 字节）"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// 只读探测当前金库的生物识别状态（不弹窗、不运行 Argon2id、不开库）。
 pub fn probe_biometric_status(
     data_dir: &Path,
@@ -183,33 +305,29 @@ pub fn probe_biometric_status(
     backend: &dyn BiometricBackend,
 ) -> BiometricStatusDto {
     let generation = envelope.map(|e| e.generation).unwrap_or(1);
-    let hw_check = backend.check_hardware_ready();
-    if let Err(err) = hw_check {
-        let status = if cfg!(windows) {
-            BiometricStatus::HardwareUnavailable
+    if let Err(err) = backend.check_hardware_ready() {
+        let provider = backend.provider_name();
+        let detail = if provider == UNSUPPORTED_PLATFORM_PROVIDER {
+            err.message
         } else {
-            BiometricStatus::DisabledNoDpapi
+            err.code.as_str().to_string()
         };
         return BiometricStatusDto {
-            status,
+            status: BiometricStatus::HardwareUnavailable,
             enrolled: false,
             generation,
-            provider: backend.provider_name().to_string(),
-            detail: Some(err.code.as_str().to_string()),
+            provider: provider.to_string(),
+            detail: Some(detail),
         };
     }
 
     let valid_slot = envelope.and_then(|env| {
         let slot = load_bio_slot(data_dir)?;
         let expected_vid = derive_slot_vault_id(env);
-        if slot.version == BIO_SLOT_VERSION
+        (slot_structurally_v2(&slot)
             && slot.vault_id == expected_vid
-            && slot.generation == env.generation
-        {
-            Some(slot)
-        } else {
-            None
-        }
+            && slot.generation == env.generation)
+            .then_some(slot)
     });
 
     if valid_slot.is_some() {
@@ -241,47 +359,119 @@ pub fn enroll_biometric_slot_with_backend(
     backend
         .check_hardware_ready()
         .map_err(BiometricError::into_ipc_error)?;
-    backend
-        .request_user_consent(hwnd, "验证身份以启用 Anchor Vault Windows Hello 快速解锁")
-        .map_err(BiometricError::into_ipc_error)?;
-
     let vault_id = derive_slot_vault_id(envelope);
     let key_name = derive_tpm_key_name(&vault_id);
+    if let Some(existing) = load_bio_slot(data_dir) {
+        if existing.version != BIO_SLOT_VERSION {
+            // 重新绑定时清理旧 v1 槽位遗留的 TPM 持久化键。
+            backend.delete_key(&existing.key_name);
+        }
+    }
+    match enroll_v2_slot(
+        data_dir,
+        envelope,
+        master_keys,
+        hwnd,
+        backend,
+        &vault_id,
+        &key_name,
+    ) {
+        Ok(status) => Ok(status),
+        Err(err) => {
+            backend.delete_key(&key_name);
+            Err(err)
+        }
+    }
+}
+
+fn enroll_v2_slot(
+    data_dir: &Path,
+    envelope: &VaultEnvelope,
+    master_keys: &VaultMasterKeys,
+    hwnd: Option<isize>,
+    backend: &dyn BiometricBackend,
+    vault_id: &str,
+    key_name: &str,
+) -> Result<BiometricStatusDto, IpcError> {
+    backend
+        .create_hardware_bound_key(key_name)
+        .map_err(BiometricError::into_ipc_error)?;
+
+    let challenge = crypto::random_bytes::<PASSPORT_CHALLENGE_LEN>()
+        .map_err(|e| IpcError::storage(format!("生成 Windows Hello 挑战失败: {e}")))?;
+    let sig = backend
+        .sign_with_user_presence(
+            key_name,
+            &challenge,
+            hwnd,
+            "验证身份以启用 Anchor Vault Windows Hello 快速解锁",
+        )
+        .map_err(BiometricError::into_ipc_error)?;
+    validate_hardware_signature(sig.as_slice()).map_err(BiometricError::into_ipc_error)?;
+    let sig_digest = Sha256::digest(sig.as_slice());
+
+    let unwrap_salt = crypto::random_bytes::<PASSPORT_SALT_LEN>()
+        .map_err(|e| IpcError::storage(format!("生成 Windows Hello 解封盐失败: {e}")))?;
+    let unwrap_key = derive_passport_unwrap_key(
+        sig.as_slice(),
+        &unwrap_salt,
+        vault_id,
+        envelope.generation,
+        PASSPORT_KDF_DOMAIN_V2,
+    )
+    .map_err(BiometricError::into_ipc_error)?;
+
     let bio_kek = Zeroizing::new(
         crypto::random_bytes::<KEY_LEN>()
             .map_err(|e| IpcError::storage(format!("生成生物识别封装密钥失败: {e}")))?,
     );
-    let sealed_kek = backend
-        .seal_kek(&key_name, &bio_kek)
-        .map_err(BiometricError::into_ipc_error)?;
 
-    let nonce_bytes = crypto::random_bytes::<NONCE_LEN>()
+    let sealed_kek_nonce = crypto::random_bytes::<NONCE_LEN>()
+        .map_err(|e| IpcError::storage(format!("生成生物识别密封 Nonce 失败: {e}")))?;
+    let sealed_kek_aad = sealed_kek_aad(vault_id, envelope.generation);
+    let unwrap_cipher = XChaCha20Poly1305::new(unwrap_key.as_slice().into());
+    let sealed_kek_ct = unwrap_cipher
+        .encrypt(
+            XNonce::from_slice(&sealed_kek_nonce),
+            Payload {
+                msg: bio_kek.as_slice(),
+                aad: sealed_kek_aad.as_slice(),
+            },
+        )
+        .map_err(|_| IpcError::storage("Windows Hello BioKEK 密封失败"))?;
+
+    let wrapped_nonce = crypto::random_bytes::<NONCE_LEN>()
         .map_err(|e| IpcError::storage(format!("生成生物识别随机 Nonce 失败: {e}")))?;
     let mut plaintext = Zeroizing::new(Vec::with_capacity(KEY_LEN * 2));
     plaintext.extend_from_slice(master_keys.db_key.as_slice());
     plaintext.extend_from_slice(master_keys.cold_root_key.as_slice());
-
-    let aad = slot_aad(&vault_id, envelope.generation);
-    let cipher = XChaCha20Poly1305::new(bio_kek.as_slice().into());
-    let wrapped = cipher
+    let wrapped_aad = wrapped_keys_aad(vault_id, envelope.generation);
+    let bio_cipher = XChaCha20Poly1305::new(bio_kek.as_slice().into());
+    let wrapped_keys = bio_cipher
         .encrypt(
-            XNonce::from_slice(&nonce_bytes),
+            XNonce::from_slice(&wrapped_nonce),
             Payload {
                 msg: plaintext.as_slice(),
-                aad: aad.as_slice(),
+                aad: wrapped_aad.as_slice(),
             },
         )
         .map_err(|_| IpcError::storage("生物识别密钥槽 AEAD 封装失败"))?;
 
     let slot = BiometricSlotFile {
         version: BIO_SLOT_VERSION,
-        vault_id,
+        vault_id: vault_id.to_string(),
         generation: envelope.generation,
-        key_name,
-        provider: backend.provider_name().to_string(),
-        sealed_kek_b64: envelope::base64_encode(&sealed_kek),
-        nonce_b64: envelope::base64_encode(&nonce_bytes),
-        wrapped_keys_b64: envelope::base64_encode(&wrapped),
+        key_name: key_name.to_string(),
+        provider: PASSPORT_KSP_PROVIDER_NAME.to_string(),
+        kdf_domain: Some(PASSPORT_KDF_DOMAIN_V2.to_string()),
+        challenge_b64: Some(envelope::base64_encode(&challenge)),
+        unwrap_salt_b64: Some(envelope::base64_encode(&unwrap_salt)),
+        sealed_kek_nonce_b64: Some(envelope::base64_encode(&sealed_kek_nonce)),
+        sealed_kek_ct_b64: Some(envelope::base64_encode(&sealed_kek_ct)),
+        sig_sha256_b64: Some(envelope::base64_encode(sig_digest.as_slice())),
+        sealed_kek_b64: None,
+        nonce_b64: envelope::base64_encode(&wrapped_nonce),
+        wrapped_keys_b64: envelope::base64_encode(&wrapped_keys),
         created_at_ms: envelope::now_millis(),
     };
     save_bio_slot_atomic(data_dir, &slot)?;
@@ -328,93 +518,147 @@ pub fn unseal_master_keys_with_backend(
         .into_ipc_error()
     })?;
 
-    let expected_vid = derive_slot_vault_id(envelope);
-    if slot.version != BIO_SLOT_VERSION
-        || slot.vault_id != expected_vid
-        || slot.generation != envelope.generation
-    {
-        remove_bio_slot_file(data_dir);
+    if slot.version != BIO_SLOT_VERSION {
         backend.delete_key(&slot.key_name);
+        remove_bio_slot_file(data_dir);
+        let legacy_tpm = slot.version == LEGACY_BIO_SLOT_VERSION
+            || slot.provider == TPM_KSP_PROVIDER_NAME;
+        let message = if legacy_tpm {
+            "旧版生物识别槽位已按安全策略废弃，请用主口令解锁后重新绑定 Windows Hello"
+        } else {
+            "生物识别槽位版本不受支持，已自动作废，请用主口令解锁"
+        };
+        return Err(BiometricError::new(BiometricErrorCode::SlotInvalidated, message).into_ipc_error());
+    }
+
+    let expected_vid = derive_slot_vault_id(envelope);
+    if slot.vault_id != expected_vid
+        || slot.generation != envelope.generation
+        || !slot_structurally_v2(&slot)
+    {
+        backend.delete_key(&slot.key_name);
+        remove_bio_slot_file(data_dir);
         return Err(BiometricError::new(
             BiometricErrorCode::SlotInvalidated,
-            "主口令或金库代际已更新，旧生物识别槽已自动作废，请使用主口令解锁后重新绑定",
+            if slot.vault_id != expected_vid || slot.generation != envelope.generation {
+                "主口令或金库代际已更新，旧生物识别槽已自动作废，请使用主口令解锁后重新绑定"
+            } else {
+                "生物识别槽位数据契约非法，已按安全策略作废，请使用主口令解锁"
+            },
         )
         .into_ipc_error());
     }
 
-    backend
-        .request_user_consent(hwnd, "验证身份以解锁 Anchor Vault")
-        .map_err(BiometricError::into_ipc_error)?;
-
-    let sealed_kek = envelope::base64_decode(&slot.sealed_kek_b64).map_err(|_| {
-        remove_bio_slot_file(data_dir);
-        BiometricError::new(
-            BiometricErrorCode::SlotInvalidated,
-            "生物识别槽数据已损坏，已自动清除，请使用主口令解锁",
-        )
-        .into_ipc_error()
-    })?;
-    let nonce_bytes = envelope::base64_decode(&slot.nonce_b64).map_err(|_| {
-        remove_bio_slot_file(data_dir);
-        BiometricError::new(
-            BiometricErrorCode::SlotInvalidated,
-            "生物识别槽 Nonce 损坏，已自动清除，请使用主口令解锁",
-        )
-        .into_ipc_error()
-    })?;
-    let wrapped = envelope::base64_decode(&slot.wrapped_keys_b64).map_err(|_| {
-        remove_bio_slot_file(data_dir);
-        BiometricError::new(
-            BiometricErrorCode::SlotInvalidated,
-            "生物识别槽密文损坏，已自动清除，请使用主口令解锁",
-        )
-        .into_ipc_error()
-    })?;
-    if nonce_bytes.len() != NONCE_LEN {
-        remove_bio_slot_file(data_dir);
-        return Err(BiometricError::new(
-            BiometricErrorCode::SlotInvalidated,
-            "生物识别槽 Nonce 长度非法，已自动清除",
-        )
-        .into_ipc_error());
-    }
-
-    let bio_kek = backend.unseal_kek(&slot.key_name, &sealed_kek).map_err(|err| {
-        if err.code == BiometricErrorCode::SlotInvalidated {
-            remove_bio_slot_file(data_dir);
+    match unseal_v2_material(&slot, envelope, &expected_vid, hwnd, backend) {
+        Ok(keys) => Ok(keys),
+        Err(err) => {
+            if err.code == BiometricErrorCode::SlotInvalidated {
+                remove_bio_slot_file(data_dir);
+            }
+            Err(err.into_ipc_error())
         }
-        err.into_ipc_error()
-    })?;
+    }
+}
 
-    let aad = slot_aad(&expected_vid, envelope.generation);
-    let cipher = XChaCha20Poly1305::new(bio_kek.as_slice().into());
-    let plaintext = Zeroizing::new(
-        cipher
+fn unseal_v2_material(
+    slot: &BiometricSlotFile,
+    envelope: &VaultEnvelope,
+    expected_vid: &str,
+    hwnd: Option<isize>,
+    backend: &dyn BiometricBackend,
+) -> Result<VaultMasterKeys, BiometricError> {
+    let challenge = decode_fixed_b64(
+        slot.challenge_b64.as_deref(),
+        PASSPORT_CHALLENGE_LEN,
+        "challenge",
+    )?;
+    let unwrap_salt = decode_fixed_b64(
+        slot.unwrap_salt_b64.as_deref(),
+        PASSPORT_SALT_LEN,
+        "unwrap_salt",
+    )?;
+    let sealed_kek_nonce = decode_fixed_b64(
+        slot.sealed_kek_nonce_b64.as_deref(),
+        NONCE_LEN,
+        "sealed_kek_nonce",
+    )?;
+    let sealed_kek_ct = decode_b64_field(slot.sealed_kek_ct_b64.as_deref(), "sealed_kek_ct")?;
+    if sealed_kek_ct.len() != KEY_LEN + AEAD_TAG_LEN {
+        return Err(slot_invalid("生物识别槽密封密钥密文长度异常"));
+    }
+    let sig_sha256 = decode_fixed_b64(
+        slot.sig_sha256_b64.as_deref(),
+        SIG_SHA256_LEN,
+        "sig_sha256",
+    )?;
+    let wrapped_nonce = decode_fixed_b64(Some(slot.nonce_b64.as_str()), NONCE_LEN, "nonce")?;
+    let wrapped_keys = decode_b64_field(Some(slot.wrapped_keys_b64.as_str()), "wrapped_keys")?;
+    if wrapped_keys.len() != KEY_LEN * 2 + AEAD_TAG_LEN {
+        return Err(slot_invalid("生物识别槽主密钥密文长度异常"));
+    }
+
+    let sig = backend.sign_with_user_presence(
+        &slot.key_name,
+        &challenge,
+        hwnd,
+        "验证身份以解锁 Anchor Vault",
+    )?;
+    validate_hardware_signature(sig.as_slice())?;
+    let sig_digest = Sha256::digest(sig.as_slice());
+    if sig_digest.as_slice() != sig_sha256.as_slice() {
+        return Err(slot_invalid(
+            "Windows Hello 硬件签名与绑定记录不一致，生物识别槽已作废，请使用主口令解锁",
+        ));
+    }
+
+    let mut salt_arr = [0u8; PASSPORT_SALT_LEN];
+    salt_arr.copy_from_slice(&unwrap_salt);
+    let unwrap_key = derive_passport_unwrap_key(
+        sig.as_slice(),
+        &salt_arr,
+        expected_vid,
+        envelope.generation,
+        PASSPORT_KDF_DOMAIN_V2,
+    )?;
+    let mut nonce_arr = [0u8; NONCE_LEN];
+    nonce_arr.copy_from_slice(&sealed_kek_nonce);
+    let unwrap_cipher = XChaCha20Poly1305::new(unwrap_key.as_slice().into());
+    let sealed_aad = sealed_kek_aad(expected_vid, envelope.generation);
+    let bio_kek_vec = Zeroizing::new(
+        unwrap_cipher
             .decrypt(
-                XNonce::from_slice(&nonce_bytes),
+                XNonce::from_slice(&nonce_arr),
                 Payload {
-                    msg: wrapped.as_slice(),
-                    aad: aad.as_slice(),
+                    msg: sealed_kek_ct.as_slice(),
+                    aad: sealed_aad.as_slice(),
                 },
             )
-            .map_err(|_| {
-                remove_bio_slot_file(data_dir);
-                BiometricError::new(
-                    BiometricErrorCode::SlotInvalidated,
-                    "生物识别槽硬件解封校验失败，已自动作废，请使用主口令解锁",
-                )
-                .into_ipc_error()
-            })?,
+            .map_err(|_| slot_invalid("生物识别 BioKEK 解封校验失败，生物识别槽已作废"))?,
+    );
+    if bio_kek_vec.len() != KEY_LEN {
+        return Err(slot_invalid("生物识别 BioKEK 长度异常"));
+    }
+    let mut bio_kek = Zeroizing::new([0u8; KEY_LEN]);
+    bio_kek.copy_from_slice(&bio_kek_vec);
+
+    let mut wrapped_nonce_arr = [0u8; NONCE_LEN];
+    wrapped_nonce_arr.copy_from_slice(&wrapped_nonce);
+    let keys_cipher = XChaCha20Poly1305::new(bio_kek.as_slice().into());
+    let keys_aad = wrapped_keys_aad(expected_vid, envelope.generation);
+    let plaintext = Zeroizing::new(
+        keys_cipher
+            .decrypt(
+                XNonce::from_slice(&wrapped_nonce_arr),
+                Payload {
+                    msg: wrapped_keys.as_slice(),
+                    aad: keys_aad.as_slice(),
+                },
+            )
+            .map_err(|_| slot_invalid("生物识别槽主密钥解封校验失败，已自动作废"))?,
     );
     if plaintext.len() != KEY_LEN * 2 {
-        remove_bio_slot_file(data_dir);
-        return Err(BiometricError::new(
-            BiometricErrorCode::SlotInvalidated,
-            "生物识别槽主密钥长度异常，已自动清除",
-        )
-        .into_ipc_error());
+        return Err(slot_invalid("生物识别槽主密钥长度异常"));
     }
-
     let mut db_key = [0u8; KEY_LEN];
     let mut cold_root_key = [0u8; KEY_LEN];
     db_key.copy_from_slice(&plaintext[..KEY_LEN]);
@@ -438,7 +682,7 @@ pub fn verify_biometric_consent_with_backend(
         .filter(|s| !s.is_empty())
         .unwrap_or("请验证身份以继续高敏操作（Anchor Vault）");
     backend
-        .request_user_consent(hwnd, msg)
+        .verify_user_presence(hwnd, msg)
         .map_err(BiometricError::into_ipc_error)
 }
 
@@ -446,29 +690,32 @@ pub fn verify_biometric_consent_with_backend(
 mod windows_backend {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
 
-    use windows::core::{factory, HSTRING, PCWSTR};
+    use windows::core::{factory, Array, HSTRING, PCWSTR};
     use windows::Security::Credentials::UI::{
-        UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
+        UserConsentVerificationResult, UserConsentVerifier,
     };
+    use windows::Security::Credentials::{
+        KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialOperationResult,
+        KeyCredentialRetrievalResult, KeyCredentialStatus,
+    };
+    use windows::Security::Cryptography::CryptographicBuffer;
+    use windows::Storage::Streams::IBuffer;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Security::Cryptography::{
-        NCryptCreatePersistedKey, NCryptDecrypt, NCryptDeleteKey, NCryptEncrypt, NCryptFinalizeKey,
-        NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
-        BCRYPT_OAEP_PADDING_INFO, BCRYPT_SHA256_ALGORITHM, MS_PLATFORM_CRYPTO_PROVIDER,
-        NCRYPT_FLAGS, NCRYPT_KEY_HANDLE, NCRYPT_LENGTH_PROPERTY, NCRYPT_OVERWRITE_KEY_FLAG,
-        NCRYPT_PAD_OAEP_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_RSA_ALGORITHM,
+        NCryptDeleteKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider,
+        MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_FLAGS, NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use zeroize::Zeroizing;
 
-    use super::{BiometricBackend, BiometricError, BiometricErrorCode, TPM_KSP_PROVIDER_NAME};
-    use crate::core::crypto::KEY_LEN;
+    use super::{
+        BiometricBackend, BiometricError, BiometricErrorCode, PASSPORT_KSP_PROVIDER_NAME,
+    };
 
-    pub struct WindowsHelloTpmBackend;
+    pub struct WindowsHelloPassportBackend;
 
     struct ComGuard(bool);
     impl ComGuard {
@@ -494,63 +741,160 @@ mod windows_backend {
         }
     }
 
-    struct NcryptKey(NCRYPT_KEY_HANDLE);
-    impl Drop for NcryptKey {
-        fn drop(&mut self) {
-            if self.0 .0 != 0 {
-                let _ = unsafe { NCryptFreeObject(self.0.into()) };
-            }
-        }
-    }
-
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    fn open_tpm_provider() -> Result<NcryptProv, BiometricError> {
-        let mut h_prov = NCRYPT_PROV_HANDLE::default();
-        let status =
-            unsafe { NCryptOpenStorageProvider(&mut h_prov, MS_PLATFORM_CRYPTO_PROVIDER, 0) };
-        if status.is_err() || h_prov.0 == 0 {
-            return Err(BiometricError::new(
-                BiometricErrorCode::HardwareUnavailable,
-                "本机未检测到可用的硬件 TPM KSP（Microsoft Platform Crypto Provider）",
-            ));
-        }
-        Ok(NcryptProv(h_prov))
+    fn hw_unavailable(message: &str) -> BiometricError {
+        BiometricError::new(BiometricErrorCode::HardwareUnavailable, message)
     }
 
-    impl BiometricBackend for WindowsHelloTpmBackend {
+    fn map_key_status(status: KeyCredentialStatus) -> Result<(), BiometricError> {
+        match status {
+            KeyCredentialStatus::Success => Ok(()),
+            KeyCredentialStatus::UserCanceled => Err(BiometricError::new(
+                BiometricErrorCode::UserCancelled,
+                "已取消 Windows Hello 验证",
+            )),
+            KeyCredentialStatus::SecurityDeviceLocked => Err(BiometricError::new(
+                BiometricErrorCode::LockedOut,
+                "Windows Hello 验证次数超限或设备已锁定，请改用主口令",
+            )),
+            KeyCredentialStatus::NotFound => Err(BiometricError::new(
+                BiometricErrorCode::SlotInvalidated,
+                "未找到对应的 Windows Hello 硬件凭据，请用主口令解锁后重新绑定",
+            )),
+            KeyCredentialStatus::UserPrefersPassword => Err(BiometricError::new(
+                BiometricErrorCode::UserCancelled,
+                "用户选择使用密码而非 Windows Hello",
+            )),
+            _ => Err(hw_unavailable(
+                "Windows Hello 硬件认证当前不可用，请改用主口令",
+            )),
+        }
+    }
+
+    fn retrieval_credential(
+        result: KeyCredentialRetrievalResult,
+    ) -> Result<windows::Security::Credentials::KeyCredential, BiometricError> {
+        let status = result
+            .Status()
+            .map_err(|_| hw_unavailable("无法读取 Windows Hello 凭据状态"))?;
+        map_key_status(status)?;
+        result
+            .Credential()
+            .map_err(|_| hw_unavailable("无法取得 Windows Hello 硬件凭据"))
+    }
+
+    fn operation_signature(result: KeyCredentialOperationResult) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+        let status = result
+            .Status()
+            .map_err(|_| hw_unavailable("无法读取 Windows Hello 硬件签名状态"))?;
+        map_key_status(status)?;
+        let buffer: IBuffer = result
+            .Result()
+            .map_err(|_| hw_unavailable("无法读取 Windows Hello 硬件签名结果"))?;
+        let mut bytes = Array::<u8>::new();
+        CryptographicBuffer::CopyToByteArray(&buffer, &mut bytes)
+            .map_err(|_| hw_unavailable("Windows Hello 硬件签名结果不可读取"))?;
+        Ok(Zeroizing::new(bytes.as_slice().to_vec()))
+    }
+
+    /// 清理旧 v1 裸 TPM RSA 持久化键（best-effort，不携带任何解密能力）。
+    fn delete_legacy_tpm_key(key_name: &str) {
+        let mut h_prov = NCRYPT_PROV_HANDLE::default();
+        let prov_status =
+            unsafe { NCryptOpenStorageProvider(&mut h_prov, MS_PLATFORM_CRYPTO_PROVIDER, 0) };
+        if prov_status.is_err() || h_prov.0 == 0 {
+            return;
+        }
+        let prov = NcryptProv(h_prov);
+        let wide_name = to_wide(key_name);
+        let mut h_key = NCRYPT_KEY_HANDLE::default();
+        let open_status = unsafe {
+            NCryptOpenKey(
+                prov.0,
+                &mut h_key,
+                PCWSTR(wide_name.as_ptr()),
+                Default::default(),
+                NCRYPT_FLAGS(0),
+            )
+        };
+        if open_status.is_ok() && h_key.0 != 0 {
+            let del_status = unsafe { NCryptDeleteKey(h_key, 0) };
+            if del_status.is_err() {
+                let _ = unsafe { NCryptFreeObject(h_key.into()) };
+            }
+        }
+    }
+
+    impl BiometricBackend for WindowsHelloPassportBackend {
         fn check_hardware_ready(&self) -> Result<(), BiometricError> {
             let _com = ComGuard::init();
-            let _prov = open_tpm_provider()?;
-
-            let op = UserConsentVerifier::CheckAvailabilityAsync().map_err(|_| {
-                BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "无法查询 Windows Hello 可用性",
-                )
-            })?;
-            let avail = op.join().map_err(|_| {
-                BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "Windows Hello 可用性探测失败",
-                )
-            })?;
-            match avail {
-                UserConsentVerifierAvailability::Available => Ok(()),
-                UserConsentVerifierAvailability::DisabledByPolicy => Err(BiometricError::new(
-                    BiometricErrorCode::LockedOut,
-                    "Windows Hello 已被系统策略禁用",
-                )),
-                _ => Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "本机尚未配置或启用 Windows Hello（PIN / 指纹 / 面部）",
-                )),
+            let op = KeyCredentialManager::IsSupportedAsync()
+                .map_err(|_| hw_unavailable("无法查询 Windows Hello（Passport KSP）可用性"))?;
+            let supported = op
+                .join()
+                .map_err(|_| hw_unavailable("Windows Hello（Passport KSP）可用性探测失败"))?;
+            if supported {
+                Ok(())
+            } else {
+                Err(hw_unavailable(
+                    "本机未启用 Windows Hello 或 Passport KSP 硬件绑定能力",
+                ))
             }
         }
 
-        fn request_user_consent(
+        fn create_hardware_bound_key(&self, key_name: &str) -> Result<(), BiometricError> {
+            let _com = ComGuard::init();
+            // 重绑前 best-effort 清理旧 v1 TPM 持久化键，避免僵尸键。
+            delete_legacy_tpm_key(key_name);
+            let name = HSTRING::from(key_name);
+            let op = KeyCredentialManager::RequestCreateAsync(
+                &name,
+                KeyCredentialCreationOption::ReplaceExisting,
+            )
+            .map_err(|_| hw_unavailable("拉起 Windows Hello 硬件凭据创建失败"))?;
+            let result = op
+                .join()
+                .map_err(|_| hw_unavailable("等待 Windows Hello 硬件凭据创建失败"))?;
+            let _credential = retrieval_credential(result)?;
+            Ok(())
+        }
+
+        fn sign_with_user_presence(
+            &self,
+            key_name: &str,
+            challenge: &[u8],
+            _hwnd: Option<isize>,
+            _reason: &str,
+        ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+            let _com = ComGuard::init();
+            if challenge.is_empty() {
+                return Err(BiometricError::new(
+                    BiometricErrorCode::SlotInvalidated,
+                    "Windows Hello 挑战为空",
+                ));
+            }
+            let name = HSTRING::from(key_name);
+            let open_op = KeyCredentialManager::OpenAsync(&name)
+                .map_err(|_| hw_unavailable("打开 Windows Hello 硬件凭据失败"))?;
+            let open_result = open_op
+                .join()
+                .map_err(|_| hw_unavailable("等待 Windows Hello 硬件凭据打开失败"))?;
+            let credential = retrieval_credential(open_result)?;
+            let challenge_buffer = CryptographicBuffer::CreateFromByteArray(challenge)
+                .map_err(|_| hw_unavailable("构建 Windows Hello 挑战缓冲区失败"))?;
+            let sign_op = credential
+                .RequestSignAsync(&challenge_buffer)
+                .map_err(|_| hw_unavailable("无法发起 Windows Hello 硬件签名"))?;
+            let sign_result = sign_op
+                .join()
+                .map_err(|_| hw_unavailable("等待 Windows Hello 硬件签名失败"))?;
+            operation_signature(sign_result)
+        }
+
+        fn verify_user_presence(
             &self,
             hwnd: Option<isize>,
             message: &str,
@@ -566,40 +910,20 @@ mod windows_backend {
                 let interop: IUserConsentVerifierInterop =
                     factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(
                         |_| {
-                            BiometricError::new(
-                                BiometricErrorCode::HardwareUnavailable,
-                                "无法初始化 Windows Hello 窗口验证接口",
-                            )
+                            hw_unavailable("无法初始化 Windows Hello 窗口验证接口")
                         },
                     )?;
                 let op = unsafe {
                     interop.RequestVerificationForWindowAsync::<windows_future::IAsyncOperation<UserConsentVerificationResult>>(target_hwnd, &hmsg)
                 }
-                .map_err(|_| {
-                    BiometricError::new(
-                        BiometricErrorCode::HardwareUnavailable,
-                        "拉起 Windows Hello 验证窗口失败",
-                    )
-                })?;
-                op.join().map_err(|_| {
-                    BiometricError::new(
-                        BiometricErrorCode::HardwareUnavailable,
-                        "等待 Windows Hello 验证结果失败",
-                    )
-                })?
+                .map_err(|_| hw_unavailable("拉起 Windows Hello 验证窗口失败"))?;
+                op.join()
+                    .map_err(|_| hw_unavailable("等待 Windows Hello 验证结果失败"))?
             } else {
-                let op = UserConsentVerifier::RequestVerificationAsync(&hmsg).map_err(|_| {
-                    BiometricError::new(
-                        BiometricErrorCode::HardwareUnavailable,
-                        "拉起 Windows Hello 验证失败",
-                    )
-                })?;
-                op.join().map_err(|_| {
-                    BiometricError::new(
-                        BiometricErrorCode::HardwareUnavailable,
-                        "等待 Windows Hello 验证结果失败",
-                    )
-                })?
+                let op = UserConsentVerifier::RequestVerificationAsync(&hmsg)
+                    .map_err(|_| hw_unavailable("拉起 Windows Hello 验证失败"))?;
+                op.join()
+                    .map_err(|_| hw_unavailable("等待 Windows Hello 验证结果失败"))?
             };
 
             match result {
@@ -613,253 +937,84 @@ mod windows_backend {
                     BiometricErrorCode::LockedOut,
                     "Windows Hello 验证次数超限或已被策略锁定，请改用主口令",
                 )),
-                _ => Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
+                _ => Err(hw_unavailable(
                     "Windows Hello 设备当前不可用，请改用主口令",
                 )),
             }
         }
 
-        fn seal_kek(
-            &self,
-            key_name: &str,
-            kek: &[u8; KEY_LEN],
-        ) -> Result<Vec<u8>, BiometricError> {
-            let prov = open_tpm_provider()?;
-            let wide_name = to_wide(key_name);
-            let mut h_key = NCRYPT_KEY_HANDLE::default();
-            let create_status = unsafe {
-                NCryptCreatePersistedKey(
-                    prov.0,
-                    &mut h_key,
-                    NCRYPT_RSA_ALGORITHM,
-                    PCWSTR(wide_name.as_ptr()),
-                    Default::default(),
-                    NCRYPT_OVERWRITE_KEY_FLAG,
-                )
-            };
-            if create_status.is_err() || h_key.0 == 0 {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "无法在硬件 TPM 中创建不可导出 RSA 密钥",
-                ));
-            }
-            let key = NcryptKey(h_key);
-
-            let key_len: u32 = 2048;
-            let _ = unsafe {
-                NCryptSetProperty(
-                    key.0.into(),
-                    NCRYPT_LENGTH_PROPERTY,
-                    &key_len.to_le_bytes(),
-                    NCRYPT_FLAGS(0),
-                )
-            };
-
-            let finalize_status = unsafe { NCryptFinalizeKey(key.0, NCRYPT_FLAGS(0)) };
-            if finalize_status.is_err() {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "TPM 密钥固化失败",
-                ));
-            }
-
-            let padding = BCRYPT_OAEP_PADDING_INFO {
-                pszAlgId: BCRYPT_SHA256_ALGORITHM,
-                pbLabel: ptr::null_mut(),
-                cbLabel: 0,
-            };
-            let mut out_len: u32 = 0;
-            let size_status = unsafe {
-                NCryptEncrypt(
-                    key.0,
-                    Some(kek),
-                    Some(&padding as *const BCRYPT_OAEP_PADDING_INFO as *const std::ffi::c_void),
-                    None,
-                    &mut out_len,
-                    NCRYPT_PAD_OAEP_FLAG,
-                )
-            };
-            if size_status.is_err() || out_len == 0 {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "TPM RSA-OAEP 封装长度探测失败",
-                ));
-            }
-            let mut out = vec![0u8; out_len as usize];
-            let mut written: u32 = 0;
-            let enc_status = unsafe {
-                NCryptEncrypt(
-                    key.0,
-                    Some(kek),
-                    Some(&padding as *const BCRYPT_OAEP_PADDING_INFO as *const std::ffi::c_void),
-                    Some(out.as_mut_slice()),
-                    &mut written,
-                    NCRYPT_PAD_OAEP_FLAG,
-                )
-            };
-            if enc_status.is_err() || written == 0 {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "TPM RSA-OAEP 封装 BioKEK 失败",
-                ));
-            }
-            out.truncate(written as usize);
-            Ok(out)
-        }
-
-        fn unseal_kek(
-            &self,
-            key_name: &str,
-            sealed_kek: &[u8],
-        ) -> Result<Zeroizing<[u8; KEY_LEN]>, BiometricError> {
-            let prov = open_tpm_provider()?;
-            let wide_name = to_wide(key_name);
-            let mut h_key = NCRYPT_KEY_HANDLE::default();
-            let open_status = unsafe {
-                NCryptOpenKey(
-                    prov.0,
-                    &mut h_key,
-                    PCWSTR(wide_name.as_ptr()),
-                    Default::default(),
-                    NCRYPT_FLAGS(0),
-                )
-            };
-            if open_status.is_err() || h_key.0 == 0 {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::SlotInvalidated,
-                    "未找到对应的 TPM 硬件密钥（可能已重置或更换设备），请改用主口令解锁后重新绑定",
-                ));
-            }
-            let key = NcryptKey(h_key);
-
-            let padding = BCRYPT_OAEP_PADDING_INFO {
-                pszAlgId: BCRYPT_SHA256_ALGORITHM,
-                pbLabel: ptr::null_mut(),
-                cbLabel: 0,
-            };
-            let mut out_len: u32 = 0;
-            let size_status = unsafe {
-                NCryptDecrypt(
-                    key.0,
-                    Some(sealed_kek),
-                    Some(&padding as *const BCRYPT_OAEP_PADDING_INFO as *const std::ffi::c_void),
-                    None,
-                    &mut out_len,
-                    NCRYPT_PAD_OAEP_FLAG,
-                )
-            };
-            if size_status.is_err() || out_len == 0 {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::SlotInvalidated,
-                    "TPM 硬件解封长度探测失败，生物识别槽已失效",
-                ));
-            }
-            let mut buf = Zeroizing::new(vec![0u8; out_len as usize]);
-            let mut written: u32 = 0;
-            let dec_status = unsafe {
-                NCryptDecrypt(
-                    key.0,
-                    Some(sealed_kek),
-                    Some(&padding as *const BCRYPT_OAEP_PADDING_INFO as *const std::ffi::c_void),
-                    Some(buf.as_mut_slice()),
-                    &mut written,
-                    NCRYPT_PAD_OAEP_FLAG,
-                )
-            };
-            if dec_status.is_err() || (written as usize) != KEY_LEN {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::SlotInvalidated,
-                    "TPM 硬件解封失败，生物识别槽已失效，请使用主口令解锁",
-                ));
-            }
-            let mut kek = Zeroizing::new([0u8; KEY_LEN]);
-            kek.copy_from_slice(&buf[..KEY_LEN]);
-            Ok(kek)
-        }
-
         fn delete_key(&self, key_name: &str) {
-            if let Ok(prov) = open_tpm_provider() {
-                let wide_name = to_wide(key_name);
-                let mut h_key = NCRYPT_KEY_HANDLE::default();
-                let open_status = unsafe {
-                    NCryptOpenKey(
-                        prov.0,
-                        &mut h_key,
-                        PCWSTR(wide_name.as_ptr()),
-                        Default::default(),
-                        NCRYPT_FLAGS(0),
-                    )
-                };
-                if open_status.is_ok() && h_key.0 != 0 {
-                    let del = unsafe { NCryptDeleteKey(h_key, 0) };
-                    if del.is_err() {
-                        let _ = unsafe { NCryptFreeObject(h_key.into()) };
-                    }
-                }
+            let _com = ComGuard::init();
+            // 清理 Passport KSP 内核级硬件密钥（best-effort）。
+            if let Ok(action) = KeyCredentialManager::DeleteAsync(&HSTRING::from(key_name)) {
+                let _ = action.join();
             }
+            // 同时尝试清理遗留旧 v1 裸 TPM RSA 键（best-effort），不留僵尸键。
+            delete_legacy_tpm_key(key_name);
         }
 
         fn provider_name(&self) -> &'static str {
-            TPM_KSP_PROVIDER_NAME
+            PASSPORT_KSP_PROVIDER_NAME
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 mod fallback_backend {
     use zeroize::Zeroizing;
 
-    use super::{BiometricBackend, BiometricError, BiometricErrorCode};
-    use crate::core::crypto::KEY_LEN;
+    use super::{
+        BiometricBackend, BiometricError, BiometricErrorCode, UNSUPPORTED_PLATFORM_PROVIDER,
+    };
 
+    const UNSUPPORTED_MESSAGE: &str = "当前系统暂未接入硬件生物识别，请使用主口令解锁";
+
+    /// 非 Windows 诚实降级后端；Wave R6 macOS 可在此接入 LAContext 硬件绑定实现。
     pub struct UnsupportedBiometricBackend;
 
     impl BiometricBackend for UnsupportedBiometricBackend {
         fn check_hardware_ready(&self) -> Result<(), BiometricError> {
             Err(BiometricError::new(
                 BiometricErrorCode::HardwareUnavailable,
-                "当前操作系统平台尚未启用硬件生物识别",
+                UNSUPPORTED_MESSAGE,
             ))
         }
 
-        fn request_user_consent(
+        fn create_hardware_bound_key(&self, _key_name: &str) -> Result<(), BiometricError> {
+            Err(BiometricError::new(
+                BiometricErrorCode::HardwareUnavailable,
+                UNSUPPORTED_MESSAGE,
+            ))
+        }
+
+        fn sign_with_user_presence(
+            &self,
+            _key_name: &str,
+            _challenge: &[u8],
+            _hwnd: Option<isize>,
+            _reason: &str,
+        ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+            Err(BiometricError::new(
+                BiometricErrorCode::HardwareUnavailable,
+                UNSUPPORTED_MESSAGE,
+            ))
+        }
+
+        fn verify_user_presence(
             &self,
             _hwnd: Option<isize>,
-            _message: &str,
+            _reason: &str,
         ) -> Result<(), BiometricError> {
             Err(BiometricError::new(
                 BiometricErrorCode::HardwareUnavailable,
-                "当前操作系统平台尚未启用硬件生物识别",
-            ))
-        }
-
-        fn seal_kek(
-            &self,
-            _key_name: &str,
-            _kek: &[u8; KEY_LEN],
-        ) -> Result<Vec<u8>, BiometricError> {
-            Err(BiometricError::new(
-                BiometricErrorCode::HardwareUnavailable,
-                "当前操作系统平台尚未启用硬件生物识别",
-            ))
-        }
-
-        fn unseal_kek(
-            &self,
-            _key_name: &str,
-            _sealed_kek: &[u8],
-        ) -> Result<Zeroizing<[u8; KEY_LEN]>, BiometricError> {
-            Err(BiometricError::new(
-                BiometricErrorCode::HardwareUnavailable,
-                "当前操作系统平台尚未启用硬件生物识别",
+                UNSUPPORTED_MESSAGE,
             ))
         }
 
         fn delete_key(&self, _key_name: &str) {}
 
         fn provider_name(&self) -> &'static str {
-            "disabled_no_dpapi"
+            UNSUPPORTED_PLATFORM_PROVIDER
         }
     }
 }
@@ -867,8 +1022,8 @@ mod fallback_backend {
 pub fn default_biometric_backend() -> &'static dyn BiometricBackend {
     #[cfg(windows)]
     {
-        static BACKEND: windows_backend::WindowsHelloTpmBackend =
-            windows_backend::WindowsHelloTpmBackend;
+        static BACKEND: windows_backend::WindowsHelloPassportBackend =
+            windows_backend::WindowsHelloPassportBackend;
         &BACKEND
     }
     #[cfg(not(windows))]
@@ -882,23 +1037,68 @@ pub fn default_biometric_backend() -> &'static dyn BiometricBackend {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+
+    use chacha20poly1305::aead::{Aead, Payload};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::core::storage::envelope::VaultEnvelope;
 
+    static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy)]
+    enum MockSignMode {
+        Hardware,
+        Empty,
+        Short,
+        Forged,
+        Zeroed,
+        Reject(BiometricErrorCode),
+    }
+
     struct MockBiometricBackend {
         hw_ok: bool,
-        consent_result: Result<(), BiometricErrorCode>,
+        provider: &'static str,
+        sign_mode: MockSignMode,
+        presence_result: Result<(), BiometricErrorCode>,
+        seed: [u8; KEY_LEN],
         keys: Mutex<HashMap<String, [u8; KEY_LEN]>>,
+        deleted_keys: Mutex<Vec<String>>,
+    }
+
+    fn mock_hw_unavailable() -> BiometricError {
+        BiometricError::new(BiometricErrorCode::HardwareUnavailable, "mock hardware unavailable")
     }
 
     impl MockBiometricBackend {
         fn ready() -> Self {
+            Self::with_config(
+                true,
+                PASSPORT_KSP_PROVIDER_NAME,
+                MockSignMode::Hardware,
+                Ok(()),
+                [0x42; KEY_LEN],
+            )
+        }
+
+        fn with_config(
+            hw_ok: bool,
+            provider: &'static str,
+            sign_mode: MockSignMode,
+            presence_result: Result<(), BiometricErrorCode>,
+            seed: [u8; KEY_LEN],
+        ) -> Self {
             Self {
-                hw_ok: true,
-                consent_result: Ok(()),
+                hw_ok,
+                provider,
+                sign_mode,
+                presence_result,
+                seed,
                 keys: Mutex::new(HashMap::new()),
+                deleted_keys: Mutex::new(Vec::new()),
             }
         }
     }
@@ -908,71 +1108,103 @@ mod tests {
             if self.hw_ok {
                 Ok(())
             } else {
-                Err(BiometricError::new(
-                    BiometricErrorCode::HardwareUnavailable,
-                    "mock hardware unavailable",
-                ))
+                Err(mock_hw_unavailable())
             }
         }
 
-        fn request_user_consent(
+        fn create_hardware_bound_key(&self, key_name: &str) -> Result<(), BiometricError> {
+            if !self.hw_ok {
+                return Err(mock_hw_unavailable());
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(self.seed);
+            hasher.update(key_name.as_bytes());
+            let digest = hasher.finalize();
+            let mut key_seed = [0u8; KEY_LEN];
+            key_seed.copy_from_slice(&digest);
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(key_name.to_string(), key_seed);
+            Ok(())
+        }
+
+        fn sign_with_user_presence(
+            &self,
+            key_name: &str,
+            challenge: &[u8],
+            _hwnd: Option<isize>,
+            _reason: &str,
+        ) -> Result<Zeroizing<Vec<u8>>, BiometricError> {
+            if !self.hw_ok {
+                return Err(mock_hw_unavailable());
+            }
+            match self.sign_mode {
+                MockSignMode::Hardware => {
+                    if challenge.is_empty() {
+                        return Err(BiometricError::new(
+                            BiometricErrorCode::SlotInvalidated,
+                            "mock empty challenge",
+                        ));
+                    }
+                    let guard = self.keys.lock().unwrap();
+                    let seed = guard.get(key_name).ok_or_else(|| {
+                        BiometricError::new(BiometricErrorCode::SlotInvalidated, "mock key missing")
+                    })?;
+                    Ok(Zeroizing::new(mock_signature(seed, challenge)))
+                }
+                MockSignMode::Empty => Ok(Zeroizing::new(Vec::new())),
+                MockSignMode::Short => Ok(Zeroizing::new(vec![0x33u8; 64])),
+                MockSignMode::Forged => Ok(Zeroizing::new(mock_signature(&[0x5Au8; KEY_LEN], b"forged-signature-material"))),
+                MockSignMode::Zeroed => Ok(Zeroizing::new(vec![0u8; MIN_HARDWARE_SIG_LEN])),
+                MockSignMode::Reject(code) => {
+                    Err(BiometricError::new(code, format!("mock rejected: {}", code.as_str())))
+                }
+            }
+        }
+
+        fn verify_user_presence(
             &self,
             _hwnd: Option<isize>,
-            _message: &str,
+            _reason: &str,
         ) -> Result<(), BiometricError> {
-            match self.consent_result {
+            if !self.hw_ok {
+                return Err(mock_hw_unavailable());
+            }
+            match self.presence_result {
                 Ok(()) => Ok(()),
                 Err(code) => Err(BiometricError::new(code, format!("mock {}", code.as_str()))),
             }
         }
 
-        fn seal_kek(
-            &self,
-            key_name: &str,
-            kek: &[u8; KEY_LEN],
-        ) -> Result<Vec<u8>, BiometricError> {
-            let mask = [0xA5u8; KEY_LEN];
-            self.keys.lock().unwrap().insert(key_name.to_string(), mask);
-            let sealed: Vec<u8> = kek.iter().zip(mask.iter()).map(|(a, b)| a ^ b).collect();
-            Ok(sealed)
-        }
-
-        fn unseal_kek(
-            &self,
-            key_name: &str,
-            sealed_kek: &[u8],
-        ) -> Result<Zeroizing<[u8; KEY_LEN]>, BiometricError> {
-            let guard = self.keys.lock().unwrap();
-            let mask = guard.get(key_name).ok_or_else(|| {
-                BiometricError::new(BiometricErrorCode::SlotInvalidated, "mock key missing")
-            })?;
-            if sealed_kek.len() != KEY_LEN {
-                return Err(BiometricError::new(
-                    BiometricErrorCode::SlotInvalidated,
-                    "mock sealed len mismatch",
-                ));
-            }
-            let mut out = Zeroizing::new([0u8; KEY_LEN]);
-            for i in 0..KEY_LEN {
-                out[i] = sealed_kek[i] ^ mask[i];
-            }
-            Ok(out)
-        }
-
         fn delete_key(&self, key_name: &str) {
+            self.deleted_keys.lock().unwrap().push(key_name.to_string());
             self.keys.lock().unwrap().remove(key_name);
         }
 
         fn provider_name(&self) -> &'static str {
-            "Mock TPM KSP"
+            self.provider
         }
     }
 
+    fn mock_signature(seed: &[u8; KEY_LEN], challenge: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MIN_HARDWARE_SIG_LEN);
+        for i in 0..8u8 {
+            let mut hasher = Sha256::new();
+            hasher.update(seed);
+            hasher.update(challenge);
+            hasher.update([i]);
+            out.extend_from_slice(&hasher.finalize());
+        }
+        out
+    }
+
     fn temp_bio_dir(tag: &str) -> PathBuf {
+        let seq = NEXT_DIR_ID.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "anchor_bio_test_{tag}_{}_{}",
             std::process::id(),
-            envelope::now_millis()
+            seq
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1002,26 +1234,117 @@ mod tests {
         (env, keys)
     }
 
+    fn enrolled_fixture(tag: &str) -> (PathBuf, VaultEnvelope, VaultMasterKeys, MockBiometricBackend) {
+        let dir = temp_bio_dir(tag);
+        let (env, keys) = sample_envelope(1);
+        let backend = MockBiometricBackend::ready();
+        let status = enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &backend)
+            .expect("fixture enroll");
+        assert_eq!(status.status, BiometricStatus::AvailableEnrolled);
+        (dir, env, keys, backend)
+    }
+
+    fn write_legacy_v1_slot(dir: &Path, env: &VaultEnvelope, key_name: &str) {
+        let legacy = serde_json::json!({
+            "version": LEGACY_BIO_SLOT_VERSION,
+            "vault_id": derive_slot_vault_id(env),
+            "generation": env.generation,
+            "key_name": key_name,
+            "provider": TPM_KSP_PROVIDER_NAME,
+            "sealed_kek_b64": envelope::base64_encode(&[0x55u8; 256]),
+            "nonce_b64": envelope::base64_encode(&[0x01u8; NONCE_LEN]),
+            "wrapped_keys_b64": envelope::base64_encode(&[0x02u8; KEY_LEN * 2 + AEAD_TAG_LEN]),
+            "created_at_ms": envelope::now_millis(),
+        });
+        fs::write(
+            bio_slot_path(dir),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn flip_b64_field(dir: &Path, field: &str) {
+        let path = bio_slot_path(dir);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let encoded = value[field].as_str().unwrap().to_string();
+        let mut bytes = envelope::base64_decode(&encoded).unwrap();
+        bytes[0] ^= 0x01;
+        value[field] = serde_json::Value::String(envelope::base64_encode(&bytes));
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
     #[test]
-    fn biometric_enroll_unseal_and_generation_invalidation_lifecycle() {
-        let dir = temp_bio_dir("lifecycle");
+    fn biometric_adv18_v2_lifecycle_generation_and_disable() {
+        let dir = temp_bio_dir("adv18_lifecycle");
         let (env, keys) = sample_envelope(1);
         let backend = MockBiometricBackend::ready();
 
         let st0 = probe_biometric_status(&dir, Some(&env), &backend);
         assert_eq!(st0.status, BiometricStatus::AvailableNotEnrolled);
-        assert!(!st0.enrolled);
+        assert_eq!(st0.provider, PASSPORT_KSP_PROVIDER_NAME);
 
         let st1 = enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &backend)
-            .expect("enroll should succeed");
+            .expect("enroll v2");
         assert_eq!(st1.status, BiometricStatus::AvailableEnrolled);
         assert!(st1.enrolled);
-        let raw_slot = fs::read_to_string(bio_slot_path(&dir)).unwrap();
-        assert!(!raw_slot.contains(&crypto::hex_encode(keys.db_key.as_slice())));
-        assert!(!raw_slot.contains(&crypto::hex_encode(keys.cold_root_key.as_slice())));
+
+        let raw = fs::read_to_string(bio_slot_path(&dir)).unwrap();
+        let slot: BiometricSlotFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(slot.version, BIO_SLOT_VERSION);
+        assert_eq!(slot.version, 2);
+        assert_eq!(slot.provider, PASSPORT_KSP_PROVIDER_NAME);
+        assert_eq!(slot.kdf_domain.as_deref(), Some(PASSPORT_KDF_DOMAIN_V2));
+        assert_eq!(
+            envelope::base64_decode(slot.challenge_b64.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            PASSPORT_CHALLENGE_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(slot.unwrap_salt_b64.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            PASSPORT_SALT_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(slot.sealed_kek_nonce_b64.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            NONCE_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(slot.sealed_kek_ct_b64.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            KEY_LEN + AEAD_TAG_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(slot.sig_sha256_b64.as_deref().unwrap())
+                .unwrap()
+                .len(),
+            SIG_SHA256_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(&slot.nonce_b64).unwrap().len(),
+            NONCE_LEN
+        );
+        assert_eq!(
+            envelope::base64_decode(&slot.wrapped_keys_b64).unwrap().len(),
+            KEY_LEN * 2 + AEAD_TAG_LEN
+        );
+        assert!(slot.sealed_kek_b64.is_none());
+        for secret in [
+            crypto::hex_encode(keys.db_key.as_slice()),
+            crypto::hex_encode(keys.cold_root_key.as_slice()),
+            envelope::base64_encode(keys.db_key.as_slice()),
+            envelope::base64_encode(keys.cold_root_key.as_slice()),
+        ] {
+            assert!(!raw.contains(&secret), "v2 槽位不得包含主密钥明文");
+        }
 
         let unsealed = unseal_master_keys_with_backend(&dir, &env, None, &backend)
-            .expect("unseal should succeed");
+            .expect("unseal v2");
         assert_eq!(unsealed.db_key, keys.db_key);
         assert_eq!(unsealed.cold_root_key, keys.cold_root_key);
 
@@ -1032,44 +1355,385 @@ mod tests {
             .expect("rotated generation must invalidate slot");
         assert_eq!(err.detail.as_deref(), Some("slot_invalidated"));
         assert!(!bio_slot_path(&dir).exists());
+        assert!(backend.keys.lock().unwrap().is_empty());
+        assert!(backend
+            .deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == &slot.key_name));
+
+        enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &backend)
+            .expect("re-enroll before disable");
+        let disabled = disable_biometric_slot_with_backend(&dir, Some(&env), &backend);
+        assert_eq!(disabled.status, BiometricStatus::AvailableNotEnrolled);
+        assert!(!bio_slot_path(&dir).exists());
+        assert!(backend.keys.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn biometric_error_codes_frozen_for_cancelled_locked_and_unavailable() {
-        let dir = temp_bio_dir("errors");
+    fn biometric_adv18_tamper_aad_and_ciphertext_rejected() {
+        for field in ["sealed_kek_ct_b64", "wrapped_keys_b64"] {
+            let tag = format!("adv18_flip_{field}");
+            let (dir, env, _keys, backend) = enrolled_fixture(&tag);
+            flip_b64_field(&dir, field);
+            let err = unseal_master_keys_with_backend(&dir, &env, None, &backend)
+                .err()
+                .expect("tampered ciphertext must be rejected");
+            assert_eq!(err.detail.as_deref(), Some("slot_invalidated"));
+            assert!(!bio_slot_path(&dir).exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // AAD 绑定校验：同一 UnwrapKey/密文/nonce 但改用错误 AAD 重新封装，必须 AEAD 拒绝。
+        let (dir, env, _keys, backend) = enrolled_fixture("adv18_aad_tamper");
+        let slot = load_bio_slot(&dir).unwrap();
+        let challenge = envelope::base64_decode(slot.challenge_b64.as_deref().unwrap()).unwrap();
+        let sig = backend
+            .sign_with_user_presence(&slot.key_name, &challenge, None, "test")
+            .unwrap();
+        let mut salt = [0u8; PASSPORT_SALT_LEN];
+        salt.copy_from_slice(
+            &envelope::base64_decode(slot.unwrap_salt_b64.as_deref().unwrap()).unwrap(),
+        );
+        let unwrap_key = derive_passport_unwrap_key(
+            sig.as_slice(),
+            &salt,
+            &slot.vault_id,
+            slot.generation,
+            PASSPORT_KDF_DOMAIN_V2,
+        )
+        .unwrap();
+        let nonce = envelope::base64_decode(slot.sealed_kek_nonce_b64.as_deref().unwrap()).unwrap();
+        let ct = envelope::base64_decode(slot.sealed_kek_ct_b64.as_deref().unwrap()).unwrap();
+        let cipher = XChaCha20Poly1305::new(unwrap_key.as_slice().into());
+        let good_aad = sealed_kek_aad(&slot.vault_id, slot.generation);
+        let bio_kek = Zeroizing::new(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: &ct,
+                        aad: &good_aad,
+                    },
+                )
+                .unwrap(),
+        );
+        let bad_aad = sealed_kek_aad(&slot.vault_id, slot.generation + 1);
+        let ct_bad_aad = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: bio_kek.as_slice(),
+                    aad: &bad_aad,
+                },
+            )
+            .unwrap();
+        let mut tampered = slot.clone();
+        tampered.sealed_kek_ct_b64 = Some(envelope::base64_encode(&ct_bad_aad));
+        save_bio_slot_atomic(&dir, &tampered).unwrap();
+        let err = unseal_master_keys_with_backend(&dir, &env, None, &backend)
+            .err()
+            .expect("AAD tamper must be rejected");
+        assert_eq!(err.detail.as_deref(), Some("slot_invalidated"));
+        assert!(!bio_slot_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_attack_rejected(tag: &str, attack: MockBiometricBackend, expected_detail: &str) {
+        let dir = temp_bio_dir(tag);
         let (env, keys) = sample_envelope(1);
+        let legit = MockBiometricBackend::ready();
+        enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &legit).unwrap();
 
-        let ready = MockBiometricBackend::ready();
-        enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &ready).unwrap();
+        // 独立同用户进程直接读取磁盘槽位：仅见密文/挑战/盐/签名摘要，无硬件密钥与主密钥。
+        let raw = fs::read_to_string(bio_slot_path(&dir)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(raw.as_bytes()).unwrap();
+        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["provider"], PASSPORT_KSP_PROVIDER_NAME);
+        let stored_hash =
+            envelope::base64_decode(parsed["sig_sha256_b64"].as_str().unwrap()).unwrap();
+        assert!(
+            validate_hardware_signature(&stored_hash).is_err(),
+            "sig_sha256_b64 不能被当作硬件签名使用"
+        );
+        for secret in [
+            crypto::hex_encode(keys.db_key.as_slice()),
+            crypto::hex_encode(keys.cold_root_key.as_slice()),
+            envelope::base64_encode(keys.db_key.as_slice()),
+            envelope::base64_encode(keys.cold_root_key.as_slice()),
+        ] {
+            assert!(!raw.contains(&secret), "v2 槽位不得包含主密钥明文");
+        }
 
-        let cancelled = MockBiometricBackend {
-            hw_ok: true,
-            consent_result: Err(BiometricErrorCode::UserCancelled),
-            keys: Mutex::new(ready.keys.lock().unwrap().clone()),
-        };
+        let err = unseal_master_keys_with_backend(&dir, &env, None, &attack)
+            .err()
+            .expect("attack must be rejected");
+        assert_eq!(err.detail.as_deref(), Some(expected_detail));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biometric_adv18_red_team_forged_empty_and_unauthenticated_attacks() {
+        let provider = PASSPORT_KSP_PROVIDER_NAME;
+        assert_attack_rejected(
+            "adv18_empty_sig",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Empty,
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "hardware_unavailable",
+        );
+        assert_attack_rejected(
+            "adv18_short_sig",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Short,
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "hardware_unavailable",
+        );
+        assert_attack_rejected(
+            "adv18_zeroed_sig",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Zeroed,
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "hardware_unavailable",
+        );
+        assert_attack_rejected(
+            "adv18_forged_sig",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Forged,
+                Ok(()),
+                [0x99; KEY_LEN],
+            ),
+            "slot_invalidated",
+        );
+        // 无本机硬件密钥 / 未认证 KSP 回调：OpenAsync 失败或请求被拒绝。
+        assert_attack_rejected(
+            "adv18_missing_key",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Hardware,
+                Ok(()),
+                [0x99; KEY_LEN],
+            ),
+            "slot_invalidated",
+        );
+        assert_attack_rejected(
+            "adv18_rejected_locked",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Reject(BiometricErrorCode::LockedOut),
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "locked_out",
+        );
+        assert_attack_rejected(
+            "adv18_rejected_cancel",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Reject(BiometricErrorCode::UserCancelled),
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "user_cancelled",
+        );
+        assert_attack_rejected(
+            "adv18_rejected_hw",
+            MockBiometricBackend::with_config(
+                true,
+                provider,
+                MockSignMode::Reject(BiometricErrorCode::HardwareUnavailable),
+                Ok(()),
+                [0x42; KEY_LEN],
+            ),
+            "hardware_unavailable",
+        );
+    }
+
+    #[test]
+    fn biometric_adv18_forged_signature_cannot_derive_bio_kek() {
+        let (dir, env, keys, backend) = enrolled_fixture("adv18_forged_bio_kek");
+        let slot = load_bio_slot(&dir).unwrap();
+        let mut salt = [0u8; PASSPORT_SALT_LEN];
+        salt.copy_from_slice(
+            &envelope::base64_decode(slot.unwrap_salt_b64.as_deref().unwrap()).unwrap(),
+        );
+        let forged_sig = mock_signature(&[0x5Au8; KEY_LEN], b"forged-signature-material");
+        validate_hardware_signature(&forged_sig).unwrap();
+        let unwrap_key = derive_passport_unwrap_key(
+            &forged_sig,
+            &salt,
+            &slot.vault_id,
+            slot.generation,
+            PASSPORT_KDF_DOMAIN_V2,
+        )
+        .unwrap();
+        let nonce = envelope::base64_decode(slot.sealed_kek_nonce_b64.as_deref().unwrap()).unwrap();
+        let ct = envelope::base64_decode(slot.sealed_kek_ct_b64.as_deref().unwrap()).unwrap();
+        let aad = sealed_kek_aad(&slot.vault_id, slot.generation);
+        let cipher = XChaCha20Poly1305::new(unwrap_key.as_slice().into());
+        assert!(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: &ct,
+                        aad: &aad,
+                    },
+                )
+                .is_err(),
+            "伪造硬件签名不得解出 BioKEK"
+        );
+
+        let unsealed = unseal_master_keys_with_backend(&dir, &env, None, &backend).unwrap();
+        assert_eq!(unsealed.db_key, keys.db_key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biometric_adv18_legacy_v1_slot_fails_closed_and_cleanup() {
+        let dir = temp_bio_dir("adv18_legacy_v1");
+        let (env, keys) = sample_envelope(1);
+        let backend = MockBiometricBackend::ready();
+        let vid = derive_slot_vault_id(&env);
+        let legacy_key_name = derive_tpm_key_name(&vid);
+
+        backend
+            .keys
+            .lock()
+            .unwrap()
+            .insert(legacy_key_name.clone(), [0x77u8; KEY_LEN]);
+        write_legacy_v1_slot(&dir, &env, &legacy_key_name);
+
+        let st = probe_biometric_status(&dir, Some(&env), &backend);
+        assert_eq!(st.status, BiometricStatus::AvailableNotEnrolled);
+
+        let err = unseal_master_keys_with_backend(&dir, &env, None, &backend)
+            .err()
+            .expect("v1 slot must fail closed");
+        assert_eq!(err.detail.as_deref(), Some("slot_invalidated"));
+        assert!(err.message.contains("旧版生物识别槽位已按安全策略废弃"));
+        assert!(!bio_slot_path(&dir).exists());
+        assert!(backend.keys.lock().unwrap().is_empty());
+        assert!(backend
+            .deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k == &legacy_key_name));
+
+        backend
+            .keys
+            .lock()
+            .unwrap()
+            .insert(legacy_key_name.clone(), [0x77u8; KEY_LEN]);
+        write_legacy_v1_slot(&dir, &env, &legacy_key_name);
+        let disabled = disable_biometric_slot_with_backend(&dir, Some(&env), &backend);
+        assert_eq!(disabled.status, BiometricStatus::AvailableNotEnrolled);
+        assert!(!bio_slot_path(&dir).exists());
+        assert!(backend.keys.lock().unwrap().is_empty());
+
+        backend
+            .keys
+            .lock()
+            .unwrap()
+            .insert(legacy_key_name.clone(), [0x77u8; KEY_LEN]);
+        write_legacy_v1_slot(&dir, &env, &legacy_key_name);
+        let st2 = enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &backend)
+            .expect("rebind over v1 slot");
+        assert_eq!(st2.status, BiometricStatus::AvailableEnrolled);
+        let slot = load_bio_slot(&dir).unwrap();
+        assert_eq!(slot.version, BIO_SLOT_VERSION);
+        assert_eq!(slot.provider, PASSPORT_KSP_PROVIDER_NAME);
+        assert!(slot.sealed_kek_b64.is_none());
+        let unsealed = unseal_master_keys_with_backend(&dir, &env, None, &backend)
+            .expect("v2 unseal after rebind");
+        assert_eq!(unsealed.db_key, keys.db_key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biometric_adv18_non_windows_probe_reports_hardware_unavailable() {
+        let dir = temp_bio_dir("adv18_non_windows");
+        let (env, keys) = sample_envelope(1);
+        let stub = fallback_backend::UnsupportedBiometricBackend;
+        let st = probe_biometric_status(&dir, Some(&env), &stub);
+        assert_eq!(st.status, BiometricStatus::HardwareUnavailable);
+        assert_ne!(st.status, BiometricStatus::DisabledNoDpapi);
+        assert_eq!(st.provider, "unsupported_platform");
+        assert_eq!(
+            st.detail.as_deref(),
+            Some("当前系统暂未接入硬件生物识别，请使用主口令解锁")
+        );
+        assert!(!st.enrolled);
+
+        let err = verify_biometric_consent_with_backend(None, None, &stub)
+            .err()
+            .unwrap();
+        assert_eq!(err.detail.as_deref(), Some("hardware_unavailable"));
+        let enroll_err = enroll_biometric_slot_with_backend(&dir, &env, &keys, None, &stub)
+            .err()
+            .unwrap();
+        assert_eq!(enroll_err.detail.as_deref(), Some("hardware_unavailable"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biometric_error_codes_frozen_for_cancelled_locked_and_unavailable() {
+        let (dir, env, _keys, ready) = enrolled_fixture("errors_frozen");
+
+        let cancelled = MockBiometricBackend::with_config(
+            true,
+            PASSPORT_KSP_PROVIDER_NAME,
+            MockSignMode::Reject(BiometricErrorCode::UserCancelled),
+            Ok(()),
+            [0x42; KEY_LEN],
+        );
         let err_cancel = unseal_master_keys_with_backend(&dir, &env, None, &cancelled)
             .err()
             .unwrap();
         assert_eq!(err_cancel.detail.as_deref(), Some("user_cancelled"));
 
-        let locked = MockBiometricBackend {
-            hw_ok: true,
-            consent_result: Err(BiometricErrorCode::LockedOut),
-            keys: Mutex::new(ready.keys.lock().unwrap().clone()),
-        };
+        let locked = MockBiometricBackend::with_config(
+            true,
+            PASSPORT_KSP_PROVIDER_NAME,
+            MockSignMode::Reject(BiometricErrorCode::LockedOut),
+            Ok(()),
+            [0x42; KEY_LEN],
+        );
         let err_lock = unseal_master_keys_with_backend(&dir, &env, None, &locked)
             .err()
             .unwrap();
         assert_eq!(err_lock.detail.as_deref(), Some("locked_out"));
 
-        let no_hw = MockBiometricBackend {
-            hw_ok: false,
-            consent_result: Ok(()),
-            keys: Mutex::new(HashMap::new()),
-        };
+        let no_hw = MockBiometricBackend::with_config(
+            false,
+            PASSPORT_KSP_PROVIDER_NAME,
+            MockSignMode::Hardware,
+            Ok(()),
+            [0x42; KEY_LEN],
+        );
         let st_no_hw = probe_biometric_status(&dir, Some(&env), &no_hw);
+        assert_eq!(st_no_hw.status, BiometricStatus::HardwareUnavailable);
         assert_eq!(st_no_hw.detail.as_deref(), Some("hardware_unavailable"));
         let err_hw = verify_biometric_consent_with_backend(None, None, &no_hw)
             .err()
@@ -1077,5 +1741,6 @@ mod tests {
         assert_eq!(err_hw.detail.as_deref(), Some("hardware_unavailable"));
 
         let _ = fs::remove_dir_all(&dir);
+        drop(ready);
     }
 }

@@ -1660,7 +1660,7 @@ pub fn vault_clear_clipboard_now(
 }
 
 // ---------------------------------------------------------------------------
-// 25 生物解锁与高敏二次核验：PC Windows Hello + CNG/TPM KSP（零裸 DPAPI、零 tokio）。
+// 25 生物解锁与高敏二次核验：PC Windows Hello Passport KSP（零裸 DPAPI、零 tokio、零裸 TPM 静默解封）。
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
