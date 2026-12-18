@@ -42,3 +42,15 @@
 - [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 10`，`0010_r5_trust_foundation.sql`）、`M01 IPC 契约 v1.3.1`（`214` 条 `vault_*`、10 项 `IpcErrorCode`）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
 - [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 与 `ADV-01`–`ADV-20` 对应门禁通过；全新安装数据目录默认落 `LocalAppData`（向下兼容 Roaming 存量库）。
 - [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。
+
+---
+
+## 四、IDE MCP 施工约定（2026-12-18 · 两项目共用单 IDE）
+
+> 本仓（Moneymoney / `idea\moneymoney`）与 OCA 仓（`项目开发`）**同开在一个 RustRover**，共用单一 IDE MCP 端点 `http://127.0.0.1:64522/sse`。桌面端 OC 服务本仓、CLI 端服务 OCA 仓，两路并行施工。为避免串项目，硬性约定：
+
+1. **每次调用 IDE MCP 工具必带 `projectPath`**，值固定为 `D:\租界\一号大楼\idea\moneymoney`（含 `build_project` / `search_symbol` / `get_file_problems` / `rename_refactoring` 等所有带该参数的工具）。**严禁省略**——省略会让 IDE 选错项目，编错代码或查错索引。
+2. **只在本仓目录内写文件**。两路文件目录不同，文件层面不冲突；但 IDE 索引/构建队列共享，见第 3 条。
+3. **构建错峰**：触发 `build_project` / `cargo build` 前，先确认 IDE 无其他 build 在跑（另一路 OCA 可能正在构建）。不要两路同时 build——共享构建队列会排队或串结果。错开即可，无需停对方。
+4. **端口动态**：IDE MCP 端口由 RustRover 动态分配（2026-12-18 实测 64522/sse），重启可能变。若连接失败，重取端点（找 rustrover 进程 64xxx 监听端口，curl `/sse` 返回 200 且带 `event: endpoint` 者）。
+5. **IDE 必须开着**：MCP 是 IDE 进程内服务，RustRover 关闭即 `ConnectionRefused`。施工前确认 IDE 已打开本仓目录。
