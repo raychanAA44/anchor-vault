@@ -1,22 +1,30 @@
-# CLAUDE.md · 跨客户端入口
+# CLAUDE.md · 跨客户端入口（v7.0 · Schema v10 · SSOT 对齐）
 
-本工作区（`moneymoney` / Anchor Vault）的唯一工程与产品入口真源为：
-1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（含 **ADR-001 `rusqlite` `bundled-sqlcipher-vendored-openssl` 例外**、零外连、AI 零信任写入闸、v4.4 五主视图 + 底部 IDE 控制台与 Judge Gate）。
-2. [src/AGENTS.md](src/AGENTS.md) —— 前端 UX 与视觉铁律（v4.4 定高 `44/40/32/28px`、0px 抖动、0 Emoji、0 容器渐变、双主题 WCAG AA）。
-3. `D:\Obsidian\程序开发\moneymoney\00_master_outline.md` —— **v4.4 唯一权威产品/交互/系统架构规格真源（SSOT，`CH-01`–`CH-18`）**。
+本工作区（`moneymoney` / **Anchor Vault**）的唯一工程与产品入口真源为：
+1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（v7.0 / `LATEST_SCHEMA_VERSION = 10` / `214` 条 `vault_*` IPC / `11/11` `# ALLOW_V4_NET:` / 锁外网络 I/O / Fail-Closed / IDE MCP 双项目约定）。
+2. [src/AGENTS.md](src/AGENTS.md) —— 前端 UX 与视觉铁律（`SPEC v7.0` + `M00 v1.3` + `M01 v6.1`：定高 `44/40/32/28px`、0px 抖动、0 Emoji、0 `backdrop-blur`、双主题 WCAG AA、Wave R5 嵌位）。
+3. `D:\租界\一号大楼\idea\00-AnchorVault现行真源\` —— **v7.0 唯一权威产品与架构规格真源（SSOT）**，裁决顺序：`SPEC.md (v7.0)` $>$ `ARCHITECTURE.md (v2.0)` $>$ `M00 (v1.3)` / `M01 (v6.1)` / `M02 (v3.0)` / `M04 (v4.0)` / `M05 (v4.0)` / `M06 (v1.0)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.2+` / `M01 IPC v1.3.1` / `M03–M05 v1.0+`）。
+4. `D:\租界\一号大楼\AVOffice\config\COLLABORATION_RULES.md` —— 多 Agent 协作规则（V2.3）与当前运行态 `AVOffice/state/CURRENT.md`。
 
-> 原 V2.1 协作底座脚本与旧版文档已完整归档在 `archive/v2.1-collab-hub` 分支供追溯，主分支 `master` 只保留干净产品源码、Schema 契约与核心文档。
+> **绝对红线**：唯一活跃开发分支为 `feat/v6-1-fullstack-merge`；**`master @ bb76fbd` 保持冻结**，未经 `RD-R5.5-05` 干净 Win11 终验与人类老板明示签字严禁触碰。
 
-## 模型角色分工与 CLI 规范
+---
 
-- **PM 总控**：Antigravity 主会话，负责目标锚点、碰撞仲裁与阶段验收建议；不直接写业务代码。
-- **技术指挥（Commander）**：`agy` CLI · `gemini-4-hydrogen-xhigh`，负责方案碰撞、IPC/Schema 契约冻结、写域隔离拆单与合并验收。
-- **UX 指挥 / 施工**：`opencode` CLI · `oc/muse-spark-1.3-contributor#xhigh`，守护 `UX预览/` 三份骨架与双主题 WCAG AA 施工。
-- **工程 Worker**：`opencode` CLI · `oc/deepseek-v4.1-flash#max`，执行 Rust / SQLCipher / IPC / 密码学 / 单测白名单切片（Windows 下务必通过管道闭合 stdin：`Get-Content -Raw -Encoding UTF8 '<prompt>' | opencode run --standalone --auto ...`）。
-- **代码预审（Precheck）**：`opencode` CLI · `oc/beam-free#max`，合并前静态红线、反 Mock、零外连、白名单初筛（已弃用返回 400 的 `oc/hy4-flash-free`）。
-- **异构红队（Judge）**：`agy` CLI · `claude-opus-5-5-high`（`--mode plan` 只读），负责每阶段关口跨家族审查与一票否决门。
+## 模型角色分工与双 CLI 规范（对齐 `AVOffice/config/role_presets.json`）
+
+- **PM 总控**：Antigravity 主会话，负责目标锚点、分叉拍板与阶段验收；不直接写业务代码。
+- **技术指挥 (`commander`)**：主 **`agy` CLI** · `gemini-4-hydrogen-xhigh`（备 OpenCode · `oc/deepseek-v4.1-flash#max`），负责方案碰撞、契约冻结、写域隔离拆单与合并验收。
+- **UX 指挥 / 施工 (`ux-lead` / `ux-worker`)**：**`opencode` CLI** · `oc/muse-spark-1.3-contributor#xhigh`，守护 M00/M01 交互物理、四主导航与双主题 WCAG AA。
+- **工程 Worker (`dev-worker`)**：**`opencode` CLI** · `oc/deepseek-v4.1-flash#max`（限流兜底 `oc/hungerg-free#max` / `oc/beam-free#max`），承接 Rust / SQLCipher / IPC / 密码学 / 单测白名单切片。
+- **调研 / 文档 (`researcher` / `doc-worker`)**：**`opencode` CLI** · `kwsa/oc/deepseek-v4.1-flash#high`（严禁写业务源码；已全局弃用 HTTP 400 的 `oc/hy4-flash-free`）。
+- **代码预审 (`precheck` / `quick-review`)**：**`opencode` CLI** · `oc/beam-free#max`，合并前只读 Diff 预审、零外连与反造假初筛。
+- **异构红队 (`judge` / `pm-reviewer`)**：主 **`agy` CLI** Solo 只读（`gemini-4-neon-xhigh` / `gemini-4-hydrogen-xhigh`，`--mode plan`，禁子代理）；`judge` OpenCode 备选为 `youzi/gpt-6.2-sol#max`。
+
+---
 
 ## 铁律摘要
 
-- **默认零外连 + 单真源加密落盘**：主 crate `src-tauri/Cargo.toml` 禁泛用 HTTP 客户端；SQLCipher (WAL) 唯一允许 `rusqlite`（仅限 `bundled-sqlcipher-vendored-openssl`，ADR-001）+ SHA-256 加密冷块；Phase 2A 受控邮箱网络仅限独立审计 workspace crate `mail-bridge`；前端 `src/**` 永远严禁 `fetch` / `XMLHttpRequest` / `WebSocket` / 明文 `localStorage`。
-- **v4.4 五主视图 + 底部 IDE 控制台**：`总览` / `资产库` / `注册台` / `邮箱中枢` / `关联图谱` + `196px` 可拖拽 IDE 控制台；`待审变更` 为外部/自动写入唯一闸门；`0` Unicode Emoji、`0` 容器渐变、`0` 假数据冒充落盘。
+- **默认零外连 + 11/11 出网守恒 + 单真源加密落盘**：`tauri.conf.json` CSP 锁死 `default-src 'self'; connect-src 'none'`；全仓严禁引入 `reqwest` / `hyper` / `ureq` / `surf` / `tokio`；受控出网精确守恒 **`11/11` `# ALLOW_V4_NET:`**（`src-tauri/src/core/` 6 + `crates/mail-bridge/src/` 5）；唯一允许 `rusqlite (bundled-sqlcipher-vendored-openssl)`（`LATEST_SCHEMA_VERSION = 10`）+ `cold/` 加密冷块；前端 `src/**` 永远严禁 `fetch` / `XMLHttpRequest` / `WebSocket` / 明文 `localStorage`。
+- **锁外网络 I/O + 默认 Fail-Closed**：严禁在 `VaultRuntime::with_session` 持锁期间执行同步网络 I/O；本地命名管道（`anchor-vault-mcp` / `anchor-vault-native`）、`--coding-guard` Hook 与反 SSRF 默认 Fail-Closed；`--inject-env` / `exec.cli` 强制环境变量洁净室 + Windows Job Object 进程树强杀 + 4 编码反回显。
+- **v7.0 四主导航 + 全局速录 + 底部数字助手**：顶栏单档案切换 + **`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`** + **`+ 速录`** + 一键锁定 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，内含 MCP 宿主 / 联网沙盒 / AI 模型 / 平台政策 / Coding Shield 等控制面）；`待审变更` 为外部与自动写入唯一闸门；`0` Unicode Emoji、`0` `backdrop-blur`、`0` `transition: all`、`0` 假数据冒充落盘。
+- **IDE MCP 约定**：本仓与 OCA 仓共用单 RustRover 实例，调用任何 IDE MCP 工具必显式传 `projectPath = D:\租界\一号大楼\idea\moneymoney`，并与 OCA 错峰构建。
