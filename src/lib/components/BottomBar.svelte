@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.2b 底栏 28px 极简读数化
+<!-- Anchor Vault v0.8 · R5.2b 底栏 28px 极简读数化
      左：数字助手 ⌘J / 纯图标设置 / 纯图标快捷键
      右：待审 N / 绿点 ● 离线（零废话旁白）
 -->
@@ -125,12 +125,12 @@
   .f-right { display: flex; align-items: center; gap: 10px; white-space: nowrap; flex-shrink: 0; }
 
   .sep { color: var(--t-4); font-size: 0.85rem; padding: 0 2px; }
-  .f-kbd { font-size: 0.78rem; color: var(--t-3); }
+  .f-kbd { font-size: 11px; color: var(--t-3); }
   .f-btn.on .f-kbd { color: var(--gold); }
   .f-btn.icon-only { width: 24px; padding: 0; justify-content: center; }
 
   .pending-btn { color: var(--gold); font-weight: 600; gap: 4px; }
-  .repair-btn  { color: var(--err); border: 1px solid var(--err); border-radius: 2px; padding: 1px 7px; }
+  .repair-btn  { color: var(--err); border: 1px solid var(--err); border-radius: 5px; padding: 1px 7px; }
 
   .status-chip {
     display: inline-flex; align-items: center; gap: 5px;

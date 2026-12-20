@@ -12,6 +12,7 @@
     onBypassConfirmed: () => void;
     onRegeneratePassword: () => void;
     onLinkKyc?: () => void;
+    onHoldProgress?: (progress: number) => void;
   }
 
   let {
@@ -21,6 +22,7 @@
     onBypassConfirmed,
     onRegeneratePassword,
     onLinkKyc,
+    onHoldProgress,
   }: Props = $props();
 
   const zh = $derived(appState.lang === "zh");
@@ -38,6 +40,7 @@
   function cancelHold(): void {
     holding = false;
     holdProgress = 0;
+    onHoldProgress?.(0);
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -49,9 +52,11 @@
     const elapsed = now - holdStart;
     const ratio = Math.min(1, elapsed / HOLD_MS);
     holdProgress = ratio;
+    onHoldProgress?.(ratio);
     if (ratio >= 1) {
       holding = false;
       rafId = null;
+      onHoldProgress?.(0);
       onBypassConfirmed();
       return;
     }
@@ -66,6 +71,20 @@
     holdProgress = 0;
     rafId = requestAnimationFrame(stepHold);
   }
+
+  $effect(() => {
+    if (!holding) return;
+    const onHoldBlur = () => cancelHold();
+    const onHoldKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") cancelHold();
+    };
+    window.addEventListener("blur", onHoldBlur);
+    window.addEventListener("keydown", onHoldKey, true);
+    return () => {
+      window.removeEventListener("blur", onHoldBlur);
+      window.removeEventListener("keydown", onHoldKey, true);
+    };
+  });
 
   onDestroy(() => {
     cancelHold();
@@ -170,29 +189,26 @@
   .cgate-stack {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
   .cgate-bar {
-    border-radius: 7px;
-    padding: 8px 11px;
-    border: 1px solid var(--l-1);
+    border-radius: 10px;
+    padding: 10px 13px;
+    border: none;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
   .cgate-bar.warn {
     background: color-mix(in srgb, var(--warn) 10%, var(--bg-1));
-    border-color: color-mix(in srgb, var(--warn) 42%, var(--l-1));
     color: var(--t-1);
   }
   .cgate-bar.block {
     background: color-mix(in srgb, var(--err) 11%, var(--bg-1));
-    border-color: color-mix(in srgb, var(--err) 52%, var(--l-1));
     color: var(--t-1);
   }
   .cgate-bar.block.is-bypassed {
-    background: color-mix(in srgb, var(--ok) 9%, var(--bg-1));
-    border-color: color-mix(in srgb, var(--ok) 40%, var(--l-1));
+    background: color-mix(in srgb, var(--ok) 10%, var(--bg-1));
   }
   .cgate-head {
     display: flex;
@@ -221,10 +237,10 @@
     flex-shrink: 0;
   }
   .cgate-btn {
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 5px;
-    border: 1px solid var(--warn);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: none;
     background: color-mix(in srgb, var(--warn) 16%, var(--bg-0));
     color: var(--t-1);
     font-size: 11px;
@@ -235,14 +251,17 @@
   .cgate-hold-btn {
     position: relative;
     overflow: hidden;
-    height: 26px;
-    padding: 0 11px;
-    border-radius: 5px;
-    border: 1px solid var(--err);
+    height: 28px;
+    min-width: 142px;
+    padding: 0 12px;
+    border-radius: 7px;
+    border: 1px solid color-mix(in srgb, var(--err) 42%, transparent);
     background: var(--bg-0);
     color: var(--err);
     font-size: 11px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
     cursor: pointer;
     white-space: nowrap;
     user-select: none;
@@ -252,29 +271,31 @@
   .hold-fill {
     position: absolute;
     inset: 0;
-    background: color-mix(in srgb, var(--err) 26%, transparent);
+    background: color-mix(in srgb, var(--err) 22%, transparent);
     transform-origin: left center;
     pointer-events: none;
   }
   .hold-label {
     position: relative;
     z-index: 1;
+    font-variant-numeric: tabular-nums;
   }
   .cgate-bypassed-pill {
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--ok);
-    padding: 2px 9px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent);
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: none;
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
     white-space: nowrap;
     flex-shrink: 0;
   }
   .cgate-redline {
     font-size: 11px;
     color: var(--t-2);
-    padding-top: 4px;
-    border-top: 1px solid color-mix(in srgb, var(--err) 22%, transparent);
+    padding-top: 5px;
+    border-top: 1px solid color-mix(in srgb, var(--err) 18%, transparent);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

@@ -75,10 +75,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "anchor-vault"
+name = "anchor-mobile-ffi"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
+name = "anchor-vault"
+version = "1.5.1"
+dependencies = [
  "ammonia",
+ "anchor-mobile-ffi",
  "argon2",
  "calamine",
  "chacha20poly1305",
@@ -90,6 +106,7 @@ dependencies = [
  "html5ever 0.40.1",
  "jsonschema",
  "mail-parser",
+ "native-tls",
  "rsa",
  "rusqlite",
  "scrypt",
@@ -100,6 +117,8 @@ dependencies = [
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
+ "windows",
+ "windows-future",
  "zeroize",
  "zip",
  "zstd",

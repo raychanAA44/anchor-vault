@@ -4,7 +4,7 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, showPrivacyMaskBlockedToast, showToast } from "../stores/appState.svelte";
   import {
     vaultStore,
     hasTauriRuntime,
@@ -15,6 +15,9 @@
     commitQuickRegistration,
     getActiveMailOtp,
     setActiveMailOtp,
+    importEml,
+    upsertEntity,
+    setVaultSubView,
     privateCopy,
     type RegistrationDraftInput,
   } from "../stores/vaultStore.svelte";
@@ -37,6 +40,8 @@
   } from "../types";
   import PlatformLaunchpad from "./register/PlatformLaunchpad.svelte";
   import ProgressiveAssemblyForm from "./register/ProgressiveAssemblyForm.svelte";
+  import RegisterCartridgePreview from "./register/RegisterCartridgePreview.svelte";
+  import { dispatchBehavior } from "../shared-ux/shared-ui";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VaultIcon from "./VaultIcon.svelte";
 
@@ -96,7 +101,9 @@
   let lastHandledPulseSeq = $state(0);
   let unlistenOtp: UnlistenFn | null = null;
   let nowMs = $state(Date.now());
-  let recentCreated = $state<{ id: string; name: string; domain: string; login: string }[]>([]);
+  let recentCreated = $state<{ id: string; name: string; domain: string; login: string; isPaid?: boolean }[]>([]);
+  let holdProgress = $state(0);
+  let commitPulseSeq = $state(0);
 
   const collisions = $derived(checkRegistrationCollisions(draft));
   const collisionSig = $derived(collisions.map((c) => c.id).join("|"));
@@ -221,10 +228,75 @@
     }
   }
 
+  const PAID_SUBCATEGORIES = new Set([
+    "ai",
+    "productivity",
+    "video",
+    "music",
+    "cloud_host",
+    "network_domain",
+    "tools",
+    "code",
+  ]);
+  let noMailTipDismissed = $state(false);
+  let emlImporting = $state(false);
+  let emlInputEl = $state<HTMLInputElement | null>(null);
+
+  async function handleLoadLocalEml(ev: Event): Promise<void> {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    emlImporting = true;
+    try {
+      const rawText = await file.text();
+      if (!rawText.trim()) {
+        showToast(zh ? "所选邮件文件为空" : "Selected email file is empty");
+        return;
+      }
+      if (!hasTauriRuntime()) {
+        showToast(
+          zh
+            ? "预览态已读取本地邮件，连接桌面端即可自动提取验证码"
+            : "Local mail loaded; connect desktop to extract code",
+        );
+        return;
+      }
+      let mailboxId = vaultStore.entities.find((e) => e.entity_type === "email")?.id ?? "";
+      if (!mailboxId) {
+        const candidate = draft.loginIdentifier.trim();
+        const addr = candidate.includes("@") ? candidate : "local-inbox@offline.local";
+        const created = await upsertEntity({
+          display_name: addr,
+          attributes: { kind: "email", address: addr, provider: "local_offline" },
+        });
+        mailboxId = created.id;
+      }
+      const res = await importEml({
+        mailbox_entity_id: mailboxId,
+        filename: file.name,
+        raw_eml_text: rawText,
+      });
+      if (!res) {
+        showToast(zh ? "本地邮件导入失败，请确认文件格式" : "Failed to import local email");
+        return;
+      }
+      await getActiveMailOtp().catch(() => {});
+      showToast(zh ? "已解析本地验证邮件，可在底沿一键复制验证码" : "Verification email parsed");
+    } catch {
+      showToast(zh ? "本地邮件解析失败" : "Failed to parse local email");
+    } finally {
+      emlImporting = false;
+    }
+  }
+
   function handleCommit(): void {
     const record = commitQuickRegistration(draft);
+    commitPulseSeq += 1;
+    dispatchBehavior("settle", { gestureId: `register:commit:${commitPulseSeq}`, target: record.id });
+    const isPaid = PAID_SUBCATEGORIES.has(selectedSpec.subcategory);
     recentCreated = [
-      { id: record.id, name: record.display_name, domain: record.domain ?? "", login: record.login_identifier ?? "" },
+      { id: record.id, name: record.display_name, domain: record.domain ?? "", login: record.login_identifier ?? "", isPaid },
       ...recentCreated.slice(0, 4),
     ];
     showToast(zh ? `已入库：${record.display_name}` : `Committed: ${record.display_name}`);
@@ -260,6 +332,7 @@
     return null;
   });
 
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   const otpLeaseId = $derived(passiveOtp ? `reg:otp:${passiveOtp.id}` : "");
   const otpCopied = $derived(
     Boolean(otpLeaseId) && clipboardLease.activeId === otpLeaseId && clipboardLease.remainingSec > 0,
@@ -267,23 +340,46 @@
 
   async function copyPassiveOtp(): Promise<void> {
     if (!passiveOtp) return;
-    if (appState.mask) {
-      showToast(zh ? "公共防窥态已拦截明文复制" : "Blocked in privacy mask mode");
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("复制验证码", "copying verification code");
       return;
     }
     try {
-      if (hasTauriRuntime() && passiveOtp.blobId) {
-        await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
-      } else if (passiveOtp.previewCode && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(passiveOtp.previewCode).catch(() => {});
+      let copied = false;
+      if (hasTauriRuntime()) {
+        if (passiveOtp.blobId) {
+          const res = await privateCopy({ cold_blob_id: passiveOtp.blobId, ttl_secs: 30 });
+          copied = Boolean(res);
+        } else if (passiveOtp.previewCode) {
+          const res = await privateCopy({
+            text: passiveOtp.previewCode,
+            target_field: "mail_otp",
+            action: "private_copy",
+            context: "registration",
+            ttl_secs: 30,
+          });
+          copied = Boolean(res);
+        }
+      } else if (passiveOtp.previewCode) {
+        const res = await privateCopy({
+          text: passiveOtp.previewCode,
+          target_field: "mail_otp",
+          action: "private_copy",
+          context: "registration",
+          ttl_secs: 30,
+        });
+        copied = Boolean(res);
+      }
+      if (!copied) {
+        showToast(zh ? "验证码复制失败" : "Failed to copy OTP");
+        return;
       }
       claimClipboardLease(otpLeaseId, 30_000);
       appState.copyPulseSeq += 1;
       appState.copyPulseTtlSecs = 30;
       showToast(zh ? "验证码已隐私复制（30s 自动清空）" : "OTP copied (30s lease)");
     } catch {
-      claimClipboardLease(otpLeaseId, 30_000);
-      showToast(zh ? "验证码已进入 30s 隐私租约" : "OTP lease active (30s)");
+      showToast(zh ? "验证码复制失败" : "Failed to copy OTP");
     }
   }
 
@@ -327,20 +423,67 @@
     onManualCustom={handleManualCustom}
   />
 
+  {#if vaultStore.mailChannels.length === 0 && !noMailTipDismissed && !passiveOtp}
+    <div class="reg-nomail-lane" data-reg-no-mail-lane="true" role="status">
+      <span class="reg-nomail-text">
+        {zh
+          ? "未配置邮箱也能直接排雷建档；收码时可随时拖入本地验证邮件"
+          : "Pre-check & save works without email; drop a local verification email anytime"}
+      </span>
+      <input
+        bind:this={emlInputEl}
+        type="file"
+        accept=".eml,message/rfc822"
+        class="reg-nomail-file"
+        onchange={(ev) => void handleLoadLocalEml(ev)}
+      />
+      <div class="reg-nomail-acts">
+        <button
+          type="button"
+          class="btn btn-xs btn-gold"
+          disabled={emlImporting}
+          onclick={() => emlInputEl?.click()}
+        >
+          {emlImporting ? (zh ? "解析中" : "Loading") : (zh ? "导入邮件" : "Load Mail")}
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs"
+          onclick={() => { noMailTipDismissed = true; }}
+        >
+          {zh ? "稍后绑定" : "Later"}
+        </button>
+      </div>
+    </div>
+  {/if}
+
   <div class="reg-scroll">
     <div class="reg-body">
-      <div class="reg-main-col">
-        <ProgressiveAssemblyForm
-          platform={selectedSpec}
-          {draft}
-          {collisions}
-          {collisionBypassed}
-          {focusPulse}
-          onUpdateDraft={handleUpdateDraft}
-          onBypassConfirmed={() => { collisionBypassed = true; }}
-          onSaveTemplate={handleSaveTemplate}
-          onCommit={handleCommit}
-        />
+      <div class="reg-l2-split">
+        <div class="reg-main-col">
+          <ProgressiveAssemblyForm
+            platform={selectedSpec}
+            {draft}
+            {collisions}
+            {collisionBypassed}
+            {focusPulse}
+            onUpdateDraft={handleUpdateDraft}
+            onBypassConfirmed={() => { collisionBypassed = true; holdProgress = 0; }}
+            onHoldProgress={(p) => { holdProgress = p; }}
+            onSaveTemplate={handleSaveTemplate}
+            onCommit={handleCommit}
+          />
+        </div>
+        <div class="reg-preview-col">
+          <RegisterCartridgePreview
+            platform={selectedSpec}
+            {draft}
+            {collisions}
+            {collisionBypassed}
+            {holdProgress}
+            {commitPulseSeq}
+          />
+        </div>
       </div>
 
       {#if recentCreated.length > 0}
@@ -348,18 +491,34 @@
           <div class="rr-head">{zh ? "本会话新入库" : "Just Committed"}</div>
           <div class="rr-list">
             {#each recentCreated as item (item.id)}
-              <button
-                type="button"
-                class="rr-row"
-                onclick={() => {
-                  appState.focusVaultId = item.id;
-                  appState.page = "vault";
-                }}
-              >
-                <BrandLogo domain={item.domain} name={item.name} size="xs" />
-                <span class="rr-name">{item.name}</span>
-                <span class="rr-login f-mono">{item.login}</span>
-              </button>
+              <div class="rr-item-wrap">
+                <button
+                  type="button"
+                  class="rr-row"
+                  onclick={() => {
+                    appState.focusVaultId = item.id;
+                    appState.page = "vault";
+                  }}
+                >
+                  <BrandLogo domain={item.domain} name={item.name} size="xs" />
+                  <span class="rr-name">{item.name}</span>
+                  <span class="rr-login f-mono">{item.login}</span>
+                </button>
+                {#if item.isPaid}
+                  <button
+                    type="button"
+                    class="btn btn-xs rr-bill-btn"
+                    title={zh ? "前往订阅账本记录费用" : "Record billing in ledger"}
+                    onclick={() => {
+                      appState.focusVaultId = item.id;
+                      setVaultSubView("ledger");
+                      appState.page = "vault";
+                    }}
+                  >
+                    {zh ? "记账" : "Billing"}
+                  </button>
+                {/if}
+              </div>
             {/each}
           </div>
         </aside>
@@ -412,51 +571,70 @@
     flex-direction: column;
   }
   .reg-body {
-    padding: 16px 18px 20px;
+    padding: 16px 20px 22px;
     display: flex;
     flex-direction: column;
     gap: 14px;
-    max-width: 980px;
+    max-width: 1120px;
     width: 100%;
     margin: 0 auto;
     box-sizing: border-box;
   }
-  .reg-main-col {
+  .reg-l2-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 316px;
+    gap: 18px;
+    align-items: start;
+  }
+  .reg-main-col,
+  .reg-preview-col {
     width: 100%;
+    min-width: 0;
+  }
+  @media (max-width: 1040px) {
+    .reg-l2-split {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .reg-recent {
-    padding: 10px 14px;
-    border-radius: 8px;
-    border: 1px solid var(--l-1);
+    padding: 12px 16px;
+    border-radius: 10px;
+    border: none;
     background: var(--bg-1);
+    box-shadow: var(--dark-ridge);
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
+  :global([data-theme="light"]) .reg-recent {
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.04);
+  }
   .rr-head {
     font-size: 11px;
     font-weight: 600;
-    color: var(--t-2);
+    color: var(--t-3);
   }
   .rr-list {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 6px;
   }
   .rr-row {
     display: inline-flex;
     align-items: center;
     gap: 7px;
     padding: 5px 10px;
-    border-radius: 6px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-in);
     color: var(--t-1);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
   .rr-row:hover {
-    border-color: var(--gold);
+    background: var(--hov);
+    border-color: var(--l-1);
   }
   .rr-login {
     font-size: 10.5px;
@@ -465,12 +643,12 @@
   .reg-otp-dock {
     flex-shrink: 0;
     height: 36px;
-    padding: 0 16px;
+    padding: 0 18px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    background: var(--bg-1);
+    background: var(--bg-0);
     border-top: 1px solid var(--l-1);
   }
   .otp-dock-left {
@@ -494,7 +672,7 @@
   }
   .otp-sender {
     font-size: 11.5px;
-    color: var(--t-1);
+    color: var(--t-2);
   }
   .otp-hint {
     font-size: 12px;
@@ -504,6 +682,7 @@
   .otp-ttl {
     font-size: 11px;
     color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .otp-copy-btn {
     display: inline-flex;
@@ -511,9 +690,9 @@
     gap: 5px;
     height: 24px;
     padding: 0 10px;
-    border-radius: 5px;
-    border: 1px solid var(--gold);
-    background: var(--gold-dim);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--act);
     color: var(--gold);
     font-size: 11px;
     font-weight: 500;
@@ -521,8 +700,53 @@
     white-space: nowrap;
   }
   .otp-copy-btn.copied {
-    border-color: var(--ok);
     color: var(--ok);
-    background: color-mix(in srgb, var(--ok) 12%, var(--bg-0));
+    background: color-mix(in srgb, var(--ok) 12%, transparent);
+  }
+  .reg-nomail-lane {
+    margin-bottom: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--l-1);
+    border-radius: 10px;
+    background: var(--bg-2);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .reg-nomail-text {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--t-2);
+    flex: 1 1 240px;
+  }
+  .reg-nomail-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .reg-nomail-file {
+    display: none;
+  }
+  .rr-item-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .rr-bill-btn {
+    border: 1px solid var(--l-g);
+    background: var(--act);
+    color: var(--gold);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .rr-bill-btn:hover {
+    background: color-mix(in srgb, var(--gold) 16%, transparent);
   }
 </style>

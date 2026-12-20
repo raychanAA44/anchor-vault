@@ -7,6 +7,7 @@
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast } from "../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy } from "../stores/vaultStore.svelte";
   import { openImportWizard } from "../stores/navigationStore.svelte";
   import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
@@ -34,6 +35,7 @@
   let query = $state("");
   let selected = $state(0);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let panelEl = $state<HTMLElement | null>(null);
 
   // 资产组数据源：真实 SQLCipher 实体（vault_list_entities），绝不使用示例资产。
   let entityItems = $state<Item[]>([]);
@@ -381,13 +383,17 @@
   }
 
   async function copyPlainField(item: Item, label: string): Promise<void> {
+    if (appState.mask || appState.maskingMode === "full") {
+      showToast(t("mask_blocked"));
+      return;
+    }
     if (!item.assetId) return;
     const text = metaCache[item.assetId]?.plainCopyText || item.label;
-    await privateCopy(
+    const res = await privateCopy(
       { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
       label,
     );
-    close();
+    if (res) close();
   }
 
   function inspectProxyHealth(item: Item): void {
@@ -430,16 +436,18 @@
     }
   }
 
-  function onWindowKey(e: KeyboardEvent) {
-    if (e.key === "Escape" && appState.paletteOpen) {
-      e.preventDefault();
-      close();
-    }
-  }
-
   $effect(() => {
-    if (appState.paletteOpen) {
+    if (appState.paletteOpen && !appState.locked && !appState.privacyCurtainActive) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "command-palette",
+        containerEl: panelEl,
+        triggersStageRetreat: false,
+        onRequestClose: close,
+      });
       tick().then(() => inputEl?.focus());
+      return () => {
+        sharedOverlayCoordinator.popOverlay("command-palette", tok);
+      };
     }
   });
 
@@ -475,11 +483,9 @@
   }
 </script>
 
-<svelte:window onkeydown={onWindowKey} />
-
-{#if appState.paletteOpen}
+{#if appState.paletteOpen && !appState.locked && !appState.privacyCurtainActive}
   <button class="cp-backdrop" aria-label={t("palette_hint")} onclick={close}></button>
-  <div class="cp-panel" role="dialog" aria-modal="true" aria-label={t("palette_title")}>
+  <div bind:this={panelEl} class="cp-panel" role="dialog" aria-modal="true" aria-label={t("palette_title")} tabindex="-1">
     <div class="cp-search">
       <span class="cp-mark f-mono">/</span>
       <input
@@ -627,7 +633,7 @@
   .cp-input::placeholder { color: var(--t-4); }
   .cp-kbd {
     font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 1px 4px; border-radius: 2px; line-height: 1.45;
+    padding: 1px 4px; border-radius: 5px; line-height: 1.45;
   }
 
   .cp-results { overflow-y: auto; padding: 5px 0 8px; }

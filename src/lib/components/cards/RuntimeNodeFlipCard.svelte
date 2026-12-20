@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.6 第二梯队：节点/代理运行态凭证卡（RuntimeNodeFlipCard）
+<!-- Anchor Vault v0.8 · R5.6 第二梯队：节点/代理运行态凭证卡（RuntimeNodeFlipCard）
      适用：资产库 网络与密钥类实体（代理节点 proxy_node / SSH 密钥 ssh_key / 云主机等）详情顶部
      硬约束：
      1. 正面低敏识别（Mask-by-Default）：节点代号、人类可读属性微标（禁 snake_case）、地区、隔离组、到期读数与发丝拓扑微纹；
@@ -226,7 +226,7 @@
   .rn-kind {
     font-size: 9.5px;
     padding: 1px 5px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--fc-accent);
     color: var(--fc-accent);
   }
@@ -335,7 +335,7 @@
     width: 42px;
     height: 18px;
     padding: 0 4px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--fc-border);
     background: transparent;
     color: var(--fc-fg);

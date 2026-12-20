@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R5.4 SIM / eSIM / VoIP 通讯双面实体卡（资产库手机详情）
+<!-- Anchor Vault v0.8 · R5.4 SIM / eSIM / VoIP 通讯双面实体卡（资产库手机详情）
      正面：运营商、归属地、脱敏号、eSIM/SIM/VoIP 徽标及极简发丝触点纹。
      背面：ICCID/EID、遮蔽态 PIN/PUK 直拷、保号周期与 联 N 计数。
 -->
@@ -226,7 +226,7 @@
     padding: 1px 5px;
     border: 1px solid var(--fc-accent);
     color: var(--fc-accent);
-    border-radius: 2px;
+    border-radius: 5px;
   }
   .sim-reg {
     font-size: 9.5px;
@@ -308,7 +308,7 @@
     min-width: 20px;
     height: 18px;
     padding: 0 4px;
-    border-radius: 2px;
+    border-radius: 5px;
     border: 1px solid var(--fc-border);
     background: transparent;
     color: var(--fc-fg);

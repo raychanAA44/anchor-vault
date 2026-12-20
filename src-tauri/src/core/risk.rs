@@ -408,8 +408,22 @@ fn load_world(db: &SqlCipherDb) -> Result<RiskWorld, IpcError> {
     load_world_in_conn(db.conn())
 }
 
+fn load_world_scoped(
+    db: &SqlCipherDb,
+    locked_profile_id: Option<&str>,
+) -> Result<RiskWorld, IpcError> {
+    load_world_in_conn_scoped(db.conn(), locked_profile_id)
+}
+
 fn load_world_in_conn(conn: &Connection) -> Result<RiskWorld, IpcError> {
-    let memberships = load_memberships(conn)?;
+    load_world_in_conn_scoped(conn, None)
+}
+
+fn load_world_in_conn_scoped(
+    conn: &Connection,
+    locked_profile_id: Option<&str>,
+) -> Result<RiskWorld, IpcError> {
+    let mut memberships = load_memberships(conn)?;
 
     let mut entities = Vec::new();
     {
@@ -417,11 +431,14 @@ fn load_world_in_conn(conn: &Connection) -> Result<RiskWorld, IpcError> {
             .prepare(
                 "SELECT id, entity_type, display_name, region_code, status, attributes_json, \
                  risk_json, tags_json, created_at, updated_at, archived_at \
-                 FROM entities WHERE status <> 'archived' ORDER BY id;",
+                 FROM entities WHERE status <> 'archived' \
+                 AND (?1 IS NULL OR profile_id = ?1) ORDER BY id;",
             )
             .map_err(|err| IpcError::storage(err.to_string()))?;
         let rows = stmt
-            .query_map([], |row| map_entity(row, &memberships))
+            .query_map(rusqlite::params![locked_profile_id], |row| {
+                map_entity(row, &memberships)
+            })
             .map_err(|err| IpcError::storage(err.to_string()))?;
         for row in rows {
             entities.push(row.map_err(|err| IpcError::storage(err.to_string()))?);
@@ -432,6 +449,17 @@ fn load_world_in_conn(conn: &Connection) -> Result<RiskWorld, IpcError> {
         .iter()
         .map(|entity| (entity.id.clone(), entity.clone()))
         .collect();
+    memberships.retain(|entity_id, _| by_id.contains_key(entity_id));
+    let mut referenced_snapshot_ids: HashSet<String> = HashSet::new();
+    if locked_profile_id.is_some() {
+        for entity in &entities {
+            if let EntityAttributes::PlatformAccount(platform) = &entity.attributes {
+                if let Some(snapshot_id) = &platform.registration_ip_snapshot_id {
+                    referenced_snapshot_ids.insert(snapshot_id.clone());
+                }
+            }
+        }
+    }
 
     let mut edges = Vec::new();
     {
@@ -487,6 +515,9 @@ fn load_world_in_conn(conn: &Connection) -> Result<RiskWorld, IpcError> {
             .map_err(|err| IpcError::storage(err.to_string()))?;
         for row in rows {
             let snapshot = row.map_err(|err| IpcError::storage(err.to_string()))?;
+            if locked_profile_id.is_some() && !referenced_snapshot_ids.contains(&snapshot.id) {
+                continue;
+            }
             ip_by_id.insert(snapshot.id.clone(), snapshot);
         }
     }
@@ -1238,11 +1269,21 @@ pub fn compute_risk_propagation(
     db: &SqlCipherDb,
     entity_id: &str,
 ) -> Result<RiskPropagationReport, IpcError> {
+    compute_risk_propagation_scoped(db, entity_id, None)
+}
+
+/// 按单一档案边界重算风险传导：实体/边/分组关系/IP 快照仅取自
+/// `locked_profile_id` 对应档案，避免跨档案来源、隐式关联或分组冲突污染报告。
+pub fn compute_risk_propagation_scoped(
+    db: &SqlCipherDb,
+    entity_id: &str,
+    locked_profile_id: Option<&str>,
+) -> Result<RiskPropagationReport, IpcError> {
     let trimmed = entity_id.trim();
     if trimmed.is_empty() {
         return Err(IpcError::invalid_argument("entity_id 不得为空"));
     }
-    let world = load_world(db)?;
+    let world = load_world_scoped(db, locked_profile_id)?;
     let target = world
         .by_id
         .get(trimmed)

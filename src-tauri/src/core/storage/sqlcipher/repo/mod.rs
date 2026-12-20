@@ -98,12 +98,14 @@ const RETENTION_MS: i64 = 30 * DAY_MS;
 const PAGE_MAX: usize = 200;
 const SENSITIVE_MASK: &str = "••••••";
 
+pub mod ai_provider;
 mod drafts_usage;
 mod edges_groups;
 mod entities;
 mod helpers;
 pub mod import_batches;
 mod mail;
+pub mod platform_policy;
 mod shred_whitelist;
 pub mod snapshots;
 pub mod sync_peers;

@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · Phase 1 · 资产库分类矢量统计总览
+<!-- Anchor Vault v0.8 · Phase 1 · 资产库分类矢量统计总览
      当左侧未选中具体资产时在右侧呈现，杜绝大面积空洞留白。
 -->
 <script lang="ts">
@@ -275,21 +275,21 @@
   }
   .bar-row:hover .bar-label { color: var(--gold); }
   .bar-label { font-size: 0.82rem; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bar-track { height: 6px; background: var(--bg-in); border: 1px solid var(--l-1); border-radius: 2px; overflow: hidden; }
+  .bar-track { height: 6px; background: var(--bg-in); border: 1px solid var(--l-1); border-radius: 5px; overflow: hidden; }
   .bar-fill  { display: block; height: 100%; background: var(--gold); }
   .bar-val   { font-size: 0.82rem; color: var(--t-3); text-align: right; }
 
   .hints-row { display: flex; flex-wrap: wrap; gap: 8px; }
   .hint-chip {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 9px; border: 1px solid var(--l-1); border-radius: 2px;
+    padding: 3px 9px; border: 1px solid var(--l-1); border-radius: 5px;
     background: var(--bg-2); color: var(--t-3); font-size: 0.82rem;
   }
 
   .quick-grid { display: flex; flex-wrap: wrap; gap: 8px; }
   .q-btn {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border: 1px solid var(--l-2); border-radius: 2px;
+    padding: 5px 11px; border: 1px solid var(--l-2); border-radius: 5px;
     background: var(--bg-2); color: var(--t-2);
     font-family: var(--font-sans); font-size: 0.85rem; cursor: pointer;
     transition: border-color 0.13s, color 0.13s, background-color 0.13s;

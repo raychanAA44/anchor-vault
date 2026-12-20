@@ -4,7 +4,7 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, openSecurityAudit, showToast } from "../stores/appState.svelte";
   import {
     navigationStore,
     closeDrawer,
@@ -23,8 +23,20 @@
     rollbackImportBatch,
     exportFailedImportCsv,
     writeImportTemplate,
+    listEntities,
     listGroups,
+    computeVaultSecurityAudit,
   } from "../stores/vaultStore.svelte";
+  import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
+  import {
+    getImportDay1DiagnosisV6,
+    type ImportDay1DiagnosisResponse,
+  } from "../ipc/v6Bridge";
+  import {
+    auditDispositionState,
+    getAuditNowMs,
+    summarizeVaultDispositions,
+  } from "../stores/auditDispositionStore.svelte";
   import type {
     ImportClusterKind,
     ImportColumnMapping,
@@ -40,6 +52,61 @@
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
+
+  const PAID_SERVICE_SUBCATEGORIES = new Set([
+    "ai",
+    "productivity",
+    "video",
+    "music",
+    "cloud_host",
+    "network_domain",
+    "tools",
+    "code",
+  ]);
+
+  const day1Summary = $derived.by(() => {
+    if (step !== 5 || !commitRes || undoResult) return null;
+    const remote = (
+      commitRes as ImportCommitResponse & {
+        day1_summary?: {
+          matched_policies?: number;
+          high_risk_count?: number;
+          paid_service_clues?: number;
+        };
+      }
+    ).day1_summary;
+
+    const matchedIds = new Set<string>();
+    const paidIds = new Set<string>();
+    for (const ent of vaultStore.entities) {
+      const spec = resolvePlatformByDomainOrName(ent.display_name);
+      if (spec) {
+        matchedIds.add(ent.id);
+        if (PAID_SERVICE_SUBCATEGORIES.has(spec.subcategory)) {
+          paidIds.add(ent.id);
+        }
+      }
+    }
+
+    const audit = computeVaultSecurityAudit("all", appState.lang);
+    void auditDispositionState.dispositions;
+    const dispSummary = summarizeVaultDispositions(audit.items, getAuditNowMs());
+    const diag = day1Diagnosis;
+    const weakCount = diag?.weak_password_count ?? 0;
+    const reusedCount = diag?.reused_password_count ?? 0;
+    const riskPlatformCount = diag?.high_risk_platform_count ?? 0;
+    return {
+      matchedPolicies: diag?.policy_matched_count ?? remote?.matched_policies ?? matchedIds.size,
+      highRiskCount: diag
+        ? weakCount + reusedCount + riskPlatformCount
+        : (remote?.high_risk_count ?? dispSummary.needsActionCount),
+      paidServiceClues: diag?.paid_service_clue_count ?? remote?.paid_service_clues ?? paidIds.size,
+      weakCount,
+      reusedCount,
+      riskPlatformCount,
+      hasBreakdown: Boolean(diag && (weakCount > 0 || reusedCount > 0 || riskPlatformCount > 0)),
+    };
+  });
 
   const FORMATS: ImportSourceFormat[] = ["csv", "onepassword_1pux", "bitwarden_json", "chrome_csv"];
 
@@ -145,6 +212,7 @@
   let excluded = $state<number[]>([]);
   let defaultGroupId = $state("");
   let commitRes = $state<ImportCommitResponse | null>(null);
+  let day1Diagnosis = $state<ImportDay1DiagnosisResponse | null>(null);
   let undoResult = $state<ImportRollbackBatchResponse | null>(null);
   let historyRollback = $state<{ batchId: string; res: ImportRollbackBatchResponse } | null>(null);
   let templatePath = $state<string | null>(null);
@@ -264,6 +332,7 @@
       mappings = res.suggested_mappings.map((m) => ({ ...m }));
       preview = null;
       commitRes = null;
+      day1Diagnosis = null;
       undoResult = null;
       try {
         await previewNext();
@@ -342,8 +411,11 @@
         excluded_row_numbers: [...excluded],
       });
       commitRes = res;
+      day1Diagnosis = null;
       undoResult = null;
       failedExportPath = null;
+      await listEntities({}).catch(() => {});
+      day1Diagnosis = await getImportDay1DiagnosisV6(res.batch_id).catch(() => null);
       step = 5;
       startUndoCountdown(res.undo_deadline_ms);
       showToast(`${zh ? "导入完成" : "Import done"} · +${res.created_count + res.updated_count} / skip ${res.skipped_count} / fail ${res.failed_count}`);
@@ -362,6 +434,7 @@
     try {
       const res = await rollbackImportBatch({ batch_id: commitRes.batch_id });
       undoResult = res;
+      day1Diagnosis = null;
       clearUndoTimer();
       undoSecs = 0;
       showToast(zh ? "已撤销本次导入" : "Import reverted");
@@ -431,7 +504,10 @@
     if (!open) {
       if (wasWizardOpen) {
         wasWizardOpen = false;
-        untrack(() => clearUndoTimer());
+        untrack(() => {
+          clearUndoTimer();
+          day1Diagnosis = null;
+        });
       }
       return;
     }
@@ -467,7 +543,7 @@
     </header>
 
     {#if isPreview}
-      <div class="iw-note">{zh ? "预览模式 · 未连接 Tauri 内核，操作不会落库" : "Preview mode · Tauri backend unavailable, nothing persists"}</div>
+      <div class="iw-note">{zh ? "离线预览模式 · 当前操作不会写入本地金库" : "Offline preview mode · Changes will not persist"}</div>
     {/if}
 
     {#if view === "history"}
@@ -720,6 +796,61 @@
               </div>
             {/if}
           </section>
+          {#if day1Summary}
+            <section class="iw-sec iw-day1-card" data-import-day1-summary="true" aria-label={zh ? "首日资产诊断摘要" : "Day-1 Asset Diagnostic Summary"}>
+              <div class="iw-sec-title">{zh ? "首日资产诊断摘要" : "Day-1 Diagnostic Summary"}</div>
+              <div class="iw-day1-grid">
+                <div class="iw-day1-stat">
+                  <span class="iw-day1-k">{zh ? "已匹配 2026 平台政策" : "2026 Policies Matched"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.matchedPolicies}</strong>
+                </div>
+                <div class="iw-day1-stat" class:is-warn={day1Summary.highRiskCount > 0}>
+                  <span class="iw-day1-k">{zh ? "检出高危风险项" : "High-Risk Items"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.highRiskCount}</strong>
+                </div>
+                <div class="iw-day1-stat">
+                  <span class="iw-day1-k">{zh ? "识别常见付费服务线索" : "Paid Service Clues"}</span>
+                  <strong class="iw-day1-v f-mono">{day1Summary.paidServiceClues}</strong>
+                </div>
+              </div>
+              {#if day1Summary.hasBreakdown}
+                <div class="iw-day1-note f-mono">
+                  {zh
+                    ? `含弱密码 ${day1Summary.weakCount} · 密码复用 ${day1Summary.reusedCount} · 强风控平台 ${day1Summary.riskPlatformCount}`
+                    : `Weak ${day1Summary.weakCount} · Reused ${day1Summary.reusedCount} · High-risk platforms ${day1Summary.riskPlatformCount}`}
+                </div>
+              {/if}
+              <div class="iw-day1-note">
+                {zh
+                  ? "全部指标基于刚落盘的本地加密实体实时计算；付费线索仅供提示，不会私自写入账本。"
+                  : "Calculated locally from your imported records; paid clues are read-only hints."}
+              </div>
+              <div class="iw-row">
+                {#if day1Summary.highRiskCount > 0}
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-gold"
+                    onclick={() => {
+                      closeDrawer(true);
+                      openSecurityAudit();
+                    }}
+                  >
+                    {zh ? "处理风险" : "Fix Risks"}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  onclick={() => {
+                    closeDrawer(true);
+                    appState.page = "vault";
+                  }}
+                >
+                  {zh ? "查看资产" : "View Vault"}
+                </button>
+              </div>
+            </section>
+          {/if}
           {#if (commitRes?.failed_rows ?? []).length > 0}
             <section class="iw-sec">
               <div class="iw-sec-title">{zh ? "失败行（已脱敏）" : "Failed rows (masked)"}</div>
@@ -754,6 +885,51 @@
     position: fixed; inset: 0;
     background: rgba(0, 0, 0, 0.55); z-index: 160;
   }
+  .iw-day1-card {
+    background: var(--bg-2);
+    border: 1px solid var(--l-g);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .iw-day1-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .iw-day1-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--bg-1);
+    border: 1px solid var(--l-1);
+  }
+  .iw-day1-stat.is-warn {
+    border-color: var(--l-g);
+  }
+  .iw-day1-k {
+    font-size: 11px;
+    color: var(--t-3);
+    line-height: 1.3;
+  }
+  .iw-day1-v {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--t-1);
+    font-variant-numeric: tabular-nums;
+  }
+  .iw-day1-stat.is-warn .iw-day1-v {
+    color: var(--gold);
+  }
+  .iw-day1-note {
+    font-size: 11px;
+    color: var(--t-3);
+    line-height: 1.45;
+  }
   .import-drawer {
     position: fixed; top: 44px; right: 0; bottom: 28px; width: min(680px, 92vw);
     background: var(--bg-1); border-left: 1px solid var(--l-1);
@@ -778,7 +954,7 @@
   }
   .iw-step {
     display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
-    border: 1px solid var(--l-1); border-radius: 2px; background: transparent;
+    border: 1px solid var(--l-1); border-radius: 7px; background: transparent;
     color: var(--t-4); font-size: 11.5px; line-height: 1.45; cursor: pointer; white-space: nowrap;
   }
   .iw-step:disabled { cursor: default; }
@@ -787,7 +963,7 @@
   .iw-body { overflow-y: auto; overflow-x: hidden; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .iw-sec { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
   .iw-sec-title { font-size: 0.95rem; font-weight: 600; font-family: var(--font-sans); color: var(--t-1); }
-  .iw-adv { border: 1px solid var(--l-1); border-radius: 2px; padding: 8px 10px; background: var(--bg-0); }
+  .iw-adv { border: 1px solid var(--l-1); border-radius: 7px; padding: 8px 10px; background: var(--bg-0); }
   .iw-adv summary { font-size: 0.85rem; color: var(--t-3); cursor: pointer; }
   .iw-adv-body { padding-top: 8px; }
   .iw-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
@@ -796,7 +972,7 @@
   .iw-count { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .iw-mono { font-size: 11.5px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
   .iw-err {
-    border: 1px solid var(--err); border-radius: 2px; padding: 6px 9px;
+    border: 1px solid var(--err); border-radius: 7px; padding: 6px 9px;
     font-size: 12px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere;
   }
   .iw-empty { font-size: 12.5px; color: var(--t-4); line-height: 1.45; padding: 12px 0; }
@@ -831,7 +1007,7 @@
   .iw-rollback-res { font-size: 11.5px; color: var(--t-2); line-height: 1.55; overflow-wrap: anywhere; }
   .iw-undo {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    border: 1px solid var(--l-g); border-radius: 2px; background: var(--act);
+    border: 1px solid var(--l-g); border-radius: 7px; background: var(--act);
     padding: 7px 9px; font-size: 12.5px; color: var(--t-1); line-height: 1.45;
   }
   .iw-fail { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-top: 1px solid var(--l-1); font-size: 12px; color: var(--t-2); line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }

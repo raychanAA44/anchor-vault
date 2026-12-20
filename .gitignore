@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 _future_specs_vault/
 .pytest_cache/
+.idea/
 
 # --- 临时产物与探针 ---
 tmp/*
@@ -42,6 +43,7 @@ dist/
 build/
 .svelte-kit/
 src-tauri/target/
+src-tauri/binaries/*.exe
 target/
 *.log
 

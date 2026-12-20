@@ -1,6 +1,8 @@
 //! 安全域命令：锁屏 / 信封 / 口令轮换 / 隐私剪贴板 / 安全偏好 / 指纹。
 
 use super::*;
+use super::v6::assert_sensitive_action_allowed;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::core::storage::envelope;
 use crate::ipc::{
     PrepareRotationChallengeResponse, VaultEnvelopeInfo, VaultRotateMasterKeyRequest,
@@ -34,6 +36,285 @@ pub fn vault_security_status(
     state: State<'_, VaultRuntime>,
 ) -> Result<VaultSecurityStatus, IpcError> {
     security_status(&state)
+}
+
+pub(crate) fn emit_audit_integrity_if_broken(app: &tauri::AppHandle, state: &VaultRuntime) {
+    if let Some(alert) = state.last_audit_integrity() {
+        if alert.status == "broken" {
+            let _ = app.emit("vault://audit-integrity-alert", &alert);
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_audit_chain_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::audit_chain::AuditIntegrityAlertDto, IpcError> {
+    let now_ms = envelope::now_millis();
+    state.with_session(|session| {
+        Ok(
+            crate::core::audit_chain::verify_audit_chain(session.db.conn(), now_ms)
+                .unwrap_or_else(|_| crate::core::audit_chain::verification_error_alert(now_ms)),
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_audit_chain_list(
+    state: State<'_, VaultRuntime>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::core::audit_chain::AuditChainEntryDto>, IpcError> {
+    state.with_session(|session| {
+        crate::core::audit_chain::list_audit_chain_events(session.db.conn(), limit.unwrap_or(100))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_machine_identity_upsert(
+    state: State<'_, VaultRuntime>,
+    request: crate::core::audit_chain::UpsertMachineIdentityRequest,
+) -> Result<crate::core::audit_chain::MachineIdentityDto, IpcError> {
+    state.with_session(|session| {
+        crate::core::audit_chain::upsert_machine_identity(
+            session.db.conn(),
+            &request,
+            envelope::now_millis(),
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_machine_identity_list(
+    state: State<'_, VaultRuntime>,
+) -> Result<Vec<crate::core::audit_chain::MachineIdentityDto>, IpcError> {
+    state.with_session(|session| crate::core::audit_chain::list_machine_identities(session.db.conn()))
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ExportEmergencyKitPdfRequest {
+    pub output_path: String,
+    pub recovery_phrase_words: Vec<String>,
+    /// 非敏纸张规格枚举（无秘密载荷），不参与擦除。
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub paper_size: crate::core::emergency_kit_pdf::EmergencyKitPaperSize,
+    pub reauth: crate::ipc::VerifyReauthRequest,
+    #[serde(default)]
+    pub confirm_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportEmergencyKitPdfResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub vault_fingerprint: String,
+    pub paper_size: String,
+    pub audit_seq: u64,
+    pub exported_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ms: Option<i64>,
+}
+
+fn extract_main_hwnd_for_security(app: &tauri::AppHandle) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        app.get_webview_window("main")
+            .and_then(|win| win.hwnd().ok())
+            .map(|h| h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Wave R5-1 需求 2：纯离线导出单页矢量 PDF 急救卡（强制防窥阻断 + 二次人类鉴权 + 零临时明文 + 审计链落盘）。
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_export_emergency_kit_pdf(
+    app: tauri::AppHandle,
+    state: State<'_, VaultRuntime>,
+    request: ExportEmergencyKitPdfRequest,
+) -> Result<ExportEmergencyKitPdfResponse, IpcError> {
+    // 1. 锁屏态硬阻断
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，禁止导出急救卡"));
+    }
+    // 2. 公共防窥模式硬阻断（PRIVACY_MASK_BLOCKED）
+    assert_sensitive_action_allowed(state.inner(), "emergency_kit_export")?;
+    // 3. 强制二次人类鉴权（主口令或 Windows Hello）
+    let hwnd = extract_main_hwnd_for_security(&app);
+    state.verify_reauth(&request.reauth, hwnd)?;
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "reauth_verified", "percent": 25 }),
+    );
+
+    // 4. 校验用户指定的目标路径（绝不写入临时目录）
+    let output_path = state.validate_export_output_path(&request.output_path)?;
+    let now_ms = envelope::now_millis();
+    let exported_date_iso = format_utc_date_from_ms(now_ms);
+
+    let vault_id = state
+        .envelope_snapshot()?
+        .and_then(|env| env.vault_id.clone())
+        .unwrap_or_else(|| "offline-vault".to_string());
+
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "rendering_vector_pdf", "percent": 55 }),
+    );
+    let (pdf_bytes, vault_fingerprint) = crate::core::emergency_kit_pdf::render_emergency_kit_pdf(
+        &vault_id,
+        &request.recovery_phrase_words,
+        request.paper_size,
+        &exported_date_iso,
+    )?;
+
+    // 5. 直接写入目标路径（不落系统临时目录明文）
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "writing_atomic", "percent": 80 }),
+    );
+    std::fs::write(&output_path, pdf_bytes.as_slice())
+        .map_err(|e| IpcError::storage(format!("写入矢量 PDF 急救卡失败: {e}")))?;
+    let size_bytes = pdf_bytes.len() as u64;
+
+    // 6. 写入防篡改审计链并同步灾备状态
+    let (audit_seq, verified_at_ms) = state.with_session(|session| {
+        let receipt = crate::core::audit_chain::append_audit_event(
+            session.db.conn(),
+            "emergency_kit_export",
+            "human",
+            None,
+            &serde_json::json!({
+                "paper_size": request.paper_size.label(),
+                "size_bytes": size_bytes,
+                "vault_fingerprint": vault_fingerprint,
+            }),
+            now_ms,
+        )?;
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES ('emergency_kit_exported_at_ms', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                rusqlite::params![now_ms.to_string()],
+            )
+            .map_err(|e| IpcError::storage(format!("写入急救卡导出时间戳失败: {e}")))?;
+        let verified = if request.confirm_verified.unwrap_or(false) {
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO _meta (key, value) VALUES ('emergency_kit_verified_at_ms', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    rusqlite::params![now_ms.to_string()],
+                )
+                .map_err(|e| IpcError::storage(format!("写入灾备核验状态失败: {e}")))?;
+            Some(now_ms)
+        } else {
+            None
+        };
+        Ok((receipt.seq, verified))
+    })?;
+
+    let _ = app.emit(
+        "vault://emergency-kit-progress",
+        serde_json::json!({ "stage": "done", "percent": 100 }),
+    );
+    Ok(ExportEmergencyKitPdfResponse {
+        output_path: crate::mail::bridge::strip_windows_verbatim_prefix(
+            &output_path.to_string_lossy(),
+        ),
+        size_bytes,
+        vault_fingerprint,
+        paper_size: request.paper_size.label().to_string(),
+        audit_seq,
+        exported_at_ms: now_ms,
+        verified_at_ms,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_confirm_emergency_kit_verified(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    let now_ms = envelope::now_millis();
+    state.with_session(|session| {
+        session
+            .db
+            .conn()
+            .execute(
+                "INSERT INTO _meta (key, value) VALUES ('emergency_kit_verified_at_ms', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                rusqlite::params![now_ms.to_string()],
+            )
+            .map_err(|e| IpcError::storage(format!("写入灾备核验时间戳失败: {e}")))?;
+        let _ = crate::core::audit_chain::append_audit_event(
+            session.db.conn(),
+            "emergency_kit_verified",
+            "human",
+            None,
+            &serde_json::json!({ "verified": true }),
+            now_ms,
+        );
+        read_emergency_kit_status(session.db.conn())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_emergency_kit_status(
+    state: State<'_, VaultRuntime>,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    state.with_session(|session| read_emergency_kit_status(session.db.conn()))
+}
+
+fn read_emergency_kit_status(
+    conn: &rusqlite::Connection,
+) -> Result<crate::core::emergency_kit_pdf::EmergencyKitStatusDto, IpcError> {
+    use rusqlite::OptionalExtension;
+    let exported_at_ms: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = 'emergency_kit_exported_at_ms';",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取急救卡导出状态失败: {e}")))?
+        .and_then(|s| s.parse::<i64>().ok());
+    let verified_at_ms: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = 'emergency_kit_verified_at_ms';",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取灾备核验状态失败: {e}")))?
+        .and_then(|s| s.parse::<i64>().ok());
+    Ok(crate::core::emergency_kit_pdf::EmergencyKitStatusDto {
+        exported_at_ms,
+        verified_at_ms,
+    })
+}
+
+fn format_utc_date_from_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    // Howard Hinnant civil_from_days algorithm (zero external crate)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +396,8 @@ pub async fn vault_forge_master_key(
     let argon2_params = prepared.envelope().argon2_params;
     let recovery_phrase_words = prepared.recovery_phrase_words().to_vec();
     state.install_unlocked(epoch_before, prepared)?;
+    let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "recovery" }));
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(ForgeMasterKeyResponse {
         forged: true,
@@ -175,6 +458,7 @@ pub async fn vault_unlock_with_recovery(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app.clone(), state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,
@@ -204,6 +488,8 @@ pub async fn vault_unlock(
     .await
     .map_err(join_error)??;
     state.install_unlocked(epoch_before, prepared)?;
+    let _ = app.emit("vault://unlocked", serde_json::json!({ "method": "passphrase" }));
+    emit_audit_integrity_if_broken(&app, state.inner());
     VaultRuntime::spawn_background_cold_gc(app, state.session_epoch());
     Ok(UnlockVaultResult {
         unlocked: true,
@@ -220,7 +506,20 @@ pub fn vault_lock(
     state: State<'_, VaultRuntime>,
 ) -> Result<LockVaultResult, IpcError> {
     let result = state.lock();
+    crate::core::quick_access::on_vault_locked_or_full_mask();
+    crate::core::agentic_autofill::on_vault_locked_or_full_mask();
+    if let Some(qa_win) = app.get_webview_window(crate::core::quick_access::QUICK_ACCESS_WINDOW_LABEL) {
+        let _ = qa_win.hide();
+    }
     let _ = app.emit("vault://locked", result.clone());
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": false,
+            "cleared": true,
+            "ttl_secs": 0,
+        }),
+    );
     Ok(result)
 }
 
@@ -337,7 +636,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn execute_private_copy<F>(
+pub(crate) fn execute_private_copy<F>(
     state: &VaultRuntime,
     mut request: PrivateCopyRequest,
     unix_secs: u64,
@@ -346,6 +645,7 @@ fn execute_private_copy<F>(
 where
     F: FnOnce(&str, u64) -> Result<String, IpcError>,
 {
+    assert_sensitive_action_allowed(state, "private_copy")?;
     let ttl_secs = match request.ttl_secs {
         Some(ttl) if crate::runtime::CLIPBOARD_TTL_SECS_CHOICES.contains(&ttl) => ttl,
         Some(_) => {
@@ -562,13 +862,23 @@ where
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_private_copy(
+    app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
     request: PrivateCopyRequest,
 ) -> Result<PrivateCopyResponse, IpcError> {
-    execute_private_copy(state.inner(), request, now_unix_secs(), |text, ttl| {
+    let res = execute_private_copy(state.inner(), request, now_unix_secs(), |text, ttl| {
         clipboard::copy_private(text, ttl)
             .map_err(|err| IpcError::storage(format!("隐私剪贴板写入失败: {err}")))
-    })
+    })?;
+    let _ = app.emit(
+        "vault://clipboard-lease-changed",
+        serde_json::json!({
+            "active": true,
+            "cleared": false,
+            "ttl_secs": res.ttl_secs,
+        }),
+    );
+    Ok(res)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -620,6 +930,9 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             envelope_status: EnvelopeStatus::IntegrityUnchecked,
             csp_connect_src: "none".to_string(),
             network_policy: "zero_outbound".to_string(),
+            close_action: None,
+            background_blur_shield: None,
+            lock_on_minimize: None,
         });
     }
     state.with_session(|session| {
@@ -641,6 +954,28 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             .db
             .query_text("PRAGMA journal_mode;")
             .map_err(|err| IpcError::storage(err.to_string()))?;
+        let lifecycle_prefs: Option<(String, bool, bool)> = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT close_action, background_blur_shield, lock_on_minimize \
+                 FROM vault_settings WHERE id = 1;",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .ok();
+        let (close_action, background_blur_shield, lock_on_minimize) = match lifecycle_prefs {
+            Some((close_action, blur_shield, lock_min)) => {
+                (Some(close_action), Some(blur_shield), Some(lock_min))
+            }
+            None => (None, None, None),
+        };
         Ok(VaultSecurityStatus {
             contract_version: CONTRACT_VERSION.to_string(),
             schema_version: Some(schema_version),
@@ -658,6 +993,9 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             envelope_status: EnvelopeStatus::Unlocked,
             csp_connect_src: "none".to_string(),
             network_policy: "zero_outbound".to_string(),
+            close_action,
+            background_blur_shield,
+            lock_on_minimize,
         })
     })
 }
@@ -692,6 +1030,12 @@ mod tests {
     use crate::core::storage::envelope::VaultEnvelope;
     use crate::ipc::{Argon2Params, IpcErrorCode};
     use crate::runtime::VaultRuntime;
+
+    #[test]
+    fn p1_11_emergency_kit_request_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<ExportEmergencyKitPdfRequest>();
+    }
 
     const PASS: &str = "Security Preflight Pass 9!";
 

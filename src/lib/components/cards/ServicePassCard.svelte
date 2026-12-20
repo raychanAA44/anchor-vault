@@ -86,6 +86,8 @@
   data-pass-account={account.id}
   style:--spc-brand={brandColor}
 >
+  <!-- R7-A · ArtifactSurface 双主题光学脊线与克制品牌漫反射（0 零毛玻璃） -->
+  <span class="spc-ridge" aria-hidden="true"></span>
   <!-- 形态专属纯内联 SVG 矢量微纹 -->
   {#if mode === "engineering"}
     <svg class="spc-bg-svg" viewBox="0 0 420 132" preserveAspectRatio="none" aria-hidden="true">
@@ -258,22 +260,22 @@
   .spc-card {
     position: relative;
     overflow: hidden;
-    border-radius: 12px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--ink);
-    min-height: 122px;
-    padding: 15px 18px;
+    border-radius: var(--r-hero, 14px);
+    border: 1px solid var(--l-1);
+    background: var(--bg-3);
+    color: var(--t-1);
+    min-height: 128px;
+    padding: 17px 20px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 12px;
+    gap: 14px;
     transition: border-color 180ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   :global([data-theme="light"]) .spc-card {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.14);
-    box-shadow: 0 2px 10px rgba(26, 25, 23, 0.05);
+    background: #FAF7F0;
+    border-color: rgba(26, 25, 23, 0.12);
+    box-shadow: 0 4px 18px rgba(26, 25, 23, 0.045);
   }
 
   .spc-bg-svg {
@@ -282,21 +284,21 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
-    color: var(--ink);
+    color: var(--t-1);
   }
 
   /* Engineering nameplate */
   .spc-eng {
     background:
-      linear-gradient(135deg, rgba(201, 162, 75, 0.05) 0%, transparent 55%),
-      var(--surface-2);
-    border-color: rgba(201, 162, 75, 0.24);
+      linear-gradient(135deg, rgba(201, 162, 75, 0.06) 0%, transparent 55%),
+      var(--bg-3);
+    border-color: rgba(201, 162, 75, 0.18);
   }
   :global([data-theme="light"]) .spc-eng {
     background:
-      linear-gradient(135deg, rgba(140, 106, 36, 0.06) 0%, transparent 55%),
-      #F6F2E8;
-    border-color: rgba(26, 25, 23, 0.18);
+      linear-gradient(135deg, rgba(140, 106, 36, 0.045) 0%, transparent 55%),
+      #FAF7F0;
+    border-color: rgba(26, 25, 23, 0.12);
   }
   .spc-eng-top, .spc-eng-foot, .spc-id-top, .spc-id-foot {
     position: relative;
@@ -330,7 +332,7 @@
   .spc-title {
     font-size: 15.5px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -354,18 +356,18 @@
     flex-shrink: 0;
   }
   .spc-chip {
-    font-size: 10.5px;
+    font-size: 11px;
     padding: 3px 8px;
-    border-radius: 5px;
-    background: rgba(201, 162, 75, 0.12);
+    border-radius: var(--r-micro, 5px);
+    background: var(--act);
     color: var(--gold);
-    border: 1px solid rgba(201, 162, 75, 0.25);
+    border: none;
     letter-spacing: 0.02em;
   }
   .spc-chip.subtle {
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--ink-2);
-    border-color: var(--border);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--t-2);
+    border: none;
   }
   :global([data-theme="light"]) .spc-chip.subtle {
     background: rgba(26, 25, 23, 0.04);
@@ -389,7 +391,7 @@
   }
   .spc-foot-meta {
     font-size: 12px;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
 
   /* Pass (Ticket / Membership stub) */
@@ -400,7 +402,7 @@
   .spc-ambient {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 14% 24%, color-mix(in srgb, var(--spc-brand) 16%, transparent) 0%, transparent 62%);
+    background: radial-gradient(circle at 14% 24%, color-mix(in srgb, var(--spc-brand) calc(var(--av-dark-glow-alpha, 0.08) * 100%), transparent) 0%, transparent 64%);
     pointer-events: none;
   }
   .spc-notch {
@@ -409,8 +411,8 @@
     width: 12px;
     height: 12px;
     border-radius: 50%;
-    background: var(--bg);
-    border: 1px solid var(--border);
+    background: var(--bg-0);
+    border: 1px solid var(--l-2);
     transform: translateY(-50%);
     z-index: 2;
   }
@@ -457,7 +459,7 @@
     text-align: right;
   }
   .spc-stub-k {
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 0.06em;
     color: var(--muted);
   }
@@ -470,11 +472,11 @@
   .spc-stub-price small {
     font-size: 11px;
     font-weight: 500;
-    color: var(--ink-2);
+    color: var(--t-2);
     margin-left: 1px;
   }
   .spc-stub-date {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--muted);
   }
   .spc-stub-free {
@@ -484,9 +486,9 @@
   .spc-stub-add {
     margin-top: 3px;
     padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(201, 162, 75, 0.35);
-    background: rgba(201, 162, 75, 0.1);
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--act);
     color: var(--gold);
     font-size: 11px;
     cursor: pointer;
@@ -500,12 +502,12 @@
   /* Identity credential */
   .spc-id {
     background:
-      linear-gradient(125deg, color-mix(in srgb, var(--spc-brand) 9%, transparent) 0%, transparent 52%),
-      var(--surface-2);
+      linear-gradient(125deg, color-mix(in srgb, var(--spc-brand) calc(var(--av-dark-glow-alpha, 0.08) * 100%), transparent) 0%, transparent 52%),
+      var(--bg-2);
   }
   :global([data-theme="light"]) .spc-id {
     background:
-      linear-gradient(125deg, color-mix(in srgb, var(--spc-brand) 8%, transparent) 0%, transparent 52%),
+      linear-gradient(125deg, color-mix(in srgb, var(--spc-brand) calc(var(--av-light-glow-max-alpha, 0.045) * 100%), transparent) 0%, transparent 52%),
       #FBF8F1;
   }
   .spc-sso-pill {
@@ -513,35 +515,30 @@
     align-items: center;
     gap: 6px;
     padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(96, 165, 250, 0.35);
-    background: rgba(96, 165, 250, 0.1);
-    color: #7BB4F8;
+    border-radius: var(--r-control, 7px);
+    border: none;
+    background: var(--steel-bg);
+    color: var(--steel);
     font-size: 11.5px;
     cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease;
-  }
-  :global([data-theme="light"]) .spc-sso-pill {
-    color: #1D4ED8;
-    background: rgba(37, 99, 235, 0.08);
-    border-color: rgba(37, 99, 235, 0.28);
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .spc-sso-pill:hover {
-    background: rgba(96, 165, 250, 0.18);
+    background: var(--steel-bd);
   }
   .spc-entry-pill {
     display: inline-flex;
     align-items: center;
     gap: 7px;
     font-size: 11.5px;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
   .spc-entry-k {
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(255, 255, 255, 0.05);
     color: var(--muted);
-    font-size: 10.5px;
+    font-size: 11px;
   }
   :global([data-theme="light"]) .spc-entry-k {
     background: rgba(26, 25, 23, 0.06);
@@ -555,14 +552,48 @@
   .spc-prof-pill, .spc-price-pill {
     font-size: 11px;
     padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border);
-    color: var(--ink-2);
+    border-radius: var(--r-micro, 5px);
+    background: rgba(255, 255, 255, 0.05);
+    border: none;
+    color: var(--t-2);
+  }
+  :global([data-theme="light"]) .spc-prof-pill {
+    background: rgba(26, 25, 23, 0.05);
   }
   .spc-price-pill {
     color: var(--gold);
-    border-color: rgba(201, 162, 75, 0.28);
-    background: rgba(201, 162, 75, 0.08);
+    background: var(--act);
+  }
+
+  .spc-ridge {
+    pointer-events: none;
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 1px;
+    z-index: 2;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 248, 235, var(--av-dark-ridge-alpha, 0.1)) 20%,
+      rgba(255, 248, 235, var(--av-dark-ridge-alpha, 0.1)) 80%,
+      transparent 100%
+    );
+  }
+  :global([data-theme="light"]) .spc-ridge {
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(26, 25, 23, 0.08) 20%,
+      rgba(26, 25, 23, 0.08) 80%,
+      transparent 100%
+    );
+  }
+  :global([data-theme="light"]) .spc-ambient {
+    background: radial-gradient(circle at 14% 24%, color-mix(in srgb, var(--spc-brand) calc(var(--av-light-glow-max-alpha, 0.045) * 100%), transparent) 0%, transparent 64%);
+  }
+  .spc-stub-price, .spc-price-pill {
+    font-variant-numeric: tabular-nums;
   }
 </style>

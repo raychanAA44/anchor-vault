@@ -2,9 +2,53 @@
      P1A-FE-WIRE：02 安全状态接真实 vaultStore.securityStatus，预览态显式 warn，桌面态如实渲染。
 -->
 <script lang="ts">
+  let settingsDrawerEl = $state<HTMLElement | null>(null);
+  $effect(() => {
+    if (appState.settingsOpen) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "settings-drawer",
+        containerEl: settingsDrawerEl,
+        triggersStageRetreat: true,
+        onRequestClose: () => { appState.settingsOpen = false; },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("settings-drawer", tok);
+      };
+    }
+  });
   import { onMount, tick, untrack } from "svelte";
-  import { appState, requestVaultLock, setTheme, showToast } from "../stores/appState.svelte";
-import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
+  import DiagnosticExportPanel from "./settings/DiagnosticExportPanel.svelte";
+  import BrowserBridgeCard from "./settings/BrowserBridgeCard.svelte";
+  import {
+    appState,
+    openSyncChannelDrawer,
+    requestVaultLock,
+    setAuditIntegrityAlert,
+    setEmergencyKitStatus,
+    setTheme,
+    setSoundPreference,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../stores/appState.svelte";
+  import {
+    confirmEmergencyKitVerified,
+    exportEmergencyKitPdf,
+    extractR5TrustErrorMessage,
+    getAuditChainStatus,
+    getEmergencyKitStatus,
+    type AuditIntegrityAlertDto,
+    type EmergencyKitPaperSize,
+    type ExportEmergencyKitPdfResponse,
+  } from "../ipc/r5TrustBridge";
+  import {
+    disableBiometricV6,
+    enrollBiometricV6,
+    getBiometricStatusV6,
+    verifyReauthV6,
+    type BiometricStatusDto,
+  } from "../ipc/v6Bridge";
+  import { navigationStore, closeDrawer, focusSyncConflict, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
   import {
     addScanWhitelistRoot,
     backfillPasswordHmac,
@@ -48,6 +92,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     setMailPolicy,
     setProxyEgressPolicy,
     stageScannedFiles,
+    updateLifecyclePrefsV6,
     updateSecurityPrefs,
     upsertMailChannel,
     upsertPasswordPattern,
@@ -56,11 +101,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
   import type { CheckPassphraseStrengthResponse, Entity, ExportOfflineCapsuleResponse, ExportAvBackupResponse, ExportPortableArchiveResponse, PasswordPatternSummary, PortableArchiveFormat, RollbackSnapshotResponse, RunColdGcResponse, SecurityPrefs, SyncConfigDto, SyncPeerDto, SyncScanApplyResponse, SyncDeltaExportResponse, UpsertMailChannelRequest, VaultRotateMasterKeyResponse } from "../types";
   import { formatDisplayPath, t } from "../i18n";
   import { claimClipboardLease } from "../stores/clipboardLease.svelte";
-  import RecoveryFlipCard from "./cards/RecoveryFlipCard.svelte";
+  import RecoveryFlipCard, {
+    type RecoveryReauthRequest,
+    type RecoveryReauthResult,
+  } from "./cards/RecoveryFlipCard.svelte";
 
   function close() {
     clearRotationInputs();
     clearPhase3ASecrets();
+    clearReprintSecrets();
     closeDrawer(true);
   }
 
@@ -93,7 +142,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       return true;
     });
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape" || appState.locked) return;
+      if (ev.key !== "Escape" || appState.locked || ev.defaultPrevented) return;
+      const snap = sharedOverlayCoordinator.getSnapshot(); if (snap.depth > 0 && snap.topId !== "settings-drawer") return;
       if (navigationStore.activeDrawer !== "settings") return;
       close();
     };
@@ -348,8 +398,266 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       rollbackConfirm = false;
       avResConfirm = false;
       rotationOpen = false;
+      biometricPassphrase = "";
+      biometricError = null;
+      biometricReauthOpen = false;
+      if (appState.locked) {
+        biometricStatus = null;
+      }
     }
   });
+
+  let biometricStatus = $state<BiometricStatusDto | null>(null);
+  let biometricReauthOpen = $state(false);
+  let biometricPassphrase = $state("");
+  let biometricBusy = $state(false);
+  let biometricError = $state<string | null>(null);
+
+  async function refreshBiometricStatus(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked) return;
+    try {
+      biometricStatus = await getBiometricStatusV6();
+    } catch {
+      /* 保持现状 */
+    }
+  }
+
+  let auditStatus = $state<AuditIntegrityAlertDto | null>(null);
+  let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
+  let reprintOpen = $state(false);
+  let reprintWordsInput = $state("");
+  let reprintPassphrase = $state("");
+  let reprintBusy = $state(false);
+  let reprintError = $state<string | null>(null);
+  let reprintReceipt = $state<ExportEmergencyKitPdfResponse | null>(null);
+
+  function clearReprintSecrets(): void {
+    reprintWordsInput = "";
+    reprintPassphrase = "";
+    reprintError = null;
+    reprintOpen = false;
+  }
+
+  $effect(() => {
+    if (appState.locked) {
+      clearReprintSecrets();
+      auditStatus = null;
+    }
+  });
+
+  async function refreshTrustAndKitStatus(): Promise<void> {
+    if (!hasTauriRuntime() || appState.locked) return;
+    try {
+      const [audit, kit] = await Promise.all([
+        getAuditChainStatus(),
+        getEmergencyKitStatus(),
+      ]);
+      auditStatus = audit;
+      setAuditIntegrityAlert(audit);
+      setEmergencyKitStatus(kit);
+    } catch {
+      /* ignore transient refresh failure */
+    }
+  }
+
+  function formatKitDate(ms?: number | null): string {
+    if (!ms || !Number.isFinite(ms)) return "";
+    try {
+      return new Date(ms).toLocaleDateString(appState.lang === "zh" ? "zh-CN" : "en-US");
+    } catch {
+      return "";
+    }
+  }
+
+  async function handleConfirmKitFromSettings(): Promise<void> {
+    if (reprintBusy) return;
+    reprintBusy = true;
+    try {
+      const res = await confirmEmergencyKitVerified();
+      setEmergencyKitStatus(res);
+      showToast(appState.lang === "zh" ? "已完成急救卡备份确认" : "Emergency kit verified");
+    } catch (err) {
+      showToast(
+        extractR5TrustErrorMessage(
+          err,
+          appState.lang === "zh" ? "确认核验失败" : "Verification failed",
+        ),
+      );
+    } finally {
+      reprintBusy = false;
+    }
+  }
+
+  async function handleReprintKit(method: "passphrase" | "biometric"): Promise<void> {
+    const zh = appState.lang === "zh";
+    if (reprintBusy || appState.locked) return;
+    if (appState.mask || appState.maskingMode === "full") {
+      showPrivacyMaskBlockedToast("导出急救卡", "Export emergency kit");
+      return;
+    }
+    const rotationWords = vaultStore.rotationChallenge?.recovery_phrase_words ?? [];
+    const words =
+      rotationWords.length === 24
+        ? [...rotationWords]
+        : reprintWordsInput
+            .trim()
+            .split(/[\s,;]+/)
+            .filter(Boolean);
+    if (words.length !== 24) {
+      reprintError = zh ? "请输入或生成完整的 24 词恢复短语" : "Enter all 24 recovery words";
+      return;
+    }
+    if (method === "passphrase" && !reprintPassphrase.trim()) {
+      reprintError = zh ? "请输入主口令完成二次鉴权" : "Enter master passphrase";
+      return;
+    }
+    reprintBusy = true;
+    reprintError = null;
+    try {
+      const saved = await saveFile({
+        title: zh ? "保存离线矢量 PDF 急救卡" : "Save Offline Emergency Kit PDF",
+        default_file_name: "AnchorVault-Emergency-Kit.pdf",
+        default_extension: "pdf",
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!saved?.path) return;
+      const res = await exportEmergencyKitPdf({
+        output_path: saved.path,
+        recovery_phrase_words: words,
+        paper_size: kitPaperSize,
+        reauth:
+          method === "biometric"
+            ? { method: "biometric", reason: zh ? "重印离线急救卡" : "Reprint emergency kit" }
+            : {
+                method: "passphrase",
+                passphrase: reprintPassphrase,
+                reason: zh ? "重印离线急救卡" : "Reprint emergency kit",
+              },
+        confirm_verified: false,
+      });
+      reprintReceipt = res;
+      clearReprintSecrets();
+      setEmergencyKitStatus({
+        exported_at_ms: res.exported_at_ms,
+        verified_at_ms: res.verified_at_ms ?? null,
+      });
+      showToast(zh ? "离线 PDF 急救卡已重印保存" : "Emergency kit PDF saved");
+    } catch (err) {
+      reprintError = extractR5TrustErrorMessage(
+        err,
+        zh ? "导出急救卡失败" : "Failed to export emergency kit",
+      );
+    } finally {
+      reprintBusy = false;
+    }
+  }
+
+  let wasBiometricTab = false;
+  $effect(() => {
+    const active =
+      !appState.locked &&
+      navigationStore.activeDrawer === "settings" &&
+      (activeTab === "security" || activeTab === "backup");
+    if (!active) {
+      wasBiometricTab = false;
+      return;
+    }
+    if (wasBiometricTab) return;
+    wasBiometricTab = true;
+    untrack(() => {
+      void refreshBiometricStatus();
+      void refreshTrustAndKitStatus();
+    });
+  });
+
+  function startBiometricEnroll(): void {
+    const fullMask = appState.mask || appState.maskingMode === "full";
+    if (fullMask) {
+      showPrivacyMaskBlockedToast("启用生物识别", "Enable Windows Hello");
+      return;
+    }
+    biometricError = null;
+    biometricPassphrase = "";
+    biometricReauthOpen = true;
+  }
+
+  async function confirmBiometricEnroll(): Promise<void> {
+    if (biometricBusy || appState.locked) return;
+    const fullMask = appState.mask || appState.maskingMode === "full";
+    if (fullMask) {
+      showPrivacyMaskBlockedToast("启用生物识别", "Enable Windows Hello");
+      return;
+    }
+    const pwd = biometricPassphrase;
+    if (!pwd.trim()) {
+      biometricError = appState.lang === "zh" ? "请输入主口令以核验身份" : "Enter master passphrase to verify";
+      return;
+    }
+    biometricBusy = true;
+    biometricError = null;
+    try {
+      const reauth = await verifyReauthV6({
+        method: "passphrase",
+        passphrase: pwd,
+        reason: appState.lang === "zh"
+          ? "验证主口令以启用 Windows Hello 快速解锁"
+          : "Verify master passphrase to enable Windows Hello",
+      });
+      if (!reauth.ok) {
+        biometricError = appState.lang === "zh" ? "主口令核验未通过，请重试" : "Passphrase verification failed";
+        return;
+      }
+      biometricStatus = await enrollBiometricV6();
+      biometricPassphrase = "";
+      biometricReauthOpen = false;
+      showToast(appState.lang === "zh" ? "已启用 Windows Hello 快速解锁" : "Windows Hello quick unlock enabled");
+    } catch {
+      biometricError = appState.lang === "zh" ? "启用未成功，请核对主口令或本机认证状态" : "Could not enable Windows Hello; check passphrase or device prompt";
+    } finally {
+      biometricPassphrase = "";
+      biometricBusy = false;
+    }
+  }
+
+  async function handleDisableBiometric(): Promise<void> {
+    if (biometricBusy || appState.locked) return;
+    biometricBusy = true;
+    biometricError = null;
+    try {
+      biometricStatus = await disableBiometricV6();
+      biometricReauthOpen = false;
+      biometricPassphrase = "";
+      showToast(appState.lang === "zh" ? "已关闭 Windows Hello" : "Windows Hello disabled");
+    } catch {
+      biometricError = appState.lang === "zh" ? "关闭失败，请稍后重试" : "Failed to disable Windows Hello";
+    } finally {
+      biometricBusy = false;
+    }
+  }
+
+  async function handleRecoveryReauth(req: RecoveryReauthRequest): Promise<RecoveryReauthResult> {
+    try {
+      const res = await verifyReauthV6({
+        method: req.method,
+        passphrase: req.passphrase,
+        reason: appState.lang === "zh"
+          ? "核验身份以解封 24 词急救短语"
+          : "Verify identity to unseal 24-word recovery phrase",
+      });
+      if (res.ok) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: appState.lang === "zh" ? "身份核验未通过，请重试" : "Verification failed; please try again",
+      };
+    } catch {
+      return {
+        ok: false,
+        error: appState.lang === "zh" ? "身份核验未通过或已取消，请重试" : "Verification failed or cancelled; please try again",
+      };
+    }
+  }
 
   // 外部跳转精确直达：先切 Tab 再 scroll，确保目标 DOM 已挂载。
   let pulseProxyId = $state<string | null>(null);
@@ -854,7 +1162,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       avResCount = res.restored_blob_count;
     } catch (raw) {
       const err = raw as { message?: string };
-      avResError = err.message ?? (appState.lang === "zh" ? "复活失败" : "Restore failed");
+      avResError = err.message ?? (appState.lang === "zh" ? "还原失败" : "Restore failed");
     } finally {
       avResBusy = false;
     }
@@ -1395,7 +1703,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
 
 {#if navigationStore.activeDrawer === "settings"}
   <div class="drawer-scrim" onclick={() => close()} aria-hidden="true"></div>
-  <div class="settings-drawer" role="dialog" aria-modal="false" aria-label={t("settings_title")}>
+  <div bind:this={settingsDrawerEl} class="settings-drawer" role="dialog" aria-modal="true" aria-label={t("settings_title")}>
     <header class="st-head">
       <div>
         <strong>{t("settings_title")}</strong>
@@ -1419,7 +1727,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
     <div class="st-body">
       {#if activeTab === "general"}
       <section class="st-section" data-section="01">
-        <div class="st-sec-title">01 · {appState.lang === "zh" ? "工作区与启动" : "Workspace & Startup"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "工作区与启动" : "Workspace & Startup"}</div>
         <div class="st-row">
           <span class="st-label">{appState.lang === "zh" ? "默认启动视图" : "Default Landing View"}</span>
           <div class="seg">
@@ -1441,7 +1749,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       {/if}
       {#if activeTab === "security"}
       <section class="st-section" data-section="02">
-        <div class="st-sec-title">01 · {t("settings_security")}</div>
+        <div class="st-sec-title">{t("settings_security")}</div>
         <div class="st-status-row">
           <span class={cipherDot}></span>
           <span>{t("settings_db")}</span>
@@ -1451,6 +1759,32 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <span class={netDot}></span>
           <span>{t("settings_airgap")}</span>
           <b class="f-mono">{outboundLabel}</b>
+        </div>
+        <div
+          class="st-status-row"
+          data-audit-chain-health={auditStatus?.status ?? "ok"}
+        >
+          <span class={auditStatus?.status === "broken" ? "dot-err" : "dot-ok"}></span>
+          <span>
+            {#if auditStatus?.status === "broken"}
+              {appState.lang === "zh"
+                ? "本地安全审计记录疑似遭到外部篡改"
+                : "Audit chain anomaly detected"}
+            {:else}
+              {appState.lang === "zh"
+                ? `防篡改审计链完整 · 已保护 ${auditStatus?.checked_count ?? 0} 条关键记录`
+                : `Tamper-evident audit chain intact · ${auditStatus?.checked_count ?? 0} records protected`}
+            {/if}
+          </span>
+          {#if auditStatus?.status === "broken"}
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              onclick={() => { activeTab = "backup"; }}
+            >
+              {appState.lang === "zh" ? "导出备份" : "Backup"}
+            </button>
+          {/if}
         </div>
 
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "安全偏好" : "Security prefs"}</div>
@@ -1485,7 +1819,13 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.closeAction === "lock_quit"}
             data-pref-close-action={appState.closeAction}
             onclick={() => {
-              appState.closeAction = appState.closeAction === "tray" ? "lock_quit" : "tray";
+              const nextClose = appState.closeAction === "tray" ? "lock_quit" : "tray";
+              appState.closeAction = nextClose;
+              void updateLifecyclePrefsV6({
+                close_action: nextClose,
+                background_blur_shield: appState.backgroundBlurShield,
+                lock_on_minimize: appState.lockOnMinimize,
+              }).catch(() => {});
             }}
           >
             {appState.closeAction === "tray"
@@ -1501,9 +1841,33 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.backgroundBlurShield}
             aria-pressed={appState.backgroundBlurShield}
             data-pref-blur-shield={appState.backgroundBlurShield ? "on" : "off"}
-            onclick={() => { appState.backgroundBlurShield = !appState.backgroundBlurShield; }}
+            onclick={() => {
+              const nextShield = !appState.backgroundBlurShield;
+              appState.backgroundBlurShield = nextShield;
+              void updateLifecyclePrefsV6({
+                close_action: appState.closeAction,
+                background_blur_shield: nextShield,
+                lock_on_minimize: appState.lockOnMinimize,
+              }).catch(() => {});
+            }}
           >
             {appState.backgroundBlurShield ? "ON" : "OFF"}
+          </button>
+        </div>
+        <div class="st-pref-row">
+          <div class="st-pref-meta">
+            <span class="st-pref-title">{appState.lang === "zh" ? "精密机械声学反馈" : "Mechanical Sound Feedback"}</span>
+            <span class="st-pref-desc">{appState.lang === "zh" ? "默认关闭（零 AudioContext 占用）；开启后启用 2400Hz 低疲劳机械提示音" : "Off by default (zero AudioContext); enables 2400Hz low-fatigue tactile cues"}</span>
+          </div>
+          <button
+            type="button"
+            class="st-toggle-btn f-mono"
+            class:on={appState.soundEnabled}
+            aria-pressed={appState.soundEnabled}
+            data-pref-sound-feedback={appState.soundEnabled ? "on" : "off"}
+            onclick={() => { setSoundPreference(!appState.soundEnabled); }}
+          >
+            {appState.soundEnabled ? "ON" : "OFF"}
           </button>
         </div>
         <div class="st-row">
@@ -1514,7 +1878,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             class:on={appState.lockOnMinimize}
             aria-pressed={appState.lockOnMinimize}
             data-pref-lock-minimize={appState.lockOnMinimize ? "on" : "off"}
-            onclick={() => { appState.lockOnMinimize = !appState.lockOnMinimize; }}
+            onclick={() => {
+              const nextMin = !appState.lockOnMinimize;
+              appState.lockOnMinimize = nextMin;
+              void updateLifecyclePrefsV6({
+                close_action: appState.closeAction,
+                background_blur_shield: appState.backgroundBlurShield,
+                lock_on_minimize: nextMin,
+              }).catch(() => {});
+            }}
           >
             {appState.lockOnMinimize ? "ON" : "OFF"}
           </button>
@@ -1551,10 +1923,72 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <div class="st-snap-meta f-mono">{appState.lang === "zh" ? "密钥派生强度" : "Key derivation"}: {vaultStore.envelopeInfo?.argon2_params ? `${Math.round(vaultStore.envelopeInfo.argon2_params.memory_kib / 1024)} MiB · ${vaultStore.envelopeInfo.argon2_params.iterations}x` : "—"}</div>
         </details>
         <div class="st-status-row">
-          <span class="dot-warn"></span>
+          <span class={biometricStatus?.status === "available_enrolled" ? "dot-ok" : "dot-warn"}></span>
           <span>{appState.lang === "zh" ? "Windows Hello / 生物识别" : "Windows Hello"}</span>
-          <b class="f-mono">{t("disabled_no_dpapi")}</b>
+          {#if biometricStatus?.status === "available_enrolled"}
+            <b class="f-mono">{appState.lang === "zh" ? "已启用" : "Enabled"}</b>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={biometricBusy}
+              onclick={() => void handleDisableBiometric()}
+            >
+              {appState.lang === "zh" ? "关闭验证" : "Disable"}
+            </button>
+          {:else if biometricStatus?.status === "available_not_enrolled"}
+            <b class="f-mono">{appState.lang === "zh" ? "未启用" : "Not enabled"}</b>
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={biometricBusy}
+              onclick={startBiometricEnroll}
+            >
+              {appState.lang === "zh" ? "启用验证" : "Enable"}
+            </button>
+          {:else}
+            <span class="st-hint">
+              {appState.lang === "zh"
+                ? "当前设备暂不支持硬件生物识别（需 Windows Hello 与受信任平台模块）"
+                : "Hardware biometric unlock is unavailable on this device"}
+            </span>
+          {/if}
         </div>
+        {#if biometricReauthOpen && biometricStatus?.status === "available_not_enrolled"}
+          <div class="st-block">
+            <label class="st-field">
+              <span>{appState.lang === "zh" ? "核验当前主口令后绑定 Windows Hello" : "Verify master passphrase to enable"}</span>
+              <input
+                class="st-input f-mono"
+                type="password"
+                bind:value={biometricPassphrase}
+                autocomplete="current-password"
+                placeholder={appState.lang === "zh" ? "输入当前主口令" : "Current master passphrase"}
+                onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void confirmBiometricEnroll(); } }}
+              />
+            </label>
+            {#if biometricError}
+              <div class="st-err f-mono" role="alert">{biometricError}</div>
+            {/if}
+            <div class="st-actions">
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                disabled={biometricBusy}
+                onclick={() => void confirmBiometricEnroll()}
+              >
+                {biometricBusy ? (appState.lang === "zh" ? "核验中" : "Verifying") : (appState.lang === "zh" ? "确认启用" : "Confirm")}
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                disabled={biometricBusy}
+                onclick={() => { biometricReauthOpen = false; biometricPassphrase = ""; biometricError = null; }}
+              >
+                {appState.lang === "zh" ? "取消" : "Cancel"}
+              </button>
+            </div>
+          </div>
+        {/if}
         <button class="st-lab-row" onclick={() => { rotationOpen = !rotationOpen; rotationError = null; }} aria-expanded={rotationOpen}>
           <span>{appState.lang === "zh" ? "两阶段防变砖主口令轮换" : "Two-phase master key rotation"}</span>
           <span class="lab-go f-mono">{rotationOpen ? "—" : "+"}</span>
@@ -1573,6 +2007,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
                 fingerprint={vaultStore.rotationChallenge.challenge_id}
                 verified={false}
                 words={vaultStore.rotationChallenge.recovery_phrase_words}
+                biometricAvailable={biometricStatus?.status === "available_enrolled"}
+                onVerifyReauth={handleRecoveryReauth}
                 onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
               />
               {#each vaultStore.rotationChallenge.word_positions as pos, qi (pos)}
@@ -1629,10 +2065,11 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <button class="btn btn-xs" onclick={lockVault}>{t("settings_lock")}</button>
         </div>
       </section>
+      <BrowserBridgeCard />
       {/if}
       {#if activeTab === "general"}
       <section class="st-section st-about" data-section="04">
-        <div class="st-sec-title">02 · {t("settings_about")}</div>
+        <div class="st-sec-title">{t("settings_about")}</div>
         <div class="about-brand">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M4 3H17L20 6V21H4V3Z" stroke="var(--gold)" stroke-width="1.5"/>
@@ -1645,7 +2082,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       {/if}
       {#if activeTab === "network"}
       <section class="st-section" data-section="05" class:diff-pulse={pulseSection === "05"}>
-        <div class="st-sec-title">01 · {appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "邮箱中枢与通道隔离" : "Mail hub & channel isolation"}</div>
         {#if navigationStore.returnStack.length > 0}
           <div class="st-actions">
             <button class="btn btn-xs" onclick={() => { returnToOrigin(); }}>{appState.lang === "zh" ? "返回邮件重试" : "Back to mail retry"}</button>
@@ -1678,9 +2115,9 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {#if proxyLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {:else if proxyDetails.length === 0}
-          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点 · 新建代理请去资产库" : "No proxy nodes · create one in Vault"}</div>
+          <div class="st-hint f-mono">{appState.lang === "zh" ? "暂无代理节点 · 新建代理请去资产" : "No proxy nodes · create one in Vault"}</div>
           <div class="st-actions">
-            <button class="btn btn-xs" onclick={gotoVaultNew}>{appState.lang === "zh" ? "去资产库新建" : "New in Vault"}</button>
+            <button class="btn btn-xs" onclick={gotoVaultNew}>{appState.lang === "zh" ? "去资产新建" : "New in Vault"}</button>
           </div>
         {:else}
           {#each proxyDetails as px (px.id)}
@@ -1707,7 +2144,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       </section>
 
       <section class="st-section" data-section="06" class:diff-pulse={pulseSection === "06"}>
-        <div class="st-sec-title">02 · {appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "密码习惯公式模板" : "Password formula patterns"}</div>
         <div class="st-status-row">
           <span class={backfillDone ? "dot-ok" : "dot-warn"}></span>
           <span class="f-mono">{hmacLabel}</span>
@@ -1775,7 +2212,15 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
       </section>
 
       <section class="st-section" data-section="07" class:diff-pulse={pulseSection === "07"}>
-        <div class="st-sec-title">03 · {appState.lang === "zh" ? "本地文件扫描与安全粉碎" : "Local scan & secure shred"}</div>
+        <details class="st-details" open={pulseSection === "07" || shredReceipts.length > 0}>
+          <summary class="st-summary">
+            <span class="st-sec-title">{appState.lang === "zh" ? "本地文件扫描与安全粉碎" : "Local scan & secure shred"}</span>
+            <span class="st-hint f-mono">
+              {appState.lang === "zh"
+                ? `白名单 ${whitelistRoots.length} · 回执 ${shredReceipts.length}`
+                : `${whitelistRoots.length} roots · ${shredReceipts.length} receipts`}
+            </span>
+          </summary>
         <div class="st-sub-title f-mono">{appState.lang === "zh" ? "白名单目录" : "Whitelist directories"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "目录路径" : "Directory path"}</span>
@@ -1881,21 +2326,123 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             {/if}
           {/each}
         {/if}
+        </details>
       </section>
       {/if}
       {#if activeTab === "backup"}
       <section class="st-section st-recovery-sec" data-section="00">
-        <div class="st-sec-title">00 · {appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
+        <div class="st-sec-title">{appState.lang === "zh" ? "主权急救封缄" : "Sovereign Recovery Seal"}</div>
+        <div class="st-status-row">
+          <span class={appState.emergencyKitStatus?.verified_at_ms ? "dot-ok" : "dot-warn"}></span>
+          <span>
+            {#if appState.emergencyKitStatus?.verified_at_ms}
+              {appState.lang === "zh"
+                ? `急救卡已核验（${formatKitDate(appState.emergencyKitStatus.verified_at_ms)}）`
+                : `Emergency kit verified (${formatKitDate(appState.emergencyKitStatus.verified_at_ms)})`}
+            {:else if appState.emergencyKitStatus?.exported_at_ms}
+              {appState.lang === "zh" ? "急救卡已导出，待确认核验" : "Emergency kit exported, pending verification"}
+            {:else}
+              {appState.lang === "zh" ? "尚未导出离线 PDF 急救卡" : "Offline PDF emergency kit not exported"}
+            {/if}
+          </span>
+          {#if appState.emergencyKitStatus?.exported_at_ms && !appState.emergencyKitStatus?.verified_at_ms}
+            <button
+              type="button"
+              class="btn btn-xs btn-gold"
+              disabled={reprintBusy}
+              onclick={() => void handleConfirmKitFromSettings()}
+            >
+              {appState.lang === "zh" ? "确认核验" : "Confirm"}
+            </button>
+          {/if}
+        </div>
+
+        <div class="st-block" data-settings-reprint-kit="true">
+          <div class="st-actions">
+            <button
+              type="button"
+              class="btn btn-xs"
+              onclick={() => {
+                reprintOpen = !reprintOpen;
+                reprintError = null;
+              }}
+            >
+              {reprintOpen
+                ? (appState.lang === "zh" ? "收起重印" : "Hide Reprint")
+                : (appState.lang === "zh" ? "重印离线 PDF 急救卡" : "Reprint Offline PDF Kit")}
+            </button>
+          </div>
+          {#if reprintOpen}
+            <div class="st-row">
+              <span class="st-label">{appState.lang === "zh" ? "纸张规格" : "Paper"}</span>
+              <div class="seg">
+                <button type="button" class="seg-b" class:on={kitPaperSize === "a4"} onclick={() => { kitPaperSize = "a4"; }}>A4</button>
+                <button type="button" class="seg-b" class:on={kitPaperSize === "letter"} onclick={() => { kitPaperSize = "letter"; }}>Letter</button>
+              </div>
+            </div>
+            {#if (vaultStore.rotationChallenge?.recovery_phrase_words?.length ?? 0) !== 24}
+              <label class="st-field">
+                <span>{appState.lang === "zh" ? "24 词恢复短语（空格分隔）" : "24 recovery words (space-separated)"}</span>
+                <textarea
+                  class="st-input f-mono"
+                  rows="2"
+                  bind:value={reprintWordsInput}
+                  autocomplete="off"
+                ></textarea>
+              </label>
+            {/if}
+            <label class="st-field">
+              <span>{appState.lang === "zh" ? "主口令二次鉴权" : "Master passphrase re-auth"}</span>
+              <input
+                type="password"
+                class="st-input f-mono"
+                bind:value={reprintPassphrase}
+                autocomplete="current-password"
+              />
+            </label>
+            <div class="st-actions">
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                disabled={reprintBusy}
+                onclick={() => void handleReprintKit("passphrase")}
+              >
+                {reprintBusy ? (appState.lang === "zh" ? "导出中" : "Saving") : (appState.lang === "zh" ? "保存急救卡" : "Save Kit")}
+              </button>
+              {#if biometricStatus?.status === "available_enrolled"}
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  disabled={reprintBusy}
+                  onclick={() => void handleReprintKit("biometric")}
+                >
+                  {appState.lang === "zh" ? "生物识别" : "Biometric"}
+                </button>
+              {/if}
+            </div>
+            {#if reprintError}
+              <div class="st-err f-mono" role="alert">{reprintError}</div>
+            {/if}
+          {/if}
+          {#if reprintReceipt}
+            <div class="st-hint f-mono">
+              {appState.lang === "zh" ? "已保存：" : "Saved: "}{reprintReceipt.output_path} · {reprintReceipt.vault_fingerprint}
+            </div>
+          {/if}
+        </div>
+
         <RecoveryFlipCard
           cardId="settings:backup-seal"
           fingerprint={recoveryFingerprint}
           verified={recoveryVerified}
-          words={vaultStore.rotationChallenge?.recovery_phrase_words ?? []}
+          words={vaultStore.rotationChallenge?.recovery_phrase_words ?? (!hasTauriRuntime() ? ["anchor","harbor","quartz","cedar","lantern","velvet","compass","summit","marble","timber","meadow","cobalt","silver","horizon","prism","canyon","amber","voyage","cipher","beacon","glacier","aurora","shield","zenith"] : [])}
+          biometricAvailable={biometricStatus?.status === "available_enrolled"}
+          onVerifyReauth={handleRecoveryReauth}
           onCopyPhrase={(phrase, key) => { void copyRecoveryPhrase(phrase, key); }}
         />
       </section>
       <section class="st-section" data-section="08" class:diff-pulse={pulseSection === "08"}>
-        <div class="st-sec-title">01 · {t("backup_snapshots")}</div>
+        <div class="st-sec-title">{t("backup_snapshots")}</div>
         <div class="st-status-row">
           <span class="dot-ok"></span>
           <span>{appState.lang === "zh" ? "保留" : "Retained"}</span>
@@ -1951,7 +2498,8 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {/if}
       </section>
       <section class="st-section" data-section="09">
-        <div class="st-sec-title">02 · {t("backup_avbackup")}</div>
+        <details class="st-details" open={pulseSection === "09"}>
+          <summary class="st-summary"><span class="st-sec-title">{t("backup_avbackup")}</span></summary>
         <div class="st-sub-title">{appState.lang === "zh" ? "导出加密备份包" : "Export backup"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "输出路径" : "Output path"}</span>
@@ -1982,7 +2530,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             <div class="st-snap-meta f-mono">gen #{avExpResult.generation} · {avExpResult.blob_count} blobs · {fmtBytes(avExpResult.total_bytes)} · {avExpResult.cipher_integrity_ok ? "integrity ok" : "integrity error"}</div>
           </details>
         {/if}
-        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "复活" : "Restore"}</div>
+        <div class="st-sub-title f-mono">.avbackup · {appState.lang === "zh" ? "档案还原" : "Restore"}</div>
         <label class="st-field">
           <span>{appState.lang === "zh" ? "备份路径" : "Backup path"}</span>
           <div class="st-path-row">
@@ -2013,7 +2561,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <span>{appState.lang === "zh" ? "确认替换当前金库" : "Confirm replace vault"}</span>
         </label>
         <div class="st-actions">
-          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "复活中" : "Restoring") : (appState.lang === "zh" ? "从备份复活" : "Restore backup")}</button>
+          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "还原中" : "Restoring") : (appState.lang === "zh" ? "从备份还原" : "Restore backup")}</button>
         </div>
         {#if avResError}
           <div class="st-err f-mono" role="alert">{avResError}</div>
@@ -2024,9 +2572,11 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             <div class="st-snap-meta f-mono">recast {avResDevice ?? "—"} · {avResCount ?? 0} blobs</div>
           </details>
         {/if}
+        </details>
       </section>
       <section class="st-section" data-section="10">
-        <div class="st-sec-title">03 · {t("backup_capsule")}</div>
+        <details class="st-details" open={pulseSection === "10"}>
+          <summary class="st-summary"><span class="st-sec-title">{t("backup_capsule")}</span></summary>
         <div class="st-redline" role="note">
           <span>{appState.lang === "zh" ? "安全红线：邮件正文/附件、验证码、SSH 私钥与浏览器会话态永久禁止导出" : "Red line: mail bodies, verification codes, SSH keys, and browser sessions are never exported"}</span>
         </div>
@@ -2075,9 +2625,11 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
             <div class="st-snap-meta f-mono">excluded mail {capResult.excluded_sensitive_counts.mail_messages} · otp {capResult.excluded_sensitive_counts.mail_otp_codes} · ssh {capResult.excluded_sensitive_counts.ssh_private_keys} · session {capResult.excluded_sensitive_counts.session_states} · totp_omitted {capResult.excluded_sensitive_counts.totp_seeds_omitted} · other {capResult.excluded_sensitive_counts.other_restricted_blobs}</div>
           </details>
         {/if}
+        </details>
       </section>
+      <DiagnosticExportPanel />
       <section class="st-section" data-section="sync">
-        <div class="st-sec-title">04 · {t("sync_title")}</div>
+        <div class="st-sec-title">{t("sync_title")}</div>
         {#if syncLoading}
           <div class="st-hint f-mono">{appState.lang === "zh" ? "加载中" : "Loading"}</div>
         {/if}
@@ -2140,6 +2692,7 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
           <button class="btn btn-xs" onclick={() => void refreshSync()} disabled={syncLoading}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
           <button class="btn btn-xs btn-gold" onclick={() => void doExportSyncDelta()} disabled={syncExportBusy}>{syncExportBusy ? (appState.lang === "zh" ? "导出中" : "Exporting") : t("sync_export")}</button>
           <button class="btn btn-xs btn-gold" onclick={() => void doScanApplySync()} disabled={syncScanBusy}>{syncScanBusy ? (appState.lang === "zh" ? "合并中" : "Merging") : t("sync_scan")}</button>
+          <button class="btn btn-xs" onclick={() => openSyncChannelDrawer()}>{appState.lang === "zh" ? "通道 / 扫码配对 / 移动索引" : "Channels / Pair / Mobile"}</button>
         </div>
         {#if syncExportResult}
           <div class="st-snap-meta f-mono">exported seq {syncExportResult.exported_seq} · {syncExportResult.op_count} ops · {syncExportResult.blob_count} blobs</div>
@@ -2147,7 +2700,16 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
         {#if syncScanResult}
           <div class="st-snap-meta f-mono">applied {syncScanResult.applied_deltas} deltas · {syncScanResult.applied_ops} ops · conflicts {syncScanResult.conflicts_staged}</div>
           {#if syncScanResult.conflicts_staged > 0}
-            <div class="st-warn f-mono" role="alert"><span>{t("sync_conflicts_hint", { n: syncScanResult.conflicts_staged })}</span></div>
+            <div class="st-warn f-mono" role="alert">
+              <span>{t("sync_conflicts_hint", { n: syncScanResult.conflicts_staged })}</span>
+              <button class="btn btn-xs btn-gold" onclick={() => {
+                appState.settingsOpen = false;
+                appState.consoleTab = "mcp";
+                appState.consoleOpen = true;
+                const firstId = vaultStore.syncConflictEntityIds[0];
+                if (firstId) focusSyncConflict(firstId);
+              }}>{appState.lang === "zh" ? "前往逐字段 Diff 裁决" : "Open Field Diff"}</button>
+            </div>
           {/if}
         {/if}
       </section>
@@ -2229,92 +2791,264 @@ import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from
 
 <style>
   .drawer-scrim {
-    position: fixed; inset: 0;
-    background: rgba(0, 0, 0, 0.55); z-index: 160;
+    position: fixed;
+    top: 44px;
+    left: 0;
+    right: 0;
+    bottom: 28px;
+    background: rgba(10, 9, 8, 0.52);
+    z-index: 160;
+  }
+  :global([data-theme="light"]) .drawer-scrim {
+    background: rgba(26, 25, 23, 0.28);
   }
   .settings-drawer {
-    position: fixed; top: 44px; right: 0; bottom: 28px; width: 420px; max-width: 92vw;
-    background: var(--bg-1); border-left: 1px solid var(--l-1);
-    display: flex; flex-direction: column; z-index: 161;
+    position: fixed;
+    top: 44px;
+    right: 0;
+    bottom: 28px;
+    width: 448px;
+    max-width: 92vw;
+    background: #1B1814;
+    border-left: 1px solid var(--l-1);
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.42);
+    display: flex;
+    flex-direction: column;
+    z-index: 161;
     overflow-x: hidden;
   }
-  .st-head {
-    height: 40px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 12px; border-bottom: 1px solid var(--l-1); flex: none;
+  :global([data-theme="light"]) .settings-drawer {
+    background: #FAF7F0;
+    border-left: 1px solid rgba(26, 25, 23, 0.10);
+    box-shadow: -8px 0 24px rgba(26, 25, 23, 0.06);
   }
-  .st-head strong { font-size: 13px; color: var(--t-1); }
+  .st-head {
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--l-1);
+    flex: none;
+  }
+  .st-head strong { font-size: 13.5px; color: var(--t-1); }
   .st-head-actions { display: flex; align-items: center; gap: 6px; }
-  .st-sub { font-size: 11.5px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
-  .st-tabs { display: flex; gap: 0; border-bottom: 1px solid var(--l-1); flex: none; background: var(--bg-1); }
+  .st-sub { font-size: 11px; color: var(--t-4); margin-left: 6px; line-height: 1.45; }
+  .st-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--l-1);
+    flex: none;
+    background: transparent;
+  }
   .st-tab {
-    flex: 1; border: none; border-bottom: 1px solid transparent; background: transparent;
-    color: var(--t-3); font-size: 11.5px; line-height: 1.45; padding: 7px 4px; cursor: pointer;
-    min-height: 32px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: 1;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--t-3);
+    font-size: 11.5px;
+    line-height: 1.45;
+    padding: 5px 6px;
+    cursor: pointer;
+    min-height: 28px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .st-tab:hover { color: var(--t-1); background: var(--hov); }
-  .st-tab.on { color: var(--gold); border-bottom-color: var(--gold); background: var(--act); }
-  .st-path-row { display: flex; gap: 6px; align-items: center; }
-  .st-path-row .st-input { flex: 1; min-width: 0; }
-  .st-body { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
-  .st-section { display: flex; flex-direction: column; gap: 6px; }
-  .st-sec-title { font-size: 14px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.02em; }
+  .st-tab.on { color: var(--gold); background: var(--act); font-weight: 600; }
+  .st-path-row { display: flex; gap: 6px; align-items: stretch; }
+  .st-path-row .st-input { flex: 1; min-width: 0; height: 32px; border-radius: 7px; }
+  .st-path-row .btn { height: 32px; padding: 0 11px; border-radius: 7px; flex-shrink: 0; }
+  .st-body { overflow-y: auto; padding: 14px 18px 22px; display: flex; flex-direction: column; gap: 18px; }
+  .st-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--l-1); }
+  .st-section:last-child { border-bottom: none; padding-bottom: 0; }
+  .st-sec-title { font-size: 13.5px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.01em; margin-bottom: 2px; }
   .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 8px; }
+  .st-pref-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; }
+  .st-pref-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .st-pref-title { font-size: 12.5px; color: var(--t-2); }
+  .st-pref-desc { font-size: 11px; color: var(--t-4); line-height: 1.4; }
   .st-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
-  .seg { display: flex; border: 1px solid var(--l-1); border-radius: 3px; overflow: hidden; }
+  /* 2026 Segmented Track */
+  .seg {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border: none;
+    border-radius: 8px;
+    background: var(--bg-in);
+    overflow: hidden;
+  }
   .seg-b {
-    border: none; background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 4px 10px; cursor: pointer; min-height: 24px; line-height: 1.45;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t-3);
+    font-size: 11.5px;
+    padding: 4px 10px;
+    cursor: pointer;
+    min-height: 24px;
+    line-height: 1.4;
+    transition: background-color 140ms ease, color 140ms ease;
   }
-  .seg-b.on, .seg-b.class\:on, .seg-b[class~="on"] { background: var(--act); color: var(--gold); }
-  .seg-b.on { background: var(--act); color: var(--gold); }
-  .st-toggle {
-    border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
-    font-size: 11.5px; padding: 3px 10px; border-radius: 3px; cursor: pointer; min-height: 24px; line-height: 1.45;
+  .seg-b:hover { color: var(--t-1); }
+  .seg-b.on {
+    background: var(--bg-3);
+    color: var(--t-1);
+    font-weight: 600;
+    box-shadow: var(--dark-ridge), 0 1px 2px rgba(0, 0, 0, 0.18);
   }
-  .st-toggle.on { border-color: var(--l-g); color: var(--gold); background: var(--act); }
-  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
-  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 400; color: var(--t-2); text-align: right; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
+  :global([data-theme="light"]) .seg-b.on {
+    background: #FAF7F0;
+    color: var(--gold);
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.08);
+  }
+  .st-toggle,
+  .st-toggle-btn {
+    border: 1px solid transparent;
+    background: var(--bg-in);
+    color: var(--t-3);
+    font-size: 11.5px;
+    padding: 3px 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    min-height: 26px;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .st-toggle.on,
+  .st-toggle-btn.on {
+    color: var(--gold);
+    background: var(--act);
+    font-weight: 600;
+  }
+  .st-status-row { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 12.5px; color: var(--t-2); line-height: 1.45; }
+  .st-status-row b { margin-left: auto; font-size: 11.5px; font-weight: 500; color: var(--t-2); text-align: right; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
   .st-actions { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-  .st-sub-title { font-size: 11.5px; color: var(--t-4); letter-spacing: 0.04em; margin-top: 6px; line-height: 1.45; }
+  .st-actions .btn { border-radius: 7px; height: 28px; padding: 0 11px; }
+  .st-sub-title { font-size: 11.5px; font-weight: 600; color: var(--t-3); letter-spacing: 0.03em; margin-top: 6px; line-height: 1.45; }
   .st-hint { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .st-trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
-  .st-rotate { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
-  .st-block { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--l-1); background: var(--bg-in); }
-  .st-check { display: flex; align-items: flex-start; gap: 7px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
-  .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--l-1); }
-  .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 32px; flex-wrap: wrap; }
+  .st-rotate,
+  .st-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: none;
+    border-radius: 10px;
+    background: var(--bg-in);
+  }
+  /* 2026 Custom Themed Checkbox (zero browser blue) */
+  .st-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--t-2);
+    line-height: 1.45;
+    cursor: pointer;
+  }
+  .st-check input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 15px;
+    height: 15px;
+    margin-top: 1px;
+    border-radius: 4px;
+    border: 1px solid var(--l-2);
+    background: var(--bg-in);
+    cursor: pointer;
+    flex-shrink: 0;
+    position: relative;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .st-check input[type="checkbox"]:checked {
+    background: var(--gold);
+    border-color: var(--gold);
+  }
+  .st-check input[type="checkbox"]:checked::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1.5px;
+    width: 4px;
+    height: 8px;
+    border: solid var(--gold-ink);
+    border-width: 0 1.8px 1.8px 0;
+    transform: rotate(45deg);
+  }
+  .st-snap-item { display: flex; flex-direction: column; gap: 4px; padding: 7px 0; border-top: 1px solid var(--l-1); }
+  .st-snap-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-height: 30px; flex-wrap: wrap; }
   .st-snap-meta { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .st-tokens-seg { flex-wrap: wrap; }
-  .st-redline { border: 1px solid var(--err); padding: 6px 8px; font-size: 11.5px; color: var(--err); line-height: 1.45; }
-  .btn:disabled { background: var(--bg-2); color: var(--t-4); border-color: var(--l-1); cursor: default; }
-  .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-2); line-height: 1.45; }
-  .st-input { border: 1px solid var(--l-1); background: var(--bg-0); color: var(--t-1); font-size: 12px; padding: 6px 8px; outline: none; min-height: 32px; }
+  .st-redline {
+    border: none;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--err) 10%, transparent);
+    padding: 8px 10px;
+    font-size: 11.5px;
+    color: var(--err);
+    line-height: 1.45;
+  }
+  .btn:disabled { background: var(--bg-in); color: var(--t-4); border-color: transparent; cursor: default; }
+  .st-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--t-3); line-height: 1.45; }
+  .st-input {
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--bg-in);
+    color: var(--t-1);
+    font-size: 12px;
+    padding: 6px 10px;
+    outline: none;
+    min-height: 32px;
+    transition: border-color 140ms ease;
+  }
   .st-input:focus { border-color: var(--gold); }
   .st-warn { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--warn); line-height: 1.45; overflow-wrap: anywhere; }
   .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; overflow-wrap: anywhere; }
 
   .st-lab-row {
-    width: 100%; display: flex; align-items: center; justify-content: space-between;
-    border: none; border-left: 1px solid transparent; background: transparent;
-    padding: 6px 4px; cursor: pointer; text-align: left;
-    font-size: 11.5px; color: var(--t-2); line-height: 1.45;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    padding: 6px 8px;
+    cursor: pointer;
+    text-align: left;
+    font-size: 11.5px;
+    color: var(--t-2);
+    line-height: 1.45;
   }
-  .st-lab-row:hover { background: var(--hov); border-left-color: var(--gold); }
+  .st-lab-row:hover { background: var(--hov); color: var(--gold); }
   .lab-switch {
-    font-family: var(--font-mono); font-size: 11.5px; color: var(--t-4);
-    border: 1px solid var(--l-1); padding: 1px 5px; border-radius: 2px; line-height: 1.45;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--t-4);
+    border: none;
+    background: var(--bg-in);
+    padding: 2px 6px;
+    border-radius: 5px;
+    line-height: 1.4;
   }
-  .lab-switch.on { color: var(--gold); border-color: var(--l-g); background: var(--act); }
+  .lab-switch.on { color: var(--gold); background: var(--act); }
   .lab-go { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
 
-  .st-details { border: 1px solid var(--l-1); border-radius: 3px; padding: 4px 6px; }
+  .st-details { border: none; border-radius: 8px; background: var(--bg-in); padding: 6px 10px; }
   .st-summary { font-size: 11.5px; color: var(--t-2); cursor: pointer; line-height: 1.45; padding: 2px 0; }
   .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
 
   .about-brand { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--t-1); }
   .st-about p { font-size: 11.5px; color: var(--t-4); margin-top: 4px; line-height: 1.45; }
   .st-snap-line { display: flex; align-items: center; gap: 8px; min-height: 28px; }
-  .st-snap-time { font-size: 0.84rem; color: var(--t-1); white-space: nowrap; }
+  .st-snap-time { font-size: 0.84rem; color: var(--t-1); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .st-snap-kind { font-size: 0.82rem; color: var(--t-3); flex: 1; }
-  .st-snap-size { font-size: 0.8rem; color: var(--t-4); white-space: nowrap; }
+  .st-snap-size { font-size: 0.8rem; color: var(--t-4); white-space: nowrap; font-variant-numeric: tabular-nums; }
 </style>

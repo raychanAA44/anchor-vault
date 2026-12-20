@@ -4,7 +4,9 @@
      - 内置紧凑历史时间轴微面板（由顶栏「历史」钮开关），支持一键复制旧值
 -->
 <script lang="ts">
-  import { appState } from "../../stores/appState.svelte";
+  import { onMount } from "svelte";
+  import { appState, showPrivacyMaskBlockedToast } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     vaultStore,
@@ -27,6 +29,7 @@
   } = $props();
 
   const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
   let editingField = $state<EditableAccountField | null>(null);
   let draftValue = $state("");
   let savedFlash = $state<string | null>(null);
@@ -40,7 +43,25 @@
     editingField = null;
   });
 
+  $effect(() => {
+    if (fullMaskBlocked && editingField === "password_value") {
+      cancelEdit();
+    }
+  });
+
+  onMount(() =>
+    registerDirtyGuard(
+      "inline-editor",
+      zh ? "原地编辑" : "Inline edit",
+      () => editingField !== null,
+    ),
+  );
+
   function startEdit(field: EditableAccountField, currentVal: string) {
+    if (fullMaskBlocked && field === "password_value") {
+      showPrivacyMaskBlockedToast("编辑明文密码", "Edit plaintext password");
+      return;
+    }
     editingField = field;
     draftValue = currentVal;
   }
@@ -74,9 +95,13 @@
   }
 
   function copyVal(leaseKey: string, val: string, label: string) {
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("复制明文字段", "Copy plaintext field");
+      return;
+    }
     if (!val) return;
     try { navigator.clipboard?.writeText(val); } catch {}
-    claimClipboardLease(leaseKey, 30_000);
+    claimClipboardLease(leaseKey, 30_000, label);
   }
 </script>
 
@@ -158,6 +183,7 @@
             class="vie-icon-btn"
             class:copied={clipboardLease.activeId === `vie:login:${account.id}`}
             aria-label={zh ? "复制登录标识" : "Copy login"}
+            disabled={fullMaskBlocked}
             onclick={() => copyVal(`vie:login:${account.id}`, account.login_identifier!, zh ? "登录标识" : "Login")}
           >
             {#if clipboardLease.activeId === `vie:login:${account.id}`}
@@ -183,7 +209,7 @@
   <!-- 主密码 -->
   {#if account.auth_method !== "sso"}
     <div class="vie-row" data-field-row="password_value">
-      <span class="vie-k">{zh ? "主密码" : "Password"}</span>
+      <span class="vie-k">{account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password")}</span>
       <div class="vie-v-wrap">
         {#if editingField === "password_value"}
           <input
@@ -191,8 +217,8 @@
             class="vie-input f-mono"
             data-inline-input="password_value"
             bind:value={draftValue}
-            onblur={() => commitEdit("password_value", zh ? "主密码" : "Password")}
-            onkeydown={(e) => onInputKeydown(e, "password_value", zh ? "主密码" : "Password")}
+            onblur={() => commitEdit("password_value", account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password"))}
+            onkeydown={(e) => onInputKeydown(e, "password_value", account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password"))}
           />
         {:else}
           <span
@@ -215,6 +241,7 @@
               class="vie-icon-btn"
               class:copied={clipboardLease.activeId === `vie:pwd:${account.id}`}
               aria-label={zh ? "复制主密码" : "Copy password"}
+              disabled={fullMaskBlocked}
               onclick={() => copyVal(`vie:pwd:${account.id}`, account.password_value!, zh ? "主密码" : "Password")}
             >
               {#if clipboardLease.activeId === `vie:pwd:${account.id}`}
@@ -229,6 +256,7 @@
             class="vie-icon-btn"
             data-inline-edit-field="password_value"
             aria-label={zh ? "编辑主密码" : "Edit password"}
+            disabled={fullMaskBlocked}
             onclick={() => startEdit("password_value", account.password_value ?? "")}
           >
             <VaultIcon name="edit" size={12} />
@@ -369,14 +397,9 @@
 
 <style>
   .vie-root {
-    border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    overflow: hidden;
-  }
-  :global([data-theme="light"]) .vie-root {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.11);
+    border-radius: 0;
+    background: transparent;
+    border: none;
   }
 
   .vie-row {
@@ -384,13 +407,17 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 9px 14px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    min-height: 42px;
+    padding: 9px 8px;
+    margin: 0 -8px;
+    border-radius: var(--r-control, 7px);
+    border-bottom: 1px solid var(--l-1);
+    transition: background-color 140ms ease;
+  }
+  .vie-row:hover {
+    background: var(--hov);
   }
   .vie-row:last-child { border-bottom: none; }
-  :global([data-theme="light"]) .vie-row {
-    border-bottom-color: rgba(26, 25, 23, 0.07);
-  }
 
   .vie-k {
     font-size: 12px;
@@ -407,7 +434,7 @@
   }
   .vie-v {
     font-size: 12.5px;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -415,7 +442,7 @@
     max-width: 340px;
   }
   .vie-v.note {
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 12px;
   }
 
@@ -425,8 +452,8 @@
     padding: 4px 9px;
     border-radius: 6px;
     border: 1px solid var(--gold);
-    background: var(--surface-2);
-    color: var(--ink);
+    background: var(--bg-2);
+    color: var(--t-1);
     font-size: 12.5px;
     outline: none;
   }
@@ -443,7 +470,7 @@
   .vie-icon-btn {
     width: 24px;
     height: 24px;
-    border-radius: 6px;
+    border-radius: var(--r-micro, 5px);
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
@@ -452,12 +479,19 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+    opacity: 0.28;
+    transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+  }
+  .vie-row:hover .vie-icon-btn,
+  .vie-row:focus-within .vie-icon-btn,
+  .vie-hist-row:hover .vie-icon-btn,
+  .vie-icon-btn.copied {
+    opacity: 1;
   }
   .vie-icon-btn:hover {
-    color: var(--ink);
+    color: var(--t-1);
     background: rgba(255, 255, 255, 0.06);
-    border-color: var(--border);
+    border-color: var(--l-2);
   }
   :global([data-theme="light"]) .vie-icon-btn:hover {
     background: rgba(26, 25, 23, 0.06);
@@ -473,9 +507,11 @@
 
   /* Compact history drawer */
   .vie-history {
-    border-top: 1px solid var(--border);
-    background: var(--surface-2);
-    padding: 10px 14px;
+    margin-top: 8px;
+    border-radius: var(--r-surface, 10px);
+    border: 1px solid var(--l-1);
+    background: var(--bg-2);
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -489,7 +525,7 @@
     justify-content: space-between;
     font-size: 11.5px;
     font-weight: 600;
-    color: var(--ink-2);
+    color: var(--t-2);
   }
   .vie-hist-close {
     border: none;
@@ -515,14 +551,14 @@
     font-size: 11px;
     padding: 5px 8px;
     border-radius: 6px;
-    background: var(--surface);
+    background: var(--bg-1);
   }
   .vie-hist-meta {
     display: flex;
     align-items: center;
     gap: 7px;
   }
-  .vie-hist-field { color: var(--ink); font-weight: 500; }
+  .vie-hist-field { color: var(--t-1); font-weight: 500; }
   .vie-hist-date { color: var(--muted); font-size: 10.5px; }
   .vie-hist-vals {
     display: flex;
@@ -532,5 +568,5 @@
   }
   .vie-hist-old { color: var(--muted); text-decoration: line-through; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vie-hist-arr { color: var(--gold); }
-  .vie-hist-new { color: var(--ink); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vie-hist-new { color: var(--t-1); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

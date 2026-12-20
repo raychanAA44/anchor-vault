@@ -94,66 +94,58 @@
   .ctc-tag {
     display: inline-flex;
     align-items: center;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 11px;
+    padding: 2px 6px 2px 0;
+    border-radius: var(--r-micro, 5px);
+    font-size: 11.5px;
     line-height: 1.3;
-    color: var(--ink-2);
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
-  }
-  :global([data-theme="light"]) .ctc-tag {
-    background: rgba(26, 25, 23, 0.045);
-    border-color: rgba(26, 25, 23, 0.11);
+    color: var(--t-3);
+    background: transparent;
+    border: none;
+    transition: color 140ms ease, background-color 140ms ease, transform 140ms ease;
   }
   .ctc-tag.clickable {
+    padding: 3px 9px;
+    background: var(--bg-2);
+    color: var(--t-2);
     cursor: pointer;
   }
   .ctc-tag.clickable:hover {
-    border-color: var(--gold);
-    color: var(--ink);
+    background: var(--hov);
+    color: var(--gold);
     transform: translateY(-1px);
   }
   .ctc-tag.gold {
+    padding: 3px 8px;
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.1);
-    border-color: rgba(201, 162, 75, 0.25);
+    background: var(--act);
   }
   .ctc-tag.sso {
-    color: #7BB4F8;
-    background: rgba(96, 165, 250, 0.1);
-    border-color: rgba(96, 165, 250, 0.28);
-  }
-  :global([data-theme="light"]) .ctc-tag.sso {
-    color: #1D4ED8;
-    background: rgba(37, 99, 235, 0.08);
-    border-color: rgba(37, 99, 235, 0.24);
+    padding: 3px 8px;
+    color: var(--steel);
+    background: var(--steel-bg);
   }
   .ctc-tag.card {
-    color: var(--ink);
-    background: rgba(201, 162, 75, 0.07);
-    border-color: rgba(201, 162, 75, 0.22);
+    color: var(--t-2);
+    background: transparent;
     font-family: var(--font-mono);
   }
   .ctc-tag.warn {
+    padding: 3px 8px;
     color: var(--warn);
     background: rgba(217, 119, 6, 0.12);
-    border-color: rgba(217, 119, 6, 0.3);
   }
 
   .ctc-more {
     position: relative;
-    padding: 3px 9px;
-    border-radius: 999px;
+    padding: 3px 8px;
+    border-radius: var(--r-micro, 5px);
     font-size: 11px;
     font-family: var(--font-mono);
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.09);
-    border: 1px solid rgba(201, 162, 75, 0.28);
-    box-shadow: 2px 2px 0 rgba(201, 162, 75, 0.16);
+    background: var(--act);
+    border: none;
     cursor: pointer;
-    transition: background-color 150ms ease, transform 150ms ease;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
   .ctc-more:hover {
     background: rgba(201, 162, 75, 0.18);

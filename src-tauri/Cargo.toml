@@ -1,12 +1,28 @@
 [package]
 name = "anchor-vault"
-version = "0.1.0"
+version = "1.5.1"
 description = "Anchor Vault · 纯离线数字身份拓扑与运行时凭据中枢"
 edition = "2021"
 
 [lib]
 name = "anchor_vault_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "anchor-vault"
+path = "src/main.rs"
+
+[[bin]]
+name = "anchor-mcp-bridge"
+path = "src/bin/anchor-mcp-bridge.rs"
+# Tauri v2 会把主包内非主程序的 [[bin]] 自动并入安装包，与 bundle.externalBin 重复。
+# required-features 使其不被默认 Tauri 打包候选选中；default 开启以保持 cargo build/test 原行为。
+# 注意：不要向 `tauri build` 显式传入 `--features sidecar-build`，否则自动候选会重新出现。
+required-features = ["sidecar-build"]
+
+[features]
+default = ["sidecar-build"]
+sidecar-build = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -55,6 +71,33 @@ ssh-key = { version = "0.6", default-features = false, features = [
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 scrypt = "0.11"
+
+# Wave R3-2 · 受控 WebDAV 加密分片传输通道（复用 Cargo.lock 既有 0.2.18，零重型 HTTP/异步依赖）。
+native-tls = "0.2"
+
+# Wave R3-4 · 移动端零 Argon2id AutoFill 索引编解码与 .avdelta 验签共享内核（单真源 SSOT）。
+anchor-mobile-ffi = { path = "../crates/anchor-mobile-ffi" }
+
+[target.'cfg(windows)'.dependencies]
+# Wave R5.5 · PC Windows Hello Passport KSP (KeyCredentialManager) + 旧 TPM 键清理，复用 Cargo.lock 既有 0.62.2，零 tokio/零网络。
+windows = { version = "0.62", features = [
+    "Security_Credentials",
+    "Security_Credentials_UI",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-future = "0.3"
 
 [dev-dependencies]
 # 仅测试期校验 JSON Schema；关闭默认特性以避免把 reqwest/TLS 引入依赖图。

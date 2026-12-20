@@ -35,7 +35,7 @@ use crate::core::storage::keys::VaultKeys;
 use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::{DbError, SqlCipherDb};
 use crate::ipc::{
-    Argon2Params, BiometricStatus, CapsuleExcludedSensitiveCounts, CreateSnapshotRequest,
+    Argon2Params, CapsuleExcludedSensitiveCounts, CreateSnapshotRequest,
     CreateSnapshotResponse, EnvelopeFormatVersion, EnvelopeStatus, ExportAvBackupRequest,
     ExportAvBackupResponse, ExportOfflineCapsuleRequest, ExportOfflineCapsuleResponse,
     ExportPortableArchiveRequest, ExportPortableArchiveResponse, IpcError, ListSnapshotsResponse,
@@ -333,6 +333,7 @@ pub struct VaultRuntime {
     #[allow(dead_code)]
     ssh_keygen_busy: Arc<AtomicBool>,
     rotation_challenge: Mutex<Option<RotationChallengeState>>,
+    last_audit_integrity: Mutex<Option<crate::core::audit_chain::AuditIntegrityAlertDto>>,
 }
 
 pub enum VaultSessionState {
@@ -494,6 +495,7 @@ impl VaultRuntime {
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
             rotation_challenge: Mutex::new(None),
+            last_audit_integrity: Mutex::new(None),
         }
     }
 
@@ -554,6 +556,7 @@ impl VaultRuntime {
             paste_slots: Mutex::new(HashMap::new()),
             ssh_keygen_busy: Arc::new(AtomicBool::new(false)),
             rotation_challenge: Mutex::new(None),
+            last_audit_integrity: Mutex::new(None),
         })
     }
 
@@ -619,6 +622,7 @@ impl VaultRuntime {
             if let Ok(mut slots) = self.paste_slots.lock() {
                 slots.clear();
             }
+            crate::core::sync::lan_pair::global_registry().clear_all();
             if let Ok(mut challenge) = self.rotation_challenge.lock() {
                 *challenge = None;
             }
@@ -626,6 +630,12 @@ impl VaultRuntime {
                 *secrets = None;
             }
         }
+        // 必须在释放 self.state 锁之后再停止 SSH Agent、MCP Server、NetProbe 与 InwardSearch，
+        // 防止后台工作线程与 lock() 发生 AB-BA 死锁，并确保手动锁屏、自动锁屏、托盘退出 100% 等价停服。
+        crate::core::ssh_agent::stop_global_ssh_agent();
+        crate::core::mcp_server::stop_global_mcp_server();
+        crate::core::net_probe::global_net_probe_manager().stop();
+        crate::core::inward_search::global_inward_search_manager().stop();
         for bridge in to_reap {
             bridge.terminate_and_wait();
         }
@@ -1075,6 +1085,19 @@ impl VaultRuntime {
                 "解锁期间金库已锁定，已丢弃本次解锁会话",
             ));
         }
+        // PRD-V1-DAY1-BE 支撑 1：冷启建库/解锁即保证系统内存在唯一且有效的默认主档案
+        let _ = crate::commands::ensure_default_primary_profile(prepared.session.db.conn());
+        // PRD-R5-1-BE 需求 1：每次打开金库自动校验防篡改审计链完整性；
+        // 校验过程自身出错也必须 fail-closed 记录为 broken，不能静默放过。
+        let audit_now_ms = envelope::now_millis();
+        let audit_alert =
+            crate::core::audit_chain::verify_audit_chain(prepared.session.db.conn(), audit_now_ms)
+                .unwrap_or_else(|_| {
+                    crate::core::audit_chain::verification_error_alert(audit_now_ms)
+                });
+        if let Ok(mut slot) = self.last_audit_integrity.lock() {
+            *slot = Some(audit_alert);
+        }
         *guard = VaultSessionState::Unlocked(prepared.session);
         if let Ok(mut secrets) = self.session_secrets.lock() {
             *secrets = Some(prepared.session_keys);
@@ -1086,6 +1109,15 @@ impl VaultRuntime {
         drop(guard);
         let _ = self.touch_activity();
         Ok(())
+    }
+
+    pub fn last_audit_integrity(
+        &self,
+    ) -> Option<crate::core::audit_chain::AuditIntegrityAlertDto> {
+        self.last_audit_integrity
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn replace_envelope(
@@ -2060,6 +2092,7 @@ impl VaultRuntime {
     // -----------------------------------------------------------------------
 
     fn build_envelope_info(
+        &self,
         envelope: Option<&VaultEnvelope>,
         pending: Option<&VaultEnvelope>,
     ) -> VaultEnvelopeInfo {
@@ -2067,13 +2100,18 @@ impl VaultRuntime {
             Some(2) => EnvelopeFormatVersion::V2,
             _ => EnvelopeFormatVersion::V1,
         };
+        let bio = crate::core::biometric::probe_biometric_status(
+            &self.data_dir,
+            envelope,
+            crate::core::biometric::default_biometric_backend(),
+        );
         VaultEnvelopeInfo {
             format_version,
             generation: envelope.map(|item| item.generation).unwrap_or(1),
             has_recovery_slot: envelope.map(|item| item.has_recovery_slot()).unwrap_or(false),
             has_pending_rekey: pending.is_some(),
             pending_generation: pending.map(|item| item.generation),
-            biometric_status: BiometricStatus::DisabledNoDpapi,
+            biometric_status: bio.status,
             argon2_params: envelope.map(|item| item.argon2_params),
         }
     }
@@ -2089,7 +2127,163 @@ impl VaultRuntime {
         let pending = VaultEnvelope::load_pending(&self.data_dir)
             .ok()
             .flatten();
-        Ok(Self::build_envelope_info(envelope.as_ref(), pending.as_ref()))
+        Ok(self.build_envelope_info(envelope.as_ref(), pending.as_ref()))
+    }
+
+    /// 只读探测 PC 硬件生物识别（Windows Hello + TPM KSP）状态。
+    pub fn biometric_status(&self) -> crate::ipc::BiometricStatusDto {
+        let envelope = self.envelope_snapshot().ok().flatten();
+        crate::core::biometric::probe_biometric_status(
+            &self.data_dir,
+            envelope.as_ref(),
+            crate::core::biometric::default_biometric_backend(),
+        )
+    }
+
+    /// 为当前已解锁金库绑定硬件生物识别槽（Windows Hello + TPM KSP，严禁裸 DPAPI）。
+    pub fn enroll_biometric(
+        &self,
+        hwnd: Option<isize>,
+    ) -> Result<crate::ipc::BiometricStatusDto, IpcError> {
+        self.enroll_biometric_with_backend(
+            hwnd,
+            crate::core::biometric::default_biometric_backend(),
+        )
+    }
+
+    pub fn enroll_biometric_with_backend(
+        &self,
+        hwnd: Option<isize>,
+        backend: &dyn crate::core::biometric::BiometricBackend,
+    ) -> Result<crate::ipc::BiometricStatusDto, IpcError> {
+        let snapshot = self.with_session(|_| self.session_key_snapshot())?;
+        let envelope = snapshot
+            .envelope
+            .as_ref()
+            .ok_or_else(|| IpcError::storage("当前会话缺少活动信封，无法绑定生物识别"))?;
+        let master_keys = snapshot.master_keys();
+        crate::core::biometric::enroll_biometric_slot_with_backend(
+            &self.data_dir,
+            envelope,
+            &master_keys,
+            hwnd,
+            backend,
+        )
+    }
+
+    /// 解除硬件生物识别绑定并销毁 TPM KSP 密钥与磁盘槽。
+    pub fn disable_biometric(&self) -> crate::ipc::BiometricStatusDto {
+        let envelope = self.envelope_snapshot().ok().flatten();
+        crate::core::biometric::disable_biometric_slot_with_backend(
+            &self.data_dir,
+            envelope.as_ref(),
+            crate::core::biometric::default_biometric_backend(),
+        )
+    }
+
+    /// 通过硬件生物识别（Windows Hello + TPM KSP）解封主密钥并打开 SQLCipher 会话。
+    pub fn prepare_unlock_with_biometric(
+        &self,
+        hwnd: Option<isize>,
+    ) -> Result<PreparedUnlock, IpcError> {
+        self.prepare_unlock_with_biometric_backend(
+            hwnd,
+            crate::core::biometric::default_biometric_backend(),
+        )
+    }
+
+    pub fn prepare_unlock_with_biometric_backend(
+        &self,
+        hwnd: Option<isize>,
+        backend: &dyn crate::core::biometric::BiometricBackend,
+    ) -> Result<PreparedUnlock, IpcError> {
+        let io_lock = self.envelope_io_lock();
+        let _guard = io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let primary = envelope::envelope_path(&self.data_dir);
+        let mut envelope =
+            VaultEnvelope::load_with_recovery_locked(&primary).map_err(envelope_error)?;
+        let master_keys = crate::core::biometric::unseal_master_keys_with_backend(
+            &self.data_dir,
+            &envelope,
+            hwnd,
+            backend,
+        )?;
+        envelope.clear_failures();
+        let _ = envelope.save_atomic_locked(&primary);
+        let hkdf_salt = envelope.hkdf_salt().map_err(envelope_error)?;
+        let session = Self::open_session(
+            &self.data_dir,
+            &master_keys,
+            &hkdf_salt,
+            Some(&envelope),
+            false,
+        )?;
+        let session_keys =
+            SessionKeySnapshot::from_master_keys(&master_keys, hkdf_salt, envelope.clone());
+        Ok(PreparedUnlock {
+            envelope,
+            session,
+            session_keys,
+            recovery_phrase_words: Zeroizing::new(Vec::new()),
+        })
+    }
+
+    /// 高敏二次身份核验（查看 24 词助记词、导出恢复码等）：支持 `passphrase` 或 `biometric`。
+    pub fn verify_reauth(
+        &self,
+        request: &crate::ipc::VerifyReauthRequest,
+        hwnd: Option<isize>,
+    ) -> Result<crate::ipc::VerifyReauthResponse, IpcError> {
+        self.verify_reauth_with_backend(
+            request,
+            hwnd,
+            crate::core::biometric::default_biometric_backend(),
+        )
+    }
+
+    pub fn verify_reauth_with_backend(
+        &self,
+        request: &crate::ipc::VerifyReauthRequest,
+        hwnd: Option<isize>,
+        backend: &dyn crate::core::biometric::BiometricBackend,
+    ) -> Result<crate::ipc::VerifyReauthResponse, IpcError> {
+        // 必须在已解锁状态下执行二次核验（同时取出当前会话密钥快照，随后释放 state 锁再执行重计算/弹窗）。
+        let snapshot = self.with_session(|_| self.session_key_snapshot())?;
+        let method = request.method.trim().to_ascii_lowercase();
+        match method.as_str() {
+            "passphrase" => {
+                let passphrase = request
+                    .passphrase
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| IpcError::validation_failed("请输入主口令以完成二次身份核验"))?;
+                Self::verify_session_password(&snapshot, passphrase)?;
+                Ok(crate::ipc::VerifyReauthResponse {
+                    ok: true,
+                    method: "passphrase".to_string(),
+                    verified_at_ms: envelope::now_millis(),
+                    error_code: None,
+                })
+            }
+            "biometric" => {
+                crate::core::biometric::verify_biometric_consent_with_backend(
+                    hwnd,
+                    request.reason.as_deref(),
+                    backend,
+                )?;
+                Ok(crate::ipc::VerifyReauthResponse {
+                    ok: true,
+                    method: "biometric".to_string(),
+                    verified_at_ms: envelope::now_millis(),
+                    error_code: None,
+                })
+            }
+            _ => Err(IpcError::validation_failed(
+                "二次身份核验方式必须是 passphrase 或 biometric",
+            )),
+        }
     }
 
     pub fn prepare_rotation_challenge(
@@ -2227,6 +2421,21 @@ impl VaultRuntime {
             }
         };
         Ok((sync_key, vault_id))
+    }
+
+    /// 供 Wave R3 移动端 `< 10 MiB` AutoFill 加密索引派生 `HKDF_DOMAIN_AUTOFILL` 密钥与金库稳定 ID；
+    /// 必须仅在持有 `with_session` 时调用以保持 `state -> session_secrets` 锁序。
+    pub fn derive_autofill_context(
+        &self,
+        db: &SqlCipherDb,
+    ) -> Result<(Zeroizing<[u8; KEY_LEN]>, String), IpcError> {
+        let secrets = self.session_key_snapshot()?;
+        let autofill_key = secrets
+            .master_keys()
+            .derive_autofill_key(&secrets.hkdf_salt)
+            .map_err(|err| IpcError::storage(format!("派生 AutoFill 索引密钥失败: {err}")))?;
+        let (_, vault_id) = self.derive_sync_context(db)?;
+        Ok((autofill_key, vault_id))
     }
 
     #[allow(dead_code)]
@@ -2491,9 +2700,10 @@ impl VaultRuntime {
             }
         }
         cleanup_guard.armed = false;
+        crate::core::biometric::remove_bio_slot_file(&data_dir);
         let _ = self.touch_activity();
         let pending_probe = VaultEnvelope::load_pending(&data_dir).ok().flatten();
-        let info = Self::build_envelope_info(Some(&new_envelope), pending_probe.as_ref());
+        let info = self.build_envelope_info(Some(&new_envelope), pending_probe.as_ref());
         Ok(VaultRotateMasterKeyResponse {
             rotated: true,
             envelope_info: info,
@@ -3722,28 +3932,52 @@ mod tests {
         let err = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap_err();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         expire_cooldown(&dir);
+        let before_ms = envelope::now_millis();
         let err = VaultRuntime::prepare_unlock(&dir, "wrong passphrase 2!").unwrap_err();
+        let after_ms = envelope::now_millis();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
         assert_eq!(envelope.failed_attempts, 6);
+        assert!(envelope.active_cooldown_secs(after_ms).is_some());
+        // 毫秒夹逼：冷却时间戳由 prepare_unlock 入口时刻（Argon2id 之前捕获）
+        // 写入，必落在调用窗口内，与并发负载无关。
+        let until = envelope
+            .cooldown_until_ms
+            .expect("第 6 次应持久化冷却时间戳");
+        assert!(
+            until >= before_ms + 15_000 && until <= after_ms + 15_000,
+            "第 6 次冷却窗口应为 15s: until={until} before={before_ms} after={after_ms}"
+        );
+        assert_eq!(envelope.active_cooldown_secs(until - 15_000), Some(15));
         assert!(envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .is_some());
-        let retry = envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .unwrap();
-        assert!(retry <= 15 && retry >= 14, "第 6 次应为 15s，实际 {retry}");
+            .active_cooldown_secs(before_ms)
+            .is_some_and(|s| s >= 15));
+        assert!(envelope
+            .active_cooldown_secs(after_ms)
+            .is_some_and(|s| s <= 15));
 
         // 第 7 次：提升到 60s。
         expire_cooldown(&dir);
+        let before_ms = envelope::now_millis();
         let err = VaultRuntime::prepare_unlock(&dir, "wrong passphrase 3!").unwrap_err();
+        let after_ms = envelope::now_millis();
         assert_eq!(err.code, IpcErrorCode::RateLimited);
         let envelope = VaultEnvelope::load(&dir.join(ENVELOPE_FILE)).unwrap();
         assert_eq!(envelope.failed_attempts, 7);
-        let retry = envelope
-            .active_cooldown_secs(envelope::now_millis())
-            .unwrap();
-        assert!(retry <= 60 && retry >= 59, "第 7 次应为 60s，实际 {retry}");
+        let until = envelope
+            .cooldown_until_ms
+            .expect("第 7 次应持久化冷却时间戳");
+        assert!(
+            until >= before_ms + 60_000 && until <= after_ms + 60_000,
+            "第 7 次冷却窗口应为 60s: until={until} before={before_ms} after={after_ms}"
+        );
+        assert_eq!(envelope.active_cooldown_secs(until - 60_000), Some(60));
+        assert!(envelope
+            .active_cooldown_secs(before_ms)
+            .is_some_and(|s| s >= 60));
+        assert!(envelope
+            .active_cooldown_secs(after_ms)
+            .is_some_and(|s| s <= 60));
 
         // 正确口令解锁后清空计数。
         expire_cooldown(&dir);
@@ -4472,6 +4706,46 @@ mod tests {
         runtime.lock();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unlock_records_fail_closed_alert_when_audit_verification_errors() {
+        let dir = temp_dir("audit_verify_fail_closed");
+        let passphrase = "correct horse battery staple";
+        write_test_vault_files(&dir, passphrase, [23u8; KEY_LEN]);
+        let runtime = VaultRuntime::new_locked(&dir, true);
+        let epoch = runtime.session_epoch();
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        runtime.install_unlocked(epoch, prepared).unwrap();
+        let baseline = runtime
+            .last_audit_integrity()
+            .expect("startup verification must be recorded");
+        assert_ne!(baseline.status, "broken");
+
+        runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .conn()
+                    .execute_batch("DROP TABLE audit_chain_events;")
+                    .map_err(|e| IpcError::storage(format!("drop audit table: {e}")))?;
+                Ok(())
+            })
+            .unwrap();
+        runtime.lock();
+
+        let prepared = VaultRuntime::prepare_unlock(&dir, passphrase).unwrap();
+        runtime
+            .install_unlocked(runtime.session_epoch(), prepared)
+            .unwrap();
+        let alert = runtime
+            .last_audit_integrity()
+            .expect("failed verification must still record an alert");
+        assert_eq!(alert.status, "broken");
+        assert_eq!(alert.reason_code.as_deref(), Some("verification_error"));
+        assert_eq!(alert.checked_count, 0);
+        assert!(!alert.recommended_actions.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -4872,7 +5146,7 @@ mod p3a_tests {
         let runtime = VaultRuntime::new_locked(&dir, true);
         let epoch = runtime.session_epoch();
         runtime.install_unlocked(epoch, prepared).unwrap();
-        assert_eq!(schema_version(&runtime), 6);
+        assert_eq!(schema_version(&runtime), 10);
 
         let listed = runtime.list_snapshots().unwrap();
         assert_eq!(listed.snapshots.len(), 1);
@@ -5049,7 +5323,7 @@ mod p3a_tests {
         drop(prepared);
         assert_eq!(
             db_schema_version_at(&dir.join("vault.db"), &master.db_key[..]),
-            6
+            10
         );
         let db = SqlCipherDb::open_existing_no_create(
             &dir.join("vault.db"),
@@ -5277,7 +5551,7 @@ mod p3a_tests {
             reopened
                 .install_unlocked(reopened.session_epoch(), prepared)
                 .unwrap();
-            assert_eq!(schema_version(&reopened), 6);
+            assert_eq!(schema_version(&reopened), 10);
             assert!(
                 !dir.join("vault.envelope.pending").exists(),
                 "故障 {fault:?} 自愈后不得残留 .pending"
@@ -5342,7 +5616,7 @@ mod p3a_tests {
         reopened
             .install_unlocked(reopened.session_epoch(), prepared)
             .unwrap();
-        assert_eq!(schema_version(&reopened), 6);
+        assert_eq!(schema_version(&reopened), 10);
         assert!(!dir.join("vault.envelope.pending").exists());
         reopened.lock();
         let _ = fs::remove_dir_all(&dir);
@@ -6110,7 +6384,7 @@ mod p3a_tests {
             )
             .unwrap();
         assert!(rolled.rolled_back);
-        assert_eq!(rolled.restored_schema_version, 6);
+        assert_eq!(rolled.restored_schema_version, 10);
         let safety_id = rolled.safety_pre_snapshot_id.expect("必须写安全快照");
         let after = runtime.list_snapshots().unwrap();
         assert!(after.snapshots.iter().any(|record| record.id == safety_id));
@@ -6415,7 +6689,7 @@ mod p3a_tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(restored.schema_version, 6);
+        assert_eq!(restored.schema_version, 10);
         assert!(restored.restored_blob_count >= 1);
         let new_device = restored.recast_device_id.clone().unwrap();
         assert_ne!(new_device, "orig-device");
@@ -7198,6 +7472,43 @@ mod p3a_tests {
             .is_none());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn runtime_lock_stops_all_global_daemons_and_advances_epoch() {
+        let vault = build_test_vault("lock_bus_consistency");
+        let TestVault { dir, runtime, .. } = vault;
+        let epoch_before = runtime.session_epoch();
+
+        // 开启受控联网探针与内向搜索总线，验证 runtime.lock() 一并停服（覆盖手动锁/自动锁/托盘退出三入口）
+        let probe_mgr = crate::core::net_probe::global_net_probe_manager();
+        let inward_mgr = crate::core::inward_search::global_inward_search_manager();
+        let _ = probe_mgr.set_enabled(true);
+        let _ = inward_mgr.set_enabled(true, None);
+        assert!(probe_mgr.status(false).enabled);
+        assert!(inward_mgr.status(false).enabled);
+
+        let res = runtime.lock();
+        assert!(res.locked);
+        assert!(res.zeroized);
+        assert!(runtime.is_locked());
+        assert!(runtime.session_epoch() > epoch_before);
+        assert!(
+            !probe_mgr.status(true).enabled,
+            "runtime.lock() 必须同步停止 NetProbe"
+        );
+        assert!(
+            !inward_mgr.status(true).enabled,
+            "runtime.lock() 必须同步停止 InwardSearch"
+        );
+        assert!(
+            !crate::core::ssh_agent::global_ssh_agent_manager().is_enabled(),
+            "runtime.lock() 必须同步停止 SSH Agent"
+        );
+        assert!(
+            !crate::core::mcp_server::global_mcp_host_manager().is_enabled(),
+            "runtime.lock() 必须同步停止 MCP Server"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
-
-

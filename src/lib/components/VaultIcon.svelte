@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · Phase 0 · Unified 1.5px linear SVG icon set
+<!-- Anchor Vault v0.8 · Phase 0 · Unified 1.5px linear SVG icon set
      Geometric minimalist glyphs, stroke="currentColor", zero Emoji, zero single-char CJK boxes.
 -->
 <script module lang="ts">

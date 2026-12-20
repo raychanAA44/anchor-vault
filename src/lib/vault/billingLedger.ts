@@ -90,7 +90,7 @@ export function formatMinorCurrency(amountMinor: number, currency: CurrencyCode)
   if (currency === "JPY") {
     return `${sym[currency]}${Math.round(major).toLocaleString("en-US")}`;
   }
-  return `${sym[currency]}${major.toFixed(2)}`;
+  return `${sym[currency]}${major.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 export interface BillingAccountMeta {

@@ -31,6 +31,7 @@ const HKDF_DOMAIN_MAIL: &[u8] = b"anchor-vault/mail-credential/v1";
 pub const HKDF_DOMAIN_PWD_HMAC: &[u8] = b"anchor-vault/password-hmac/v1";
 pub const HKDF_DOMAIN_SYNC: &[u8] = b"anchor-vault/sync-delta/v1";
 pub const HKDF_DOMAIN_BACKUP: &[u8] = b"anchor-vault/avbackup/v1";
+pub const HKDF_DOMAIN_AUTOFILL: &[u8] = b"av.v1.autofill";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CryptoError {
@@ -620,6 +621,13 @@ impl VaultMasterKeys {
         derive_domain_key(&self.cold_root_key, hkdf_salt, HKDF_DOMAIN_BACKUP)
     }
 
+    pub fn derive_autofill_key(
+        &self,
+        hkdf_salt: &[u8],
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptoError> {
+        derive_domain_key(&self.cold_root_key, hkdf_salt, HKDF_DOMAIN_AUTOFILL)
+    }
+
     /// 编码为 `DbKey(32B) || ColdRootKey(32B)`，供信封 v2 双槽共同包裹。
     pub fn encode_pair_bytes(&self) -> Zeroizing<[u8; KEY_LEN * 2]> {
         let mut out = Zeroizing::new([0u8; KEY_LEN * 2]);
@@ -688,6 +696,30 @@ mod tests {
         assert_ne!(&sync[..], &backup[..]);
         assert_ne!(&sync[..], &subkeys.cold()[..]);
         assert_ne!(&backup[..], &subkeys.cold()[..]);
+    }
+
+    #[test]
+    fn autofill_domain_is_isolated_and_deterministic() {
+        let master = VaultMasterKeys::from_parts([0x11u8; KEY_LEN], [0x22u8; KEY_LEN]);
+        let salt = [0x33u8; SALT_LEN];
+        let autofill_a = master.derive_autofill_key(&salt).unwrap();
+        let autofill_b = master.derive_autofill_key(&salt).unwrap();
+        assert_eq!(&autofill_a[..], &autofill_b[..]);
+
+        let sync = master.derive_sync_key(&salt).unwrap();
+        let backup = master.derive_backup_key(&salt).unwrap();
+        let subkeys = master.derive_subkeys(&salt).unwrap();
+
+        assert_ne!(&autofill_a[..], &sync[..]);
+        assert_ne!(&autofill_a[..], &backup[..]);
+        assert_ne!(&autofill_a[..], &subkeys.db()[..]);
+        assert_ne!(&autofill_a[..], &subkeys.hot()[..]);
+        assert_ne!(&autofill_a[..], &subkeys.cold()[..]);
+        assert_ne!(&autofill_a[..], &subkeys.mail()[..]);
+        assert_ne!(&autofill_a[..], &subkeys.pwd_hmac()[..]);
+
+        let other_salt = [0x34u8; SALT_LEN];
+        assert_ne!(&autofill_a[..], &master.derive_autofill_key(&other_salt).unwrap()[..]);
     }
 
     #[test]

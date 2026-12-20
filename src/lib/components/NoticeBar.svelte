@@ -2,25 +2,305 @@
      规格书 CH-12 §12.1：本地生成/通道异常使用与外部 MCP 授权条同构的顶沿通知条。
 -->
 <script lang="ts">
-  import { appState, clearNotice, showToast } from "../stores/appState.svelte";
+  import { onDestroy, onMount } from "svelte";
+  import {
+    appState,
+    clearNotice,
+    minimizeAuditIntegrityAlert,
+    setMaskingMode,
+    showPrivacyMaskBlockedToast,
+    showToast,
+  } from "../stores/appState.svelte";
   import { openTarget } from "../stores/navigationStore.svelte";
   import { t } from "../i18n";
+  import AgenticAutofillBanner from "./autofill/AgenticAutofillBanner.svelte";
+  import {
+    extractMcpErrorMessage,
+    isPrivacyMaskBlockedError,
+    listMcpPendingAuth,
+    removeMcpAuthRequest,
+    resolveMcpAuth,
+    subscribeMcpEvents,
+    type McpAuthRequestedEvent,
+    type McpPendingAuthDto,
+  } from "../ipc/mcpBridge";
+
+  let mcpRequests = $state<McpAuthRequestedEvent[]>([]);
+  let nowMs = $state(Date.now());
+  let busyRequestId = $state<string | null>(null);
+  let showRawPayload = $state(false);
+  let rawPayloadDto = $state<McpPendingAuthDto | null>(null);
+  let rawPayloadRequestId = $state<string | null>(null);
+  let loadingRawPayload = $state(false);
+  let unsubMcp: (() => void) | null = null;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let showAuditDetail = $state(false);
+
+  const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+  const auditAlert = $derived(
+    !appState.locked &&
+      appState.auditIntegrityAlert?.status === "broken" &&
+      !appState.auditAlertMinimized
+      ? appState.auditIntegrityAlert
+      : null,
+  );
+  const auditAlertVisible = $derived(Boolean(auditAlert));
+  const activeMcpAuth = $derived.by(() => {
+    if (appState.locked) return null;
+    for (const item of mcpRequests) {
+      if (item.expires_at_ms > nowMs) return item;
+    }
+    return null;
+  });
+  const activeMcpSecs = $derived(
+    activeMcpAuth ? Math.max(0, Math.ceil((activeMcpAuth.expires_at_ms - nowMs) / 1000)) : 0,
+  );
+
+  $effect(() => {
+    if (appState.locked) {
+      mcpRequests = [];
+      busyRequestId = null;
+      showRawPayload = false;
+      rawPayloadDto = null;
+      rawPayloadRequestId = null;
+    }
+  });
+
+  $effect(() => {
+    const reqId = activeMcpAuth?.request_id ?? null;
+    if (!reqId || fullMaskBlocked || reqId !== rawPayloadRequestId) {
+      showRawPayload = false;
+      rawPayloadDto = null;
+      rawPayloadRequestId = reqId;
+    }
+  });
+
+  const rawPayloadText = $derived.by(() => {
+    if (!activeMcpAuth) return "";
+    const src =
+      rawPayloadDto && rawPayloadDto.request_id === activeMcpAuth.request_id
+        ? {
+            request_id: rawPayloadDto.request_id,
+            client_id: rawPayloadDto.client_id,
+            client_name: rawPayloadDto.client_name,
+            entity_id: rawPayloadDto.entity_id,
+            target_entity_label: rawPayloadDto.target_entity_label,
+            secret_kind: rawPayloadDto.secret_kind,
+            env_var_name: rawPayloadDto.env_var_name,
+            allowed_program: rawPayloadDto.allowed_program,
+            action_summary: rawPayloadDto.action_summary,
+            created_at_ms: rawPayloadDto.created_at_ms,
+            expires_at_ms: rawPayloadDto.expires_at_ms,
+            remaining_secs: activeMcpSecs,
+          }
+        : {
+            request_id: activeMcpAuth.request_id,
+            client_name: activeMcpAuth.client_name,
+            action_summary: activeMcpAuth.action_summary,
+            target_entity_label: activeMcpAuth.target_entity_label,
+            expires_at_ms: activeMcpAuth.expires_at_ms,
+            remaining_secs: activeMcpSecs,
+          };
+    return JSON.stringify(src, null, 2);
+  });
+
+  async function toggleRawPayload(req: McpAuthRequestedEvent): Promise<void> {
+    if (fullMaskBlocked || appState.locked) return;
+    if (showRawPayload && rawPayloadRequestId === req.request_id) {
+      showRawPayload = false;
+      return;
+    }
+    rawPayloadRequestId = req.request_id;
+    showRawPayload = true;
+    loadingRawPayload = true;
+    try {
+      const list = await listMcpPendingAuth();
+      const matched = list.find((item) => item.request_id === req.request_id) ?? null;
+      if (rawPayloadRequestId === req.request_id) {
+        rawPayloadDto = matched;
+      }
+    } catch {
+      if (rawPayloadRequestId === req.request_id) {
+        rawPayloadDto = null;
+      }
+    } finally {
+      loadingRawPayload = false;
+    }
+  }
+
+  onMount(() => {
+    unsubMcp = subscribeMcpEvents((snap) => {
+      mcpRequests = appState.locked ? [] : snap.authRequests;
+      nowMs = Date.now();
+    });
+    tickTimer = setInterval(() => {
+      nowMs = Date.now();
+      if (mcpRequests.some((r) => r.expires_at_ms <= nowMs)) {
+        mcpRequests = mcpRequests.filter((r) => r.expires_at_ms > nowMs);
+      }
+    }, 1000);
+  });
+
+  onDestroy(() => {
+    unsubMcp?.();
+    unsubMcp = null;
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    mcpRequests = [];
+  });
 
   function retry() {
     clearNotice();
-    showToast(t("err_retried"));
+    showToast(zh ? "已清除异常通知" : "Notice cleared");
   }
   function switchProxy() {
     clearNotice();
     openTarget({ drawer: "settings", settingsFocusSection: "05" });
     showToast(t("err_switched"));
   }
+
+  async function resolveAuth(
+    req: McpAuthRequestedEvent,
+    approve: boolean,
+    grantLeaseMinutes?: number,
+  ): Promise<void> {
+    if (busyRequestId || appState.locked) return;
+    if (approve && fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
+      return;
+    }
+    busyRequestId = req.request_id;
+    try {
+      await resolveMcpAuth({
+        request_id: req.request_id,
+        approve,
+        ttl_secs: approve ? 60 : undefined,
+        grant_lease_minutes: approve ? grantLeaseMinutes : undefined,
+      });
+      showToast(
+        approve
+          ? grantLeaseMinutes
+            ? (zh
+                ? `已批准 60s 一次性盲句柄并授予 ${grantLeaseMinutes}m 租约`
+                : `Approved 60s blind handle + ${grantLeaseMinutes}m lease`)
+            : (zh ? "已批准本次 60s 一次性盲句柄" : "Approved 60s single-use blind handle")
+          : (zh ? "已拒绝 MCP 授权请求" : "Rejected MCP authorization request"),
+      );
+    } catch (err) {
+      if (isPrivacyMaskBlockedError(err)) {
+        showPrivacyMaskBlockedToast("批准授权", "Approve authorization");
+      } else {
+        showToast(
+          extractMcpErrorMessage(err, zh ? "处理 MCP 授权失败" : "Failed to resolve MCP auth"),
+        );
+      }
+    } finally {
+      busyRequestId = null;
+    }
+  }
+
+  function dismissAuth(requestId: string): void {
+    removeMcpAuthRequest(requestId);
+    showToast(
+      zh
+        ? "已暂时收起，该请求仍在控制台「外部协议」待审队列中"
+        : "Dismissed from banner; request remains pending in Console > MCP",
+    );
+  }
 </script>
+
+{#if auditAlert}
+  <div
+    class="notice-bar audit-alert-bar"
+    data-audit-integrity-banner="true"
+    data-reason-code={auditAlert.reason_code ?? "tampered"}
+    role="alert"
+    aria-live="assertive"
+  >
+    <span class="nb-icon" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+        <path d="M12 3l8 4v5c0 4.8-3.4 8.2-8 9-4.6-.8-8-4.2-8-9V7l8-4Z" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M12 8.5v4.5M12 16h.01" stroke="currentColor" stroke-width="1.6"/>
+      </svg>
+    </span>
+    <div class="nb-copy">
+      <strong>
+        {zh
+          ? "本地安全审计记录疑似遭到外部篡改"
+          : "Local security audit log may have been tampered with"}
+      </strong>
+      {#if auditAlert.human_reason}
+        <span>{auditAlert.human_reason}</span>
+      {/if}
+    </div>
+    <div class="nb-actions">
+      <button
+        type="button"
+        class="nb-btn"
+        aria-expanded={showAuditDetail}
+        onclick={() => { showAuditDetail = !showAuditDetail; }}
+      >
+        {showAuditDetail ? (zh ? "收起异常" : "Hide") : (zh ? "查看异常" : "Inspect")}
+      </button>
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "08" })}
+      >
+        {zh ? "导出备份" : "Backup"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn"
+        onclick={() => {
+          showAuditDetail = false;
+          minimizeAuditIntegrityAlert();
+          showToast(
+            zh
+              ? "已暂且收起，可在「设置 → 安全」查看详情"
+              : "Minimized; view details in Settings > Security",
+          );
+        }}
+      >
+        {zh ? "暂且收起" : "Minimize"}
+      </button>
+    </div>
+  </div>
+  {#if showAuditDetail}
+    <div class="nb-raw-panel audit-detail-panel" role="region">
+      <div class="nb-raw-head">
+        <span>
+          {zh ? "审计链异常详情" : "Audit chain anomaly details"}
+          {#if typeof auditAlert.broken_at_seq === "number"}
+            · #{auditAlert.broken_at_seq}
+          {/if}
+          {#if auditAlert.broken_event_id}
+            · {fullMaskBlocked ? "••••••" : auditAlert.broken_event_id}
+          {/if}
+        </span>
+      </div>
+      {#if auditAlert.human_reason}
+        <div class="audit-detail-line">{auditAlert.human_reason}</div>
+      {/if}
+      {#if auditAlert.recommended_actions.length > 0}
+        <ul class="audit-actions-list">
+          {#each auditAlert.recommended_actions as act (act)}
+            <li>{act}</li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+{/if}
 
 {#if appState.notice}
   <div
     class="notice-bar"
     class:warn={appState.notice.tone === "warn"}
+    class:stacked={auditAlertVisible}
     role="status"
     aria-live="assertive"
   >
@@ -51,6 +331,120 @@
   </div>
 {/if}
 
+{#if activeMcpAuth && activeMcpSecs > 0}
+  <div
+    class="notice-bar mcp-auth-bar"
+    class:stacked={Boolean(appState.notice) || auditAlertVisible}
+    role="alert"
+    aria-live="assertive"
+  >
+    <span class="nb-icon mcp" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
+        <path d="M12 3l8 4v5c0 4.8-3.4 8.2-8 9-4.6-.8-8-4.2-8-9V7l8-4Z" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M12 8.5v4.5M12 16h.01" stroke="currentColor" stroke-width="1.5"/>
+      </svg>
+    </span>
+    <div class="nb-copy">
+      <strong>{activeMcpAuth.client_name}</strong>
+      <span>
+        {#if fullMaskBlocked}
+          •••••• · ••••••
+        {:else}
+          {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
+        {/if}
+      </span>
+      <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
+      {#if fullMaskBlocked}
+        <span class="nb-mask f-mono" data-error-code="PRIVACY_MASK_BLOCKED">
+          {zh ? "防窥已阻断" : "Blocked by mask"}
+        </span>
+        <button
+          type="button"
+          class="nb-btn nb-btn-gold"
+          onclick={() => setMaskingMode("head_tail")}
+        >
+          {zh ? "解除防窥" : "Unmask"}
+        </button>
+      {/if}
+    </div>
+    <div class="nb-actions">
+      <button
+        type="button"
+        class="nb-btn"
+        aria-expanded={showRawPayload}
+        disabled={fullMaskBlocked}
+        title={zh ? "展开查看待审请求完整非敏感字段以核验防注入" : "Inspect full non-secret pending auth fields"}
+        onclick={() => { void toggleRawPayload(activeMcpAuth); }}
+      >
+        {showRawPayload
+          ? (zh ? "收起载荷" : "Hide Payload")
+          : (zh ? "原始载荷" : "Raw Payload")}
+      </button>
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+        onclick={() => { void resolveAuth(activeMcpAuth, true); }}
+      >
+        {zh ? "批准本次" : "Approve Once"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn nb-btn-gold"
+        disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+        title={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
+        aria-label={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
+        onclick={() => { void resolveAuth(activeMcpAuth, true, 15); }}
+      >
+        {zh ? "批准 15m" : "Approve 15m"}
+      </button>
+      <button
+        type="button"
+        class="nb-btn"
+        disabled={busyRequestId === activeMcpAuth.request_id}
+        onclick={() => { void resolveAuth(activeMcpAuth, false); }}
+      >
+        {zh ? "拒绝" : "Reject"}
+      </button>
+      <button
+        type="button"
+        class="nb-close"
+        onclick={() => dismissAuth(activeMcpAuth.request_id)}
+        title={zh ? "暂时收起（不拒绝请求）" : "Dismiss banner (keeps pending)"}
+        aria-label={zh ? "暂时收起（不拒绝请求）" : "Dismiss banner (keeps pending)"}
+      >
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5 5l14 14M19 5L5 19" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+  {#if showRawPayload && !fullMaskBlocked}
+    <div
+      class="nb-raw-panel"
+      class:stacked={Boolean(appState.notice)}
+      role="region"
+      aria-label={zh ? "待审 MCP 请求原始载荷（只读无明文）" : "Pending MCP Auth Raw Payload (Read-only, No Plaintext)"}
+    >
+      <div class="nb-raw-head">
+        <span>
+          {zh
+            ? "待审请求原始载荷（只读 · 零明文密料 · 请核验客户端/目标程序/环境变量）"
+            : "Pending Auth Raw Payload (Read-only · Zero Plaintext · Verify client, program & env var)"}
+        </span>
+        {#if loadingRawPayload}
+          <span class="f-mono">{zh ? "同步中..." : "Syncing..."}</span>
+        {/if}
+      </div>
+      <pre class="nb-raw-pre f-mono">{rawPayloadText}</pre>
+    </div>
+  {/if}
+{/if}
+
+<AgenticAutofillBanner
+  stacked={Boolean(auditAlertVisible || appState.notice || (activeMcpAuth && activeMcpSecs > 0))}
+/>
+
 <style>
   .notice-bar {
     position: fixed; top: var(--h-topbar); left: 0; right: 0; z-index: var(--z-notice);
@@ -74,13 +468,77 @@
   .nb-btn {
     border: 1px solid var(--l-2); background: transparent; color: var(--t-2);
     font-family: var(--font-sans); font-size: 0.85rem; line-height: 1.45; padding: 2px 8px;
-    border-radius: 2px; cursor: pointer;
+    border-radius: 5px; cursor: pointer;
   }
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
+  .nb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .nb-btn-gold { border-color: var(--l-g); color: var(--gold); }
+  .notice-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .audit-alert-bar {
+    border-bottom-color: var(--err);
+    background: var(--bg-1);
+  }
+  .audit-detail-panel {
+    border-bottom-color: var(--err);
+  }
+  .audit-detail-line {
+    font-size: 11.5px;
+    color: var(--t-1);
+    line-height: 1.45;
+  }
+  .audit-actions-list {
+    margin: 0;
+    padding-left: 16px;
+    font-size: 11px;
+    color: var(--t-2);
+    line-height: 1.5;
+  }
+  .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
+  .mcp-auth-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .nb-icon.mcp { color: var(--gold); }
+  .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .nb-mask { color: var(--warn); font-size: 10.5px; flex-shrink: 0; }
   .nb-close {
     border: none; background: transparent; color: var(--t-4); display: inline-flex;
     align-items: center; justify-content: center; width: 18px; height: 18px;
     cursor: pointer; padding: 0;
   }
   .nb-close:hover { color: var(--t-1); }
+  .nb-raw-panel {
+    position: fixed;
+    top: calc(var(--h-topbar) + 38px);
+    left: 0;
+    right: 0;
+    z-index: var(--z-notice);
+    padding: 8px 18px 10px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--l-g);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .nb-raw-panel.stacked {
+    top: calc(var(--h-topbar) + 76px);
+  }
+  .nb-raw-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--t-3);
+  }
+  .nb-raw-pre {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 180px;
+    overflow: auto;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--t-1);
+    background: var(--bg-1);
+    border: 1px solid var(--l-1);
+    border-radius: 6px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
 </style>

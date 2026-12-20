@@ -82,6 +82,8 @@ export function enterMainMode(options?: { waitFadeMs?: number }): Promise<void> 
     if (!hasTauriRuntime()) return;
 
     const win = getCurrentWindow();
+    // ARCHITECTURE v1.2 DWM 残影兜底：切换 decorations/size/center 期间短暂隐藏，提交一帧后再显示
+    await win.hide().catch(() => {});
     await win.setDecorations(true).catch(() => {});
     await win.setShadow(true).catch(() => {});
     await win.setResizable(true).catch(() => {});
@@ -89,6 +91,8 @@ export function enterMainMode(options?: { waitFadeMs?: number }): Promise<void> 
     await win.setSize(new LogicalSize(MAIN_WIDTH, MAIN_HEIGHT)).catch(() => {});
     await win.center().catch(() => {});
     await win.setAlwaysOnTop(false).catch(() => {});
+    await sleep(16);
+    await win.show().catch(() => {});
     await win.setFocus().catch(() => {});
   });
 }
@@ -107,7 +111,9 @@ export function enterLockMode(): Promise<void> {
     if (!hasTauriRuntime()) return;
 
     const win = getCurrentWindow();
+    // ARCHITECTURE v1.2 DWM 残影兜底：先检测最大化，再隐藏并解除最大化/去边框缩回 680x420，避免透明合成器残影与缩窗卡死
     const maximized = await win.isMaximized().catch(() => false);
+    await win.hide().catch(() => {});
     if (maximized) {
       await win.unmaximize().catch(() => {});
     }
@@ -118,6 +124,8 @@ export function enterLockMode(): Promise<void> {
     await win.setSize(new LogicalSize(LAUNCHER_WIDTH, LAUNCHER_HEIGHT)).catch(() => {});
     await win.center().catch(() => {});
     await win.setAlwaysOnTop(true).catch(() => {});
+    await sleep(16);
+    await win.show().catch(() => {});
     await win.setFocus().catch(() => {});
   });
 }

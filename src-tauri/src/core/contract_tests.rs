@@ -61,7 +61,7 @@ use crate::ipc::{
     PreflightCandidateScore, PreflightScoreResponse, PrepareRotationChallengeResponse,
     PrivateCopyRequest, PrivateCopyResponse,
     ProbeOllamaResponse, RebindEdgeRequest, RecoveryPhraseChallenge, RecoveryPhraseWordAnswer,
-    RecoverySlot, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
+    RecoverySlot, RegistrationWaiverToken, RemoveScanWhitelistRootRequest, RemoveScanWhitelistRootResponse,
     ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, RestoreAvBackupRequest,
     RestoreAvBackupResponse, RiskSeverityTier, RollbackSnapshotRequest, RollbackSnapshotResponse,
     RotatePassphraseRequest, RotatePassphraseResponse, RunColdGcResponse, ScanCredentialFinding,
@@ -1230,6 +1230,11 @@ fn p1a_and_p1b_dtos_roundtrip() {
         group_id: Some("grp_primary".to_string()),
         ip_snapshot: None,
         note: Some("commit".to_string()),
+        waiver_tokens: vec![RegistrationWaiverToken {
+            kind: "cross_group".to_string(),
+            hold_ms: 650,
+            confirmed_at: Some(1_710_000_000_000),
+        }],
     };
     assert_roundtrip(&commit);
 
@@ -1437,6 +1442,9 @@ fn p1a_and_p1b_dtos_roundtrip() {
         envelope_status: EnvelopeStatus::Unlocked,
         csp_connect_src: "none".to_string(),
         network_policy: "zero_outbound".to_string(),
+        close_action: None,
+        background_blur_shield: None,
+        lock_on_minimize: None,
     };
     assert_roundtrip(&security_unlocked);
 
@@ -1577,7 +1585,7 @@ fn staging_migration_v2_and_v3_apply_on_encrypted_sqlcipher() {
             "0002 迁移缺少 usage_event_kinds 种子 {kind}"
         );
     }
-    assert_eq!(LATEST_SCHEMA_VERSION, 6);
+    assert_eq!(LATEST_SCHEMA_VERSION, 10);
 
     let dir = std::env::temp_dir().join(format!(
         "anchor-vault-contract-v2-{}-{}",
@@ -2780,7 +2788,7 @@ fn p2b_contract_schemas_legacy_defaults_and_all_dtos() {
 
 #[test]
 fn p2c_contract_freeze_and_v5_backward_compatibility() {
-    assert_eq!(LATEST_SCHEMA_VERSION, 6);
+    assert_eq!(LATEST_SCHEMA_VERSION, 10);
     let ts = 1_760_000_000_000i64;
 
     // 1. MutationReceipt & 全 8 个 MutationDomain 往返 + ResolveStagingResponse Schema 校验
@@ -3629,6 +3637,12 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
         clear_sync_folder: false,
         device_name: Some("Workstation-A".to_string()),
         exclude_mail_messages: Some(true),
+        webdav_enabled: None,
+        webdav_endpoint: None,
+        webdav_username: None,
+        webdav_password: None,
+        clear_webdav_password: false,
+        webdav_tls_pinned_sha256: None,
     });
     assert_roundtrip(&ListSyncPeersResponse {
         peers: vec![SyncPeerDto {
@@ -3796,4 +3810,32 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
         .unwrap()
         .insert("extra".to_string(), Value::Bool(true));
     assert!(serde_json::from_value::<PickFileRequest>(bad).is_err());
+}
+
+#[test]
+fn p1_11_sensitive_memory_structs_zeroize_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    use crate::core::import::{AddressInput, CardInput, IdentityInput, ImportRecord};
+    use crate::core::storage::envelope::{EnvelopeV2Slot, VaultEnvelope};
+    use crate::ipc::{RecoverySlot, UpdateSyncConfigRequest};
+    use crate::mail::bridge::{
+        BridgeFetchedMessage, OAuthTokenFrame, OAuthTokenOutcome, ProxyEndpointFrame,
+        SyncChannelFrame, WorkerSyncFrame,
+    };
+
+    assert_zeroize_on_drop::<AddressInput>();
+    assert_zeroize_on_drop::<CardInput>();
+    assert_zeroize_on_drop::<IdentityInput>();
+    assert_zeroize_on_drop::<ImportRecord>();
+    assert_zeroize_on_drop::<RecoverySlot>();
+    assert_zeroize_on_drop::<UpdateSyncConfigRequest>();
+    assert_zeroize_on_drop::<EnvelopeV2Slot>();
+    assert_zeroize_on_drop::<VaultEnvelope>();
+    assert_zeroize_on_drop::<ProxyEndpointFrame>();
+    assert_zeroize_on_drop::<SyncChannelFrame>();
+    assert_zeroize_on_drop::<BridgeFetchedMessage>();
+    assert_zeroize_on_drop::<OAuthTokenOutcome>();
+    assert_zeroize_on_drop::<OAuthTokenFrame>();
+    assert_zeroize_on_drop::<WorkerSyncFrame>();
 }

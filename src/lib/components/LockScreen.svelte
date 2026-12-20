@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · R4.1 透明悬浮机械锁 HUD -->
+<!-- Anchor Vault v0.8 · R4.1 透明悬浮机械锁 HUD -->
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
@@ -11,6 +11,7 @@
     subscribeWindowFocus,
   } from "../windowMode";
   import { isMac } from "../platform";
+  import { getBiometricStatusV6, type BiometricStatusDto } from "../ipc/v6Bridge";
   import VaultIcon from "./VaultIcon.svelte";
   import {
     bootstrap,
@@ -20,6 +21,7 @@
     probeEnvelope,
     restoreAvBackup,
     restorePreviewSeedsIfNeeded,
+    unlockWithBiometricV6,
     unlockVault,
     unlockWithRecovery,
     vaultStore,
@@ -45,6 +47,11 @@
   let showRealInput = $state(false);
   let muted = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
+  let biometricBtnEl = $state<HTMLButtonElement | null>(null);
+  let biometricState = $state<BiometricStatusDto | null>(null);
+  const showBiometricBtn = $derived(
+    !hasTauriRuntime() || biometricState?.status === "available_enrolled",
+  );
   let unlocking = $state(false);
   let errorMsg = $state<string | null>(null);
   let errorShake = $state(false);
@@ -490,9 +497,22 @@
         await completeUnlockSequence();
         return;
       }
+      try {
+        const res = await unlockWithBiometricV6();
+        if (res.unlocked) {
+          await completeUnlockSequence();
+          return;
+        }
+      } catch {
+        biometricHint = zh
+          ? `${isMac ? "Touch ID" : "Windows Hello"} 已取消或未通过，请输入主口令解锁`
+          : `${isMac ? "Touch ID" : "Windows Hello"} cancelled or failed; enter master passphrase`;
+        tick().then(() => focusHudInput());
+        return;
+      }
       biometricHint = zh
-        ? `${isMac ? "Touch ID" : "Windows Hello"} 不可用或已取消，请键入主口令`
-        : `${isMac ? "Touch ID" : "Windows Hello"} unavailable · enter passphrase`;
+        ? `${isMac ? "Touch ID" : "Windows Hello"} 已取消或未通过，请输入主口令解锁`
+        : `${isMac ? "Touch ID" : "Windows Hello"} cancelled or failed; enter master passphrase`;
       tick().then(() => focusHudInput());
     } finally {
       biometricBusy = false;
@@ -503,6 +523,22 @@
     if (appState.locked && mode === "hud" && stage === "hud" && !hudExiting) {
       inputEl?.focus();
     }
+  }
+
+  function focusDefaultHudTarget(): void {
+    if (
+      appState.locked &&
+      mode === "hud" &&
+      stage === "hud" &&
+      !hudExiting &&
+      hasTauriRuntime() &&
+      biometricState?.status === "available_enrolled" &&
+      biometricBtnEl
+    ) {
+      biometricBtnEl.focus();
+      return;
+    }
+    focusHudInput();
   }
 
   $effect(() => {
@@ -523,10 +559,26 @@
       railPhys = createPhysics();
       stage = "splash";
       dialSnapped = false;
+      biometricState = null;
+
+      if (hasTauriRuntime()) {
+        void getBiometricStatusV6()
+          .then((s) => {
+            if (appState.locked) {
+              biometricState = s;
+              if (stage === "hud" && s.status === "available_enrolled") {
+                void tick().then(() => focusDefaultHudTarget());
+              }
+            }
+          })
+          .catch(() => {
+            biometricState = null;
+          });
+      }
 
       unsubFocus?.();
       unsubFocus = subscribeWindowFocus(() => {
-        focusHudInput();
+        focusDefaultHudTarget();
       });
 
       if (reducedMotion) {
@@ -534,7 +586,7 @@
         stage = "hud";
         tick().then(() => {
           applyRailTransforms();
-          focusHudInput();
+          focusDefaultHudTarget();
         });
       } else {
         scheduleIn(lifecycleTimers, () => {
@@ -545,7 +597,7 @@
           tick().then(() => {
             applyRailTransforms();
             startLoop();
-            focusHudInput();
+            focusDefaultHudTarget();
           });
         }, 860);
       }
@@ -942,9 +994,10 @@
           </div>
 
           <!-- R6.6 紧凑生物识别秒开入口 -->
-          {#if stage === "hud"}
+          {#if stage === "hud" && showBiometricBtn}
             <div class="hud-bio-wrap" role="presentation" onclick={(e) => e.stopPropagation()}>
               <button
+                bind:this={biometricBtnEl}
                 type="button"
                 class="hud-bio-btn"
                 data-lock-biometric="true"
@@ -1155,7 +1208,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.36);
     color: var(--t-2);
     cursor: pointer;
@@ -1208,7 +1261,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.36);
     color: var(--t-2);
     cursor: pointer;
@@ -1258,7 +1311,7 @@
   .hud-alert-btn {
     pointer-events: auto;
     border: 1px solid var(--err);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(16, 15, 13, 0.88);
     color: var(--err);
     padding: 5px 12px;
@@ -1393,7 +1446,10 @@
 
   .rail-glyph {
     height: 26px;
-    line-height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1.35;
     font-size: 16px;
     font-weight: 500;
     letter-spacing: 0.04em;
@@ -1468,7 +1524,7 @@
     background: rgba(14, 13, 11, 0.55);
     border: 1px solid rgba(202, 168, 98, 0.52);
     padding: 0 4px;
-    border-radius: 2px;
+    border-radius: 7px;
     text-shadow: 0 1px 2px rgba(10, 9, 8, 0.9);
     white-space: nowrap;
   }
@@ -1506,7 +1562,7 @@
     padding: 1px 8px;
     border: 1px solid rgba(202, 168, 98, 0.55);
     background: rgba(14, 13, 11, 0.82);
-    border-radius: 2px;
+    border-radius: 7px;
     max-width: 440px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1529,7 +1585,7 @@
     align-items: center;
     justify-content: center;
     border: 1px solid rgba(202, 168, 98, 0.42);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.48);
     color: #d6cdb8;
     cursor: pointer;
@@ -1553,7 +1609,7 @@
     z-index: 12;
     padding: 11px 13px;
     border: 1px solid rgba(202, 168, 98, 0.55);
-    border-radius: 2px;
+    border-radius: 7px;
     background: rgba(14, 13, 11, 0.92);
     display: flex;
     flex-direction: column;
@@ -1585,7 +1641,7 @@
   .mp-area {
     width: 100%;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--bg-in);
     color: var(--t-1);
     padding: 5px 8px;
@@ -1611,7 +1667,7 @@
     height: 24px;
     padding: 0 9px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-3);
     font-size: 11px;
@@ -1627,7 +1683,7 @@
     min-width: 0;
     height: 28px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: var(--bg-in);
     color: var(--t-1);
     padding: 0 8px;
@@ -1655,7 +1711,7 @@
     height: 26px;
     padding: 0 11px;
     border: 1px solid var(--l-2);
-    border-radius: 2px;
+    border-radius: 7px;
     background: transparent;
     color: var(--t-2);
     font-size: 11.5px;

@@ -7,14 +7,15 @@
 -->
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
+  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import { getScopedLedgerReport, vaultStore } from "../../stores/vaultStore.svelte";
   import {
-    formatMinorCurrency,
     getExchangeRates,
   } from "../../vault/billingLedger";
   import type { CurrencyCode, ServiceDomain } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
+  import { OdometerNumber, StaticNumericTransition } from "../../shared-ux/shared-ui";
 
   let {
     onFilterByCard,
@@ -111,6 +112,14 @@
     );
   });
 
+  const accountDomainById = $derived.by(() => {
+    const m = new Map<string, ServiceDomain>();
+    for (const acc of vaultStore.quickAccounts) {
+      m.set(acc.id, acc.service_domain);
+    }
+    return m;
+  });
+
   const maxCardMonthly = $derived(
     Math.max(1, ...ledger.card_loads.map((c) => c.monthly_minor)),
   );
@@ -130,15 +139,15 @@
     <div class="vl-kpis">
       <div class="vl-kpi">
         <span class="vl-kpi-k">{zh ? "折算月度总支出" : "Monthly Total"}</span>
-        <strong class="vl-kpi-v f-mono">{formatMinorCurrency(ledger.monthly_total_minor, targetCurrency)}</strong>
+        <strong class="vl-kpi-v f-mono"><OdometerNumber value={formatDisambiguatedCurrency(ledger.monthly_total_minor, targetCurrency)} /></strong>
       </div>
       <div class="vl-kpi">
         <span class="vl-kpi-k">{zh ? "折算年度总支出" : "Yearly Total"}</span>
-        <strong class="vl-kpi-v f-mono">{formatMinorCurrency(ledger.yearly_total_minor, targetCurrency)}</strong>
+        <strong class="vl-kpi-v f-mono"><OdometerNumber value={formatDisambiguatedCurrency(ledger.yearly_total_minor, targetCurrency)} /></strong>
       </div>
       <div class="vl-kpi">
         <span class="vl-kpi-k">{zh ? "活跃订阅数" : "Active Subscriptions"}</span>
-        <strong class="vl-kpi-v f-mono">{ledger.active_count}</strong>
+        <strong class="vl-kpi-v f-mono"><StaticNumericTransition value={ledger.active_count} /></strong>
       </div>
     </div>
 
@@ -195,14 +204,14 @@
                 class="vl-arc"
                 role="button"
                 tabindex="0"
-                aria-label={`${seg.label} ${formatMinorCurrency(seg.monthly_minor, targetCurrency)}`}
+                aria-label={`${seg.label} ${formatDisambiguatedCurrency(seg.monthly_minor, targetCurrency)}`}
                 onclick={() => toggleDomain(seg.domain)}
                 onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleDomain(seg.domain); } }}
               />
             {/each}
             <text x="110" y="103" text-anchor="middle" class="vl-center-k">{zh ? "月均总计" : "Monthly"}</text>
             <text x="110" y="123" text-anchor="middle" class="vl-center-v f-mono">
-              {formatMinorCurrency(ledger.monthly_total_minor, targetCurrency)}
+              {formatDisambiguatedCurrency(ledger.monthly_total_minor, targetCurrency)}
             </text>
           </svg>
         </div>
@@ -219,7 +228,7 @@
               <span class="vl-leg-dot" style={`background:${seg.color}`}></span>
               <span class="vl-leg-name">{seg.label}</span>
               <span class="vl-leg-pct f-mono">{Math.round(seg.share_ratio * 100)}%</span>
-              <span class="vl-leg-amt f-mono">{formatMinorCurrency(seg.monthly_minor, targetCurrency)}</span>
+              <span class="vl-leg-amt f-mono">{formatDisambiguatedCurrency(seg.monthly_minor, targetCurrency)}</span>
             </button>
           {/each}
         </div>
@@ -229,14 +238,14 @@
         <div class="vl-drill" data-drill-domain={drilledDomain.domain}>
           <div class="vl-drill-hd">
             <strong>{zh ? `${drilledDomain.label_zh} · 二级子类明细` : `${drilledDomain.label_en} · Subcategories`}</strong>
-            <span class="f-mono">{formatMinorCurrency(drilledDomain.monthly_minor, targetCurrency)} / {zh ? "月" : "mo"}</span>
+            <span class="f-mono">{formatDisambiguatedCurrency(drilledDomain.monthly_minor, targetCurrency)} / {zh ? "月" : "mo"}</span>
           </div>
           <div class="vl-sub-list">
             {#each drilledDomain.subcategories as sub (sub.subcategory)}
               <div class="vl-sub-row">
                 <span class="vl-sub-name">{zh ? sub.label_zh : sub.label_en}</span>
                 <span class="vl-sub-cnt f-mono">{sub.subscription_count} {zh ? "项" : "items"}</span>
-                <span class="vl-sub-amt f-mono">{formatMinorCurrency(sub.monthly_minor, targetCurrency)}</span>
+                <span class="vl-sub-amt f-mono">{formatDisambiguatedCurrency(sub.monthly_minor, targetCurrency)}</span>
               </div>
             {/each}
           </div>
@@ -271,7 +280,7 @@
               <div class="vl-load-top">
                 <span class="vl-load-name">{cardDisplayName(load.payment_method_id)}</span>
                 <span class="vl-load-meta f-mono">
-                  {load.subscription_count} {zh ? "项" : "subs"} · <strong>{formatMinorCurrency(load.monthly_minor, targetCurrency)}</strong>/{zh ? "月" : "mo"}
+                  {load.subscription_count} {zh ? "项" : "subs"} · <strong><OdometerNumber value={formatDisambiguatedCurrency(load.monthly_minor, targetCurrency)} /></strong> / {zh ? "月" : "mo"}
                 </span>
               </div>
               <div class="vl-load-track">
@@ -296,7 +305,17 @@
             <div class="vl-empty">{zh ? "未来 30 天暂无待扣款订阅" : "No renewals due in 30 days"}</div>
           {:else}
             {#each ledger.upcoming_30d as item (item.subscription_id)}
-              <div class="vl-ren-row" class:urgent={item.days_until <= 7}>
+              {@const itemDomain = accountDomainById.get(item.account_id)}
+              {@const isDomainMatch = selectedDomain !== null && itemDomain === selectedDomain}
+              {@const isDomainDim = selectedDomain !== null && itemDomain !== selectedDomain}
+              <div
+                class="vl-ren-row"
+                class:urgent={item.days_until <= 7}
+                class:domain-match={isDomainMatch}
+                class:domain-dim={isDomainDim}
+                data-renewal-domain={itemDomain ?? ""}
+                data-renewal-match={selectedDomain === null ? "none" : isDomainMatch ? "true" : "false"}
+              >
                 <BrandLogo platformId={item.platform_id} name={item.label} size="sm" />
                 <div class="vl-ren-meta">
                   <div class="vl-ren-name">{item.label}</div>
@@ -308,7 +327,7 @@
                   {item.days_until}D
                 </span>
                 <span class="vl-ren-amt f-mono">
-                  {formatMinorCurrency(item.original_amount_minor, item.original_currency)} / {formatCycleSuffix(subCycleById.get(item.subscription_id) ?? subCycleById.get(item.account_id))}
+                  {formatDisambiguatedCurrency(item.original_amount_minor, item.original_currency)} / {formatCycleSuffix(subCycleById.get(item.subscription_id) ?? subCycleById.get(item.account_id))}
                 </span>
               </div>
             {/each}
@@ -324,105 +343,124 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 12px 16px 14px;
+    padding: 16px 24px 20px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
   }
 
+  /* 顶部 KPI 摘要：无外框直立主画布，底部极淡发丝基准线 */
   .vl-kpi-bar {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 16px;
-    border: 1px solid var(--l-1);
-    border-radius: 6px;
-    background: var(--bg-2);
+    gap: 16px;
+    padding: 4px 2px 16px;
+    border: none;
+    border-bottom: 1px solid var(--l-1);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
     flex-wrap: wrap;
-  }
-  :global([data-theme="light"]) .vl-kpi-bar {
-    background: #F5F1E8;
-    border: 1px solid #141210;
-    box-shadow: 3px 3px 0 rgba(20, 18, 16, 0.1);
   }
   .vl-kpis {
     display: flex;
-    align-items: center;
-    gap: 28px;
+    align-items: baseline;
+    gap: 36px;
   }
   .vl-kpi {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
   }
   .vl-kpi-k {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--t-3);
+    letter-spacing: 0.01em;
   }
   .vl-kpi-v {
-    font-size: 19px;
-    font-weight: 700;
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.15;
     color: var(--t-1);
+    font-variant-numeric: tabular-nums;
   }
 
+  /* 右侧连续柔和凹槽币种分段滑槽 (Segmented Track) */
   .vl-curr-box {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 4px;
+    gap: 6px;
   }
   .vl-curr-pills {
-    display: flex;
-    gap: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-in);
+    border: none;
+  }
+  :global([data-theme="light"]) .vl-curr-pills {
+    background: #E5DFD2;
   }
   .vl-curr-btn {
-    height: 24px;
-    padding: 0 9px;
-    border: 1px solid var(--l-2);
-    border-radius: 3px;
-    background: var(--bg-1);
+    height: 25px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
     color: var(--t-2);
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .vl-curr-btn:hover:not(.active) {
+    color: var(--t-1);
+    background: var(--hov);
   }
   .vl-curr-btn.active {
     background: var(--gold);
-    color: #141210;
-    border-color: var(--gold);
+    color: var(--gold-ink);
   }
   .vl-rate-note {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--t-3);
   }
 
   .vl-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-    gap: 12px;
-    align-items: start;
+    grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
+    gap: 16px;
+    align-items: stretch;
   }
   .vl-left-col,
   .vl-right-col {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
+  }
+  .vl-right-col > .vl-card {
+    flex: 1;
   }
 
+  /* L1 无重框柔和面块（与 W1 首页主面板同源） */
   .vl-card {
     border: 1px solid var(--l-1);
-    border-radius: 6px;
+    border-radius: var(--r-hero, 14px);
     background: var(--bg-1);
-    padding: 12px 14px;
+    box-shadow: var(--dark-ridge);
+    padding: 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 14px;
   }
   :global([data-theme="light"]) .vl-card {
-    background: #F5F1E8;
-    border: 1px solid #141210;
-    box-shadow: 3px 3px 0 rgba(20, 18, 16, 0.1);
+    background: #F6F2EA;
+    border: 1px solid rgba(26, 25, 23, 0.08);
+    box-shadow: 0 2px 10px rgba(26, 25, 23, 0.035);
   }
   .vl-card-head {
     display: flex;
@@ -432,7 +470,7 @@
   }
   .vl-card-head h3 {
     margin: 0;
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--t-1);
   }
@@ -444,10 +482,10 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 22px;
-    padding: 0 8px;
-    border: 1px solid var(--gold);
-    border-radius: 3px;
+    height: 24px;
+    padding: 0 9px;
+    border: none;
+    border-radius: var(--r-control, 7px);
     background: var(--act);
     color: var(--gold);
     font-size: 11px;
@@ -457,7 +495,7 @@
   .vl-donut-row {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 20px;
   }
   .vl-svg-box {
     flex-shrink: 0;
@@ -467,7 +505,7 @@
   }
   .vl-arc {
     cursor: pointer;
-    transition: opacity 0.15s;
+    transition: opacity 0.15s ease;
   }
   .vl-center-k {
     font-size: 11px;
@@ -475,35 +513,45 @@
   }
   .vl-center-v {
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
     fill: var(--t-1);
+    font-variant-numeric: tabular-nums;
   }
 
+  /* 支出占比右侧图例：彻底脱框，开放排印 + 极淡发丝分隔 */
   .vl-legend {
     flex: 1;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 0;
     min-width: 0;
   }
   .vl-leg-row {
     display: grid;
     grid-template-columns: 10px minmax(0, 1fr) auto auto;
     align-items: center;
-    gap: 8px;
-    padding: 5px 8px;
-    border: 1px solid var(--l-1);
-    border-radius: 4px;
-    background: var(--bg-2);
+    gap: 10px;
+    padding: 9px 10px;
+    border: none;
+    border-bottom: 1px solid var(--l-1);
+    border-radius: 0;
+    background: transparent;
     color: var(--t-1);
-    font-size: 12px;
+    font-size: 12.5px;
     text-align: left;
     cursor: pointer;
+    transition: background-color 140ms ease, border-radius 140ms ease;
   }
-  .vl-leg-row:hover,
+  .vl-leg-row:last-child {
+    border-bottom: none;
+  }
+  .vl-leg-row:hover {
+    background: var(--hov);
+    border-radius: var(--r-control, 7px);
+  }
   .vl-leg-row.active {
-    border-color: var(--gold);
     background: var(--act);
+    border-radius: var(--r-control, 7px);
   }
   .vl-leg-dot {
     width: 8px;
@@ -517,18 +565,22 @@
     font-weight: 500;
   }
   .vl-leg-pct {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .vl-leg-amt {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--t-1);
+    font-variant-numeric: tabular-nums;
+    min-width: 68px;
+    text-align: right;
   }
 
   .vl-drill {
     border-top: 1px solid var(--l-1);
-    padding-top: 10px;
+    padding-top: 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -543,20 +595,20 @@
   .vl-sub-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
   }
   .vl-sub-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 10px;
-    padding: 5px 8px;
-    border-radius: 3px;
-    background: var(--bg-2);
+    padding: 6px 8px;
+    border-radius: var(--r-micro, 5px);
+    background: transparent;
     font-size: 11.5px;
   }
   .vl-sub-name { color: var(--t-1); font-weight: 500; }
   .vl-sub-cnt { color: var(--t-3); }
-  .vl-sub-amt { color: var(--gold); font-weight: 600; }
+  .vl-sub-amt { color: var(--gold); font-weight: 600; font-variant-numeric: tabular-nums; }
   .vl-drill-chips {
     display: flex;
     flex-wrap: wrap;
@@ -567,36 +619,58 @@
     align-items: center;
     gap: 5px;
     padding: 3px 8px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
+    border: none;
+    border-radius: var(--r-micro, 5px);
     background: var(--bg-2);
     font-size: 11.5px;
     color: var(--t-1);
   }
+  :global([data-theme="light"]) .vl-acc-chip {
+    background: rgba(26, 25, 23, 0.05);
+  }
 
+  /* 未来 30 天续费时间轴：无框列表行 + 极淡水平发丝分隔 */
   .vl-renewal-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0;
   }
   .vl-ren-row {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto auto;
     align-items: center;
-    gap: 10px;
-    padding: 7px 9px;
-    border: 1px solid var(--l-1);
-    border-radius: 4px;
-    background: var(--bg-2);
+    gap: 12px;
+    padding: 11px 10px;
+    margin: 0 -10px;
+    border: none;
+    border-bottom: 1px solid var(--l-1);
+    border-radius: 0;
+    background: transparent;
+    transition: opacity var(--av-t2, 165ms) ease, background-color 140ms ease, border-radius 140ms ease;
   }
-  .vl-ren-row.urgent {
-    border-color: var(--warn, #D49B4B);
+  .vl-ren-row:last-child {
+    border-bottom: none;
+  }
+  .vl-ren-row:hover {
+    background: var(--hov);
+    border-radius: 8px;
+  }
+  .vl-ren-row.domain-match {
+    border-radius: 8px;
+    box-shadow: inset 2px 0 0 var(--gold);
+    background: var(--act);
+  }
+  .vl-ren-row.domain-dim {
+    opacity: 0.34;
   }
   .vl-ren-meta {
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
   .vl-ren-name {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--t-1);
     overflow: hidden;
@@ -610,86 +684,91 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* 倒计时天数脱框：常规项纯等宽排印；仅 <= 7D 临期保留无重框朱砂微芯片 */
   .vl-ren-days {
-    font-size: 11px;
+    font-size: 11.5px;
+    min-width: 38px;
+    text-align: center;
     padding: 2px 6px;
-    border-radius: 3px;
-    border: 1px solid var(--l-2);
-    color: var(--t-2);
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--t-3);
+    font-variant-numeric: tabular-nums;
   }
   .vl-ren-days.urgent {
-    border-color: var(--err, #D45B5B);
-    color: var(--err, #D45B5B);
-    font-weight: 700;
+    border: none;
+    border-radius: var(--r-micro, 5px);
+    background: rgba(212, 91, 91, 0.16);
+    color: #F08080;
+    font-weight: 600;
+  }
+  :global([data-theme="light"]) .vl-ren-days.urgent {
+    background: rgba(185, 28, 28, 0.10);
+    color: #A62626;
   }
   .vl-ren-amt {
     font-size: 12.5px;
     font-weight: 600;
     color: var(--t-1);
     white-space: nowrap;
+    min-width: 116px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
+  /* 单卡月度扣款负荷：撤除封闭内框，开放排印 + 4-5px 精致圆角轨道 */
   .vl-card-loads {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
   }
   .vl-load-row {
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid var(--l-1);
-    border-radius: 4px;
-    background: var(--bg-2);
+    width: calc(100% + 16px);
+    margin: 0 -8px;
+    padding: 10px 8px;
+    border: none;
+    border-radius: var(--r-surface, 10px);
+    background: transparent;
     text-align: left;
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
+    transition: background-color 140ms ease;
   }
   .vl-load-row:hover {
-    border-color: var(--gold);
+    background: var(--hov);
   }
   .vl-load-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--t-1);
   }
   .vl-load-name { font-weight: 600; }
-  .vl-load-meta { font-size: 11.5px; color: var(--t-3); }
+  .vl-load-meta { font-size: 11.5px; color: var(--t-3); font-variant-numeric: tabular-nums; }
   .vl-load-meta strong { color: var(--t-1); }
   .vl-load-track {
-    height: 6px;
-    border-radius: 3px;
-    background: var(--l-1);
+    height: 5px;
+    border-radius: 99px;
+    background: var(--bg-in, var(--l-1));
     overflow: hidden;
+  }
+  :global([data-theme="light"]) .vl-load-track {
+    background: rgba(26, 25, 23, 0.09);
   }
   .vl-load-fill {
     height: 100%;
     background: var(--gold);
-    border-radius: 3px;
+    border-radius: 99px;
   }
   .vl-empty {
     padding: 18px;
     text-align: center;
     color: var(--t-3);
     font-size: 12px;
-  }
-  :global([data-theme="light"]) .vl-card {
-    background: #FBF8F1;
-    border: 1px solid rgba(26, 25, 23, 0.1);
-    box-shadow: 0 2px 10px rgba(26, 25, 23, 0.045);
-  }
-  :global([data-theme="light"]) .vl-leg-row,
-  :global([data-theme="light"]) .vl-ren-row {
-    border-color: rgba(26, 25, 23, 0.09);
-    background: #F5F1E7;
-    box-shadow: none;
-  }
-  :global([data-theme="light"]) .vl-ren-row.urgent {
-    border-color: rgba(185, 28, 28, 0.28);
-    background: #FDF7F4;
   }
 </style>

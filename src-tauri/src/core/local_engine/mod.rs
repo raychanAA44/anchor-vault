@@ -6,6 +6,8 @@
 //! * 指令台降级链：本地规则 → 模板兜底 → 人工澄清 → 拒绝；
 //! * Ollama 探活永远只碰 `127.0.0.1`，且总预算 `<= 500ms`。
 
+pub mod airlock;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
@@ -976,6 +978,38 @@ fn audit_findings(
         ));
     }
 
+    // 维度 7：机器凭据（NHI）权限漂移、过期/临期、60 天僵尸与孤儿巡检（jump_page 严守 4 主导航 "vault"）。
+    let nhi_items = crate::core::nhi::audit_nhi_for_local_engine(session.db.conn(), now)?;
+    if nhi_items.is_empty() {
+        findings.push(make_finding(
+            "dim_7_nhi_governance",
+            "机器凭据（NHI）巡检",
+            "未发现机器凭据权限漂移、超期/临期、60 天僵尸闲置或孤儿无归属风险",
+            LocalToolSeverity::Ok,
+            None,
+            Some("vault"),
+        ));
+    } else {
+        for (title, detail, sev_str, owner_id) in nhi_items {
+            let sev = if sev_str == "Err" {
+                LocalToolSeverity::Err
+            } else {
+                LocalToolSeverity::Warn
+            };
+            let owner_entity = owner_id
+                .as_deref()
+                .and_then(|eid| entities.iter().find(|e| e.id == eid));
+            findings.push(make_finding(
+                "dim_7_nhi_governance",
+                title,
+                detail,
+                sev,
+                owner_entity,
+                Some("vault"),
+            ));
+        }
+    }
+
     let err_count = findings
         .iter()
         .filter(|finding| finding.severity == LocalToolSeverity::Err)
@@ -1709,7 +1743,7 @@ pub fn run_local_tool(
                 .count();
             (
                 findings,
-                format!("六维本地体检完成：Err {err_count} / Warn {warn_count}"),
+                format!("七维本地体检完成：Err {err_count} / Warn {warn_count}"),
                 Vec::new(),
             )
         }
@@ -1763,220 +1797,54 @@ pub fn run_local_tool(
 }
 
 // ---------------------------------------------------------------------------
-// 指令台：脱敏、意图与 4 级降级
+// 指令台：脱敏（统一收口至 airlock）、意图与 4 级降级
 // ---------------------------------------------------------------------------
 
 fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.to_lowercase().find(&needle.to_lowercase())
+    haystack
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
 }
 
-fn mask_long_digit_runs(input: &str, counter: &mut u32) -> String {
-    let chars: Vec<(usize, char)> = input.char_indices().collect();
-    let mut output = String::with_capacity(input.len());
-    let mut last = 0usize;
-    let mut index = 0usize;
-    while index < chars.len() {
-        if !chars[index].1.is_ascii_digit() {
-            index += 1;
-            continue;
-        }
-        let start = chars[index].0;
-        let mut cursor = index;
-        let mut digits = 0usize;
-        let mut last_digit_end = start;
-        while cursor < chars.len() {
-            let (offset, ch) = chars[cursor];
-            if ch.is_ascii_digit() {
-                digits += 1;
-                cursor += 1;
-                last_digit_end = offset + ch.len_utf8();
-            } else if (ch == ' ' || ch == '-')
-                && cursor + 1 < chars.len()
-                && chars[cursor + 1].1.is_ascii_digit()
-            {
-                cursor += 1;
-            } else {
-                break;
-            }
-        }
-        if (13..=19).contains(&digits) {
-            output.push_str(&input[last..start]);
-            output.push_str("[BLOCKED]");
-            *counter += 1;
-        } else {
-            output.push_str(&input[last..last_digit_end]);
-        }
-        last = last_digit_end;
-        index = cursor.max(index + 1);
-    }
-    output.push_str(&input[last..]);
-    output
-}
-
+/// 兼容既有单测与内部日志脱敏入口，统一委派至独立强制脱敏气闸 `airlock::sanitize_outbound`。
 fn redact_sensitive_text(input: &str, counter: &mut u32) -> String {
-    let mut text = input.to_string();
-
-    // 1) PEM 私钥整块替换。
-    if let Some(begin) = text.find("-----BEGIN") {
-        if let Some(end_rel) = text[begin..].find("-----END") {
-            let end_start = begin + end_rel;
-            let end = text[end_start..]
-                .find('\n')
-                .map(|offset| end_start + offset + 1)
-                .unwrap_or(text.len());
-            text.replace_range(begin..end, "[BLOCKED]");
-            *counter += 1;
-        }
-    }
-
-    // 2) 裸 13-19 位数字串（银行卡号/长证件号，兼容空格/短横线分组）。
-    text = mask_long_digit_runs(&text, counter);
-
-    // 3) 敏感键值对（密码 / 卡号 / CVV / OTP / TOTP / 私钥 / Token）。
-    const KEYWORDS: &[&str] = &[
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "密码",
-        "卡号",
-        "pan",
-        "cvv",
-        "cvc",
-        "otp",
-        "验证码",
-        "totp",
-        "secret",
-        "private key",
-        "私钥",
-        "token",
-        "credential",
-        "凭据",
-    ];
-    for keyword in KEYWORDS {
-        let mut search_from = 0usize;
-        while let Some(relative) = find_case_insensitive(&text[search_from..], keyword) {
-            let keyword_start = search_from + relative;
-            let keyword_end = keyword_start + keyword.len();
-            if keyword_end > text.len() {
-                break;
-            }
-            let rest = &text[keyword_end..];
-            let mut consumed = 0usize;
-            let mut separator_seen = false;
-            for ch in rest.chars() {
-                if ch.is_whitespace() {
-                    consumed += ch.len_utf8();
-                    continue;
-                }
-                if matches!(ch, ':' | '：' | '=' | '＝') {
-                    separator_seen = true;
-                    consumed += ch.len_utf8();
-                    continue;
-                }
-                break;
-            }
-            // 允许 "password is xxx" / "密码是 xxx" / "密码用 xxx"。
-            let rest_after = &text[keyword_end + consumed..];
-            for word in ["is ", "是", "为", "為", "用"] {
-                if rest_after.to_lowercase().starts_with(word) {
-                    consumed += word.len();
-                    separator_seen = true;
-                    break;
-                }
-            }
-            if let Some(ch) = text[keyword_end + consumed..].chars().next() {
-                if ch.is_whitespace() {
-                    consumed += ch.len_utf8();
-                }
-            }
-            if !separator_seen {
-                let candidate = rest_after.split_whitespace().next().unwrap_or("");
-                let chinese_keyword = keyword.chars().any(|ch| !ch.is_ascii());
-                let secret_shaped = candidate.chars().count() >= 8
-                    || candidate.chars().any(|ch| ch.is_ascii_digit())
-                    || candidate.chars().any(|ch| !ch.is_alphanumeric());
-                if !chinese_keyword && !secret_shaped {
-                    search_from = keyword_end;
-                    continue;
-                }
-            }
-            let value_start = keyword_end + consumed;
-            if value_start >= text.len() {
-                search_from = keyword_end;
-                continue;
-            }
-            let mut value_end = value_start;
-            for ch in text[value_start..].chars() {
-                if ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；' | '。' | '\n' | ')' | ']' | '}')
-                {
-                    break;
-                }
-                value_end += ch.len_utf8();
-            }
-            if value_end <= value_start {
-                search_from = keyword_end;
-                continue;
-            }
-            let value = &text[value_start..value_end];
-            if value.starts_with('[') && value.contains("BLOCKED") {
-                search_from = value_end;
-                continue;
-            }
-            text.replace_range(value_start..value_end, "[BLOCKED]");
-            *counter += 1;
-            search_from = value_start + "[BLOCKED]".len();
-        }
-    }
-
-    text
+    let res = airlock::sanitize_outbound(input, &[] as &[&str], &[] as &[&str]);
+    *counter += res.redacted_count;
+    res.sanitized_text
 }
 
 fn slot_key_is_sensitive(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "otp",
-        "cvv",
-        "cvc",
-        "pan",
-        "card_number",
-        "secret",
-        "private_key",
-        "token",
-        "totp",
-        "验证码",
-        "密码",
-        "私钥",
-    ]
-    .iter()
-    .any(|fragment| lower.contains(fragment))
+    airlock::slot_key_is_sensitive(key)
 }
 
-fn redact_payload(
+struct RedactedConsolePayload {
+    prompt: String,
+    slots: BTreeMap<String, String>,
+    redacted_count: u32,
+    categories: Vec<String>,
+    blocked_otp: bool,
+}
+
+fn redact_payload_with_airlock(
+    session: &VaultSession,
     prompt: &str,
     current_slots: Option<&BTreeMap<String, String>>,
-) -> (String, BTreeMap<String, String>, u32) {
-    let mut count = 0u32;
-    let redacted_prompt = redact_sensitive_text(prompt, &mut count);
-    let mut slots = BTreeMap::new();
-    if let Some(current) = current_slots {
-        for (key, value) in current {
-            if slot_key_is_sensitive(key) {
-                if !value.trim().is_empty() {
-                    count += 1;
-                }
-                slots.insert(key.clone(), "[BLOCKED]".to_string());
-            } else {
-                let redacted = redact_sensitive_text(value, &mut count);
-                slots.insert(key.clone(), redacted);
-            }
-        }
+) -> RedactedConsolePayload {
+    let active_otps = airlock::collect_active_mail_otps(session, now_millis());
+    let prompt_res =
+        crate::ollama::sanitize_local_prompt_for_ollama(prompt, &active_otps, &[] as &[&str]);
+    let (slots, slot_count, mut categories, slot_blocked_otp) =
+        airlock::sanitize_slots(current_slots, &active_otps, &[] as &[&str]);
+    for cat in prompt_res.categories {
+        categories.insert(cat);
     }
-    (redacted_prompt, slots, count)
+    RedactedConsolePayload {
+        prompt: prompt_res.sanitized_text,
+        slots,
+        redacted_count: prompt_res.redacted_count + slot_count,
+        categories: categories.into_iter().collect(),
+        blocked_otp: prompt_res.blocked_otp || slot_blocked_otp,
+    }
 }
 
 fn policy_refusal(prompt: &str) -> Option<String> {
@@ -2082,6 +1950,211 @@ fn local_query_intent(prompt: &str) -> Option<(LocalToolKind, Option<String>, Co
         return Some((LocalToolKind::MailScan, None, ConsoleActionKind::DiagnoseError));
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrthogonalSlashCommand {
+    Billing,
+    Scan,
+    Compile,
+    Probe,
+    Policy,
+}
+
+fn orthogonal_slash_intent(prompt: &str) -> Option<(OrthogonalSlashCommand, Option<String>)> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for (prefix, cmd) in [
+        ("/billing", OrthogonalSlashCommand::Billing),
+        ("/scan", OrthogonalSlashCommand::Scan),
+        ("/compile", OrthogonalSlashCommand::Compile),
+        ("/probe", OrthogonalSlashCommand::Probe),
+        ("/policy", OrthogonalSlashCommand::Policy),
+    ] {
+        if lower == prefix || lower.starts_with(&format!("{prefix} ")) {
+            let arg = trimmed[prefix.len()..].trim();
+            return Some((cmd, (!arg.is_empty()).then_some(arg.to_string())));
+        }
+    }
+    None
+}
+
+fn handle_orthogonal_slash_command(
+    session: &VaultSession,
+    cmd: OrthogonalSlashCommand,
+    arg: Option<&str>,
+    ollama_status: OllamaProbeStatus,
+    preview: String,
+    redacted_count: u32,
+) -> ConsoleRunResponse {
+    let now_ms = now_millis();
+    let mut trace_steps = vec![
+        format!("01 PROBE ollama={ollama_status:?}"),
+        format!("02 REDACT blocked={redacted_count}"),
+    ];
+
+    let (tool_label, result) = match cmd {
+        OrthogonalSlashCommand::Billing => (
+            "vault.query(billing)",
+            crate::core::mcp_server::asset_tools::vault_query(
+                &session.db,
+                &serde_json::json!({ "mode": "billing" }),
+                &[],
+                now_ms,
+            ),
+        ),
+        OrthogonalSlashCommand::Scan => {
+            let trimmed = arg.unwrap_or("").trim();
+            if trimmed.starts_with("--text ") || trimmed.contains('=') {
+                let text = trimmed.strip_prefix("--text ").unwrap_or(trimmed);
+                (
+                    "vault.scan(parse_text)",
+                    crate::core::mcp_server::asset_tools::vault_scan(
+                        &session.db,
+                        &serde_json::json!({ "mode": "parse_text", "text": text }),
+                        &[],
+                        now_ms,
+                    ),
+                )
+            } else {
+                let payload = if trimmed.is_empty() {
+                    serde_json::json!({ "mode": "project_secrets" })
+                } else {
+                    serde_json::json!({ "mode": "project_secrets", "path": trimmed })
+                };
+                (
+                    "vault.scan(project_secrets)",
+                    crate::core::mcp_server::asset_tools::vault_scan(
+                        &session.db,
+                        &payload,
+                        &[],
+                        now_ms,
+                    ),
+                )
+            }
+        }
+        OrthogonalSlashCommand::Compile => {
+            let mut parts = arg.unwrap_or("").split_whitespace();
+            let target = parts.next().unwrap_or("node");
+            let entity_id = parts.next();
+            let mut payload = serde_json::json!({ "target": target });
+            if let Some(eid) = entity_id {
+                payload["entity_id"] = serde_json::Value::String(eid.to_string());
+            }
+            (
+                "vault.compile",
+                crate::core::mcp_server::asset_tools::vault_compile(&session.db, &payload),
+            )
+        }
+        OrthogonalSlashCommand::Probe => {
+            let trimmed = arg.unwrap_or("").trim();
+            let payload = if trimmed.starts_with("https://") {
+                serde_json::json!({ "mode": "network_health", "url": trimmed })
+            } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ai") {
+                serde_json::json!({ "mode": "ai_provider" })
+            } else {
+                serde_json::json!({ "mode": "ai_provider", "provider_id": trimmed })
+            };
+            (
+                "vault.probe",
+                crate::core::mcp_server::asset_tools::vault_probe(session, &payload, &[], now_ms),
+            )
+        }
+        OrthogonalSlashCommand::Policy => {
+            let trimmed = arg.unwrap_or("").trim();
+            let payload = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+                serde_json::json!({ "action": "list" })
+            } else if trimmed.eq_ignore_ascii_case("impacted") {
+                serde_json::json!({ "action": "list_impacted" })
+            } else {
+                serde_json::json!({ "action": "get", "platform_id": trimmed })
+            };
+            (
+                "policy.query",
+                crate::core::policy_engine::execute_policy_query_tool(
+                    &session.db,
+                    crate::ipc::McpClientProfile::ReadonlyAudit,
+                    &payload,
+                    &[],
+                    now_ms,
+                ),
+            )
+        }
+    };
+
+    let summary = match result {
+        Ok(val) => {
+            trace_steps.push(format!("03 ORTHO {tool_label} status=ok"));
+            match cmd {
+                OrthogonalSlashCommand::Billing => {
+                    let count = val["total_count"].as_u64().unwrap_or(0);
+                    let totals = &val["totals_by_currency"];
+                    format!("订阅与账单汇总：共 {count} 项，按币种合计 {totals}")
+                }
+                OrthogonalSlashCommand::Scan => {
+                    if val["mode"] == "parse_text" {
+                        let fmt = &val["format"];
+                        let cnt = val["airlock_redacted_count"].as_u64().unwrap_or(0);
+                        format!("Airlock 文本解析完成：format={fmt}，脱敏拦截 {cnt} 处，未回吐明文")
+                    } else {
+                        let files = val["scanned_files"].as_u64().unwrap_or(0);
+                        let findings = val["findings_count"].as_u64().unwrap_or(0);
+                        format!("白名单项目密钥扫描完成：已扫 {files} 个文件，发现 {findings} 条命中")
+                    }
+                }
+                OrthogonalSlashCommand::Compile => {
+                    let target = val["target"].as_str().unwrap_or("node");
+                    let snippet = val["snippet"].as_str().unwrap_or("");
+                    trace_steps.push(snippet.to_string());
+                    format!("已生成 {target} 零明文接入代码片段（使用 av exec 盲注入）")
+                }
+                OrthogonalSlashCommand::Probe => {
+                    let mode = val["mode"].as_str().unwrap_or("probe");
+                    format!("受控探活完成（mode={mode}）：{val}")
+                }
+                OrthogonalSlashCommand::Policy => {
+                    let act = val["action"].as_str().unwrap_or("list");
+                    if act == "get" {
+                        let p = &val["policy"];
+                        let name = p["display_name"].as_str().unwrap_or("unknown");
+                        let pub_date = p["published_date"].as_str().unwrap_or("-");
+                        let stale = p["is_stale"].as_bool().unwrap_or(false);
+                        let mfa = p["merged_fact"]["mfa_policy"].as_str().unwrap_or("-");
+                        let rot = p["merged_fact"]["recommended_rotation_days"]
+                            .as_u64()
+                            .map(|d| format!("{d}天"))
+                            .unwrap_or_else(|| "-".to_string());
+                        format!(
+                            "平台政策 [{name}]（published={pub_date}, stale={stale}）：MFA={mfa}，建议轮换周期={rot}"
+                        )
+                    } else if act == "list_impacted" {
+                        let cnt = val["count"].as_u64().unwrap_or(0);
+                        format!("平台政策影响面反查完成：命中 {cnt} 个存量实体")
+                    } else {
+                        let cnt = val["count"].as_u64().unwrap_or(0);
+                        format!("平台政策库就绪：共 {cnt} 个平台基线（支持 /policy <platform> 查询详情）")
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            trace_steps.push(format!("03 ORTHO {tool_label} status=err code={:?}", err.code));
+            format!("{tool_label} 未执行：{}", err.message)
+        }
+    };
+
+    ConsoleRunResponse {
+        schema_version: "v1".to_string(),
+        action: ConsoleActionKind::SecurityAudit,
+        degrade_tier: ConsoleDegradeTier::LocalRules,
+        ollama_status,
+        redacted_count,
+        airgap_payload_preview: preview,
+        trace_steps,
+        summary,
+        diffs: Vec::new(),
+        can_inject: false,
+    }
 }
 
 fn detect_platform(prompt: &str, explicit: Option<&str>) -> Option<String> {
@@ -2330,8 +2403,7 @@ fn prefill_console_response(
     session: &VaultSession,
     request: &ConsoleRunRequest,
     probe_status: OllamaProbeStatus,
-    redacted_prompt: &str,
-    redacted_slots: &BTreeMap<String, String>,
+    preview: &str,
     redacted_count: u32,
     platform: Option<String>,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
@@ -2346,7 +2418,7 @@ fn prefill_console_response(
                 degrade_tier: ConsoleDegradeTier::HitlGuided,
                 ollama_status: probe_status,
                 redacted_count,
-                airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+                airgap_payload_preview: preview.to_string(),
                 trace_steps: vec![
                     format!("01 PROBE ollama={probe_status:?}"),
                     format!("02 REDACT blocked={redacted_count}"),
@@ -2366,7 +2438,7 @@ fn prefill_console_response(
             degrade_tier: ConsoleDegradeTier::HitlGuided,
             ollama_status: probe_status,
             redacted_count,
-            airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+            airgap_payload_preview: preview.to_string(),
             trace_steps: vec![
                 format!("01 PROBE ollama={probe_status:?}"),
                 format!("02 REDACT blocked={redacted_count}"),
@@ -2536,7 +2608,7 @@ fn prefill_console_response(
             degrade_tier: ConsoleDegradeTier::TemplateFallback,
             ollama_status: probe_status,
             redacted_count,
-            airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+            airgap_payload_preview: preview.to_string(),
             trace_steps: vec![
                 format!("01 PROBE ollama={probe_status:?}"),
                 format!("02 REDACT blocked={redacted_count}"),
@@ -2566,7 +2638,7 @@ fn prefill_console_response(
         degrade_tier: ConsoleDegradeTier::LocalRules,
         ollama_status: probe_status,
         redacted_count,
-        airgap_payload_preview: airgap_preview(redacted_prompt, redacted_slots),
+        airgap_payload_preview: preview.to_string(),
         trace_steps,
         summary,
         diffs,
@@ -2574,11 +2646,16 @@ fn prefill_console_response(
     })
 }
 
-fn airgap_preview(prompt: &str, slots: &BTreeMap<String, String>) -> String {
+fn airgap_preview(payload: &RedactedConsolePayload) -> String {
     let value = serde_json::json!({
-        "prompt": prompt,
-        "slots": slots,
         "mode": "local_rules",
+        "airlock": {
+            "redacted_count": payload.redacted_count,
+            "categories": payload.categories,
+            "blocked_otp": payload.blocked_otp,
+        },
+        "prompt": payload.prompt,
+        "slots": payload.slots,
     });
     value
         .to_string()
@@ -2587,14 +2664,232 @@ fn airgap_preview(prompt: &str, slots: &BTreeMap<String, String>) -> String {
         .collect::<String>()
 }
 
+fn inward_search_intent(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in ["/search", "search "] {
+        if lower == "/search" {
+            return Some(String::new());
+        }
+        if lower.starts_with(prefix) && (prefix.ends_with(' ') || lower[prefix.len()..].starts_with(' ')) {
+            return Some(trimmed[prefix.len()..].trim().to_string());
+        }
+    }
+    for cn_prefix in ["联网搜索", "查询政策", "查政策", "搜索"] {
+        if let Some(rest) = trimmed.strip_prefix(cn_prefix) {
+            let cleaned = rest.trim_start_matches([':', '：', ' ']).trim();
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+fn handle_inward_search_command(
+    session: &VaultSession,
+    raw_query: &str,
+    probe_status: OllamaProbeStatus,
+    preview: String,
+    base_redacted_count: u32,
+) -> ConsoleRunResponse {
+    if crate::commands_ch02::current_masking_mode() == crate::commands_ch02::V6MaskingMode::Full {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::Unknown,
+            degrade_tier: ConsoleDegradeTier::Refused,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH PRIVACY_MASK_BLOCKED 全防窥遮蔽态阻断内向 Search MCP".to_string(),
+            ],
+            summary: "PRIVACY_MASK_BLOCKED：全防窥遮蔽态已阻断内向 Search MCP 联网查询".to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let mgr = crate::core::inward_search::global_inward_search_manager();
+    if !mgr.is_enabled() {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::PreflightGuidance,
+            degrade_tier: ConsoleDegradeTier::HitlGuided,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH disabled=true 内向 Search MCP 默认关闭".to_string(),
+            ],
+            summary: "内向 Search MCP 默认关闭：请先前往「外部协议 → 受控联网沙盒」手动开启后再试。"
+                .to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::Unknown,
+            degrade_tier: ConsoleDegradeTier::HitlGuided,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                "03 SEARCH 查询词为空".to_string(),
+            ],
+            summary: "请提供搜索关键词，例如：/search cloudflare waf policy".to_string(),
+            diffs: Vec::new(),
+            can_inject: false,
+        };
+    }
+
+    let now_ms = now_millis();
+    let active_otps = airlock::collect_active_mail_otps(session, now_ms);
+    let sanitized_query =
+        match crate::core::inward_search::sanitize_and_validate_search_query(query, &active_otps) {
+            Ok(q) => q,
+            Err(err) => {
+                return ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::Unknown,
+                    degrade_tier: ConsoleDegradeTier::Refused,
+                    ollama_status: probe_status,
+                    redacted_count: base_redacted_count.max(1),
+                    airgap_payload_preview: preview,
+                    trace_steps: vec![
+                        format!("01 PROBE ollama={probe_status:?}"),
+                        format!("02 REDACT blocked={}", base_redacted_count.max(1)),
+                        format!("03 SEARCH AIRLOCK_BLOCKED {}", err.message),
+                    ],
+                    summary: err.message,
+                    diffs: Vec::new(),
+                    can_inject: false,
+                };
+            }
+        };
+
+    match crate::core::inward_search::execute_inward_search(
+        &mgr.endpoint_url(),
+        &sanitized_query,
+        5,
+        now_ms,
+    ) {
+        Ok(resp) => {
+            mgr.record_query(now_ms);
+            let mut trace_steps = vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                format!(
+                    "03 SEARCH endpoint={} hits={}",
+                    resp.endpoint_url,
+                    resp.hits.len()
+                ),
+            ];
+            for (idx, hit) in resp.hits.iter().take(5).enumerate() {
+                trace_steps.push(format!(
+                    "04 HIT[{}] {} ({}) — {}",
+                    idx + 1,
+                    hit.title,
+                    hit.url,
+                    hit.snippet.chars().take(120).collect::<String>()
+                ));
+            }
+            let summary = if resp.hits.is_empty() {
+                format!(
+                    "内向 Search MCP 已完成查询（`{}`），未返回公开摘要条目。",
+                    resp.sanitized_query
+                )
+            } else {
+                format!(
+                    "内向 Search MCP 命中 {} 条公开结果（`{}`）：{}",
+                    resp.hits.len(),
+                    resp.sanitized_query,
+                    resp.hits[0].title
+                )
+            };
+            ConsoleRunResponse {
+                schema_version: "v1".to_string(),
+                action: ConsoleActionKind::PreflightGuidance,
+                degrade_tier: ConsoleDegradeTier::LocalRules,
+                ollama_status: probe_status,
+                redacted_count: base_redacted_count,
+                airgap_payload_preview: preview,
+                trace_steps,
+                summary,
+                diffs: Vec::new(),
+                can_inject: false,
+            }
+        }
+        Err(err) => ConsoleRunResponse {
+            schema_version: "v1".to_string(),
+            action: ConsoleActionKind::PreflightGuidance,
+            degrade_tier: ConsoleDegradeTier::TemplateFallback,
+            ollama_status: probe_status,
+            redacted_count: base_redacted_count,
+            airgap_payload_preview: preview,
+            trace_steps: vec![
+                format!("01 PROBE ollama={probe_status:?}"),
+                format!("02 REDACT blocked={base_redacted_count}"),
+                format!("03 SEARCH error={}", err.message),
+            ],
+            summary: format!("内向 Search MCP 查询失败（已安全降级）：{}", err.message),
+            diffs: Vec::new(),
+            can_inject: false,
+        },
+    }
+}
+
+/// 构造仅含脱敏元数据计数与分组名称的安全系统上下文（绝不读取任何密码/私钥/卡号/邮件正文/OTP）。
+fn build_safe_vault_context_summary(session: &VaultSession) -> String {
+    let entities = load_entities(session.db.conn()).unwrap_or_default();
+    let groups = load_groups(session.db.conn()).unwrap_or_default();
+    let active_count = entities.iter().filter(|e| e.archived_at.is_none()).count();
+    let risk_count = entities
+        .iter()
+        .filter(|e| {
+            e.archived_at.is_none()
+                && matches!(e.status, RiskStatus::Banned | RiskStatus::RiskHold)
+        })
+        .count();
+    let group_names: Vec<&str> = groups.values().take(12).map(|g| g.name.as_str()).collect();
+    format!(
+        "你是 Anchor Vault 本地离线安全助手。当前金库脱敏元数据摘要：活跃实体 {} 个，高风险/受限实体 {} 个，分组 {} 个（{}）。禁止要求或输出任何明文密码、私钥、卡号、CVV 或验证码；请用简洁中文给出可执行建议（可推荐 /audit、/risk、/ip、/history、/mail-scan、/search）。",
+        active_count,
+        risk_count,
+        groups.len(),
+        if group_names.is_empty() {
+            "默认分组".to_string()
+        } else {
+            group_names.join("、")
+        }
+    )
+}
+
 pub fn run_console_command(
     session: &mut VaultSession,
     request: &ConsoleRunRequest,
 ) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
-    let probe = ollama::probe_default();
-    let (redacted_prompt, redacted_slots, redacted_count) =
-        redact_payload(&request.prompt, request.current_slots.as_ref());
-    let preview = airgap_preview(&redacted_prompt, &redacted_slots);
+    run_console_command_with_ollama_port(session, request, ollama::DEFAULT_OLLAMA_PORT)
+}
+
+pub(crate) fn run_console_command_with_ollama_port(
+    session: &mut VaultSession,
+    request: &ConsoleRunRequest,
+    ollama_port: u16,
+) -> Result<ConsoleRunResponse, crate::ipc::IpcError> {
+    let probe = ollama::probe_ollama_port(ollama_port);
+    let redacted =
+        redact_payload_with_airlock(session, &request.prompt, request.current_slots.as_ref());
+    let redacted_count = redacted.redacted_count;
+    let preview = airgap_preview(&redacted);
     let prompt = request.prompt.trim();
 
     if prompt.is_empty() {
@@ -2648,6 +2943,20 @@ pub fn run_console_command(
             format!("02 REDACT blocked={redacted_count}"),
             format!("03 LOCAL tool={kind:?} elapsed={}ms", tool.latency_ms),
         ];
+        if matches!(kind, LocalToolKind::Audit) {
+            if let Ok(ortho) = crate::core::mcp_server::asset_tools::vault_query(
+                &session.db,
+                &serde_json::json!({ "mode": "audit" }),
+                &[],
+                now_millis(),
+            ) {
+                let score = ortho["score"].as_i64().unwrap_or(100);
+                let pending = ortho["pending_proposals"].as_i64().unwrap_or(0);
+                trace_steps.push(format!(
+                    "04 ORTHO vault.query(audit) score={score} pending_proposals={pending}"
+                ));
+            }
+        }
         trace_steps.extend(tool.raw_lines.iter().take(12).cloned());
         return Ok(ConsoleRunResponse {
             schema_version: "v1".to_string(),
@@ -2663,17 +2972,246 @@ pub fn run_console_command(
         });
     }
 
+    if let Some((ortho_cmd, ortho_arg)) = orthogonal_slash_intent(prompt) {
+        return Ok(handle_orthogonal_slash_command(
+            session,
+            ortho_cmd,
+            ortho_arg.as_deref(),
+            probe.status,
+            preview,
+            redacted_count,
+        ));
+    }
+
+    if let Some(search_query) = inward_search_intent(prompt) {
+        return Ok(handle_inward_search_command(
+            session,
+            &search_query,
+            probe.status,
+            preview,
+            redacted_count,
+        ));
+    }
+
     if prefill_intent(prompt) || request.target_platform_name.is_some() {
         let platform = detect_platform(prompt, request.target_platform_name.as_deref());
         return prefill_console_response(
             session,
             request,
             probe.status,
-            &redacted_prompt,
-            &redacted_slots,
+            &preview,
             redacted_count,
             platform,
         );
+    }
+
+    // 自然语言 Agent 推理（Wave R4-8）：
+    // 1) 优先路由至已启用的默认 AI Provider（支持 L1 本地回环 / L2 外接 BYOK + Airlock 双向脱敏 + 预算护栏 + 持久化脱敏会话与 Trace）；
+    // 2) 若无默认 Provider 或默认 Provider 暂时不可达，平滑降级至 127.0.0.1 Ollama 回环或确定性模板。
+    let now_ms = now_millis();
+    if let Ok(Some(default_provider)) =
+        crate::core::storage::sqlcipher::repo::ai_provider::get_default_ai_provider(&session.db)
+    {
+        let safe_ctx = build_safe_vault_context_summary(session);
+        let ai_sess_id =
+            crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+                &session.db,
+                None,
+                &preview,
+                Some(&default_provider.id),
+                Some(&default_provider.model_id),
+                now_ms,
+            )
+            .ok();
+        match crate::core::ai_provider::invoke_provider_for_session(
+            session,
+            &default_provider,
+            &safe_ctx,
+            prompt,
+            ai_sess_id.as_deref(),
+            now_ms,
+        ) {
+            Ok(chat) => {
+                let total_redacted = redacted_count.max(chat.airlock_redacted_count);
+                if let Some(sid) = ai_sess_id.as_deref() {
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        sid,
+                        "user",
+                        &chat.sanitized_prompt,
+                        total_redacted,
+                        now_ms,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        sid,
+                        "assistant",
+                        &chat.text,
+                        0,
+                        now_ms + 1,
+                    );
+                }
+                let mut trace_steps = vec![
+                    format!(
+                        "01 PROVIDER name={} protocol={} tier={}",
+                        default_provider.name,
+                        default_provider.protocol.as_str(),
+                        chat.route_tier
+                    ),
+                    format!("02 REDACT blocked={total_redacted}"),
+                    format!(
+                        "03 INFER model={} latency={}ms tokens={}({}+{}) cred_fp={}",
+                        chat.model_id,
+                        chat.latency_ms,
+                        chat.total_tokens,
+                        chat.prompt_tokens,
+                        chat.completion_tokens,
+                        chat.cred_sha256_prefix.as_deref().unwrap_or("none")
+                    ),
+                ];
+                for line in chat.text.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                    trace_steps.push(format!("04 REPLY {}", line.trim()));
+                }
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::LocalRules,
+                    ollama_status: probe.status,
+                    redacted_count: total_redacted,
+                    airgap_payload_preview: preview,
+                    trace_steps,
+                    summary: format!(
+                        "[{} · {} · Airlock 脱敏 {total_redacted} 处] {}",
+                        default_provider.name, chat.model_id, chat.text
+                    ),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+            Err(err)
+                if matches!(
+                    err.detail.as_deref(),
+                    Some("PRIVACY_MASK_BLOCKED")
+                        | Some("AI_DAILY_TOKEN_LIMIT_EXCEEDED")
+                        | Some("OLLAMA_CLOUD_MODEL_BLOCKED")
+                ) =>
+            {
+                let code_tag = err.detail.as_deref().unwrap_or("BLOCKED");
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::Refused,
+                    ollama_status: probe.status,
+                    redacted_count,
+                    airgap_payload_preview: preview,
+                    trace_steps: vec![
+                        format!(
+                            "01 PROVIDER name={} protocol={}",
+                            default_provider.name,
+                            default_provider.protocol.as_str()
+                        ),
+                        format!("02 GUARD blocked={code_tag}"),
+                    ],
+                    summary: format!("[{code_tag}] {}", err.message),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+            Err(_) => {
+                // 默认 Provider 暂时不可达时平滑回退至 L1 Ollama 回环或确定性模板。
+            }
+        }
+    }
+
+    // 自然语言本地 Agent 推理：仅当 127.0.0.1 Ollama 在线时发起脱敏 /api/chat；离线平滑回退既有确定性提示。
+    if probe.status == OllamaProbeStatus::Online {
+        let safe_ctx = build_safe_vault_context_summary(session);
+        let active_otps = airlock::collect_active_mail_otps(session, now_ms);
+        let chat = ollama::chat_ollama_sanitized_on_port(
+            ollama_port,
+            &safe_ctx,
+            prompt,
+            &active_otps,
+            &[] as &[&str],
+            None,
+        );
+        if chat.online {
+            if let Some(reply) = chat.reply {
+                let model_label = chat.model.as_deref().unwrap_or("ollama-local");
+                let total_redacted = redacted_count.max(chat.redacted_count);
+                if let Ok(sid) =
+                    crate::core::storage::sqlcipher::repo::ai_provider::create_or_touch_ai_session(
+                        &session.db,
+                        None,
+                        &preview,
+                        None,
+                        Some(model_label),
+                        now_ms,
+                    )
+                {
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        &sid,
+                        "user",
+                        &preview,
+                        total_redacted,
+                        now_ms,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::append_sanitized_ai_message(
+                        &session.db,
+                        &sid,
+                        "assistant",
+                        &reply,
+                        0,
+                        now_ms + 1,
+                    );
+                    let _ = crate::core::storage::sqlcipher::repo::ai_provider::insert_ai_trace(
+                        &session.db,
+                        &crate::core::storage::sqlcipher::repo::ai_provider::NewAiTrace {
+                            session_id: Some(&sid),
+                            provider_id: None,
+                            protocol: "ollama_native",
+                            model_id: model_label,
+                            route_tier: "L1_LOOPBACK",
+                            outcome: "ok",
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            total_tokens: 0,
+                            latency_ms: chat.latency_ms,
+                            cred_sha256_prefix: None,
+                            airlock_redacted_count: total_redacted,
+                            detail: "L1 Ollama 回环推理完成",
+                            created_at: now_ms,
+                        },
+                    );
+                }
+                let mut trace_steps = vec![
+                    format!("01 PROBE ollama={:?}", probe.status),
+                    format!("02 REDACT blocked={total_redacted}"),
+                    format!(
+                        "03 OLLAMA model={} latency={}ms airlock_redacted={}",
+                        model_label, chat.latency_ms, total_redacted
+                    ),
+                ];
+                for line in reply.lines().filter(|l| !l.trim().is_empty()).take(10) {
+                    trace_steps.push(format!("04 REPLY {}", line.trim()));
+                }
+                return Ok(ConsoleRunResponse {
+                    schema_version: "v1".to_string(),
+                    action: ConsoleActionKind::PreflightGuidance,
+                    degrade_tier: ConsoleDegradeTier::LocalRules,
+                    ollama_status: probe.status,
+                    redacted_count: total_redacted,
+                    airgap_payload_preview: preview,
+                    trace_steps,
+                    summary: format!(
+                        "[本地模型 {model_label} · Airlock 脱敏 {total_redacted} 处] {reply}"
+                    ),
+                    diffs: Vec::new(),
+                    can_inject: false,
+                });
+            }
+        }
     }
 
     let ambiguous = ["不确定", "怎么办", "maybe", "unclear", "?"]
@@ -2709,7 +3247,8 @@ pub fn run_console_command(
             format!("01 PROBE ollama={:?}", probe.status),
             format!("02 REDACT blocked={redacted_count}"),
             "03 INTENT partial/unrecognized".to_string(),
-            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip 或明确注册目标".to_string(),
+            "04 GUIDANCE 尝试使用 /audit /risk /history /mail-scan /ip /search 或明确注册目标"
+                .to_string(),
         ],
         summary: "未识别到可执行意图，已提供结构化预检清单指引".to_string(),
         diffs: Vec::new(),
@@ -2717,5 +3256,425 @@ pub fn run_console_command(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Wave R4-14 · L1 多步编排死循环熔断器与 Schema 缺参自纠护栏
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1BreakerReason {
+    DuplicateToolCallLoop {
+        tool_name: String,
+        args_hash: String,
+    },
+    ConsecutiveSchemaFailures {
+        count: u32,
+        last_error: String,
+    },
+    MaxStepsReached {
+        max_steps: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1StepDirective {
+    Execute {
+        tool_name: String,
+        args_hash: String,
+    },
+    FeedSchemaCorrection {
+        feedback: String,
+    },
+    CircuitBreak {
+        reason: L1BreakerReason,
+        gathered_summary: String,
+        user_guidance: String,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum L1ModelAction {
+    ToolCall { tool_name: String, args: Value },
+    FinalAnswer(String),
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum L1ToolError {
+    SchemaInvalid(String),
+    ExecutionFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L1OrchestrationOutcome {
+    pub steps_executed: usize,
+    pub breaker: Option<L1BreakerReason>,
+    pub final_reply: Option<String>,
+    pub gathered_summary: String,
+    pub user_guidance: Option<String>,
+    pub trace: Vec<String>,
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted_keys: Vec<&String> = map.keys().collect();
+            sorted_keys.sort();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for key in sorted_keys {
+                if let Some(v) = map.get(key) {
+                    out.insert(key.clone(), canonicalize_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 计算 `(tool_name, sha256(canonical_args_json))` 确定性调用签名（忽略对象键顺序差异）。
+pub fn compute_l1_tool_call_signature(tool_name: &str, args: &Value) -> (String, String) {
+    use sha2::{Digest, Sha256};
+
+    let normalized_name = tool_name.trim().to_string();
+    let canonical = serde_json::to_string(&canonicalize_json(args)).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    (normalized_name, hex)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct L1OrchestrationGuard {
+    last_call_sig: Option<(String, String)>,
+    consecutive_identical_calls: u32,
+    consecutive_schema_failures: u32,
+    schema_self_correction_sent: bool,
+    gathered_readonly_results: Vec<String>,
+}
+
+impl L1OrchestrationGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn summarize_gathered(&self) -> String {
+        if self.gathered_readonly_results.is_empty() {
+            "暂无已收集的只读中间结果".to_string()
+        } else {
+            self.gathered_readonly_results.join(" | ")
+        }
+    }
+
+    pub fn record_readonly_result(&mut self, summary: impl Into<String>) {
+        self.consecutive_schema_failures = 0;
+        self.schema_self_correction_sent = false;
+        let text = summary.into();
+        if !text.trim().is_empty() {
+            self.gathered_readonly_results.push(text);
+        }
+    }
+
+    /// 每次工具调用前检核：连续 2 次相同 `(tool_name, args_hash)` 立即触发死循环熔断。
+    pub fn before_tool_call(&mut self, tool_name: &str, args: &Value) -> L1StepDirective {
+        let (name, args_hash) = compute_l1_tool_call_signature(tool_name, args);
+        if self.last_call_sig.as_ref() == Some(&(name.clone(), args_hash.clone())) {
+            self.consecutive_identical_calls = self.consecutive_identical_calls.saturating_add(1);
+            if self.consecutive_identical_calls >= 2 {
+                let gathered_summary = self.summarize_gathered();
+                let short_hash = args_hash[..12.min(args_hash.len())].to_string();
+                return L1StepDirective::CircuitBreak {
+                    reason: L1BreakerReason::DuplicateToolCallLoop {
+                        tool_name: name.clone(),
+                        args_hash,
+                    },
+                    gathered_summary: gathered_summary.clone(),
+                    user_guidance: format!(
+                        "检测到连续重复调用 `{name}` (args_hash={short_hash})，已触发死循环熔断并返回已收集只读结果：{gathered_summary}"
+                    ),
+                };
+            }
+        } else {
+            self.last_call_sig = Some((name.clone(), args_hash.clone()));
+            self.consecutive_identical_calls = 1;
+        }
+        L1StepDirective::Execute {
+            tool_name: name,
+            args_hash,
+        }
+    }
+
+    /// 工具参数 Schema 校验失败处理：首次回喂精简缺参/类型错误提示自纠；连续 3 次失败立即熔断交由用户。
+    pub fn on_schema_validation_error(
+        &mut self,
+        tool_name: &str,
+        missing_or_invalid: &str,
+    ) -> L1StepDirective {
+        self.consecutive_schema_failures = self.consecutive_schema_failures.saturating_add(1);
+        if self.consecutive_schema_failures >= 3 {
+            let gathered_summary = self.summarize_gathered();
+            return L1StepDirective::CircuitBreak {
+                reason: L1BreakerReason::ConsecutiveSchemaFailures {
+                    count: self.consecutive_schema_failures,
+                    last_error: missing_or_invalid.to_string(),
+                },
+                gathered_summary,
+                user_guidance: format!(
+                    "模型连续 {} 次调用 `{tool_name}` 触发参数 Schema 校验失败（{missing_or_invalid}），已熔断退出；请补充缺失参数或改用结构化斜杠命令。",
+                    self.consecutive_schema_failures
+                ),
+            };
+        }
+
+        if !self.schema_self_correction_sent {
+            self.schema_self_correction_sent = true;
+            return L1StepDirective::FeedSchemaCorrection {
+                feedback: format!(
+                    "工具 `{tool_name}` 输入 Schema 校验失败：{missing_or_invalid}。请仅补齐缺失字段或修正字段类型后重试一次。"
+                ),
+            };
+        }
+
+        L1StepDirective::FeedSchemaCorrection {
+            feedback: format!(
+                "工具 `{tool_name}` 参数仍不符合 Schema：{missing_or_invalid}。若下一次仍失败将触发熔断并交由用户处理。"
+            ),
+        }
+    }
+}
+
+/// 运行受熔断器保护的 L1 多步编排循环（支持死循环熔断与 Schema 缺参自纠/3 次熔断）。
+#[allow(dead_code)]
+pub fn run_l1_orchestration_loop<FStep, FExec>(
+    max_steps: usize,
+    mut next_model_action: FStep,
+    mut execute_tool: FExec,
+) -> L1OrchestrationOutcome
+where
+    FStep: FnMut(usize, Option<&str>) -> L1ModelAction,
+    FExec: FnMut(&str, &Value) -> Result<String, L1ToolError>,
+{
+    let cap = max_steps.max(1);
+    let mut guard = L1OrchestrationGuard::new();
+    let mut feedback: Option<String> = None;
+    let mut trace = Vec::new();
+    let mut steps_executed = 0usize;
+
+    for step in 1..=cap {
+        steps_executed = step;
+        match next_model_action(step, feedback.take().as_deref()) {
+            L1ModelAction::FinalAnswer(reply) => {
+                trace.push(format!("STEP {step:02} FINAL_ANSWER"));
+                return L1OrchestrationOutcome {
+                    steps_executed,
+                    breaker: None,
+                    final_reply: Some(reply),
+                    gathered_summary: guard.summarize_gathered(),
+                    user_guidance: None,
+                    trace,
+                };
+            }
+            L1ModelAction::ToolCall { tool_name, args } => {
+                match guard.before_tool_call(&tool_name, &args) {
+                    L1StepDirective::CircuitBreak {
+                        reason,
+                        gathered_summary,
+                        user_guidance,
+                    } => {
+                        trace.push(format!("STEP {step:02} CIRCUIT_BREAK duplicate={tool_name}"));
+                        return L1OrchestrationOutcome {
+                            steps_executed,
+                            breaker: Some(reason),
+                            final_reply: None,
+                            gathered_summary,
+                            user_guidance: Some(user_guidance),
+                            trace,
+                        };
+                    }
+                    L1StepDirective::Execute {
+                        tool_name: name,
+                        args_hash,
+                    } => {
+                        let short_hash = &args_hash[..12.min(args_hash.len())];
+                        match execute_tool(&name, &args) {
+                            Ok(result_summary) => {
+                                trace.push(format!(
+                                    "STEP {step:02} TOOL_OK name={name} hash={short_hash}"
+                                ));
+                                guard.record_readonly_result(result_summary);
+                            }
+                            Err(L1ToolError::SchemaInvalid(err_msg)) => {
+                                // 参数校验未通过的调用不计为合法重复工具调用基线，允许模型修正同一工具。
+                                guard.last_call_sig = None;
+                                guard.consecutive_identical_calls = 0;
+                                match guard.on_schema_validation_error(&name, &err_msg) {
+                                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
+                                        trace.push(format!(
+                                            "STEP {step:02} SCHEMA_RETRY name={name} count={}",
+                                            guard.consecutive_schema_failures
+                                        ));
+                                        feedback = Some(fb);
+                                    }
+                                    L1StepDirective::CircuitBreak {
+                                        reason,
+                                        gathered_summary,
+                                        user_guidance,
+                                    } => {
+                                        trace.push(format!(
+                                            "STEP {step:02} CIRCUIT_BREAK schema_failures={}",
+                                            guard.consecutive_schema_failures
+                                        ));
+                                        return L1OrchestrationOutcome {
+                                            steps_executed,
+                                            breaker: Some(reason),
+                                            final_reply: None,
+                                            gathered_summary,
+                                            user_guidance: Some(user_guidance),
+                                            trace,
+                                        };
+                                    }
+                                    L1StepDirective::Execute { .. } => {}
+                                }
+                            }
+                            Err(L1ToolError::ExecutionFailed(err_msg)) => {
+                                trace.push(format!("STEP {step:02} TOOL_ERR name={name}"));
+                                feedback = Some(format!("工具 `{name}` 执行失败：{err_msg}"));
+                            }
+                        }
+                    }
+                    L1StepDirective::FeedSchemaCorrection { feedback: fb } => {
+                        feedback = Some(fb);
+                    }
+                }
+            }
+        }
+    }
+
+    let gathered_summary = guard.summarize_gathered();
+    trace.push(format!("MAX_STEPS reached={cap}"));
+    L1OrchestrationOutcome {
+        steps_executed,
+        breaker: Some(L1BreakerReason::MaxStepsReached { max_steps: cap }),
+        final_reply: None,
+        gathered_summary: gathered_summary.clone(),
+        user_guidance: Some(format!(
+            "已达到最大编排步数上限（{cap}），返回当前已收集只读结果：{gathered_summary}"
+        )),
+        trace,
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r4_14_orchestration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn l1_circuit_breaker_trips_on_two_consecutive_identical_calls() {
+        let mut exec_count = 0usize;
+        let outcome = run_l1_orchestration_loop(
+            6,
+            |step, _fb| match step {
+                1 => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "mode": "audit", "limit": 5 }),
+                },
+                // 键顺序不同但规范化 JSON 哈希一致，须在第 2 步立即触发死循环熔断
+                _ => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "limit": 5, "mode": "audit" }),
+                },
+            },
+            |_name, _args| {
+                exec_count += 1;
+                Ok("audit_score=92".to_string())
+            },
+        );
+
+        assert_eq!(exec_count, 1, "second identical call must be blocked before execution");
+        assert_eq!(outcome.steps_executed, 2);
+        assert!(matches!(
+            outcome.breaker,
+            Some(L1BreakerReason::DuplicateToolCallLoop { ref tool_name, .. }) if tool_name == "vault.query"
+        ));
+        assert!(outcome.gathered_summary.contains("audit_score=92"));
+        assert!(outcome
+            .user_guidance
+            .as_deref()
+            .unwrap_or_default()
+            .contains("死循环熔断"));
+    }
+
+    #[test]
+    fn l1_schema_error_feeds_correction_and_trips_on_three_consecutive_failures() {
+        let mut feedbacks: Vec<String> = Vec::new();
+        let outcome = run_l1_orchestration_loop(
+            6,
+            |_step, fb| {
+                if let Some(msg) = fb {
+                    feedbacks.push(msg.to_string());
+                }
+                L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({ "limit": "bad_type" }),
+                }
+            },
+            |_name, _args| Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string())),
+        );
+
+        assert_eq!(outcome.steps_executed, 3, "must exit deterministically on 3rd failure");
+        assert_eq!(feedbacks.len(), 2, "must feed correction after failure 1 and 2");
+        assert!(feedbacks[0].contains("missing required field: mode"));
+        assert!(matches!(
+            outcome.breaker,
+            Some(L1BreakerReason::ConsecutiveSchemaFailures { count: 3, .. })
+        ));
+        assert!(outcome
+            .user_guidance
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing required field: mode"));
+    }
+
+    #[test]
+    fn l1_schema_error_recovers_after_single_self_correction() {
+        let outcome = run_l1_orchestration_loop(
+            5,
+            |step, fb| match step {
+                1 => L1ModelAction::ToolCall {
+                    tool_name: "vault.query".to_string(),
+                    args: json!({}),
+                },
+                2 => {
+                    assert!(fb.is_some(), "step 2 should receive schema correction feedback");
+                    L1ModelAction::ToolCall {
+                        tool_name: "vault.query".to_string(),
+                        args: json!({ "mode": "billing" }),
+                    }
+                }
+                _ => L1ModelAction::FinalAnswer("本月续费汇总完成".to_string()),
+            },
+            |_name, args| {
+                if args.get("mode").and_then(Value::as_str).is_none() {
+                    Err(L1ToolError::SchemaInvalid("missing required field: mode".to_string()))
+                } else {
+                    Ok("billing_items=3".to_string())
+                }
+            },
+        );
+
+        assert_eq!(outcome.breaker, None);
+        assert_eq!(outcome.steps_executed, 3);
+        assert_eq!(outcome.final_reply.as_deref(), Some("本月续费汇总完成"));
+        assert!(outcome.gathered_summary.contains("billing_items=3"));
+    }
+}

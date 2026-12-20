@@ -356,6 +356,12 @@ pub struct VaultSecurityStatus {
     pub envelope_status: EnvelopeStatus,
     pub csp_connect_src: String,
     pub network_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur_shield: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_on_minimize: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +539,15 @@ pub struct SaveRegistrationDraftRequest {
     pub risk_tier: Option<RiskTier>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationWaiverToken {
+    pub kind: String,
+    pub hold_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitRegistrationRequest {
@@ -546,6 +561,8 @@ pub struct CommitRegistrationRequest {
     pub ip_snapshot: Option<IpSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiver_tokens: Vec<RegistrationWaiverToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -570,6 +587,7 @@ pub enum StagingSource {
     Ide,
     Import,
     SyncConflict,
+    CodingShield,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1140,7 +1158,7 @@ pub struct PassphraseStrengthReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct RecoverySlot {
     pub slot_id: String,
@@ -2878,7 +2896,53 @@ impl<'de> serde::Deserialize<'de> for EnvelopeFormatVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BiometricStatus {
+    AvailableEnrolled,
+    AvailableNotEnrolled,
+    HardwareUnavailable,
     DisabledNoDpapi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BiometricStatusDto {
+    pub status: BiometricStatus,
+    pub enrolled: bool,
+    pub generation: u64,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyReauthRequest {
+    #[zeroize(skip)]
+    pub method: String,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl std::fmt::Debug for VerifyReauthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyReauthRequest")
+            .field("method", &self.method)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyReauthResponse {
+    pub ok: bool,
+    pub method: String,
+    pub verified_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3817,9 +3881,19 @@ pub struct SyncConfigDto {
     pub last_export_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at_ms: Option<i64>,
+    #[serde(default)]
+    pub webdav_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_username: Option<String>,
+    #[serde(default)]
+    pub webdav_has_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_tls_pinned_sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSyncConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3832,6 +3906,39 @@ pub struct UpdateSyncConfigRequest {
     pub device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_mail_messages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_password: Option<String>,
+    #[serde(default)]
+    pub clear_webdav_password: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_tls_pinned_sha256: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateSyncConfigRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateSyncConfigRequest")
+            .field("enabled", &self.enabled)
+            .field("sync_folder_path", &self.sync_folder_path)
+            .field("clear_sync_folder", &self.clear_sync_folder)
+            .field("device_name", &self.device_name)
+            .field("exclude_mail_messages", &self.exclude_mail_messages)
+            .field("webdav_enabled", &self.webdav_enabled)
+            .field("webdav_endpoint", &self.webdav_endpoint)
+            .field("webdav_username", &self.webdav_username)
+            .field(
+                "webdav_password",
+                &self.webdav_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("clear_webdav_password", &self.clear_webdav_password)
+            .field("webdav_tls_pinned_sha256", &self.webdav_tls_pinned_sha256)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3899,3 +4006,858 @@ pub struct SyncConflictEntityIdsResponse {
     #[serde(default)]
     pub entity_ids: Vec<String>,
 }
+
+/// Wave R3-3 · 局域网离线扫码配对一次性会话 DTO（严禁携带主口令/MasterKey/db_key/cold_root_key/sync_key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanPairSessionDto {
+    pub pair_token: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub public_key_b64: String,
+    pub public_key_fingerprint: String,
+    pub pairing_uri: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub ttl_secs: u64,
+}
+
+/// Wave R3-3 · 局域网扫码配对人工核对指纹并建立信任请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmLanPairRequest {
+    pub pair_token: String,
+    pub peer_device_id: String,
+    pub peer_device_name: String,
+    pub peer_public_key_b64: String,
+    pub verified_fingerprint: String,
+}
+
+/// Wave R3-3 · 移动端 `< 10 MiB` 零 Argon2id AutoFill 加密增量索引导出请求。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAutofillIndexRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+}
+
+/// Wave R3-3 · 移动端 AutoFill 加密增量索引导出回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAutofillIndexResponse {
+    pub output_path: String,
+    pub vault_id: String,
+    pub generation: u64,
+    pub entry_count: u64,
+    pub size_bytes: u64,
+    pub max_bytes: u64,
+    pub exported_at_ms: i64,
+}
+
+/// Wave R4-1 · 本地 OS SSH Agent 传输服务状态 DTO（默认关闭，锁屏自动停止）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshAgentStatusDto {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub transport: String,
+    pub vault_locked: bool,
+    pub active_connections: u32,
+}
+
+/// Wave R4-1 · 显式启停本地 OS SSH Agent 传输服务请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSshAgentEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-1 · 脱敏诊断包导出请求（output_path 留空时走默认安全路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDiagnosticBundleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+}
+
+/// Wave R4-1 · 脱敏诊断包导出回执（零明文凭据与路径脱敏校验）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportDiagnosticBundleResponse {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub redacted_items_count: u32,
+    pub zero_secret_verified: bool,
+    pub exported_at_ms: i64,
+    pub schema_version: i64,
+    pub entity_count: u64,
+}
+
+/// Wave R4-2 · 外向 MCP Server 内存审计日志条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuditEntryDto {
+    pub timestamp_ms: i64,
+    pub client_id: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+/// Wave R4-7 / R4-9 · 外向 MCP 客户端最小权限 Profile（默认最小权限 `ReadonlyAudit`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpClientProfile {
+    #[default]
+    ReadonlyAudit,
+    DevBlindExec,
+    AdminCurator,
+}
+
+/// Wave R4-2 · 信任 MCP 客户端白名单项（仅暴露指纹，绝不回显明文握手令牌）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpClientWhitelistItemDto {
+    pub client_id: String,
+    pub client_name: String,
+    pub token_fingerprint: String,
+    pub added_at_ms: i64,
+    #[serde(default)]
+    pub profile: McpClientProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_project_scope: Option<String>,
+}
+
+/// Wave R4-2 · 挂起的人工盲句柄授权请求（供 R4-3 38px 授权条与管理面板消费）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPendingAuthDto {
+    pub request_id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub entity_id: String,
+    pub target_entity_label: String,
+    pub secret_kind: SecretKind,
+    pub env_var_name: String,
+    pub allowed_program: String,
+    pub action_summary: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-2 · `vault://mcp-auth-requested` 事件载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuthRequestedEvent {
+    pub request_id: String,
+    pub client_name: String,
+    pub action_summary: String,
+    pub target_entity_label: String,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-2 / R4-9 · 外向 MCP Server 宿主状态 DTO（亦作 `vault://mcp-status-changed` 事件载荷）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpHostStatusDto {
+    pub enabled: bool,
+    pub transport: String,
+    pub vault_locked: bool,
+    pub whitelisted_clients_count: u32,
+    pub pending_auth_count: u32,
+    pub active_blind_handles_count: u32,
+    #[serde(default)]
+    pub active_leases_count: u32,
+    #[serde(default)]
+    pub active_register_sessions_count: u32,
+    #[serde(default)]
+    pub bridge_executable_path: String,
+    #[serde(default)]
+    pub recent_audit: Vec<McpAuditEntryDto>,
+}
+
+/// Wave R4-9 · 外向 MCP Per-Client 作用域短时租约 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpLeaseDto {
+    pub lease_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub delivery_level: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Wave R4-9 · 一键吊销全部 MCP 租约、注册会话与活跃子进程响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeMcpLeasesResponse {
+    pub revoked_leases_count: u32,
+    pub revoked_register_sessions_count: u32,
+    pub killed_children_count: u32,
+}
+
+/// Wave R4-2 · 显式启停外向 MCP Server 宿主请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetMcpEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-2 · MCP 白名单管理操作枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpWhitelistAction {
+    List,
+    Add,
+    Remove,
+}
+
+/// Wave R4-2 · 管理信任 MCP 客户端白名单请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageMcpWhitelistRequest {
+    pub action: McpWhitelistAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub profile: McpClientProfile,
+}
+
+/// Wave R4-2 · 管理信任 MCP 客户端白名单响应（新增时一次性返回握手令牌，Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManageMcpWhitelistResponse {
+    pub clients: Vec<McpClientWhitelistItemDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_handshake_token: Option<String>,
+}
+
+impl std::fmt::Debug for ManageMcpWhitelistResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManageMcpWhitelistResponse")
+            .field("clients", &self.clients)
+            .field(
+                "issued_handshake_token",
+                &self
+                    .issued_handshake_token
+                    .as_ref()
+                    .map(|_| "[REDACTED:MCP_HANDSHAKE_TOKEN]"),
+            )
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 桌面端人工审批/拒绝挂起授权请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveMcpAuthRequest {
+    pub request_id: String,
+    pub approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_lease_minutes: Option<u32>,
+}
+
+/// Wave R4-2 · 批准后签发的 60s 一次性盲句柄回执（Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlindHandleReceiptDto {
+    pub handle_token: String,
+    pub client_id: String,
+    pub entity_id: String,
+    pub secret_kind: SecretKind,
+    pub env_var_name: String,
+    pub allowed_program: String,
+    pub expires_at_ms: i64,
+}
+
+impl std::fmt::Debug for BlindHandleReceiptDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlindHandleReceiptDto")
+            .field("handle_token", &"[REDACTED:BLIND_HANDLE]")
+            .field("client_id", &self.client_id)
+            .field("entity_id", &self.entity_id)
+            .field("secret_kind", &self.secret_kind)
+            .field("env_var_name", &self.env_var_name)
+            .field("allowed_program", &self.allowed_program)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 人工审批授权响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveMcpAuthResponse {
+    pub request_id: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind_handle: Option<BlindHandleReceiptDto>,
+}
+
+/// Wave R4-2 · 执行 60s 一次性盲句柄请求（Debug 脱敏）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecBlindHandleRequest {
+    pub handle_token: String,
+    pub client_id: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for ExecBlindHandleRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecBlindHandleRequest")
+            .field("handle_token", &"[REDACTED:BLIND_HANDLE]")
+            .field("client_id", &self.client_id)
+            .field("program", &self.program)
+            .field("args_len", &self.args.len())
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+/// Wave R4-2 · 执行 60s 一次性盲句柄后的脱敏输出回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecBlindHandleResponse {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub redacted_count: u32,
+    pub timed_out: bool,
+    pub executed_at_ms: i64,
+}
+
+// =============================================================================
+// Wave R4-4 · 独立 IP 健康探测沙盒与内向受控 Search MCP（纯加性 DTO）
+// =============================================================================
+
+/// Wave R4-4 · 独立 IP 健康探测沙盒状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeStatusDto {
+    pub enabled: bool,
+    pub vault_locked: bool,
+    pub last_probe_at_ms: Option<i64>,
+    pub last_status_code: Option<u16>,
+}
+
+/// Wave R4-4 · 开关独立 IP 健康探测沙盒请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetNetProbeEnabledRequest {
+    pub enabled: bool,
+}
+
+/// Wave R4-4 · 执行单次公网 HTTPS 健康探测请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeRunRequest {
+    pub url: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Wave R4-4 · 单次公网 HTTPS 健康探测结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetProbeRunResponse {
+    pub url: String,
+    pub resolved_ip: String,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub bytes_read: usize,
+    pub tls_protocol: String,
+    pub probed_at_ms: i64,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 客户端状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchStatusDto {
+    pub enabled: bool,
+    pub vault_locked: bool,
+    pub endpoint_url: String,
+    pub last_query_at_ms: Option<i64>,
+}
+
+/// Wave R4-4 · 开关内向受控 Search MCP 客户端请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetInwardSearchEnabledRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 只读查询请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchQueryRequest {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 单条检索结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchHitDto {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Wave R4-4 · 内向受控 Search MCP 只读查询响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InwardSearchQueryResponse {
+    pub endpoint_url: String,
+    pub sanitized_query: String,
+    pub redacted_count: u32,
+    pub status_code: u16,
+    pub hits: Vec<InwardSearchHitDto>,
+    pub queried_at_ms: i64,
+}
+
+/// Wave R4-8 · 统一 AI Provider 协议枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderProtocol {
+    OllamaNative,
+    OpenaiCompat,
+    Anthropic,
+    Gemini,
+}
+
+impl AiProviderProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OllamaNative => "ollama_native",
+            Self::OpenaiCompat => "openai_compat",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Option<Self> {
+        match raw {
+            "ollama_native" => Some(Self::OllamaNative),
+            "openai_compat" => Some(Self::OpenaiCompat),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+}
+
+/// Wave R4-8 · AI Provider 出网代理模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProxyMode {
+    #[default]
+    Direct,
+    HttpConnect,
+}
+
+impl AiProxyMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::HttpConnect => "http_connect",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Self {
+        match raw {
+            "http_connect" => Self::HttpConnect,
+            _ => Self::Direct,
+        }
+    }
+}
+
+/// Wave R4-8 · AI Provider 同步作用域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderSyncScope {
+    #[default]
+    LocalOnly,
+    VaultSynced,
+}
+
+impl AiProviderSyncScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::VaultSynced => "vault_synced",
+        }
+    }
+
+    pub fn parse_db(raw: &str) -> Self {
+        match raw {
+            "vault_synced" => Self::VaultSynced,
+            _ => Self::LocalOnly,
+        }
+    }
+}
+
+/// Wave R4-8 · 统一 AI Provider 配置 DTO（仅保存凭据实体指针，绝不含明文 API Key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiProviderDto {
+    pub id: String,
+    pub name: String,
+    pub protocol: AiProviderProtocol,
+    pub base_url: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_entity_id: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: AiProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    pub timeout_ms: u64,
+    pub max_tokens: u32,
+    pub daily_token_limit: u64,
+    pub is_default: bool,
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_scope: AiProviderSyncScope,
+    pub updated_at: i64,
+}
+
+/// Wave R4-8 · 新增/更新 AI Provider 请求（严禁接收明文 Key，仅接收 `credential_entity_id` 指针）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertAiProviderRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub protocol: AiProviderProtocol,
+    pub base_url: String,
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_entity_id: Option<String>,
+    #[serde(default)]
+    pub proxy_mode: AiProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub daily_token_limit: Option<u64>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sync_scope: AiProviderSyncScope,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Wave R4-8 · 删除 AI Provider 请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAiProviderRequest {
+    pub id: String,
+}
+
+/// Wave R4-8 · 删除 AI Provider 响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAiProviderResponse {
+    pub id: String,
+    pub deleted: bool,
+}
+
+/// Wave R4-8 · 测试 AI Provider 连通性请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAiProviderRequest {
+    pub id: String,
+}
+
+/// Wave R4-8 · 测试 AI Provider 连通性响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAiProviderResponse {
+    pub provider_id: String,
+    pub protocol: AiProviderProtocol,
+    pub model_id: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_sha256_prefix: Option<String>,
+    pub detail: String,
+}
+
+/// Wave R4-8 · 持久化脱敏 AI 会话 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiSessionDto {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub message_count: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Wave R4-8 · 持久化 AI Trace 审计记录 DTO。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiTraceDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub protocol: String,
+    pub model_id: String,
+    pub route_tier: String,
+    pub outcome: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred_sha256_prefix: Option<String>,
+    pub airlock_redacted_count: u32,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+/// Wave R4-8 · 查询脱敏 AI 会话列表入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAiSessionsQuery {
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Wave R4-8 · 查询 AI Trace 列表入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAiTracesQuery {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// Wave R4-11 · 平台政策动态更新引擎（Platform Policy Engine）DTO
+// ---------------------------------------------------------------------------
+
+/// 政策字段级变更证据记录（防幻觉硬校验载体）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyEvidenceItemDto {
+    pub field: String,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 平台政策合并视图 DTO（物理分离 `official_fact` 与 `user_override`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformPolicyViewDto {
+    pub platform_id: String,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub official_fact: serde_json::Value,
+    pub user_override: serde_json::Value,
+    pub merged_fact: serde_json::Value,
+    pub field_provenance: std::collections::BTreeMap<String, String>,
+    pub evidence: Vec<PolicyEvidenceItemDto>,
+    pub published_date: String,
+    pub last_verified_at: i64,
+    pub ttl_days: i64,
+    pub is_stale: bool,
+    pub updated_at: i64,
+}
+
+/// 获取单个平台政策入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetPlatformPolicyRequest {
+    pub platform_id: String,
+}
+
+/// 写入用户实测经验覆写层入参（永不改动 `official_fact_json`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPolicyUserOverrideRequest {
+    pub platform_id: String,
+    pub overrides: serde_json::Value,
+    #[serde(default)]
+    pub merge: bool,
+}
+
+/// 单条候选政策字段变更（用于受控刷新、Diff 预览与人工确认合并）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCandidateChangeDto {
+    pub field: String,
+    pub new_value: serde_json::Value,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 字段级 Diff 项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFieldDiffDto {
+    pub field: String,
+    pub old_official_value: serde_json::Value,
+    pub new_official_value: serde_json::Value,
+    pub has_user_override: bool,
+    pub source_url: String,
+    pub evidence_quote: String,
+    pub published_date: String,
+}
+
+/// 被防幻觉校验层拒收的候选变更项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRejectedChangeDto {
+    pub field: String,
+    pub reason_code: String,
+    pub reason: String,
+}
+
+/// 受控刷新 Diff 预览结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRefreshDiffResponse {
+    pub platform_id: String,
+    pub tier_used: String,
+    pub current_published_date: String,
+    pub diffs: Vec<PolicyFieldDiffDto>,
+    pub rejected: Vec<PolicyRejectedChangeDto>,
+    pub detail: String,
+}
+
+/// 确认合并字段级 Diff 入参（只更新 `official_fact_json`，永不覆盖 `user_override_json`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPolicyDiffRequest {
+    pub platform_id: String,
+    pub changes: Vec<PolicyCandidateChangeDto>,
+}
+
+/// 确认合并字段级 Diff 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyPolicyDiffResponse {
+    pub policy: PlatformPolicyViewDto,
+    pub applied_fields: Vec<String>,
+    pub rejected: Vec<PolicyRejectedChangeDto>,
+}
+
+/// 反查受平台政策影响的存量实体入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPolicyImpactedQuery {
+    #[serde(default)]
+    pub platform_id: Option<String>,
+}
+
+/// 受平台政策规则影响的存量实体命中项（零密料）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyImpactedEntityDto {
+    pub entity_id: String,
+    pub entity_type: String,
+    pub display_name: String,
+    pub platform_id: String,
+    pub platform_name: String,
+    pub severity: String,
+    pub reasons: Vec<String>,
+    pub recommended_action: String,
+}
+
+/// 离线政策包单条平台条目。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPackItemDto {
+    pub platform_id: String,
+    pub display_name: String,
+    pub domains: Vec<String>,
+    pub official_fact: serde_json::Value,
+    pub evidence: Vec<PolicyEvidenceItemDto>,
+    pub published_date: String,
+    pub ttl_days: i64,
+}
+
+/// Tier 3 离线政策包（带 SHA-256 完整性校验）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPackEnvelopeDto {
+    pub format_version: u32,
+    pub exported_at_ms: i64,
+    pub sha256: String,
+    pub policies: Vec<PolicyPackItemDto>,
+}
+
+/// 导入离线政策包入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPolicyPackRequest {
+    pub pack_json: String,
+}
+
+/// 导入离线政策包响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPolicyPackResponse {
+    pub imported_count: u32,
+    pub skipped_count: u32,
+    pub platform_ids: Vec<String>,
+    pub sha256: String,
+}
+
+/// 导出离线政策包入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPolicyPackRequest {
+    #[serde(default)]
+    pub platform_ids: Option<Vec<String>>,
+}
+
+/// 导出离线政策包响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPolicyPackResponse {
+    pub pack_json: String,
+    pub sha256: String,
+    pub policy_count: u32,
+}
+

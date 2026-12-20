@@ -1,7 +1,7 @@
-<!-- Anchor Vault v0.7 · R5.4 通用物理 3D 翻转卡牌底盘（Lift-Flip-Settle）
+<!-- Anchor Vault v0.8 · R5.4 通用物理 3D 翻转卡牌底盘（Lift-Flip-Settle）
      硬约束：
      1. 严禁 Hover-to-Flip：仅显式点击卡面（或获焦按 Space/Enter）触发翻面；
-     2. 纯合成层 3D 曲线（380ms cubic-bezier(0.22, 1, 0.36, 1)），无 transition: all / background-position / box-shadow 动画；
+     2. 纯合成层 3D 曲线（380ms cubic-bezier(0.22, 1, 0.36, 1)），仅限纯合成层 transform 与 opacity 过渡；
      3. 高 DPI 防发虚与点击隔离：背面不可见时 pointer-events: none + aria-hidden + inert；
      4. 安全时钟：翻至背面 5000ms 自动回翻（1.5px scaleX 消耗条），失焦/切后台/隐私遮蔽/切卡/卸载瞬间回正，全屏单实例翻面仲裁；
      5. 双主题差异化材质：深色哑光拉丝金属（≤±4° rAF 倾角 + 掠光），日间活字厚卡（≤±1.5° + 静态硬墨阴影位移）。
@@ -77,6 +77,8 @@
   let sheenEl: HTMLDivElement | null = $state(null);
 
   let graceSeq = $state(0);
+  let hardReset = $state(false);
+  let flipSessionToken = 0;
   let autoFlipTimer: ReturnType<typeof setTimeout> | null = null;
   let tiltRaf: number | null = null;
   let pendingRx = 0;
@@ -108,19 +110,31 @@
     }
   }
 
-  function forceFront() {
+  function forceFront(instant = false) {
     clearAutoFlipTimer();
+    flipSessionToken += 1;
+    if (instant) {
+      hardReset = true;
+    }
     if (flipped) {
       flipped = false;
       onFlipChange?.(false);
     }
     releaseFlippedCard(cardId);
+    if (instant) {
+      timers.requestAnimationFrame(() => {
+        hardReset = false;
+      });
+    }
   }
 
   function startAutoFlipClock() {
     clearAutoFlipTimer();
+    flipSessionToken += 1;
+    const token = flipSessionToken;
     graceSeq += 1;
     autoFlipTimer = timers.setTimeout(() => {
+      if (token !== flipSessionToken) return;
       autoFlipTimer = null;
       forceFront();
     }, autoFlipMs);
@@ -230,10 +244,10 @@
     lastCardId = cur;
   });
 
-  // 全局隐私遮蔽开启瞬间强制回正
+  // 全局隐私遮蔽或切后台防窥幕布开启瞬间去过渡硬复位回正
   $effect(() => {
-    if (appState.mask && flipped) {
-      forceFront();
+    if ((appState.mask || appState.privacyCurtainActive) && flipped) {
+      forceFront(true);
     }
   });
 
@@ -254,10 +268,10 @@
     }
   });
 
-  // 窗口失焦 / 切后台 / 卸载瞬间无延迟回正
+  // 窗口失焦 / 切后台 / 卸载瞬间去过渡硬复位回正
   $effect(() => {
-    const onBlur = () => forceFront();
-    const onVis = () => { if (document.hidden) forceFront(); };
+    const onBlur = () => forceFront(true);
+    const onVis = () => { if (document.hidden) forceFront(true); };
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -292,7 +306,7 @@
   <div class="fc-paper-shadow" aria-hidden="true"></div>
 
   <div class="fc-tilt" bind:this={tiltEl}>
-    <div class="fc-rotator" class:is-flipped={flipped}>
+    <div class="fc-rotator" class:is-flipped={flipped} class:is-hard-reset={hardReset}>
       <!-- 正面 -->
       <div
         class="fc-face fc-front"
@@ -334,9 +348,11 @@
           <div class="fc-hazard" aria-hidden="true"></div>
         {/if}
 
-        <div class="fc-content">
-          {@render back({ extendGrace, closeCard: forceFront })}
-        </div>
+        {#if flipped && !appState.mask && !appState.privacyCurtainActive}
+          <div class="fc-content">
+            {@render back({ extendGrace, closeCard: () => forceFront(false) })}
+          </div>
+        {/if}
 
         <!-- 5s 自动回翻消耗条（纯合成层 scaleX(1 -> 0)） -->
         {#if flipped}
@@ -362,12 +378,12 @@
     cursor: pointer;
     user-select: none;
     outline: none;
-    --fc-bg: linear-gradient(142deg, #1f1d19 0%, #141210 56%, #0c0b09 100%);
-    --fc-border: rgba(212, 180, 118, 0.34);
-    --fc-fg: #f3ede0;
-    --fc-muted: rgba(243, 237, 224, 0.62);
-    --fc-accent: #d4b476;
-    --fc-chip: rgba(212, 180, 118, 0.72);
+    --fc-bg: #1D1A16;
+    --fc-border: rgba(242, 238, 229, 0.09);
+    --fc-fg: #F2EEE5;
+    --fc-muted: #AEA79A;
+    --fc-accent: #CAA862;
+    --fc-chip: rgba(202, 168, 98, 0.72);
     --fc-stripe: rgba(8, 7, 6, 0.84);
   }
   .fc-stage:focus-visible .fc-face {
@@ -375,84 +391,69 @@
     outline-offset: 2px;
   }
 
-  /* 深渊墨金材质族（克制低饱和哑光金属） */
   .fc-stage.mat-obsidian {
-    --fc-bg: linear-gradient(142deg, #211f1b 0%, #141310 58%, #0c0b09 100%);
-    --fc-border: rgba(212, 180, 118, 0.36);
+    --fc-bg: #1B1916;
+    --fc-border: rgba(242, 238, 229, 0.09);
   }
   .fc-stage.mat-titanium {
-    --fc-bg: linear-gradient(142deg, #27292c 0%, #1a1c1f 58%, #111214 100%);
-    --fc-border: rgba(196, 202, 210, 0.32);
-    --fc-accent: #c8cfd8;
+    --fc-bg: #1E2023;
+    --fc-border: rgba(196, 202, 210, 0.14);
+    --fc-accent: #C8CFD8;
   }
   .fc-stage.mat-champagne {
-    --fc-bg: linear-gradient(142deg, #2b2419 0%, #1d1810 58%, #120f0a 100%);
-    --fc-border: rgba(216, 178, 108, 0.44);
+    --fc-bg: #1D1A16;
+    --fc-border: rgba(242, 238, 229, 0.10);
   }
   .fc-stage.mat-sapphire {
-    --fc-bg: linear-gradient(142deg, #192330 0%, #121a24 58%, #0b1017 100%);
-    --fc-border: rgba(132, 170, 212, 0.36);
-    --fc-accent: #9bbde0;
+    --fc-bg: #151C24;
+    --fc-border: rgba(132, 170, 212, 0.16);
+    --fc-accent: #9BBDE0;
   }
   .fc-stage.mat-garnet {
-    --fc-bg: linear-gradient(142deg, #2d1a1d 0%, #1f1215 58%, #140b0d 100%);
-    --fc-border: rgba(214, 140, 146, 0.38);
-    --fc-accent: #dfb0a8;
+    --fc-bg: #221618;
+    --fc-border: rgba(214, 140, 146, 0.16);
+    --fc-accent: #DFB0A8;
   }
   .fc-stage.mat-jade {
-    --fc-bg: linear-gradient(142deg, #182725 0%, #111c1b 58%, #0a1211 100%);
-    --fc-border: rgba(114, 186, 178, 0.36);
-    --fc-accent: #8dc9c2;
+    --fc-bg: #141E1D;
+    --fc-border: rgba(114, 186, 178, 0.16);
+    --fc-accent: #8DC9C2;
   }
 
-  /* 日间「报纸 × 安德森」重磅活字厚卡：去金属反光，保留压印温润纸卡与硬墨边 */
+  /* 2026 日间暖纸旗舰器物：去重黑框与硬偏移阴影，保留温润压印轮廓 */
   :global([data-theme="light"]) .fc-stage {
-    --fc-bg: #f5f0e4;
-    --fc-border: #2a2620;
-    --fc-fg: #1d1b17;
-    --fc-muted: #5c5549;
-    --fc-accent: #73500e;
-    --fc-chip: #73500e;
-    --fc-stripe: #2a2620;
+    --fc-bg: #FAF7F0;
+    --fc-border: rgba(26, 25, 23, 0.12);
+    --fc-fg: #1A1917;
+    --fc-muted: #5A554C;
+    --fc-accent: #73500E;
+    --fc-chip: #73500E;
+    --fc-stripe: #2A2620;
   }
   :global([data-theme="light"]) .fc-stage.mat-sapphire {
-    --fc-bg: #eef2f4;
+    --fc-bg: #F3F6F8;
     --fc-accent: #226260;
     --fc-chip: #226260;
   }
   :global([data-theme="light"]) .fc-stage.mat-garnet {
-    --fc-bg: #f6ede9;
-    --fc-accent: #7e4f05;
-    --fc-chip: #7e4f05;
+    --fc-bg: #FAF3F0;
+    --fc-accent: #7E4F05;
+    --fc-chip: #7E4F05;
   }
   :global([data-theme="light"]) .fc-stage.mat-jade {
-    --fc-bg: #edf3f0;
+    --fc-bg: #F2F7F4;
     --fc-accent: #226260;
     --fc-chip: #226260;
   }
   :global([data-theme="light"]) .fc-stage.mat-champagne {
-    --fc-bg: #f6efe0;
-    --fc-accent: #73500e;
-    --fc-chip: #73500e;
+    --fc-bg: #FAF7F0;
+    --fc-accent: #73500E;
+    --fc-chip: #73500E;
   }
 
-  /* 静态硬墨阴影底座（仅日间显现，严禁动画化 box-shadow） */
+  /* 2026 撤除旧式硬偏移阴影底座 */
   .fc-paper-shadow {
     display: none;
-  }
-  :global([data-theme="light"]) .fc-paper-shadow {
-    display: block;
-    position: absolute;
-    inset: 0;
-    border-radius: 7px;
-    background: #1d1b17;
-    transform: translate3d(3px, 3px, 0);
-    pointer-events: none;
-    opacity: 0.88;
-  }
-  :global([data-theme="light"]) .fc-stage.is-disabled .fc-paper-shadow {
-    opacity: 0.45;
-    transform: translate3d(2px, 2px, 0);
   }
 
   .fc-tilt {
@@ -460,10 +461,8 @@
     inset: 0;
     transform-style: preserve-3d;
     transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
   }
 
-  /* Lift-Flip-Settle：纯合成层 3D 翻转（380ms 临界阻尼，零回弹） */
   .fc-rotator {
     position: relative;
     width: 100%;
@@ -471,24 +470,30 @@
     transform-style: preserve-3d;
     transform: rotateY(0deg) translateZ(0px) scale(1);
     transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
-    will-change: transform;
   }
   .fc-rotator.is-flipped {
     transform: rotateY(180deg) translateZ(18px) scale(1.015);
+  }
+  .fc-rotator.is-hard-reset {
+    transition: none !important;
   }
 
   .fc-face {
     position: absolute;
     inset: 0;
-    border-radius: 7px;
+    border-radius: 14px;
     overflow: hidden;
     background: var(--fc-bg);
     border: 1px solid var(--fc-border);
+    box-shadow: inset 0 1px 0 rgba(242, 238, 229, 0.10), 0 8px 24px rgba(0, 0, 0, 0.24);
     color: var(--fc-fg);
     backface-visibility: hidden;
     -webkit-backface-visibility: hidden;
     display: flex;
     flex-direction: column;
+  }
+  :global([data-theme="light"]) .fc-face {
+    box-shadow: 0 4px 14px rgba(26, 25, 23, 0.045);
   }
   .fc-front {
     transform: rotateY(0deg);
@@ -497,7 +502,6 @@
     transform: rotateY(180deg);
   }
 
-  /* 点击穿透隔离：背面不可见时完全不响应点击 */
   .fc-stage.is-flipped .fc-front {
     pointer-events: none;
   }
@@ -505,30 +509,22 @@
     pointer-events: none;
   }
 
-  /* 细微拉丝 / 纸纹质感（静态层，零动画） */
   .fc-grain {
     position: absolute;
     inset: 0;
     pointer-events: none;
     background: repeating-linear-gradient(
       90deg,
-      rgba(255, 255, 255, 0.014) 0px,
-      rgba(255, 255, 255, 0.014) 1px,
+      rgba(255, 255, 255, 0.012) 0px,
+      rgba(255, 255, 255, 0.012) 1px,
       transparent 1px,
       transparent 3px
     );
   }
   :global([data-theme="light"]) .fc-grain {
-    background: repeating-linear-gradient(
-      0deg,
-      rgba(29, 27, 23, 0.018) 0px,
-      rgba(29, 27, 23, 0.018) 1px,
-      transparent 1px,
-      transparent 4px
-    );
+    background: none;
   }
 
-  /* 香槟金低对比掠光叠层（仅深色正面，仅操作 transform + opacity） */
   .fc-sheen {
     position: absolute;
     inset: -35%;
@@ -536,13 +532,12 @@
     opacity: 0;
     background: radial-gradient(
       ellipse 46% 36% at 50% 50%,
-      rgba(228, 198, 138, 0.14) 0%,
-      rgba(228, 198, 138, 0.04) 42%,
+      rgba(228, 198, 138, 0.08) 0%,
+      rgba(228, 198, 138, 0.02) 45%,
       transparent 72%
     );
     transform: translate3d(-30%, -30%, 0);
     transition: opacity 180ms ease;
-    will-change: transform, opacity;
   }
   :global([data-theme="light"]) .fc-sheen {
     display: none;
@@ -555,14 +550,13 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    padding: 12px 14px;
+    padding: 15px 16px;
   }
   .fc-content.is-desat {
     filter: saturate(0.35);
     opacity: 0.84;
   }
 
-  /* 物理状态编码 1：已过期（朱砂红双线活字印章，-12°） */
   .fc-expired-stamp {
     position: absolute;
     top: 14px;
@@ -570,6 +564,7 @@
     z-index: 5;
     padding: 2px 7px;
     border: 1.5px double #d94b3d;
+    border-radius: 4px;
     color: #e86355;
     background: rgba(20, 12, 11, 0.72);
     font-size: 10.5px;
@@ -581,13 +576,12 @@
   :global([data-theme="light"]) .fc-expired-stamp {
     border-color: #a8271e;
     color: #a8271e;
-    background: rgba(246, 240, 228, 0.92);
+    background: rgba(250, 247, 240, 0.92);
   }
 
-  /* 物理状态编码 2：冻结 / 跨组冲突（1px 朱红警线 + 极淡斜向发丝警戒纹 + 线性锁标） */
   .fc-stage.state-frozen .fc-face,
   .fc-stage.state-conflict .fc-face {
-    border-color: var(--err);
+    border-color: color-mix(in srgb, var(--err) 65%, transparent);
   }
   .fc-hazard {
     position: absolute;
@@ -596,8 +590,8 @@
     pointer-events: none;
     background: repeating-linear-gradient(
       -45deg,
-      rgba(196, 59, 45, 0.08) 0px,
-      rgba(196, 59, 45, 0.08) 2px,
+      rgba(196, 59, 45, 0.06) 0px,
+      rgba(196, 59, 45, 0.06) 2px,
       transparent 2px,
       transparent 10px
     );
@@ -607,48 +601,40 @@
     top: 9px;
     right: 10px;
     z-index: 5;
-    width: 20px;
-    height: 20px;
-    border-radius: 3px;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--err);
-    border: 1px solid var(--err);
-    background: rgba(24, 14, 13, 0.78);
+    border: none;
+    background: color-mix(in srgb, var(--err) 14%, var(--bg-0));
     pointer-events: none;
   }
-  :global([data-theme="light"]) .fc-lock-badge {
-    background: rgba(251, 236, 235, 0.94);
-  }
 
-  /* 物理状态编码 3：临期观察（深赭石/琥珀色等宽天数读数） */
   .fc-expiring-pill {
     position: absolute;
     top: 9px;
     right: 10px;
     z-index: 5;
-    padding: 1px 6px;
-    border-radius: 2px;
+    padding: 2px 7px;
+    border-radius: 5px;
     font-size: 10px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--warn);
-    border: 1px solid var(--warn);
-    background: rgba(28, 21, 12, 0.76);
+    border: none;
+    background: color-mix(in srgb, var(--warn) 14%, var(--bg-0));
     pointer-events: none;
   }
-  :global([data-theme="light"]) .fc-expiring-pill {
-    background: rgba(248, 240, 224, 0.95);
-  }
 
-  /* 5s 安全回翻消耗条（纯合成层 scaleX） */
   .fc-autoflip-bar {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
-    height: 1.5px;
+    height: 2px;
     z-index: 6;
     background: var(--gold);
     transform-origin: left center;
@@ -666,7 +652,6 @@
     to { transform: scaleX(0); }
   }
 
-  /* 无障碍降级：prefers-reduced-motion 关闭 3D 旋转，改为 120ms opacity 交叉淡变 */
   @media (prefers-reduced-motion: reduce) {
     .fc-tilt { transition: none; transform: none !important; }
     .fc-rotator,

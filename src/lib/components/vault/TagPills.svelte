@@ -1,4 +1,4 @@
-<!-- Anchor Vault v0.7 · Phase 1 · 可视化标签胶囊组件
+<!-- Anchor Vault v0.8 · Phase 1 · 可视化标签胶囊组件
      回车/逗号即建，支持下拉复用已有标签与克制暗金/语义色区分。
 -->
 <script lang="ts">
@@ -109,13 +109,13 @@
   .tp-box {
     display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
     min-height: 32px; padding: 4px 6px;
-    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-in);
+    border: 1px solid var(--l-2); border-radius: 5px; background: var(--bg-in);
   }
   .tp-box.focused { border-color: var(--gold); }
 
   .tp-pill {
     display: inline-flex; align-items: center; gap: 4px;
-    padding: 1px 6px; border-radius: 2px; border: 1px solid var(--l-2);
+    padding: 1px 6px; border-radius: 5px; border: 1px solid var(--l-2);
     font-size: 0.8rem; line-height: 1.4; color: var(--t-2); background: var(--bg-2);
   }
   .tp-pill.tone-gold { border-color: var(--l-g); color: var(--gold); background: var(--act); }
@@ -136,13 +136,13 @@
 
   .tp-drop {
     position: absolute; left: 0; right: 0; top: calc(100% + 3px); z-index: 40;
-    background: var(--bg-2); border: 1px solid var(--l-g); border-radius: 2px;
+    background: var(--bg-2); border: 1px solid var(--l-g); border-radius: 5px;
     padding: 4px; display: flex; flex-wrap: wrap; gap: 4px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   }
   .tp-opt {
     display: inline-flex; align-items: center; gap: 4px;
-    padding: 2px 8px; border: 1px solid var(--l-1); border-radius: 2px;
+    padding: 2px 8px; border: 1px solid var(--l-1); border-radius: 5px;
     background: var(--bg-1); color: var(--t-2);
     font-family: var(--font-sans); font-size: 0.8rem; cursor: pointer;
   }

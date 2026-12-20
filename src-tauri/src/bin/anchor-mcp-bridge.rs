@@ -1,0 +1,2201 @@
+//! Slice R4-5 · `anchor-mcp-bridge` 独立 stdio <-> Named Pipe / Unix Socket 透明桥接 CLI。
+//!
+//! 供 Claude Desktop / Cursor / OpenCode 等本地 MCP 客户端在 `mcp.json` 中直接启动：
+//! ```json
+//! {
+//!   "mcpServers": {
+//!     "anchor-vault": {
+//!       "command": "anchor-mcp-bridge",
+//!       "args": ["--stdio"]
+//!     }
+//!   }
+//! }
+//! ```
+//!
+//! 安全边界：
+//! - 零网络库、零额外第三方依赖、零本地磁盘密钥缓存；
+//! - 仅将本机 `stdin` / `stdout` 的 NDJSON 行透明双向转发至 Anchor Vault 本地 Named Pipe / Unix Socket；
+//! - 若宿主未启动或处于锁屏状态，立即向 `stderr` 输出清晰提示并以非零状态码退出，绝不静默挂死。
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
+const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
+const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 12;
+
+#[cfg(windows)]
+const DEFAULT_ENDPOINT: &str = r"\\.\pipe\anchor-vault-mcp";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BridgeConfig {
+    endpoint: String,
+    client_id: Option<String>,
+    handshake_token: Option<String>,
+    doctor: bool,
+    coding_guard: bool,
+    scan_dir: Option<String>,
+    json_output: bool,
+    inject_envs: Vec<(String, String)>,
+    exec_command: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoctorReport {
+    endpoint: String,
+    client_id: String,
+    client_name: String,
+    profile: String,
+    tools_count: usize,
+}
+
+fn default_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        DEFAULT_ENDPOINT.to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = runtime_dir.trim();
+            if !trimmed.is_empty() {
+                return format!("{}/anchor-vault-mcp.sock", trimmed.trim_end_matches('/'));
+            }
+        }
+        format!("/tmp/anchor-vault-mcp-{}.sock", std::process::id())
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "anchor-mcp-bridge — Anchor Vault local MCP stdio bridge & offline perimeter scanner\n\
+         Usage:\n\
+           anchor-mcp-bridge [--stdio] [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+          anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
+          anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
+          anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
+          anchor-mcp-bridge --scan <dir> [--json]\n\
+         Environment:\n\
+           {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
+           {ENV_HANDSHAKE_TOKEN}   One-time handshake token (overridden by --token-env)\n\
+         Default endpoint: {}",
+        default_endpoint()
+    );
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_args() -> Result<Option<BridgeConfig>, String> {
+    parse_args_from(std::env::args().skip(1), non_empty_env)
+}
+
+fn parse_args_from<I, F>(args_iter: I, env_lookup: F) -> Result<Option<BridgeConfig>, String>
+where
+    I: IntoIterator<Item = String>,
+    F: Fn(&str) -> Option<String>,
+{
+    let mut args = args_iter.into_iter();
+    let mut endpoint: Option<String> = None;
+    let mut client_id: Option<String> = None;
+    let mut token_env_name: String = ENV_HANDSHAKE_TOKEN.to_string();
+    let mut doctor = false;
+    let mut coding_guard = false;
+    let mut scan_dir: Option<String> = None;
+    let mut json_output = false;
+    let mut inject_envs: Vec<(String, String)> = Vec::new();
+    let mut exec_command: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--stdio" => {}
+            "--doctor" => {
+                doctor = true;
+            }
+            "--coding-guard" => {
+                coding_guard = true;
+            }
+            "--inject-env" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing KEY=av://... value for --inject-env".to_string())?;
+                let (raw_k, raw_ptr) = val.split_once('=').ok_or_else(|| {
+                    "--inject-env must use KEY=av://<entity_id>/<field> format".to_string()
+                })?;
+                let env_key = raw_k.trim();
+                let valid_key = !env_key.is_empty()
+                    && env_key.len() <= 128
+                    && env_key
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && env_key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid_key {
+                    return Err(format!("invalid environment variable name in --inject-env: {env_key}"));
+                }
+                let ptr = raw_ptr.trim();
+                if !is_valid_av_pointer(ptr) {
+                    return Err(format!("invalid av:// pointer in --inject-env for {env_key}"));
+                }
+                inject_envs.push((env_key.to_string(), ptr.to_string()));
+            }
+            "--" => {
+                exec_command.extend(args);
+                break;
+            }
+            "--scan" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing directory path for --scan".to_string())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--scan directory cannot be empty".to_string());
+                }
+                scan_dir = Some(trimmed.to_string());
+            }
+            "--json" => {
+                json_output = true;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
+            "--endpoint" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --endpoint".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--endpoint cannot be empty".to_string());
+                }
+                endpoint = Some(val);
+            }
+            "--client-id" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --client-id".to_string())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--client-id cannot be empty".to_string());
+                }
+                client_id = Some(trimmed.to_string());
+            }
+            "--token-env" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --token-env".to_string())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--token-env cannot be empty".to_string());
+                }
+                token_env_name = trimmed.to_string();
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+    }
+
+    if !inject_envs.is_empty() && exec_command.is_empty() {
+        return Err("--inject-env requires `-- <command> [args...]`".to_string());
+    }
+
+    let resolved_client_id = client_id.or_else(|| env_lookup(ENV_CLIENT_ID));
+    let resolved_token = env_lookup(&token_env_name);
+
+    Ok(Some(BridgeConfig {
+        endpoint: endpoint.unwrap_or_else(default_endpoint),
+        client_id: resolved_client_id,
+        handshake_token: resolved_token,
+        doctor,
+        coding_guard,
+        scan_dir,
+        json_output,
+        inject_envs,
+        exec_command,
+    }))
+}
+
+/// 拦截客户端发出的标准 `initialize` JSON-RPC 帧；若 `params.client_id` / `params.handshake_token` 缺失，则透明注入后转发。
+fn inject_initialize_auth(
+    raw_line: &str,
+    client_id: Option<&str>,
+    handshake_token: Option<&str>,
+) -> String {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return raw_line.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(trimmed) else {
+        return raw_line.to_string();
+    };
+    let is_initialize = val
+        .get("method")
+        .and_then(|m| m.as_str())
+        .map(|m| m == "initialize")
+        .unwrap_or(false);
+    if !is_initialize {
+        return raw_line.to_string();
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return raw_line.to_string();
+    };
+    let params_val = obj.entry("params".to_string()).or_insert_with(|| json!({}));
+    if !params_val.is_object() {
+        *params_val = json!({});
+    }
+    if let Some(params_obj) = params_val.as_object_mut() {
+        let missing_cid = params_obj
+            .get("client_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_cid {
+            if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+                params_obj.insert("client_id".to_string(), Value::String(cid.to_string()));
+            }
+        }
+        let missing_tok = params_obj
+            .get("handshake_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_tok {
+            if let Some(tok) = handshake_token.map(str::trim).filter(|s| !s.is_empty()) {
+                params_obj.insert(
+                    "handshake_token".to_string(),
+                    Value::String(tok.to_string()),
+                );
+            }
+        }
+    }
+    match serde_json::to_string(&val) {
+        Ok(mut serialized) => {
+            serialized.push('\n');
+            serialized
+        }
+        Err(_) => raw_line.to_string(),
+    }
+}
+
+fn execute_doctor_sequence<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: &BridgeConfig,
+) -> Result<DoctorReport, String> {
+    let init_raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "anchor-mcp-bridge-doctor",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+    .to_string();
+    let init_frame = inject_initialize_auth(
+        &init_raw,
+        config.client_id.as_deref(),
+        config.handshake_token.as_deref(),
+    );
+    let init_resp = send_and_recv_jsonrpc(reader, writer, &init_frame, "initialize")?;
+    if let Some(err) = init_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown initialize error");
+        let code_hint = err
+            .get("data")
+            .and_then(|d| d.get("code").or_else(|| d.get("detail")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("INIT_ERROR");
+        return Err(format!(
+            "initialize failed [{code_hint}]: {msg}. \
+             Check that {ENV_CLIENT_ID} and {ENV_HANDSHAKE_TOKEN} match a whitelisted client in Anchor Vault."
+        ));
+    }
+    let auth_client = init_resp
+        .get("result")
+        .and_then(|r| r.get("authenticatedClient"));
+    let client_id = auth_client
+        .and_then(|c| c.get("client_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let client_name = auth_client
+        .and_then(|c| c.get("client_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let profile = auth_client
+        .and_then(|c| c.get("profile"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let ping_frame = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+    let ping_resp = send_and_recv_jsonrpc(reader, writer, ping_frame, "ping")?;
+    if let Some(err) = ping_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ping failed");
+        return Err(format!("ping failed: {msg}"));
+    }
+
+    let list_frame = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n";
+    let list_resp = send_and_recv_jsonrpc(reader, writer, list_frame, "tools/list")?;
+    if let Some(err) = list_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tools/list failed");
+        return Err(format!("tools/list failed: {msg}"));
+    }
+    let tools_count = list_resp
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .map(|arr| arr.len())
+        .unwrap_or(0);
+
+    Ok(DoctorReport {
+        endpoint: config.endpoint.clone(),
+        client_id,
+        client_name,
+        profile,
+        tools_count,
+    })
+}
+
+fn send_and_recv_jsonrpc<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    frame: &str,
+    step: &str,
+) -> Result<Value, String> {
+    writer
+        .write_all(frame.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("failed to send `{step}` frame: {e}"))?;
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("failed to read `{step}` response: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "pipe closed before `{step}` response was received (host may have stopped or locked)"
+        ));
+    }
+    serde_json::from_str::<Value>(resp_line.trim())
+        .map_err(|e| format!("invalid JSON-RPC response for `{step}`: {e}"))
+}
+
+fn format_vault_rpc_error(err: &Value, step: &str) -> String {
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("未知错误");
+    let code_hint = err
+        .get("data")
+        .and_then(|d| d.get("detail").or_else(|| d.get("code")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if code_hint.contains("CRYPTO_LOCKED")
+        || msg.contains("CRYPTO_LOCKED")
+        || msg.contains("锁定")
+        || msg.to_ascii_lowercase().contains("vault is locked")
+    {
+        return "Anchor Vault 金库处于锁定状态，请先解锁桌面金库后再启动该工具。".to_string();
+    }
+    if code_hint.contains("PRIVACY_MASK_BLOCKED")
+        || msg.contains("PRIVACY_MASK_BLOCKED")
+        || msg.contains("防窥")
+    {
+        return "Anchor Vault 当前处于公共防窥模式，已禁止向子进程注入凭据。".to_string();
+    }
+    if code_hint.eq_ignore_ascii_case("MCP_HOST_DISABLED") || msg.contains("未启用") || msg.contains("默认关闭") {
+        return "Anchor Vault 本地 MCP 管道未启用，请在桌面端设置中开启外向 MCP 服务。".to_string();
+    }
+    if code_hint.eq_ignore_ascii_case("MCP_CLIENT_NOT_WHITELISTED") {
+        return format!(
+            "当前 MCP 客户端未通过白名单鉴权，请检查 {ENV_CLIENT_ID} 与 {ENV_HANDSHAKE_TOKEN} 配置。"
+        );
+    }
+    if code_hint.is_empty() {
+        format!("向桌面金库请求凭据失败 ({step}): {msg}")
+    } else {
+        format!("向桌面金库请求凭据失败 ({step} [{code_hint}]): {msg}")
+    }
+}
+
+fn execute_inject_env_sequence<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: &BridgeConfig,
+) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let init_raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "anchor-mcp-bridge-inject-env",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+    .to_string();
+    let init_frame = inject_initialize_auth(
+        &init_raw,
+        config.client_id.as_deref(),
+        config.handshake_token.as_deref(),
+    );
+    let init_resp = send_and_recv_jsonrpc(reader, writer, &init_frame, "initialize")?;
+    if let Some(err) = init_resp.get("error") {
+        return Err(format_vault_rpc_error(err, "initialize"));
+    }
+
+    let bindings: Vec<Value> = config
+        .inject_envs
+        .iter()
+        .map(|(k, ptr)| json!({ "env_var": k, "pointer": ptr }))
+        .collect();
+    let resolve_frame = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "coding_shield/resolve_env",
+            "params": {
+                "bindings": bindings
+            }
+        })
+    );
+    let resolve_resp =
+        send_and_recv_jsonrpc(reader, writer, &resolve_frame, "coding_shield/resolve_env")?;
+    if let Some(err) = resolve_resp.get("error") {
+        return Err(format_vault_rpc_error(err, "coding_shield/resolve_env"));
+    }
+
+    let resolved_map = resolve_resp
+        .get("result")
+        .and_then(|r| r.get("resolved"))
+        .and_then(|m| m.as_object())
+        .ok_or_else(|| "桌面金库返回的凭据解析响应缺少 resolved 字段".to_string())?;
+
+    let mut out = Vec::with_capacity(config.inject_envs.len());
+    for (env_var, _) in &config.inject_envs {
+        let val = resolved_map
+            .get(env_var)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("桌面金库未返回环境变量 {env_var} 的解析结果"))?;
+        out.push((env_var.clone(), Zeroizing::new(val.to_string())));
+    }
+    Ok(out)
+}
+
+const MAX_FORWARD_PENDING_BYTES: usize = 64 * 1024;
+
+fn validate_inject_target_program(exec_command: &[String]) -> Result<String, String> {
+    let program = exec_command
+        .first()
+        .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
+    anchor_vault_lib::validate_allowed_program(program)
+        .map_err(|err| format!("拒绝启动目标子进程 `{}`: {err}", program.trim()))
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn append_utf8_valid(pending: &mut String, carry: &mut Vec<u8>, chunk: &[u8]) {
+    carry.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(valid) => {
+                pending.push_str(valid);
+                carry.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                let error_len = err.error_len();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&carry[..valid_up_to]) {
+                        pending.push_str(valid);
+                    }
+                    carry.drain(..valid_up_to);
+                }
+                match error_len {
+                    Some(bad) => {
+                        pending.push('\u{FFFD}');
+                        let drain_len = bad.min(carry.len());
+                        if drain_len == 0 {
+                            break;
+                        }
+                        carry.drain(..drain_len);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+fn scrub_and_forward<W: Write>(writer: &mut W, chunk: &str, secrets: &[&str]) -> bool {
+    if chunk.is_empty() {
+        return writer.flush().is_ok();
+    }
+    let (scrubbed, _) = anchor_vault_lib::scrub_secret_four_encodings(chunk, secrets);
+    if !scrubbed.is_empty() && writer.write_all(scrubbed.as_bytes()).is_err() {
+        return false;
+    }
+    writer.flush().is_ok()
+}
+
+fn is_safe_secret_cut(pending: &str, cut: usize, max_needle_len: usize, secrets: &[&str]) -> bool {
+    if cut == 0 {
+        return false;
+    }
+    if cut >= pending.len() {
+        return cut == pending.len();
+    }
+    let look_end = (cut + max_needle_len.max(1)).min(pending.len());
+    let (head, head_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[..cut], secrets);
+    let (tail, tail_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[cut..look_end], secrets);
+    let (window, window_count) =
+        anchor_vault_lib::scrub_secret_four_encodings(&pending[..look_end], secrets);
+    window_count == head_count.saturating_add(tail_count) && window == format!("{head}{tail}")
+}
+
+fn find_safe_flush_cut(pending: &str, max_needle_len: usize, secrets: &[&str]) -> usize {
+    if pending.is_empty() {
+        return 0;
+    }
+    if max_needle_len == 0 {
+        return floor_char_boundary(pending, pending.len());
+    }
+    if pending.len() <= max_needle_len {
+        return 0;
+    }
+    let mut cut = floor_char_boundary(pending, pending.len() - max_needle_len);
+    while cut > 0 {
+        if is_safe_secret_cut(pending, cut, max_needle_len, secrets) {
+            return cut;
+        }
+        cut = floor_char_boundary(pending, cut.saturating_sub(1));
+    }
+    0
+}
+
+fn flush_ready_segments<W: Write>(
+    pending: &mut String,
+    writer: &mut W,
+    secrets: &[&str],
+    max_needle_len: usize,
+    secrets_span_lines: bool,
+) -> bool {
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let newline_cut = pending.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+        let cut = if !secrets_span_lines {
+            if newline_cut > 0 {
+                newline_cut
+            } else if pending.len() > MAX_FORWARD_PENDING_BYTES {
+                find_safe_flush_cut(pending, max_needle_len, secrets)
+            } else {
+                0
+            }
+        } else if pending.len() > MAX_FORWARD_PENDING_BYTES {
+            find_safe_flush_cut(pending, max_needle_len, secrets)
+        } else if newline_cut > 0 && pending.len() > max_needle_len {
+            let candidate = floor_char_boundary(
+                pending,
+                newline_cut.min(pending.len() - max_needle_len.max(1)),
+            );
+            if candidate > 0 && is_safe_secret_cut(pending, candidate, max_needle_len, secrets) {
+                candidate
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if cut == 0 {
+            break;
+        }
+        if !scrub_and_forward(writer, &pending[..cut], secrets) {
+            return false;
+        }
+        pending.drain(..cut);
+    }
+    true
+}
+
+fn forward_scrubbed_stream<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    secrets: Arc<Vec<Zeroizing<String>>>,
+    max_needle_len: usize,
+    secrets_span_lines: bool,
+) {
+    let refs: Vec<&str> = secrets.iter().map(|secret| secret.as_str()).collect();
+    let mut pending = String::new();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                append_utf8_valid(&mut pending, &mut carry, &buf[..n]);
+                if !flush_ready_segments(
+                    &mut pending,
+                    writer,
+                    &refs,
+                    max_needle_len,
+                    secrets_span_lines,
+                ) {
+                    return;
+                }
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !carry.is_empty() {
+        pending.push_str(&String::from_utf8_lossy(&carry));
+        carry.clear();
+    }
+    let _ = scrub_and_forward(writer, &pending, &refs);
+}
+
+fn spawn_with_injected_env(
+    exec_command: &[String],
+    resolved: Vec<(String, Zeroizing<String>)>,
+) -> Result<i32, String> {
+    let program = validate_inject_target_program(exec_command)?;
+    let mut cmd = Command::new(&program);
+    if exec_command.len() > 1 {
+        cmd.args(&exec_command[1..]);
+    }
+    anchor_vault_lib::apply_cleanroom_env(&mut cmd);
+    // 双保险：即使净室白名单未来变化，也显式移除桥接自身握手凭据，绝不透传给目标子进程。
+    cmd.env_remove(ENV_HANDSHAKE_TOKEN)
+        .env_remove(ENV_CLIENT_ID);
+    anchor_vault_lib::configure_isolated_process_group(&mut cmd);
+
+    let mut secret_values: Vec<Zeroizing<String>> = Vec::with_capacity(resolved.len());
+    for (env_key, env_val) in resolved {
+        cmd.env(env_key.as_str(), env_val.as_str());
+        secret_values.push(env_val);
+    }
+    let secrets = Arc::new(secret_values);
+    let max_needle_len = secrets
+        .iter()
+        .filter_map(|secret| {
+            let trimmed = secret.as_str().trim();
+            if trimmed.len() < 3 {
+                None
+            } else {
+                let n = trimmed.len();
+                Some(n.max(2 * n).max(3 * n).max(4 * ((n + 2) / 3)))
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    let secrets_span_lines = secrets.iter().any(|secret| {
+        let trimmed = secret.as_str().trim();
+        trimmed.contains('\n') || trimmed.contains('\r')
+    });
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动目标子进程 `{program}` 失败: {e}"))?;
+    drop(cmd);
+
+    let job = match anchor_vault_lib::JobHandle::new_kill_on_close() {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "创建受控子进程隔离句柄失败，已终止子进程 `{program}`: {err}"
+            ));
+        }
+    };
+    if let Err(err) = job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job);
+        return Err(format!(
+            "挂接受控子进程隔离句柄失败，已终止子进程 `{program}`: {err}"
+        ));
+    }
+
+    let stdout_thread = child.stdout.take().map(|pipe| {
+        let secrets = Arc::clone(&secrets);
+        std::thread::spawn(move || {
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            forward_scrubbed_stream(
+                pipe,
+                &mut writer,
+                secrets,
+                max_needle_len,
+                secrets_span_lines,
+            );
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|pipe| {
+        let secrets = Arc::clone(&secrets);
+        std::thread::spawn(move || {
+            let stderr = io::stderr();
+            let mut writer = stderr.lock();
+            forward_scrubbed_stream(
+                pipe,
+                &mut writer,
+                secrets,
+                max_needle_len,
+                secrets_span_lines,
+            );
+        })
+    });
+
+    let wait_result = child.wait();
+    if let Some(handle) = stdout_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
+    }
+    drop(job);
+    drop(secrets);
+
+    let status = wait_result.map_err(|e| format!("等待目标子进程 `{program}` 退出失败: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(windows)]
+mod win_client {
+    use std::ffi::OsStr;
+    use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::Arc;
+
+    type Handle = *mut std::ffi::c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+    const ERROR_IO_PENDING: u32 = 997;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn CreateEventW(
+            lp_event_attributes: *mut std::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn encode_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    struct EventHandle(Handle);
+
+    impl EventHandle {
+        fn new_manual() -> io::Result<Self> {
+            let h = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(h))
+        }
+    }
+
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct OverlappedPipe(Handle);
+
+    // SAFETY: 管道使用 FILE_FLAG_OVERLAPPED 打开，读/写线程各自持有独立的 OVERLAPPED + Event，可安全并发。
+    unsafe impl Send for OverlappedPipe {}
+    unsafe impl Sync for OverlappedPipe {}
+
+    impl OverlappedPipe {
+        pub fn connect(pipe_name: &str) -> io::Result<Arc<Self>> {
+            let wide = encode_wide(pipe_name);
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Arc::new(Self(h)))
+        }
+
+        pub fn cancel_io(&self) {
+            unsafe {
+                let _ = CancelIoEx(self.0, ptr::null_mut());
+            }
+        }
+
+        pub fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let ev = EventHandle::new_manual()?;
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: ev.0,
+            };
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let mut transferred: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.0,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut transferred,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let wait_ok = unsafe { GetOverlappedResult(self.0, &mut ov, &mut transferred, 1) };
+                if wait_ok != 0 {
+                    return Ok(transferred as usize);
+                }
+                let wait_err = unsafe { GetLastError() };
+                if wait_err == ERROR_BROKEN_PIPE
+                    || wait_err == ERROR_NO_DATA
+                    || wait_err == ERROR_OPERATION_ABORTED
+                {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(wait_err as i32));
+            }
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA || err == ERROR_OPERATION_ABORTED {
+                return Ok(0);
+            }
+            Err(io::Error::from_raw_os_error(err as i32))
+        }
+
+        pub fn write_all_overlapped(&self, mut data: &[u8]) -> io::Result<()> {
+            while !data.is_empty() {
+                let ev = EventHandle::new_manual()?;
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: ev.0,
+                };
+                let to_write = data.len().min(u32::MAX as usize) as u32;
+                let mut transferred: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(self.0, data.as_ptr(), to_write, &mut transferred, &mut ov)
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_IO_PENDING {
+                        let wait_ok =
+                            unsafe { GetOverlappedResult(self.0, &mut ov, &mut transferred, 1) };
+                        if wait_ok == 0 {
+                            return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+                        }
+                    } else {
+                        return Err(io::Error::from_raw_os_error(err as i32));
+                    }
+                }
+                if transferred == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe write zero"));
+                }
+                data = &data[transferred as usize..];
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OverlappedPipe {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct PipeReader(pub Arc<OverlappedPipe>);
+
+    impl Read for PipeReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_chunk(buf)
+        }
+    }
+
+    pub struct PipeWriter(pub Arc<OverlappedPipe>);
+
+    impl Write for PipeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write_all_overlapped(buf)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_bridge(config: &BridgeConfig) -> Result<(), String> {
+    let endpoint = &config.endpoint;
+    let pipe = win_client::OverlappedPipe::connect(endpoint).map_err(|e| {
+        format!(
+            "Failed to connect to Anchor Vault MCP host at `{endpoint}` ({e}). \
+             Ensure Anchor Vault is running, unlocked, and Outward MCP Host is enabled."
+        )
+    })?;
+
+    let pipe_for_read = std::sync::Arc::clone(&pipe);
+    let read_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(win_client::PipeReader(pipe_for_read));
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut writer = win_client::PipeWriter(std::sync::Arc::clone(&pipe));
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let outbound = inject_initialize_auth(
+                    &line,
+                    config.client_id.as_deref(),
+                    config.handshake_token.as_deref(),
+                );
+                if writer.write_all(outbound.as_bytes()).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    pipe.cancel_io();
+    let _ = read_thread.join();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
+    let endpoint = &config.endpoint;
+    let pipe = win_client::OverlappedPipe::connect(endpoint).map_err(|e| {
+        format!(
+            "Failed to connect to Anchor Vault MCP host at `{endpoint}` ({e}). \
+             Ensure Anchor Vault is running, unlocked, and Outward MCP Host is enabled."
+        )
+    })?;
+    let mut reader = BufReader::new(win_client::PipeReader(std::sync::Arc::clone(&pipe)));
+    let mut writer = win_client::PipeWriter(std::sync::Arc::clone(&pipe));
+    let res = execute_doctor_sequence(&mut reader, &mut writer, config);
+    pipe.cancel_io();
+    res
+}
+
+#[cfg(windows)]
+fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
+    validate_inject_target_program(&config.exec_command)?;
+    let endpoint = &config.endpoint;
+    let pipe = win_client::OverlappedPipe::connect(endpoint).map_err(|e| {
+        format!(
+            "无法连接 Anchor Vault 本地管道 (`{endpoint}`): {e}。\
+             请确认桌面金库已启动、已解锁、未处于公共防窥模式，且已开启本地 MCP 管道。"
+        )
+    })?;
+    let mut reader = BufReader::new(win_client::PipeReader(std::sync::Arc::clone(&pipe)));
+    let mut writer = win_client::PipeWriter(std::sync::Arc::clone(&pipe));
+    let resolved = execute_inject_env_sequence(&mut reader, &mut writer, config);
+    pipe.cancel_io();
+    drop(reader);
+    drop(writer);
+    drop(pipe);
+    let resolved = resolved?;
+    spawn_with_injected_env(&config.exec_command, resolved)
+}
+
+#[cfg(not(windows))]
+fn run_bridge(config: &BridgeConfig) -> Result<(), String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let endpoint = &config.endpoint;
+    let stream = UnixStream::connect(endpoint).map_err(|e| {
+        format!(
+            "Failed to connect to Anchor Vault MCP host at `{endpoint}` ({e}). \
+             Ensure Anchor Vault is running, unlocked, and Outward MCP Host is enabled."
+        )
+    })?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone socket handle: {e}"))?;
+
+    let read_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let outbound = inject_initialize_auth(
+                    &line,
+                    config.client_id.as_deref(),
+                    config.handshake_token.as_deref(),
+                );
+                if writer.write_all(outbound.as_bytes()).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = writer.shutdown(Shutdown::Both);
+    let _ = read_thread.join();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_doctor(config: &BridgeConfig) -> Result<DoctorReport, String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let endpoint = &config.endpoint;
+    let stream = UnixStream::connect(endpoint).map_err(|e| {
+        format!(
+            "Failed to connect to Anchor Vault MCP host at `{endpoint}` ({e}). \
+             Ensure Anchor Vault is running, unlocked, and Outward MCP Host is enabled."
+        )
+    })?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone socket handle: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let res = execute_doctor_sequence(&mut reader, &mut writer, config);
+    let _ = writer.shutdown(Shutdown::Both);
+    res
+}
+
+#[cfg(not(windows))]
+fn run_inject_env(config: &BridgeConfig) -> Result<i32, String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    validate_inject_target_program(&config.exec_command)?;
+    let endpoint = &config.endpoint;
+    let stream = UnixStream::connect(endpoint).map_err(|e| {
+        format!(
+            "无法连接 Anchor Vault 本地管道 (`{endpoint}`): {e}。\
+             请确认桌面金库已启动、已解锁、未处于公共防窥模式，且已开启本地 MCP 管道。"
+        )
+    })?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("Failed to clone socket handle: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let resolved = execute_inject_env_sequence(&mut reader, &mut writer, config);
+    let _ = writer.shutdown(Shutdown::Both);
+    let resolved = resolved?;
+    spawn_with_injected_env(&config.exec_command, resolved)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanFinding {
+    file: String,
+    line: usize,
+    rule_id: String,
+    sha256_prefix_8: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanReport {
+    root: String,
+    scanned_files: usize,
+    findings: Vec<ScanFinding>,
+}
+
+const SCAN_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    ".next",
+    "build",
+];
+
+const SCAN_FORBIDDEN_SEQUENCES: &[&[&str]] = &[
+    &["chrome", "user data"],
+    &["edge", "user data"],
+    &["bravesoftware"],
+    &["firefox", "profiles"],
+    &["opera software"],
+    &["arc", "user data"],
+    &["microsoft", "protect"],
+    &["microsoft", "credentials"],
+    &["microsoft", "vault"],
+    &["system32", "config"],
+    &["library", "keychains"],
+];
+
+const SCAN_FORBIDDEN_SEGMENTS: &[&str] = &[".ssh", ".gnupg"];
+
+const SCAN_FORBIDDEN_FILENAMES: &[&str] = &[
+    "cookies",
+    "login data",
+    "web data",
+    "local state",
+    "key4.db",
+    "logins.json",
+    "shadow",
+    "sudoers",
+];
+
+const ALLOWED_AV_FIELDS: &[&str] = &["api_key", "password", "oauth_token", "secret", "token"];
+
+fn is_forbidden_scan_path(raw_path: &str) -> bool {
+    let normalized = raw_path.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    if segments
+        .iter()
+        .any(|seg| SCAN_FORBIDDEN_SEGMENTS.contains(seg))
+    {
+        return true;
+    }
+    for seq in SCAN_FORBIDDEN_SEQUENCES {
+        if segments.len() >= seq.len() && segments.windows(seq.len()).any(|w| w == *seq) {
+            return true;
+        }
+    }
+    if let Some(last) = segments.last() {
+        if SCAN_FORBIDDEN_FILENAMES.contains(last) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sha256_prefix_8(material: &str) -> String {
+    let digest = Sha256::digest(material.as_bytes());
+    let mut out = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn is_valid_av_pointer(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("av://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (eid, field) = match parts.as_slice() {
+        ["entity", eid, field] => (*eid, *field),
+        [eid, field] if *eid != "entity" => (*eid, *field),
+        _ => return false,
+    };
+    if eid.is_empty()
+        || eid.len() > 128
+        || !eid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    ALLOWED_AV_FIELDS.contains(&field.to_ascii_lowercase().as_str())
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn extract_prefixed_token<'a>(line: &'a str, prefix: &str, min_suffix_len: usize) -> Option<&'a str> {
+    let mut search = 0usize;
+    while let Some(rel) = line[search..].find(prefix) {
+        let start = search + rel;
+        let prev_ok = start == 0 || !is_token_char(line.as_bytes()[start - 1]);
+        if prev_ok {
+            let mut end = start + prefix.len();
+            while end < line.len() && is_token_char(line.as_bytes()[end]) {
+                end += 1;
+            }
+            if end - (start + prefix.len()) >= min_suffix_len {
+                return Some(&line[start..end]);
+            }
+        }
+        search = start + prefix.len();
+    }
+    None
+}
+
+fn extract_aws_akia(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"AKIA" {
+            let prev_ok = i == 0 || !is_token_char(bytes[i - 1]);
+            let next_ok = i + 20 == bytes.len() || !is_token_char(bytes[i + 20]);
+            if prev_ok
+                && next_ok
+                && bytes[i + 4..i + 20]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some(&line[i..i + 20]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn detect_line_secret(line: &str) -> Option<(&'static str, String)> {
+    if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+        return Some(("private_key_header", line.trim().to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk-ant-", 12) {
+        return Some(("anthropic_api_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk_live_", 10)
+        .or_else(|| extract_prefixed_token(line, "sk-live-", 10))
+    {
+        return Some(("stripe_live_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "ghp_", 12)
+        .or_else(|| extract_prefixed_token(line, "github_pat_", 12))
+        .or_else(|| extract_prefixed_token(line, "gho_", 12))
+    {
+        return Some(("github_token", tok.to_string()));
+    }
+    if let Some(tok) = extract_aws_akia(line) {
+        return Some(("aws_access_key", tok.to_string()));
+    }
+    if let Some(tok) = extract_prefixed_token(line, "sk-", 16) {
+        return Some(("openai_api_key", tok.to_string()));
+    }
+    None
+}
+
+fn is_dotenv_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env.example" | ".env.template" | ".env.sample"
+    ) {
+        return false;
+    }
+    lower == ".env" || lower.starts_with(".env.")
+}
+
+fn detect_dotenv_secret(line: &str) -> Option<(&'static str, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (raw_k, raw_v) = trimmed.split_once('=')?;
+    let key = raw_k
+        .trim()
+        .strip_prefix("export ")
+        .unwrap_or(raw_k.trim())
+        .trim()
+        .to_ascii_uppercase();
+    let sensitive_key = [
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH",
+    ]
+    .iter()
+    .any(|frag| key.contains(frag));
+    if !sensitive_key {
+        return None;
+    }
+    let val = raw_v
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    let val_lower = val.to_ascii_lowercase();
+    if val.len() < 6
+        || val.starts_with("${")
+        || val.starts_with("av://")
+        || val_lower.contains("changeme")
+        || val_lower.contains("placeholder")
+        || val_lower.starts_with("your_")
+        || val.chars().all(|c| c == '*' || c == 'x' || c == 'X')
+    {
+        return None;
+    }
+    Some(("dotenv_plaintext_secret", val.to_string()))
+}
+
+fn scan_anchorvault_manifest(
+    rel_file: &str,
+    content: &str,
+    findings: &mut Vec<ScanFinding>,
+) {
+    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+        findings.push(ScanFinding {
+            file: rel_file.to_string(),
+            line: 1,
+            rule_id: "anchorvault_invalid_json".to_string(),
+            sha256_prefix_8: sha256_prefix_8(content),
+        });
+        return;
+    };
+    let Some(bindings) = parsed
+        .get("bindings")
+        .or_else(|| parsed.get("env"))
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    for (env_var, val) in bindings {
+        let line_no = content
+            .lines()
+            .position(|l| l.contains(env_var))
+            .map(|idx| idx + 1)
+            .unwrap_or(1);
+        match val {
+            Value::String(s) => {
+                if detect_line_secret(s).is_some() {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_plaintext_secret".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(s),
+                    });
+                } else if !is_valid_av_pointer(s) {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_invalid_pointer".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(s),
+                    });
+                }
+            }
+            Value::Object(obj) => {
+                if let Some(ptr_str) = obj.get("pointer").and_then(|v| v.as_str()) {
+                    if detect_line_secret(ptr_str).is_some() {
+                        findings.push(ScanFinding {
+                            file: rel_file.to_string(),
+                            line: line_no,
+                            rule_id: "anchorvault_plaintext_secret".to_string(),
+                            sha256_prefix_8: sha256_prefix_8(ptr_str),
+                        });
+                    } else if !is_valid_av_pointer(ptr_str) {
+                        findings.push(ScanFinding {
+                            file: rel_file.to_string(),
+                            line: line_no,
+                            rule_id: "anchorvault_invalid_pointer".to_string(),
+                            sha256_prefix_8: sha256_prefix_8(ptr_str),
+                        });
+                    }
+                } else if let Some(raw_val) = obj
+                    .get("value")
+                    .or_else(|| obj.get("secret"))
+                    .and_then(|v| v.as_str())
+                {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_plaintext_secret".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(raw_val),
+                    });
+                } else if obj
+                    .get("entity_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    findings.push(ScanFinding {
+                        file: rel_file.to_string(),
+                        line: line_no,
+                        rule_id: "anchorvault_invalid_pointer".to_string(),
+                        sha256_prefix_8: sha256_prefix_8(env_var),
+                    });
+                }
+            }
+            _ => {
+                findings.push(ScanFinding {
+                    file: rel_file.to_string(),
+                    line: line_no,
+                    rule_id: "anchorvault_invalid_pointer".to_string(),
+                    sha256_prefix_8: sha256_prefix_8(env_var),
+                });
+            }
+        }
+    }
+}
+
+fn walk_scan_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    scanned_files: &mut usize,
+    findings: &mut Vec<ScanFinding>,
+) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let path_str = path.to_string_lossy();
+        if is_forbidden_scan_path(&path_str) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if SCAN_SKIP_DIRS
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            walk_scan_dir(root, &path, depth + 1, scanned_files, findings);
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_SCAN_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        // 跳过二进制文件（前 4096 字节含 NUL 或非 UTF-8）
+        let probe_len = bytes.len().min(4096);
+        if bytes[..probe_len].contains(&0) {
+            continue;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+
+        *scanned_files += 1;
+        let rel_file = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if name.eq_ignore_ascii_case(".anchorvault.json") {
+            scan_anchorvault_manifest(&rel_file, content, findings);
+            continue;
+        }
+
+        let dotenv = is_dotenv_file(name);
+        for (idx, line) in content.lines().enumerate() {
+            if let Some((rule_id, matched)) = detect_line_secret(line) {
+                findings.push(ScanFinding {
+                    file: rel_file.clone(),
+                    line: idx + 1,
+                    rule_id: rule_id.to_string(),
+                    sha256_prefix_8: sha256_prefix_8(&matched),
+                });
+            } else if dotenv {
+                if let Some((rule_id, matched)) = detect_dotenv_secret(line) {
+                    findings.push(ScanFinding {
+                        file: rel_file.clone(),
+                        line: idx + 1,
+                        rule_id: rule_id.to_string(),
+                        sha256_prefix_8: sha256_prefix_8(&matched),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// 纯离线只读边防扫描：返回 `(ExitCode, formatted_stdout)`，绝不输出任何密料明文。
+fn run_offline_scan(target_dir: &str, json_output: bool) -> Result<(u8, String), String> {
+    if is_forbidden_scan_path(target_dir) {
+        return Err(format!(
+            "forbidden protected path blocked by Anti-InfoStealer policy: {target_dir}"
+        ));
+    }
+    let path = Path::new(target_dir);
+    if !path.exists() || !path.is_dir() {
+        return Err(format!("scan target is not an existing directory: {target_dir}"));
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_str = canonical.to_string_lossy().to_string();
+    if is_forbidden_scan_path(&canonical_str) {
+        return Err(format!(
+            "forbidden protected path blocked after canonicalize: {canonical_str}"
+        ));
+    }
+
+    let mut scanned_files = 0usize;
+    let mut findings = Vec::new();
+    walk_scan_dir(&canonical, &canonical, 0, &mut scanned_files, &mut findings);
+
+    let report = ScanReport {
+        root: canonical_str,
+        scanned_files,
+        findings,
+    };
+
+    let code = if report.findings.is_empty() { 0 } else { 2 };
+    let rendered = if json_output {
+        let items: Vec<Value> = report
+            .findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "file": f.file,
+                    "line": f.line,
+                    "rule_id": f.rule_id,
+                    "sha256_prefix_8": f.sha256_prefix_8,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "root": report.root,
+            "scanned_files": report.scanned_files,
+            "findings_count": report.findings.len(),
+            "findings": items,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    } else if report.findings.is_empty() {
+        format!(
+            "Anchor Vault Offline Scan: CLEAN ({} files scanned, 0 findings)",
+            report.scanned_files
+        )
+    } else {
+        let mut lines = vec![format!(
+            "Anchor Vault Offline Scan: {} finding(s) in {} files",
+            report.findings.len(),
+            report.scanned_files
+        )];
+        for f in &report.findings {
+            lines.push(format!(
+                "  {}:{} [{}] sha256:{}",
+                f.file, f.line, f.rule_id, f.sha256_prefix_8
+            ));
+        }
+        lines.join("\n")
+    };
+
+    Ok((code, rendered))
+}
+
+fn main() -> ExitCode {
+    let config = match parse_args() {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("anchor-mcp-bridge: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if config.coding_guard {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        let _ = io::stdin().read_to_string(&mut raw);
+        let decision = anchor_vault_lib::evaluate_coding_guard_event(&raw);
+        if decision.blocked {
+            if let Ok(json_str) = serde_json::to_string(&decision) {
+                eprintln!("{json_str}");
+            }
+            return ExitCode::from(2);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if !config.inject_envs.is_empty() {
+        match run_inject_env(&config) {
+            Ok(code) => return ExitCode::from(code.clamp(0, 255) as u8),
+            Err(err) => {
+                eprintln!("anchor-mcp-bridge: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if let Some(scan_dir) = config.scan_dir.as_deref() {
+        match run_offline_scan(scan_dir, config.json_output) {
+            Ok((code, output)) => {
+                println!("{output}");
+                return ExitCode::from(code);
+            }
+            Err(err) => {
+                eprintln!("anchor-mcp-bridge --scan error: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if config.doctor {
+        match run_doctor(&config) {
+            Ok(report) => {
+                println!("Anchor Vault MCP Bridge Doctor: PASS");
+                println!("  endpoint : {} (connected)", report.endpoint);
+                println!(
+                    "  client   : {} ({}) [profile={}]",
+                    report.client_id, report.client_name, report.profile
+                );
+                println!("  ping     : OK");
+                println!("  tools    : {} available", report.tools_count);
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("Anchor Vault MCP Bridge Doctor: FAIL");
+                eprintln!("  endpoint : {}", config.endpoint);
+                eprintln!("  reason   : {err}");
+                eprintln!("  hints    :");
+                eprintln!("    1. Ensure Anchor Vault desktop app is running and unlocked.");
+                eprintln!("    2. Enable Outward MCP Host in Settings -> Local MCP Server.");
+                eprintln!(
+                    "    3. Set {ENV_CLIENT_ID} and {ENV_HANDSHAKE_TOKEN} (or pass --client-id / --token-env)."
+                );
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if let Err(err) = run_bridge(&config) {
+        eprintln!("anchor-mcp-bridge: {err}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn inject_initialize_auth_adds_missing_credentials_and_preserves_params() {
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-desktop","version":"1.0"}}}"#;
+        let out = inject_initialize_auth(raw, Some("claude-1"), Some("avm_secret_tok"));
+        assert!(out.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(parsed["params"]["protocolVersion"], "2024-11-05");
+        assert_eq!(parsed["params"]["clientInfo"]["name"], "claude-desktop");
+        assert_eq!(parsed["params"]["client_id"], "claude-1");
+        assert_eq!(parsed["params"]["handshake_token"], "avm_secret_tok");
+    }
+
+    #[test]
+    fn inject_initialize_auth_does_not_overwrite_existing_credentials() {
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client_id":"explicit-id","handshake_token":"explicit-tok"}}"#;
+        let out = inject_initialize_auth(raw, Some("env-id"), Some("env-tok"));
+        let parsed: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(parsed["params"]["client_id"], "explicit-id");
+        assert_eq!(parsed["params"]["handshake_token"], "explicit-tok");
+    }
+
+    #[test]
+    fn inject_initialize_auth_passes_through_non_initialize_frames() {
+        let raw = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let out = inject_initialize_auth(raw, Some("c1"), Some("t1"));
+        assert_eq!(out, raw);
+
+        let tools = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n";
+        let out2 = inject_initialize_auth(tools, Some("c1"), Some("t1"));
+        assert_eq!(out2, tools);
+    }
+
+    #[test]
+    fn parse_args_from_resolves_cli_and_custom_token_env() {
+        let cfg = parse_args_from(
+            vec![
+                "--doctor".to_string(),
+                "--endpoint".to_string(),
+                r"\\.\pipe\custom-mcp".to_string(),
+                "--client-id".to_string(),
+                "cursor-ide".to_string(),
+                "--token-env".to_string(),
+                "MY_CUSTOM_TOKEN".to_string(),
+            ],
+            |k| match k {
+                "MY_CUSTOM_TOKEN" => Some("avm_custom_999".to_string()),
+                _ => None,
+            },
+        )
+        .expect("parse ok")
+        .expect("some config");
+        assert!(cfg.doctor);
+        assert_eq!(cfg.endpoint, r"\\.\pipe\custom-mcp");
+        assert_eq!(cfg.client_id.as_deref(), Some("cursor-ide"));
+        assert_eq!(cfg.handshake_token.as_deref(), Some("avm_custom_999"));
+    }
+
+    #[test]
+    fn doctor_sequence_verifies_initialize_ping_and_tools_list() {
+        let fake_responses = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"authenticatedClient\":{\"client_id\":\"cursor\",\"client_name\":\"Cursor IDE\",\"profile\":\"dev_blind_exec\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"vault.query\"},{\"name\":\"policy.query\"}]}}\n"
+        );
+        let mut reader = Cursor::new(fake_responses.as_bytes());
+        let mut writer: Vec<u8> = Vec::new();
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: true,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: Vec::new(),
+            exec_command: Vec::new(),
+        };
+        let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
+        assert_eq!(report.client_id, "cursor");
+        assert_eq!(report.profile, "dev_blind_exec");
+        assert_eq!(report.tools_count, 2);
+
+        let sent = String::from_utf8(writer).expect("utf8");
+        let sent_lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(sent_lines.len(), 3);
+        let first: Value = serde_json::from_str(sent_lines[0]).unwrap();
+        assert_eq!(first["method"], "initialize");
+        assert_eq!(first["params"]["client_id"], "cursor");
+        assert_eq!(first["params"]["handshake_token"], "avm_tok");
+    }
+
+    fn make_temp_scan_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_bridge_scan_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp scan dir");
+        dir
+    }
+
+    #[test]
+    fn scan_clean_dir_returns_exit_0() {
+        let dir = make_temp_scan_dir("clean");
+        fs::write(dir.join("index.ts"), "export const apiKey = process.env.OPENAI_API_KEY;\n")
+            .unwrap();
+        fs::write(
+            dir.join(".anchorvault.json"),
+            r#"{"schema_version":"1.0","bindings":{"OPENAI_API_KEY":"av://entity/ent_1/api_key"}}"#,
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 0, "output={output}");
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_detects_secret_returns_exit_2_and_zero_plaintext() {
+        let dir = make_temp_scan_dir("secret");
+        let fake_secret = "sk-live-r415-never-print-this-987654321";
+        fs::write(
+            dir.join("config.ts"),
+            format!("const STRIPE_KEY = \"{fake_secret}\";\n"),
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 2, "output={output}");
+        assert!(
+            !output.contains(fake_secret),
+            "scan output MUST NEVER contain raw plaintext secret"
+        );
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 1);
+        let f = &parsed["findings"][0];
+        assert_eq!(f["rule_id"], "stripe_live_key");
+        assert_eq!(f["line"], 1);
+        assert_eq!(f["sha256_prefix_8"].as_str().unwrap().len(), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_detects_invalid_anchorvault_json_pointer_or_plaintext_returns_exit_2() {
+        let dir = make_temp_scan_dir("manifest_bad");
+        let leaked = "sk-live-manifest-leak-1234567890";
+        fs::write(
+            dir.join(".anchorvault.json"),
+            format!(
+                r#"{{"bindings":{{"GOOD":"av://entity/ent_1/api_key","BAD_PTR":"av://entity/../api_key","LEAKED":"{leaked}"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let (code, output) = run_offline_scan(dir.to_str().unwrap(), true).expect("scan ok");
+        assert_eq!(code, 2, "output={output}");
+        assert!(!output.contains(leaked), "manifest plaintext must never echo");
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["findings_count"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_rejects_forbidden_browser_dpapi_or_ssh_path_returns_exit_1() {
+        for forbidden in [
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            "/home/alice/.ssh",
+        ] {
+            let err = run_offline_scan(forbidden, false)
+                .expect_err("forbidden path must fail with exit code 1");
+            assert!(
+                err.contains("forbidden"),
+                "expected forbidden error for {forbidden}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_from_parses_inject_env_and_exec_command() {
+        let cfg = parse_args_from(
+            vec![
+                "--inject-env".to_string(),
+                "OPENAI_API_KEY=av://ent_1/password".to_string(),
+                "--inject-env".to_string(),
+                "GITHUB_TOKEN=av://ent_2/api_key".to_string(),
+                "--".to_string(),
+                "node".to_string(),
+                "server.js".to_string(),
+                "--port".to_string(),
+                "3000".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse ok")
+        .expect("some config");
+        assert_eq!(
+            cfg.inject_envs,
+            vec![
+                ("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string()),
+                ("GITHUB_TOKEN".to_string(), "av://ent_2/api_key".to_string()),
+            ]
+        );
+        assert_eq!(
+            cfg.exec_command,
+            vec![
+                "node".to_string(),
+                "server.js".to_string(),
+                "--port".to_string(),
+                "3000".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_env_sequence_resolves_and_formats_locked_errors_in_plain_language() {
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: false,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string())],
+            exec_command: vec!["cmd".to_string()],
+        };
+
+        let ok_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resolved\":{\"OPENAI_API_KEY\":\"sk-test-mem-only\"}}}\n"
+        );
+        let mut reader = Cursor::new(ok_frames.as_bytes());
+        let mut writer = Vec::new();
+        let resolved = execute_inject_env_sequence(&mut reader, &mut writer, &cfg)
+            .expect("inject_env sequence ok");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, "OPENAI_API_KEY");
+        assert_eq!(resolved[0].1.as_str(), "sk-test-mem-only");
+
+        let locked_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32001,\"message\":\"CRYPTO_LOCKED: vault is locked\"}}\n"
+        );
+        let mut locked_reader = Cursor::new(locked_frames.as_bytes());
+        let mut locked_writer = Vec::new();
+        let locked_err = execute_inject_env_sequence(&mut locked_reader, &mut locked_writer, &cfg)
+            .expect_err("locked must fail");
+        assert!(locked_err.contains("锁定"), "got: {locked_err}");
+
+        let mask_frames = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"PRIVACY_MASK_BLOCKED\"}}\n"
+        );
+        let mut mask_reader = Cursor::new(mask_frames.as_bytes());
+        let mut mask_writer = Vec::new();
+        let mask_err = execute_inject_env_sequence(&mut mask_reader, &mut mask_writer, &cfg)
+            .expect_err("privacy mask must fail");
+        assert!(mask_err.contains("公共防窥"), "got: {mask_err}");
+    }
+
+    struct PieceReader {
+        pieces: Vec<Vec<u8>>,
+        idx: usize,
+    }
+
+    impl Read for PieceReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.idx >= self.pieces.len() {
+                return Ok(0);
+            }
+            let piece = self.pieces[self.idx].clone();
+            let n = piece.len().min(buf.len());
+            buf[..n].copy_from_slice(&piece[..n]);
+            if n == piece.len() {
+                self.idx += 1;
+            } else {
+                self.pieces[self.idx] = piece[n..].to_vec();
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn adv19_validate_inject_target_program_blocks_all_shells() {
+        for shell in [
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "bash",
+            "bash.exe",
+            "sh",
+            "zsh",
+        ] {
+            let command = vec![shell.to_string(), "/c".to_string(), "echo".to_string()];
+            let err = validate_inject_target_program(&command)
+                .expect_err("shell target must be rejected");
+            assert!(
+                err.contains("拒绝启动")
+                    && (err.contains("Shell") || err.contains("SHELL_FORBIDDEN")),
+                "unexpected refusal for {shell}: {err}"
+            );
+        }
+        let ok = validate_inject_target_program(&[
+            "node".to_string(),
+            "server.js".to_string(),
+        ])
+        .expect("non-shell target allowed");
+        assert_eq!(ok, "node");
+    }
+
+    #[test]
+    fn adv19_forward_scrubbed_stream_handles_split_utf8_and_no_newline_tail() {
+        let secret = "sk-proj-SplitSecret9988776655";
+        let secrets = Arc::new(vec![Zeroizing::new(secret.to_string())]);
+        let unicode = "前缀".as_bytes().to_vec();
+        let split_at = unicode.len() - 1;
+        let first = unicode[..split_at].to_vec();
+        let mut second = vec![unicode[split_at]];
+        second.extend_from_slice(&secret.as_bytes()[..10]);
+        let third = secret.as_bytes()[10..].to_vec();
+        let reader = PieceReader {
+            pieces: vec![first, second, third],
+            idx: 0,
+        };
+        let mut out = Vec::new();
+        forward_scrubbed_stream(reader, &mut out, secrets, 3 * secret.len(), false);
+        let rendered = String::from_utf8(out).expect("valid utf8 output");
+        assert_eq!(rendered, "前缀[REDACTED]");
+        assert!(!rendered.contains(secret));
+    }
+}

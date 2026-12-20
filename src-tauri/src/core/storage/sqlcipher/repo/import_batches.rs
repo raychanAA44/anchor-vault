@@ -120,6 +120,8 @@ struct PreImages {
     created_edges: Vec<String>,
     #[serde(default)]
     created_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    created_subscriptions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +325,277 @@ pub fn commit_import_batch(
         revision,
         created_count: plan.created_entities.len() as u64,
         updated_count: plan.updated_entities.len() as u64,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct MailBillingShellPlan {
+    pub mail_message_id: String,
+    pub account_name: String,
+    pub platform_id: Option<String>,
+    pub domain: Option<String>,
+    pub service_domain: Option<String>,
+    pub service_subcategory: Option<String>,
+    pub cycle: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub next_renewal_at: Option<String>,
+    pub payment_method_id: Option<String>,
+    pub auto_renew: bool,
+    pub profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MailBillingShellOutcome {
+    pub undo_handle: String,
+    pub entity_id: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAIL_BILLING_FAIL_BEFORE_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_mail_billing_fail_before_commit(fail: bool) {
+    TEST_MAIL_BILLING_FAIL_BEFORE_COMMIT.with(|flag| flag.set(fail));
+}
+
+#[cfg(test)]
+fn take_test_mail_billing_fail_before_commit() -> bool {
+    TEST_MAIL_BILLING_FAIL_BEFORE_COMMIT.with(|flag| flag.replace(false))
+}
+
+/// 单事务原子完成邮箱账单建壳（`entities.needs_credentials=1`）+ `subscriptions` + `import_batches` Undo 批次。
+pub fn commit_mail_billing_shell_tx(
+    db: &SqlCipherDb,
+    plan: &MailBillingShellPlan,
+) -> RepoResult<MailBillingShellOutcome> {
+    let message_id = plan.mail_message_id.trim();
+    if message_id.is_empty() || message_id.chars().count() > 256 {
+        return Err(RepoError::ValidationFailed(
+            "mail_message_id 不得为空且不得超过 256 字符".to_string(),
+        ));
+    }
+    let account_name = plan.account_name.trim();
+    if account_name.is_empty() || account_name.chars().count() > 256 {
+        return Err(RepoError::ValidationFailed(
+            "account_name 不得为空且不得超过 256 字符".to_string(),
+        ));
+    }
+    if plan.amount_minor < 0 {
+        return Err(RepoError::ValidationFailed(
+            "amount_minor 必须 >= 0".to_string(),
+        ));
+    }
+    if !matches!(
+        plan.cycle.as_str(),
+        "monthly" | "quarterly" | "yearly" | "one_time"
+    ) {
+        return Err(RepoError::ValidationFailed(format!(
+            "订阅周期非法: {}",
+            plan.cycle
+        )));
+    }
+    let currency = plan.currency.trim().to_ascii_uppercase();
+    if currency.is_empty() || currency.chars().count() > 8 {
+        return Err(RepoError::ValidationFailed(format!(
+            "币种非法: {}",
+            plan.currency
+        )));
+    }
+
+    let now_ms = super::helpers::now_millis();
+    let entity_id = super::helpers::new_id("ent")?;
+    let subscription_id = super::helpers::new_id("sub")?;
+    let batch_id = super::helpers::new_id("imp")?;
+
+    let tx = begin(db)?;
+
+    let resolved_profile_id: Option<String> = match plan
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
+        Some(pid) => Some(pid.to_string()),
+        None => tx
+            .query_row(
+                "SELECT p.id FROM profiles p \
+                 JOIN vault_settings s ON s.active_profile_id = p.id \
+                 WHERE s.id = 1 AND p.deleted_at IS NULL LIMIT 1;",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                RepoError::Db(crate::core::storage::sqlcipher::DbError::Query(
+                    err.to_string(),
+                ))
+            })?,
+    };
+
+    let entity = Entity {
+        id: entity_id.clone(),
+        entity_type: crate::core::entities::EntityType::PlatformAccount,
+        display_name: account_name.to_string(),
+        region_code: None,
+        group_ids: Vec::new(),
+        status: crate::core::entities::RiskStatus::Normal,
+        risk_propagation: Vec::new(),
+        tags: Vec::new(),
+        attributes: EntityAttributes::PlatformAccount(
+            crate::core::entities::PlatformAccountAttributes {
+                platform_name: account_name.to_string(),
+                service_type: crate::core::entities::ServiceType::Subscriptions,
+                login_url: None,
+                login_method: None,
+                primary_email_id: None,
+                handle: None,
+                password_ref: None,
+                password_hint: None,
+                totp_secret_ref: None,
+                backup_codes_ref: None,
+                security_questions: Vec::new(),
+                registration_identity_id: None,
+                registration_address_snapshot: None,
+                registration_postal_code: None,
+                registration_ip_snapshot_id: None,
+                registered_at: None,
+                container_id: None,
+                status: None,
+                subscription: None,
+                session_state_ref: None,
+                cookie_ttl_summary: None,
+                notes: None,
+            },
+        ),
+        created_at: now_ms,
+        updated_at: now_ms,
+        archived_at: None,
+    };
+
+    upsert_entity_row(&tx, &entity)?;
+
+    let ext_json = serde_json::json!({
+        "platform_id": plan.platform_id,
+        "domain": plan.domain,
+        "source_mail_id": message_id,
+        "mail_billing_shell": true,
+    })
+    .to_string();
+
+    tx.execute(
+        "UPDATE entities SET needs_credentials = 1, profile_id = ?2, service_domain = ?3, \
+         service_subcategory = ?4, auth_method = 'password', lifecycle_status = 'active', \
+         ext_fields_json = ?5 WHERE id = ?1;",
+        rusqlite::params![
+            entity_id,
+            resolved_profile_id,
+            plan.service_domain,
+            plan.service_subcategory,
+            ext_json,
+        ],
+    )
+    .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+
+    let entity_version: i64 = tx
+        .query_row(
+            "SELECT version FROM entities WHERE id = ?1;",
+            rusqlite::params![entity_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Query(err.to_string()))?;
+
+    let payment_method_id = plan
+        .payment_method_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    tx.execute(
+        "INSERT INTO subscriptions \
+         (id, account_id, payment_method_id, cycle, amount_minor, currency, \
+          next_renewal_at, auto_renew, status, source_mail_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9);",
+        rusqlite::params![
+            subscription_id,
+            entity_id,
+            payment_method_id,
+            plan.cycle,
+            plan.amount_minor,
+            currency,
+            plan.next_renewal_at,
+            i64::from(plan.auto_renew),
+            message_id,
+        ],
+    )
+    .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+
+    #[cfg(test)]
+    if take_test_mail_billing_fail_before_commit() {
+        return Err(RepoError::Storage(
+            "注入：邮件账单入库记账事务提交前失败".to_string(),
+        ));
+    }
+
+    let summary_json = serde_json::json!({
+        "source": "mail_billing_local_shell",
+        "mail_message_id": message_id,
+        "mail_source_connected": false,
+        "detail": "邮件源未接入；单事务完成本地账号壳(needs_credentials=1)、订阅账单与 Undo 批次落盘",
+        "created_count": 1,
+        "updated_count": 0,
+        "skipped_count": 0,
+        "failed_count": 0,
+        "created_entity_ids": [&entity_id],
+        "created_subscription_ids": [&subscription_id],
+        "amount_minor": plan.amount_minor,
+        "currency": currency,
+        "cycle": plan.cycle,
+    })
+    .to_string();
+
+    let pre_images = PreImages {
+        created_entities: vec![PreImageCreatedEntity {
+            entity_id: entity_id.clone(),
+            entity_type: "platform_account".to_string(),
+        }],
+        created_subscriptions: vec![subscription_id.clone()],
+        ..PreImages::default()
+    };
+    let mut post_entities = BTreeMap::new();
+    post_entities.insert(entity_id.clone(), entity_version);
+    let pre_images_json = serde_json::to_string(&pre_images)
+        .map_err(|err| RepoError::Storage(format!("序列化邮件账单快照失败: {err}")))?;
+    let post_versions_json = serde_json::to_string(&PostVersionsPayload::V2(PostVersionsV2 {
+        entities: post_entities,
+        edges: Vec::new(),
+    }))
+    .map_err(|err| RepoError::Storage(format!("序列化邮件账单版本失败: {err}")))?;
+
+    tx.execute(
+        "INSERT INTO import_batches \
+         (id, source_format, created_at, status, summary_json, pre_images_json, post_versions_json) \
+         VALUES (?1, 'mail_billing_shell_offline', ?2, ?3, ?4, ?5, ?6);",
+        rusqlite::params![
+            batch_id,
+            now_ms,
+            BATCH_STATUS_COMMITTED,
+            summary_json,
+            pre_images_json,
+            post_versions_json,
+        ],
+    )
+    .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
+
+    let _revision = next_mutation_revision_in_conn(&tx)?;
+    commit(tx)?;
+
+    Ok(MailBillingShellOutcome {
+        undo_handle: batch_id,
+        entity_id,
     })
 }
 
@@ -560,6 +833,15 @@ pub fn rollback_import_batch(
             )?;
         }
         outcome.reverted_updated += 1;
+    }
+
+    // 2.5) 清除本批次新建订阅行（如邮箱账单原子入库记账）。
+    for sub_id in &pre_images.created_subscriptions {
+        tx.execute(
+            "DELETE FROM subscriptions WHERE id = ?1;",
+            rusqlite::params![sub_id],
+        )
+        .map_err(|err| crate::core::storage::sqlcipher::DbError::Exec(err.to_string()))?;
     }
 
     // 3) 删除本批次新建实体：版本变动或存在批次外依赖时跳过。

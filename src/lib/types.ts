@@ -1145,6 +1145,12 @@ export interface SaveRegistrationDraftRequest {
   risk_tier?: RiskTier;
 }
 
+export interface RegistrationWaiverToken {
+  kind: string;
+  hold_ms: number;
+  confirmed_at?: number;
+}
+
 export interface CommitRegistrationRequest {
   draft_id: string;
   promote_temp_asset_ids?: string[];
@@ -1152,6 +1158,7 @@ export interface CommitRegistrationRequest {
   group_id?: string;
   ip_snapshot?: IpSnapshot;
   note?: string;
+  waiver_tokens?: RegistrationWaiverToken[];
 }
 
 export interface CommitRegistrationResponse {
@@ -1168,7 +1175,8 @@ export type StagingSource =
   "mcp" |
   "ide" |
   "import" |
-  "sync_conflict";
+  "sync_conflict" |
+  "coding_shield";
 
 export type StagingAction =
   "create" |
@@ -2442,7 +2450,11 @@ export interface CommitPasteSlotResponse {
 
 export type EnvelopeFormatVersion = 1 | 2;
 
-export type BiometricStatus = "disabled_no_dpapi";
+export type BiometricStatus =
+  | "available_enrolled"
+  | "available_not_enrolled"
+  | "hardware_unavailable"
+  | "disabled_no_dpapi";
 
 export interface VaultEnvelopeInfo {
   format_version: EnvelopeFormatVersion;
@@ -2959,6 +2971,11 @@ export interface SyncConfigDto {
   exclude_mail_messages: boolean;
   last_export_seq: number;
   last_sync_at_ms?: number;
+  webdav_enabled?: boolean;
+  webdav_endpoint?: string;
+  webdav_username?: string;
+  webdav_has_password?: boolean;
+  webdav_tls_pinned_sha256?: string;
 }
 
 export interface UpdateSyncConfigRequest {
@@ -2967,6 +2984,46 @@ export interface UpdateSyncConfigRequest {
   clear_sync_folder?: boolean;
   device_name?: string;
   exclude_mail_messages?: boolean;
+  webdav_enabled?: boolean;
+  webdav_endpoint?: string;
+  webdav_username?: string;
+  webdav_password?: string;
+  clear_webdav_password?: boolean;
+  webdav_tls_pinned_sha256?: string;
+}
+
+export interface LanPairSessionDto {
+  pair_token: string;
+  device_id: string;
+  device_name: string;
+  public_key_b64: string;
+  public_key_fingerprint: string;
+  pairing_uri: string;
+  created_at_ms: number;
+  expires_at_ms: number;
+  ttl_secs: number;
+}
+
+export interface ConfirmLanPairRequest {
+  pair_token: string;
+  peer_device_id: string;
+  peer_device_name: string;
+  peer_public_key_b64: string;
+  verified_fingerprint: string;
+}
+
+export interface ExportAutofillIndexRequest {
+  output_path?: string;
+}
+
+export interface ExportAutofillIndexResponse {
+  output_path: string;
+  vault_id: string;
+  generation: number;
+  entry_count: number;
+  size_bytes: number;
+  max_bytes: number;
+  exported_at_ms: number;
 }
 
 export interface SyncPeerDto {
@@ -3478,4 +3535,30 @@ export interface QuickSetupPayload {
   primary_contact?: string;
   masking_mode: MaskingMode;
   selected_platform_ids: string[];
+}
+
+export interface SshAgentStatusDto {
+  enabled: boolean;
+  endpoint: string;
+  transport: string;
+  vault_locked: boolean;
+  active_connections: number;
+}
+
+export interface SetSshAgentEnabledRequest {
+  enabled: boolean;
+}
+
+export interface ExportDiagnosticBundleRequest {
+  output_path?: string;
+}
+
+export interface ExportDiagnosticBundleResponse {
+  output_path: string;
+  size_bytes: number;
+  redacted_items_count: number;
+  zero_secret_verified: boolean;
+  exported_at_ms: number;
+  schema_version: number;
+  entity_count: number;
 }

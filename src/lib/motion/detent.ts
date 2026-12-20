@@ -1,5 +1,5 @@
 /**
- * Anchor Vault v0.7 · R5.0 物理咬合微交互原语与定时器托管工具
+ * Anchor Vault v0.8 · R5.0 物理咬合微交互原语与定时器托管工具
  *
  * 与 R4.1 启动器共享同源阻尼曲线（快出缓停、零弹簧过冲），
  * 仅操作 transform 与 opacity 纯合成层，完整响应 prefers-reduced-motion。

@@ -1,5 +1,5 @@
 <!--
-  Anchor Vault v0.7 · R5.2b 第一梯队原语：AnchoredPopover（智能象限翻转锚点浮层）
+  Anchor Vault v0.8 · R5.2b 第一梯队原语：AnchoredPopover（智能象限翻转锚点浮层）
   - 全局单实例互斥：打开新浮层时自动收起已展开的其他浮层，杜绝同屏双浮层并存
   - 智能象限翻转：打开时自动测量视口边距，越界时自动翻转上下/左右象限并动态切换 transform-origin
   - 仅操作 transform (translate3d + scale) 与 opacity，无毛玻璃滤镜，完整支持 prefers-reduced-motion
@@ -12,6 +12,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, type Snippet } from "svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
 
   type Placement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
 
@@ -36,6 +37,21 @@
   }: Props = $props();
 
   const instanceId = Symbol("anchored-popover");
+  const overlayId = `anchored-popover:${Math.random().toString(36).slice(2, 8)}`;
+
+  $effect(() => {
+    if (open) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: overlayId,
+        containerEl: panelEl,
+        triggersStageRetreat: false,
+        onRequestClose: onClose,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay(overlayId, tok);
+      };
+    }
+  });
   let rootEl: HTMLElement | null = null;
   let panelEl = $state<HTMLElement | null>(null);
   let resolvedPlacement = $state<Placement>("bottom-start");
@@ -159,7 +175,6 @@
     color: var(--t-1);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
     animation: ap-detent-in 140ms var(--ease-detent, cubic-bezier(0.22, 1, 0.36, 1)) both;
-    will-change: transform, opacity;
   }
 
   .ap-bottom-start { top: calc(100% + 6px); left: 0; }

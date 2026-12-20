@@ -4,7 +4,7 @@
      - 右栏：物理翻转卡严格守界 + FocusCardDeck/ServicePassCard 多态通行卡 + CompactTagCluster + VaultInlineEditor + 融合订阅账单 + 历史/找回/归档
 -->
 <script lang="ts">
-  import { appState, openQuickAdd } from "../stores/appState.svelte";
+  import { appState, openQuickAdd, openSshWorkshop } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
     vaultStore,
@@ -37,7 +37,9 @@
   import BillingEditorSection from "./vault/BillingEditorSection.svelte";
   import VaultLedgerView from "./vault/VaultLedgerView.svelte";
   import RecoveryKitDrawer from "./vault/RecoveryKitDrawer.svelte";
+  import NhiLedgerWorkspace from "./vault/NhiLedgerWorkspace.svelte";
   import ViewGraph from "./ViewGraph.svelte";
+  import { nhiState, refreshNhiLedger } from "../stores/nhiState.svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
   const zh = $derived(appState.lang === "zh");
@@ -54,6 +56,7 @@
     | { kind: "base"; id: BaseCategory }
     | { kind: "all_services" }
     | { kind: "domain"; id: ServiceDomain }
+    | { kind: "nhi" }
     | { kind: "archive" };
 
   let activeBucket = $state<NavBucket>({ kind: "all_services" });
@@ -95,6 +98,76 @@
     { id: "sim_1", profileId: "prof_main", carrier: "中国移动", number: "+86 138 0013 8000", iccid: "898600D2192340018821", puk: "48291034" },
     { id: "sim_2", profileId: "prof_biz", carrier: "T-Mobile US", number: "+1 (415) 555-0194", iccid: "89012608823100491204", puk: "99104428" },
   ];
+
+  $effect(() => {
+    const targetId = appState.focusVaultId;
+    if (!targetId) return;
+    const matchedAcc = vaultStore.quickAccounts.find((a) => a.id === targetId);
+    if (matchedAcc) {
+      if (appState.activeProfileId !== "all" && matchedAcc.profile_id !== appState.activeProfileId) {
+        appState.activeProfileId = "all";
+      }
+      activeBucket = { kind: "all_services" };
+      activeSubcategory = "all";
+      filterCardId = null;
+      searchQuery = "";
+      selectedAccountId = matchedAcc.id;
+    } else {
+      const matchedCard = CARDS_SEED.find((c) => c.id === targetId);
+      if (matchedCard) {
+        if (appState.activeProfileId !== "all" && matchedCard.profileId !== appState.activeProfileId) {
+          appState.activeProfileId = "all";
+        }
+        activeBucket = { kind: "base", id: "cards" };
+        selectedBaseItemId = matchedCard.id;
+      } else {
+        const matchedContact = CONTACTS_SEED.find((s) => s.id === targetId);
+        if (matchedContact) {
+          if (appState.activeProfileId !== "all" && matchedContact.profileId !== appState.activeProfileId) {
+            appState.activeProfileId = "all";
+          }
+          activeBucket = { kind: "base", id: "contacts" };
+          selectedBaseItemId = matchedContact.id;
+        } else {
+          const matchedEss = vaultStore.essentials.find((e) => e.id === targetId);
+          if (matchedEss) {
+            if (appState.activeProfileId !== "all" && matchedEss.profile_id !== appState.activeProfileId) {
+              appState.activeProfileId = "all";
+            }
+            activeBucket = { kind: "base", id: "essentials" };
+            selectedBaseItemId = matchedEss.id;
+          } else {
+            const matchedProf = vaultStore.profiles.find((p) => p.id === targetId);
+            if (matchedProf) {
+              activeBucket = { kind: "base", id: "profiles" };
+              selectedBaseItemId = matchedProf.id;
+            }
+          }
+        }
+      }
+    }
+    appState.focusVaultId = null;
+  });
+
+  $effect(() => {
+    if (nhiState.focusVaultNhiSeq > 0) {
+      setVaultSubView("directory");
+      activeBucket = { kind: "nhi" };
+      activeSubcategory = "all";
+      filterCardId = null;
+      historyOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (!appState.locked && nhiState.items.length === 0 && !nhiState.loadingLedger) {
+      void refreshNhiLedger();
+    }
+  });
+
+  const nhiRiskCount = $derived(
+    nhiState.items.filter((x) => x.risk_flags.length > 0).length,
+  );
 
   const scopedLedger = $derived(getScopedLedgerReport(appState.activeProfileId, "CNY"));
 
@@ -510,6 +583,25 @@
         {/if}
 
         <div class="vv-nav-group">
+          <div class="vv-nav-title">{zh ? "机器身份" : "MACHINE IDENTITIES"}</div>
+          <button
+            type="button"
+            class="vv-nav-item"
+            class:active={activeBucket.kind === "nhi"}
+            data-nav-nhi="true"
+            onclick={() => selectBucket({ kind: "nhi" })}
+          >
+            <span class="vv-nhi-label">
+              {zh ? "机器凭据 (NHI)" : "Machine Keys (NHI)"}
+              {#if nhiRiskCount > 0}
+                <span class="vv-nhi-dot" aria-hidden="true"></span>
+              {/if}
+            </span>
+            <span class="vv-cnt f-mono">{nhiState.items.length}</span>
+          </button>
+        </div>
+
+        <div class="vv-nav-group">
           <div class="vv-nav-title">{zh ? "服务域" : "SERVICE DOMAINS"}</div>
           <button
             type="button"
@@ -535,8 +627,17 @@
           {/each}
         </div>
 
-        <!-- 底部折叠：已归档 / 回收站 -->
+        <!-- 底部折叠：无盘 SSH 工坊 + 已归档 / 回收站 -->
         <div class="vv-left-foot">
+          <button
+            type="button"
+            class="vv-arch-toggle"
+            data-open-ssh-workshop
+            onclick={openSshWorkshop}
+          >
+            <VaultIcon name="key" size={11} />
+            <span>{zh ? "无盘 SSH 工坊" : "SSH Workshop"}</span>
+          </button>
           <button
             type="button"
             class="vv-arch-toggle"
@@ -553,6 +654,9 @@
         </div>
       </aside>
 
+      {#if activeBucket.kind === "nhi"}
+        <NhiLedgerWorkspace />
+      {:else}
       <!-- 中栏：库内即时检索 + 渐进式二级子类胶囊 + 实体行 -->
       <section class="vv-mid" aria-label={zh ? "资产列表" : "Asset list"}>
         {#if activeBucket.kind !== "base"}
@@ -885,6 +989,7 @@
           </div>
         {/if}
       </main>
+      {/if}
     </div>
   {/if}
 
@@ -924,37 +1029,34 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    background: var(--bg);
-    color: var(--ink);
+    background: var(--bg-0);
+    color: var(--t-1);
   }
 
   .vv-subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 18px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 9px 20px;
+    border-bottom: 1px solid var(--l-1);
     flex-shrink: 0;
-  }
-  :global([data-theme="light"]) .vv-subbar {
-    border-bottom-color: rgba(26, 25, 23, 0.09);
   }
 
   .vv-ledger-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 11px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink-2);
+    padding: 5px 11px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 150ms ease, color 150ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-ledger-pill:hover {
-    border-color: var(--gold);
+    border-color: var(--l-g);
     color: var(--gold);
   }
   .vv-pill-dot { opacity: 0.45; }
@@ -971,13 +1073,13 @@
   .vv-left {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid rgba(255, 255, 255, 0.06);
-    padding: 12px 10px;
-    gap: 14px;
+    border-right: 1px solid var(--l-1);
+    background: var(--bg-1);
+    padding: 14px 10px;
+    gap: 16px;
     overflow-y: auto;
   }
   :global([data-theme="light"]) .vv-left {
-    border-right-color: rgba(26, 25, 23, 0.09);
     background: #EFEBE1;
   }
   .vv-nav-group {
@@ -985,8 +1087,21 @@
     flex-direction: column;
     gap: 2px;
   }
+  .vv-nhi-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .vv-nhi-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
+  }
   .vv-nav-title {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--muted);
     letter-spacing: 0.05em;
     padding: 0 9px 5px;
@@ -999,7 +1114,7 @@
     border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
-    color: var(--ink-2);
+    color: var(--t-2);
     font-size: 12.5px;
     cursor: pointer;
     text-align: left;
@@ -1007,14 +1122,14 @@
   }
   .vv-nav-item:hover {
     background: rgba(255, 255, 255, 0.04);
-    color: var(--ink);
+    color: var(--t-1);
   }
   :global([data-theme="light"]) .vv-nav-item:hover {
     background: rgba(26, 25, 23, 0.05);
   }
   .vv-nav-item.active {
-    background: rgba(201, 162, 75, 0.12);
-    border-color: rgba(201, 162, 75, 0.28);
+    background: var(--act);
+    border-color: transparent;
     color: var(--gold);
     font-weight: 600;
   }
@@ -1034,7 +1149,7 @@
     gap: 6px;
   }
   .vv-drag-hd {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--gold);
     font-weight: 600;
   }
@@ -1050,9 +1165,9 @@
     padding: 5px 6px;
     border-radius: 6px;
     border: 1px solid rgba(201, 162, 75, 0.28);
-    background: var(--surface);
-    color: var(--ink);
-    font-size: 10.5px;
+    background: var(--bg-1);
+    color: var(--t-1);
+    font-size: 11px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1091,34 +1206,31 @@
   .vv-mid {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    border-right: 1px solid var(--l-1);
     padding: 12px;
-    gap: 9px;
+    gap: 10px;
     overflow-y: auto;
-  }
-  :global([data-theme="light"]) .vv-mid {
-    border-right-color: rgba(26, 25, 23, 0.09);
   }
 
   .vv-search-bar {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background: var(--surface);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 7px 10px;
+    border-radius: var(--r-control, 7px);
+    background: var(--bg-in);
+    border: 1px solid var(--l-1);
     color: var(--muted);
   }
   :global([data-theme="light"]) .vv-search-bar {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.12);
+    background: #EFEBE1;
+    border-color: rgba(26, 25, 23, 0.09);
   }
   .vv-search-bar input {
     flex: 1;
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 12px;
     outline: none;
   }
@@ -1144,7 +1256,7 @@
   .vv-filter-banner button {
     border: none;
     background: transparent;
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 11px;
     cursor: pointer;
   }
@@ -1157,23 +1269,29 @@
   }
   .vv-sub-pill {
     padding: 3px 9px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
+    border-radius: var(--r-micro, 5px);
+    border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .vv-sub-pill:hover {
+    background: var(--hov);
+    color: var(--t-1);
   }
   .vv-sub-pill.active {
-    border-color: var(--gold);
+    border-color: transparent;
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.1);
+    background: var(--act);
+    font-weight: 500;
   }
 
   .vv-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
   .vv-empty {
     padding: 24px 12px;
@@ -1186,25 +1304,26 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 9px 10px;
-    border-radius: 9px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    background: var(--surface);
-    color: var(--ink);
+    padding: 9px 11px;
+    border-radius: var(--r-surface, 10px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--t-1);
     cursor: pointer;
     text-align: left;
-    transition: border-color 150ms ease, background-color 150ms ease;
-  }
-  :global([data-theme="light"]) .vv-row {
-    background: #FBF8F1;
-    border-color: rgba(26, 25, 23, 0.09);
+    transition: border-color 140ms ease, background-color 140ms ease;
   }
   .vv-row:hover {
-    border-color: rgba(201, 162, 75, 0.35);
+    background: var(--hov);
   }
   .vv-row.selected {
-    border-color: var(--gold);
-    background: rgba(201, 162, 75, 0.08);
+    border-color: var(--l-g);
+    background: var(--bg-3);
+  }
+  :global([data-theme="light"]) .vv-row.selected {
+    background: #FAF7F0;
+    border-color: rgba(145, 103, 18, 0.28);
+    box-shadow: 0 1px 4px rgba(26, 25, 23, 0.04);
   }
   .vv-row-info {
     flex: 1;
@@ -1216,7 +1335,7 @@
   .vv-row-name {
     font-size: 12.5px;
     font-weight: 600;
-    color: var(--ink);
+    color: var(--t-1);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1236,42 +1355,52 @@
   }
   .vv-row-amt {
     font-size: 11px;
-    color: var(--ink-2);
+    color: var(--t-2);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
   }
   .vv-row-sso {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    color: #60A5FA;
-    background: rgba(96, 165, 250, 0.12);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: var(--r-micro, 5px);
+    color: var(--steel);
+    background: var(--steel-bg);
+    border: none;
   }
   .vv-row-add {
     width: 22px;
     height: 22px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: transparent;
+    border-radius: var(--r-micro, 5px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
     color: var(--muted);
     font-size: 13px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    opacity: 0;
+    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .vv-row:hover .vv-row-add,
+  .vv-row:focus-within .vv-row-add,
+  .vv-row.selected .vv-row-add {
+    opacity: 1;
   }
   .vv-row-add:hover {
-    border-color: var(--gold);
+    border-color: var(--l-g);
     color: var(--gold);
   }
 
   /* Right detail pane */
   .vv-right {
-    padding: 16px 22px;
+    padding: 16px 24px 24px;
     overflow-y: auto;
   }
   .vv-detail {
-    max-width: 720px;
+    max-width: 920px;
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -1294,22 +1423,27 @@
     align-items: center;
     gap: 5px;
     padding: 5px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink-2);
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-act-btn:hover, .vv-act-btn.active {
-    border-color: var(--gold);
+    background: var(--hov);
+    border-color: transparent;
     color: var(--gold);
   }
   .vv-act-btn.gold {
-    border-color: rgba(201, 162, 75, 0.36);
+    border-color: transparent;
+    color: var(--t-2);
+    background: transparent;
+  }
+  .vv-act-btn.gold:hover {
+    background: var(--hov);
     color: var(--gold);
-    background: rgba(201, 162, 75, 0.08);
   }
 
   .vv-card-box {
@@ -1318,8 +1452,8 @@
   .vv-ess-card {
     padding: 16px;
     border-radius: 10px;
-    background: var(--surface);
-    border: 1px solid var(--border);
+    background: var(--bg-1);
+    border: 1px solid var(--l-2);
   }
   .vv-ess-card h3 { margin: 0 0 8px 0; font-size: 14px; }
   .vv-ess-val { font-size: 13px; color: var(--gold); }
@@ -1327,9 +1461,9 @@
   .vv-related-strip {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
+    gap: 7px;
+    padding-top: 10px;
+    border-top: 1px solid var(--l-1);
   }
   .vv-related-lbl {
     font-size: 11px;
@@ -1345,19 +1479,19 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink-2);
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--r-control, 7px);
+    border: 1px solid transparent;
+    background: var(--bg-2);
+    color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .vv-rel-pill:hover {
     border-color: var(--gold);
-    color: var(--ink);
+    color: var(--t-1);
   }
   .vv-rel-name {
     max-width: 160px;
@@ -1366,7 +1500,7 @@
     white-space: nowrap;
   }
   .vv-rel-meta {
-    font-size: 10px;
+    font-size: 11px;
     color: var(--muted);
     flex-shrink: 0;
   }
@@ -1381,16 +1515,16 @@
     gap: 10px;
     padding: 8px 14px;
     border-radius: 9px;
-    background: var(--surface-2);
+    background: var(--bg-2);
     border: 1px solid var(--gold);
-    color: var(--ink);
+    color: var(--t-1);
     font-size: 12px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
   }
   .vv-toast-undo {
     border: none;
     background: var(--gold);
-    color: #161410;
+    color: var(--gold-ink);
     padding: 3px 9px;
     border-radius: 5px;
     font-size: 11px;

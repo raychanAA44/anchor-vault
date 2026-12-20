@@ -1,80 +1,99 @@
 /**
- * Anchor Vault v0.7 · R5.1.1 全局单一剪贴板租约仲裁器
+ * Anchor Vault v0.8 · R7-A 全局单一剪贴板租约仲裁器
  *
- * 操作系统剪贴板全机唯一：全站任意时刻最多允许 1 枚按钮/条目处于 COPIED 倒计时态。
- * 新复制动作立即抢占并复位前序持有者，搭配 1Hz tabular-nums 剩余秒数与 30s 自动到期清零。
+ * 100% 统一至 shared-ux/shared-ui 的 sharedClipboardLease 唯一事实源，
+ * 同时保留桌面端原生剪贴板清空处理器（vault_clear_clipboard_now）同步擦除闭环：
+ * - 全站任意时刻最多允许 1 枚按钮/条目处于 leased 倒计时态
+ * - 新复制动作立即抢占并将前序持有者跳闸至 revoked（1400ms 自动复位回 idle）
+ * - 自然到期 / release / wipeAll 或锁屏 / 防窥 / 关窗调用 clearClipboardLease() 时同步触发原生剪贴板擦除
  */
 
+import {
+  sharedClipboardLease,
+  sharedClipboardLeaseState,
+} from "../shared-ux/shared-ui";
+
 export interface ClipboardLeaseState {
-  /** 当前持有剪贴板租约的唯一键（例如 "ov:acct:1:pwd"、"ov:card:c1:c_num"、"pill:api_key"） */
   activeId: string | null;
-  /** 单调递增序号，供 Svelte {#key} 重置纯 CSS scaleX(1 -> 0) 进度条动画 */
+  lastRevokedId: string | null;
+  lastWipedId: string | null;
   seq: number;
-  /** 剩余秒数（1Hz 递减，用于 tabular-nums 紧凑展示 ✓ 28s） */
   remainingSec: number;
-  /** 本次租约总时长（毫秒） */
   durationMs: number;
+  liveAnnouncement: string;
 }
 
 export const clipboardLease = $state<ClipboardLeaseState>({
-  activeId: null,
-  seq: 0,
-  remainingSec: 0,
-  durationMs: 30_000,
+  activeId: sharedClipboardLeaseState.activeId,
+  lastRevokedId: sharedClipboardLeaseState.lastRevokedId,
+  lastWipedId: sharedClipboardLeaseState.lastWipedId,
+  seq: sharedClipboardLeaseState.seq,
+  remainingSec: sharedClipboardLeaseState.remainingSec,
+  durationMs: sharedClipboardLeaseState.durationMs,
+  liveAnnouncement: sharedClipboardLeaseState.liveAnnouncement,
 });
 
-let expiryTimer: ReturnType<typeof setTimeout> | null = null;
-let tickInterval: ReturnType<typeof setInterval> | null = null;
-let expiresAt = 0;
+let _nativeClipboardClearHandler: (() => Promise<void> | void) | null = null;
+let _prevActiveId: string | null = sharedClipboardLeaseState.activeId;
 
-function stopTimers(): void {
-  if (expiryTimer !== null) {
-    clearTimeout(expiryTimer);
-    expiryTimer = null;
-  }
-  if (tickInterval !== null) {
-    clearInterval(tickInterval);
-    tickInterval = null;
+/** 注册宿主原生剪贴板清空处理器（由 vaultStore 绑定 vault_clear_clipboard_now） */
+export function registerNativeClipboardClearHandler(
+  fn: (() => Promise<void> | void) | null,
+): void {
+  _nativeClipboardClearHandler = fn;
+}
+
+/** 显式等待原生剪贴板立即擦除（关闭/退至托盘前调用） */
+export async function clearNativeClipboardNow(): Promise<void> {
+  if (_nativeClipboardClearHandler) {
+    await _nativeClipboardClearHandler();
   }
 }
 
+sharedClipboardLease.subscribe((snap) => {
+  const transitionedToCleared = _prevActiveId !== null && snap.activeId === null;
+  _prevActiveId = snap.activeId;
+
+  clipboardLease.activeId = snap.activeId;
+  clipboardLease.lastRevokedId = snap.lastRevokedId;
+  clipboardLease.lastWipedId = snap.lastWipedId;
+  clipboardLease.seq = snap.seq;
+  clipboardLease.remainingSec = snap.remainingSec;
+  clipboardLease.durationMs = snap.durationMs;
+  clipboardLease.liveAnnouncement = snap.liveAnnouncement;
+
+  if (transitionedToCleared && _nativeClipboardClearHandler) {
+    void _nativeClipboardClearHandler();
+  }
+});
+
 /**
- * 抢占全局唯一剪贴板租约：
- * - 立即挤掉此前任意页面/组件上的旧倒计时态
- * - 启动 1Hz 剩余秒数递减与到期自动复位
+ * 抢占全局唯一剪贴板租约（透传至 sharedClipboardLease 唯一事实源）。
  */
-export function claimClipboardLease(id: string, durationMs = 30_000): number {
-  stopTimers();
-  const safeMs = Math.max(1000, durationMs);
-  expiresAt = Date.now() + safeMs;
-
-  clipboardLease.activeId = id;
-  clipboardLease.durationMs = safeMs;
-  clipboardLease.remainingSec = Math.ceil(safeMs / 1000);
-  clipboardLease.seq += 1;
-
-  tickInterval = setInterval(() => {
-    const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-    clipboardLease.remainingSec = left;
-    if (left <= 0) {
-      clearClipboardLease(id);
-    }
-  }, 1000);
-
-  expiryTimer = setTimeout(() => {
-    clearClipboardLease(id);
-  }, safeMs);
-
+export function claimClipboardLease(
+  id: string,
+  durationMs = 30_000,
+  label = "",
+): number {
+  sharedClipboardLease.claim(id, durationMs, label);
   return clipboardLease.seq;
 }
 
 /**
- * 释放剪贴板租约。若传入 id，则仅当该 id 为当前持有者时释放；省略则无条件清空（如锁屏）。
+ * 释放或安全清空剪贴板租约：
+ * - 传入 id：仅当该 id 为当前持有者时释放（经 subscribe 过渡触发原生擦除）
+ * - 省略 id（锁屏 / 防窥 / 退场）：立即触发 wipeAll() 并确保调用原生剪贴板擦除
  */
 export function clearClipboardLease(id?: string): void {
-  if (id !== undefined && clipboardLease.activeId !== id) return;
-  stopTimers();
-  expiresAt = 0;
-  clipboardLease.activeId = null;
-  clipboardLease.remainingSec = 0;
+  if (id !== undefined) {
+    sharedClipboardLease.release(id);
+  } else {
+    const hadActive = clipboardLease.activeId !== null;
+    sharedClipboardLease.wipeAll();
+    if (!hadActive && _nativeClipboardClearHandler) {
+      void _nativeClipboardClearHandler();
+    }
+  }
 }
+
+export { sharedClipboardLease, sharedClipboardLeaseState };

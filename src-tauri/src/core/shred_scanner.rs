@@ -19,6 +19,67 @@ use crate::ipc::{IpcError, ScanFindingKind};
 pub const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_SCAN_DEPTH: usize = 10;
 const SCAN_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", ".venv"];
+
+/// Anti-InfoStealer 硬拦截：禁止扫描或加入白名单的浏览器凭据与 Windows DPAPI/系统凭据库路径序列（大小写不敏感）。
+/// 严禁使用裸单词 "vault" 或 "credentials"，避免误杀 ~/.aws/credentials 或用户正常 vault 目录。
+const FORBIDDEN_PATH_SEQUENCES: &[&[&str]] = &[
+    &["chrome", "user data"],
+    &["edge", "user data"],
+    &["bravesoftware"],
+    &["firefox", "profiles"],
+    &["opera software"],
+    &["arc", "user data"],
+    &["microsoft", "protect"],
+    &["microsoft", "credentials"],
+    &["microsoft", "vault"],
+];
+
+/// Anti-InfoStealer 硬拦截：禁止读取或入队的浏览器凭据文件名（大小写不敏感）。
+const FORBIDDEN_CREDENTIAL_FILENAMES: &[&str] = &[
+    "cookies",
+    "login data",
+    "web data",
+    "local state",
+    "key4.db",
+    "logins.json",
+];
+
+/// 判断规范化路径是否命中浏览器凭据或 DPAPI 禁区（大小写不敏感）。
+pub fn is_forbidden_browser_or_dpapi_path(raw_path: &str) -> bool {
+    let normalized = raw_path.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    for seq in FORBIDDEN_PATH_SEQUENCES {
+        if segments.len() >= seq.len()
+            && segments.windows(seq.len()).any(|win| win == *seq)
+        {
+            return true;
+        }
+    }
+    if let Some(last) = segments.last() {
+        if FORBIDDEN_CREDENTIAL_FILENAMES.contains(last) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_browser_or_dpapi_path(path: &str) -> Result<(), IpcError> {
+    if is_forbidden_browser_or_dpapi_path(path) {
+        return Err(IpcError {
+            code: crate::ipc::IpcErrorCode::Forbidden,
+            message: format!("拒绝触碰浏览器凭据或 DPAPI 禁区路径: {path}"),
+            detail: Some("ANTI_INFOSTEALER_BLOCKED".to_string()),
+        });
+    }
+    Ok(())
+}
 const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "secret",
     "api_key",
@@ -210,6 +271,8 @@ pub fn validate_new_whitelist_root(raw: &str) -> Result<String, IpcError> {
             )));
         }
     }
+    reject_browser_or_dpapi_path(&normalized)?;
+    reject_browser_or_dpapi_path(&clean)?;
     reject_reparse_chain(&clean)?;
     Ok(clean)
 }
@@ -507,6 +570,12 @@ fn scan_directory(
             output
                 .skipped_entries
                 .push(format!("越界路径: {}", path.display()));
+            continue;
+        }
+        if is_forbidden_browser_or_dpapi_path(&clean) {
+            output
+                .skipped_entries
+                .push(format!("反窃密禁区已拦截: {}", path.display()));
             continue;
         }
 
@@ -1569,5 +1638,51 @@ mod tests {
             detected.suggested_entity_type,
             EntityType::BrowserContainer
         );
+    }
+}
+
+#[cfg(test)]
+mod anti_infostealer_tests {
+    use super::*;
+
+    #[test]
+    fn blocks_browser_profiles_dpapi_and_credential_files() {
+        let blocked = [
+            r"C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default",
+            r"C:\Users\alice\AppData\Local\Microsoft\Edge\User Data\Default\Cookies",
+            r"C:\Users\alice\AppData\Local\BraveSoftware\Brave-Browser\User Data",
+            r"C:\Users\alice\AppData\Roaming\Mozilla\Firefox\Profiles\abc.default\key4.db",
+            r"C:\Users\alice\AppData\Roaming\Opera Software\Opera Stable\Login Data",
+            r"C:\Users\alice\AppData\Local\Arc\User Data\Local State",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\S-1-5-21",
+            r"C:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"C:\Users\alice\AppData\Local\Microsoft\Vault",
+            r"/home/alice/export/Web Data",
+            r"/home/alice/export/logins.json",
+        ];
+        for path in blocked {
+            assert!(
+                is_forbidden_browser_or_dpapi_path(path),
+                "expected forbidden path to be blocked: {path}"
+            );
+            let err = reject_browser_or_dpapi_path(path).unwrap_err();
+            assert_eq!(err.code, crate::ipc::IpcErrorCode::Forbidden);
+            assert_eq!(err.detail.as_deref(), Some("ANTI_INFOSTEALER_BLOCKED"));
+        }
+
+        let allowed = [
+            r"C:\Users\alice\Desktop\anchor-vault\keys",
+            r"/home/alice/projects/anchor-vault/.env",
+            r"~/.aws/credentials",
+            r"/home/alice/.aws/credentials",
+            r"/tmp/my-vault/id_ed25519",
+            r"/home/alice/vault/keys",
+        ];
+        for path in allowed {
+            assert!(
+                !is_forbidden_browser_or_dpapi_path(path),
+                "expected benign path to be allowed: {path}"
+            );
+        }
     }
 }

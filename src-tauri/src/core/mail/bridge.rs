@@ -66,6 +66,8 @@ impl Drop for ProxyEndpointFrame {
     }
 }
 
+impl ZeroizeOnDrop for ProxyEndpointFrame {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailAuthMode {
@@ -165,6 +167,8 @@ impl Drop for SyncChannelFrame {
     }
 }
 
+impl ZeroizeOnDrop for SyncChannelFrame {}
+
 /// Framed NDJSON envelope shared with the sidecar.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeFrame {
@@ -220,7 +224,7 @@ impl BridgeFrame {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct BridgeFetchedMessage {
     pub uid: u32,
     pub raw_eml: Vec<u8>,
@@ -234,7 +238,7 @@ pub struct BridgeSyncOutcome {
     pub skipped_count: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct OAuthTokenOutcome {
     pub access_token: zeroize::Zeroizing<String>,
     pub refresh_token: Option<zeroize::Zeroizing<String>>,
@@ -364,7 +368,7 @@ fn mask_grants_write(mask: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
+pub(crate) fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -372,9 +376,13 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
-    const WIN_WORLD_SID: u32 = 1;
-    const WIN_BUILTIN_USERS_SID: u32 = 27;
+    const WIN_CREATOR_OWNER_SID: u32 = 3;
+    const WIN_AUTHENTICATED_USER_SID: u32 = 17;
+    const WIN_LOCAL_SYSTEM_SID: u32 = 22;
+    const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
 
     #[repr(C)]
     struct AclSizeInformation {
@@ -397,6 +405,17 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
         sid_start: u32,
     }
 
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
     #[link(name = "advapi32")]
     extern "system" {
         fn GetNamedSecurityInfoW(
@@ -415,6 +434,19 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
             sid: *mut c_void,
             cb_sid: *mut u32,
         ) -> i32;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
         fn GetAclInformation(
             acl: *const c_void,
             acl_information: *mut c_void,
@@ -428,7 +460,15 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
     }
+
+    let dacl_blocked_err = |msg: String| IpcError {
+        code: crate::ipc::IpcErrorCode::Storage,
+        message: msg,
+        detail: Some("sidecar_dacl_blocked".to_string()),
+    };
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -453,48 +493,121 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
         if !sd.is_null() {
             unsafe { LocalFree(sd) };
         }
-        return Err(IpcError::storage(format!(
-            "读取 mail-bridge 路径 DACL 失败 (Win32 错误码 {status}): {}",
+        return Err(dacl_blocked_err(format!(
+            "安装目录或侧车组件权限读取受限，请将程序安装至 Program Files 或当前用户专属目录（{}）",
             path.display()
         )));
     }
-    struct SdGuard(*mut c_void);
-    impl Drop for SdGuard {
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { LocalFree(self.0) };
             }
         }
     }
-    let _guard = SdGuard(sd);
+    let _sd_guard = LocalGuard(sd);
 
     if dacl.is_null() {
-        return Err(IpcError::storage(format!(
-            "拒绝在无 DACL（默认全局完全控制）路径启动 mail-bridge: {}",
+        return Err(dacl_blocked_err(format!(
+            "安装目录缺少访问控制列表（默认全局可写），出于安全原因已阻止启动侧车: {}",
             path.display()
         )));
     }
 
-    let mut world_sid = [0u8; 68];
-    let mut world_len = world_sid.len() as u32;
-    let mut users_sid = [0u8; 68];
-    let mut users_len = users_sid.len() as u32;
-    let world_ok = unsafe {
+    // 收集受信任写权限主体白名单：{当前用户 SID, BUILTIN\Administrators, SYSTEM, TrustedInstaller, CREATOR OWNER}
+    let mut current_user_buf: Vec<u8> = Vec::new();
+    let mut current_user_sid: *const c_void = ptr::null();
+    {
+        let mut token: *mut c_void = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0
+            && !token.is_null()
+        {
+            let mut needed: u32 = 0;
+            unsafe {
+                GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+            }
+            if needed > 0 {
+                current_user_buf.resize(needed as usize, 0);
+                if unsafe {
+                    GetTokenInformation(
+                        token,
+                        TOKEN_USER_CLASS,
+                        current_user_buf.as_mut_ptr() as *mut c_void,
+                        needed,
+                        &mut needed,
+                    )
+                } != 0
+                {
+                    let tu = unsafe { &*(current_user_buf.as_ptr() as *const TokenUser) };
+                    current_user_sid = tu.user.sid as *const c_void;
+                }
+            }
+            unsafe { CloseHandle(token) };
+        }
+    }
+
+    let mut admin_sid = [0u8; 68];
+    let mut admin_len = admin_sid.len() as u32;
+    let admin_ok = unsafe {
         CreateWellKnownSid(
-            WIN_WORLD_SID,
+            WIN_BUILTIN_ADMINISTRATORS_SID,
             ptr::null(),
-            world_sid.as_mut_ptr() as *mut c_void,
-            &mut world_len,
+            admin_sid.as_mut_ptr() as *mut c_void,
+            &mut admin_len,
         ) != 0
     };
-    let users_ok = unsafe {
+
+    let mut system_sid = [0u8; 68];
+    let mut system_len = system_sid.len() as u32;
+    let system_ok = unsafe {
         CreateWellKnownSid(
-            WIN_BUILTIN_USERS_SID,
+            WIN_LOCAL_SYSTEM_SID,
             ptr::null(),
-            users_sid.as_mut_ptr() as *mut c_void,
-            &mut users_len,
+            system_sid.as_mut_ptr() as *mut c_void,
+            &mut system_len,
         ) != 0
     };
+
+    let mut creator_sid = [0u8; 68];
+    let mut creator_len = creator_sid.len() as u32;
+    let creator_ok = unsafe {
+        CreateWellKnownSid(
+            WIN_CREATOR_OWNER_SID,
+            ptr::null(),
+            creator_sid.as_mut_ptr() as *mut c_void,
+            &mut creator_len,
+        ) != 0
+    };
+
+    let mut auth_users_sid = [0u8; 68];
+    let mut auth_users_len = auth_users_sid.len() as u32;
+    let auth_users_ok = unsafe {
+        CreateWellKnownSid(
+            WIN_AUTHENTICATED_USER_SID,
+            ptr::null(),
+            auth_users_sid.as_mut_ptr() as *mut c_void,
+            &mut auth_users_len,
+        ) != 0
+    };
+    // Windows 次级数据盘（如 D:\）的 NTFS 根目录默认继承 `Authenticated Users: Modify`；
+    // 系统盘（%SystemDrive%，通常为 C:\）上严格拒绝 `Authenticated Users` 写权限，非系统盘仅放行该继承项并仍拒绝 Everyone / BUILTIN\Users / 其它用户 SID。
+    let on_system_drive = {
+        let sys_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".to_string())
+            .to_ascii_lowercase();
+        let norm = strip_windows_verbatim_prefix(&path.to_string_lossy()).to_ascii_lowercase();
+        norm.starts_with(&sys_drive)
+    };
+
+    // NT SERVICE\TrustedInstaller (Program Files / Windows 安装包标准所有者)
+    let ti_str: Vec<u16> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ti_sid: *mut c_void = ptr::null_mut();
+    let ti_ok = unsafe { ConvertStringSidToSidW(ti_str.as_ptr(), &mut ti_sid) != 0 && !ti_sid.is_null() };
+    let _ti_guard = LocalGuard(ti_sid);
 
     let mut info = AclSizeInformation {
         ace_count: 0,
@@ -510,7 +623,7 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
         )
     } == 0
     {
-        return Err(IpcError::storage("读取 DACL ACE 数量失败"));
+        return Err(dacl_blocked_err("读取安装目录 DACL 访问项数量失败".to_string()));
     }
 
     for idx in 0..info.ace_count {
@@ -527,11 +640,28 @@ fn validate_windows_dacl(path: &std::path::Path) -> Result<(), IpcError> {
             continue;
         }
         let sid_ptr = &ace.sid_start as *const u32 as *const c_void;
-        let is_world = world_ok && unsafe { EqualSid(sid_ptr, world_sid.as_ptr() as *const _) != 0 };
-        let is_users = users_ok && unsafe { EqualSid(sid_ptr, users_sid.as_ptr() as *const _) != 0 };
-        if is_world || is_users {
-            return Err(IpcError::storage(format!(
-                "拒绝启动全局可写/普通用户可写 DACL 路径下的 mail-bridge: {}",
+        let is_current_user =
+            !current_user_sid.is_null() && unsafe { EqualSid(sid_ptr, current_user_sid) != 0 };
+        let is_admin =
+            admin_ok && unsafe { EqualSid(sid_ptr, admin_sid.as_ptr() as *const _) != 0 };
+        let is_system =
+            system_ok && unsafe { EqualSid(sid_ptr, system_sid.as_ptr() as *const _) != 0 };
+        let is_creator =
+            creator_ok && unsafe { EqualSid(sid_ptr, creator_sid.as_ptr() as *const _) != 0 };
+        let is_ti = ti_ok && unsafe { EqualSid(sid_ptr, ti_sid as *const _) != 0 };
+        let is_auth_users_on_data_drive = !on_system_drive
+            && auth_users_ok
+            && unsafe { EqualSid(sid_ptr, auth_users_sid.as_ptr() as *const _) != 0 };
+
+        if !(is_current_user
+            || is_admin
+            || is_system
+            || is_creator
+            || is_ti
+            || is_auth_users_on_data_drive)
+        {
+            return Err(dacl_blocked_err(format!(
+                "安装目录权限受限：检测到非受信任用户/用户组写权限（拒绝在共享或全局可写目录启动侧车: {}）",
                 path.display()
             )));
         }
@@ -666,10 +796,167 @@ pub fn resolve_bridge_executable() -> Result<PathBuf, IpcError> {
             )));
         }
     }
-    Err(IpcError::not_found(format!(
-        "未在 {} 同目录找到 mail-bridge 侧车（拒绝 PATH 搜索）",
-        parent.display()
-    )))
+    Err(IpcError {
+        code: crate::ipc::IpcErrorCode::NotFound,
+        message: format!(
+            "未在 {} 同目录找到 mail-bridge 侧车组件（可能被安全软件误删或安装不完整，已拒绝 PATH 搜索）",
+            strip_windows_verbatim_prefix(&parent.to_string_lossy())
+        ),
+        detail: Some("sidecar_missing".to_string()),
+    })
+}
+
+/// 去除 Windows `canonicalize()` 附带的 `\\?\` 扩展路径前缀，避免外部 MCP 客户端解析失败。
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// 在给定目录内校验指定侧车二进制（同目录、非重解析点、Windows DACL 受信任白名单）。
+pub fn resolve_named_sidecar_in_dir(
+    dir: &std::path::Path,
+    base_name: &str,
+) -> Result<PathBuf, IpcError> {
+    validate_install_dir(dir)?;
+    let parent = dir
+        .canonicalize()
+        .map_err(|err| IpcError::storage(format!("规范化可执行文件目录失败: {err}")))?;
+    validate_install_dir(&parent)?;
+
+    let mut names = Vec::new();
+    let plain = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+    names.push(plain);
+    let triple = option_env!("TAURI_ENV_TARGET_TRIPLE")
+        .map(str::to_string)
+        .or_else(|| std::env::var("TAURI_ENV_TARGET_TRIPLE").ok());
+    if let Some(triple) = triple {
+        let trimmed = triple.trim();
+        if !trimmed.is_empty() {
+            let suffixed = if cfg!(windows) {
+                format!("{base_name}-{trimmed}.exe")
+            } else {
+                format!("{base_name}-{trimmed}")
+            };
+            if !names.contains(&suffixed) {
+                names.push(suffixed);
+            }
+        }
+    }
+
+    for name in names {
+        let candidate = parent.join(&name);
+        if is_reparse_or_symlink(&candidate) {
+            return Err(IpcError {
+                code: crate::ipc::IpcErrorCode::Storage,
+                message: format!("拒绝启动符号链接/重解析点侧车: {}", candidate.display()),
+                detail: Some("sidecar_dacl_blocked".to_string()),
+            });
+        }
+        if candidate.is_file() {
+            let canonical = candidate
+                .canonicalize()
+                .map_err(|err| IpcError::storage(format!("规范化 sidecar 路径失败: {err}")))?;
+            if canonical.parent() == Some(parent.as_path()) {
+                #[cfg(windows)]
+                validate_windows_dacl(&canonical)?;
+                return Ok(canonical);
+            }
+            return Err(IpcError {
+                code: crate::ipc::IpcErrorCode::Storage,
+                message: format!("侧车真实路径逃逸安装目录: {}", canonical.display()),
+                detail: Some("sidecar_dacl_blocked".to_string()),
+            });
+        }
+    }
+    Err(IpcError {
+        code: crate::ipc::IpcErrorCode::NotFound,
+        message: format!(
+            "未在 {} 同目录找到 {base_name} 侧车组件（可能被安全软件误删或安装不完整）",
+            strip_windows_verbatim_prefix(&parent.to_string_lossy())
+        ),
+        detail: Some("sidecar_missing".to_string()),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidecarHealthEntryDto {
+    pub name: String,
+    /// `sidecar_ready` | `sidecar_missing` | `sidecar_dacl_blocked`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidecarIntegrityDto {
+    pub all_ready: bool,
+    pub install_dir: String,
+    pub mail_bridge: SidecarHealthEntryDto,
+    pub mcp_bridge: SidecarHealthEntryDto,
+}
+
+fn classify_sidecar_result(name: &str, res: Result<PathBuf, IpcError>) -> SidecarHealthEntryDto {
+    match res {
+        Ok(p) => SidecarHealthEntryDto {
+            name: name.to_string(),
+            status: "sidecar_ready".to_string(),
+            path: Some(strip_windows_verbatim_prefix(&p.to_string_lossy())),
+            message: None,
+        },
+        Err(err) => {
+            let status = match err.detail.as_deref() {
+                Some("sidecar_missing") => "sidecar_missing",
+                Some("sidecar_dacl_blocked") => "sidecar_dacl_blocked",
+                _ if err.code == crate::ipc::IpcErrorCode::NotFound => "sidecar_missing",
+                _ => "sidecar_dacl_blocked",
+            };
+            SidecarHealthEntryDto {
+                name: name.to_string(),
+                status: status.to_string(),
+                path: None,
+                message: Some(err.message),
+            }
+        }
+    }
+}
+
+/// PRD-V1-DAY1-BE 支撑 1：在指定安装目录探测 `mail-bridge` 与 `anchor-mcp-bridge` 完整性与权限。
+pub fn probe_sidecar_integrity_in_dir(dir: &std::path::Path) -> SidecarIntegrityDto {
+    let mail = classify_sidecar_result("mail-bridge", resolve_named_sidecar_in_dir(dir, "mail-bridge"));
+    let mcp = classify_sidecar_result(
+        "anchor-mcp-bridge",
+        resolve_named_sidecar_in_dir(dir, "anchor-mcp-bridge"),
+    );
+    let all_ready = mail.status == "sidecar_ready" && mcp.status == "sidecar_ready";
+    SidecarIntegrityDto {
+        all_ready,
+        install_dir: strip_windows_verbatim_prefix(&dir.to_string_lossy()),
+        mail_bridge: mail,
+        mcp_bridge: mcp,
+    }
+}
+
+/// 探测当前进程安装目录的随包侧车完整性（锁定态亦可直接调用）。
+pub fn probe_sidecar_integrity() -> SidecarIntegrityDto {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    probe_sidecar_integrity_in_dir(&dir)
 }
 
 static NEXT_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -834,7 +1121,7 @@ impl Drop for ActiveBridge {
         self.terminate_and_wait();
     }
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct OAuthTokenFrame {
     pub provider: String,
     pub token_endpoint: String,
@@ -903,7 +1190,7 @@ impl std::fmt::Debug for OAuthTokenFrame {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct WorkerSyncFrame {
     pub channel_id: String,
     pub endpoint_url: String,

@@ -635,12 +635,103 @@ pub(super) fn insert_ip_snapshot_row(conn: &Connection, snapshot: &IpSnapshot) -
     Ok(())
 }
 
+pub(crate) const REGISTRATION_WAIVER_HOLD_MS: u64 = 650;
+
+pub(crate) fn validate_waiver_tokens(
+    tokens: &[crate::ipc::RegistrationWaiverToken],
+) -> RepoResult<()> {
+    for token in tokens {
+        let kind = token.kind.trim();
+        if kind.is_empty() {
+            return Err(RepoError::Forbidden(
+                "高危豁免凭证 kind 不能为空".to_string(),
+            ));
+        }
+        if token.hold_ms < REGISTRATION_WAIVER_HOLD_MS {
+            return Err(RepoError::Forbidden(format!(
+                "高危豁免长按时长不足：{}ms < {}ms（kind={kind}）",
+                token.hold_ms, REGISTRATION_WAIVER_HOLD_MS
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn has_valid_waiver(
+    tokens: &[crate::ipc::RegistrationWaiverToken],
+    accepted_kinds: &[&str],
+) -> bool {
+    tokens.iter().any(|token| {
+        token.hold_ms >= REGISTRATION_WAIVER_HOLD_MS
+            && accepted_kinds
+                .iter()
+                .any(|expected| token.kind.trim().eq_ignore_ascii_case(expected))
+    })
+}
+
+fn civil_year_month_from_unix_ms(unix_ms: i64) -> (u16, u8) {
+    let days = unix_ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }).clamp(1970, u16::MAX as i64) as u16;
+    (year, m as u8)
+}
+
+fn is_card_expired(card: &crate::core::entities::CardAttributes, now_ms: i64) -> bool {
+    if matches!(
+        card.status,
+        Some(crate::core::entities::CardStatus::Cancelled)
+    ) {
+        return true;
+    }
+    let (cur_year, cur_month) = civil_year_month_from_unix_ms(now_ms);
+    match (card.expiry_year, card.expiry_month) {
+        (Some(year), Some(month)) => (year, month) < (cur_year, cur_month),
+        (Some(year), None) => year < cur_year,
+        _ => false,
+    }
+}
+
+fn registration_block_error(ipc_forbidden_on_block: bool, message: String) -> RepoError {
+    if ipc_forbidden_on_block {
+        RepoError::Forbidden(message)
+    } else {
+        RepoError::Conflict(message)
+    }
+}
+
 pub(super) fn enforce_registration_risk(
     conn: &Connection,
     draft: &RegistrationDraft,
     request: &CommitRegistrationRequest,
     now: i64,
+    ipc_forbidden_on_block: bool,
 ) -> RepoResult<()> {
+    validate_waiver_tokens(&request.waiver_tokens)?;
+
+    let duplicate_waived = has_valid_waiver(
+        &request.waiver_tokens,
+        &["same_platform_duplicate", "duplicate_platform", "same_platform"],
+    );
+    let expired_card_waived = has_valid_waiver(
+        &request.waiver_tokens,
+        &["expired_card", "card_expired"],
+    );
+    let cross_group_waived = has_valid_waiver(
+        &request.waiver_tokens,
+        &["cross_group", "cross_profile", "cross_group_conflict"],
+    );
+    let voip_waived = has_valid_waiver(
+        &request.waiver_tokens,
+        &["voip_phone_blocked", "voip_hard_block", "voip_phone", "voip"],
+    );
+
     if draft.platform_entity_id.is_none() {
         let duplicate: Option<String> = conn
             .query_row(
@@ -654,10 +745,15 @@ pub(super) fn enforce_registration_risk(
             .optional()
             .map_err(|err| DbError::Query(err.to_string()))?;
         if let Some(existing_id) = duplicate {
-            return Err(RepoError::Conflict(format!(
-                "同平台重复：已存在平台账号 {existing_id}（{}）",
-                draft.target_platform_name
-            )));
+            if !duplicate_waived {
+                return Err(registration_block_error(
+                    ipc_forbidden_on_block,
+                    format!(
+                        "同平台重复：已存在平台账号 {existing_id}（{}），需 hold_ms >= {}ms 豁免",
+                        draft.target_platform_name, REGISTRATION_WAIVER_HOLD_MS
+                    ),
+                ));
+            }
         }
     }
 
@@ -678,6 +774,28 @@ pub(super) fn enforce_registration_risk(
         };
         let entity = load_entity_by_id(conn, asset_id)?
             .ok_or_else(|| RepoError::NotFound(format!("清单资产不存在: {asset_id}")))?;
+        if let EntityAttributes::Card(card) = &entity.attributes {
+            if is_card_expired(card, now) && !expired_card_waived {
+                return Err(registration_block_error(
+                    ipc_forbidden_on_block,
+                    format!(
+                        "过期卡阻断：支付卡 {asset_id} 已过期或已作废，需 hold_ms >= {}ms 豁免",
+                        REGISTRATION_WAIVER_HOLD_MS
+                    ),
+                ));
+            }
+        }
+        if let EntityAttributes::Phone(phone) = &entity.attributes {
+            if phone.line_type == Some(crate::core::entities::LineType::Voip) && !voip_waived {
+                return Err(registration_block_error(
+                    ipc_forbidden_on_block,
+                    format!(
+                        "VoIP 号码硬阻断：手机号 {asset_id} 为 VoIP 线路，需 hold_ms >= {}ms 豁免",
+                        REGISTRATION_WAIVER_HOLD_MS
+                    ),
+                ));
+            }
+        }
         if entity.status != RiskStatus::Archived {
             candidate_ids.push(asset_id.clone());
         }
@@ -715,20 +833,74 @@ pub(super) fn enforce_registration_risk(
     .map_err(|err| RepoError::Storage(err.message))?;
 
     if preflight.overall_tier == crate::ipc::RiskSeverityTier::Err {
-        let mut reasons = preflight.blocked_reasons;
-        for candidate in preflight.candidates {
-            if candidate.tier == crate::ipc::RiskSeverityTier::Err {
-                reasons.extend(candidate.reasons);
+        let mut hard_reasons = Vec::new();
+        let mut waivable_block_reasons = Vec::new();
+
+        for candidate in &preflight.candidates {
+            if candidate.tier != crate::ipc::RiskSeverityTier::Err {
+                continue;
+            }
+            let is_tainted = candidate
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("自身封禁") || reason.contains("传导污染"));
+            let has_duplicate = candidate
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("已注册/绑定目标平台 "));
+            let has_cross = candidate.cross_group_conflict;
+
+            if is_tainted {
+                hard_reasons.extend(candidate.reasons.clone());
+                continue;
+            }
+            let mut unresolved = false;
+            if has_cross && !cross_group_waived {
+                waivable_block_reasons.push(format!(
+                    "跨组冲突：候选实体 {} 与目标分组存在隔离分组冲突，需 hold_ms >= {}ms 豁免",
+                    candidate.entity_id, REGISTRATION_WAIVER_HOLD_MS
+                ));
+                unresolved = true;
+            }
+            if has_duplicate && !duplicate_waived {
+                waivable_block_reasons.push(format!(
+                    "同平台撞车：候选实体 {} 已绑定目标平台 {}，需 hold_ms >= {}ms 豁免",
+                    candidate.entity_id, draft.target_platform_name, REGISTRATION_WAIVER_HOLD_MS
+                ));
+                unresolved = true;
+            }
+            if !unresolved && !has_cross && !has_duplicate {
+                hard_reasons.extend(candidate.reasons.clone());
             }
         }
-        reasons.sort();
-        reasons.dedup();
-        let detail = if reasons.is_empty() {
-            "注册预检判定为硬阻断".to_string()
-        } else {
-            reasons.join("；")
-        };
-        return Err(RepoError::Conflict(format!("注册预检硬阻断: {detail}")));
+
+        for reason in &preflight.blocked_reasons {
+            if reason.ends_with("存在跨隔离组硬冲突") {
+                if !cross_group_waived {
+                    waivable_block_reasons.push(reason.clone());
+                }
+            } else {
+                hard_reasons.push(reason.clone());
+            }
+        }
+
+        hard_reasons.sort();
+        hard_reasons.dedup();
+        if !hard_reasons.is_empty() {
+            return Err(RepoError::Conflict(format!(
+                "注册预检硬阻断: {}",
+                hard_reasons.join("；")
+            )));
+        }
+
+        waivable_block_reasons.sort();
+        waivable_block_reasons.dedup();
+        if !waivable_block_reasons.is_empty() {
+            return Err(registration_block_error(
+                ipc_forbidden_on_block,
+                format!("注册预检硬阻断: {}", waivable_block_reasons.join("；")),
+            ));
+        }
     }
     Ok(())
 }
@@ -753,23 +925,34 @@ pub(super) fn draft_secret_ref(
         .and_then(|field| field.value_ref.clone())
 }
 
-#[allow(dead_code)] // 保留既有测试与兼容调用签名；命令层统一走 `_with_pwd_hmac`。
+#[allow(dead_code)] // 保留既有测试与兼容调用签名；命令层统一走 `commit_registration_for_ipc`。
 pub fn commit_registration(
     db: &SqlCipherDb,
     cold: &ColdStore,
     request: &CommitRegistrationRequest,
 ) -> RepoResult<CommitRegistrationResponse> {
-    commit_registration_inner(db, cold, request, None)
+    commit_registration_inner(db, cold, request, None, false)
 }
 
-/// 带 `password-hmac/v1` 事务内防撞库复核的注册提交入口。
+/// 带 `password-hmac/v1` 事务内防撞库复核的注册提交入口（内部调用与兼容测试保持 `Conflict` 语义）。
+#[allow(dead_code)]
 pub fn commit_registration_with_pwd_hmac(
     db: &SqlCipherDb,
     cold: &ColdStore,
     request: &CommitRegistrationRequest,
     pwd_key: &PwdHmacKey,
 ) -> RepoResult<CommitRegistrationResponse> {
-    commit_registration_inner(db, cold, request, Some(pwd_key))
+    commit_registration_inner(db, cold, request, Some(pwd_key), false)
+}
+
+/// `vault_commit_registration` IPC 入口：阻断级冲突缺少有效豁免或 `hold_ms < 650` 一律返回 `Forbidden`。
+pub fn commit_registration_for_ipc(
+    db: &SqlCipherDb,
+    cold: &ColdStore,
+    request: &CommitRegistrationRequest,
+    pwd_key: &PwdHmacKey,
+) -> RepoResult<CommitRegistrationResponse> {
+    commit_registration_inner(db, cold, request, Some(pwd_key), true)
 }
 
 pub(super) fn commit_registration_inner(
@@ -777,8 +960,10 @@ pub(super) fn commit_registration_inner(
     cold: &ColdStore,
     request: &CommitRegistrationRequest,
     pwd_key: Option<&PwdHmacKey>,
+    ipc_forbidden_on_block: bool,
 ) -> RepoResult<CommitRegistrationResponse> {
     validate_entity_id(&request.draft_id)?;
+    validate_waiver_tokens(&request.waiver_tokens)?;
     let now = now_millis();
     let tx = begin(db)?;
     if let Some(group_id) = &request.group_id {
@@ -791,7 +976,7 @@ pub(super) fn commit_registration_inner(
         ));
     }
     validate_registration_draft_fields(cold, &draft)?;
-    enforce_registration_risk(&tx, &draft, request, now)?;
+    enforce_registration_risk(&tx, &draft, request, now, ipc_forbidden_on_block)?;
 
     let promoted_ids: BTreeSet<String> = request.promote_temp_asset_ids.iter().cloned().collect();
     for temp_id in &promoted_ids {

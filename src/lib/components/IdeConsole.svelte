@@ -28,6 +28,7 @@
     runConsoleCommand,
     applyConsoleInjection,
     undoConsoleInjection,
+    parseAirlockPreviewMeta,
     refreshSyncConflictEntityIds,
   } from "../stores/vaultStore.svelte";
   import {
@@ -57,6 +58,15 @@
   } from "../types";
   import { entityStatusLabel, entityTypeLabel, t } from "../i18n";
   import VernierTabs from "./shared/VernierTabs.svelte";
+  import McpLeftHub from "./mcp/McpLeftHub.svelte";
+  import {
+    clearCodingShieldTransientState,
+    getCodingTakeoverHandoffInfo,
+    isCodingShieldProposal,
+    recordApprovedCodingTakeover,
+    requestCodingShieldSection,
+  } from "../stores/codingShieldState.svelte";
+  import { isLoopbackAiProvider, listAiProviders, type AiProviderDto } from "../ipc/aiProviderBridge";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
 
   type Tab = "cmd" | "tools" | "mcp";
@@ -101,6 +111,9 @@
     { key: "mcp", label: () => t("tab_mcp"), shortcut: "3" },
   ];
 
+  const zh = $derived(appState.lang === "zh");
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
   // ---- 数字助手状态 ----
   let cmdInput = $state("");
   let smState = $state<Fsm>("IDLE");
@@ -126,6 +139,8 @@
   let payloadOpen = $state(false);
   let airgapPreview = $state("");
   let redactedCount = $state(0);
+  let redactedCategories = $state<string[]>([]);
+  let blockedOtp = $state(false);
   let degradeTier = $state<ConsoleDegradeTier>("local_rules");
   let cmdOtp = $state<MailOtpBannerDto | null>(null);
   let probeInFlight = false;
@@ -274,6 +289,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
     trace = [];
@@ -332,6 +349,9 @@
     degradeTier = res.degrade_tier;
     airgapPreview = res.airgap_payload_preview;
     redactedCount = res.redacted_count;
+    const airMeta = parseAirlockPreviewMeta(res.airgap_payload_preview);
+    redactedCategories = airMeta.categories;
+    blockedOtp = airMeta.blockedOtp;
     // OTP 指令：只拉取服务端掩码横幅（masked_code / sender / TTL），绝不触达明文。
     if (/otp|验证码/i.test(q)) {
       try {
@@ -455,6 +475,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
     payloadOpen = false;
@@ -491,6 +513,8 @@
     lastToolCalls = 0;
     airgapPreview = "";
     redactedCount = 0;
+    redactedCategories = [];
+    blockedOtp = false;
     degradeTier = "local_rules";
     cmdOtp = null;
   }
@@ -652,8 +676,6 @@
   }
 
   // ---- MCP ----
-  const bridgeLabel = $derived(appState.lang === "zh" ? "本地安全桥接通道（默认隔离）" : "Local isolated bridge channel");
-
   const proposals = $derived(vaultStore.stagingProposals);
   let selectedEntityItems = $state<Record<string, string[]>>({});
   let selectedEdgeItems = $state<Record<string, string[]>>({});
@@ -707,6 +729,7 @@
   function proposalSourceLabel(src: string): string {
     const zh = appState.lang === "zh";
     if (src === "sync_conflict") return zh ? "多端同步冲突" : "Sync conflict";
+    if (src === "coding_shield") return zh ? "编码护盾托管" : "Coding shield takeover";
     if (src === "mcp") return zh ? "外部助手提案" : "Assistant proposal";
     if (src === "import") return zh ? "批量导入提案" : "Import proposal";
     if (src === "mail_discovery") return zh ? "邮件漏录发现" : "Mail discovery";
@@ -923,10 +946,15 @@
       });
       await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
       if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      recordApprovedCodingTakeover(p ?? res.proposal, res.applied_entity_ids);
       appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
       finishConsoleRun(streamRunId, "completed", `approved ${id}`);
       clearSelection(id);
-      showToast(t("mcp_approved"));
+      showToast(
+        isCodingShieldProposal(p ?? res.proposal)
+          ? (zh ? "已批准入库 · 可在上方前往应用无明文改写或回滚" : "Approved in vault · click above to apply rewrite or rollback")
+          : t("mcp_approved"),
+      );
       await Promise.allSettled([listEntities({}), refreshOverview(), refreshGraphProjection()]);
     } catch (raw) {
       const msg = errText(raw);
@@ -966,6 +994,7 @@
       });
       await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
       if (isScannerApprovedTarget(p?.source ?? res.proposal.source, res.receipt)) markScannerApproved(id);
+      recordApprovedCodingTakeover(p ?? res.proposal, res.applied_entity_ids, entitySel);
       appendConsoleChunk(streamRunId, { kind: "stdout", text: `partial ok remaining=${res.remaining_items}` });
       finishConsoleRun(streamRunId, "completed", `partial ${id}`);
       // 依据后端残余 payload 重置勾选：已应用条目绝不保留。
@@ -1035,6 +1064,7 @@
         });
         await applyMutationReceipt(extractMutationReceipt(res), ["staging", "entities", "overview", "graph"]).catch(() => undefined);
         if (isScannerApprovedTarget(p.source, res.receipt)) markScannerApproved(p.id);
+        recordApprovedCodingTakeover(p, res.applied_entity_ids);
         appendConsoleChunk(streamRunId, { kind: "stdout", text: `approved remaining=${res.remaining_items}` });
         finishConsoleRun(streamRunId, "completed", `approved ${p.id}`);
         ok += 1;
@@ -1160,9 +1190,25 @@
     if (tab === "cmd") tick().then(() => inputEl?.focus());
   }
 
+  let activeAiProvider = $state<AiProviderDto | null>(null);
+
+  $effect(() => {
+    if (appState.locked) {
+      activeAiProvider = null;
+      clearCodingShieldTransientState();
+    }
+  });
+
   onMount(() => {
     window.addEventListener("pointermove", onWindowMove);
     window.addEventListener("pointerup", onWindowUp);
+    if (!appState.locked) {
+      void listAiProviders()
+        .then((list) => {
+          activeAiProvider = list.find((p) => p.is_default && p.enabled) ?? null;
+        })
+        .catch(() => {});
+    }
     return () => {
       window.removeEventListener("pointermove", onWindowMove);
       window.removeEventListener("pointerup", onWindowUp);
@@ -1207,13 +1253,17 @@
       onSelect={(k) => switchTab(k as Tab)}
     />
     <div class="ide-bar-right">
-      {#if vaultStore.ollamaProbe}
+      {#if activeAiProvider}
+        <span class="probe-badge f-mono">
+          {activeAiProvider.name} · {fullMaskBlocked && !isLoopbackAiProvider(activeAiProvider.protocol, activeAiProvider.base_url) ? "••••••" : activeAiProvider.model_id}
+        </span>
+      {:else if vaultStore.ollamaProbe}
         {@const probe = vaultStore.ollamaProbe}
         <span class="probe-badge f-mono" class:off={probe.status === "offline"}>
           {#if probe.status === "online"}
-            {appState.lang === "zh" ? "本机模型" : "Local model"}
+            {zh ? "本机模型" : "Local model"}
           {:else}
-            {appState.lang === "zh" ? "本机规则引擎" : "Local rules"}
+            {zh ? "本机规则引擎" : "Local rules"}
           {/if}
           ({Math.round(probe.latency_ms)}ms)
         </span>
@@ -1310,11 +1360,21 @@
                 </svg>
               </span>
               <span class="ag-mode f-mono">{airgapMode === "local" ? t("cmd_airgap_local") : t("cmd_airgap_cloud")}</span>
+              {#if blockedOtp}
+                <span class="ag-badge ag-badge-otp f-mono" data-airlock-otp-blocked>
+                  {appState.lang === "zh" ? "MAIL_OTP 已拦截" : "MAIL_OTP BLOCKED"}
+                </span>
+              {/if}
+              {#if redactedCount > 0}
+                <span class="ag-badge f-mono" data-airlock-redacted-count>
+                  {appState.lang === "zh" ? `${redactedCount} 项脱敏` : `${redactedCount} redacted`}
+                </span>
+              {/if}
               <span class="ag-note">{airgapMode === "local" ? t("cmd_offline") : t("cmd_cloud_warn")}</span>
             </div>
             <div class="ag-right">
               <button class="ag-btn" class:on={payloadOpen} onclick={() => { payloadOpen = !payloadOpen; }}>
-                {airgapMode === "local" ? (appState.lang === "zh" ? "检视外文报文" : "Inspect local payload") : t("cmd_inspect")}
+                {airgapMode === "local" ? (appState.lang === "zh" ? "检视脱敏报文" : "Inspect sanitized payload") : t("cmd_inspect")}
               </button>
               <div class="ag-toggle" role="group" aria-label="airgap mode">
                 <button class:on={airgapMode === "local"} onclick={() => { airgapMode = "local"; }}>LOCAL</button>
@@ -1326,7 +1386,15 @@
           {#if payloadOpen}
             <div class="payload-panel" role="region" aria-label={t("cmd_payload_title")}>
               <div class="pp-head">
-                <strong class="f-mono">{t("cmd_payload_title")} · {redactedCount} redacted</strong>
+                <div class="pp-head-left">
+                  <strong class="f-mono">{t("cmd_payload_title")} · {redactedCount} redacted</strong>
+                  {#if blockedOtp}
+                    <span class="ag-badge ag-badge-otp f-mono">MAIL_OTP BLOCKED</span>
+                  {/if}
+                  {#each redactedCategories as cat (cat)}
+                    <span class="ag-cat f-mono">{cat}</span>
+                  {/each}
+                </div>
                 <button class="lnk btn-xs" onclick={() => { payloadOpen = false; }}>{t("err_dismiss")}</button>
               </div>
               <pre class="pp-code f-mono">{airgapPreview || "—"}</pre>
@@ -1448,7 +1516,7 @@
                   <span class="f-title">{f.title}</span>
                   <span class="f-detail">{f.detail}</span>
                   {#if f.entity_id || f.jump_page}
-                    <button class="f-jump" onclick={() => jumpToFinding(f)}>{appState.lang === "zh" ? "定位" : "Locate"}</button>
+                    <button class="f-jump" onclick={() => jumpToFinding(f)}>{zh ? "定位" : "Locate"}</button>
                   {/if}
                 </div>
               {/each}
@@ -1457,7 +1525,7 @@
               <pre class="raw-block f-mono">{res.rawLines.join("\n")}</pre>
             {/if}
             <div class="tool-foot f-mono">
-              {t("tools_last_run")} · {new Date().toLocaleTimeString(appState.lang === "zh" ? "zh-CN" : "en-US", { hour12: false })}
+              {t("tools_last_run")} · {new Date().toLocaleTimeString(zh ? "zh-CN" : "en-US", { hour12: false })}
               <span class="dot-ok"></span> {t("tools_engine")}
             </div>
           {:else}
@@ -1469,30 +1537,10 @@
     {:else}
       <div class="mcp-pane">
         <aside class="mcp-left">
-          <div class="mcp-sec-title f-mono">{t("mcp_pipe")}</div>
-          <div class="pipe-box">
-            <span class="dot-warn"></span>
-            <span class="pipe-path f-mono">{bridgeLabel}</span>
-            <span class="tag tag-w">{appState.lang === "zh" ? "本地隔离模式" : "Local isolation"}</span>
-          </div>
-          <div class="mcp-note">{appState.lang === "zh" ? "外部协议监听默认关闭，仅处理本机同步冲突与导入审单。" : "External listener is off by default; local review queue only."}</div>
-          <div class="mcp-note">{t("mcp_pending_hint")}</div>
-
-          <div class="mcp-sec-title">{t("mcp_clients")}</div>
-          <div class="mcp-note">{appState.lang === "zh" ? "当前无外部客户端接入 · 仅本地待审队列在线" : "No external clients connected · local review queue active"}</div>
-
-          <div class="mcp-note">{t("mcp_handle_note")}</div>
-
-          <div class="mcp-sec-title f-mono">{t("mcp_audit")}</div>
-          <div class="mcp-audit f-mono">
-            <div class="ma-row">
-              <span class="ma-actor">{appState.lang === "zh" ? "本地待审队列" : "local queue"}</span>
-              <span class="ma-res">{appState.lang === "zh" ? `待审 ${vaultStore.stagingTotal} · 已载入 ${proposals.length}` : `${vaultStore.stagingTotal} pending · ${proposals.length} loaded`}</span>
-            </div>
-            {#if stagingError}
-              <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
-            {/if}
-          </div>
+          <McpLeftHub
+            onDefaultAiChange={(p) => { activeAiProvider = p; }}
+            onStageCreated={() => { void reloadStaging(); }}
+          />
         </aside>
 
         <section class="mcp-right">
@@ -1501,22 +1549,36 @@
               <span class="mp-title">{t("mcp_proposals")}</span>
               <span class="mp-sub">{t("mcp_write_gate")}</span>
               <span class="mp-sub f-mono">
-                {appState.lang === "zh" ? `已载入 ${proposals.length} / 共 ${vaultStore.stagingTotal}` : `loaded ${proposals.length} / total ${vaultStore.stagingTotal}`}
+                {zh ? `已载入 ${proposals.length} / 共 ${vaultStore.stagingTotal}` : `loaded ${proposals.length} / total ${vaultStore.stagingTotal}`}
               </span>
             </div>
             {#if proposals.filter((x) => x.status === "pending").length > 0}
               <button class="btn btn-xs btn-gold" onclick={() => { void approveAll(); }}>{t("mcp_approve_all")}</button>
             {/if}
-            <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{appState.lang === "zh" ? "刷新" : "Refresh"}</button>
+            <button class="btn btn-xs" onclick={() => { void reloadStaging(); }}>{zh ? "刷新" : "Refresh"}</button>
           </div>
+          {#if stagingError}
+            <div class="ma-row"><span class="ma-res bad">{stagingError}</span></div>
+          {/if}
+          {#if getCodingTakeoverHandoffInfo(zh)}
+            {@const csHandoff = getCodingTakeoverHandoffInfo(zh)!}
+            <div class="scanner-direct" data-coding-takeover-handoff="true">
+              <span class="scanner-direct-tip f-mono">{csHandoff.text}</span>
+              <button
+                type="button"
+                class="btn btn-xs btn-gold"
+                onclick={() => requestCodingShieldSection("takeover")}
+              >{csHandoff.ctaLabel}</button>
+            </div>
+          {/if}
           {#if scannerApprovedIds.length > 0}
             <div class="scanner-direct">
               {#each scannerApprovedIds as sid (sid)}
-                <span class="scanner-direct-tip f-mono">{appState.lang === "zh" ? "扫盘已批准" : "Scanner approved"} · {sid}</span>
+                <span class="scanner-direct-tip f-mono">{zh ? "扫盘已批准" : "Scanner approved"} · {sid}</span>
                 <button
                   class="btn btn-xs"
                   onclick={() => openTarget({ drawer: "settings", settingsFocusSection: "07" })}
-                >{appState.lang === "zh" ? "去设置执行粉碎" : "Open shred in Settings"}</button>
+                >{zh ? "去设置执行粉碎" : "Open shred in Settings"}</button>
               {/each}
             </div>
           {/if}
@@ -1528,9 +1590,16 @@
               <article class="proposal" data-proposal-id={p.id} data-sync-conflict={p.diff_summary.sync_conflict?.entity_id ?? ""}>
                 <div class="prop-head">
                   <span class="prop-source">{proposalSourceLabel(p.source)} · {proposalActionLabel(p.action)}</span>
-                  <span class="tag tag-w">{appState.lang === "zh" ? "待审批" : "Pending"}</span>
+                  <span class="tag tag-w">{zh ? "待审批" : "Pending"}</span>
                 </div>
-                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${appState.lang === "zh" ? "项变更" : "items"}`}</div>
+                <div class="prop-title">{p.diff_summary.summary_text ?? `${p.diff_summary.total_items} ${zh ? "项变更" : "items"}`}</div>
+                {#if isCodingShieldProposal(p)}
+                  <p class="prop-desc">
+                    {zh
+                      ? "批准入库后，可在左侧将配置改写为 anchor-mcp-bridge --inject-env 零明文内存注入，原文件将加密备份。"
+                      : "After approval, rewrite config on the left to anchor-mcp-bridge --inject-env memory injection with encrypted backup."}
+                  </p>
+                {/if}
                 {#if p.diff_summary.warnings?.length}
                   <p class="prop-desc">{p.diff_summary.warnings.join(" / ")}</p>
                 {/if}
@@ -1572,11 +1641,11 @@
                 {/if}
                 {#if p.source === "sync_conflict" && p.diff_summary.sync_conflict}
                   {@const scDetail = p.diff_summary.sync_conflict}
-                  <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={appState.lang === "zh" ? "同步冲突审单" : "Sync conflict review"}>
+                  <section class="sc-card" class:sc-flash={flashProposalId === p.id} data-sync-conflict={scDetail.entity_id} aria-label={zh ? "同步冲突审单" : "Sync conflict review"}>
                     <div class="sc-head">
-                      <span class="tag tag-w">{appState.lang === "zh" ? "[同步冲突]" : "[Sync Conflict]"}</span>
+                      <span class="tag tag-w">{zh ? "[同步冲突]" : "[Sync Conflict]"}</span>
                       <strong class="sc-name">{scDetail.display_name}</strong>
-                      <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (appState.lang === "zh" ? "删改并发冲突" : "delete vs edit") : (appState.lang === "zh" ? "同字段并发修改" : "concurrent field edit")}</span>
+                      <span class="f-mono sc-kind">{scDetail.conflict_kind === "delete_vs_edit" ? (zh ? "删改并发冲突" : "delete vs edit") : (zh ? "同字段并发修改" : "concurrent field edit")}</span>
                     </div>
                     <div class="f-mono sc-meta">
                       {scDetail.remote_device_name} · {conflictTs(scDetail.remote_updated_at)} · base v{scDetail.base_version} vs local v{scDetail.local_version}
@@ -1584,33 +1653,33 @@
                     {#each scDetail.field_diffs as d (d.field)}
                       {@const cur = choiceOf(p.id, d.field)}
                       <div class="sc-field">
-                        <div class="f-mono sc-field-name">{d.field}{d.sensitive ? (appState.lang === "zh" ? " · 敏感已脱敏" : " · sensitive masked") : ""}</div>
+                        <div class="f-mono sc-field-name">{d.field}{d.sensitive ? (zh ? " · 敏感已脱敏" : " · sensitive masked") : ""}</div>
                         <div class="sc-cols">
                           <div class="sc-col">
-                            <span class="sc-col-title">{appState.lang === "zh" ? "本机当前版本" : "Local version"}</span>
+                            <span class="sc-col-title">{zh ? "本机当前版本" : "Local version"}</span>
                             <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.local_value ?? "—")}</span>
                           </div>
                           <div class="sc-col">
-                            <span class="sc-col-title">{appState.lang === "zh" ? "对端设备版本" : "Remote version"}</span>
+                            <span class="sc-col-title">{zh ? "对端设备版本" : "Remote version"}</span>
                             <span class="f-mono sc-val">{d.sensitive ? "••••••••" : (d.remote_value ?? "—")}</span>
                           </div>
                         </div>
                         <div class="sc-choices" role="radiogroup" aria-label={d.field}>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "keep_local"} onchange={() => setChoice(p.id, d.field, "keep_local")} />
-                            <span>{appState.lang === "zh" ? "保留本机" : "Keep local"}</span>
+                            <span>{zh ? "保留本机" : "Keep local"}</span>
                           </label>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "use_remote"} onchange={() => setChoice(p.id, d.field, "use_remote")} />
-                            <span>{appState.lang === "zh" ? "采用对端" : "Use remote"}</span>
+                            <span>{zh ? "采用对端" : "Use remote"}</span>
                           </label>
                           <label class="sc-choice">
                             <input type="radio" name={`${p.id}-${d.field}`} checked={cur === "manual_value"} onchange={() => setChoice(p.id, d.field, "manual_value")} />
-                            <span>{appState.lang === "zh" ? "手工合并" : "Manual merge"}</span>
+                            <span>{zh ? "手工合并" : "Manual merge"}</span>
                           </label>
                         </div>
                         {#if cur === "manual_value"}
-                          <input class="sc-input" type={d.sensitive ? "password" : "text"} value={conflictManual[p.id]?.[d.field] ?? ""} oninput={(e) => setManual(p.id, d.field, e.currentTarget.value)} placeholder={appState.lang === "zh" ? "输入合并后的值" : "Enter merged value"} aria-label={appState.lang === "zh" ? `手工合并值：${d.field}` : `Manual value for ${d.field}`} />
+                          <input class="sc-input" type={d.sensitive ? "password" : "text"} value={conflictManual[p.id]?.[d.field] ?? ""} oninput={(e) => setManual(p.id, d.field, e.currentTarget.value)} placeholder={zh ? "输入合并后的值" : "Enter merged value"} aria-label={zh ? `手工合并值：${d.field}` : `Manual value for ${d.field}`} />
                         {/if}
                       </div>
                     {/each}
@@ -1622,7 +1691,7 @@
                     {/if}
                     <div class="sc-actions">
                       <button class="btn btn-xs btn-gold" disabled={conflictBusy[p.id]} onclick={() => { void resolveSyncConflict(p); }}>
-                        {conflictBusy[p.id] ? (appState.lang === "zh" ? "入库中" : "Applying") : (appState.lang === "zh" ? "按选择合并并入库" : "Merge and apply")}
+                        {conflictBusy[p.id] ? (zh ? "入库中" : "Applying") : (zh ? "按选择合并并入库" : "Merge and apply")}
                       </button>
                     </div>
                   </section>
@@ -1632,7 +1701,7 @@
                     <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
                   {:else}
                   <button class="btn btn-xs btn-gold" onclick={() => { void approveProposal(p.id); }}>{t("mcp_approve")}</button>
-                  <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{appState.lang === "zh" ? "按勾选批准" : "Approve selected"}</button>
+                  <button class="btn btn-xs" onclick={() => { void approvePartial(p.id); }}>{zh ? "按勾选批准" : "Approve selected"}</button>
                   <button class="btn btn-xs" onclick={() => { void rejectProposal(p.id); }}>{t("mcp_reject")}</button>
                   {/if}
                   {#if scannerApprovedIds.includes(p.id)}
@@ -1712,7 +1781,7 @@
   .qt-chip {
     border: 1px solid var(--l-1); background: transparent; color: var(--t-3);
     font-family: var(--font-sans); font-size: 11.5px; padding: 2px 7px;
-    border-radius: 2px; cursor: pointer; transition: color 0.13s, border-color 0.13s, background-color 0.13s, opacity 0.13s, transform 0.13s;
+    border-radius: 7px; cursor: pointer; transition: color 0.13s, border-color 0.13s, background-color 0.13s, opacity 0.13s, transform 0.13s;
   }
   .qt-chip:hover { color: var(--gold); border-color: var(--l-g); background: var(--act); }
   .qt-clear {
@@ -1735,7 +1804,7 @@
   .prompt-run {
     border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
     font-family: var(--font-sans); font-size: 11.5px; padding: 2px 8px;
-    border-radius: 2px; cursor: pointer; white-space: nowrap;
+    border-radius: 7px; cursor: pointer; white-space: nowrap;
   }
   .prompt-run:disabled {
     background: var(--bg-2); border-color: var(--l-1); color: var(--t-4);
@@ -1743,7 +1812,7 @@
   }
   .sm-pill {
     font-size: 11.5px; color: var(--t-4); border: 1px solid var(--l-1);
-    padding: 1px 5px; border-radius: 2px; letter-spacing: 0.04em;
+    padding: 1px 5px; border-radius: 7px; letter-spacing: 0.04em;
     max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .sm-pill.busy { color: var(--gold); border-color: var(--l-g); }
@@ -1810,7 +1879,20 @@
     padding: 7px 12px 8px;
     max-height: calc(100% - 24px); overflow-y: auto;
   }
-  .pp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+  .ag-badge {
+    display: inline-flex; align-items: center;
+    padding: 0 5px; height: 16px; line-height: 1.25; border-radius: 5px;
+    border: 1px solid var(--l-g); color: var(--gold); background: var(--act);
+    font-size: 10.5px; white-space: nowrap; flex-shrink: 0;
+  }
+  .ag-badge-otp { border-color: var(--err); color: var(--err); background: transparent; }
+  .ag-cat {
+    display: inline-flex; align-items: center;
+    padding: 0 4px; height: 15px; line-height: 1.2; border-radius: 5px;
+    border: 1px solid var(--l-1); color: var(--t-3); font-size: 10.5px;
+  }
+  .pp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .pp-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
   .pp-head strong { font-size: 11.5px; color: var(--gold); letter-spacing: 0.04em; }
   .pp-code {
     font-size: 11.5px; line-height: 1.5; color: var(--t-2);
@@ -1908,7 +1990,7 @@
     width: 100%; height: 24px; box-sizing: border-box;
     font-family: var(--font-mono); font-size: 11.5px;
     background: var(--bg-0); color: var(--t-1);
-    border: 1px solid var(--l-1); border-radius: 2px; padding: 0 6px; outline: none;
+    border: 1px solid var(--l-1); border-radius: 7px; padding: 0 6px; outline: none;
   }
   .tool-arg::placeholder { color: var(--t-4); }
   .tool-arg:focus { border-color: var(--l-g); box-shadow: inset 2px 0 0 var(--gold); }
@@ -1956,7 +2038,7 @@
   .f-detail { flex: 1; min-width: 0; font-size: 12px; color: var(--t-3); line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .f-jump {
     flex-shrink: 0; border: 1px solid var(--l-g); background: var(--act); color: var(--gold);
-    font-size: 11.5px; line-height: 1.35; padding: 2px 7px; cursor: pointer; border-radius: 2px;
+    font-size: 11.5px; line-height: 1.35; padding: 2px 7px; cursor: pointer; border-radius: 7px;
   }
   .f-jump:hover { box-shadow: inset 2px 0 0 var(--gold); }
   .raw-block {
@@ -1971,28 +2053,15 @@
   .mcp-pane { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
   .mcp-left {
     min-height: 0; overflow-y: auto; border-right: 1px solid var(--l-1);
-    background: var(--bg-in); padding: 8px 12px;
+    background: var(--bg-in); padding: 8px 12px; display: flex; flex-direction: column; gap: 8px;
   }
   .mcp-right { min-height: 0; overflow-y: auto; padding: 8px 14px 36px; display: flex; flex-direction: column; }
-  .mcp-sec-title { font-size: 11.5px; color: var(--gold); letter-spacing: 0.1em; margin: 7px 0 4px; }
-  .mcp-sec-title:first-child { margin-top: 0; }
-  .pipe-box {
-    display: flex; align-items: center; gap: 7px;
-    border: 1px solid var(--l-1); background: var(--bg-0); padding: 5px 8px;
-  }
-  .pipe-path { font-size: 11.5px; color: var(--t-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mcp-note { font-size: 11.5px; color: var(--t-4); line-height: 1.45; margin-top: 4px; }
-  .mcp-audit { display: flex; flex-direction: column; gap: 2px; }
-  .ma-row { display: flex; gap: 6px; font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
-  .ma-actor { color: var(--t-3); width: 74px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ma-res { color: var(--ok); flex-shrink: 0; }
-  .ma-res.bad { color: var(--err); }
 
   .mcp-proposals-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--l-1); }
 
   /* P3B-FE-A · 左右并排同步冲突 Diff 审单卡 */
   .sc-card {
-    border: 1px solid var(--l-g); border-radius: 2px; background: var(--bg-0);
+    border: 1px solid var(--l-g); border-radius: 7px; background: var(--bg-0);
     padding: 8px 10px; margin-top: 6px;
     display: flex; flex-direction: column; gap: 7px; min-width: 0;
   }
@@ -2005,7 +2074,7 @@
   .sc-field-name { font-size: 12px; color: var(--t-2); line-height: 1.45; overflow-wrap: anywhere; }
   .sc-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; min-width: 0; }
   .sc-col {
-    border: 1px solid var(--l-1); border-radius: 2px; background: var(--bg-1);
+    border: 1px solid var(--l-1); border-radius: 7px; background: var(--bg-1);
     padding: 5px 7px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
   }
   .sc-col-title { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
@@ -2014,7 +2083,7 @@
   .sc-choice { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--t-2); line-height: 1.45; cursor: pointer; }
   .sc-choice input { accent-color: var(--gold); }
   .sc-input {
-    border: 1px solid var(--l-2); border-radius: 2px; background: var(--bg-1);
+    border: 1px solid var(--l-2); border-radius: 7px; background: var(--bg-1);
     color: var(--t-1); font-size: 12px; line-height: 1.45; padding: 4px 8px; width: 100%;
   }
   .sc-input:focus { outline: 1px solid var(--gold); outline-offset: -1px; }
@@ -2077,7 +2146,7 @@
     color: var(--gold);
     padding: 2px 8px;
     font-size: 11px;
-    border-radius: 2px;
+    border-radius: 7px;
     cursor: pointer;
     white-space: nowrap;
   }

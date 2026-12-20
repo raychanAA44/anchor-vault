@@ -7,7 +7,7 @@
  * 3. 窗口关闭前拦截（未保存草稿保护 + 强制清剪贴板 + 托盘隐藏或落锁退出）
  */
 
-import { clearClipboardLease } from "../stores/clipboardLease.svelte";
+import { clearClipboardLease, clearNativeClipboardNow } from "../stores/clipboardLease.svelte";
 import { appState, requestVaultLock } from "../stores/appState.svelte";
 import {
   destroyWindow,
@@ -136,8 +136,9 @@ export async function handleBeforeWindowClose(
     }
   }
 
-  // 退出或隐藏前强制清零剪贴板租约
+  // 退出或隐藏前强制清零剪贴板租约并等待宿主 vault_clear_clipboard_now 擦除
   clearClipboardLease();
+  await clearNativeClipboardNow().catch(() => {});
 
   if (appState.closeAction === "tray") {
     if (appState.lockOnMinimize && !appState.locked) {

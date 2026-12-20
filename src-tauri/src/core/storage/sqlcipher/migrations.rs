@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
@@ -22,6 +22,13 @@ const MIGRATION_0004_MAIL_CHANNELS_AND_PATTERN: &str =
 const MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST: &str =
     include_str!("../migrations/0005_phase2b_channels_whitelist.sql");
 const MIGRATION_0006_PHASE3: &str = include_str!("../migrations/0006_phase3.sql");
+const MIGRATION_0007_V6_SCHEMA: &str = include_str!("../migrations/0007_v6_schema.sql");
+const MIGRATION_0008_AI_PROVIDERS_AND_TRACES: &str =
+    include_str!("../migrations/0008_ai_providers_and_traces.sql");
+const MIGRATION_0009_PLATFORM_POLICIES: &str =
+    include_str!("../migrations/0009_platform_policies.sql");
+const MIGRATION_0010_R5_TRUST_FOUNDATION: &str =
+    include_str!("../migrations/0010_r5_trust_foundation.sql");
 
 struct Migration {
     version: i64,
@@ -67,8 +74,36 @@ where
     if version < 5 {
         version = apply_v5_migration(db, MIGRATION_0005_PHASE2B_CHANNELS_WHITELIST)?;
     }
+    let mut pre_migration_hook = Some(on_v6_before_commit);
     if version < 6 {
-        version = apply_migration_0006(db, MIGRATION_0006_PHASE3, on_v6_before_commit)?;
+        let hook = pre_migration_hook
+            .take()
+            .expect("pre_migration_hook must be present before 0006");
+        version = apply_migration_0006(db, MIGRATION_0006_PHASE3, hook)?;
+    }
+    if version < 7 {
+        version = apply_migration_0007(db, MIGRATION_0007_V6_SCHEMA, pre_migration_hook.take())?;
+    }
+    if version < 8 {
+        version = apply_migration_0008(
+            db,
+            MIGRATION_0008_AI_PROVIDERS_AND_TRACES,
+            pre_migration_hook.take(),
+        )?;
+    }
+    if version < 9 {
+        version = apply_migration_0009(
+            db,
+            MIGRATION_0009_PLATFORM_POLICIES,
+            pre_migration_hook.take(),
+        )?;
+    }
+    if version < 10 {
+        version = apply_migration_0010(
+            db,
+            MIGRATION_0010_R5_TRUST_FOUNDATION,
+            pre_migration_hook.take(),
+        )?;
     }
     Ok(version)
 }
@@ -446,6 +481,232 @@ where
 
         Ok(6)
     })
+}
+
+/// v7：纯加性 schema（profiles / essentials / subscriptions / registration_templates /
+/// custom_registry_items / vault_settings + entities 16 扩展列与无损回填 + SSO 部分索引）。
+/// 不重建表、不动 FTS、不改旧 status CHECK，无需关闭 foreign_keys；
+/// DDL 与 `_meta.schema_version = 7` 同事务提交，任一失败整事务回滚。
+fn apply_migration_0007<F>(
+    db: &mut SqlCipherDb,
+    v7_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 7 {
+            return Ok(current);
+        }
+        if current != 6 {
+            return Err(DbError::Migration(format!(
+                "v7 迁移要求前置版本为 6，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v7_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v7 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '7')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v7 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(7)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// v8：纯加性 schema（ai_providers / ai_sessions / ai_messages / ai_traces）。
+/// 绝不存储明文 API Key，DDL 与 `_meta.schema_version = 8` 同事务提交。
+fn apply_migration_0008<F>(
+    db: &mut SqlCipherDb,
+    v8_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 8 {
+            return Ok(current);
+        }
+        if current != 7 {
+            return Err(DbError::Migration(format!(
+                "v8 迁移要求前置版本为 7，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v8_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v8 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '8')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v8 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(8)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// v9：纯加性 schema（platform_policies：official_fact_json 与 user_override_json 物理分层）。
+/// 绝不存储明文凭据，DDL 与 `_meta.schema_version = 9` 同事务提交。
+fn apply_migration_0009<F>(
+    db: &mut SqlCipherDb,
+    v9_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 9 {
+            return Ok(current);
+        }
+        if current != 8 {
+            return Err(DbError::Migration(format!(
+                "v9 迁移要求前置版本为 8，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v9_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v9 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '9')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v9 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(9)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// v10：Wave R5-1 信任底座纯加性迁移（audit_chain_events、rejected_proposal_tombstones、machine_identities）。
+/// 绝不存储明文凭据，DDL 与 `_meta.schema_version = 10` 同事务原子提交，失败完整回滚。
+fn apply_migration_0010<F>(
+    db: &mut SqlCipherDb,
+    v10_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 10 {
+            return Ok(current);
+        }
+        if current != 9 {
+            return Err(DbError::Migration(format!(
+                "v10 迁移要求前置版本为 9，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v10_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v10 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '10')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v10 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(10)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 fn begin_immediate_with_retry(db: &SqlCipherDb) -> Result<(), DbError> {
@@ -1179,12 +1440,12 @@ mod tests {
         let key = [31u8; KEY_LEN];
 
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 6);
+        assert_eq!(db.initialize().unwrap(), 10);
         assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "6"
+            "10"
         );
         for table in [
             "staging_proposals",
@@ -1278,7 +1539,7 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 6);
+            assert_eq!(db.initialize().unwrap(), 10);
             assert_eq!(
                 db.query_i64("PRAGMA foreign_keys;").unwrap(),
                 1,
@@ -1287,7 +1548,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "6"
+                "10"
             );
 
             let after_proposals = snapshot_table_digest(

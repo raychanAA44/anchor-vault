@@ -22,6 +22,9 @@ pub struct ExtractedMail {
     pub merchant: Option<String>,
     pub amount_minor: Option<u64>,
     pub currency: Option<String>,
+    pub cycle: Option<String>,
+    pub next_renewal_at: Option<String>,
+    pub platform_id: Option<String>,
     pub detected_domain: Option<String>,
     pub summary_text: String,
 }
@@ -416,6 +419,129 @@ fn parse_decimal_minor(raw: &str) -> Option<u64> {
     major.checked_mul(100)?.checked_add(minor)
 }
 
+pub fn extract_amount_and_currency(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
+    extract_amount(text)
+}
+
+pub fn extract_domain_from_address(address: Option<&str>) -> Option<String> {
+    let raw = address?
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.trim().trim_end_matches('>').to_ascii_lowercase())
+        .filter(|domain| !domain.is_empty())?;
+    let parts: Vec<&str> = raw.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
+    } else {
+        Some(raw)
+    }
+}
+
+pub fn infer_platform_from_domain(domain: &str) -> Option<String> {
+    let d = domain.trim().to_ascii_lowercase();
+    if d.is_empty() {
+        return None;
+    }
+    let mapped = match d.as_str() {
+        "spotify.com" => "spotify",
+        "openai.com" => "openai",
+        "anthropic.com" | "claude.ai" => "claude",
+        "github.com" => "github",
+        "cloudflare.com" => "cloudflare",
+        "google.com" | "youtube.com" => "google",
+        "apple.com" | "icloud.com" => "apple",
+        "microsoft.com" | "live.com" | "outlook.com" => "microsoft",
+        "amazon.com" | "aws.amazon.com" => "aws",
+        "figma.com" => "figma",
+        "notion.so" => "notion",
+        "netflix.com" => "netflix",
+        "stripe.com" => "stripe",
+        "vercel.com" => "vercel",
+        "x.com" | "twitter.com" => "x",
+        "discord.com" => "discord",
+        "cursor.com" | "cursor.sh" => "cursor",
+        _ => d.split('.').next().unwrap_or(""),
+    };
+    if mapped.is_empty() {
+        None
+    } else {
+        Some(mapped.to_string())
+    }
+}
+
+pub fn extract_billing_cycle(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &["yearly", "annual", "annually", "/yr", "per year", "年付", "按年", "年度"],
+    ) {
+        return Some("yearly".to_string());
+    }
+    if contains_any(
+        &lower,
+        &["quarterly", "every 3 months", "季付", "按季", "季度"],
+    ) {
+        return Some("quarterly".to_string());
+    }
+    if contains_any(
+        &lower,
+        &["one-time", "one time", "single purchase", "一次性", "单次购买"],
+    ) {
+        return Some("one_time".to_string());
+    }
+    if contains_any(
+        &lower,
+        &["monthly", "/mo", "per month", "every month", "月付", "按月", "包月", "每月"],
+    ) {
+        return Some("monthly".to_string());
+    }
+    None
+}
+
+fn parse_iso_date_at(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 10 {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == b'-'
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            let y: u32 = s[i..i + 4].parse().ok()?;
+            let m: u32 = s[i + 5..i + 7].parse().ok()?;
+            let d: u32 = s[i + 8..i + 10].parse().ok()?;
+            if (2000..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return Some(format!("{y:04}-{m:02}-{d:02}T00:00:00.000Z"));
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_next_renewal_at(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let anchors = [
+        "next renewal",
+        "renews on",
+        "next billing",
+        "renewal date",
+        "下次续费",
+        "续费日期",
+        "到期日",
+    ];
+    for anchor in anchors {
+        if let Some(pos) = lower.find(anchor) {
+            let window: String = lower[pos..].chars().take(96).collect();
+            if let Some(iso) = parse_iso_date_at(&window) {
+                return Some(iso);
+            }
+        }
+    }
+    None
+}
+
 fn domain_of(address: Option<&str>) -> Option<String> {
     address
         .and_then(|value| value.rsplit_once('@'))
@@ -463,7 +589,13 @@ pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMa
     let otp_code = otp_candidates.first().cloned();
     let event_class = classify(&email.subject, &combined_text, otp_code.is_some());
     let detected_domain = domain_of(email.from_address.as_deref());
+    let root_domain = extract_domain_from_address(email.from_address.as_deref());
+    let platform_id = root_domain
+        .as_deref()
+        .and_then(infer_platform_from_domain);
     let (amount_minor, currency, merchant) = extract_amount(&combined_text);
+    let cycle = extract_billing_cycle(&format!("{}\n{}", email.subject, combined_text));
+    let next_renewal_at = extract_next_renewal_at(&format!("{}\n{}", email.subject, combined_text));
     let summary_text = summarize(
         email,
         &event_class,
@@ -482,6 +614,9 @@ pub fn extract(email: &ParsedEmail, sanitized: &SanitizedContent) -> ExtractedMa
         merchant,
         amount_minor,
         currency,
+        cycle,
+        next_renewal_at,
+        platform_id,
         detected_domain,
         summary_text,
     }
@@ -584,5 +719,33 @@ mod tests {
             .iter()
             .any(|value| value.contains("E-9911")));
         assert_eq!(extracted.detected_domain.as_deref(), Some("shop.example"));
+    }
+
+    #[test]
+    fn extracts_billing_cycle_renewal_and_platform_deterministically() {
+        assert_eq!(
+            extract_billing_cycle("Spotify Premium Monthly recurring $11.99"),
+            Some("monthly".to_string())
+        );
+        assert_eq!(
+            extract_billing_cycle("Annual GitHub Pro subscription"),
+            Some("yearly".to_string())
+        );
+        assert_eq!(
+            extract_billing_cycle("季度订阅账单"),
+            Some("quarterly".to_string())
+        );
+        assert_eq!(
+            extract_next_renewal_at("Next renewal date: 2027-01-09"),
+            Some("2027-01-09T00:00:00.000Z".to_string())
+        );
+        assert_eq!(
+            extract_domain_from_address(Some("billing@mail.spotify.com")),
+            Some("spotify.com".to_string())
+        );
+        assert_eq!(
+            infer_platform_from_domain("spotify.com"),
+            Some("spotify".to_string())
+        );
     }
 }

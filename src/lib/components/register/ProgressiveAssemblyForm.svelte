@@ -1,6 +1,8 @@
 <!-- Anchor Vault v0.8 R6.5b · 2026 政策驱动渐进式装配表单（防窥联动 + 浮层扩展 + 去文字噪音） -->
 <script lang="ts">
+  import { onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     vaultStore,
     privateCopy,
@@ -30,6 +32,7 @@
     onBypassConfirmed: () => void;
     onSaveTemplate: (name: string) => void;
     onCommit: () => void;
+    onHoldProgress?: (progress: number) => void;
   }
 
   let {
@@ -42,6 +45,7 @@
     onBypassConfirmed,
     onSaveTemplate,
     onCommit,
+    onHoldProgress,
   }: Props = $props();
 
   const zh = $derived(appState.lang === "zh");
@@ -98,6 +102,22 @@
   let tplName = $state("");
   let showPwdPlain = $state(true);
   let lastPlatformId = $state("");
+
+  onMount(() =>
+    registerDirtyGuard(
+      "register-form",
+      zh ? "注册草稿" : "Registration draft",
+      () =>
+        Boolean(
+          draft.loginIdentifier.trim() ||
+            draft.passwordValue.trim() ||
+            draft.note?.trim() ||
+            draft.backupCodesRaw?.trim() ||
+            tplName.trim() ||
+            manualExtras.length > 0,
+        ),
+    ),
+  );
 
   // 切换平台时重置按需扩展菜单，确保严格按目标平台 2026 政策渐进呈现
   $effect(() => {
@@ -470,7 +490,9 @@
   <div class="asm-grid">
     <!-- 1. 登录标识 -->
     <div class="f-col">
-      <label class="f-lbl" for="reg-login-input">{loginLabel}</label>
+      <div class="f-lbl-row">
+        <label class="f-lbl" for="reg-login-input">{loginLabel}</label>
+      </div>
       <input
         id="reg-login-input"
         type="text"
@@ -861,6 +883,7 @@
     bypassed={collisionBypassed}
     policyRedline={policy?.redline}
     {onBypassConfirmed}
+    {onHoldProgress}
     onRegeneratePassword={handleGeneratePwd}
     onLinkKyc={() => {
       if (!manualExtras.includes("kyc_identity_id")) {
@@ -915,16 +938,19 @@
   .asm-card {
     display: flex;
     flex-direction: column;
-    gap: 13px;
-    padding: 15px 18px;
-    border-radius: 9px;
-    border: 1px solid var(--l-1);
+    gap: 14px;
+    padding: 18px 20px;
+    border-radius: 14px;
+    border: none;
     background: var(--bg-1);
+    box-shadow: var(--dark-ridge);
     transition: opacity 180ms ease;
   }
+  :global([data-theme="light"]) .asm-card {
+    box-shadow: 0 1px 3px rgba(26, 25, 23, 0.045);
+  }
   .asm-card.pulse {
-    box-shadow: inset 0 0 0 2px var(--gold);
-    border-color: var(--gold);
+    box-shadow: inset 0 0 0 1.5px var(--gold);
   }
   .asm-head {
     display: flex;
@@ -941,31 +967,32 @@
   .asm-titles {
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
   .asm-name-row {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
   }
   .asm-name {
-    font-size: 14px;
+    font-size: 14.5px;
     font-weight: 600;
     color: var(--t-1);
   }
   .asm-mfa-pill {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     padding: 1px 6px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--gold) 48%, transparent);
-    background: var(--gold-dim);
+    border-radius: 5px;
+    border: none;
+    background: var(--act);
     color: var(--gold);
   }
   .asm-info-btn {
-    width: 20px;
-    height: 20px;
-    border-radius: 999px;
-    border: 1.5px solid var(--l-2);
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid transparent;
     background: transparent;
     color: var(--t-3);
     display: inline-flex;
@@ -975,7 +1002,7 @@
     padding: 0;
   }
   .asm-info-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .redline-pop {
@@ -997,35 +1024,44 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 0 8px;
-    height: 26px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    padding: 0 9px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: #0D0C0A;
     color: var(--t-2);
+    transition: border-color 140ms ease;
+  }
+  :global([data-theme="light"]) .asm-prof-wrap {
+    background-color: #EAE4D8;
+  }
+  .asm-prof-wrap:focus-within {
+    border-color: var(--gold);
   }
   .asm-select {
     border: 0;
-    background: transparent;
+    background-color: transparent;
     color: var(--t-1);
     font-size: 11.5px;
+    padding: 0 18px 0 2px;
     outline: none;
   }
   .asm-link-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: transparent;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .asm-link-pill:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .linked-pop {
@@ -1059,33 +1095,50 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* 2026 Segmented Track (9px recessed trough + 6px active thumb) */
   .asm-auth-row {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: #0D0C0A;
     flex-wrap: wrap;
+    align-self: flex-start;
+  }
+  :global([data-theme="light"]) .asm-auth-row {
+    background: #EAE4D8;
   }
   .auth-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 25px;
-    padding: 0 10px;
-    border-radius: 999px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background-color: transparent;
     color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .auth-pill:hover {
+    color: var(--t-1);
   }
   .auth-pill.active {
-    border-color: var(--gold);
-    background: var(--gold-dim);
+    background: var(--bg-3);
+    color: var(--t-1);
+    font-weight: 600;
+    box-shadow: var(--dark-ridge), 0 1px 2px rgba(0, 0, 0, 0.22);
+  }
+  :global([data-theme="light"]) .auth-pill.active {
+    background: var(--bg-3);
     color: var(--gold);
-    font-weight: 500;
+    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.08);
   }
   .auth-pill.rec {
-    border-color: color-mix(in srgb, var(--gold) 38%, var(--l-1));
+    border-color: transparent;
   }
   .rec-dot {
     width: 5px;
@@ -1096,7 +1149,7 @@
   .asm-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 11px 14px;
+    gap: 12px 14px;
   }
   .f-col {
     display: flex;
@@ -1108,6 +1161,10 @@
     grid-column: span 2;
   }
   .f-lbl-row {
+    height: 26px;
+    min-height: 26px;
+    display: flex;
+    align-items: center;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1116,47 +1173,54 @@
   .f-lbl-acts {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
   }
   .f-lbl {
     font-size: 11px;
     font-weight: 500;
-    color: var(--t-2);
+    color: var(--t-3);
   }
+  /* 2026 Recessed Well */
   .f-in,
   .f-area {
     width: 100%;
-    border-radius: 6px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: #0D0C0A;
     color: var(--t-1);
     font-size: 12px;
-    padding: 6px 9px;
+    padding: 6px 10px;
     outline: none;
     box-sizing: border-box;
+    transition: border-color 140ms ease;
+  }
+  :global([data-theme="light"]) .f-in,
+  :global([data-theme="light"]) .f-area {
+    background-color: #EAE4D8;
   }
   .f-in {
-    height: 30px;
+    height: 32px;
   }
   .f-in:focus,
   .f-area:focus {
     border-color: var(--gold);
   }
   .f-ico-btn {
-    width: 22px;
-    height: 20px;
-    border-radius: 4px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
-    color: var(--t-2);
+    width: 24px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background-color: transparent;
+    color: var(--t-3);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     padding: 0;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .f-ico-btn:hover:not(:disabled) {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .f-ico-btn:disabled {
@@ -1171,18 +1235,24 @@
     min-height: 30px;
   }
   .q-chip {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: #0D0C0A;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  :global([data-theme="light"]) .q-chip {
+    background-color: #EAE4D8;
+  }
+  .q-chip:hover {
+    color: var(--t-1);
   }
   .q-chip.active {
-    border-color: var(--gold);
-    background: var(--gold-dim);
+    background: var(--act);
     color: var(--gold);
     font-weight: 600;
   }
@@ -1211,18 +1281,21 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 6px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: #0D0C0A;
     color: var(--t-1);
     font-size: 11.5px;
     cursor: pointer;
   }
+  :global([data-theme="light"]) .sso-chip {
+    background-color: #EAE4D8;
+  }
   .sso-chip.active {
-    border-color: var(--gold);
-    background: var(--gold-dim);
+    border-color: var(--l-g);
+    background: var(--act);
     color: var(--gold);
   }
   .asm-extras-bar {
@@ -1234,17 +1307,17 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 9px;
-    border-radius: 999px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: transparent;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
   }
   .extra-trigger:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .extra-pop {
@@ -1259,21 +1332,21 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 4px 6px;
-    border-radius: 5px;
+    padding: 5px 7px;
+    border-radius: 6px;
     font-size: 11.5px;
     color: var(--t-1);
     cursor: pointer;
   }
   .extra-row:hover {
-    background: var(--bg-2);
+    background: var(--hov);
   }
   .asm-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding-top: 10px;
+    padding-top: 12px;
     border-top: 1px solid var(--l-1);
   }
   .asm-foot-left {
@@ -1289,38 +1362,38 @@
   }
   .tpl-save-inline .f-in {
     width: 170px;
-    height: 26px;
+    height: 28px;
   }
   .f-mini-btn {
-    height: 22px;
-    padding: 0 8px;
-    border-radius: 5px;
-    border: 1px solid var(--l-1);
-    background: var(--bg-0);
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background-color: transparent;
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
     white-space: nowrap;
   }
   .f-mini-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
   .f-mini-btn.gold {
-    border-color: var(--gold);
-    background: var(--gold-dim);
+    background: var(--act);
     color: var(--gold);
+    font-weight: 500;
   }
   .commit-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 32px;
-    padding: 0 16px;
-    border-radius: 6px;
-    border: 1px solid var(--gold);
+    height: 34px;
+    padding: 0 18px;
+    border-radius: 7px;
+    border: 1px solid transparent;
     background: var(--gold);
-    color: var(--bg-0);
+    color: var(--gold-ink);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;

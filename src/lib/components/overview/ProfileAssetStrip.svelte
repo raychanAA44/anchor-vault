@@ -109,7 +109,7 @@
 <section class="pas-wrap" aria-label={zh ? "当前档案资产条" : "Active profile asset strip"}>
   <!-- L1 常态单行紧凑资产条 -->
   <div class="pas-bar">
-    <span class="pas-dot" style={`background:${profileAccent};`} title={profileLabel} aria-hidden="true"></span>
+
 
     <div class="pas-pills" role="group" aria-label={zh ? "资产读数与轻展开" : "Asset counters"}>
       <button
@@ -253,15 +253,16 @@
 
 <style>
   .pas-wrap {
-    border: 1px solid var(--l-1);
-    background: var(--bg-1);
-    border-radius: 5px;
+    border: none;
+    background: transparent;
+    border-radius: var(--r-surface, 10px);
     flex-shrink: 0;
+    box-shadow: none;
   }
   :global([data-theme="light"]) .pas-wrap {
-    background: #fffdf8;
-    border-color: #2a2620;
-    box-shadow: 2px 2px 0 #1d1b17;
+    background: transparent;
+    border: none;
+    box-shadow: none;
   }
 
   .pas-bar {
@@ -269,22 +270,15 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 8px 12px;
-    min-height: 42px;
-  }
-  
-  .pas-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    flex-shrink: 0;
+    padding: 4px 2px;
+    min-height: 36px;
   }
   
 
   .pas-pills {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex: 1;
     min-width: 0;
     flex-wrap: wrap;
@@ -294,27 +288,26 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
+    height: 28px;
     padding: 0 9px;
-    border-radius: 3px;
-    font-size: 0.8rem;
+    border-radius: var(--r-control, 7px);
+    font-size: 12px;
     color: var(--t-2);
-    border: 1px solid var(--l-1);
-    background: var(--bg-2);
+    border: none;
+    background: transparent;
     white-space: nowrap;
   }
   .pas-pill {
     cursor: pointer;
-    transition: opacity 0.14s, transform 0.14s;
+    transition: background-color 0.14s, color 0.14s;
   }
   .pas-pill:hover {
     color: var(--t-1);
-    border-color: var(--gold);
+    background: var(--hov);
   }
   .pas-pill.is-open {
     color: var(--gold);
-    border-color: var(--gold);
-    background: color-mix(in srgb, var(--gold) 12%, var(--bg-2));
+    background: var(--act);
   }
   .pas-pill b,
   .pas-stat b {
@@ -330,8 +323,8 @@
     border: 1px solid var(--gold);
     background: transparent;
     color: var(--gold);
-    border-radius: 3px;
-    font-size: 0.76rem;
+    border-radius: 5px;
+    font-size: 11px;
     cursor: pointer;
   }
 
@@ -339,27 +332,30 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 28px;
-    padding: 0 11px;
-    border-radius: 3px;
-    border: 1px solid var(--gold);
-    background: color-mix(in srgb, var(--gold) 16%, var(--bg-2));
+    height: 30px;
+    padding: 0 12px;
+    border-radius: var(--r-control, 7px);
+    border: none;
+    background: var(--bg-3);
     color: var(--t-1);
-    font-size: 0.82rem;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
-    transition: opacity 0.14s, transform 0.14s;
+    transition: background-color 0.14s, color 0.14s;
   }
   .pas-add-btn:hover {
-    opacity: 0.9;
-    transform: translateY(-1px);
+    background: var(--act);
+    color: var(--gold);
   }
   :global([data-theme="light"]) .pas-add-btn {
-    background: #1d1b17;
-    border-color: #1d1b17;
-    color: #f6f2e9;
+    background: var(--bg-in);
+    color: var(--t-1);
+  }
+  :global([data-theme="light"]) .pas-add-btn:hover {
+    background: var(--act);
+    color: var(--gold);
   }
 
   .pas-drawer {

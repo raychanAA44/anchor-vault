@@ -29,10 +29,55 @@
   import LockScreen      from "./lib/components/LockScreen.svelte";
   import QuickAddModal   from "./lib/components/QuickAddModal.svelte";
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
+  import SyncChannelDrawer from "./lib/components/settings/SyncChannelDrawer.svelte";
+  import SshWorkshopDrawer from "./lib/components/vault/SshWorkshopDrawer.svelte";
+  import NhiRotationDrawer from "./lib/components/vault/NhiRotationDrawer.svelte";
+  import { clearNhiTransientState } from "./lib/stores/nhiState.svelte";
 
   // ---- 全局共享状态（Svelte 5 Runes） ----
-  import { appState, clearNotice, closeQuickAdd, closeSecurityAudit, registerVaultLockHandler, showNotice, showToast, togglePrivacyMask } from "./lib/stores/appState.svelte";
+  import {
+    appState,
+    clearNotice,
+    closeQuickAdd,
+    closeSecurityAudit,
+    closeSshWorkshop,
+    closeSyncChannelDrawer,
+    registerVaultLockHandler,
+    setAuditIntegrityAlert,
+    setEmergencyKitStatus,
+    setMaskingMode,
+    showNotice,
+    showToast,
+    togglePrivacyMask,
+  } from "./lib/stores/appState.svelte";
+  import {
+    getAuditChainStatus,
+    getEmergencyKitStatus,
+    type AuditIntegrityAlertDto,
+  } from "./lib/ipc/r5TrustBridge";
+  import { fromRustV6MaskingMode } from "./lib/ipc/v6Bridge";
+  import {
+    clearMcpTransientState,
+    notifyMcpStatusChanged,
+    pushMcpAuthRequest,
+    type McpAuthRequestedEvent,
+    type McpHostStatusDto,
+  } from "./lib/ipc/mcpBridge";
   import { clearClipboardLease } from "./lib/stores/clipboardLease.svelte";
+  import { applyPhysicsCssVars } from "./lib/shared-ux/shared-tokens";
+  import {
+    dispatchBehavior,
+    getAudioContextCreationCount,
+    getMotionBudgetHistory,
+    getMotionBudgetViolationCount,
+    overlayStackState,
+    sharedOverlayCoordinator,
+  } from "./lib/shared-ux/shared-ui";
+  import {
+    advanceAuditClockDays,
+    auditDispositionState,
+    resetAllAuditDispositions, simulateAuditSnapshotDrift,
+  } from "./lib/stores/auditDispositionStore.svelte";
   import {
     navigationStore,
     openDrawer,
@@ -61,12 +106,14 @@
     setVaultSubView,
   } from "./lib/stores/vaultStore.svelte";
   import type { MailOtpBannerDto } from "./lib/types";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { enterLockMode, enterMainMode, getWindowMode, subscribeCloseRequested, subscribeVisibilityBlur } from "./lib/windowMode";
   import {
     disposeLifecycleGuard,
     handleBeforeWindowClose,
     handleVisibilityOrBlurChange,
+    getActiveDirtyGuards,
     type CloseGuardPromptState,
   } from "./lib/lifecycle/lifecycleGuard";
 
@@ -93,6 +140,33 @@
     document.documentElement.setAttribute("data-lang", appState.lang);
   });
 
+  // R5-1 · 主窗 -> 悬浮快取条 跨窗主题与语言实时广播（零 localStorage）
+  $effect(() => {
+    const theme = appState.theme;
+    const lang = appState.lang;
+    if (hasTauriRuntime()) {
+      void emit("vault://ui-prefs-changed", { theme, lang }).catch(() => {});
+    }
+  });
+
+  // R5-1 · 解封进入工作台时静默拉取防篡改审计链与急救卡灾备状态（正常态零弹窗）
+  let trustStatusSynced = $state(false);
+  $effect(() => {
+    if (appState.locked) {
+      trustStatusSynced = false;
+      return;
+    }
+    if (!appState.coldStartOpen && vaultStore.initialized && !trustStatusSynced) {
+      trustStatusSynced = true;
+      if (hasTauriRuntime()) {
+        void Promise.all([
+          getAuditChainStatus().then((a) => setAuditIntegrityAlert(a)).catch(() => {}),
+          getEmergencyKitStatus().then((s) => setEmergencyKitStatus(s)).catch(() => {}),
+        ]);
+      }
+    }
+  });
+
   // R6.3 · 原独立图谱路由无缝重定向至「资产 → 关联」视角，统一 4 主导航心智
   $effect(() => {
     if (appState.page === "graph") {
@@ -108,8 +182,58 @@
   });
   let lastHeartbeat = 0;
 
+  const isRealEmptyVault = $derived(
+    hasTauriRuntime() &&
+      vaultStore.initialized &&
+      vaultStore.entities.length === 0 &&
+      vaultStore.essentials.length === 0,
+  );
+  const showEmptyStage = $derived(
+    appState.demoEmpty ||
+      (appState.page === "overview" && isRealEmptyVault && !appState.emptyStageSkipped),
+  );
+
   /** 真锁 + 前端内存/DOM 擦除：卸载主视图，清空暂存与浮层，并缩回单窗口透明启动器。 */
+  let mainStageEl = $state<HTMLElement | null>(null);
+  let closeGuardEl = $state<HTMLElement | null>(null);
   let closeGuardPrompt = $state<CloseGuardPromptState>({ open: false, dirtyLabels: [] });
+
+  $effect(() => {
+    sharedOverlayCoordinator.attachBackgroundStage(mainStageEl);
+    return () => {
+      sharedOverlayCoordinator.attachBackgroundStage(null);
+    };
+  });
+
+  $effect(() => {
+    const hardGate = appState.locked || (appState.coldStartOpen && hasTauriRuntime() && !vaultStore.initialized);
+    if (hardGate) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "vault-hard-gate",
+        dismissibleByEsc: false,
+        triggersStageRetreat: false,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("vault-hard-gate", tok);
+      };
+    }
+  });
+
+  $effect(() => {
+    if (closeGuardPrompt.open) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "close-guard-modal",
+        containerEl: closeGuardEl,
+        triggersStageRetreat: true,
+        onRequestClose: () => {
+          closeGuardPrompt = { open: false, dirtyLabels: [] };
+        },
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("close-guard-modal", tok);
+      };
+    }
+  });
 
   function handleVaultLocked(morphWindow = true): void {
     appState.locked = true;
@@ -119,6 +243,8 @@
     appState.keymapOpen = false;
     appState.quickAddContext = { open: false };
     appState.securityAuditOpen = false;
+    appState.sshWorkshopOpen = false;
+    appState.syncChannelDrawerOpen = false;
     appState.consoleOpen = false;
     appState.toastVisible = false;
     appState.privacyCurtainActive = false;
@@ -126,6 +252,12 @@
     appState.focusVaultId = null;
     appState.consoleDraft = "";
     clearClipboardLease();
+    clearMcpTransientState();
+    clearNhiTransientState();
+    setAuditIntegrityAlert(null);
+    setEmergencyKitStatus(null);
+    sharedOverlayCoordinator.clearAllOverlays();
+    resetAllAuditDispositions();
     clearNotice();
     vaultReset();
     if (morphWindow) {
@@ -207,6 +339,14 @@
   let unlistenLocked: UnlistenFn | null = null;
   let unlistenMailOtp: UnlistenFn | null = null;
   let unlistenTrayRestore: UnlistenFn | null = null;
+  let unlistenClipboardLease: UnlistenFn | null = null;
+  let unlistenPrivacyMask: UnlistenFn | null = null;
+  let unlistenMcpAuth: UnlistenFn | null = null;
+  let unlistenMcpStatus: UnlistenFn | null = null;
+  let unlistenUnlocked: UnlistenFn | null = null;
+  let unlistenNativeWake: UnlistenFn | null = null;
+  let unlistenAuditAlert: UnlistenFn | null = null;
+  let unlistenUiPrefsReq: UnlistenFn | null = null;
 
   /** 被动验证码横幅：严格按后端会话纪元过滤，丢弃旧会话 / 锁屏态事件，零明文落前端。 */
   function handleMailOtpEvent(payload: MailOtpBannerDto): void {
@@ -219,8 +359,12 @@
 
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+    applyPhysicsCssVars(document.documentElement, "desktop");
     registerVaultLockHandler(triggerManualLock);
     const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
+      if (hidden) {
+        clearClipboardLease();
+      }
       void handleVisibilityOrBlurChange(hidden, lifecycleHandlers);
     });
     const unsubCloseReq = subscribeCloseRequested(() => {
@@ -228,7 +372,7 @@
     });
     const onBeforeUnload = (ev: BeforeUnloadEvent) => {
       clearClipboardLease();
-      if (!appState.locked && closeGuardPrompt.open) {
+      if (!appState.locked && getActiveDirtyGuards().length > 0) {
         ev.preventDefault();
         ev.returnValue = "";
       }
@@ -239,10 +383,61 @@
     } else {
       window.setTimeout(() => { showBootSplash = false; }, 520);
     }
+    const cleanupAll = () => {
+      registerVaultLockHandler(null);
+      unsubVisBlur();
+      unsubCloseReq();
+      disposeLifecycleGuard();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unlistenLocked?.();
+      unlistenLocked = null;
+      unlistenMailOtp?.();
+      unlistenMailOtp = null;
+      unlistenTrayRestore?.();
+      unlistenTrayRestore = null;
+      unlistenClipboardLease?.();
+      unlistenClipboardLease = null;
+      unlistenPrivacyMask?.();
+      unlistenPrivacyMask = null;
+      unlistenMcpAuth?.();
+      unlistenMcpAuth = null;
+      unlistenMcpStatus?.();
+      unlistenMcpStatus = null;
+      unlistenUnlocked?.();
+      unlistenUnlocked = null;
+      unlistenNativeWake?.();
+      unlistenNativeWake = null;
+      unlistenAuditAlert?.();
+      unlistenAuditAlert = null;
+      unlistenUiPrefsReq?.();
+      unlistenUiPrefsReq = null;
+    };
     if (!hasTauriRuntime()) {
       // 纯浏览器预览：不强制锁屏/冷启动，直接渲染四视图 + 控制台。
       appState.locked = false;
-      return;
+      (window as unknown as Record<string, unknown>).__ANCHOR_R7B_DIAG__ = {
+        getMotionBudgetViolationCount,
+        getMotionBudgetHistory,
+        getAudioContextCreationCount,
+        advanceAuditClockDays,
+        resetAllAuditDispositions,
+        getAuditDispositions: () => auditDispositionState.dispositions,
+        simulateAuditSnapshotDrift,
+        getOverlaySnapshot: () => sharedOverlayCoordinator.getSnapshot(),
+        testSessionTokenIsolation: async (windowMs = 120) => {
+          const id = "recovery-reveal:session-token-probe";
+          let staleFired = false;
+          const tok1 = sharedOverlayCoordinator.pushOverlay({ id, triggersStageRetreat: false, dismissibleByEsc: false, onRequestClose: () => {} });
+          sharedOverlayCoordinator.scheduleSessionTimeout(id, tok1, windowMs, () => { staleFired = true; });
+          sharedOverlayCoordinator.popOverlay(id, tok1);
+          const tok2 = sharedOverlayCoordinator.pushOverlay({ id, triggersStageRetreat: false, dismissibleByEsc: false, onRequestClose: () => {} });
+          await new Promise((r) => setTimeout(r, windowMs + 70));
+          const newOverlayStillOpen = sharedOverlayCoordinator.getSnapshot().ids.includes(id);
+          sharedOverlayCoordinator.popOverlay(id, tok2);
+          return { tok1, tok2, staleTimerBlocked: !staleFired, newOverlayStillOpen };
+        },
+      };
+      return cleanupAll;
     }
     void listen("vault://locked", () => {
       handleVaultLocked();
@@ -260,6 +455,73 @@
       }
     }).then((fn) => {
       unlistenTrayRestore = fn;
+    }).catch(() => {});
+    void listen<{ active?: boolean; cleared?: boolean; ttl_secs?: number }>(
+      "vault://clipboard-lease-changed",
+      (event) => {
+        const payload = event.payload;
+        if (!payload || payload.cleared === true || payload.active === false) {
+          clearClipboardLease();
+        }
+      },
+    ).then((fn) => {
+      unlistenClipboardLease = fn;
+    }).catch(() => {});
+    void listen<{ mode?: string; masking_mode?: string; enabled?: boolean }>(
+      "vault://privacy-mask-changed",
+      (event) => {
+        const payload = event.payload;
+        const rawMode = payload?.masking_mode ?? payload?.mode;
+        if (typeof rawMode === "string") {
+          setMaskingMode(fromRustV6MaskingMode(rawMode), { skipIpc: true });
+        } else if (typeof payload?.enabled === "boolean") {
+          setMaskingMode(payload.enabled ? "full" : "head_tail", { skipIpc: true });
+        }
+      },
+    ).then((fn) => {
+      unlistenPrivacyMask = fn;
+    }).catch(() => {});
+    void listen<McpAuthRequestedEvent>("vault://mcp-auth-requested", (event) => {
+      if (appState.locked) return;
+      pushMcpAuthRequest(event.payload);
+    }).then((fn) => {
+      unlistenMcpAuth = fn;
+    }).catch(() => {});
+    void listen<McpHostStatusDto>("vault://mcp-status-changed", (event) => {
+      if (appState.locked) return;
+      notifyMcpStatusChanged(event.payload);
+    }).then((fn) => {
+      unlistenMcpStatus = fn;
+    }).catch(() => {});
+    void listen("vault://unlocked", () => {
+      if (appState.locked) {
+        appState.locked = false;
+        void bootstrap().catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenUnlocked = fn;
+    }).catch(() => {});
+    void listen("vault://native-wake-requested", () => {
+      const win = getCurrentWindow();
+      void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
+    }).then((fn) => {
+      unlistenNativeWake = fn;
+    }).catch(() => {});
+    void listen<AuditIntegrityAlertDto>("vault://audit-integrity-alert", (event) => {
+      if (appState.locked) return;
+      if (event.payload?.status === "broken") {
+        setAuditIntegrityAlert(event.payload);
+      }
+    }).then((fn) => {
+      unlistenAuditAlert = fn;
+    }).catch(() => {});
+    void listen("vault://ui-prefs-request", () => {
+      void emit("vault://ui-prefs-changed", {
+        theme: appState.theme,
+        lang: appState.lang,
+      }).catch(() => {});
+    }).then((fn) => {
+      unlistenUiPrefsReq = fn;
     }).catch(() => {});
     // 冷启动路由：不开库探测信封状态，绝不先开 DB。
     void probeEnvelope().then((probe) => {
@@ -310,19 +572,7 @@
         retry: true,
       });
     });
-    return () => {
-      registerVaultLockHandler(null);
-      unsubVisBlur();
-      unsubCloseReq();
-      disposeLifecycleGuard();
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      unlistenLocked?.();
-      unlistenLocked = null;
-      unlistenMailOtp?.();
-      unlistenMailOtp = null;
-      unlistenTrayRestore?.();
-      unlistenTrayRestore = null;
-    };
+    return cleanupAll;
   });
 
   // 节流用户活跃心跳：Tauri 内、未锁定、非冷启动时每 ~10s 上报一次。
@@ -343,15 +593,29 @@
     if (stage) stage.scrollTop = 0;
   });
 
-  // 隐私遮蔽微动效：切换遮蔽时触发顶沿 1.5px 暗金流光（P2-02）
+  // 隐私遮蔽微动效：切换遮蔽时触发单次 280ms 纯合成层扫描波（R7-A）
   let pulseSweep = $state(false);
+  let privacyWaveSeq = $state(0);
+  let privacyWaveActive = $state(false);
   let _sweepTimer: ReturnType<typeof setTimeout> | null = null;
   function triggerTopSweep(): void {
     pulseSweep = false;
+    privacyWaveActive = false;
     queueMicrotask(() => {
       pulseSweep = true;
+      if (appState.mask) {
+        privacyWaveSeq += 1;
+        privacyWaveActive = true;
+        clearClipboardLease();
+        dispatchBehavior("lock", { target: "privacy-shield" });
+      } else {
+        dispatchBehavior("restore", { target: "privacy-shield" });
+      }
       if (_sweepTimer) clearTimeout(_sweepTimer);
-      _sweepTimer = setTimeout(() => { pulseSweep = false; }, 420);
+      _sweepTimer = setTimeout(() => {
+        pulseSweep = false;
+        privacyWaveActive = false;
+      }, 300);
     });
   }
 
@@ -523,6 +787,8 @@
       return true;
     }
     if (appState.quickAddContext.open) { closeQuickAdd(); return true; }
+    if (appState.syncChannelDrawerOpen) { closeSyncChannelDrawer(); return true; }
+    if (appState.sshWorkshopOpen) { closeSshWorkshop(); return true; }
     if (appState.securityAuditOpen) { closeSecurityAudit(); return true; }
     if (appState.paletteOpen) { appState.paletteOpen = false; return true; }
     if (appState.keymapOpen) { appState.keymapOpen = false; return true; }
@@ -549,8 +815,9 @@
     // 用户活跃心跳（节流 ~10s；锁屏/冷启动态由 noteActivity 内部短路）。
     noteActivity();
 
-    // Esc 统一退栈
+    // Esc 统一退栈（若 OverlayCoordinator 已在捕获阶段消费，禁止二次退栈）
     if (e.key === "Escape") {
+      if (e.defaultPrevented) return;
       if (closeTopmost()) { e.preventDefault(); return; }
       if (!inField) { appState.consoleOpen = false; return; }
     }
@@ -702,6 +969,12 @@
   {/if}
   <!-- 进度脉冲条 / 顶沿 1.5px 暗金流光 -->
   <div id="pulse-line" class:active={vaultStore.pasteCompiling} class:sweep={pulseSweep}></div>
+  {#if privacyWaveActive}
+    {#key privacyWaveSeq}
+      <div class="av-privacy-wave" data-privacy-wave="active" aria-hidden="true"></div>
+    {/key}
+  {/if}
+  <span class="av-sr-live" aria-live="polite" aria-atomic="true">{appState.privacyAnnouncement}</span>
   {#if copyBarActive}
     {#key appState.copyPulseSeq}
       <div class="copy-ttl-bar" style={`--copy-ttl:${appState.copyPulseTtlSecs || 30}s`} aria-hidden="true"></div>
@@ -714,7 +987,7 @@
   <NoticeBar />
 
   <!-- 主舞台 1fr（行2）· 顶部含返回沿（行内 24px，不占顶栏预算） -->
-  <main id="main-stage">
+  <main id="main-stage" bind:this={mainStageEl} class:av-stage-retreated={overlayStackState.stageRetreatActive} data-overlay-depth={overlayStackState.depth}>
     {#if navigationStore.returnStack.length > 0 && !appState.locked}
       <div class="return-rail" role="status">
         <span class="return-dot" aria-hidden="true"></span>
@@ -727,7 +1000,7 @@
       </div>
     {/if}
     {#if !appState.locked && !(hasTauriRuntime() && appState.coldStartOpen && vaultStore.probeStatus?.envelope_status !== "unlocked")}
-    {#if appState.demoEmpty}
+    {#if showEmptyStage}
       <EmptyState view={appState.page} />
     {:else if appState.page === "overview"}
       <ViewOverview />
@@ -814,6 +1087,9 @@
   <KeymapOverlay />
   <QuickAddModal />
   <SecurityAuditDrawer />
+  <SyncChannelDrawer />
+  <SshWorkshopDrawer />
+  <NhiRotationDrawer />
   <ColdStart />
   <LockScreen />
 
@@ -843,6 +1119,7 @@
   {#if closeGuardPrompt.open}
     <div class="av-close-guard-bg" role="presentation">
       <div
+        bind:this={closeGuardEl}
         class="av-close-guard-card"
         role="alertdialog"
         aria-modal="true"
@@ -929,7 +1206,7 @@
   .paste-select {
     height: 24px; max-width: 240px;
     background: var(--bg-1); color: var(--t-2);
-    border: 1px solid var(--l-2); border-radius: 2px;
+    border: 1px solid var(--l-2); border-radius: 5px;
     font-size: 12px; line-height: 1.45;
     padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     flex-shrink: 0;
@@ -1066,5 +1343,66 @@
     justify-content: flex-end;
     gap: 8px;
     margin-top: 4px;
+  }
+
+  /* R7-A · OverlayCoordinator 零模糊舞台退避（纯 transform + opacity，严格 0 零毛玻璃） */
+  :global(#app) {
+    overflow: hidden;
+  }
+  :global(#app > #main-stage) {
+    transform-origin: center center;
+    transition:
+      transform var(--av-t3, 260ms) var(--av-ease-retreat, cubic-bezier(0.24, 0.88, 0.32, 1)),
+      opacity var(--av-t3, 260ms) var(--av-ease-retreat, cubic-bezier(0.24, 0.88, 0.32, 1));
+  }
+  :global(#app > #main-stage.av-stage-retreated) {
+    transform: scale(var(--av-stage-retreat-scale, 0.986));
+    opacity: 0.92;
+  }
+
+  /* R7-A · ⌘. 单次 280ms 公共防窥细光扫描波（纯合成层） */
+  .av-privacy-wave {
+    pointer-events: none;
+    position: fixed;
+    inset: 0;
+    z-index: 234;
+    overflow: hidden;
+  }
+  .av-privacy-wave::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 3px;
+    background: linear-gradient(90deg, transparent 0%, #caa862 50%, transparent 100%);
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
+    animation: av-privacy-sweep 280ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+  }
+  :global([data-theme="light"]) .av-privacy-wave::after {
+    background: linear-gradient(90deg, transparent 0%, #73500e 50%, transparent 100%);
+  }
+  @keyframes av-privacy-sweep {
+    0% { transform: translate3d(-100%, 0, 0); opacity: 0; }
+    20% { opacity: 0.95; }
+    85% { opacity: 0.85; }
+    100% { transform: translate3d(100%, 0, 0); opacity: 0; }
+  }
+  .av-sr-live {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(#app > #main-stage) { transition: none; }
+    :global(#app > #main-stage.av-stage-retreated) { transform: none; opacity: 0.96; }
+    .av-privacy-wave::after { animation: none; opacity: 0; }
   }
 </style>

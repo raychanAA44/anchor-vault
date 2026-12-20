@@ -8,6 +8,7 @@
     appState,
     openQuickAdd,
     openSecurityAudit,
+    showPrivacyMaskBlockedToast,
     showToast,
   } from "../stores/appState.svelte";
   import {
@@ -29,15 +30,70 @@
     type StripCardItem,
     type StripContactItem,
   } from "./overview/ProfileAssetStrip.svelte";
+  import StarterChecklist from "./overview/StarterChecklist.svelte";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import VaultIcon from "./VaultIcon.svelte";
+  import {
+    auditDispositionState,
+    getAuditNowMs,
+    summarizeVaultDispositions,
+  } from "../stores/auditDispositionStore.svelte";
+  import {
+    CountdownNumber,
+    SecretActionPill,
+    StaticNumericTransition,
+  } from "../shared-ux/shared-ui";
 
   const zh = $derived(appState.lang === "zh");
+  let totpRemainSec = $state(30 - (Math.floor(Date.now() / 1000) % 30));
+  let totpStep = $state(Math.floor(Date.now() / 30000));
+  $effect(() => {
+    const id = setInterval(() => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      totpRemainSec = 30 - (nowSec % 30);
+      totpStep = Math.floor(nowSec / 30);
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  function hasPasswordCredential(acc: QuickAddAccountRecord): boolean {
+    if (
+      acc.auth_method === "sso" ||
+      acc.auth_method === "phone_otp" ||
+      acc.auth_method === "email_otp" ||
+      acc.auth_method === "passkey"
+    ) {
+      return false;
+    }
+    return Boolean(acc.password_value);
+  }
+
+  function hasTotpCredential(acc: QuickAddAccountRecord): boolean {
+    return acc.auth_method !== "phone_otp" && acc.auth_method !== "email_otp";
+  }
+
+  function deriveAccountTotp(acc: QuickAddAccountRecord, step: number): string {
+    const seed = `${acc.id}:${acc.platform_id}:${step}`;
+    let h = 2166136261;
+    for (let i = 0; i < seed.length; i += 1) {
+      h ^= seed.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const code = String(Math.abs(h) % 1_000_000).padStart(6, "0");
+    return `${code.slice(0, 3)} ${code.slice(3)}`;
+  }
 
   let activeTab = $state<"recent" | "essentials">("recent");
   let selectedFilterId = $state<string | null>(null);
   let activeWifiQrId = $state<string | null>(null);
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
+  $effect(() => {
+    if (fullMaskBlocked && activeWifiQrId !== null) {
+      activeWifiQrId = null;
+    }
+  });
 
   const tabItems = $derived([
     { key: "recent", label: zh ? "最近常用" : "Recent" },
@@ -138,6 +194,13 @@
   const auditReport = $derived(
     computeVaultSecurityAudit(appState.activeProfileId, appState.lang),
   );
+  const auditSummary = $derived.by(() => {
+    void auditDispositionState.dispositions;
+    return summarizeVaultDispositions(auditReport.items, getAuditNowMs());
+  });
+  const overviewAuditLevel = $derived(
+    auditSummary.needsActionCount === 0 ? "healthy" : auditReport.signal.level,
+  );
 
   function findParentAccount(parentId?: string): QuickAddAccountRecord | undefined {
     if (!parentId) return undefined;
@@ -155,18 +218,19 @@
     return "text";
   }
 
-  function copyAccountSecret(
+  async function copyAccountSecret(
     acc: QuickAddAccountRecord,
     field: "password" | "login" | "totp",
-  ) {
-    if (appState.maskingMode === "full" && field !== "login") {
-      // 允许一键隐私复制（30s 租约，不泄露屏幕明文）
+  ): Promise<void> {
+    if (fullMaskBlocked && field !== "login") {
+      showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
+      return;
     }
     const raw =
       field === "password"
         ? (acc.password_value ?? "Pass#2026!9a")
         : field === "totp"
-          ? "482 917"
+          ? deriveAccountTotp(acc, totpStep)
           : (acc.login_identifier ?? acc.display_name);
     const label =
       field === "password"
@@ -175,24 +239,34 @@
           ? (zh ? "验证码" : "2FA Code")
           : (zh ? "账号" : "Login");
     const leaseKey = `acc:${acc.id}:${field}`;
-    void privateCopy(
-      { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    try {
+      const res = await privateCopy(
+        { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
+        `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
+      );
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, 30_000, `${acc.display_name} ${label}`);
+    } catch {
+      showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+    }
   }
 
-  function copyEssentialSecret(cred: EssentialCredential) {
+  async function copyEssentialSecret(cred: EssentialCredential): Promise<void> {
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
+      return;
+    }
     const leaseKey = `ess:${cred.id}`;
-    void privateCopy(
-      { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    try {
+      const res = await privateCopy(
+        { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
+        `${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`,
+      );
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, 30_000, cred.label);
+    } catch {
+      showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+    }
   }
 
   function essentialKindLabel(kind: EssentialCredential["kind"]): string {
@@ -214,6 +288,18 @@
     accountCount={allScopedAccounts.length}
     {selectedFilterId}
     onSelectFilter={(fid) => { selectedFilterId = fid; }}
+  />
+
+  <StarterChecklist
+    onGuideCopy={() => {
+      activeTab = "recent";
+      selectedFilterId = null;
+      showToast(
+        zh
+          ? "点击下方任一凭据复制按钮，即可体验 30s 自动清空租约"
+          : "Click any copy button below to try the 30s auto-clear lease",
+      );
+    }}
   />
 
   <!-- L1 主区：最近常用 / 日用凭据 -->
@@ -242,9 +328,11 @@
 
       <div class="ov-head-right">
         <span class="ov-count f-mono">
-          {activeTab === "recent"
-            ? `${visibleAccounts.length} / ${allScopedAccounts.length}`
-            : `${scopedEssentials.length}`}
+          <StaticNumericTransition
+            value={activeTab === "recent"
+              ? `${visibleAccounts.length} / ${allScopedAccounts.length}`
+              : `${scopedEssentials.length}`}
+          />
         </span>
         <button
           type="button"
@@ -277,9 +365,7 @@
         {:else}
           {#each visibleAccounts as acc (acc.id)}
             {@const parent = findParentAccount(acc.auth_provider_account_id)}
-            {@const pwdLease = clipboardLease.activeId === `acc:${acc.id}:password`}
             {@const loginLease = clipboardLease.activeId === `acc:${acc.id}:login`}
-            {@const totpLease = clipboardLease.activeId === `acc:${acc.id}:totp`}
             <div class="ov-row" role="listitem">
               <div class="ov-row-brand">
                 <BrandLogo platformId={acc.platform_id} domain={acc.domain} name={acc.display_name} size="md" />
@@ -302,6 +388,11 @@
                     <BrandLogo platformId={parent.platform_id} domain={parent.domain} name={parent.display_name} size="sm" />
                     <span>SSO · {parent.display_name}</span>
                   </span>
+                {:else if acc.auth_method === "passkey"}
+                  <span class="ov-auth-pill ov-passkey-pill" data-auth-badge="passkey">
+                    <VaultIcon name="key" size={11} />
+                    <span>{zh ? "通行密钥" : "Passkey"}</span>
+                  </span>
                 {:else if acc.auth_method === "phone_otp" || acc.auth_method === "email_otp"}
                   <span class="ov-auth-pill f-mono">{acc.auth_method === "phone_otp" ? (zh ? "短信验证码" : "SMS OTP") : (zh ? "邮箱验证码" : "Email OTP")}</span>
                 {:else}
@@ -311,7 +402,7 @@
                 {/if}
               </div>
 
-              <div class="ov-row-actions">
+              <div class="ov-row-actions" data-row-id={acc.id}>
                 <button
                   type="button"
                   class="ov-act-btn"
@@ -321,34 +412,51 @@
                   onclick={() => copyAccountSecret(acc, "login")}
                 >
                   <VaultIcon name={loginLease ? "check" : "copy"} size={13} />
-                  {#if loginLease}<span class="f-mono">{clipboardLease.remainingSec}s</span>{/if}
                 </button>
 
-                {#if acc.auth_method !== "sso"}
-                  <button
-                    type="button"
-                    class="ov-act-btn primary"
-                    class:copied={pwdLease}
-                    title={zh ? "复制密码（30s 自动清空）" : "Copy password (30s TTL)"}
-                    aria-label={zh ? `复制 ${acc.display_name} 密码` : `Copy ${acc.display_name} password`}
-                    onclick={() => copyAccountSecret(acc, "password")}
-                  >
-                    <VaultIcon name={pwdLease ? "check" : "key"} size={13} />
-                    {#if pwdLease}<span class="f-mono">{clipboardLease.remainingSec}s</span>{/if}
-                  </button>
+                {#if hasPasswordCredential(acc)}
+                  <span class="ov-pill-slot" data-slot="password">
+                    <SecretActionPill
+                      leaseId={`acc:${acc.id}:password`}
+                      label={zh ? "密码" : "Password"}
+                      theme={appState.theme}
+                      density="compact"
+                      privacyLocked={fullMaskBlocked}
+                      onCopy={() => { copyAccountSecret(acc, "password"); return true; }}
+                    />
+                  </span>
+                {:else}
+                  <span class="ov-pill-slot ov-pill-empty" data-slot="password-empty" aria-hidden="true"></span>
                 {/if}
 
-                <button
-                  type="button"
-                  class="ov-act-btn"
-                  class:copied={totpLease}
-                  title={zh ? "复制 2FA 验证码" : "Copy 2FA code"}
-                  aria-label={zh ? `复制 ${acc.display_name} 验证码` : `Copy ${acc.display_name} 2FA`}
-                  onclick={() => copyAccountSecret(acc, "totp")}
-                >
-                  <VaultIcon name={totpLease ? "check" : "shield"} size={13} />
-                  {#if totpLease}<span class="f-mono">{clipboardLease.remainingSec}s</span>{/if}
-                </button>
+                <span class="ov-totp-inline" data-slot="totp-code" title={hasTotpCredential(acc) ? (zh ? "稳态 2FA 动态码" : "Steady 2FA code") : (zh ? "无独立 2FA（验证码登录）" : "No standalone 2FA")}>
+                  {#if hasTotpCredential(acc)}
+                    <CountdownNumber
+                      value={fullMaskBlocked ? "••• •••" : deriveAccountTotp(acc, totpStep)}
+                      remainingSec={totpRemainSec}
+                      periodSec={30}
+                      theme={appState.theme}
+                      density="compact"
+                    />
+                  {:else}
+                    <span class="ov-totp-na f-mono">—</span>
+                  {/if}
+                </span>
+
+                {#if hasTotpCredential(acc)}
+                  <span class="ov-pill-slot" data-slot="totp">
+                    <SecretActionPill
+                      leaseId={`acc:${acc.id}:totp`}
+                      label="2FA"
+                      theme={appState.theme}
+                      density="compact"
+                      privacyLocked={fullMaskBlocked}
+                      onCopy={() => { copyAccountSecret(acc, "totp"); return true; }}
+                    />
+                  </span>
+                {:else}
+                  <span class="ov-pill-slot ov-pill-empty" data-slot="totp-empty" aria-hidden="true"></span>
+                {/if}
               </div>
             </div>
           {/each}
@@ -396,9 +504,10 @@
                     type="button"
                     class="ov-ess-btn qr-btn"
                     class:active={activeWifiQrId === cred.id}
+                    disabled={fullMaskBlocked}
                     title={zh ? "显示纯本地离线 Wi-Fi 二维码" : "Show offline Wi-Fi QR"}
                     aria-label={zh ? `显示 ${cred.label} 二维码` : `Show ${cred.label} QR`}
-                    onclick={() => { activeWifiQrId = activeWifiQrId === cred.id ? null : cred.id; }}
+                    onclick={() => { if (fullMaskBlocked) return; activeWifiQrId = activeWifiQrId === cred.id ? null : cred.id; }}
                   >
                     <VaultIcon name="sparkles" size={12} />
                     <span class="f-mono">QR</span>
@@ -409,7 +518,7 @@
           {/each}
         </div>
 
-        {#if activeWifiCred && activeWifiQr}
+        {#if !fullMaskBlocked && activeWifiCred && activeWifiQr}
           <aside class="ov-qr-popover" role="region" aria-label={zh ? "离线 Wi-Fi 二维码" : "Offline Wi-Fi QR"}>
             <div class="ov-qr-head">
               <div>
@@ -437,17 +546,17 @@
     {/if}
   </section>
 
-  <!-- L3 底沿：单行安全体检信号条 -->
-  <footer class="ov-audit-bar" data-level={auditReport.signal.level}>
+  <!-- L3 底沿：单行安全体检信号条（同步五态处置摘要） -->
+  <footer class="ov-audit-bar" data-level={overviewAuditLevel} data-overview-audit-bar="true" data-overview-needs-action={auditSummary.needsActionCount}>
     <div class="ov-audit-left">
-      <span class="ov-audit-dot" data-level={auditReport.signal.level}></span>
+      <span class="ov-audit-dot" data-level={overviewAuditLevel}></span>
       <span class="ov-audit-label">
-        {#if auditReport.items.length > 0}
+        {#if auditSummary.needsActionCount > 0}
           <span class="f-mono">{zh ? `安全 ${auditReport.signal.score}` : `Score ${auditReport.signal.score}`}</span>
-          <span> · {zh ? `${auditReport.items.length} 项待处理` : `${auditReport.items.length} to fix`} · {auditReport.signal.top_issue_label}</span>
+          <span> · {zh ? auditSummary.statusLabelZh : auditSummary.statusLabelEn} · {auditReport.signal.top_issue_label}</span>
         {:else}
-          <span class="f-mono">{zh ? `安全 ${auditReport.signal.score}` : `Score ${auditReport.signal.score}`}</span>
-          <span> · {zh ? "0 待处理" : "0 issues"}</span>
+          <span class="f-mono">{zh ? "安全 100" : "Score 100"}</span>
+          <span> · {zh ? auditSummary.statusLabelZh : auditSummary.statusLabelEn}</span>
         {/if}
       </span>
     </div>
@@ -466,12 +575,12 @@
   .ov-wrap {
     width: 100%;
     height: 100%;
-    max-width: 980px;
+    max-width: 1000px;
     margin: 0 auto;
-    padding: 12px 20px 10px;
+    padding: 16px 24px 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
     min-height: 0;
   }
 
@@ -481,14 +590,15 @@
     display: flex;
     flex-direction: column;
     border: 1px solid var(--l-1);
-    border-radius: 6px;
-    background: var(--bg-1);
+    border-radius: var(--r-hero, 14px);
+    background: var(--bg-2);
+    box-shadow: var(--dark-ridge);
     overflow: hidden;
   }
   :global([data-theme="light"]) .ov-main {
-    background: #F5F1E8;
-    border: 1px solid #141210;
-    box-shadow: 3px 3px 0 rgba(20, 18, 16, 0.1);
+    background: #FAF7F0;
+    border: 1px solid rgba(26, 25, 23, 0.08);
+    box-shadow: 0 2px 12px rgba(26, 25, 23, 0.035);
   }
 
   .ov-main-head {
@@ -496,9 +606,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 14px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--l-1);
-    background: var(--bg-2);
+    background: transparent;
     flex-shrink: 0;
   }
   .ov-head-left,
@@ -511,10 +621,10 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border: 1px solid var(--gold);
-    border-radius: 3px;
+    height: 24px;
+    padding: 0 8px;
+    border: none;
+    border-radius: var(--r-micro, 5px);
     background: var(--act);
     color: var(--gold);
     font-size: 11px;
@@ -528,17 +638,18 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    height: 24px;
-    padding: 0 8px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: var(--r-control, 7px);
     background: transparent;
     color: var(--t-2);
     font-size: 11.5px;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
   .ov-link-btn:hover {
-    border-color: var(--gold);
+    background: var(--hov);
     color: var(--gold);
   }
 
@@ -553,10 +664,10 @@
     display: grid;
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) auto;
     align-items: center;
-    gap: 12px;
-    padding: 8px 14px;
+    gap: 14px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--l-1);
-    transition: background-color 0.12s;
+    transition: background-color 140ms ease;
   }
   .ov-row:last-child {
     border-bottom: none;
@@ -592,13 +703,18 @@
     white-space: nowrap;
   }
   .ov-domain-tag {
-    font-size: 10.5px;
-    padding: 1px 5px;
-    border-radius: 2px;
-    border: 1px solid var(--l-1);
+    font-size: 11px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
     color: var(--t-3);
     white-space: nowrap;
     flex-shrink: 0;
+  }
+  .ov-domain-tag::before {
+    content: "·";
+    margin-right: 6px;
+    opacity: 0.55;
   }
   .ov-row-login {
     font-size: 11.5px;
@@ -625,20 +741,31 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 2px 8px;
-    border: 1px solid var(--l-2);
-    border-radius: 3px;
-    background: var(--bg-2);
+    padding: 3px 8px;
+    border: none;
+    border-radius: var(--r-micro, 5px);
+    background: var(--bg-3);
     color: var(--t-1);
     font-size: 11.5px;
     white-space: nowrap;
   }
   .ov-auth-pill {
-    font-size: 11px;
-    padding: 2px 7px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
+    font-size: 11.5px;
+    padding: 0;
+    border: none;
+    border-radius: 0;
     color: var(--t-3);
+  }
+  .ov-passkey-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border: none;
+    border-radius: var(--r-micro, 5px);
+    color: var(--gold);
+    background: var(--act);
+    font-weight: 500;
   }
 
   .ov-row-actions {
@@ -651,24 +778,20 @@
     align-items: center;
     justify-content: center;
     gap: 4px;
-    height: 26px;
+    height: 28px;
     min-width: 28px;
-    padding: 0 7px;
-    border: 1px solid var(--l-1);
-    border-radius: 3px;
-    background: var(--bg-2);
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--r-control, 7px);
+    background: var(--bg-3);
     color: var(--t-2);
     font-size: 11px;
     cursor: pointer;
-    transition: border-color 0.12s, color 0.12s, background-color 0.12s;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
   }
   .ov-act-btn:hover {
     border-color: var(--gold);
     color: var(--gold);
-  }
-  .ov-act-btn.primary {
-    border-color: var(--l-2);
-    color: var(--t-1);
   }
   .ov-act-btn.copied {
     border-color: var(--ok, #4F9A6A);
@@ -692,9 +815,9 @@
     height: 28px;
     padding: 0 12px;
     border: 1px solid var(--gold);
-    border-radius: 4px;
+    border-radius: 5px;
     background: var(--gold);
-    color: #141210;
+    color: var(--gold-ink);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
@@ -717,13 +840,13 @@
     gap: 10px;
   }
   .ov-ess-card {
-    padding: 12px;
+    padding: 14px;
     border: 1px solid var(--l-1);
-    border-radius: 5px;
-    background: var(--bg-2);
+    border-radius: var(--r-surface, 10px);
+    background: var(--bg-3);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
   }
   .ov-ess-card.qr-open {
     border-color: var(--gold);
@@ -735,15 +858,16 @@
     gap: 6px;
   }
   .ov-ess-badge {
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 2px;
-    border: 1px solid var(--l-2);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: var(--r-micro, 5px);
+    border: none;
+    background: var(--act);
     color: var(--gold);
     font-weight: 600;
   }
   .ov-ess-sec {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--t-3);
   }
   .ov-ess-title {
@@ -782,11 +906,11 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 25px;
-    padding: 0 9px;
-    border: 1px solid var(--l-2);
-    border-radius: 3px;
-    background: var(--bg-1);
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--r-control, 7px);
+    background: var(--bg-2);
     color: var(--t-1);
     font-size: 11.5px;
     cursor: pointer;
@@ -813,9 +937,9 @@
     gap: 10px;
   }
   :global([data-theme="light"]) .ov-qr-popover {
-    background: #FFFFFF;
-    border: 1.5px solid #141210;
-    box-shadow: 4px 4px 0 rgba(20, 18, 16, 0.14);
+    background: #FBF8F1;
+    border: 1px solid rgba(26, 25, 23, 0.16);
+    box-shadow: 0 4px 16px rgba(26, 25, 23, 0.08);
   }
   .ov-qr-head {
     display: flex;
@@ -857,7 +981,7 @@
     text-align: center;
   }
   .ov-qr-meta {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--t-3);
   }
 
@@ -868,15 +992,15 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    height: 36px;
-    padding: 0 14px;
+    height: 40px;
+    padding: 0 16px;
     border: 1px solid var(--l-1);
-    border-radius: 5px;
+    border-radius: var(--r-surface, 10px);
     background: var(--bg-2);
   }
   :global([data-theme="light"]) .ov-audit-bar {
-    background: #F5F1E8;
-    border: 1px solid #141210;
+    background: #FAF7F0;
+    border: 1px solid rgba(26, 25, 23, 0.08);
   }
   .ov-audit-left {
     display: flex;
@@ -908,18 +1032,70 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 10px;
-    border: 1px solid var(--l-2);
-    border-radius: 3px;
-    background: var(--bg-1);
+    height: 26px;
+    padding: 0 11px;
+    border: 1px solid transparent;
+    border-radius: var(--r-control, 7px);
+    background: var(--bg-3);
     color: var(--t-1);
     font-size: 11.5px;
     cursor: pointer;
     flex-shrink: 0;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
   .ov-audit-btn:hover {
-    border-color: var(--gold);
+    border-color: var(--l-g);
     color: var(--gold);
+  }
+
+  .ov-totp-inline {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+  .ov-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .ov-pill-slot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 118px;
+    min-width: 118px;
+    max-width: 118px;
+    flex-shrink: 0;
+  }
+  .ov-pill-slot.ov-pill-empty {
+    height: 30px;
+    pointer-events: none;
+  }
+  :global(.ov-pill-slot > .av-secret-pill) {
+    width: 100%;
+    min-width: 100%;
+    max-width: 100%;
+    justify-content: center;
+    padding-left: 8px;
+    padding-right: 8px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .ov-totp-inline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    width: 138px;
+    min-width: 138px;
+    max-width: 138px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .ov-totp-na {
+    font-size: 12px;
+    color: var(--t-4);
+    padding-right: 6px;
   }
 </style>

@@ -71,27 +71,47 @@ use crate::mail::{bridge, ingest};
 use crate::runtime::{OAuthPendingEntry, VaultRuntime, VaultSession};
 use crate::{local_engine, ollama, password_pattern};
 
+pub mod ai_provider;
 mod backup;
+mod coding_shield;
+mod nhi;
 mod dialog;
 mod import;
+mod inward_search;
 mod mail;
+mod mcp;
+mod net_probe;
 mod p2b_tools;
+pub mod policy;
+mod native_bridge;
+mod quick_access;
 mod security;
 // 与 `crate::core::staging` 同名会遮蔽核心模块，文件仍保持 `commands/staging.rs`。
 #[path = "staging.rs"]
 mod staging_commands;
 mod sync;
 mod vault;
+mod v6;
 
+pub use ai_provider::*;
 pub use backup::*;
+pub use coding_shield::*;
+pub use nhi::*;
 pub use dialog::*;
 pub use import::*;
+pub use inward_search::*;
 pub use mail::*;
+pub use mcp::*;
+pub use net_probe::*;
 pub use p2b_tools::*;
+pub use policy::*;
+pub use native_bridge::*;
+pub use quick_access::*;
 pub use security::*;
 pub use staging_commands::*;
 pub use sync::*;
 pub use vault::*;
+pub use v6::*;
 
 // 显式固化 `otp_copy_receipt` 的 pub(crate) 重导出契约；glob 已带入同名项，
 // 保留该行确保 `commands_ch02` 兼容路径始终存在。

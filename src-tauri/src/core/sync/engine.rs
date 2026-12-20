@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,12 +42,15 @@ use super::delta::{
 use super::identity::{
     self, DeviceIdentity, META_CONFIG_JSON, META_EXPORT_STATE_JSON, META_VERIFIED_HISTORY_JSON,
 };
+use super::webdav::{self, WebDavClient, WebDavCredentials};
 use super::{
-    collect_cold_blob_ids, delta_file_name, ensure_sync_subdir, is_lower_hex_64,
-    mask_json_for_history, parse_delta_file_name, read_file_checked, resolve_sync_root,
+    blob_file_name, collect_cold_blob_ids, delta_file_name, ensure_sync_subdir, is_lower_hex_64,
+    mask_json_for_history, parse_delta_file_name, read_file_checked_in, resolve_sync_root,
     status_is_archived, unflatten_json_fields, validate_device_id, validate_entity_id,
-    write_file_atomic_checked, MAX_DELTA_BYTES, MAX_PEER_BYTES,
+    write_file_atomic_checked_in, MAX_DELTA_BYTES, MAX_PEER_BYTES,
 };
+
+const META_WEBDAV_PASSWORD_ENC: &str = "sync_webdav_password_enc";
 
 pub struct SyncEnvironment<'a> {
     pub db: &'a SqlCipherDb,
@@ -102,7 +107,7 @@ pub fn update_config(
     let mut config = load_config(env)?;
     let _identity = identity::ensure_device_identity(env.db, env.cold)?;
 
-    if let Some(name) = request.device_name {
+    if let Some(name) = request.device_name.as_deref() {
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.chars().count() > 128 {
             return Err(IpcError::invalid_argument(
@@ -111,7 +116,7 @@ pub fn update_config(
         }
         config.device_name = trimmed.to_string();
     }
-    if let Some(exclude) = request.exclude_mail_messages {
+    if let Some(exclude) = request.exclude_mail_messages.as_ref().copied() {
         config.exclude_mail_messages = exclude;
     }
 
@@ -120,14 +125,14 @@ pub fn update_config(
         folder_changed = config.sync_folder_path.is_some();
         config.sync_folder_path = None;
         config.enabled = false;
-    } else if let Some(raw) = request.sync_folder_path {
-        let canonical = resolve_sync_root(&raw, env.data_dir, true)?;
+    } else if let Some(raw) = request.sync_folder_path.as_deref() {
+        let canonical = resolve_sync_root(raw, env.data_dir, true)?;
         let canonical_text = canonical.to_string_lossy().to_string();
         folder_changed = config.sync_folder_path.as_deref() != Some(canonical_text.as_str());
         config.sync_folder_path = Some(canonical_text);
     }
 
-    if let Some(enabled) = request.enabled {
+    if let Some(enabled) = request.enabled.as_ref().copied() {
         if enabled && config.sync_folder_path.is_none() {
             return Err(IpcError::invalid_argument(
                 "启用同步前必须选择同步目录",
@@ -135,6 +140,69 @@ pub fn update_config(
         }
         config.enabled = enabled;
     }
+
+    if let Some(raw_ep) = request.webdav_endpoint.as_deref() {
+        let trimmed = raw_ep.trim();
+        if trimmed.is_empty() {
+            config.webdav_endpoint = None;
+            config.webdav_enabled = false;
+        } else {
+            webdav::parse_webdav_endpoint(trimmed)?;
+            config.webdav_endpoint = Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw_user) = request.webdav_username.as_deref() {
+        let trimmed = raw_user.trim();
+        if trimmed.is_empty() {
+            config.webdav_username = None;
+        } else if trimmed.chars().count() > 256
+            || trimmed.contains('\r')
+            || trimmed.contains('\n')
+            || trimmed.contains(':')
+        {
+            return Err(IpcError::invalid_argument("webdav_username 长度或字符非法"));
+        } else {
+            config.webdav_username = Some(trimmed.to_string());
+        }
+    }
+    if let Some(raw_pin) = request.webdav_tls_pinned_sha256.as_deref() {
+        let trimmed = raw_pin.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            config.webdav_tls_pinned_sha256 = None;
+        } else if !is_lower_hex_64(&trimmed) {
+            return Err(IpcError::invalid_argument(
+                "webdav_tls_pinned_sha256 必须为 64 位小写 hex",
+            ));
+        } else {
+            config.webdav_tls_pinned_sha256 = Some(trimmed);
+        }
+    }
+    if request.clear_webdav_password {
+        identity::delete_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?;
+        config.webdav_has_password = false;
+    } else if let Some(raw_password) = request.webdav_password.as_deref() {
+        let password = Zeroizing::new(raw_password.to_owned());
+        if password.is_empty() {
+            identity::delete_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?;
+            config.webdav_has_password = false;
+        } else {
+            let sealed = seal_webdav_password(env.sync_key, env.vault_id, &password)?;
+            identity::upsert_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC, &sealed)?;
+            config.webdav_has_password = true;
+        }
+    }
+    if let Some(webdav_enabled) = request.webdav_enabled.as_ref().copied() {
+        if webdav_enabled {
+            let Some(ep) = config.webdav_endpoint.as_deref() else {
+                return Err(IpcError::invalid_argument(
+                    "启用 WebDAV 同步前必须配置合法的 HTTPS 端点",
+                ));
+            };
+            webdav::parse_webdav_endpoint(ep)?;
+        }
+        config.webdav_enabled = webdav_enabled;
+    }
+
     if folder_changed {
         identity::delete_meta(env.db.conn(), META_EXPORT_STATE_JSON)?;
         config.last_export_seq = 0;
@@ -208,6 +276,11 @@ fn default_config(identity: &DeviceIdentity) -> SyncConfigDto {
         exclude_mail_messages: true,
         last_export_seq: 0,
         last_sync_at_ms: None,
+        webdav_enabled: false,
+        webdav_endpoint: None,
+        webdav_username: None,
+        webdav_has_password: false,
+        webdav_tls_pinned_sha256: None,
     }
 }
 
@@ -231,10 +304,147 @@ fn load_config(env: &SyncEnvironment<'_>) -> Result<SyncConfigDto, IpcError> {
         config.device_name = "Anchor Vault Device".to_string();
         dirty = true;
     }
+    let has_enc_password = identity::read_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?
+        .is_some_and(|v| !v.trim().is_empty());
+    if config.webdav_has_password != has_enc_password {
+        config.webdav_has_password = has_enc_password;
+        dirty = true;
+    }
     if dirty {
         persist_config(env.db.conn(), &config)?;
     }
     Ok(config)
+}
+
+fn seal_webdav_password(
+    sync_key: &[u8; KEY_LEN],
+    vault_id: &str,
+    plaintext: &str,
+) -> Result<String, IpcError> {
+    let nonce = crypto::random_bytes::<24>()
+        .map_err(|err| IpcError::storage(format!("生成 WebDAV 凭据随机数失败: {err}")))?;
+    let cipher = XChaCha20Poly1305::new_from_slice(sync_key)
+        .map_err(|_| IpcError::storage("初始化 WebDAV 凭据加密器失败"))?;
+    let aad = format!("anchor-vault:webdav-cred:v1:{vault_id}");
+    let ciphertext = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| IpcError::storage("加密 WebDAV 凭据失败"))?;
+    let mut combined = Vec::with_capacity(24 + ciphertext.len());
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ciphertext);
+    Ok(crate::core::storage::envelope::base64_encode(&combined))
+}
+
+fn open_webdav_password(
+    sync_key: &[u8; KEY_LEN],
+    vault_id: &str,
+    encoded: &str,
+) -> Result<Zeroizing<String>, IpcError> {
+    let raw = crate::core::storage::envelope::base64_decode(encoded)
+        .map_err(|err| IpcError::storage(format!("解码 WebDAV 密文凭据失败: {err}")))?;
+    if raw.len() <= 24 + 16 {
+        return Err(IpcError::storage("WebDAV 密文凭据长度非法"));
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(sync_key)
+        .map_err(|_| IpcError::storage("初始化 WebDAV 凭据解密器失败"))?;
+    let aad = format!("anchor-vault:webdav-cred:v1:{vault_id}");
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&raw[..24]),
+                Payload {
+                    msg: &raw[24..],
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| IpcError::storage("解密 WebDAV 凭据失败（密钥或 vault_id 不匹配）"))?,
+    );
+    let text = String::from_utf8(plaintext.to_vec())
+        .map_err(|_| IpcError::storage("WebDAV 凭据非合法 UTF-8"))?;
+    Ok(Zeroizing::new(text))
+}
+
+fn build_webdav_client_if_enabled(
+    env: &SyncEnvironment<'_>,
+    config: &SyncConfigDto,
+) -> Result<Option<WebDavClient>, IpcError> {
+    if !config.webdav_enabled {
+        return Ok(None);
+    }
+    let Some(endpoint) = config.webdav_endpoint.as_deref() else {
+        return Err(IpcError::validation_failed(
+            "WebDAV 已启用但未配置端点 URL",
+        ));
+    };
+    let credentials = match (
+        config.webdav_username.as_deref(),
+        identity::read_meta(env.db.conn(), META_WEBDAV_PASSWORD_ENC)?,
+    ) {
+        (Some(username), Some(enc)) => {
+            let password = open_webdav_password(env.sync_key, env.vault_id, &enc)?;
+            Some(WebDavCredentials {
+                username: username.to_string(),
+                password: password.as_str().to_string(),
+            })
+        }
+        (Some(username), None) => Some(WebDavCredentials {
+            username: username.to_string(),
+            password: String::new(),
+        }),
+        _ => None,
+    };
+    let client = WebDavClient::new(
+        endpoint,
+        credentials,
+        config.webdav_tls_pinned_sha256.clone(),
+    )?;
+    Ok(Some(client))
+}
+
+fn pull_from_webdav(
+    client: &WebDavClient,
+    identity: &DeviceIdentity,
+    root: &Path,
+) -> Result<(), IpcError> {
+    client.ensure_collections()?;
+    let peers_dir = ensure_sync_subdir(root, "peers")?;
+    let blobs_dir = ensure_sync_subdir(root, "blobs")?;
+    let deltas_dir = ensure_sync_subdir(root, "deltas")?;
+
+    let self_peer_file = format!("{}.peer.json", identity.device_id);
+    for file_name in client.list_collection("peers")? {
+        if file_name == self_peer_file {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("peers/{file_name}"))? {
+            write_file_atomic_checked_in(root, &peers_dir.join(&file_name), &bytes)?;
+        }
+    }
+    for file_name in client.list_collection("blobs")? {
+        let local_path = blobs_dir.join(&file_name);
+        if local_path.exists() {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("blobs/{file_name}"))? {
+            write_file_atomic_checked_in(root, &local_path, &bytes)?;
+        }
+    }
+    for file_name in client.list_collection("deltas")? {
+        let local_path = deltas_dir.join(&file_name);
+        if local_path.exists() {
+            continue;
+        }
+        if let Some(bytes) = client.get_file(&format!("deltas/{file_name}"))? {
+            write_file_atomic_checked_in(root, &local_path, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_config(conn: &Connection, config: &SyncConfigDto) -> Result<(), IpcError> {
@@ -263,14 +473,38 @@ fn publish_self_announcement(
     super::validate_flat_file_name(&file_name)?;
     let bytes = serde_json::to_vec(&announcement)
         .map_err(|err| IpcError::storage(format!("序列化 peer 公告失败: {err}")))?;
-    write_file_atomic_checked(&peers_dir.join(file_name), &bytes)
+    write_file_atomic_checked_in(&root, &peers_dir.join(file_name), &bytes)
 }
 
 // ---------------------------------------------------------------------------
 // 导出
 // ---------------------------------------------------------------------------
 
-pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse, IpcError> {
+/// RD-R5.5-04 三段式导出快照（阶段 1 产物，全部 owned，可移入 `spawn_blocking`）。
+pub(crate) struct PreparedExport {
+    skipped: bool,
+    config: SyncConfigDto,
+    state: ExportState,
+    root: PathBuf,
+    deltas_dir: PathBuf,
+    blobs_dir: PathBuf,
+    file_name: Option<String>,
+    delta_bytes: Vec<u8>,
+    /// `(blob_file_name, ciphertext_sha256, sealed_bytes)`
+    sealed_blobs: Vec<(String, String, Vec<u8>)>,
+    peer_file_name: String,
+    client: Option<WebDavClient>,
+    seq_no: u64,
+    delta_hash: Option<String>,
+    op_count: u64,
+    blob_count: u64,
+}
+
+/// 导出阶段 1（须在会话锁内调用）：加载配置/身份/基线、计算 ops、加密冷块并
+/// 构建签名信封，产出 owned 快照。无变更时产出 `skipped` 快照（不建 WebDAV 客户端）。
+pub(crate) fn prepare_export_delta(
+    env: &SyncEnvironment<'_>,
+) -> Result<PreparedExport, IpcError> {
     let mut config = load_config(env)?;
     let identity = identity::ensure_device_identity(env.db, env.cold)?;
     if !config.enabled {
@@ -442,26 +676,37 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
 
     if ops.is_empty() {
         config.last_sync_at_ms = Some(now_ms);
-        persist_config(env.db.conn(), &config)?;
-        return Ok(SyncDeltaExportResponse {
-            exported_seq: state.last_seq,
-            delta_file_name: None,
+        let exported_seq = state.last_seq;
+        return Ok(PreparedExport {
+            skipped: true,
+            config,
+            state,
+            root,
+            deltas_dir,
+            blobs_dir,
+            file_name: None,
+            delta_bytes: Vec::new(),
+            sealed_blobs: Vec::new(),
+            peer_file_name: format!("{}.peer.json", identity.device_id),
+            client: None,
+            seq_no: exported_seq,
             delta_hash: None,
             op_count: 0,
             blob_count: 0,
-            skipped_no_changes: true,
         });
     }
 
     let blob_ids = collect_export_blob_ids(&ops);
     let mut transfers = Vec::new();
+    let mut sealed_blobs: Vec<(String, String, Vec<u8>)> = Vec::new();
     for blob_id in blob_ids {
         let plaintext = env
             .cold
             .get(&blob_id)
             .map_err(|err| IpcError::storage(format!("读取待同步冷块失败: {err}")))?;
         let (ciphertext_sha256, bytes) = delta::seal_blob(env.sync_key, &blob_id, &plaintext)?;
-        delta::write_blob_ciphertext(&blobs_dir, &ciphertext_sha256, &bytes)?;
+        let blob_name = blob_file_name(&ciphertext_sha256)?;
+        sealed_blobs.push((blob_name, ciphertext_sha256.clone(), bytes));
         transfers.push(BlobTransfer {
             blob_id,
             ciphertext_sha256,
@@ -498,35 +743,116 @@ pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse
     let file_name = delta_file_name(&identity.device_id, seq_no)?;
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|err| IpcError::storage(format!("序列化 delta 失败: {err}")))?;
-    write_file_atomic_checked(&deltas_dir.join(&file_name), &bytes)?;
+    // WebDAV 客户端在阶段 1 锁内构造（纯 CPU + 凭据解密，无网络），随快照移入阶段 2。
+    let peer_file_name = format!("{}.peer.json", identity.device_id);
+    let client = build_webdav_client_if_enabled(env, &config)?;
+    let delta_hash = envelope.delta_hash.clone();
+    let op_count = ops.len() as u64;
+    let blob_count = transfers.len() as u64;
 
     state.vault_id = env.vault_id.to_string();
     state.device_id = identity.device_id.clone();
     state.last_seq = seq_no;
-    state.last_hash = Some(envelope.delta_hash.clone());
+    state.last_hash = Some(delta_hash.clone());
     state.entities = next_entities;
     state.edges = next_edges;
     config.last_export_seq = seq_no;
     config.last_sync_at_ms = Some(now_ms);
+
+    Ok(PreparedExport {
+        skipped: false,
+        config,
+        state,
+        root,
+        deltas_dir,
+        blobs_dir,
+        file_name: Some(file_name),
+        delta_bytes: bytes,
+        sealed_blobs,
+        peer_file_name,
+        client,
+        seq_no,
+        delta_hash: Some(delta_hash),
+        op_count,
+        blob_count,
+    })
+}
+
+/// 导出阶段 2（锁外执行）：先将 blob/delta 密文原子写入本地同步目录，
+/// 再（启用时）锁外推送 WebDAV：先 peer/blob 后 delta。失败不提交任何 DB 状态，
+/// 可安全重试（同 seq 文件名幂等覆盖）。
+pub(crate) fn execute_export_upload(prep: &PreparedExport) -> Result<(), IpcError> {
+    if prep.skipped {
+        return Ok(());
+    }
+    for (_blob_name, ciphertext_sha256, bytes) in &prep.sealed_blobs {
+        delta::write_blob_ciphertext(&prep.blobs_dir, ciphertext_sha256, bytes)?;
+    }
+    if let Some(file_name) = &prep.file_name {
+        write_file_atomic_checked_in(
+            &prep.root,
+            &prep.deltas_dir.join(file_name),
+            &prep.delta_bytes,
+        )?;
+    }
+    if let Some(client) = &prep.client {
+        client.ensure_collections()?;
+        let peer_path = ensure_sync_subdir(&prep.root, "peers")?.join(&prep.peer_file_name);
+        let peer_bytes = read_file_checked_in(&prep.root, &peer_path, MAX_PEER_BYTES)?;
+        client.put_file(&format!("peers/{}", prep.peer_file_name), &peer_bytes)?;
+        for (blob_name, _sha, blob_bytes) in &prep.sealed_blobs {
+            client.put_file(&format!("blobs/{blob_name}"), blob_bytes)?;
+        }
+        if let Some(file_name) = &prep.file_name {
+            client.put_file(&format!("deltas/{file_name}"), &prep.delta_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// 导出阶段 3（须在会话锁内且 epoch 已核验后调用）：单事务提交导出基线与配置。
+pub(crate) fn commit_export_delta(
+    env: &SyncEnvironment<'_>,
+    prep: &PreparedExport,
+) -> Result<SyncDeltaExportResponse, IpcError> {
+    if prep.skipped {
+        persist_config(env.db.conn(), &prep.config)?;
+        return Ok(SyncDeltaExportResponse {
+            exported_seq: prep.seq_no,
+            delta_file_name: None,
+            delta_hash: None,
+            op_count: 0,
+            blob_count: 0,
+            skipped_no_changes: true,
+        });
+    }
 
     let tx = env
         .db
         .conn()
         .unchecked_transaction()
         .map_err(|err| IpcError::storage(format!("导出状态事务开启失败: {err}")))?;
-    persist_export_state(&tx, &state)?;
-    persist_config(&tx, &config)?;
+    persist_export_state(&tx, &prep.state)?;
+    persist_config(&tx, &prep.config)?;
     tx.commit()
         .map_err(|err| IpcError::storage(format!("导出状态提交失败: {err}")))?;
 
     Ok(SyncDeltaExportResponse {
-        exported_seq: seq_no,
-        delta_file_name: Some(file_name),
-        delta_hash: Some(envelope.delta_hash),
-        op_count: ops.len() as u64,
-        blob_count: transfers.len() as u64,
+        exported_seq: prep.seq_no,
+        delta_file_name: prep.file_name.clone(),
+        delta_hash: prep.delta_hash.clone(),
+        op_count: prep.op_count,
+        blob_count: prep.blob_count,
         skipped_no_changes: false,
     })
+}
+
+/// 同步薄壳：严格按阶段 1 → 2 → 3 顺序组合，供既有同步单测与本地路径复用。
+#[allow(dead_code)]
+pub fn export_delta(env: &SyncEnvironment<'_>) -> Result<SyncDeltaExportResponse, IpcError> {
+    let prep = prepare_export_delta(env)?;
+    execute_export_upload(&prep)?;
+    commit_export_delta(env, &prep)
 }
 
 fn collect_export_blob_ids(ops: &[DeltaOp]) -> BTreeSet<String> {
@@ -587,20 +913,76 @@ fn persist_export_state(conn: &Connection, state: &ExportState) -> Result<(), Ip
 // 扫描与应用
 // ---------------------------------------------------------------------------
 
-pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse, IpcError> {
-    let mut config = load_config(env)?;
+/// RD-R5.5-04 三段式拉取快照（阶段 1 产物，全部 owned）。
+pub(crate) struct PreparedPull {
+    enabled: bool,
+    config: SyncConfigDto,
+    identity: DeviceIdentity,
+    root: PathBuf,
+    client: Option<WebDavClient>,
+}
+
+/// 拉取阶段 1（须在会话锁内调用）：加载配置/身份、解析同步根并在锁内构建客户端。
+/// 未启用或未配置目录时产出 `enabled: false` 快照，阶段 2/3 直接空响应。
+pub(crate) fn prepare_pull(
+    env: &SyncEnvironment<'_>,
+) -> Result<PreparedPull, IpcError> {
+    let config = load_config(env)?;
     let identity = identity::ensure_device_identity(env.db, env.cold)?;
-    let mut response = SyncScanApplyResponse::default();
     if !config.enabled {
-        return Ok(response);
+        return Ok(PreparedPull {
+            enabled: false,
+            config,
+            identity,
+            root: PathBuf::new(),
+            client: None,
+        });
     }
     let Some(raw_folder) = config.sync_folder_path.as_deref() else {
-        return Ok(response);
+        return Ok(PreparedPull {
+            enabled: false,
+            config,
+            identity,
+            root: PathBuf::new(),
+            client: None,
+        });
     };
     let root = resolve_sync_root(raw_folder, env.data_dir, false)?;
     ensure_sync_subdir(&root, "peers")?;
     ensure_sync_subdir(&root, "deltas")?;
     ensure_sync_subdir(&root, "blobs")?;
+    let client = build_webdav_client_if_enabled(env, &config)?;
+    Ok(PreparedPull {
+        enabled: true,
+        config,
+        identity,
+        root,
+        client,
+    })
+}
+
+/// 拉取阶段 2（锁外执行）：密文分片原子落入本地同步缓存。期间锁屏中止时
+/// 已落盘分片可由下次解锁扫描幂等消费，零半写污染。
+pub(crate) fn execute_pull(prep: &PreparedPull) -> Result<(), IpcError> {
+    if let Some(client) = &prep.client {
+        pull_from_webdav(client, &prep.identity, &prep.root)?;
+    }
+    Ok(())
+}
+
+/// 拉取阶段 3（须在会话锁内且 epoch 已核验后调用）：扫描对端公告并逐 peer 应用增量，
+/// 最后回写 `last_sync_at_ms`。
+pub(crate) fn commit_pull(
+    env: &SyncEnvironment<'_>,
+    prep: &PreparedPull,
+) -> Result<SyncScanApplyResponse, IpcError> {
+    if !prep.enabled {
+        return Ok(SyncScanApplyResponse::default());
+    }
+    let mut config = prep.config.clone();
+    let identity = &prep.identity;
+    let root = &prep.root;
+    let mut response = SyncScanApplyResponse::default();
 
     scan_peer_announcements(env, &identity, &root, &mut response)?;
 
@@ -660,6 +1042,14 @@ pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse
     Ok(response)
 }
 
+/// 同步薄壳：严格按阶段 1 → 2 → 3 顺序组合，供既有同步单测与本地路径复用。
+#[allow(dead_code)]
+pub fn scan_and_apply(env: &SyncEnvironment<'_>) -> Result<SyncScanApplyResponse, IpcError> {
+    let prep = prepare_pull(env)?;
+    execute_pull(&prep)?;
+    commit_pull(env, &prep)
+}
+
 fn scan_peer_announcements(
     env: &SyncEnvironment<'_>,
     identity: &DeviceIdentity,
@@ -676,7 +1066,7 @@ fn scan_peer_announcements(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if super::metadata_is_reparse(&metadata) || !metadata.is_file() {
+        if super::metadata_is_reparse(&path, &metadata) || !metadata.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -691,7 +1081,7 @@ fn scan_peer_announcements(
         if validate_device_id(device_id).is_err() {
             continue;
         }
-        let Ok(bytes) = read_file_checked(&path, MAX_PEER_BYTES) else {
+        let Ok(bytes) = read_file_checked_in(root, &path, MAX_PEER_BYTES) else {
             continue;
         };
         let Ok(announcement) = serde_json::from_slice::<PeerAnnouncement>(&bytes) else {
@@ -788,7 +1178,7 @@ fn process_peer_deltas(
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if super::metadata_is_reparse(&metadata) || !metadata.is_file() {
+        if super::metadata_is_reparse(&path, &metadata) || !metadata.is_file() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -826,7 +1216,10 @@ fn process_peer_deltas(
             let Some(path) = files.get(&seq_no) else {
                 continue;
             };
-            let envelope = read_delta_envelope(path)?;
+            let Ok(envelope) = read_delta_envelope(root, path) else {
+                // 云盘半写/占用中的历史分片：体面跳过，等待下次扫描
+                continue;
+            };
             if delta::verify_envelope_self(
                 &envelope,
                 env.vault_id,
@@ -860,7 +1253,11 @@ fn process_peer_deltas(
             let Some(path) = files.get(&seq_no) else {
                 continue;
             };
-            let envelope = read_delta_envelope(path)?;
+            let Ok(envelope) = read_delta_envelope(root, path) else {
+                // 云盘半写/未传完的未来分片：体面跳过，不中断本轮扫描
+                response.pending_out_of_order += 1;
+                continue;
+            };
             if delta::verify_envelope_self(
                 &envelope,
                 env.vault_id,
@@ -900,7 +1297,11 @@ fn process_peer_deltas(
         let Some(path) = files.get(&seq_no) else {
             continue;
         };
-        let envelope = read_delta_envelope(path)?;
+        let Ok(envelope) = read_delta_envelope(root, path) else {
+            // 云盘未传完的当前顺序分片：体面暂停该 peer 推进，等待传输完成，绝不崩溃或污染主库
+            response.pending_missing_blobs += 1;
+            break;
+        };
         if let Some(existing) = pending.get(&seq_no) {
             if existing.delta_hash != envelope.delta_hash {
                 quarantine_peer(env, peer, response)?;
@@ -1026,8 +1427,8 @@ fn quarantine_peer(
     Ok(())
 }
 
-fn read_delta_envelope(path: &Path) -> Result<delta::DeltaEnvelope, IpcError> {
-    let bytes = read_file_checked(path, MAX_DELTA_BYTES)?;
+fn read_delta_envelope(root: &Path, path: &Path) -> Result<delta::DeltaEnvelope, IpcError> {
+    let bytes = read_file_checked_in(root, path, MAX_DELTA_BYTES)?;
     serde_json::from_slice(&bytes)
         .map_err(|err| IpcError::validation_failed(format!("delta 头部 JSON 损坏: {err}")))
 }
@@ -2448,5 +2849,234 @@ fn peer_to_dto(row: SyncPeerRow) -> SyncPeerDto {
         fork_quarantined: row.fork_quarantined,
         pending_count: row.pending_count,
         updated_at: row.updated_at,
+    }
+}
+
+/// Wave R5-1 需求 3 · 与 UX 指挥对齐的本地云盘目录加密同步状态契约。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDirSyncStatusDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_dir_path: Option<String>,
+    pub webdav_enabled: bool,
+    pub device_id: String,
+    pub trusted_peer_count: u64,
+    /// `"idle"` | `"dir_offline"` | `"permission_denied"` | `"partial_fragments_waiting"` | `"tampered_fragment_skipped"`
+    pub health_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+    pub pending_conflict_count: u64,
+    pub skipped_partial_count: u64,
+    pub quarantined_peer_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_notice: Option<String>,
+}
+
+/// 探测本地云盘目录同步通道状态（零网络、只读探测目录离线/权限/云盘半写残片/篡改隔离/待审冲突数）。
+pub fn cloud_dir_sync_status(env: &SyncEnvironment<'_>) -> Result<CloudDirSyncStatusDto, IpcError> {
+    let config = load_config(env)?;
+    let identity = identity::ensure_device_identity(env.db, env.cold)?;
+    let peers = peer_repo::list_peers(env.db)?;
+    let trusted_peer_count = peers
+        .iter()
+        .filter(|p| p.device_id != identity.device_id && p.trusted && !p.fork_quarantined)
+        .count() as u64;
+    let quarantined_peer_count = peers.iter().filter(|p| p.fork_quarantined).count() as u64;
+
+    let pending_conflict_count: u64 = env
+        .db
+        .conn()
+        .query_row(
+            "SELECT COUNT(1) FROM staging_proposals WHERE source = 'sync_conflict' AND status = 'pending';",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+
+    if !config.enabled || config.sync_folder_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: config.enabled,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "idle".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: None,
+        });
+    }
+
+    let raw_folder = config.sync_folder_path.as_deref().unwrap_or("");
+    let path = Path::new(raw_folder);
+    if !path.exists() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: true,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "dir_offline".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: Some(
+                "本地同步目录当前离线或未挂载，请检查云盘（OneDrive/iCloud/Dropbox）或共享目录连接".to_string(),
+            ),
+        });
+    }
+
+    if fs::read_dir(path).is_err() {
+        return Ok(CloudDirSyncStatusDto {
+            enabled: true,
+            sync_dir_path: config.sync_folder_path,
+            webdav_enabled: config.webdav_enabled,
+            device_id: identity.device_id,
+            trusted_peer_count,
+            health_state: "permission_denied".to_string(),
+            last_sync_at_ms: config.last_sync_at_ms,
+            pending_conflict_count,
+            skipped_partial_count: 0,
+            quarantined_peer_count,
+            human_notice: Some("同步目录读写权限不足，请检查当前用户对该目录的访问权限".to_string()),
+        });
+    }
+
+    let mut skipped_partial_count = 0u64;
+    let deltas_dir = path.join("deltas");
+    if let Ok(entries) = fs::read_dir(&deltas_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.ends_with(".tmp") || fname.ends_with(".part") || fname.ends_with(".partial") {
+                skipped_partial_count += 1;
+                continue;
+            }
+            if fname.ends_with(".avdelta") && read_delta_envelope(path, &p).is_err() {
+                skipped_partial_count += 1;
+            }
+        }
+    }
+
+    let (health_state, human_notice) = if quarantined_peer_count > 0 {
+        (
+            "tampered_fragment_skipped".to_string(),
+            Some(format!(
+                "检测到 {quarantined_peer_count} 台设备的异常/篡改分片并已自动隔离，主库未受污染"
+            )),
+        )
+    } else if skipped_partial_count > 0 {
+        (
+            "partial_fragments_waiting".to_string(),
+            Some(format!(
+                "检测到 {skipped_partial_count} 个云盘传输中的未完成分片，已体面跳过并等待完整同步"
+            )),
+        )
+    } else {
+        ("idle".to_string(), None)
+    };
+
+    Ok(CloudDirSyncStatusDto {
+        enabled: true,
+        sync_dir_path: config.sync_folder_path,
+        webdav_enabled: config.webdav_enabled,
+        device_id: identity.device_id,
+        trusted_peer_count,
+        health_state,
+        last_sync_at_ms: config.last_sync_at_ms,
+        pending_conflict_count,
+        skipped_partial_count,
+        quarantined_peer_count,
+        human_notice,
+    })
+}
+
+#[cfg(test)]
+mod r5_cloud_dir_tests {
+    use super::*;
+    use crate::core::storage::cold::ColdStore;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use crate::core::crypto::PwdHmacKey;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn r5_cloud_dir_sync_gracefully_skips_partial_fragments_and_reports_health() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "anchor_vault_r5_sync_dir_{}_{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_a = root.join("dev_a");
+        let sync_dir = root.join("cloud_sync_folder");
+        fs::create_dir_all(&data_a).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut db = SqlCipherDb::open(&data_a.join("vault.db"), &[0x11u8; 32]).unwrap();
+        db.initialize().unwrap();
+        let cold = ColdStore::new(&data_a, [0x22u8; 32]).unwrap();
+        let pwd_hmac = PwdHmacKey::from_bytes([0x33u8; 32]);
+        let sync_key = [0x44u8; 32];
+        let vault_id = "550e8400-e29b-41d4-a716-446655440000";
+
+        let env = SyncEnvironment {
+            db: &db,
+            cold: &cold,
+            pwd_hmac: &pwd_hmac,
+            sync_key: &sync_key,
+            vault_id,
+            data_dir: &data_a,
+            now_ms: 1_750_000_000_000,
+        };
+
+        // 1) 配置本地云盘同步目录（零 URL、零服务器账号）
+        update_config(
+            &env,
+            UpdateSyncConfigRequest {
+                enabled: Some(true),
+                sync_folder_path: Some(sync_dir.to_string_lossy().to_string()),
+                clear_sync_folder: false,
+                device_name: Some("Laptop-A".to_string()),
+                exclude_mail_messages: None,
+                webdav_enabled: Some(false),
+                webdav_endpoint: None,
+                webdav_username: None,
+                webdav_password: None,
+                clear_webdav_password: false,
+                webdav_tls_pinned_sha256: None,
+            },
+        )
+        .expect("configure local cloud sync dir");
+
+        // 2) 模拟 OneDrive/iCloud 半写残片写入 deltas/
+        let deltas_dir = sync_dir.join("deltas");
+        fs::create_dir_all(&deltas_dir).unwrap();
+        fs::write(deltas_dir.join("peer_b__0000000000000001.avdelta"), b"{\"truncated_half_write").unwrap();
+        fs::write(deltas_dir.join("peer_b__0000000000000002.avdelta.tmp"), b"uploading...").unwrap();
+
+        // 3) 扫描同步体面跳过残片且不崩溃
+        let scan = scan_and_apply(&env).expect("scan_and_apply must not crash on partial fragments");
+        assert_eq!(scan.applied_ops, 0);
+
+        // 4) 状态探测准确识别 partial_fragments_waiting 与残片计数
+        let status = cloud_dir_sync_status(&env).expect("cloud_dir_sync_status");
+        assert_eq!(status.health_state, "partial_fragments_waiting");
+        assert_eq!(status.skipped_partial_count, 2);
+        assert!(status.human_notice.is_some());
+
+        // 5) 模拟云盘目录离线
+        let _ = fs::remove_dir_all(&sync_dir);
+        let offline = cloud_dir_sync_status(&env).expect("offline status");
+        assert_eq!(offline.health_state, "dir_offline");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

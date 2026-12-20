@@ -1,5 +1,5 @@
 [workspace]
-members = ["src-tauri", "crates/mail-bridge"]
+members = ["src-tauri", "crates/mail-bridge", "crates/anchor-mobile-ffi"]
 resolver = "2"
 
 # Phase 2B：RSA-4096 无盘密钥生成在 debug 构建下仍保持可用速度。

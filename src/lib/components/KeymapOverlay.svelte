@@ -1,11 +1,13 @@
-<!-- Anchor Vault v0.7 · Phase 0 · 全局快捷键浮层（去重 + 统一术语 + 暗幕遮罩） -->
+<!-- Anchor Vault v0.8 · Phase 0 · 全局快捷键浮层（去重 + 统一术语 + 暗幕遮罩） -->
 <script lang="ts">
   import { onMount } from "svelte";
   import { appState } from "../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { t } from "../i18n";
   import VaultIcon from "./VaultIcon.svelte";
 
   let isMac = $state(false);
+  let panelEl = $state<HTMLElement | null>(null);
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
   });
@@ -13,6 +15,20 @@
   function close() {
     appState.keymapOpen = false;
   }
+
+  $effect(() => {
+    if (appState.keymapOpen && !appState.locked && !appState.privacyCurtainActive) {
+      const tok = sharedOverlayCoordinator.pushOverlay({
+        id: "keymap-overlay",
+        containerEl: panelEl,
+        triggersStageRetreat: false,
+        onRequestClose: close,
+      });
+      return () => {
+        sharedOverlayCoordinator.popOverlay("keymap-overlay", tok);
+      };
+    }
+  });
 
   interface KeyRow { label: string; mac: string[]; win: string[]; note?: string }
   interface Section { title: string; rows: KeyRow[] }
@@ -60,20 +76,11 @@
   function caps(row: KeyRow): string[] {
     return isMac ? row.mac : row.win;
   }
-
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape" && appState.keymapOpen) {
-      e.preventDefault();
-      close();
-    }
-  }
 </script>
 
-<svelte:window onkeydown={onKey} />
-
-{#if appState.keymapOpen}
+{#if appState.keymapOpen && !appState.locked && !appState.privacyCurtainActive}
   <button class="km-backdrop" aria-label={t("keymap_close")} onclick={close}></button>
-  <div class="km-panel" role="dialog" aria-modal="true" aria-label={t("keymap_title")} tabindex="-1">
+  <div bind:this={panelEl} class="km-panel" role="dialog" aria-modal="true" aria-label={t("keymap_title")} tabindex="-1">
     <header class="km-head">
       <div class="km-title-wrap">
         <strong class="f-serif">{t("keymap_title")}</strong>
@@ -114,11 +121,11 @@
 
 <style>
   .km-backdrop {
-    position: fixed; inset: 0; z-index: 260;
+    position: fixed; inset: 0; z-index: 210;
     border: none; background: var(--drawer-scrim); cursor: default;
   }
   .km-panel {
-    position: fixed; z-index: 261; left: 50%; top: 10vh; transform: translateX(-50%);
+    position: fixed; z-index: 211; left: 50%; top: 10vh; transform: translateX(-50%);
     width: min(760px, calc(100vw - 64px)); max-height: 78vh;
     display: flex; flex-direction: column;
     background: var(--bg-1); border: 1px solid var(--l-g); border-radius: var(--radius-layer);
@@ -155,10 +162,11 @@
   .km-label { font-size: 0.9rem; color: var(--t-2); }
   .km-keys  { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   kbd {
+    display: inline-flex; align-items: center; justify-content: center;
     font-family: var(--font-mono); font-size: 0.82rem; color: var(--t-1);
     background: var(--bg-in); border: 1px solid var(--l-2); border-bottom-color: var(--l-g);
-    border-radius: 2px; padding: 1px 6px; min-width: 22px; text-align: center;
-    line-height: 18px;
+    border-radius: 5px; padding: 1px 6px; min-width: 22px; text-align: center;
+    line-height: 1.4;
   }
 
   .km-foot {

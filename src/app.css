@@ -15,19 +15,19 @@
 
   /* 深渊墨金 (Dark) 底板 */
   --color-bg-0:  #0A0908;
-  --color-bg-1:  #100F0D;
+  --color-bg-1:  #141210;
   --color-bg-2:  #161411;
   --color-bg-3:  #1D1A16;
-  --color-bg-in: #080706;
+  --color-bg-in: #0F0E0C;
 
   /* 悬停 / 激活叠层 */
   --color-hov: rgba(202, 168, 98, 0.06);
   --color-act: rgba(202, 168, 98, 0.125);
 
-  /* 发丝线层次 */
-  --color-l1: rgba(240, 235, 226, 0.10);
-  --color-l2: rgba(240, 235, 226, 0.36);
-  --color-lg: rgba(202, 168, 98, 0.62);
+  /* 2026 极克制发丝线层次 */
+  --color-l1: rgba(242, 238, 229, 0.065);
+  --color-l2: rgba(242, 238, 229, 0.14);
+  --color-lg: rgba(202, 168, 98, 0.52);
 
   /* 四阶文字层次 */
   --color-t1: #F2EEE5;
@@ -47,10 +47,14 @@
   --color-pocket-edge:   rgba(202, 168, 98, 0.28);
   --color-pocket-stitch: rgba(202, 168, 98, 0.22);
 
-  /* 圆角阶梯 */
-  --radius-card:    10px;
-  --radius-control: 2px;
-  --radius-layer:   3px;
+  /* 2026 同心连续倒角阶梯 */
+  --r-hero:         14px;
+  --r-surface:      10px;
+  --r-control:      7px;
+  --r-micro:        5px;
+  --radius-card:    14px;
+  --radius-control: 7px;
+  --radius-layer:   5px;
 
   /* 定高锁死 */
   --h-topbar:          44px;
@@ -99,6 +103,10 @@ html[data-theme="dark"] {
   --err:   var(--color-err);
   --warn:  var(--color-warn);
   --ok:    var(--color-ok);
+  --steel: #7BA7CC;
+  --steel-bg: rgba(123, 167, 204, 0.14);
+  --steel-bd: rgba(123, 167, 204, 0.36);
+  --dark-ridge: inset 0 1px 0 rgba(242, 238, 229, 0.10);
   --pocket-bg:     var(--color-pocket-bg);
   --pocket-edge:   var(--color-pocket-edge);
   --pocket-stitch: var(--color-pocket-stitch);
@@ -114,19 +122,19 @@ html[data-theme="dark"] {
 html[data-theme="light"] {
   color-scheme: light;
 
-  /* 新闻纸与燕麦卡纸暖底（严禁冷白 #FFFFFF） */
+  /* 2026 丝绒暖纸三阶色差（严禁冷白 #FFFFFF） */
   --bg-0:  #ECE7DC;
-  --bg-1:  #E2DBD0;
-  --bg-2:  #F5F1E8;
-  --bg-3:  #F4EFE6;
-  --bg-in: #EAE2D3;
-  --hov:   rgba(26, 25, 23, 0.075);
-  --act:   rgba(115, 80, 14, 0.11);
+  --bg-1:  #F6F2EA;
+  --bg-2:  #F6F2EA;
+  --bg-3:  #FAF7F0;
+  --bg-in: #E3DDD1;
+  --hov:   rgba(26, 25, 23, 0.055);
+  --act:   rgba(115, 80, 14, 0.10);
 
-  /* 报刊活字结构墨线与铅印字阶 */
-  --l-1:   rgba(26, 25, 23, 0.24);
-  --l-2:   rgba(26, 25, 23, 0.68);
-  --l-g:   #1A1917;
+  /* 2026 暖纸极克制发丝线与压痕线 */
+  --l-1:   rgba(26, 25, 23, 0.08);
+  --l-2:   rgba(26, 25, 23, 0.14);
+  --l-g:   rgba(115, 80, 14, 0.48);
   --t-1:   #1A1917;
   --t-2:   #2C2A26;
   --t-3:   #5A554C;
@@ -139,6 +147,10 @@ html[data-theme="light"] {
   --err:      #A8271E;
   --warn:     #7E4F05;
   --ok:       #226260;
+  --steel:    #26547C;
+  --steel-bg: #E2EBF2;
+  --steel-bd: rgba(38, 84, 124, 0.35);
+  --dark-ridge: none;
 
   /* 报纸 × 安德森专属出版扩展令牌 */
   --ed-lead-banner-bg: #E8C5B8;
@@ -160,26 +172,44 @@ html[data-theme="light"] {
   --z-notice: 120;
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  :root,
+  html[data-theme="dark"] {
+    --drawer-scrim: rgba(10, 9, 8, 0.92);
+    --hov: #1E1B16;
+    --act: #2B2418;
+    --l-1: rgba(242, 238, 229, 0.18);
+    --l-2: rgba(242, 238, 229, 0.28);
+  }
+  html[data-theme="light"] {
+    --drawer-scrim: rgba(26, 25, 23, 0.88);
+    --hov: #E2DCD0;
+    --act: #DFD5C0;
+    --l-1: rgba(26, 25, 23, 0.22);
+    --l-2: rgba(26, 25, 23, 0.34);
+  }
+}
+
 /* 日间版：报纸 × 安德森出版质感微调（零位移 / 0px 模糊硬墨边） */
 html[data-theme="light"] #top {
   background: var(--bg-0);
-  border-bottom: 1.5px solid var(--ed-rule-line);
-  box-shadow: inset 0 -3px 0 var(--bg-0), inset 0 -4px 0 rgba(26, 25, 23, 0.65);
+  border-bottom: 1px solid var(--l-1);
+  box-shadow: none;
 }
 html[data-theme="light"] .tag-g,
 html[data-theme="light"] .diff-badge {
   background: var(--ed-accent-tag-bg);
   color: var(--ed-accent-tag-ink);
-  border-color: var(--ed-rule-line);
+  border-color: rgba(115, 80, 14, 0.35);
 }
 html[data-theme="light"] .btn-gold {
   background: var(--gold);
   color: var(--gold-ink);
-  border: 1.5px solid var(--ed-rule-line);
-  box-shadow: 2px 2px 0 var(--ed-rule-line);
+  border: 1px solid rgba(115, 80, 14, 0.35);
+  box-shadow: 0 1px 2px rgba(26, 25, 23, 0.08);
 }
 html[data-theme="light"] .btn-gold:active {
-  box-shadow: 0 0 0 var(--ed-rule-line);
+  box-shadow: none;
 }
 
 /* ---- 基础重置 ---- */
@@ -277,7 +307,7 @@ body.masked #top { border-bottom-color: var(--gold); }
 
 /* ---- 滚动条 ---- */
 ::-webkit-scrollbar { width: 4px; height: 4px; }
-::-webkit-scrollbar-thumb { background: var(--l-2); border-radius: 2px; }
+::-webkit-scrollbar-thumb { background: var(--l-2); border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
 /* ============================================================
@@ -293,10 +323,10 @@ body.masked #top { border-bottom-color: var(--gold); }
 .dot-warn { width: 7px; height: 7px; min-width: 7px; min-height: 7px; border-radius: 50%; background: var(--warn); display: inline-block; flex-shrink: 0; }
 .dot-err  { width: 7px; height: 7px; min-width: 7px; min-height: 7px; border-radius: 50%; background: var(--err);  display: inline-block; flex-shrink: 0; }
 
-/* 标签 / Tag（2px 圆角） */
+/* 标签 / Tag（4px 统一微圆角） */
 .tag {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 1px 6px; border-radius: 2px; border: 1px solid var(--l-1);
+  padding: 1px 6px; border-radius: 4px; border: 1px solid var(--l-1);
   font-size: 0.85rem; line-height: 1.45;
   font-family: var(--font-sans); font-variant-numeric: tabular-nums;
   color: var(--t-3); white-space: nowrap;
@@ -310,7 +340,7 @@ body.masked #top { border-bottom-color: var(--gold); }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   padding: 4px 10px;
-  border-radius: 2px; border: 1px solid var(--l-2); background: var(--bg-2);
+  border-radius: var(--r-control, 7px); border: 1px solid var(--l-2); background: var(--bg-2);
   color: var(--t-1); font-family: var(--font-sans); font-size: 0.925rem; font-weight: 500;
   cursor: pointer; white-space: nowrap;
   transition: border-color 0.13s, color 0.13s, background-color 0.13s, transform 0.12s var(--ease-vault);
@@ -325,7 +355,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   display: inline-flex; align-items: center; gap: 5px;
   border: none; background: transparent; color: var(--t-2);
   font-family: var(--font-sans); font-size: 0.9rem;
-  padding: 3px 8px; border-radius: 2px; cursor: pointer;
+  padding: 3px 8px; border-radius: 5px; cursor: pointer;
   transition: color 0.13s, background-color 0.13s;
 }
 .lnk:hover { color: var(--t-1); background: var(--hov); }
@@ -335,7 +365,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   display: inline-flex; align-items: center; gap: 5px;
   border: none; background: transparent; color: var(--t-3);
   font-family: var(--font-sans); font-size: 0.85rem; line-height: 1.45;
-  cursor: pointer; padding: 2px 7px; border-radius: 2px; white-space: nowrap; flex-shrink: 0;
+  cursor: pointer; padding: 2px 7px; border-radius: 4px; white-space: nowrap; flex-shrink: 0;
   transition: color 0.13s, background-color 0.13s;
 }
 .f-btn:hover { color: var(--t-1); background: var(--hov); }
@@ -346,7 +376,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   display: inline-flex; align-items: center; gap: 4px;
   border: 1px solid var(--l-2); background: var(--bg-2); color: var(--t-2);
   font-family: var(--font-sans); font-size: 0.85rem; line-height: 1.45;
-  height: 22px; padding: 0 7px; border-radius: 2px;
+  height: 22px; padding: 0 7px; border-radius: 4px;
   cursor: pointer; white-space: nowrap; user-select: none;
   transition: border-color 0.13s, color 0.13s, background-color 0.13s, transform 0.12s var(--ease-vault);
 }
@@ -358,12 +388,12 @@ body.masked #top { border-bottom-color: var(--gold); }
 /* 分段控件 (seg) */
 .seg {
   display: inline-flex; padding: 2px;
-  background: var(--bg-0); border: 1px solid var(--l-2); border-radius: 2px;
+  background: var(--bg-0); border: 1px solid var(--l-2); border-radius: 5px;
 }
 .seg-b {
   border: none; background: transparent; color: var(--t-3);
   font-family: var(--font-sans); font-size: 0.85rem;
-  padding: 2px 9px; border-radius: 2px; cursor: pointer;
+  padding: 2px 9px; border-radius: 4px; cursor: pointer;
   display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
   transition: color 0.13s, background-color 0.13s;
 }
@@ -373,7 +403,7 @@ body.masked #top { border-bottom-color: var(--gold); }
 /* 胶囊按钮 (pill) */
 .pill {
   display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px;
-  border-radius: 2px; border: 1px solid var(--l-2); background: var(--bg-1);
+  border-radius: 5px; border: 1px solid var(--l-2); background: var(--bg-1);
   color: var(--t-2); font-family: var(--font-sans); font-size: 0.85rem; cursor: pointer;
 }
 .pill:hover { border-color: var(--l-g); color: var(--t-1); }
@@ -385,7 +415,7 @@ body.masked #top { border-bottom-color: var(--gold); }
   height: var(--h-cell); line-height: calc(var(--h-cell) - 2px);
   padding: 0 6px;
   font-family: var(--font-mono); font-size: 0.925rem; color: var(--t-1);
-  border-radius: 2px; border: 1px solid transparent;
+  border-radius: 5px; border: 1px solid transparent;
   background: transparent; box-sizing: border-box; outline: none;
 }
 .sh-val       { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
@@ -397,10 +427,70 @@ body.masked #top { border-bottom-color: var(--gold); }
 /* 通用 input / select / textarea */
 input[type="text"], input[type="search"], input[type="password"], input[type="url"], input[type="email"], select, textarea {
   background: var(--bg-in); border: 1px solid var(--l-2); color: var(--t-1);
-  border-radius: 2px; padding: 3px 8px;
+  border-radius: 5px; padding: 3px 8px;
   font-family: var(--font-sans); font-size: 0.925rem; outline: none;
 }
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23AEA79A' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+}
+html[data-theme="light"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%235A554C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");
+}
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--l-2);
+  background: var(--bg-in);
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+input[type="checkbox"]:hover {
+  border-color: var(--gold);
+}
+input[type="checkbox"]:checked {
+  background-color: var(--gold);
+  border-color: var(--gold);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 12 12' fill='none' stroke='%2312100C' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3L5 8.8L9.6 3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 10px 10px;
+}
+html[data-theme="light"] input[type="checkbox"]:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 12 12' fill='none' stroke='%23F5F1E8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3L5 8.8L9.6 3.5'/%3E%3C/svg%3E");
+}
 input:focus, select:focus, textarea:focus { border-color: var(--gold); }
+
+/* 2026 宿主统一 SecretActionPill 无重描边柔和按压槽（不触碰只读 packages/，严格维持 0px 宽度抖动） */
+#app button.av-secret-pill {
+  border-radius: var(--r-control, 7px);
+  border-color: transparent;
+  background-color: var(--bg-3);
+}
+#app button.av-secret-pill:hover {
+  border-color: var(--l-g);
+}
+html[data-theme="light"] #app button.av-secret-pill {
+  border-color: transparent;
+  background-color: #E7E1D5;
+  color: var(--t-1);
+}
+html[data-theme="light"] #app button.av-secret-pill:hover {
+  border-color: var(--l-g);
+  background-color: #E2DACB;
+}
 
 /* ---- 统一焦点环：1px 暗金、零抖动 ---- */
 :focus-visible {
@@ -419,13 +509,21 @@ input:focus, select:focus, textarea:focus { border-color: var(--gold); }
   z-index: var(--z-drawer);
 }
 
-/* Toast 轻提示 */
+/* Toast 轻提示 (2026 连续倒角柔和抬升面块) */
 #toast {
   position: fixed; bottom: 36px; left: 50%;
   transform: translateX(-50%) translateY(6px);
-  background: var(--bg-3); border: 1px solid var(--gold); color: var(--t-1);
-  padding: 5px 14px; border-radius: 2px; font-size: 0.9rem; font-family: var(--font-sans);
-  opacity: 0; pointer-events: none; transition: color 0.15s, background-color 0.15s, border-color 0.15s; z-index: var(--z-toast);
+  background: var(--bg-3); border: 1px solid rgba(201, 162, 75, 0.18); color: var(--t-1);
+  padding: 7px 14px; border-radius: 8px; font-size: 0.9rem; font-family: var(--font-sans);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  opacity: 0; pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease, color 0.15s, background-color 0.15s, border-color 0.15s;
+  z-index: var(--z-toast);
+}
+[data-theme="light"] #toast {
+  background: #FAF7F0;
+  border-color: rgba(26, 25, 23, 0.14);
+  box-shadow: 0 6px 18px rgba(26, 25, 23, 0.08);
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
@@ -550,7 +648,7 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
 .ico-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 24px; height: 24px;
-  border: 1px solid var(--l-2); border-radius: 2px;
+  border: 1px solid var(--l-2); border-radius: 5px;
   background: transparent; color: var(--t-2); cursor: pointer;
   transition: color 0.13s, border-color 0.13s, background-color 0.13s;
 }
@@ -563,7 +661,7 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
 .diff-badge {
   font-family: var(--font-mono); font-variant-numeric: tabular-nums;
   font-size: 0.85rem; line-height: 1.45; color: var(--gold);
-  border: 1px solid var(--l-g); border-radius: 2px;
+  border: 1px solid var(--l-g); border-radius: 5px;
   padding: 1px 5px; white-space: nowrap;
 }
 
