@@ -1,7 +1,7 @@
 # CLAUDE.md · 跨客户端入口（v7.0 · Schema v10 · SSOT 对齐）
 
 本工作区（`moneymoney` / **Anchor Vault**）的唯一工程与产品入口真源为：
-1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（v7.0 / `LATEST_SCHEMA_VERSION = 10` / `214` 条 `vault_*` IPC / `11/11` `# ALLOW_V4_NET:` / 锁外网络 I/O / Fail-Closed / IDE MCP 双项目约定）。
+1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（v7.0 / `LATEST_SCHEMA_VERSION = 10` / `212` 条 `vault_*` IPC / `11/11` `# ALLOW_V4_NET:` / 锁外网络 I/O / Fail-Closed / IDE MCP 双项目约定）。
 2. [src/AGENTS.md](src/AGENTS.md) —— 前端 UX 与视觉铁律（`SPEC v7.0` + `M00 v1.3` + `M01 v6.1`：定高 `44/40/32/28px`、0px 抖动、0 Emoji、0 `backdrop-blur`、双主题 WCAG AA、Wave R5 嵌位）。
 3. `D:\租界\一号大楼\idea\00-AnchorVault现行真源\` —— **v7.0 唯一权威产品与架构规格真源（SSOT）**，裁决顺序：`SPEC.md (v7.0)` $>$ `ARCHITECTURE.md (v2.0)` $>$ `M00 (v1.3)` / `M01 (v6.1)` / `M02 (v3.0)` / `M04 (v4.0)` / `M05 (v4.0)` / `M06 (v1.0)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.2+` / `M01 IPC v1.3.1` / `M03–M05 v1.0+`）。
 4. `D:\租界\一号大楼\AVOffice\config\COLLABORATION_RULES.md` —— 多 Agent 协作规则（V2.3）与当前运行态 `AVOffice/state/CURRENT.md`。

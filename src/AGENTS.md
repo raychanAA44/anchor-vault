@@ -33,7 +33,7 @@
 | `transition: all`、`animate-pulse`、`backdrop-blur`、高饱和霓虹渐变 | 仅动画化 `transform` / `opacity`；切后台防窥用零模糊纯色幕布 |
 | 以瘦身为名删减既有核心能力或继续堆积巨石单文件 | 模块化拆分子组件/子 Store（严守 `ViewVault < 58 KB`、`ViewRegister <= 22 KB`；`RD-R6-01` 拆薄 `vaultStore.svelte.ts` / `SettingsPanel.svelte` / `ViewMail.svelte` / `IdeConsole.svelte`） |
 | 列表主列文字被价格挤压折行 | 主列 `minmax(0, 1fr)` 单行省略，右侧价格/周期槽 `white-space: nowrap` + `tabular-nums` |
-| 前端 `fetch` / `WebSocket` / `localStorage` 存业务数据 | 一律走 Tauri `vault_*` IPC（214 条实装）；纯浏览器预览显式标明 `预览 / LOCAL ONLY` |
+| 前端 `fetch` / `WebSocket` / `localStorage` 存业务数据 | 一律走 Tauri `vault_*` IPC（212 条实装）；纯浏览器预览显式标明 `预览 / LOCAL ONLY` |
 
 ---
 

@@ -9,7 +9,7 @@
 
 **Anchor Vault** 是一款**纯离线优先（Zero Outbound by Default）**、面向个人与开发者的人机共治离线主权身份与凭据控制面。
 技术栈：`Tauri 2.0 (Rust Edition 2021/2024)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4` + `SQLCipher (WAL + FTS5, LATEST_SCHEMA_VERSION = 10)` + `SHA-256 内容寻址加密冷块（cold/）`。
-主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）；底层 `tauri::generate_handler!` 实装 **`214` 条 `vault_*` IPC 命令**（`src-tauri/src/lib.rs:974-1189`，非 `vault_` 前缀 `0` 条）。
+主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）；底层 `tauri::generate_handler!` 实装 **`212` 条 `vault_*` IPC 命令**（`src-tauri/src/lib.rs`，非 `vault_` 前缀 `0` 条；已于 `WO-R6-01A` 清理 2 条孤儿 `vault_machine_identity_*`）。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ## 三、提交前倒置自检清单（Judge Gate）
 
-- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 10`，`0010_r5_trust_foundation.sql`）、`M01 IPC 契约 v1.3.1`（`214` 条 `vault_*`、10 项 `IpcErrorCode`）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
+- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 10`，`0010_r5_trust_foundation.sql`）、`M01 IPC 契约 v1.3.1`（`212` 条 `vault_*`、10 项 `IpcErrorCode`）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
 - [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 与 `ADV-01`–`ADV-20` 对应门禁通过；全新安装数据目录默认落 `LocalAppData`（向下兼容 Roaming 存量库）。
 - [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。
 
