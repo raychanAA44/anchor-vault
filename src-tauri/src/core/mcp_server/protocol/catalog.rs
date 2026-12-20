@@ -1,0 +1,540 @@
+//! MCP 工具目录、客户端 Profile 裁剪与 `mail_messages` 零权限硬墙校验。
+
+use super::*;
+
+const MAIL_ZERO_PERMISSION_TOKENS: &[&str] = &[
+    "mail_messages",
+    "mail_channels",
+    "mail_message",
+    "mail_otp",
+    "verification_code",
+    "raw_mime",
+    "raw_eml",
+];
+
+/// 检查任意文本是否触及 `mail_messages` / `mail_otp` 等零权限禁区。
+pub fn contains_mail_zero_permission_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    MAIL_ZERO_PERMISSION_TOKENS
+        .iter()
+        .any(|tok| lower.contains(tok))
+}
+
+/// 递归检查工具名与参数对象，命中邮件零权限禁区直接返回 `Forbidden(MCP_MAIL_ZERO_PERMISSION)`。
+pub fn assert_no_mail_zero_permission(tool_name: &str, args: &Value) -> Result<(), IpcError> {
+    if contains_mail_zero_permission_token(tool_name) || json_contains_mail_forbidden(args) {
+        return Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "外部 MCP 对 mail_messages、mail_channels 与动态 mail_otp 零权限隔离".to_string(),
+            detail: Some("MCP_MAIL_ZERO_PERMISSION".to_string()),
+        });
+    }
+    Ok(())
+}
+
+fn json_contains_mail_forbidden(node: &Value) -> bool {
+    match node {
+        Value::String(s) => contains_mail_zero_permission_token(s),
+        Value::Array(arr) => arr.iter().any(json_contains_mail_forbidden),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| contains_mail_zero_permission_token(k) || json_contains_mail_forbidden(v)),
+        _ => false,
+    }
+}
+
+fn profile_rank(profile: McpClientProfile) -> u8 {
+    match profile {
+        McpClientProfile::ReadonlyAudit => 0,
+        McpClientProfile::DevBlindExec => 1,
+        McpClientProfile::AdminCurator => 2,
+    }
+}
+
+pub(super) fn effective_client_profile(
+    session_profile: McpClientProfile,
+    active_profile: McpClientProfile,
+) -> McpClientProfile {
+    if profile_rank(session_profile) <= profile_rank(active_profile) {
+        session_profile
+    } else {
+        active_profile
+    }
+}
+
+pub(super) fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientProfile) -> bool {
+    match profile {
+        McpClientProfile::ReadonlyAudit => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+                | "vault.query"
+                | "vault.compile"
+                | "policy.query"
+                | "control.provider"
+                | "control.capabilities"
+        ),
+        McpClientProfile::DevBlindExec => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+                | "vault.propose_change"
+                | "vault.request_blind_handle"
+                | "vault.browser_autofill"
+                | "vault.query"
+                | "vault.compile"
+                | "vault.scan"
+                | "vault.probe"
+                | "vault.stage"
+                | "exec.cli"
+                | "exec.http"
+                | "auth.ephemeral"
+                | "control.lease"
+                | "policy.query"
+                | "control.provider"
+                | "control.capabilities"
+        ),
+        McpClientProfile::AdminCurator => matches!(
+            tool_name,
+            "vault.list_entities_summary"
+                | "vault.get_entity_metadata"
+                | "vault.check_risk_propagation"
+                | "vault.propose_change"
+                | "vault.request_blind_handle"
+                | "vault.browser_autofill"
+                | "vault.query"
+                | "vault.compile"
+                | "vault.scan"
+                | "vault.probe"
+                | "vault.stage"
+                | "exec.cli"
+                | "exec.http"
+                | "session.register"
+                | "auth.ephemeral"
+                | "control.lease"
+                | "policy.query"
+                | "control.provider"
+                | "control.capabilities"
+        ),
+    }
+}
+
+pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "vault.list_entities_summary",
+            "description": "只读列出非敏实体摘要（零密料、排除 mail_messages）",
+            "annotations": {
+                "title": "List Vault Entities Summary",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } }
+            }
+        }),
+        json!({
+            "name": "vault.get_entity_metadata",
+            "description": "只读获取单实体脱敏元数据（经 airlock 过滤动态 OTP 与静态密料）",
+            "annotations": {
+                "title": "Get Entity Metadata",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": { "entity_id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "vault.check_risk_propagation",
+            "description": "只读分析单实体关联风险传导报告",
+            "annotations": {
+                "title": "Check Risk Propagation",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id"],
+                "properties": { "entity_id": { "type": "string" } }
+            }
+        }),
+    ];
+
+    if matches!(
+        profile,
+        McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
+    ) {
+        tools.push(json!({
+            "name": "vault.propose_change",
+            "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
+            "annotations": {
+                "title": "Propose Vault Change",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal"],
+                "properties": { "proposal": { "type": "object" } }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.request_blind_handle",
+            "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
+            "annotations": {
+                "title": "Request 60s Blind Exec Handle",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id", "secret_kind", "env_var_name", "allowed_program"],
+                "properties": {
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "env_var_name": { "type": "string" },
+                    "allowed_program": { "type": "string" },
+                    "action_summary": { "type": "string" },
+                    "wait_for_approval": { "type": "boolean" },
+                    "wait_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
+                }
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "vault.query",
+        "description": "统一多维只读查询（entities / topology / audit / billing / recovery / rotation_impact，零密料）",
+        "annotations": {
+            "title": "Unified Vault Query",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": { "type": "string", "enum": ["entities", "topology", "audit", "billing", "recovery", "rotation_impact"] },
+                "entity_id": { "type": "string" },
+                "query": { "type": "string" },
+                "entity_type": { "type": "string" },
+                "tag": { "type": "string" },
+                "status": { "type": "string" },
+                "depth": { "type": "integer", "minimum": 1, "maximum": 2 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+            }
+        }
+    }));
+
+    tools.push(json!({
+        "name": "vault.compile",
+        "description": "编译零明文多语言接入代码片段、.anchorvault.json 指针模板与应急轮换清单",
+        "annotations": {
+            "title": "Compile Zero-Plaintext Snippets",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["node", "python", "rust", "go", "shell", "docker_compose", "anchorvault_json", "rotation_checklist"] },
+                "entity_id": { "type": "string" },
+                "entity_ids": { "type": "array", "items": { "type": "string" } },
+                "project_name": { "type": "string" }
+            }
+        }
+    }));
+
+    if matches!(
+        profile,
+        McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
+    ) {
+        tools.push(json!({
+            "name": "vault.scan",
+            "description": "白名单项目密钥扫描与 .anchorvault.json 差异检查，或 Airlock 脱敏文本解析（严禁浏览器/系统目录）",
+            "annotations": {
+                "title": "Scan Project Secrets or Parse Text",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["project_secrets", "parse_text"] },
+                    "path": { "type": "string" },
+                    "root_ids": { "type": "array", "items": { "type": "string" } },
+                    "text": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.probe",
+            "description": "网络健康探测、AI Provider 连通性测试或域锁定只读凭据探活（零新增网络出口）",
+            "annotations": {
+                "title": "Probe Network, AI Provider, or Credential Health",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["network_health", "ai_provider", "credential_health"] },
+                    "url": { "type": "string" },
+                    "provider_id": { "type": "string" },
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "method": { "type": "string", "enum": ["GET", "HEAD"] },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 15000 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.stage",
+            "description": "幂等暂存变更提案（支持 idempotency_key 防重放，强制标定 mcp/ide 来源，严禁直写主表）",
+            "annotations": {
+                "title": "Idempotent Stage Proposal",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["proposal"],
+                "properties": {
+                    "idempotency_key": { "type": "string" },
+                    "source": { "type": "string", "enum": ["mcp", "ide"] },
+                    "proposal": { "type": "object" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "exec.cli",
+            "description": "消费已批准 60s 盲句柄执行受控子进程（4 编码反回显清洗 + 锁屏强杀）",
+            "annotations": {
+                "title": "Execute Blind CLI",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["handle_token", "program"],
+                "properties": {
+                    "handle_token": { "type": "string" },
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "exec.http",
+            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）",
+            "annotations": {
+                "title": "Domain-Locked HTTP Proxy",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity_id", "secret_kind", "url"],
+                "properties": {
+                    "entity_id": { "type": "string" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "method": { "type": "string" },
+                    "url": { "type": "string" },
+                    "header_name": { "type": "string" },
+                    "header_prefix": { "type": "string" },
+                    "body": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "auth.ephemeral",
+            "description": "签发受限瞬时凭证（L3 仅返回当前 30s 6 位 TOTP 绝不暴露种子；L2 返回内存 dev_env 租约）",
+            "annotations": {
+                "title": "Issue Ephemeral Auth",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["totp", "dev_env"] },
+                    "entity_id": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 3600 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "control.lease",
+            "description": "多客户端隔离租约管理（issue / verify / list / revoke）",
+            "annotations": {
+                "title": "Manage Client Scoped Lease",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["issue", "verify", "list", "revoke"] },
+                    "lease_id": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "delivery_level": { "type": "string", "enum": ["L1", "L2", "L3", "dev_env"] },
+                    "ttl_secs": { "type": "integer", "minimum": 30, "maximum": 3600 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "vault.browser_autofill",
+            "description": "零暴露 AI 浏览器代登：经桌面端人工显式审批与真域名防钓鱼核验后，由伴生扩展直接填入浏览器，AI 永不接触明文凭据",
+            "annotations": {
+                "title": "Zero-Exposure Browser Autofill",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_url"],
+                "properties": {
+                    "target_url": { "type": "string" },
+                    "intent": { "type": "string", "enum": ["login", "username_only", "password_only", "totp_only"] },
+                    "entity_id": { "type": "string" },
+                    "wait_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
+                }
+            }
+        }));
+    }
+
+    if profile == McpClientProfile::AdminCurator {
+        tools.push(json!({
+            "name": "session.register",
+            "description": "四阶段自动化注册与补档事务机（prepare / wait_otp / backfill / abort）",
+            "annotations": {
+                "title": "Automated Registration Session",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["prepare", "wait_otp", "backfill", "abort"] },
+                    "session_id": { "type": "string" },
+                    "platform_name": { "type": "string" },
+                    "platform_domain": { "type": "string" },
+                    "email_entity_id": { "type": "string" },
+                    "burn_on_miss": { "type": "boolean" },
+                    "account_handle": { "type": "string" },
+                    "totp_secret": { "type": "string" },
+                    "recovery_codes": { "type": "string" },
+                    "api_key": { "type": "string" },
+                    "expires_at": { "type": "string" },
+                    "notes": { "type": "string" }
+                }
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "policy.query",
+        "description": "查询平台安全/轮换/注册政策合并视图（list/get/list_impacted/refresh_diff/set_user_override），官方事实与用户覆写物理分层",
+        "annotations": {
+            "title": "Query or Update Platform Policies",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "list_impacted", "refresh_diff", "set_user_override"]
+                },
+                "platform_id": { "type": "string" },
+                "domain": { "type": "string" },
+                "overrides": { "type": "object" },
+                "merge": { "type": "boolean" },
+                "candidates": { "type": "array" }
+            }
+        }
+    }));
+
+    tools.push(json!({
+        "name": "control.provider",
+        "description": "查询 AI Provider 状态、今日 Token 预算余量与最近 ai_traces；仅 admin_curator 可切换默认 Provider",
+        "annotations": {
+            "title": "Inspect or Switch AI Provider",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "status", "set_default"] },
+                "provider_id": { "type": "string" },
+                "trace_limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            }
+        }
+    }));
+
+    tools.push(json!({
+        "name": "control.capabilities",
+        "description": "查询当前客户端有效 Profile、可用工具集、交付等级与宿主控制面状态",
+        "annotations": {
+            "title": "Inspect Client Capabilities",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    }));
+
+    json!({ "tools": tools })
+}
