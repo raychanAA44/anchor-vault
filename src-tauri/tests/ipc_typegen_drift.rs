@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EXPECTED_COMMAND_COUNT: usize = 212;
+const EXPECTED_COMMAND_COUNT: usize = 218;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
