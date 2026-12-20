@@ -32,6 +32,7 @@ pub mod models;
 pub mod native_bridge;
 pub mod native_messaging;
 pub mod paste_compiler;
+pub mod passkey;
 pub mod policy_engine;
 pub mod quick_access;
 pub mod risk;

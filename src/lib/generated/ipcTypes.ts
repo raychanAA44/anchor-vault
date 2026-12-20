@@ -2350,6 +2350,111 @@ export interface ExportPolicyPackResponse {
   policy_count: number;
 }
 
+export interface PasskeyCreateRequest {
+  entity_id?: string;
+  rp_id: string;
+  rp_name: string;
+  user_handle_b64u?: string;
+  user_name: string;
+  cose_alg?: number;
+  backup_eligible?: boolean;
+  backup_state?: boolean;
+  aaguid?: string;
+  transports: string[];
+  origin?: string;
+}
+
+export interface PasskeyDto {
+  id: string;
+  entity_id?: string;
+  credential_id_b64u: string;
+  rp_id: string;
+  rp_name: string;
+  user_handle_b64u: string;
+  user_name: string;
+  cose_alg: number;
+  sign_count: number;
+  backup_eligible: boolean;
+  backup_state: boolean;
+  aaguid: string;
+  transports: string[];
+  last_used_at?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PasskeyListRequest {
+  entity_id?: string;
+  rp_id?: string;
+}
+
+export interface PasskeySignAssertionRequest {
+  passkey_id: string;
+  origin: string;
+  rp_id?: string;
+  challenge: string;
+  user_present?: boolean;
+  user_verified?: boolean;
+}
+
+export interface PasskeyAssertionDto {
+  passkey_id: string;
+  credential_id_b64u: string;
+  rp_id: string;
+  authenticator_data_b64u: string;
+  client_data_json_b64u: string;
+  signature_b64u: string;
+  sign_count: number;
+  cose_alg: number;
+  flags: number;
+  signed_at: number;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
+export interface PasskeyDeleteRequest {
+  passkey_id: string;
+}
+
+export interface PasskeyDeleteResponse {
+  passkey_id: string;
+  deleted: boolean;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
+export interface CxfExportRequest {
+  passphrase: string;
+}
+
+export interface CxfExportResponse {
+  encrypted_archive: string;
+  accounts_exported: number;
+  items_exported: number;
+  passkeys_exported: number;
+  audit_seq: number;
+  audit_entry_hash: string;
+  generated_at: number;
+}
+
+export interface CxfImportRequest {
+  payload: string;
+  passphrase?: string;
+}
+
+export interface CxfImportResponse {
+  accounts_imported: number;
+  items_imported: number;
+  passkeys_imported: number;
+  passwords_imported: number;
+  totp_imported: number;
+  notes_imported: number;
+  custom_fields_imported: number;
+  entities_created: number;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
 // ---- Entity type aliases referenced by ipc.rs DTOs ----
 export type BlobId = string;
 export type EntityId = string;
@@ -2993,7 +3098,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 212 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 218 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3190,6 +3295,12 @@ export type VaultIpcCommand =
   | "vault_policy_list_impacted"
   | "vault_policy_import_pack"
   | "vault_policy_export_pack"
+  | "vault_passkey_create"
+  | "vault_passkey_list"
+  | "vault_passkey_sign_assertion"
+  | "vault_passkey_delete"
+  | "vault_cxf_export"
+  | "vault_cxf_import"
   | "vault_quick_access_state"
   | "vault_quick_access_show"
   | "vault_quick_access_hide"
@@ -3404,6 +3515,12 @@ export const VAULT_IPC_COMMANDS = [
   "vault_policy_list_impacted",
   "vault_policy_import_pack",
   "vault_policy_export_pack",
+  "vault_passkey_create",
+  "vault_passkey_list",
+  "vault_passkey_sign_assertion",
+  "vault_passkey_delete",
+  "vault_cxf_export",
+  "vault_cxf_import",
   "vault_quick_access_state",
   "vault_quick_access_show",
   "vault_quick_access_hide",

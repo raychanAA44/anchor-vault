@@ -14,6 +14,14 @@ pub use core::mcp_server::blind_exec::{
     apply_cleanroom_env, configure_isolated_process_group, scrub_secret_four_encodings,
     validate_allowed_program, JobHandle, FORBIDDEN_SHELL_BASENAMES,
 };
+#[doc(hidden)]
+pub use core::passkey;
+#[doc(hidden)]
+pub use core::storage::cold::ColdStore;
+#[doc(hidden)]
+pub use core::storage::sqlcipher::SqlCipherDb;
+#[doc(hidden)]
+pub use ipc::{IpcError, IpcErrorCode};
 
 #[doc(hidden)]
 #[cfg(any(debug_assertions, test))]
@@ -1333,6 +1341,12 @@ pub fn run() {
             commands_ch02::vault_policy_list_impacted,
             commands_ch02::vault_policy_import_pack,
             commands_ch02::vault_policy_export_pack,
+            commands_ch02::vault_passkey_create,
+            commands_ch02::vault_passkey_list,
+            commands_ch02::vault_passkey_sign_assertion,
+            commands_ch02::vault_passkey_delete,
+            commands_ch02::vault_cxf_export,
+            commands_ch02::vault_cxf_import,
             commands_ch02::vault_quick_access_state,
             commands_ch02::vault_quick_access_show,
             commands_ch02::vault_quick_access_hide,

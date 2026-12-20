@@ -4861,3 +4861,165 @@ pub struct ExportPolicyPackResponse {
     pub policy_count: u32,
 }
 
+// ---------------------------------------------------------------------------
+// Wave R6-2A · 原生 Passkey / FIDO CXF v1.0 IPC DTO
+// ---------------------------------------------------------------------------
+
+/// 创建并绑定原生 Passkey 的入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub rp_id: String,
+    #[serde(default)]
+    pub rp_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle_b64u: Option<String>,
+    #[serde(default)]
+    pub user_name: String,
+    /// `-7` = ES256（默认），`-8` = EdDSA（Ed25519）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cose_alg: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aaguid: Option<String>,
+    #[serde(default)]
+    pub transports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Passkey 非敏元数据视图（绝不返回私钥材料）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub credential_id_b64u: String,
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_handle_b64u: String,
+    pub user_name: String,
+    pub cose_alg: i16,
+    pub sign_count: u32,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub aaguid: String,
+    #[serde(default)]
+    pub transports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Passkey 列表过滤入参（均可选）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
+}
+
+/// 请求签发标准 WebAuthn 断言的入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeySignAssertionRequest {
+    pub passkey_id: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
+    pub challenge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_present: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_verified: Option<bool>,
+}
+
+/// 标准 WebAuthn 断言响应（单调 `sign_count` + 审计链锚点）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyAssertionDto {
+    pub passkey_id: String,
+    pub credential_id_b64u: String,
+    pub rp_id: String,
+    pub authenticator_data_b64u: String,
+    pub client_data_json_b64u: String,
+    pub signature_b64u: String,
+    pub sign_count: u32,
+    pub cose_alg: i16,
+    pub flags: u8,
+    pub signed_at: i64,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
+/// 删除 Passkey 入参（先写审计链、后删记录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyDeleteRequest {
+    pub passkey_id: String,
+}
+
+/// 删除 Passkey 回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyDeleteResponse {
+    pub passkey_id: String,
+    pub deleted: bool,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
+/// 加密导出 FIDO CXF v1.0 归档入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxfExportRequest {
+    pub passphrase: String,
+}
+
+/// 加密导出 FIDO CXF v1.0 归档响应（仅返回加密信封，零明文落盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxfExportResponse {
+    pub encrypted_archive: String,
+    pub accounts_exported: u32,
+    pub items_exported: u32,
+    pub passkeys_exported: u32,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+    pub generated_at: i64,
+}
+
+/// 导入标准或加密 FIDO CXF v1.0 归档入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxfImportRequest {
+    pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+}
+
+/// CXF 导入统计响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxfImportResponse {
+    pub accounts_imported: u32,
+    pub items_imported: u32,
+    pub passkeys_imported: u32,
+    pub passwords_imported: u32,
+    pub totp_imported: u32,
+    pub notes_imported: u32,
+    pub custom_fields_imported: u32,
+    pub entities_created: u32,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
