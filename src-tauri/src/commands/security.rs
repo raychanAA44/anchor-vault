@@ -69,27 +69,6 @@ pub fn vault_audit_chain_list(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_machine_identity_upsert(
-    state: State<'_, VaultRuntime>,
-    request: crate::core::audit_chain::UpsertMachineIdentityRequest,
-) -> Result<crate::core::audit_chain::MachineIdentityDto, IpcError> {
-    state.with_session(|session| {
-        crate::core::audit_chain::upsert_machine_identity(
-            session.db.conn(),
-            &request,
-            envelope::now_millis(),
-        )
-    })
-}
-
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_machine_identity_list(
-    state: State<'_, VaultRuntime>,
-) -> Result<Vec<crate::core::audit_chain::MachineIdentityDto>, IpcError> {
-    state.with_session(|session| crate::core::audit_chain::list_machine_identities(session.db.conn()))
-}
-
 #[derive(Debug, Clone, serde::Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct ExportEmergencyKitPdfRequest {

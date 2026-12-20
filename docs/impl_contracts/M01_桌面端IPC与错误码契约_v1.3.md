@@ -1,9 +1,9 @@
 # M01 实施契约 · 桌面端 Tauri IPC、统一错误码与窗口/剪贴板/全生命周期状态机（v1.3 · 现行生效 · v1.5 实装定稿 · 对齐 `89ad826`）
 
 > **文档层级**：第三层 · 模块施工技术参照（实施契约层 · 编号 `2 / 3`）
-> **归属模块与波次**：`[[M01_桌面端视觉与UX交互规范]] (v6.1)` · **Wave R1 现行生效** · **v1.5（Wave R5）实装定稿：214 条 `vault_*` IPC 与全部实装事件见 §3.12 / §四 / §八**
+> **归属模块与波次**：`[[M01_桌面端视觉与UX交互规范]] (v6.1)` · **Wave R1 现行生效** · **v1.5（Wave R5）实装定稿 + R6-01A 收敛：212 条 `vault_*` IPC 与全部实装事件见 §3.12 / §四 / §八**
 > **消费对象**：`commander`、`ux-lead`、`dev-worker`、`ux-worker`、`judge`（前后端调用签名、顶层错误码与仲裁状态机的唯一施工准绳）。
-> **实证扶正说明（v1.3 基线）**：本契约命名与枚举已反向对齐云端 `v0.7 R5.3b` 真实前端/后端基线（`vault_*` 命令族、`IpcErrorCode`、`vault://` 事件）；严禁为迁就早期绿地命名而反向重写存量 `vault_*` 接口。v1.5 实装定稿口径（2026-12-17 · HEAD `89ad826`）：`tauri::generate_handler!` 实测 **`214`** 条 `vault_*`（非 `vault_` 前缀 `0` 条），完整增量见 §八。
+> **实证扶正说明（v1.3 基线）**：本契约命名与枚举已反向对齐云端 `v0.7 R5.3b` 真实前端/后端基线（`vault_*` 命令族、`IpcErrorCode`、`vault://` 事件）；严禁为迁就早期绿地命名而反向重写存量 `vault_*` 接口。v1.5 实装定稿口径（2026-12-17 · HEAD `89ad826`）：`tauri::generate_handler!` 实测 **`214`** 条 `vault_*`（非 `vault_` 前缀 `0` 条）；WO-R6-01A 移除 2 条孤儿 NHI IPC 后现行 **`212`** 条（见 §8.2 废弃注记），完整增量见 §八。
 
 ---
 
@@ -121,9 +121,9 @@ export interface BootState {
 
 ---
 
-## 三、现行 `vault_*` 命令族基线（共 214 个命令 · v1.5 实装定稿实测，按域分组，最终签名以 `src/lib/types.ts` 与 `src-tauri/` 实测为准）
+## 三、现行 `vault_*` 命令族基线（共 212 个命令 · v1.5 实装定稿实测 + R6-01A 收敛，按域分组，最终签名以 `src/lib/types.ts` 与 `src-tauri/` 实测为准）
 
-> **实证扶正基线**：本节取代早期「36 个绿地命令」草案。3.1–3.10 为早期 102 条存量命名基线（R6.6 封板时点）；严禁合流时反向重写这些存量接口。经 R1–R4、v1.0 闸口与 Wave R5 增量演进，截至 `89ad826` 实测 `214` 条（3.11 硬约束与 v1.5 增量 35 条见 §3.12 / §八）。所有 `invoke` 统一返回 `CommandResult<T>`。
+> **实证扶正基线**：本节取代早期「36 个绿地命令」草案。3.1–3.10 为早期 102 条存量命名基线（R6.6 封板时点）；严禁合流时反向重写这些存量接口。经 R1–R4、v1.0 闸口与 Wave R5 增量演进，截至 `89ad826` 实测 `214` 条；WO-R6-01A 移除 2 条孤儿 NHI IPC 后现行 `212` 条（3.11 硬约束与 v1.5 增量 35 条见 §3.12 / §八）。所有 `invoke` 统一返回 `CommandResult<T>`。
 
 ### 3.1 ① 锁屏/信封/密钥轮换与快照
 `vault_probe_envelope`、`vault_forge_master_key`、`vault_unlock`、`vault_unlock_with_recovery`、`vault_lock`、`vault_rotate_passphrase`、`vault_rotate_master_key`、`vault_create_snapshot`、`vault_list_snapshots`、`vault_rollback_snapshot` 等。
@@ -164,11 +164,11 @@ export interface BootState {
 * 参数结构与返回类型以 `src/lib/types.ts` 为唯一准绳；本节仅登记命令域与命名，不重新发明签名。
 * 顶层错误一律使用 `IpcErrorCode`；细分语义经 `IpcError.detail` 透传，严禁新增顶层 code 破坏前后端对账。
 
-### 3.12 v1.5（Wave R5）实装增量命令族（35 条 · 全部已注册且唯一）
+### 3.12 v1.5（Wave R5）实装增量命令族（35 条 · 现存 33 条已注册且唯一）
 
-> 以下 35 条均为 `commands_ch02::vault_*`，已在 `src-tauri/src/lib.rs` 的 `tauri::generate_handler!` 实装注册；与存量共同构成 `214` 条（`214/214` 全部 `vault_*`，非 `vault_` 前缀 `0`）。签名以 `src/lib/types.ts` / `src-tauri/src/ipc.rs` 为准。
+> 以下原 35 条中现存 33 条为 `commands_ch02::vault_*`，已在 `src-tauri/src/lib.rs` 的 `tauri::generate_handler!` 实装注册（R6-01A 移除 2 条孤儿 NHI IPC）；与存量共同构成 `212` 条（`212/212` 全部 `vault_*`，非 `vault_` 前缀 `0`）。签名以 `src/lib/types.ts` / `src-tauri/src/ipc.rs` 为准。
 
-* **R5-1 信任底座 / 离线急救卡 / 云目录同步 / MCP 边界（9 条）**：`vault_audit_chain_status`、`vault_audit_chain_list`、`vault_machine_identity_upsert`、`vault_machine_identity_list`、`vault_export_emergency_kit_pdf`、`vault_confirm_emergency_kit_verified`、`vault_emergency_kit_status`、`vault_sync_dir_status`、`vault_mcp_bind_client_boundary`；
+* **R5-1 信任底座 / 离线急救卡 / 云目录同步 / MCP 边界（7 条，R6-01A 移除 2 条孤儿 NHI IPC）**：`vault_audit_chain_status`、`vault_audit_chain_list`、`vault_export_emergency_kit_pdf`、`vault_confirm_emergency_kit_verified`、`vault_emergency_kit_status`、`vault_sync_dir_status`、`vault_mcp_bind_client_boundary`；
 * **R5-2 Quick Access / 浏览器伴生桥接 / Agentic Autofill（12 条）**：`vault_quick_access_state`、`vault_quick_access_show`、`vault_quick_access_hide`、`vault_quick_access_search`、`vault_quick_access_copy`、`vault_quick_access_totp_preview`、`vault_quick_access_set_hotkey`、`vault_browser_bridge_status`、`vault_browser_bridge_register`、`vault_browser_bridge_open_extension_dir`、`vault_agentic_autofill_list`、`vault_agentic_autofill_resolve`；
 * **R5-3 Secretless Coding Shield / 配置接管 / 零落盘 DLP（9 条）**：`vault_coding_shield_detect`、`vault_coding_shield_install`、`vault_coding_shield_uninstall`、`vault_coding_shield_scan_configs`、`vault_coding_shield_stage_takeover`、`vault_coding_shield_apply_takeover`、`vault_coding_shield_rollback_takeover`、`vault_coding_shield_scan_dlp`、`vault_coding_shield_sync_agents_md`；
 * **R5-4 NHI 治理台账 / 第 7 维体检 / 零停机轮换（5 条）**：`vault_nhi_ledger_list`、`vault_nhi_detail`、`vault_nhi_audit_check`、`vault_nhi_rotation_playbook`、`vault_nhi_rotate_secret`。
@@ -269,13 +269,14 @@ export interface BootState {
 
 ### 8.1 `vault_*` 实装命令总数与统计口径（逐项核验）
 - **统计口径**：读取 `src-tauri/src/lib.rs` 的 `tauri::generate_handler![...]` 全量注册项（`src-tauri/src/lib.rs:953-1168`，每项 `commands_ch02::vault_*`；`commands_ch02.rs` 为 `pub use crate::commands::*;` 薄门面）。
-- **实测结果**：注册项 **`214`** 条，去重后 **`214`** 条；**全部为 `vault_*` 前缀（214/214）**，**非 `vault_` 前缀命令 0 条**。§七记录的 `157` 为 `0f6bc84` 历史基线，不再作为当前口径。
-- **Wave R5 增量**：`35` 条（R5-1 9 / R5-2 12 / R5-3 9 / R5-4 5）；R5 未删除任何既有注册项。§3.12 已逐条列名。
+- **实测结果**：注册项 **`212`** 条，去重后 **`212`** 条；**全部为 `vault_*` 前缀（212/212）**，**非 `vault_` 前缀命令 0 条**。§七记录的 `157` 为 `0f6bc84` 历史基线，不再作为当前口径。
+- **Wave R5 增量**：`35` 条（R5-1 9 / R5-2 12 / R5-3 9 / R5-4 5）；R5 未删除任何既有注册项；WO-R6-01A 移除 R5-1 2 条孤儿 NHI IPC 后现存 `33` 条。§3.12 已逐条列名。
 - **其余非 R5 增量（23 条，`0f6bc84` 之后、Wave R5 之前的 R4 后期与 v1.0 闸口实装）**：`vault_ai_delete_provider`、`vault_ai_list_providers`、`vault_ai_list_sessions`、`vault_ai_list_traces`、`vault_ai_test_provider`、`vault_ai_upsert_provider`、`vault_biometric_status`、`vault_disable_biometric`、`vault_enroll_biometric`、`vault_import_day1_diagnosis`、`vault_mcp_diagnose`、`vault_mcp_list_leases`、`vault_mcp_revoke_all_leases`、`vault_mcp_revoke_lease`、`vault_policy_apply_diff`、`vault_policy_export_pack`、`vault_policy_get`、`vault_policy_import_pack`、`vault_policy_list`、`vault_policy_list_impacted`、`vault_policy_set_user_override`、`vault_sidecar_health`、`vault_verify_reauth`。
 
 ### 8.2 R5-1 信任底座 IPC（`adab542` / `751ac23` / `899efa5`）
 - `vault_audit_chain_status` / `vault_audit_chain_list`：返回哈希链自检状态与最近 N 条审计记录（仅非敏摘要）；开库自动校验全链，异常通过 `vault://audit-integrity-alert` 推送。
-- `vault_machine_identity_upsert` / `vault_machine_identity_list`：读写 `machine_identities` NHI 台账（R5-4 治理的存储底座）。
+- **废弃（R6-01A）**：`vault_machine_identity_upsert` / `vault_machine_identity_list` 已从 `commands/security.rs` 与 `tauri::generate_handler!` 移除（前端 `src/` 0 调用，统一改用 `vault_nhi_*` 族）。
+- **口径更新（R6-01A）**：`tauri::generate_handler!` 注册命令数由 `214` 精准收敛为 `212`（`212/212` 全部 `vault_*`，非 `vault_` 前缀 `0`）。
 - `vault_export_emergency_kit_pdf`、`vault_confirm_emergency_kit_verified`、`vault_emergency_kit_status`：纯 Rust 内存渲染的离线单页矢量 PDF 急救卡（A4/Letter、内建 ISO/IEC 18004 QR 编码器 V1–V15、24 词编号网格）；强制锁屏阻断 + `full` 防窥阻断 + 二次人类再验（`vault_verify_reauth`）+ 无系统临时明文文件，导出写入审计链并推送 `vault://emergency-kit-progress`。
 - `vault_sync_dir_status`：零网络只读探测本地云盘目录同步通道（`CloudDirSyncStatusDto`：`health_state` 为 `idle`/`dir_offline`/`permission_denied`/`partial_fragments_waiting`/`tampered_fragment_skipped`，含 `pending_conflict_count`/`skipped_partial_count`/`quarantined_peer_count`/`human_notice`）；配合云盘目录同步抗半写残片与受控云重解析点白名单。
 - `vault_mcp_bind_client_boundary`：请求 `BindMcpClientBoundaryRequest { client_id, bound_profile_id, bound_project_scope }` → 返回 `McpSessionBoundary` 并持久化白名单快照；金库锁定时拒绝。

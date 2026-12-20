@@ -1142,8 +1142,6 @@ pub fn run() {
             commands_ch02::vault_security_status,
             commands_ch02::vault_audit_chain_status,
             commands_ch02::vault_audit_chain_list,
-            commands_ch02::vault_machine_identity_upsert,
-            commands_ch02::vault_machine_identity_list,
             commands_ch02::vault_coding_shield_detect,
             commands_ch02::vault_coding_shield_install,
             commands_ch02::vault_coding_shield_uninstall,

@@ -632,13 +632,70 @@ fn active_children_registry() -> &'static Mutex<HashMap<u32, Arc<Mutex<Option<Ma
     ACTIVE_BLIND_CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+fn active_child_test_owners() -> &'static Mutex<HashMap<u32, std::thread::ThreadId>> {
+    static OWNERS: OnceLock<Mutex<HashMap<u32, std::thread::ThreadId>>> = OnceLock::new();
+    OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn record_active_child_owner(pid: u32) {
+    if let Ok(mut owners) = active_child_test_owners().lock() {
+        owners.insert(pid, std::thread::current().id());
+    }
+}
+
+#[cfg(test)]
+fn forget_active_child_owner(pid: u32) {
+    if let Ok(mut owners) = active_child_test_owners().lock() {
+        owners.remove(&pid);
+    }
+}
+
 /// 强杀全部正在运行中的盲句柄受控子进程树（锁屏 / 停服 / 一键吊销联动调用）。
 pub fn kill_all_active_children() -> u32 {
     let entries: Vec<Arc<Mutex<Option<ManagedBlindChild>>>> = {
         let mut guard = active_children_registry()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.drain().map(|(_, handle)| handle).collect()
+        #[cfg(test)]
+        let collected = {
+            // 测试并行隔离：未显式持有 kill-switch 测试守卫的线程（如并发 runtime.lock 停服）
+            // 只能回收本线程注册的测试子进程；delivery kill 测试持有守卫时保留全量强杀语义。
+            if test_child_gate::current_thread_holds_gate() {
+                let drained: Vec<(u32, Arc<Mutex<Option<ManagedBlindChild>>>)> =
+                    guard.drain().collect();
+                if let Ok(mut owners) = active_child_test_owners().lock() {
+                    for (pid, _) in &drained {
+                        owners.remove(pid);
+                    }
+                }
+                drained.into_iter().map(|(_, handle)| handle).collect()
+            } else {
+                let current = std::thread::current().id();
+                let owned_pids: Vec<u32> = {
+                    let guard_owners = active_child_test_owners()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard_owners
+                        .iter()
+                        .filter(|(_, owner)| **owner == current)
+                        .map(|(pid, _)| *pid)
+                        .collect()
+                };
+                let mut owned_entries = Vec::new();
+                for pid in owned_pids {
+                    forget_active_child_owner(pid);
+                    if let Some(handle) = guard.remove(&pid) {
+                        owned_entries.push(handle);
+                    }
+                }
+                owned_entries
+            }
+        };
+        #[cfg(not(test))]
+        let collected = guard.drain().map(|(_, handle)| handle).collect();
+        collected
     };
     let mut killed = 0u32;
     for handle in entries {
@@ -854,6 +911,8 @@ pub fn execute_blind_command(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reg.insert(pid, Arc::clone(&child_arc));
+        #[cfg(test)]
+        record_active_child_owner(pid);
     }
 
     let deadline = Instant::now() + Duration::from_secs(capped_timeout);
@@ -905,6 +964,8 @@ pub fn execute_blind_command(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reg.remove(&pid);
+        #[cfg(test)]
+        forget_active_child_owner(pid);
     }
 
     let raw_stdout = stdout_handle
@@ -1006,12 +1067,43 @@ pub fn execute_blind_command_with_rotation(
 }
 
 #[cfg(test)]
-pub(crate) fn test_active_children_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    GUARD
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+mod test_child_gate {
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+
+    thread_local! {
+        static GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) struct ActiveChildrenTestGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ActiveChildrenTestGuard {
+        fn drop(&mut self) {
+            GATE_HELD.with(|held| held.set(false));
+        }
+    }
+
+    pub(crate) fn acquire() -> ActiveChildrenTestGuard {
+        let guard = GATE
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        GATE_HELD.with(|held| held.set(true));
+        ActiveChildrenTestGuard { _guard: guard }
+    }
+
+    /// 当前线程是否显式持有 kill-switch 测试守卫（delivery kill 测试持有期间允许跨线程全量强杀）。
+    pub(crate) fn current_thread_holds_gate() -> bool {
+        GATE_HELD.with(|held| held.get())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_children_guard() -> test_child_gate::ActiveChildrenTestGuard {
+    test_child_gate::acquire()
 }
 
 #[cfg(test)]
@@ -1084,7 +1176,7 @@ mod cleanroom_tests {
             INJECTED_KEY,
             &secret,
             &[],
-            10,
+            MAX_BLIND_EXEC_TIMEOUT_SECS,
             1_700_000_000_000,
         );
 

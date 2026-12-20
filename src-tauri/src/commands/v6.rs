@@ -77,7 +77,7 @@ pub(crate) fn set_masking_mode_for_test(mode: V6MaskingMode) {
     TEST_MASKING_MODE.with(|cell| cell.set(mode));
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), debug_assertions))]
 pub(crate) fn set_masking_mode_for_test(mode: V6MaskingMode) {
     if let Ok(mut guard) = masking_slot().lock() {
         *guard = mode;
