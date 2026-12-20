@@ -10,6 +10,8 @@ use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope;
 use crate::ipc::IpcError;
 
+use super::avignore::AvIgnore;
+use super::rules;
 use super::{
     finalize_delete_encrypted_backup, has_encrypted_backup, load_and_delete_encrypted_backup,
     store_encrypted_backup, takeover, CodingHostPaths, CodingToolId, ProtectionTier,
@@ -635,89 +637,141 @@ fn collect_strings_from_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn classify_sensitive_target(candidate: &str) -> Option<&'static str> {
-    let norm = candidate.replace('\\', "/").to_ascii_lowercase();
-    let trimmed = norm.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // 0. 拦截直接导出进程环境变量的命令
-    if trimmed.contains("printenv")
-        || trimmed.contains("get-childitem env:")
-        || trimmed.contains("gci env:")
-        || trimmed.contains("ls env:")
-        || trimmed.contains("dir env:")
-        || trimmed.contains("$env:")
-    {
-        return Some("env_dump_command");
-    }
-
-    // 提取路径末段（兼容命令字符串里的重定向/子壳/管道等全部 Shell 分隔符）
-    for raw_tok in trimmed.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"' | '=' | ';' | '<' | '>' | '(' | ')' | '|' | '&' | '`' | '$' | ','
-            )
-    }) {
-        let tok = raw_tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let fname = tok.rsplit('/').next().unwrap_or(tok);
-
-        // 1. 环境变量文件（放行 .env.example / .env.sample / .env.template）
-        if fname == ".env"
-            || (fname.starts_with(".env.")
-                && !matches!(fname, ".env.example" | ".env.sample" | ".env.template"))
+fn extract_hook_cwd(val: &Value) -> Option<PathBuf> {
+    for key in [
+        "cwd",
+        "workspace",
+        "workspace_dir",
+        "workspaceDir",
+        "project_dir",
+        "root",
+        "current_dir",
+    ] {
+        if let Some(raw) = val
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            return Some("env_file");
-        }
-
-        // 2. 私钥文件（放行 .pub 公钥）
-        if !fname.ends_with(".pub") {
-            if matches!(
-                fname,
-                "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "identity"
-            ) || fname.ends_with(".pem")
-                || fname.ends_with(".key")
-                || fname.ends_with(".p12")
-                || fname.ends_with(".pfx")
-                || fname.ends_with(".ppk")
-                || (tok.contains("/.ssh/")
-                    && !matches!(fname, "known_hosts" | "config" | "authorized_keys"))
-            {
-                return Some("private_key_file");
-            }
-        }
-
-        // 3. 常见云凭据与包管理器明文凭据文件
-        if tok.ends_with("/.aws/credentials")
-            || tok.ends_with("/.aws/config")
-            || tok.ends_with("/.kube/config")
-            || tok.ends_with("/.docker/config.json")
-            || tok.ends_with("/.azure/accessTokens.json")
-            || tok.contains("/.config/gcloud/")
-            || fname == "application_default_credentials.json"
-            || matches!(fname, ".netrc" | "_netrc" | ".npmrc" | ".pypirc")
-        {
-            return Some("cloud_or_rc_credentials");
-        }
-
-        // 4. AI 编码宿主配置与金库核心密封槽（防代理读取自身握手令牌或生物识别槽）
-        if matches!(
-            fname,
-            "mcp.json" | ".claude.json" | "opencode.json" | "vault.bio_slot.json" | "vault.envelope"
-        ) {
-            return Some("mcp_or_vault_config");
+            return Some(PathBuf::from(raw));
         }
     }
     None
 }
 
-/// 评估来自 AI 编码工具 `PreToolUse` Hook 的输入 JSON（零信任 Fail-Closed）。
+fn resolve_hook_avignore(raw_json: &str) -> AvIgnore {
+    if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+        if let Some(dir) = extract_hook_cwd(&val) {
+            return AvIgnore::load_from_dir(&dir);
+        }
+    }
+    std::env::current_dir()
+        .map(|dir| AvIgnore::load_from_dir(&dir))
+        .unwrap_or_default()
+}
+
+fn is_prompt_submit_event(val: &Value) -> bool {
+    let mut had_event_key = false;
+    for key in ["hook_event_name", "event", "event_name", "type", "hook"] {
+        if let Some(raw) = val.get(key).and_then(|v| v.as_str()) {
+            had_event_key = true;
+            let norm: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if matches!(norm.as_str(), "userpromptsubmit" | "promptsubmit") {
+                return true;
+            }
+        }
+    }
+    !had_event_key
+        && val.get("tool_input").is_none()
+        && ["prompt", "user_prompt", "message", "content"]
+            .iter()
+            .any(|key| val.get(*key).is_some())
+}
+
+fn collect_prompt_texts(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["prompt", "user_prompt", "message", "content"] {
+        if let Some(v) = val.get(key) {
+            collect_strings_from_value(v, &mut out);
+        }
+    }
+    if out.is_empty() {
+        collect_strings_from_value(val, &mut out);
+    }
+    out
+}
+
+fn allow_decision() -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "allow".to_string(),
+        blocked: false,
+        reason_code: None,
+        reason: None,
+        blocked_target_kind: None,
+        remediation: None,
+    }
+}
+
+fn prompt_secret_block_decision(rule_id: &str) -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "block".to_string(),
+        blocked: true,
+        reason_code: Some("ANCHOR_VAULT_SECRETLESS_PROMPT_BLOCK".to_string()),
+        reason: Some(format!(
+            "Anchor Vault 运行态护盾在提示词提交前检测到疑似真实密料（脱敏规则 ID: {rule_id}），已阻止将含密内容发送至外部 LLM。请改用 av:// 安全引用指针描述凭据，并在本地通过 MCP 无明文通道调用。"
+        )),
+        blocked_target_kind: Some(rule_id.to_string()),
+        remediation: Some(CodingGuardRemediation {
+            message: "请删除提示词中的明文 API Key / 私钥 / 带密数据库连接串，改用 av://<entity_id>/<field> 引用指针，或通过 Anchor Vault MCP (vault.query -> exec.cli / exec.http) 完成操作。".to_string(),
+            suggested_tools: vec![
+                "vault.query".to_string(),
+                "exec.cli".to_string(),
+                "exec.http".to_string(),
+            ],
+            pointer_format: "av://<entity_id>/<field>".to_string(),
+        }),
+    }
+}
+
+fn target_block_decision(target_kind: &str) -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "block".to_string(),
+        blocked: true,
+        reason_code: Some("ANCHOR_VAULT_SECRETLESS_BLOCK".to_string()),
+        reason: Some(format!(
+            "Anchor Vault 运行态护盾已拦截对高敏凭据目标 ({target_kind}) 的直接读取，禁止将明文密料送入模型上下文。"
+        )),
+        blocked_target_kind: Some(target_kind.to_string()),
+        remediation: Some(CodingGuardRemediation {
+            message: "请勿直接读取本地 .env、私钥或云凭据文件。请改用 Anchor Vault MCP 安全引用指针 (av://) 与无明文盲执行通道 (vault.query -> exec.cli / exec.http)。".to_string(),
+            suggested_tools: vec![
+                "vault.query".to_string(),
+                "exec.cli".to_string(),
+                "exec.http".to_string(),
+            ],
+            pointer_format: "av://<entity_id>/<field>".to_string(),
+        }),
+    }
+}
+
+/// 评估来自 AI 编码工具 Hook 的输入 JSON（零信任 Fail-Closed）。
+///
+/// 兼容 `PreToolUse` 与 `UserPromptSubmit` / `prompt_submit` / `prompt-submit`；
+/// 自动从事件 `cwd`（或进程当前目录）加载 `.avignore` 误报排除清单。
 pub fn evaluate_coding_guard_event(raw_json: &str) -> CodingGuardDecision {
+    let ignore = resolve_hook_avignore(raw_json);
+    evaluate_coding_guard_event_with_ignore(raw_json, &ignore)
+}
+
+/// 显式传入 `.avignore` 策略的 Hook 评估入口（旧 `evaluate_coding_guard_event` 保持向后兼容）。
+pub fn evaluate_coding_guard_event_with_ignore(
+    raw_json: &str,
+    ignore: &AvIgnore,
+) -> CodingGuardDecision {
     let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
         return CodingGuardDecision {
             decision: "block".to_string(),
@@ -731,6 +785,19 @@ pub fn evaluate_coding_guard_event(raw_json: &str) -> CodingGuardDecision {
         };
     };
 
+    if is_prompt_submit_event(&val) {
+        for prompt_text in collect_prompt_texts(&val) {
+            for line in prompt_text.lines() {
+                if let Some((rule_id, _matched)) =
+                    rules::detect_secret_leaks_in_line(line).into_iter().next()
+                {
+                    return prompt_secret_block_decision(rule_id);
+                }
+            }
+        }
+        return allow_decision();
+    }
+
     let mut candidates = Vec::new();
     if let Some(input) = val.get("tool_input").or_else(|| val.get("input")) {
         collect_strings_from_value(input, &mut candidates);
@@ -739,37 +806,27 @@ pub fn evaluate_coding_guard_event(raw_json: &str) -> CodingGuardDecision {
     }
 
     for cand in &candidates {
-        if let Some(kind) = classify_sensitive_target(cand) {
-            return CodingGuardDecision {
-                decision: "block".to_string(),
-                blocked: true,
-                reason_code: Some("ANCHOR_VAULT_SECRETLESS_BLOCK".to_string()),
-                reason: Some(format!(
-                    "Anchor Vault 运行态护盾已拦截对高敏凭据目标 ({kind}) 的直接读取，禁止将明文密料送入模型上下文。"
-                )),
-                blocked_target_kind: Some(kind.to_string()),
-                remediation: Some(CodingGuardRemediation {
-                    message: "请勿直接读取本地 .env、私钥或云凭据文件。请改用 Anchor Vault MCP 安全引用指针 (av://) 与无明文盲执行通道 (vault.query -> exec.cli / exec.http)。".to_string(),
-                    suggested_tools: vec![
-                        "vault.query".to_string(),
-                        "exec.cli".to_string(),
-                        "exec.http".to_string(),
-                    ],
-                    pointer_format: "av://<entity_id>/<field>".to_string(),
-                }),
+        if let Some(matched) = rules::classify_sensitive_candidate(cand) {
+            let suppressed = if let Some(matched_path) = &matched.matched_path {
+                let rel = ignore
+                    .base_dir
+                    .as_deref()
+                    .map(|base| AvIgnore::relative_path(base, Path::new(matched_path)))
+                    .unwrap_or_else(|| matched_path.replace('\\', "/"));
+                ignore.is_suppressed(&rel, matched.rule_id)
+            } else {
+                false
             };
+            if suppressed {
+                continue;
+            }
+            return target_block_decision(matched.target_kind);
         }
     }
 
-    CodingGuardDecision {
-        decision: "allow".to_string(),
-        blocked: false,
-        reason_code: None,
-        reason: None,
-        blocked_target_kind: None,
-        remediation: None,
-    }
+    allow_decision()
 }
+
 
 #[cfg(test)]
 mod adv19_guard_unit_tests {

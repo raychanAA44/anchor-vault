@@ -1008,3 +1008,186 @@ fn uninstall_revokes_coding_shield_client_and_persists_meta_audit() {
     );
     let _ = fs::remove_dir_all(&h.dir);
 }
+
+#[test]
+fn coding_shield_rules_avignore_and_prompt_submit_redteam() {
+    use crate::core::coding_shield::avignore::AvIgnore;
+    use crate::core::coding_shield::guard::{
+        evaluate_coding_guard_event, evaluate_coding_guard_event_with_ignore,
+    };
+    use crate::core::coding_shield::rules;
+    use std::collections::HashSet;
+
+    assert!(
+        rules::total_rule_count() >= 100,
+        "rule count = {}",
+        rules::total_rule_count()
+    );
+    let mut ids = HashSet::new();
+    for r in rules::SECRET_PATTERN_RULES {
+        assert!(ids.insert(r.rule_id), "duplicate rule_id {}", r.rule_id);
+    }
+    for r in rules::SENSITIVE_PATH_RULES {
+        assert!(ids.insert(r.rule_id), "duplicate rule_id {}", r.rule_id);
+    }
+    for r in rules::DANGEROUS_CMD_RULES {
+        assert!(ids.insert(r.rule_id), "duplicate rule_id {}", r.rule_id);
+    }
+
+    // .avignore 合法夹具放行（规则级精准豁免）与真实路径仍拦截
+    let ignore = AvIgnore::parse("fixtures/ rule:env_file\n*.fixture.json\n");
+    let allowed = evaluate_coding_guard_event_with_ignore(
+        r#"{"tool_name":"Read","tool_input":{"file_path":"fixtures/sample.env"}}"#,
+        &ignore,
+    );
+    assert!(!allowed.blocked, "fixtures exemption should allow: {allowed:?}");
+    let blocked = evaluate_coding_guard_event_with_ignore(
+        r#"{"tool_name":"Read","tool_input":{"file_path":"src/.env.production"}}"#,
+        &ignore,
+    );
+    assert!(blocked.blocked);
+    assert_eq!(blocked.blocked_target_kind.as_deref(), Some("env_file"));
+
+    // 核心金库文件与真实私钥块永不可被 .avignore 豁免
+    let wildcard = AvIgnore::parse("*\n* rule:pem_private_key\n");
+    for payload in [
+        r#"{"tool_name":"Read","tool_input":{"file_path":"vault/vault.envelope"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"vault/vault.db"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"vault/vault.bio_slot.json"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"vault/cold/blob.bin"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"C:/Users/dev/.cursor/mcp.json"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"fixtures/server.pem"}}"#,
+    ] {
+        let d = evaluate_coding_guard_event_with_ignore(payload, &wildcard);
+        assert!(d.blocked, "core target must stay blocked: {payload}");
+    }
+
+    // prompt-submit 多事件别名 + 多字段形态：阻断密料且零原文回显
+    let secret = "sk-proj-RealUserPastedSecret9988776655";
+    let payloads = [
+        format!(r#"{{"hook_event_name":"UserPromptSubmit","prompt":"please use {secret}"}}"#),
+        format!(r#"{{"event":"prompt_submit","user_prompt":"debug with {secret} now"}}"#),
+        format!(r#"{{"event":"prompt-submit","message":"{secret}"}}"#),
+        format!(r#"{{"event":"prompt-submit","content":[{{"type":"text","text":"{secret}"}}]}}"#),
+        r#"{"hook_event_name":"UserPromptSubmit","prompt":"postgres://admin:SuperSecretPass99@db.example.com/app"}"#.to_string(),
+        r#"{"hook_event_name":"UserPromptSubmit","prompt":"-----BEGIN RSA PRIVATE KEY-----\nMIIE..."}"#.to_string(),
+    ];
+    for payload in &payloads {
+        let d = evaluate_coding_guard_event_with_ignore(payload, &AvIgnore::default());
+        assert!(d.blocked, "payload must block: {payload}");
+        assert_eq!(
+            d.reason_code.as_deref(),
+            Some("ANCHOR_VAULT_SECRETLESS_PROMPT_BLOCK")
+        );
+        let serialized = serde_json::to_string(&d).unwrap();
+        assert!(!serialized.contains(secret), "raw secret echoed: {serialized}");
+        assert!(!serialized.contains("SuperSecretPass99"));
+        assert!(!serialized.contains("MIIE"));
+        let kind = d.blocked_target_kind.as_deref().unwrap_or("");
+        assert!(!kind.is_empty() && kind != "malformed_hook_payload");
+        assert!(d.reason.as_deref().unwrap_or("").contains("av://"));
+    }
+
+    // 普通开发提问放行
+    let normal = evaluate_coding_guard_event_with_ignore(
+        r#"{"hook_event_name":"UserPromptSubmit","prompt":"how do I fix a Rust borrow checker error?"}"#,
+        &AvIgnore::default(),
+    );
+    assert!(!normal.blocked);
+    assert_eq!(normal.decision, "allow");
+
+    // 畸形 JSON 保持 Fail-Closed
+    let malformed = evaluate_coding_guard_event("{not-json");
+    assert!(malformed.blocked);
+    assert_eq!(
+        malformed.blocked_target_kind.as_deref(),
+        Some("malformed_hook_payload")
+    );
+
+    // 旧入口保持兼容
+    let old = evaluate_coding_guard_event(
+        r#"{"tool_name":"Bash","tool_input":{"command":"printenv"}}"#,
+    );
+    assert!(old.blocked);
+    assert_eq!(old.blocked_target_kind.as_deref(), Some("env_dump_command"));
+}
+
+#[test]
+fn coding_shield_dlp_avignore_exempts_fixtures_but_not_core_vault_or_pem() {
+    let h = TestHarness::new("dlp-avignore");
+    let project = h.dir.join("project");
+    let fixtures = project.join("fixtures");
+    let src = project.join("src");
+    fs::create_dir_all(&fixtures).unwrap();
+    fs::create_dir_all(&src).unwrap();
+
+    fs::write(
+        project.join(".avignore"),
+        "# test fixtures\n\
+         fixtures/ rule:openai_api_key\n\
+         fixtures/note.json rule:pem_private_key\n\
+         vault.envelope.json rule:openai_api_key\n\
+         * rule:pem_private_key\n",
+    )
+    .unwrap();
+
+    let fake_openai = "sk-proj-DlpFixtureSecret998877665544";
+    fs::write(
+        fixtures.join("leak.json"),
+        format!("{{\"k\":\"{fake_openai}\"}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        fixtures.join("note.json"),
+        "{ \"pem\": \"-----BEGIN RSA PRIVATE KEY-----\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("vault.envelope.json"),
+        format!("{{\"k\":\"{fake_openai}\"}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        src.join("real.json"),
+        format!("{{\"k\":\"{fake_openai}\"}}\n"),
+    )
+    .unwrap();
+
+    let report = h
+        .runtime
+        .with_session(|s| {
+            scan_transcript_and_shell_dlp(
+                s.db.conn(),
+                &s.cold,
+                &s.pwd_hmac,
+                &h.host,
+                std::slice::from_ref(&project),
+            )
+        })
+        .unwrap();
+
+    let paths: Vec<String> = report
+        .findings
+        .iter()
+        .map(|f| f.file_path.replace('\\', "/"))
+        .collect();
+    assert!(
+        !paths.iter().any(|p| p.ends_with("fixtures/leak.json")),
+        ".avignore should suppress fixtures/ rule:openai_api_key, got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("src/real.json")),
+        "non-ignored file must still be flagged: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("fixtures/note.json")),
+        "pem_private_key cannot be suppressed by .avignore: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("vault.envelope.json")),
+        "core vault file cannot be suppressed by .avignore: {paths:?}"
+    );
+    let report_json = serde_json::to_string(&report).unwrap();
+    assert!(!report_json.contains(fake_openai));
+    assert!(!report_json.contains("BEGIN RSA PRIVATE KEY"));
+}

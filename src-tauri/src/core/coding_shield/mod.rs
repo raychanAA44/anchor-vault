@@ -6,8 +6,10 @@
 //! 3. 接管第三方明文配置必须 100% 经过「待审变更」人工确认，且改写前必须保留可字节级还原的备份；
 //! 4. 锁屏与公共防窥模式硬阻断由命令层统一兜底。
 
+pub mod avignore;
 pub mod dlp;
 pub mod guard;
+pub mod rules;
 pub mod takeover;
 
 #[cfg(test)]
@@ -27,11 +29,15 @@ pub use dlp::{scan_transcript_and_shell_dlp, DlpScanReportDto};
 #[allow(unused_imports)]
 pub use dlp::DlpFindingDto;
 #[allow(unused_imports)]
+pub use avignore::AvIgnore;
+#[allow(unused_imports)]
 pub use guard::{
-    detect_coding_tools, evaluate_coding_guard_event, install_coding_shield,
-    sync_agents_md_guidance, sync_agents_md_guidance_with_bridge,
+    detect_coding_tools, evaluate_coding_guard_event, evaluate_coding_guard_event_with_ignore,
+    install_coding_shield, sync_agents_md_guidance, sync_agents_md_guidance_with_bridge,
     uninstall_coding_shield, AgentsMdSyncResultDto, CodingToolStatusDto, ShieldActionResultDto,
 };
+#[allow(unused_imports)]
+pub use rules::total_rule_count;
 #[allow(unused_imports)]
 pub use guard::{record_guard_intercept_audit, CodingGuardDecision, CodingGuardRemediation};
 pub use takeover::{

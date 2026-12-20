@@ -354,9 +354,9 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }));
         tools.push(json!({
             "name": "exec.http",
-            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）",
+            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）。强制三维 ACL：域名白名单 + 方法白名单（默认唯读 GET/HEAD）+ 路径前缀段边界匹配；写方法 POST/PUT/PATCH/DELETE 默认每次必须显式单次审批 explicit_write_approved=true。",
             "annotations": {
-                "title": "Domain-Locked HTTP Proxy",
+                "title": "Domain-Locked HTTP Proxy (Method/Path ACL)",
                 "readOnlyHint": false,
                 "destructiveHint": true,
                 "idempotentHint": false,
@@ -368,11 +368,21 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                 "properties": {
                     "entity_id": { "type": "string" },
                     "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
-                    "method": { "type": "string" },
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                        "default": "GET",
+                        "description": "默认唯读 GET/HEAD；写方法需实体 http_acl 显式授权且本次 explicit_write_approved=true"
+                    },
                     "url": { "type": "string" },
                     "header_name": { "type": "string" },
                     "header_prefix": { "type": "string" },
-                    "body": { "type": "string" }
+                    "body": { "type": "string" },
+                    "explicit_write_approved": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "写方法或 EachAll 模式的本次显式单次人工审批标记；缺省 false 一律硬拒"
+                    }
                 }
             }
         }));
