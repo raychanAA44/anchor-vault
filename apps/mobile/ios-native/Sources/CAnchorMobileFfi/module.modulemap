@@ -1,0 +1,4 @@
+module CAnchorMobileFfi {
+    header "include/anchor_mobile_ffi_bridge.h"
+    export *
+}
