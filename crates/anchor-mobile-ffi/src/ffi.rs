@@ -172,6 +172,67 @@ pub unsafe extern "C" fn av_autofill_derive_index_key(
     }
 }
 
+/// 从 32 字节 DEK + 桌面生产 `hkdf_salt`（`vault.meta.json.salt_hex` 的 16B 原始字节）
+/// 派生 32 字节 `autofill_index` 密钥：
+/// `HKDF-SHA256(ikm = DEK, salt = hkdf_salt, info = "av.v1.autofill", len = 32)`，
+/// 与桌面 `VaultMasterKeys::derive_autofill_key(&secrets.hkdf_salt)` 逐字节一致。
+///
+/// `salt_len == 0` 时允许 `salt_ptr` 为 `NULL` 或任意非空值，退化为无盐派生
+/// （与 `av_autofill_derive_index_key` 逐字节等价）；`salt_len > 0` 时要求
+/// `salt_ptr != NULL` 且 `salt_len <= 128`。
+///
+/// # Safety
+/// `ikm_ptr` 必须指向 32 字节可读内存；`out_key_ptr` 必须指向 32 字节可写内存；
+/// `salt_len > 0` 时 `salt_ptr` 必须指向 `salt_len` 字节可读内存。
+/// 失败或 panic 时 `out_key_ptr` 的 32 字节会被清零。
+#[no_mangle]
+pub unsafe extern "C" fn av_autofill_derive_index_key_salted(
+    ikm_ptr: *const u8,
+    ikm_len: usize,
+    salt_ptr: *const u8,
+    salt_len: usize,
+    out_key_ptr: *mut u8,
+    out_key_len: usize,
+) -> i32 {
+    if out_key_ptr.is_null() || out_key_len != 32 {
+        return AV_FFI_ERR_INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(
+        || -> Result<Zeroizing<[u8; 32]>, MobileFfiError> {
+            if ikm_len != 32 {
+                return Err(MobileFfiError::InvalidArgument(
+                    "DEK 长度必须为 32 字节".to_string(),
+                ));
+            }
+            let ikm_bytes = slice_from_raw(ikm_ptr, ikm_len, 32)?;
+            let ikm: [u8; 32] = ikm_bytes.try_into().map_err(|_| {
+                MobileFfiError::InvalidArgument("DEK 长度必须为 32 字节".to_string())
+            })?;
+            let salt: &[u8] = if salt_len == 0 {
+                &[]
+            } else {
+                slice_from_raw(salt_ptr, salt_len, 128)?
+            };
+            crate::hkdf_derive::derive_autofill_key_salted(&ikm, salt)
+        },
+    ));
+    let out = slice::from_raw_parts_mut(out_key_ptr, 32);
+    match result {
+        Ok(Ok(key)) => {
+            out.copy_from_slice(&key[..]);
+            AV_FFI_OK
+        }
+        Ok(Err(err)) => {
+            out.zeroize();
+            map_error_code(&err)
+        }
+        Err(_) => {
+            out.zeroize();
+            AV_FFI_ERR_INTERNAL_PANIC
+        }
+    }
+}
+
 /// 将秘密按 M-of-N 切分为 Shamir 纸卡分片，返回 UTF-8 JSON（与桌面 `ShamirShareDto` 对齐）。
 ///
 /// # Safety

@@ -46,12 +46,13 @@
   }
 }
 ```
-* **HKDF-SHA256 域派生公式（固定盐 = `vault_id` UTF-8 字节）**：
-  * `k_sqlcipher = HKDF-SHA256(ikm=DEK, salt=vault_id, info="av.v1.sqlcipher", len=32)`
-  * `k_coldblob  = HKDF-SHA256(ikm=DEK, salt=vault_id, info="av.v1.coldblob",  len=32)`
-  * `k_mailcred  = HKDF-SHA256(ikm=DEK, salt=vault_id, info="av.v1.mailcred",  len=32)`
-  * `k_sync      = HKDF-SHA256(ikm=DEK, salt=vault_id, info="av.v1.sync",      len=32)`
-  * `k_autofill  = HKDF-SHA256(ikm=DEK, salt=vault_id, info="av.v1.autofill",  len=32)`
+* **HKDF-SHA256 域派生公式（固定盐 = `vault.meta.json` 中 16 字节 CSPRNG `hkdf_salt`，即 `salt_hex` 解码后的原始字节；旧稿 `salt = vault_id` 漂移已废弃）**：
+  * `hkdf_salt = hex_decode(salt_hex)`（16 字节 CSPRNG，桌面 `VaultMasterKeys::derive_*` 与移动端 `crates/anchor-mobile-ffi` 共用同一盐）
+  * `k_sqlcipher = HKDF-SHA256(ikm=DEK, salt=hkdf_salt, info="av.v1.sqlcipher", len=32)`
+  * `k_coldblob  = HKDF-SHA256(ikm=DEK, salt=hkdf_salt, info="av.v1.coldblob",  len=32)`
+  * `k_mailcred  = HKDF-SHA256(ikm=DEK, salt=hkdf_salt, info="av.v1.mailcred",  len=32)`
+  * `k_sync      = HKDF-SHA256(ikm=DEK, salt=hkdf_salt, info="av.v1.sync",      len=32)`
+  * `k_autofill  = HKDF-SHA256(ikm=DEK, salt=hkdf_salt, info="av.v1.autofill",  len=32)`
 
 ### 1.3 SQLCipher 打开与锁定 PRAGMA 序列（严禁乱序）
 ```sql

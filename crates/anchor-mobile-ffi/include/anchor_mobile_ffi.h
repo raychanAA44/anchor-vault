@@ -5,7 +5,8 @@
  * which zeroizes the buffer in place before freeing memory.
  *
  * ABI compatibility: all 4 v1 symbols are preserved with identical signatures;
- * v2 is strictly additive (av_mobile_ffi_version() returns 2).
+ * v2 is strictly additive: 9 exported symbols total (av_mobile_ffi_version() returns 2),
+ * including the salted HKDF variant aligned with desktop `hkdf_salt`.
  */
 
 #ifndef ANCHOR_MOBILE_FFI_H
@@ -52,6 +53,23 @@ int32_t av_autofill_query_domain_json(
 int32_t av_autofill_derive_index_key(
     const uint8_t *dek_ptr,
     size_t dek_len,
+    uint8_t *out_key_ptr,
+    size_t out_key_len
+);
+
+/* Derives a 32-byte autofill_index key with the desktop production hkdf_salt:
+ * HKDF-SHA256(ikm = 32B DEK, salt = hkdf_salt, info = "av.v1.autofill", len = 32),
+ * byte-identical to desktop VaultMasterKeys::derive_autofill_key(&secrets.hkdf_salt).
+ * Requires ikm_ptr != NULL && ikm_len == 32, out_key_ptr != NULL && out_key_len == 32.
+ * When salt_len == 0, salt_ptr may be NULL or non-NULL (degrades to the salt-less variant);
+ * when salt_len > 0, salt_ptr must be non-NULL and salt_len <= 128.
+ * out_key_ptr[0..32] is zeroized on failure or panic.
+ */
+int32_t av_autofill_derive_index_key_salted(
+    const uint8_t *ikm_ptr,
+    size_t ikm_len,
+    const uint8_t *salt_ptr,
+    size_t salt_len,
     uint8_t *out_key_ptr,
     size_t out_key_len
 );
