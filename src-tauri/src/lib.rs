@@ -15,7 +15,11 @@ pub use core::mcp_server::blind_exec::{
     validate_allowed_program, JobHandle, FORBIDDEN_SHELL_BASENAMES,
 };
 #[doc(hidden)]
+pub use core::biometric::{CrossPlatformFileLock, FileLockError};
+#[doc(hidden)]
 pub use core::passkey;
+#[doc(hidden)]
+pub use core::{privacy_toolbox, shamir, share_group, spend_guard, travel_mode};
 #[doc(hidden)]
 pub use core::storage::cold::ColdStore;
 #[doc(hidden)]
@@ -1364,6 +1368,19 @@ pub fn run() {
             commands_ch02::vault_nhi_audit_check,
             commands_ch02::vault_nhi_rotation_playbook,
             commands_ch02::vault_nhi_rotate_secret,
+            commands_ch02::vault_shamir_split,
+            commands_ch02::vault_shamir_recover,
+            commands_ch02::vault_travel_set_group_safe,
+            commands_ch02::vault_travel_activate,
+            commands_ch02::vault_share_group_create,
+            commands_ch02::vault_share_group_rotate_key,
+            commands_ch02::vault_spend_guard_get_limits,
+            commands_ch02::vault_spend_guard_set_limits,
+            commands_ch02::vault_spend_guard_submit,
+            commands_ch02::vault_spend_guard_resolve,
+            commands_ch02::vault_privacy_strip_image_metadata,
+            commands_ch02::vault_privacy_apply_watermark,
+            commands_ch02::vault_privacy_decode_sd_jwt,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

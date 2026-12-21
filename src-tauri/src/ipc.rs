@@ -5023,3 +5023,407 @@ pub struct CxfImportResponse {
     pub audit_entry_hash: String,
 }
 
+// ---------------------------------------------------------------------------
+// Wave R6-2C · 离线高 ROI（Shamir / Travel / ShareGroup / Spend Guard / 隐私工具箱）IPC DTO
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShamirSplitRequest {
+    /// 待分片秘密的 Base64 编码（建议 32 字节根熵）。
+    pub secret_b64: String,
+    pub threshold: u8,
+    pub total_shares: u8,
+    #[serde(default)]
+    pub vault_id_prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShamirShareDto {
+    pub version: u8,
+    pub threshold: u8,
+    pub total_shares: u8,
+    pub share_index: u8,
+    pub vault_id_prefix: String,
+    pub share_b64: String,
+    pub paper_card: String,
+    pub sha256_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShamirSplitResponse {
+    pub shares: Vec<ShamirShareDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShamirRecoverRequest {
+    pub shares_b64: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShamirRecoverResponse {
+    pub secret_b64: String,
+    pub threshold: u8,
+    pub total_shares: u8,
+    pub share_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TravelSetGroupSafeRequest {
+    pub group_id: String,
+    pub travel_safe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TravelSetGroupSafeResponse {
+    pub group_id: String,
+    pub travel_safe: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TravelActivateRequest {
+    pub backup_anchor_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TravelActivateResponse {
+    pub backup_anchor_sha256: String,
+    pub kept_group_count: u64,
+    pub purged_group_count: u64,
+    pub kept_entity_count: u64,
+    pub purged_entity_count: u64,
+    pub purged_edge_count: u64,
+    pub purged_subscription_count: u64,
+    pub purged_mail_count: u64,
+    pub purged_cold_blob_count: u64,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+    pub vacuumed: bool,
+    pub wal_checkpoint_truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareGroupRoleDto {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupMemberInput {
+    pub member_id: String,
+    pub role: ShareGroupRoleDto,
+    pub recipient_pubkey_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupCreateRequest {
+    pub share_group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub members: Vec<ShareGroupMemberInput>,
+    pub hkdf_salt_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupMemberEnvelopeDto {
+    pub share_group_id: String,
+    pub member_id: String,
+    pub role: ShareGroupRoleDto,
+    pub key_epoch: u64,
+    pub kem_alg: String,
+    pub recipient_pubkey_b64: String,
+    pub ephemeral_pubkey_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_kem_ciphertext_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupCreateResponse {
+    pub share_group_id: String,
+    pub key_epoch: u64,
+    pub kem_alg: String,
+    pub key_cold_blob_id: String,
+    pub envelopes: Vec<ShareGroupMemberEnvelopeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupRotateKeyRequest {
+    pub share_group_id: String,
+    pub current_key_cold_blob_id: String,
+    pub removed_member_id: String,
+    pub remaining_members: Vec<ShareGroupMemberInput>,
+    pub hkdf_salt_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareGroupRotateKeyResponse {
+    pub share_group_id: String,
+    pub previous_key_epoch: u64,
+    pub key_epoch: u64,
+    pub kem_alg: String,
+    pub key_cold_blob_id: String,
+    pub removed_member_id: String,
+    pub envelopes: Vec<ShareGroupMemberEnvelopeDto>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendExecutionModeDto {
+    BrowserAutofill,
+    VirtualCard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendResolveDecisionDto {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardLimitsDto {
+    pub single_tx_limit_minor: i64,
+    pub daily_limit_minor: i64,
+    pub currency: String,
+    pub allowed_merchant_origins: Vec<String>,
+    pub blocked_merchant_origins: Vec<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardGetLimitsResponse {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<SpendGuardLimitsDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardSetLimitsRequest {
+    pub single_tx_limit_minor: i64,
+    pub daily_limit_minor: i64,
+    pub currency: String,
+    #[serde(default)]
+    pub allowed_merchant_origins: Vec<String>,
+    #[serde(default)]
+    pub blocked_merchant_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardSetLimitsResponse {
+    pub limits: SpendGuardLimitsDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardSubmitRequest {
+    pub idempotency_key: String,
+    pub actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_entity_id: Option<String>,
+    pub merchant_name: String,
+    pub merchant_origin: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring_interval: Option<String>,
+    pub execution_mode: SpendExecutionModeDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendRequestDto {
+    pub id: String,
+    pub idempotency_key: String,
+    pub actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_entity_id: Option<String>,
+    pub merchant_name: String,
+    pub merchant_origin: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring_interval: Option<String>,
+    pub execution_mode: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardSubmitResponse {
+    pub request: SpendRequestDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardResolveRequest {
+    pub request_id: String,
+    pub decision: SpendResolveDecisionDto,
+    pub actor_id: String,
+    #[serde(default)]
+    pub create_reconciliation_bill: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendAuthorizationReceiptDto {
+    pub receipt_id: String,
+    pub request_id: String,
+    pub execution_mode: String,
+    pub merchant_name: String,
+    pub merchant_origin: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub approved_by: String,
+    pub approved_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_entity_id: Option<String>,
+    pub contains_card_data: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendReconciliationBillDto {
+    pub bill_id: String,
+    pub spend_request_id: String,
+    pub merchant_name: String,
+    pub merchant_origin: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardResolveResponse {
+    pub request: SpendRequestDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SpendAuthorizationReceiptDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation_bill: Option<SpendReconciliationBillDto>,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyStripImageMetadataRequest {
+    pub image_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyStripImageMetadataResponse {
+    pub format: String,
+    pub original_byte_len: u64,
+    pub stripped_byte_len: u64,
+    pub stripped_image_b64: String,
+    pub removed_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkOutputFormat {
+    Png,
+    Bmp,
+    Svg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyApplyWatermarkRequest {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_b64: Option<String>,
+    pub output_format: WatermarkOutputFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyApplyWatermarkResponse {
+    pub format: WatermarkOutputFormat,
+    pub width: u32,
+    pub height: u32,
+    pub sha256_hex: String,
+    pub modified_pixels: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyDecodeSdJwtRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SdJwtDisclosureDto {
+    pub index: u32,
+    pub digest_b64u: String,
+    pub matched: bool,
+    pub salt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_name: Option<String>,
+    pub claim_value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivacyDecodeSdJwtResponse {
+    pub issuer_header: serde_json::Value,
+    pub issuer_payload: serde_json::Value,
+    pub disclosures: Vec<SdJwtDisclosureDto>,
+    pub expected_digests: Vec<String>,
+    pub unmatched_digests: Vec<String>,
+    pub matched_disclosure_count: u32,
+    pub unmatched_disclosure_count: u32,
+    pub all_disclosures_matched: bool,
+    pub all_digests_matched: bool,
+    pub key_binding_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_binding_header: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_binding_payload: Option<serde_json::Value>,
+    pub sd_alg: String,
+    pub signature_checked: bool,
+}
+

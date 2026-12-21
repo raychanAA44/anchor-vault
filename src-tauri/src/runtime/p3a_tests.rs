@@ -394,7 +394,7 @@ fn pre_migration_gate_creates_recoverable_snapshot_before_v6() {
     let runtime = VaultRuntime::new_locked(&dir, true);
     let epoch = runtime.session_epoch();
     runtime.install_unlocked(epoch, prepared).unwrap();
-    assert_eq!(schema_version(&runtime), 11);
+    assert_eq!(schema_version(&runtime), 12);
 
     let listed = runtime.list_snapshots().unwrap();
     assert_eq!(listed.snapshots.len(), 1);
@@ -571,7 +571,7 @@ fn pre_migration_record_insert_failure_rolls_back_to_v5_and_cleans_dir() {
     drop(prepared);
     assert_eq!(
         db_schema_version_at(&dir.join("vault.db"), &master.db_key[..]),
-        11
+        12
     );
     let db = SqlCipherDb::open_existing_no_create(
         &dir.join("vault.db"),
@@ -799,7 +799,7 @@ fn two_phase_rekey_survives_all_four_crash_points() {
         reopened
             .install_unlocked(reopened.session_epoch(), prepared)
             .unwrap();
-        assert_eq!(schema_version(&reopened), 11);
+        assert_eq!(schema_version(&reopened), 12);
         assert!(
             !dir.join("vault.envelope.pending").exists(),
             "故障 {fault:?} 自愈后不得残留 .pending"
@@ -864,7 +864,7 @@ fn recovery_unlock_heals_pending_rekey_and_rejects_old_words() {
     reopened
         .install_unlocked(reopened.session_epoch(), prepared)
         .unwrap();
-    assert_eq!(schema_version(&reopened), 11);
+    assert_eq!(schema_version(&reopened), 12);
     assert!(!dir.join("vault.envelope.pending").exists());
     reopened.lock();
     let _ = fs::remove_dir_all(&dir);
@@ -1632,7 +1632,7 @@ fn thirty_snapshots_prune_and_rollback_keeps_recoverable() {
         )
         .unwrap();
     assert!(rolled.rolled_back);
-    assert_eq!(rolled.restored_schema_version, 11);
+    assert_eq!(rolled.restored_schema_version, 12);
     let safety_id = rolled.safety_pre_snapshot_id.expect("必须写安全快照");
     let after = runtime.list_snapshots().unwrap();
     assert!(after.snapshots.iter().any(|record| record.id == safety_id));
@@ -1937,7 +1937,7 @@ fn avbackup_export_restore_and_zip_slip_rejection() {
         NOW,
     )
     .unwrap();
-    assert_eq!(restored.schema_version, 11);
+    assert_eq!(restored.schema_version, 12);
     assert!(restored.restored_blob_count >= 1);
     let new_device = restored.recast_device_id.clone().unwrap();
     assert_ne!(new_device, "orig-device");

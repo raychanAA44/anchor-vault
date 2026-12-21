@@ -47,7 +47,7 @@ impl TestVault {
     fn new(tag: &str) -> Self {
         let dir = unique_dir(tag);
         let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[0x31u8; 32]).unwrap();
-        assert_eq!(db.initialize().unwrap(), 11, "Schema v11 必须完成迁移");
+        assert_eq!(db.initialize().unwrap(), 12, "Schema v12 必须完成迁移");
         let cold = ColdStore::new(&dir, [0x5au8; 32]).unwrap();
         Self { dir, db, cold }
     }

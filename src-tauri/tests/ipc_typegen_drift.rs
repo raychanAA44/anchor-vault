@@ -2,7 +2,7 @@
 //!
 //! 断言 `src/lib/generated/ipcTypes.ts`：
 //! 1. 覆盖 `src-tauri/src/ipc.rs` 全部公开 `pub struct` / `pub enum` DTO；
-//! 2. 精确覆盖 `src-tauri/src/lib.rs` `tauri::generate_handler!` 全部 212 条 `vault_*` 命令
+//! 2. 精确覆盖 `src-tauri/src/lib.rs` `tauri::generate_handler!` 全部 231 条 `vault_*` 命令
 //!    （`VaultIpcCommand` 联合类型与 `VAULT_IPC_COMMANDS` 常量一致）；
 //! 3. 与 `scripts/gen_ipc_types.py` 的重新生成结果逐字节一致（调用 `--check`）。
 
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const EXPECTED_COMMAND_COUNT: usize = 218;
+const EXPECTED_COMMAND_COUNT: usize = 231;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
