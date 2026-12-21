@@ -1,0 +1,130 @@
+/* Anchor Vault Mobile v4.0 · M4-A Physics v1.0 移动端空间弹簧动效 */
+/* 红线：严格消费 --av-t1..t4 与 --av-ease-*，仅动画化 transform 与 opacity，严格响应 prefers-reduced-motion */
+
+:root {
+  --spring-spatial: var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1));
+  --spring-effects: var(--av-ease-press, cubic-bezier(0.2, 0, 0, 1));
+  --dur-spatial: var(--av-t3, 280ms);
+  --dur-effects: var(--av-t2, 165ms);
+}
+
+.m3-spatial {
+  transition-property: transform, opacity;
+  transition-duration: var(--av-t3, 280ms);
+  transition-timing-function: var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1));
+}
+
+.m3-effects {
+  transition-property: transform, opacity;
+  transition-duration: var(--av-t2, 165ms);
+  transition-timing-function: var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.m3-press {
+  transition-property: transform, opacity;
+  transition-duration: var(--av-t1, 75ms);
+  transition-timing-function: var(--av-ease-press, cubic-bezier(0.2, 0, 0, 1));
+}
+
+.m3-press:active {
+  transform: scale(0.96);
+}
+
+/* 共享元素展开时底层主视图 scale(--av-stage-retreat-scale, 0.94) 景深退隐 */
+.viewport-stage {
+  transform-origin: center top;
+  transition-property: transform, opacity;
+  transition-duration: var(--av-t3, 280ms);
+  transition-timing-function: var(--av-ease-retreat, cubic-bezier(0.24, 0.88, 0.32, 1));
+}
+
+.viewport-stage.is-receded {
+  transform: scale(var(--av-stage-retreat-scale, 0.94)) translateY(6px);
+  opacity: var(--av-stage-retreat-opacity, 0.86);
+  pointer-events: none;
+}
+
+@keyframes leaseShrink {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.lease-bar {
+  transform-origin: left center;
+  animation-name: leaseShrink;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes sheetRise {
+  from {
+    opacity: 0;
+    transform: translateY(34px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.sheet-enter {
+  animation: sheetRise var(--av-t3, 280ms) var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1)) forwards;
+}
+
+@keyframes fanPop {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.88);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.fan-item {
+  animation: fanPop var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+}
+
+@keyframes privacySweep {
+  0% {
+    opacity: 0.72;
+    transform: translateY(-10%);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(110%);
+  }
+}
+
+/* 全防窥单次 T3Mobile (280ms) 扫描波（严格单次不循环） */
+.privacy-ripple-sweep {
+  animation: privacySweep var(--av-t3, 280ms) var(--av-ease-sweep, cubic-bezier(0.25, 0.1, 0.25, 1)) 1 forwards;
+}
+
+/* 切后台 / 锁屏瞬间 0ms 硬复位：临时取消翻卡过渡，杜绝幕布背后残留动画 */
+.flip-inner.is-hard-reset {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m3-spatial,
+  .m3-effects,
+  .m3-press,
+  .viewport-stage,
+  .flip-inner {
+    transition-duration: 0.01ms !important;
+  }
+  .sheet-enter,
+  .fan-item,
+  .privacy-ripple-sweep {
+    animation: none !important;
+  }
+  .m3-press:active {
+    transform: none !important;
+  }
+}
