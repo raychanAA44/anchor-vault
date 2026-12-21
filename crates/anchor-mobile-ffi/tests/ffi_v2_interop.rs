@@ -317,6 +317,247 @@ fn ffi_autofill_derive_index_key_matches_manual_hkdf_and_desktop_helper() {
 }
 
 #[test]
+fn ffi_autofill_derive_index_key_salted_matches_desktop_rfc5869_and_queries_index() {
+    let dek = [0x22u8; 32];
+    let hkdf_salt = [0x33u8; 16];
+    let mut out_key = [0xAAu8; 32];
+    unsafe {
+        let rc = av_autofill_derive_index_key_salted(
+            dek.as_ptr(),
+            32,
+            hkdf_salt.as_ptr(),
+            hkdf_salt.len(),
+            out_key.as_mut_ptr(),
+            32,
+        );
+        assert_eq!(rc, AV_FFI_OK);
+    }
+
+    // 桌面 core/crypto.rs::derive_domain_key(root, hkdf_salt, "av.v1.autofill") 与 RFC 5869 手算对照。
+    let desktop_salted = derive_autofill_key_salted(&dek, &hkdf_salt).expect("desktop salted");
+    let manual_salted = manual_hkdf(&dek, Some(&hkdf_salt), b"av.v1.autofill", 32);
+    let mut direct = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&hkdf_salt), &dek)
+        .expand(b"av.v1.autofill", &mut direct)
+        .expect("hkdf");
+    assert_eq!(&out_key[..], &desktop_salted[..]);
+    assert_eq!(&out_key[..], &manual_salted[..]);
+    assert_eq!(&out_key[..], &direct[..]);
+    assert_ne!(&out_key[..], &derive_autofill_index_key(&dek)[..]);
+
+    // 空盐（salt_len == 0）允许 NULL 与非空指针两种形态，均与无盐 C-ABI 逐字节一致。
+    let mut salt_less = [0u8; 32];
+    unsafe {
+        assert_eq!(
+            av_autofill_derive_index_key(dek.as_ptr(), 32, salt_less.as_mut_ptr(), 32),
+            AV_FFI_OK
+        );
+    }
+    let mut out_empty_null = [0xAAu8; 32];
+    let mut out_empty_nonnull = [0xAAu8; 32];
+    unsafe {
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                std::ptr::null(),
+                0,
+                out_empty_null.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_OK
+        );
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                hkdf_salt.as_ptr(),
+                0,
+                out_empty_nonnull.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_OK
+        );
+    }
+    assert_eq!(&out_empty_null[..], &salt_less[..]);
+    assert_eq!(&out_empty_nonnull[..], &salt_less[..]);
+    assert_eq!(
+        &out_empty_null[..],
+        &derive_autofill_key_salted(&dek, &[]).unwrap()[..]
+    );
+
+    // 带盐派生 key 端到端加解密 autofill_index.enc 并命中查询。
+    let payload = make_autofill_payload();
+    let blob = encode_autofill_index(&payload, &out_key).expect("encode salted");
+    unsafe {
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let domain = b"app.github.com";
+        let rc = av_autofill_query_domain_json(
+            blob.as_ptr(),
+            blob.len(),
+            payload.vault_id.as_ptr(),
+            payload.vault_id.len(),
+            out_key.as_ptr(),
+            out_key.len(),
+            domain.as_ptr(),
+            domain.len(),
+            &mut out_ptr,
+            &mut out_len,
+        );
+        assert_eq!(rc, AV_FFI_OK);
+        let hits: Vec<AutofillEntry> =
+            serde_json::from_slice(slice::from_raw_parts(out_ptr, out_len)).expect("json");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].domain, "github.com");
+        free_buffer(out_ptr, out_len);
+
+        // 无盐 key 不得解出带盐索引。
+        let mut wrong_ptr: *mut u8 = std::ptr::null_mut();
+        let mut wrong_len: usize = 0;
+        let wrong_rc = av_autofill_query_domain_json(
+            blob.as_ptr(),
+            blob.len(),
+            payload.vault_id.as_ptr(),
+            payload.vault_id.len(),
+            salt_less.as_ptr(),
+            salt_less.len(),
+            domain.as_ptr(),
+            domain.len(),
+            &mut wrong_ptr,
+            &mut wrong_len,
+        );
+        assert_eq!(wrong_rc, AV_FFI_ERR_AUTH_OR_DECRYPT);
+        assert!(wrong_ptr.is_null());
+    }
+}
+
+#[test]
+fn ffi_autofill_derive_index_key_salted_guards_and_zeroizes_on_failure() {
+    let dek = [0x22u8; 32];
+    let salt = [0x33u8; 16];
+    let too_long_salt = [0x34u8; 129];
+    unsafe {
+        // out 指针为空 / 长度非 32。
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                salt.as_ptr(),
+                salt.len(),
+                std::ptr::null_mut(),
+                32
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        let mut wrong_len_out = [0xAAu8; 33];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                salt.as_ptr(),
+                salt.len(),
+                wrong_len_out.as_mut_ptr(),
+                31
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(wrong_len_out, [0xAAu8; 33]);
+
+        // ikm 空指针 / 长度非 32：失败时 out[0..32] 原地清零。
+        let mut out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                std::ptr::null(),
+                32,
+                salt.as_ptr(),
+                salt.len(),
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out, [0u8; 32]);
+
+        out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                31,
+                salt.as_ptr(),
+                salt.len(),
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out, [0u8; 32]);
+
+        out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                33,
+                salt.as_ptr(),
+                salt.len(),
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out, [0u8; 32]);
+
+        // salt_len > 0 但 salt_ptr 为空，或 salt_len > 128。
+        out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                std::ptr::null(),
+                1,
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(out, [0u8; 32]);
+
+        out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                too_long_salt.as_ptr(),
+                too_long_salt.len(),
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_ERR_SIZE_LIMIT
+        );
+        assert_eq!(out, [0u8; 32]);
+
+        // 128B 上界允许。
+        let max_salt = [0x35u8; 128];
+        out = [0xAAu8; 32];
+        assert_eq!(
+            av_autofill_derive_index_key_salted(
+                dek.as_ptr(),
+                32,
+                max_salt.as_ptr(),
+                max_salt.len(),
+                out.as_mut_ptr(),
+                32
+            ),
+            AV_FFI_OK
+        );
+        assert_eq!(
+            &out[..],
+            &derive_autofill_key_salted(&dek, &max_salt).unwrap()[..]
+        );
+    }
+}
+
+#[test]
 fn ffi_autofill_derive_key_encrypts_and_queries_index_in_milliseconds() {
     let dek = [0x44u8; 32];
     let mut key = [0u8; 32];
