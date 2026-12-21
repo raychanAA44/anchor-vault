@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "allowJs": false,
+    "checkJs": false,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "paths": {
+      "@shared/*": [
+        "../../src/lib/*"
+      ],
+      "@mobile/*": [
+        "./src/mobile/*"
+      ],
+      "@anchor/shared-tokens": [
+        "../../src/lib/shared-ux/shared-tokens/index.ts"
+      ],
+      "@anchor/shared-tokens/*": [
+        "../../src/lib/shared-ux/shared-tokens/*"
+      ],
+      "@anchor/shared-ui": [
+        "../../src/lib/shared-ux/shared-ui/index.ts"
+      ],
+      "@anchor/shared-ui/*": [
+        "../../src/lib/shared-ux/shared-ui/*"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.svelte",
+    "../../src/lib/shared-ux/**/*.ts",
+    "../../src/lib/shared-ux/**/*.svelte"
+  ]
+}

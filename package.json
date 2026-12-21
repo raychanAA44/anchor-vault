@@ -4,6 +4,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "mobile:dev": "vite --config apps/mobile/vite.config.ts",
+    "mobile:build": "vite build --config apps/mobile/vite.config.ts",
+    "mobile:check": "svelte-check --tsconfig ./apps/mobile/tsconfig.json",
     "sidecar:sync": "pwsh -File scripts/sync-sidecars.ps1",
     "tauri": "tauri"
   },
