@@ -10,6 +10,9 @@
 pub mod autofill;
 pub mod delta_verify;
 pub mod ffi;
+pub mod hkdf_derive;
+pub mod sd_jwt;
+pub mod shamir;
 
 use thiserror::Error;
 

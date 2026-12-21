@@ -2,16 +2,18 @@
 name = "anchor-mobile-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "Anchor Vault Wave R3 · 零 Tauri / 零 SQLite / 零 Argon2id / 零网络 移动端共享加密内核与 C-ABI 接缝"
+description = "Anchor Vault Wave R3 · 零桌面宿主 / 零数据库 / 零口令 KDF / 零网络 移动端共享加密内核与 C-ABI 接缝"
 
 [lib]
 name = "anchor_mobile_ffi"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-# 全部复用工作区 Cargo.lock 既有纯 Rust 依赖；严禁引入 tauri / rusqlite / argon2 / reqwest / tokio / native-tls。
+# 全部复用工作区 Cargo.lock 既有纯 Rust 密码学依赖；严守零桌面宿主 / 零数据库 / 零口令 KDF / 零网络库红线。
+base64 = "0.23"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+hkdf = "0.12"
 sha2 = "0.10"
 zstd = "0.13"
 serde = { version = "1", features = ["derive"] }
