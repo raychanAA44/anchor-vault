@@ -3,6 +3,7 @@
   import DetentSlideConfirm from "@mobile/primitives/DetentSlideConfirm.svelte";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
   import SovereignMnemonicCard from "@mobile/vault/SovereignMnemonicCard.svelte";
+  import MobileR6CapabilitiesSheet from "@mobile/overview/MobileR6CapabilitiesSheet.svelte";
   import { vaultStore, getScopedQuickAccounts } from "@shared/stores/vaultStore.svelte";
   import { formatMaskedValue } from "@shared/vault/masking";
   import { mobileAssetsStore } from "@mobile/stores/mobileAssetsStore.svelte";
@@ -397,3 +398,6 @@
     </button>
   </div>
 </DetentSheet>
+
+<!-- 5. R6 安全工具与密钥护盾（经档案资产抽屉轻量入口唤起，不新增主 Tab） -->
+<MobileR6CapabilitiesSheet />
