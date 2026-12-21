@@ -12,6 +12,7 @@
   import { t } from "../../i18n";
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import RecoveryFlipCard, { type RecoveryReauthRequest, type RecoveryReauthResult } from "../cards/RecoveryFlipCard.svelte";
+  import SettingsR6SpendPrivacySection from "./SettingsR6SpendPrivacySection.svelte";
   type SettingsTab = "general" | "security" | "backup" | "network";
   interface Props {
     biometricStatus: BiometricStatusDto | null; biometricReauthOpen: boolean; biometricPassphrase: string;
@@ -686,6 +687,7 @@
           <button class="btn btn-xs" onclick={lockVault}>{t("settings_lock")}</button>
         </div>
       </section>
+      <SettingsR6SpendPrivacySection />
 <style>
 
   .st-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--l-1); }

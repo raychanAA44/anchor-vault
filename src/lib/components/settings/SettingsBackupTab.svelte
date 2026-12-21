@@ -5,6 +5,8 @@
   import type { ExportOfflineCapsuleResponse, ExportAvBackupResponse, RollbackSnapshotResponse } from "../../types";
   import { t } from "../../i18n";
   import DiagnosticExportPanel from "./DiagnosticExportPanel.svelte";
+  import SettingsR6PasskeyCxfSection from "./SettingsR6PasskeyCxfSection.svelte";
+  import SettingsR6ResilienceSection from "./SettingsR6ResilienceSection.svelte";
   interface Props {
     snapBusy: boolean; snapError: string | null; snapOk: string | null; rollbackTargetId: string | null;
     rollbackPass: string; rollbackConfirm: boolean; rollbackBusy: boolean; rollbackResult: RollbackSnapshotResponse | null;
@@ -436,6 +438,8 @@
         </details>
       </section>
       <DiagnosticExportPanel />
+      <SettingsR6PasskeyCxfSection />
+      <SettingsR6ResilienceSection />
 <style>
 
   .st-path-row { display: flex; gap: 6px; align-items: stretch; }
