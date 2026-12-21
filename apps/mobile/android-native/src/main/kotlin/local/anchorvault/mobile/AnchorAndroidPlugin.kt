@@ -25,7 +25,7 @@ import java.util.Locale
  * `plugin:anchor-android|*` command identifiers; this class stays free of Tauri
  * annotations so it can be unit-reviewed and wired without extra dependencies.
  */
-class AnchorAndroidPlugin(private val activity: Activity) {
+class AnchorAndroidPlugin(private val activity: Activity) : AnchorAndroidCommandHost {
     companion object {
         const val CMD_REQUEST_BIOMETRIC_UNLOCK = "plugin:anchor-android|requestBiometricUnlock"
         const val CMD_SET_FLAG_SECURE = "plugin:anchor-android|setFlagSecure"
@@ -41,14 +41,19 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         private const val MAX_COUNTDOWN_SECONDS = 86_400
         private const val MAX_QR_PAYLOAD_CHARS = 8_192
     }
-
     private val strongBox = AnchorStrongBoxKeystore(activity.applicationContext)
-
+    private val commandRouter = AnchorAndroidCommandRouter(this)
+    /** JSON contract dispatch for all 11 `plugin:anchor-android|*` commands (see [AnchorAndroidCommandRouter]). */
+    fun dispatchCommand(command: String, payloadJson: String?): String =
+        commandRouter.dispatch(command, payloadJson)
+    /** Callback-based variant for async commands such as `requestBiometricUnlock`. */
+    fun dispatchCommandAsync(command: String, payloadJson: String?, onResult: (String) -> Unit) =
+        commandRouter.dispatchAsync(command, payloadJson, onResult)
     /**
      * Requires Class 3 strong biometrics (`BIOMETRIC_STRONG`); weak/device-credential
      * authenticators are excluded from the prompt. Never falls back silently.
      */
-    fun requestBiometricUnlock(onResult: (Map<String, Any?>) -> Unit) {
+    override fun requestBiometricUnlock(onResult: (Map<String, Any?>) -> Unit) {
         activity.runOnUiThread {
             val manager = activity.getSystemService(BiometricManager::class.java)
             if (manager == null ||
@@ -85,7 +90,6 @@ class AnchorAndroidPlugin(private val activity: Activity) {
                         )
                     }
                 }
-
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     onResult(
                         mapOf(
@@ -95,7 +99,6 @@ class AnchorAndroidPlugin(private val activity: Activity) {
                         )
                     )
                 }
-
                 override fun onAuthenticationFailed() {
                     // Transient mismatch: keep the prompt open and wait for terminal callback.
                 }
@@ -118,9 +121,8 @@ class AnchorAndroidPlugin(private val activity: Activity) {
             prompt.authenticate(android.os.CancellationSignal(), executor, callback)
         }
     }
-
     /** Toggles `WindowManager.LayoutParams.FLAG_SECURE` on the UI thread. */
-    fun setFlagSecure(enabled: Boolean): Boolean {
+    override fun setFlagSecure(enabled: Boolean): Boolean {
         activity.runOnUiThread {
             if (enabled) {
                 activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
@@ -130,9 +132,8 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         }
         return true
     }
-
     /** Writes a clipboard entry marked `EXTRA_IS_SENSITIVE = true` so previews stay masked. */
-    fun writeSensitiveClipboard(label: String, plainValue: String): Boolean {
+    override fun writeSensitiveClipboard(label: String, plainValue: String): Boolean {
         val extras = PersistableBundle().apply {
             putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
         }
@@ -143,32 +144,35 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         clipboard.setPrimaryClip(clip)
         return true
     }
-
     /** Physically clears the primary clip and cancels any pending countdown notification. */
-    fun wipeSensitiveClipboard(@Suppress("UNUSED_PARAMETER") reason: String = "lock_or_mask"): Boolean {
+    override fun wipeSensitiveClipboard(reason: String): Boolean {
         val clipboard = activity.getSystemService(ClipboardManager::class.java)
         clipboard.clearPrimaryClip()
         updateCountdownNotification(active = false, remainingSec = 0, label = "")
         return true
     }
-
+    /** Preserves the original no-arg call shape for existing Kotlin callers. */
+    fun wipeSensitiveClipboard(): Boolean = wipeSensitiveClipboard("lock_or_mask")
     /**
      * Derives the 32-byte `autofill_index_key` with the desktop-parity salted HKDF
      * (`HKDF-SHA256(DEK, hkdf_salt, "av.v1.autofill")`) and seals both the key and the
      * `autofill_index.enc` blob with AndroidKeyStore into `noBackupFilesDir`.
      */
-    fun syncAutofillIndex(
+    override fun syncAutofillIndex(
         dek: ByteArray,
-        hkdfSalt: ByteArray,
+        hkdfSalt: ByteArray?,
         vaultId: String,
         autofillIndexEnc: ByteArray,
     ): Map<String, Any> {
         val workDek = dek.copyOf()
-        val workSalt = hkdfSalt.copyOf()
+        val workSalt = hkdfSalt?.copyOf()
         var indexKey: ByteArray? = null
         return try {
             require(workDek.size == 32) { "DEK must be 32 bytes" }
-            require(workSalt.size == 16) { "hkdf_salt must be 16 bytes" }
+            val activeSalt = workSalt?.takeIf { it.isNotEmpty() }
+            if (activeSalt != null) {
+                require(activeSalt.size == 16) { "hkdf_salt must be 16 bytes" }
+            }
             require(vaultId.isNotBlank()) { "vault_id must not be blank" }
             require(
                 autofillIndexEnc.isNotEmpty() &&
@@ -176,14 +180,22 @@ class AnchorAndroidPlugin(private val activity: Activity) {
             ) {
                 "autofill_index.enc must be within 1..10 MiB"
             }
-            val derived = AnchorNativeCrypto.deriveAutofillIndexKeySalted(workDek, workSalt)
+            val derived = if (activeSalt != null) {
+                AnchorNativeCrypto.deriveAutofillIndexKeySalted(workDek, activeSalt)
+            } else {
+                AnchorNativeCrypto.deriveAutofillIndexKey(workDek)
+            }
             indexKey = derived
             strongBox.storeVaultId(vaultId)
             strongBox.storeAutofillIndexKey(derived)
             strongBox.storeAutofillIndexBlob(autofillIndexEnc)
             mapOf(
                 "ok" to true,
-                "keyDerivation" to "HKDF-SHA256(DEK, hkdf_salt, 'av.v1.autofill')",
+                "keyDerivation" to if (activeSalt != null) {
+                    "HKDF-SHA256(DEK, hkdf_salt, 'av.v1.autofill')"
+                } else {
+                    "HKDF-SHA256(DEK, 'av.v1.autofill')"
+                },
                 "keystoreBackend" to strongBox.backendIdentifier(),
                 "keyBytes" to 32,
                 "blobBytes" to autofillIndexEnc.size,
@@ -192,16 +204,17 @@ class AnchorAndroidPlugin(private val activity: Activity) {
             )
         } finally {
             Arrays.fill(workDek, 0.toByte())
-            Arrays.fill(workSalt, 0.toByte())
+            if (workSalt != null) {
+                Arrays.fill(workSalt, 0.toByte())
+            }
             indexKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
-
     /**
      * Android 16 (API 36) progress-centric notification for clipboard leases / OTP countdowns.
      * Cancels immediately when inactive or elapsed.
      */
-    fun updateCountdownNotification(active: Boolean, remainingSec: Int, label: String): Boolean {
+    override fun updateCountdownNotification(active: Boolean, remainingSec: Int, label: String): Boolean {
         val manager = activity.getSystemService(NotificationManager::class.java)
         if (!active || remainingSec <= 0) {
             manager.cancel(NOTIFICATION_ID)
@@ -231,9 +244,8 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         manager.notify(NOTIFICATION_ID, builder.build())
         return true
     }
-
     /** Reports global VPN transport state via `ConnectivityManager` (`TRANSPORT_VPN`). */
-    fun getSystemVpnStatus(): Map<String, Any> {
+    override fun getSystemVpnStatus(): Map<String, Any> {
         val manager = activity.getSystemService(ConnectivityManager::class.java)
         val active = isVpnActive(manager)
         return mapOf(
@@ -242,13 +254,12 @@ class AnchorAndroidPlugin(private val activity: Activity) {
             "source" to "android_connectivity_manager",
         )
     }
-
     /**
      * Parses a QR payload produced by the in-process CameraX analyser. Only `otpauth://`
      * and `WIFI:` are accepted; nothing is written to MediaStore/Gallery or the network.
      * Host camera wiring supplies [rawPayload]; this method performs the local-only parse.
      */
-    fun openQrScanner(rawPayload: String): Map<String, Any> {
+    override fun openQrScanner(rawPayload: String): Map<String, Any> {
         require(rawPayload.length in 1..MAX_QR_PAYLOAD_CHARS) { "QR payload length out of bounds" }
         val trimmed = rawPayload.trim()
         return when {
@@ -257,19 +268,15 @@ class AnchorAndroidPlugin(private val activity: Activity) {
             else -> throw IllegalArgumentException("Unsupported QR payload scheme")
         }
     }
-
     /** Frontend bridge exposure: Shamir split through the C-ABI v2 FFI. */
-    fun shamirSplit(secret: ByteArray, thresholdM: Int, totalSharesN: Int, vaultIdPrefix: String): String =
+    override fun shamirSplit(secret: ByteArray, thresholdM: Int, totalSharesN: Int, vaultIdPrefix: String): String =
         AnchorNativeCrypto.shamirSplitJson(secret, thresholdM, totalSharesN, vaultIdPrefix)
-
     /** Frontend bridge exposure: Shamir recover; callers must wipe the returned secret. */
-    fun shamirRecover(sharesJson: String): ByteArray =
+    override fun shamirRecover(sharesJson: String): ByteArray =
         AnchorNativeCrypto.shamirRecoverJson(sharesJson)
-
     /** Frontend bridge exposure: read-only SD-JWT disclosure decode (never checks signatures). */
-    fun decodeSdJwt(sdJwt: String): String =
+    override fun decodeSdJwt(sdJwt: String): String =
         AnchorNativeCrypto.privacyDecodeSdJwtJson(sdJwt)
-
     @Suppress("DEPRECATION") // allNetworks fallback keeps VPN detection when activeNetwork is the underlying transport
     private fun isVpnActive(manager: ConnectivityManager): Boolean {
         val activeNetwork = manager.activeNetwork
@@ -284,7 +291,6 @@ class AnchorAndroidPlugin(private val activity: Activity) {
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
     }
-
     private fun ensureCountdownChannel(manager: NotificationManager) {
         if (manager.getNotificationChannel(CHANNEL_ID) != null) {
             return
@@ -299,7 +305,6 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         }
         manager.createNotificationChannel(channel)
     }
-
     private fun parseOtpAuth(raw: String): Map<String, Any> {
         val uri = Uri.parse(raw)
         val host = uri.host?.lowercase(Locale.US)
@@ -337,7 +342,6 @@ class AnchorAndroidPlugin(private val activity: Activity) {
         }
         return result
     }
-
     private fun parseWifi(raw: String): Map<String, Any> {
         val body = raw.substring("WIFI:".length)
         val fields = mutableMapOf<Char, String>()

@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-sdk
-        android:minSdkVersion="36"
+        android:minSdkVersion="28"
         android:targetSdkVersion="36" />
 
     <!-- Minimal Android 16 permission set: exactly five permissions, no storage/SMS/location. -->
@@ -29,6 +29,13 @@
                 android:name="android.autofill"
                 android:resource="@xml/autofill_service_config" />
         </service>
+
+        <!-- Biometric-gated autofill handshake; non-exported so only the in-app PendingIntent can launch it. -->
+        <activity
+            android:name="local.anchorvault.mobile.AnchorAutofillUnlockActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 
 </manifest>
