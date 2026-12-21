@@ -12,6 +12,8 @@ import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
+import android.view.View
+import android.view.autofill.AutofillId
 import android.widget.RemoteViews
 import org.json.JSONArray
 import java.util.Arrays
@@ -32,7 +34,9 @@ class AnchorAutofillService : AutofillService() {
         const val AUTH_HANDOFF_ACTION = "local.anchorvault.mobile.action.AUTOFILL_UNLOCK"
         const val EXTRA_ENTITY_ID = "local.anchorvault.mobile.extra.ENTITY_ID"
         const val EXTRA_DOMAIN = "local.anchorvault.mobile.extra.DOMAIN"
+        const val EXTRA_AUTOFILL_IDS = "local.anchorvault.mobile.extra.AUTOFILL_IDS"
         private const val MAX_DOMAIN_CHARS = 512
+        private const val MAX_AUTOFILL_IDS = 32
     }
 
     private data class Candidate(
@@ -47,12 +51,22 @@ class AnchorAutofillService : AutofillService() {
         callback: FillCallback,
     ) {
         val candidates = LinkedHashMap<String, Candidate>()
+        val autofillIds = ArrayList<AutofillId>()
         var key: ByteArray? = null
         var blob: ByteArray? = null
         try {
             val structure = request.fillContexts.lastOrNull()?.structure
-            val domains = structure?.let(::collectDomains).orEmpty()
+            if (structure == null) {
+                callback.onSuccess(null)
+                return
+            }
+            val domains = collectDomains(structure)
             if (domains.isEmpty()) {
+                callback.onSuccess(null)
+                return
+            }
+            autofillIds.addAll(collectAutofillIds(structure))
+            if (autofillIds.isEmpty()) {
                 callback.onSuccess(null)
                 return
             }
@@ -81,7 +95,7 @@ class AnchorAutofillService : AutofillService() {
         val response = FillResponse.Builder()
         var requestCode = 0
         for (candidate in candidates.values) {
-            response.addDataset(buildReadOnlyDataset(candidate, requestCode))
+            response.addDataset(buildReadOnlyDataset(candidate, requestCode, autofillIds))
             requestCode++
         }
         callback.onSuccess(response.build())
@@ -127,6 +141,54 @@ class AnchorAutofillService : AutofillService() {
         }
     }
 
+    private fun collectAutofillIds(structure: AssistStructure): ArrayList<AutofillId> {
+        val usernameIds = LinkedHashSet<AutofillId>()
+        val otherIds = LinkedHashSet<AutofillId>()
+        val passwordIds = LinkedHashSet<AutofillId>()
+        for (windowIndex in 0 until structure.windowNodeCount) {
+            collectAutofillIdsFromNode(
+                structure.getWindowNodeAt(windowIndex).rootViewNode,
+                usernameIds,
+                otherIds,
+                passwordIds,
+            )
+        }
+        val ordered = ArrayList<AutofillId>(MAX_AUTOFILL_IDS)
+        for (id in usernameIds + otherIds + passwordIds) {
+            if (ordered.size >= MAX_AUTOFILL_IDS) {
+                break
+            }
+            ordered.add(id)
+        }
+        return ordered
+    }
+
+    private fun collectAutofillIdsFromNode(
+        node: AssistStructure.ViewNode,
+        usernameIds: MutableSet<AutofillId>,
+        otherIds: MutableSet<AutofillId>,
+        passwordIds: MutableSet<AutofillId>,
+    ) {
+        val id = node.autofillId
+        if (id != null && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
+            val hints = node.autofillHints ?: emptyArray()
+            when {
+                hints.any { it == View.AUTOFILL_HINT_PASSWORD } -> passwordIds.add(id)
+                hints.any { it == View.AUTOFILL_HINT_USERNAME || it == View.AUTOFILL_HINT_EMAIL_ADDRESS } ->
+                    usernameIds.add(id)
+                else -> otherIds.add(id)
+            }
+        }
+        for (childIndex in 0 until node.childCount) {
+            collectAutofillIdsFromNode(
+                node.getChildAt(childIndex),
+                usernameIds,
+                otherIds,
+                passwordIds,
+            )
+        }
+    }
+
     private fun maskUsername(username: String): String {
         if (username.isEmpty()) {
             return ""
@@ -137,15 +199,20 @@ class AnchorAutofillService : AutofillService() {
         return username.substring(0, 1) + "•••" + username.substring(username.length - 1)
     }
 
-    private fun buildReadOnlyDataset(candidate: Candidate, requestCode: Int): Dataset {
+    private fun buildReadOnlyDataset(
+        candidate: Candidate,
+        requestCode: Int,
+        autofillIds: ArrayList<AutofillId>,
+    ): Dataset {
         val context: Context = applicationContext
         val presentation = RemoteViews(context.packageName, android.R.layout.simple_list_item_2)
         presentation.setTextViewText(android.R.id.text1, candidate.displayName)
         presentation.setTextViewText(android.R.id.text2, candidate.domain)
-        val handoff = Intent(AUTH_HANDOFF_ACTION)
-            .setPackage(context.packageName)
+        val handoff = Intent(context, AnchorAutofillUnlockActivity::class.java)
+            .setAction(AUTH_HANDOFF_ACTION)
             .putExtra(EXTRA_ENTITY_ID, candidate.entityId)
             .putExtra(EXTRA_DOMAIN, candidate.domain)
+            .putParcelableArrayListExtra(EXTRA_AUTOFILL_IDS, autofillIds)
         val pendingIntent = PendingIntent.getActivity(
             context,
             requestCode,
