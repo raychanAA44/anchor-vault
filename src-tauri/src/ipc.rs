@@ -5024,6 +5024,69 @@ pub struct CxfImportResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Wave R6-3A · `http_acl_rules` 持久化三维 ACL IPC DTO
+// ---------------------------------------------------------------------------
+
+/// 持久化 `exec.http` 三维 ACL 规则 DTO（零密料字段）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpAclRuleDto {
+    pub id: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub allowed_methods: Vec<String>,
+    pub allowed_path_prefixes: Vec<String>,
+    /// 数据库映射值：`each` / `session` / `auto_readonly`。
+    pub approval_mode: String,
+    pub updated_at: i64,
+}
+
+/// 新增或更新持久化 HTTP ACL 规则入参（支持按 `id` 更新或按 `(client_id, entity_id)` 唯一收敛）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertHttpAclRuleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+}
+
+/// 列出持久化 HTTP ACL 规则过滤入参。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListHttpAclRulesQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+}
+
+/// 删除持久化 HTTP ACL 规则入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteHttpAclRuleRequest {
+    pub id: String,
+}
+
+/// 删除持久化 HTTP ACL 规则响应（附哈希链审计回执）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteHttpAclRuleResponse {
+    pub id: String,
+    pub deleted: bool,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
+// ---------------------------------------------------------------------------
 // Wave R6-2C · 离线高 ROI（Shamir / Travel / ShareGroup / Spend Guard / 隐私工具箱）IPC DTO
 // ---------------------------------------------------------------------------
 

@@ -2455,6 +2455,41 @@ export interface CxfImportResponse {
   audit_entry_hash: string;
 }
 
+export interface HttpAclRuleDto {
+  id: string;
+  client_id: string;
+  entity_id?: string;
+  allowed_methods: string[];
+  allowed_path_prefixes: string[];
+  approval_mode: string;
+  updated_at: number;
+}
+
+export interface UpsertHttpAclRuleRequest {
+  id?: string;
+  client_id: string;
+  entity_id?: string;
+  allowed_methods: string[];
+  allowed_path_prefixes: string[];
+  approval_mode?: string;
+}
+
+export interface ListHttpAclRulesQuery {
+  client_id?: string;
+  entity_id?: string;
+}
+
+export interface DeleteHttpAclRuleRequest {
+  id: string;
+}
+
+export interface DeleteHttpAclRuleResponse {
+  id: string;
+  deleted: boolean;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
 export interface ShamirSplitRequest {
   secret_b64: string;
   threshold: number;
@@ -3383,7 +3418,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 231 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 234 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3615,7 +3650,10 @@ export type VaultIpcCommand =
   | "vault_spend_guard_resolve"
   | "vault_privacy_strip_image_metadata"
   | "vault_privacy_apply_watermark"
-  | "vault_privacy_decode_sd_jwt";
+  | "vault_privacy_decode_sd_jwt"
+  | "vault_http_acl_upsert"
+  | "vault_http_acl_list"
+  | "vault_http_acl_delete";
 
 export const VAULT_IPC_COMMANDS = [
   "vault_initialize_database",
@@ -3849,4 +3887,7 @@ export const VAULT_IPC_COMMANDS = [
   "vault_privacy_strip_image_metadata",
   "vault_privacy_apply_watermark",
   "vault_privacy_decode_sd_jwt",
+  "vault_http_acl_upsert",
+  "vault_http_acl_list",
+  "vault_http_acl_delete",
 ] as const;

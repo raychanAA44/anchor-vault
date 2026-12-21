@@ -1,6 +1,8 @@
 # Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.0 · src/AGENTS.md）
 
 > 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `idea/00-AnchorVault现行真源/SPEC.md (v7.0)`、`M00 · 双端交互物理与感知基线.md (v1.3)`、`M01_桌面端视觉与UX交互规范.md (v6.1)` 与 `M06 (v1.0)`。
+>
+> 后端现行水位（WO-R6-03A 收口）：`LATEST_SCHEMA_VERSION = 12`（`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）；实装 `vault_*` IPC **234 条**（234/234 零孤儿，单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）；Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。
 
 ---
 
@@ -33,7 +35,7 @@
 | `transition: all`、`animate-pulse`、`backdrop-blur`、高饱和霓虹渐变 | 仅动画化 `transform` / `opacity`；切后台防窥用零模糊纯色幕布 |
 | 以瘦身为名删减既有核心能力或继续堆积巨石单文件 | 模块化拆分子组件/子 Store（严守 `ViewVault < 58 KB`、`ViewRegister <= 22 KB`；`RD-R6-01` 拆薄 `vaultStore.svelte.ts` / `SettingsPanel.svelte` / `ViewMail.svelte` / `IdeConsole.svelte`） |
 | 列表主列文字被价格挤压折行 | 主列 `minmax(0, 1fr)` 单行省略，右侧价格/周期槽 `white-space: nowrap` + `tabular-nums` |
-| 前端 `fetch` / `WebSocket` / `localStorage` 存业务数据 | 一律走 Tauri `vault_*` IPC（212 条实装）；纯浏览器预览显式标明 `预览 / LOCAL ONLY` |
+| 前端 `fetch` / `WebSocket` / `localStorage` 存业务数据 | 一律走 Tauri `vault_*` IPC（234 条实装，单源 `src/lib/generated/ipcTypes.ts`）；纯浏览器预览显式标明 `预览 / LOCAL ONLY` |
 
 ---
 
