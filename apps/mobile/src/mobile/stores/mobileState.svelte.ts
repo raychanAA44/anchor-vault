@@ -80,6 +80,7 @@ export const mobileState = $state({
   systemVpnActive: false,
   vpnWarningAcknowledged: false,
   actionFanOpen: false,
+  r6CapabilitiesSheetOpen: false,
   sheetStack: [] as MobileSheetId[],
   selectedAccountId: null as string | null,
   rebindAccountId: null as string | null,
@@ -332,6 +333,7 @@ export function requestMobileLock(): void {
   mobileState.quickAddPresetEmail = null;
   mobileState.registerPrefill = null;
   mobileState.registerOtpDockActive = false;
+  mobileState.r6CapabilitiesSheetOpen = false;
   mobileState.privacyCurtainActive = false;
   mobileState.locked = true;
   appState.locked = true;

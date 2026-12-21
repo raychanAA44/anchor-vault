@@ -72,6 +72,22 @@
       </button>
     </div>
 
+    <button
+      type="button"
+      class="touch-target w-full justify-between gap-2 rounded-2xl border px-4 text-left m3-press"
+      style="min-height: 56px; background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
+      onclick={() => {
+        mobileState.r6CapabilitiesSheetOpen = true;
+      }}
+      data-r6-capabilities-entry
+    >
+      <span>
+        <span class="block text-[13.5px] font-semibold">安全工具与密钥护盾</span>
+        <span class="block text-[12px]" style="color: var(--ink-muted);">通行密钥 · 离线分片 · 行程模式 · 凭证查验</span>
+      </span>
+      <span class="text-[12px] font-semibold shrink-0" style="color: var(--accent);">打开</span>
+    </button>
+
     <div class="space-y-3">
       <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">
         实体支付卡（{paymentCards.length}）

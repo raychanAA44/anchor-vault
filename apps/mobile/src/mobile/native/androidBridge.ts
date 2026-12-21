@@ -34,6 +34,9 @@ export const KOTLIN_PLUGIN_METHODS = {
   PROGRESS_NOTIFICATION: "plugin:anchor-android|updateCountdownNotification",
   SYSTEM_VPN_STATUS: "plugin:anchor-android|getSystemVpnStatus",
   CAMERAX_SCAN: "plugin:anchor-android|openQrScanner",
+  SHAMIR_SPLIT: "plugin:anchor-android|shamirSplit",
+  SHAMIR_RECOVER: "plugin:anchor-android|shamirRecover",
+  SD_JWT_DECODE: "plugin:anchor-android|decodeSdJwt",
 } as const;
 
 export interface BiometricResult {
