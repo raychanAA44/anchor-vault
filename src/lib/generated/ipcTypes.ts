@@ -2455,6 +2455,291 @@ export interface CxfImportResponse {
   audit_entry_hash: string;
 }
 
+export interface ShamirSplitRequest {
+  secret_b64: string;
+  threshold: number;
+  total_shares: number;
+  vault_id_prefix: string;
+}
+
+export interface ShamirShareDto {
+  version: number;
+  threshold: number;
+  total_shares: number;
+  share_index: number;
+  vault_id_prefix: string;
+  share_b64: string;
+  paper_card: string;
+  sha256_hex: string;
+}
+
+export interface ShamirSplitResponse {
+  shares: ShamirShareDto[];
+}
+
+export interface ShamirRecoverRequest {
+  shares_b64: string[];
+}
+
+export interface ShamirRecoverResponse {
+  secret_b64: string;
+  threshold: number;
+  total_shares: number;
+  share_count: number;
+}
+
+export interface TravelSetGroupSafeRequest {
+  group_id: string;
+  travel_safe: boolean;
+}
+
+export interface TravelSetGroupSafeResponse {
+  group_id: string;
+  travel_safe: boolean;
+  updated_at: number;
+}
+
+export interface TravelActivateRequest {
+  backup_anchor_sha256: string;
+  actor?: string;
+}
+
+export interface TravelActivateResponse {
+  backup_anchor_sha256: string;
+  kept_group_count: number;
+  purged_group_count: number;
+  kept_entity_count: number;
+  purged_entity_count: number;
+  purged_edge_count: number;
+  purged_subscription_count: number;
+  purged_mail_count: number;
+  purged_cold_blob_count: number;
+  audit_seq: number;
+  audit_entry_hash: string;
+  vacuumed: boolean;
+  wal_checkpoint_truncated: boolean;
+}
+
+export type ShareGroupRoleDto = "owner" | "editor" | "viewer";
+
+export interface ShareGroupMemberInput {
+  member_id: string;
+  role: ShareGroupRoleDto;
+  recipient_pubkey_b64: string;
+}
+
+export interface ShareGroupCreateRequest {
+  share_group_id: string;
+  group_id?: string;
+  members: ShareGroupMemberInput[];
+  hkdf_salt_b64: string;
+}
+
+export interface ShareGroupMemberEnvelopeDto {
+  share_group_id: string;
+  member_id: string;
+  role: ShareGroupRoleDto;
+  key_epoch: number;
+  kem_alg: string;
+  recipient_pubkey_b64: string;
+  ephemeral_pubkey_b64: string;
+  nonce_b64: string;
+  wrapped_key_b64: string;
+  pqc_kem_ciphertext_b64?: string;
+}
+
+export interface ShareGroupCreateResponse {
+  share_group_id: string;
+  key_epoch: number;
+  kem_alg: string;
+  key_cold_blob_id: string;
+  envelopes: ShareGroupMemberEnvelopeDto[];
+}
+
+export interface ShareGroupRotateKeyRequest {
+  share_group_id: string;
+  current_key_cold_blob_id: string;
+  removed_member_id: string;
+  remaining_members: ShareGroupMemberInput[];
+  hkdf_salt_b64: string;
+}
+
+export interface ShareGroupRotateKeyResponse {
+  share_group_id: string;
+  previous_key_epoch: number;
+  key_epoch: number;
+  kem_alg: string;
+  key_cold_blob_id: string;
+  removed_member_id: string;
+  envelopes: ShareGroupMemberEnvelopeDto[];
+}
+
+export type SpendExecutionModeDto = "browser_autofill" | "virtual_card";
+
+export type SpendResolveDecisionDto = "approve" | "reject";
+
+export interface SpendGuardLimitsDto {
+  single_tx_limit_minor: number;
+  daily_limit_minor: number;
+  currency: string;
+  allowed_merchant_origins: string[];
+  blocked_merchant_origins: string[];
+  updated_at: number;
+}
+
+export interface SpendGuardGetLimitsResponse {
+  configured: boolean;
+  limits?: SpendGuardLimitsDto;
+}
+
+export interface SpendGuardSetLimitsRequest {
+  single_tx_limit_minor: number;
+  daily_limit_minor: number;
+  currency: string;
+  allowed_merchant_origins: string[];
+  blocked_merchant_origins: string[];
+}
+
+export interface SpendGuardSetLimitsResponse {
+  limits: SpendGuardLimitsDto;
+}
+
+export interface SpendGuardSubmitRequest {
+  idempotency_key: string;
+  actor_id: string;
+  payment_entity_id?: string;
+  merchant_name: string;
+  merchant_origin: string;
+  amount_minor: number;
+  currency: string;
+  recurring_interval?: string;
+  execution_mode: SpendExecutionModeDto;
+  expires_at?: number;
+}
+
+export interface SpendRequestDto {
+  id: string;
+  idempotency_key: string;
+  actor_id: string;
+  payment_entity_id?: string;
+  merchant_name: string;
+  merchant_origin: string;
+  amount_minor: number;
+  currency: string;
+  recurring_interval?: string;
+  execution_mode: string;
+  status: string;
+  expires_at?: number;
+  created_at: number;
+  resolved_at?: number;
+}
+
+export interface SpendGuardSubmitResponse {
+  request: SpendRequestDto;
+}
+
+export interface SpendGuardResolveRequest {
+  request_id: string;
+  decision: SpendResolveDecisionDto;
+  actor_id: string;
+  create_reconciliation_bill: boolean;
+}
+
+export interface SpendAuthorizationReceiptDto {
+  receipt_id: string;
+  request_id: string;
+  execution_mode: string;
+  merchant_name: string;
+  merchant_origin: string;
+  amount_minor: number;
+  currency: string;
+  approved_by: string;
+  approved_at: number;
+  payment_entity_id?: string;
+  contains_card_data: boolean;
+}
+
+export interface SpendReconciliationBillDto {
+  bill_id: string;
+  spend_request_id: string;
+  merchant_name: string;
+  merchant_origin: string;
+  amount_minor: number;
+  currency: string;
+  status: string;
+  created_at: number;
+}
+
+export interface SpendGuardResolveResponse {
+  request: SpendRequestDto;
+  receipt?: SpendAuthorizationReceiptDto;
+  reconciliation_bill?: SpendReconciliationBillDto;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
+export interface PrivacyStripImageMetadataRequest {
+  image_b64: string;
+}
+
+export interface PrivacyStripImageMetadataResponse {
+  format: string;
+  original_byte_len: number;
+  stripped_byte_len: number;
+  stripped_image_b64: string;
+  removed_items: string[];
+}
+
+export type WatermarkOutputFormat = "png" | "bmp" | "svg";
+
+export interface PrivacyApplyWatermarkRequest {
+  text: string;
+  width?: number;
+  height?: number;
+  image_b64?: string;
+  output_format: WatermarkOutputFormat;
+}
+
+export interface PrivacyApplyWatermarkResponse {
+  format: WatermarkOutputFormat;
+  width: number;
+  height: number;
+  sha256_hex: string;
+  modified_pixels: number;
+  output_b64?: string;
+  svg?: string;
+}
+
+export interface PrivacyDecodeSdJwtRequest {
+  token: string;
+}
+
+export interface SdJwtDisclosureDto {
+  index: number;
+  digest_b64u: string;
+  matched: boolean;
+  salt: string;
+  claim_name?: string;
+  claim_value: JsonValue;
+}
+
+export interface PrivacyDecodeSdJwtResponse {
+  issuer_header: JsonValue;
+  issuer_payload: JsonValue;
+  disclosures: SdJwtDisclosureDto[];
+  expected_digests: string[];
+  unmatched_digests: string[];
+  matched_disclosure_count: number;
+  unmatched_disclosure_count: number;
+  all_disclosures_matched: boolean;
+  all_digests_matched: boolean;
+  key_binding_present: boolean;
+  key_binding_header?: JsonValue;
+  key_binding_payload?: JsonValue;
+  sd_alg: string;
+  signature_checked: boolean;
+}
+
 // ---- Entity type aliases referenced by ipc.rs DTOs ----
 export type BlobId = string;
 export type EntityId = string;
@@ -3098,7 +3383,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 218 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 231 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3317,7 +3602,20 @@ export type VaultIpcCommand =
   | "vault_nhi_detail"
   | "vault_nhi_audit_check"
   | "vault_nhi_rotation_playbook"
-  | "vault_nhi_rotate_secret";
+  | "vault_nhi_rotate_secret"
+  | "vault_shamir_split"
+  | "vault_shamir_recover"
+  | "vault_travel_set_group_safe"
+  | "vault_travel_activate"
+  | "vault_share_group_create"
+  | "vault_share_group_rotate_key"
+  | "vault_spend_guard_get_limits"
+  | "vault_spend_guard_set_limits"
+  | "vault_spend_guard_submit"
+  | "vault_spend_guard_resolve"
+  | "vault_privacy_strip_image_metadata"
+  | "vault_privacy_apply_watermark"
+  | "vault_privacy_decode_sd_jwt";
 
 export const VAULT_IPC_COMMANDS = [
   "vault_initialize_database",
@@ -3538,4 +3836,17 @@ export const VAULT_IPC_COMMANDS = [
   "vault_nhi_audit_check",
   "vault_nhi_rotation_playbook",
   "vault_nhi_rotate_secret",
+  "vault_shamir_split",
+  "vault_shamir_recover",
+  "vault_travel_set_group_safe",
+  "vault_travel_activate",
+  "vault_share_group_create",
+  "vault_share_group_rotate_key",
+  "vault_spend_guard_get_limits",
+  "vault_spend_guard_set_limits",
+  "vault_spend_guard_submit",
+  "vault_spend_guard_resolve",
+  "vault_privacy_strip_image_metadata",
+  "vault_privacy_apply_watermark",
+  "vault_privacy_decode_sd_jwt",
 ] as const;

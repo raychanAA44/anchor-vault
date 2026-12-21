@@ -34,15 +34,20 @@ pub mod native_messaging;
 pub mod paste_compiler;
 pub mod passkey;
 pub mod policy_engine;
+pub mod privacy_toolbox;
 pub mod quick_access;
 pub mod risk;
+pub mod shamir;
+pub mod share_group;
 pub mod shred_scanner;
+pub mod spend_guard;
 pub mod ssh_agent;
 pub mod ssh_workshop;
 pub mod staging;
 pub mod storage;
 pub mod sync;
 pub mod totp;
+pub mod travel_mode;
 
 #[cfg(test)]
 mod contract_tests;

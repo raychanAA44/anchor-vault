@@ -562,8 +562,8 @@ impl JobHandle {
     }
 
     /// 记录受控子进程的进程组 ID；调用方须在 spawn 前经
-    /// `configure_isolated_process_group` 设置 `CommandExt::process_group(0)`，
-    /// 使子进程 PID 即其独立进程组 PGID。
+    /// `configure_isolated_process_group` 设置 `CommandExt::process_group(0)`
+    /// （等价于子进程 `pre_exec` 中执行 `setpgid(0, 0)`），使子进程 PID 即其独立进程组 PGID。
     pub fn assign_child(&self, child: &Child) -> Result<(), String> {
         let pid = i32::try_from(child.id())
             .map_err(|_| "子进程 PID 超出 i32 范围，无法记录进程组".to_string())?;
@@ -576,20 +576,28 @@ impl JobHandle {
     }
 }
 
+/// Unix 下按进程组级联强杀整棵子进程树（`kill(-pgid, SIGKILL)`）。
+/// Windows 行为完全独立（由 Job Object 内核级联回收）。
+#[cfg(unix)]
+fn terminate_unix_process_group(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: 负 PID 通知内核向整个独立进程组发送 SIGKILL；失败返回非零但不阻塞释放路径。
+    unsafe {
+        let _ = kill(-pgid, SIGKILL);
+    }
+}
+
 #[cfg(unix)]
 impl Drop for JobHandle {
     fn drop(&mut self) {
         let pgid = *self.pgid.get_mut();
-        if pgid > 0 {
-            extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            const SIGKILL: i32 = 9;
-            // SAFETY: 负 PID 通知内核向整个独立进程组发送 SIGKILL；失败返回非零但不阻塞释放路径。
-            unsafe {
-                let _ = kill(-pgid, SIGKILL);
-            }
-        }
+        terminate_unix_process_group(pgid);
     }
 }
 
@@ -607,8 +615,10 @@ impl JobHandle {
     }
 }
 
-/// Unix 下为受控子进程配置独立进程组，确保 `JobHandle::drop` 能按进程组级联 SIGKILL；
-/// Windows 由 Job Object 内核级联回收，无需额外配置。
+/// Unix 下为受控子进程配置独立进程组：`CommandExt::process_group(0)` 在子进程
+/// `pre_exec` 阶段执行 `setpgid(0, 0)`，使子进程成为新进程组组长，
+/// 确保 `JobHandle::drop` 能以 `terminate_unix_process_group`（`kill(-pgid, SIGKILL)`）级联强杀；
+/// Windows 由 Job Object 内核级联回收，无需额外配置（Windows 路径零改动）。
 #[cfg(unix)]
 pub fn configure_isolated_process_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;

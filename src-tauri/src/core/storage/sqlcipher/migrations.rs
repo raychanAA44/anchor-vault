@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{DbError, SqlCipherDb};
 
-pub const LATEST_SCHEMA_VERSION: i64 = 11;
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 
 const MIGRATION_0001_CH02: &str = include_str!("../migrations/0001_ch02.sql");
 const MIGRATION_0002_STAGING: &str = include_str!("../migrations/0002_staging.sql");
@@ -31,6 +31,8 @@ const MIGRATION_0010_R5_TRUST_FOUNDATION: &str =
     include_str!("../migrations/0010_r5_trust_foundation.sql");
 const MIGRATION_0011_PASSKEYS_AND_HTTP_ACL: &str =
     include_str!("../migrations/0011_passkeys_and_http_acl.sql");
+const MIGRATION_0012_SHARE_TRAVEL_SPEND_GUARD: &str =
+    include_str!("../migrations/0012_share_travel_spend_guard.sql");
 
 struct Migration {
     version: i64,
@@ -111,6 +113,13 @@ where
         version = apply_migration_0011(
             db,
             MIGRATION_0011_PASSKEYS_AND_HTTP_ACL,
+            pre_migration_hook.take(),
+        )?;
+    }
+    if version < 12 {
+        version = apply_migration_0012(
+            db,
+            MIGRATION_0012_SHARE_TRAVEL_SPEND_GUARD,
             pre_migration_hook.take(),
         )?;
     }
@@ -757,6 +766,62 @@ where
         }
 
         Ok(11)
+    })();
+
+    match outcome {
+        Ok(version) => {
+            if let Err(err) = db.execute_batch("COMMIT;") {
+                let _ = db.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+            Ok(version)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+/// v12：Wave R6-2C 共享分组 / 行程模式 / Spend Guard 台账纯加性迁移。
+/// 绝不存储明文 PAN/CVV 或 Shamir 分片，DDL 与 `_meta.schema_version = 12` 同事务原子提交，失败完整回滚。
+fn apply_migration_0012<F>(
+    db: &mut SqlCipherDb,
+    v12_sql: &str,
+    on_before_commit: Option<F>,
+) -> Result<i64, DbError>
+where
+    F: FnOnce(&mut SqlCipherDb) -> Result<(), DbError>,
+{
+    begin_immediate_with_retry(db)?;
+
+    let outcome: Result<i64, DbError> = (|| {
+        let current = db.query_i64(
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM _meta WHERE key = 'schema_version';",
+        )?;
+        if current >= 12 {
+            return Ok(current);
+        }
+        if current != 11 {
+            return Err(DbError::Migration(format!(
+                "v12 迁移要求前置版本为 11，实际为 {current}"
+            )));
+        }
+
+        db.execute_batch(v12_sql)
+            .map_err(|err| DbError::Migration(format!("迁移 v12 失败: {err}")))?;
+
+        db.execute_batch(
+            "INSERT INTO _meta (key, value) VALUES ('schema_version', '12')\
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|err| DbError::Migration(format!("写入迁移 v12 版本失败: {err}")))?;
+
+        if let Some(hook) = on_before_commit {
+            hook(db)?;
+        }
+
+        Ok(12)
     })();
 
     match outcome {
@@ -1505,12 +1570,12 @@ mod tests {
         let key = [31u8; KEY_LEN];
 
         let mut db = SqlCipherDb::open(&path, &key).unwrap();
-        assert_eq!(db.initialize().unwrap(), 11);
+        assert_eq!(db.initialize().unwrap(), 12);
         assert_eq!(db.query_i64("PRAGMA foreign_keys;").unwrap(), 1);
         assert_eq!(
             db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                 .unwrap(),
-            "11"
+            "12"
         );
         for table in [
             "staging_proposals",
@@ -1604,7 +1669,7 @@ mod tests {
 
         {
             let mut db = SqlCipherDb::open(&path, &key).unwrap();
-            assert_eq!(db.initialize().unwrap(), 11);
+            assert_eq!(db.initialize().unwrap(), 12);
             assert_eq!(
                 db.query_i64("PRAGMA foreign_keys;").unwrap(),
                 1,
@@ -1613,7 +1678,7 @@ mod tests {
             assert_eq!(
                 db.query_text("SELECT value FROM _meta WHERE key = 'schema_version';")
                     .unwrap(),
-                "11"
+                "12"
             );
 
             let after_proposals = snapshot_table_digest(

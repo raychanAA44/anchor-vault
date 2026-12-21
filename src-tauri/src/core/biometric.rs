@@ -1034,6 +1034,344 @@ pub fn default_biometric_backend() -> &'static dyn BiometricBackend {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 跨平台单实例排他文件锁辅助封装（Windows LockFileEx / Unix flock）
+// ---------------------------------------------------------------------------
+
+/// 跨平台文件锁错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileLockError {
+    /// 锁已被其他实例/句柄持有。
+    Busy(String),
+    /// 文件系统或平台能力失败。
+    Io(String),
+}
+
+impl std::fmt::Display for FileLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileLockError::Busy(message) => write!(f, "文件锁被占用: {message}"),
+            FileLockError::Io(message) => write!(f, "文件锁 I/O 失败: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for FileLockError {}
+
+/// 跨平台单实例排他文件锁辅助封装。
+/// * Windows：`LockFileEx` + `LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`；
+/// * Unix（含 macOS/Linux）：`flock(fd, LOCK_EX | LOCK_NB)`；
+/// 离开作用域自动释放；不存储任何业务秘密，仅用于单实例/单写者互斥。
+pub struct CrossPlatformFileLock {
+    file: fs::File,
+    path: PathBuf,
+    locked: bool,
+}
+
+impl std::fmt::Debug for CrossPlatformFileLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CrossPlatformFileLock {{ path: {}, locked: {} }}",
+            self.path.display(),
+            self.locked
+        )
+    }
+}
+
+#[cfg(windows)]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), FileLockError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped = OVERLAPPED::default();
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: `file` 在本调用期间存活且句柄有效；`overlapped` 为栈上零初始化结构。
+    let result = unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            None,
+            u32::MAX,
+            u32::MAX,
+            &mut overlapped,
+        )
+    };
+    result.map_err(|err| FileLockError::Busy(format!("LockFileEx 失败: {err}")))
+}
+
+#[cfg(windows)]
+fn unlock_file_exclusive(file: &fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::UnlockFileEx;
+    use windows::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped = OVERLAPPED::default();
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: 与加锁相同的文件句柄与零初始化 OVERLAPPED；解锁失败不影响 Drop 结束。
+    unsafe {
+        let _ = UnlockFileEx(handle, None, u32::MAX, u32::MAX, &mut overlapped);
+    }
+}
+
+#[cfg(unix)]
+mod unix_flock {
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    pub fn lock_exclusive(file: &File) -> Result<(), std::io::Error> {
+        // SAFETY: `file` 在调用期间持有有效 fd；flock 不访问进程内存。
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        // SAFETY: 同上，仅释放当前 fd 上由本进程持有的 flock。
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), FileLockError> {
+    match unix_flock::lock_exclusive(file) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(FileLockError::Busy(format!("flock 被占用: {err}")))
+        }
+        Err(err) => Err(FileLockError::Io(format!("flock 失败: {err}"))),
+    }
+}
+
+#[cfg(unix)]
+fn unlock_file_exclusive(file: &fs::File) {
+    unix_flock::unlock(file);
+}
+
+#[cfg(not(any(windows, unix)))]
+fn lock_file_exclusive(_file: &fs::File) -> Result<(), FileLockError> {
+    Err(FileLockError::Io(
+        "当前目标平台缺少受支持的排他文件锁原语".to_string(),
+    ))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn unlock_file_exclusive(_file: &fs::File) {}
+
+impl CrossPlatformFileLock {
+    /// 尝试以非阻塞方式获取指定路径的排他文件锁；已被占用返回 `FileLockError::Busy`。
+    pub fn try_acquire(path: &Path) -> Result<Self, FileLockError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    FileLockError::Io(format!("创建锁目录 {} 失败: {err}", parent.display()))
+                })?;
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|err| FileLockError::Io(format!("打开锁文件 {} 失败: {err}", path.display())))?;
+        lock_file_exclusive(&file)?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            locked: true,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// 显式释放锁（与 Drop 语义一致）。
+    pub fn release(mut self) {
+        if self.locked {
+            unlock_file_exclusive(&self.file);
+            self.locked = false;
+        }
+    }
+}
+
+impl Drop for CrossPlatformFileLock {
+    fn drop(&mut self) {
+        if self.locked {
+            unlock_file_exclusive(&self.file);
+            self.locked = false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS LAContext + Keychain / Secure Enclave 桥接边界（编译期校验，Windows 宿主不参与编译）
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+pub mod macos_la_bridge {
+    //! macOS 生物识别桥接边界：`LAContext`（LocalAuthentication）+ Keychain + Secure Enclave。
+    //!
+    //! 说明：本模块仅在 `target_os = "macos"` 编译；在 Windows 宿主机上登记为
+    //! `UNVERIFIED on Windows host`，需在 macOS 真机执行 `cargo check` 与硬件冒烟。
+    //! 零外部 Objective-C crate：仅使用 Objective-C runtime / Security.framework 标准 FFI
+    //! 与 `/usr/bin/security` 系统工具作为边界探针，不引入任何网络访问。
+
+    use std::ffi::{c_char, c_void, CString};
+    use std::path::Path;
+    use std::process::Command;
+
+    pub const MACOS_LA_PROVIDER_NAME: &str = "macos_la_context_keychain";
+    pub const LA_CONTEXT_CLASS: &str = "LAContext";
+    pub const SECURITY_CLI_PATH: &str = "/usr/bin/security";
+    pub const KEYCHAIN_ACCESSIBILITY_DEVICE_ONLY: &str =
+        "kSecAttrAccessibleWhenUnlockedThisDeviceOnly";
+    pub const K_SEC_ACCESS_CONTROL_USER_PRESENCE: u64 = 1 << 0;
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        #[allow(dead_code)]
+        fn objc_msgSend();
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: *const c_void;
+        fn SecAccessControlCreateWithFlags(
+            allocator: *const c_void,
+            protection: *const c_void,
+            flags: u64,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// 探测 Objective-C 运行时是否注册了 `LAContext` 与 `canEvaluatePolicy:error:` selector。
+    pub fn la_context_available() -> bool {
+        let class_name = match CString::new(LA_CONTEXT_CLASS) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        // SAFETY: CString 保证以 NUL 结尾，函数仅读取字符串字面量。
+        let class = unsafe { objc_getClass(class_name.as_ptr()) };
+        if class.is_null() {
+            return false;
+        }
+        let selector = match CString::new("canEvaluatePolicy:error:") {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        // SAFETY: 同上，selector 名称仅用于运行时查表。
+        !unsafe { sel_registerName(selector.as_ptr()) }.is_null()
+    }
+
+    /// 通过系统 `/usr/bin/security` 探测当前用户 Keychain 是否可用（不读取任何秘密值）。
+    pub fn keychain_available() -> bool {
+        if !Path::new(SECURITY_CLI_PATH).is_file() {
+            return false;
+        }
+        Command::new(SECURITY_CLI_PATH)
+            .arg("list-keychains")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// 探测 Secure Enclave 硬件边界（Apple Silicon aarch64 / T2 机型具备，仍以运行时实测为准）。
+    pub fn secure_enclave_hint_available() -> bool {
+        cfg!(target_arch = "aarch64") && Path::new(SECURITY_CLI_PATH).is_file()
+    }
+
+    /// 通过 Security.framework 尝试构造 Secure Enclave 访问控制对象（仅边界探针，不落盘任何密钥）。
+    pub fn probe_secure_enclave_access_control() -> bool {
+        let mut error: *mut c_void = std::ptr::null_mut();
+        // SAFETY: 传入系统有效 CFStringRef 常量与栈上 error 指针；返回对象释放一次。
+        let control = unsafe {
+            SecAccessControlCreateWithFlags(
+                std::ptr::null(),
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                K_SEC_ACCESS_CONTROL_USER_PRESENCE,
+                &mut error,
+            )
+        };
+        if control.is_null() {
+            return false;
+        }
+        // SAFETY: control 为 SecAccessControlCreateWithFlags 返回的 +1 引用。
+        unsafe { CFRelease(control) };
+        true
+    }
+
+    /// 桥接边界摘要（供诊断接口与真机 smoke 使用）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MacOsBridgeStatus {
+        pub la_context_available: bool,
+        pub keychain_available: bool,
+        pub secure_enclave_hint: bool,
+    }
+
+    pub fn bridge_status() -> MacOsBridgeStatus {
+        MacOsBridgeStatus {
+            la_context_available: la_context_available(),
+            keychain_available: keychain_available(),
+            secure_enclave_hint: secure_enclave_hint_available(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_lock_tests {
+    use super::*;
+
+    #[test]
+    fn cross_platform_file_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-file-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("single-instance.lock");
+        let first = CrossPlatformFileLock::try_acquire(&path).unwrap();
+        assert!(first.is_locked());
+        match CrossPlatformFileLock::try_acquire(&path) {
+            Err(FileLockError::Busy(_)) => {}
+            other => panic!("second acquire must be Busy, got {other:?}"),
+        }
+        drop(first);
+        let again = CrossPlatformFileLock::try_acquire(&path).unwrap();
+        again.release();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
