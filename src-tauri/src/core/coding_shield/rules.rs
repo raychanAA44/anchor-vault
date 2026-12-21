@@ -1287,7 +1287,7 @@ mod tests {
 
     #[test]
     fn rules_detect_representative_providers_and_placeholder_false_positives() {
-        // ??????????? GitHub Push Protection ??????????
+        // Assemble synthetic test tokens at runtime to avoid false-positive GitHub Push Protection blocks.
         let stripe_sample = format!("STRIPE={}_{}_{}", "sk", "live", "51abcdefghijklmnopqrstuvwx");
         let slack_sample = format!("SLACK={}-{}-{}", "xoxb", "123456789012", "abcdefghijklmnop");
         let positives: [(&str, &str); 11] = [
