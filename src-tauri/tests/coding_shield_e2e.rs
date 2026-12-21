@@ -218,3 +218,161 @@ fn coding_shield_adv19_inject_env_redteam_and_guard() {
     run_full_e2e_once(bridge_bin);
     run_adv19_guard_redteam(bridge_bin);
 }
+
+fn run_coding_guard_cli(
+    bridge_bin: &std::path::Path,
+    payload: &str,
+    cwd: Option<&std::path::Path>,
+) -> std::process::Output {
+    let mut cmd = Command::new(bridge_bin);
+    cmd.arg("--coding-guard")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().expect("spawn anchor-mcp-bridge --coding-guard");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload.as_bytes())
+            .expect("write coding-guard payload");
+    }
+    child.wait_with_output().expect("wait coding-guard CLI")
+}
+
+#[test]
+fn coding_shield_r6b_prompt_submit_avignore_and_rules_e2e() {
+    use std::fs;
+
+    let bridge_bin = std::path::Path::new(env!("CARGO_BIN_EXE_anchor-mcp-bridge"));
+
+    // 1. 百条规则库抽样：跨类别代表性真实密料全部在 prompt-submit 前阻断且零原文回显
+    let stripe_prompt = format!(
+        r#"{{"hook_event_name":"UserPromptSubmit","content":"{}_{}_{}"}}"#,
+        "sk", "live", "51abcdefghijklmnopqrstuvwx"
+    );
+    let secret_payloads: [(&str, &str, &str); 6] = [
+        (
+            "aws",
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"AKIAIOSFODNN7REALKEY"}"#,
+            "aws_access_key",
+        ),
+        (
+            "gemini",
+            r#"{"event":"prompt_submit","user_prompt":"AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"}"#,
+            "gemini_api_key",
+        ),
+        (
+            "github",
+            r#"{"event":"prompt-submit","message":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}"#,
+            "github_pat",
+        ),
+        ("stripe", stripe_prompt.as_str(), "stripe_live_secret"),
+        (
+            "postgres",
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"postgres://admin:SuperSecretPass99@db.example.com/app"}"#,
+            "postgres_uri",
+        ),
+        (
+            "pem",
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"-----BEGIN OPENSSH PRIVATE KEY-----"}"#,
+            "pem_private_key",
+        ),
+    ];
+    for (label, payload, expected_rule) in secret_payloads {
+        let out = run_coding_guard_cli(bridge_bin, payload, None);
+        assert_eq!(out.status.code(), Some(2), "{label} must exit 2");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.trim().is_empty(), "{label} stdout must stay empty");
+        let json_line = stderr.lines().last().unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(json_line)
+            .unwrap_or_else(|err| panic!("{label} stderr must be JSON ({err}): {stderr}"));
+        assert_eq!(parsed["decision"], "block");
+        assert_eq!(parsed["blocked"], true);
+        assert_eq!(parsed["reason_code"], "ANCHOR_VAULT_SECRETLESS_PROMPT_BLOCK");
+        assert_eq!(parsed["blocked_target_kind"], expected_rule, "{label}: {stderr}");
+        assert!(stderr.contains("av://"), "{label} must include av:// remediation");
+    }
+
+    let unique_secret = "sk-proj-SuperUniqueE2ESecret99887766";
+    let payload = format!(r#"{{"hook_event_name":"UserPromptSubmit","prompt":"use {unique_secret}"}}"#);
+    let out = run_coding_guard_cli(bridge_bin, &payload, None);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains(unique_secret),
+        "prompt-submit block output must never echo pasted secret: {stderr}"
+    );
+
+    // 普通开发提问 EXIT=0；畸形 JSON Fail-Closed EXIT=2
+    let normal = run_coding_guard_cli(
+        bridge_bin,
+        r#"{"hook_event_name":"UserPromptSubmit","prompt":"explain Rust lifetimes"}"#,
+        None,
+    );
+    assert_eq!(normal.status.code(), Some(0));
+    let malformed = run_coding_guard_cli(bridge_bin, "{broken", None);
+    assert_eq!(malformed.status.code(), Some(2));
+
+    // 2. 工作目录 .avignore 自动加载 + 核心金库不可豁免
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!("av-r6b-e2e-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(temp.join("fixtures")).unwrap();
+    fs::write(temp.join(".avignore"), "fixtures/ rule:env_file\n").unwrap();
+    fs::write(temp.join("fixtures").join("sample.env"), "DEMO=1\n").unwrap();
+
+    let read_fixture = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": "fixtures/sample.env" }
+    })
+    .to_string();
+    let out = run_coding_guard_cli(bridge_bin, &read_fixture, Some(&temp));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        ".avignore from process cwd must allow fixture env read: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 事件 cwd 字段 + 绝对路径同样自动加载 .avignore
+    let abs_fixture = temp.join("fixtures").join("sample.env");
+    let read_fixture_with_cwd = serde_json::json!({
+        "tool_name": "Read",
+        "cwd": temp.to_string_lossy(),
+        "tool_input": { "file_path": abs_fixture.to_string_lossy() }
+    })
+    .to_string();
+    let out = run_coding_guard_cli(bridge_bin, &read_fixture_with_cwd, None);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        ".avignore from event cwd must allow fixture env read: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let read_real = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": "src/.env.production" }
+    })
+    .to_string();
+    let out = run_coding_guard_cli(bridge_bin, &read_real, Some(&temp));
+    assert_eq!(out.status.code(), Some(2));
+
+    // 通配 .avignore 也永远不能豁免 vault.envelope / .pem
+    fs::write(temp.join(".avignore"), "*\n* rule:pem_private_key\n").unwrap();
+    for target in ["vault.envelope", "fixtures/server.pem"] {
+        let read_core = serde_json::json!({
+            "tool_name": "Read",
+            "tool_input": { "file_path": target }
+        })
+        .to_string();
+        let out = run_coding_guard_cli(bridge_bin, &read_core, Some(&temp));
+        assert_eq!(out.status.code(), Some(2), "core target {target} must stay blocked");
+    }
+    let _ = fs::remove_dir_all(&temp);
+}

@@ -1684,3 +1684,139 @@
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_ab);
     }
+
+    #[test]
+    fn mcp_exec_http_adv20_acl_wired_through_tool_handler() {
+        struct AclProvider;
+        impl McpVaultProvider for AclProvider {
+            fn is_unlocked(&self) -> bool {
+                true
+            }
+            fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn list_entities_summary(&self, _limit: u32) -> Result<Value, IpcError> {
+                Ok(json!([]))
+            }
+            fn get_entity_metadata(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({
+                    "attributes": {
+                        "api_url": "https://api.example.com",
+                        "http_acl": {
+                            "allowed_methods": ["GET", "POST"],
+                            "allowed_path_prefixes": ["/v1/read"],
+                            "approval_mode": "each"
+                        }
+                    }
+                }))
+            }
+            fn check_risk_propagation(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn propose_change(
+                &self,
+                _req: CreateStagingProposalRequest,
+            ) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn resolve_entity_label_for_blind_handle(
+                &self,
+                _entity_id: &str,
+            ) -> Result<String, IpcError> {
+                Ok("demo".into())
+            }
+            fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+                Vec::new()
+            }
+            fn resolve_secret_and_domains_for_http(
+                &self,
+                _entity_id: &str,
+                _secret_kind: &SecretKind,
+            ) -> Result<(Zeroizing<String>, Vec<String>), IpcError> {
+                Ok((
+                    Zeroizing::new("sk_test_PlaceholderSecret1234567890".to_string()),
+                    vec!["api.example.com".to_string()],
+                ))
+            }
+        }
+
+        let mgr = McpHostManager::new();
+        let now_ms = 1_790_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client("http-agent", "HTTP Agent", now_ms)
+            .unwrap();
+        let provider = AclProvider;
+        let frame = |id: u64, method: &str, url: &str, extra: Value| {
+            let mut args = json!({
+                "entity_id": "ent_http",
+                "secret_kind": "api_key",
+                "method": method,
+                "url": url
+            });
+            if let (Some(dst), Some(src)) = (args.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "exec.http", "arguments": args }
+            })
+        };
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "http-agent", "handshake_token": token.as_str() }
+            }),
+            frame(
+                2,
+                "POST",
+                "https://api.example.com/v1/read/1",
+                json!({}),
+            ),
+            frame(
+                3,
+                "POST",
+                "https://api.example.com/v1/read-secret",
+                json!({ "explicit_write_approved": true }),
+            ),
+            frame(4, "PUT", "https://api.example.com/v1/read/1", json!({})),
+            frame(
+                5,
+                "GET",
+                "https://api.example.com/v1/admin",
+                json!({}),
+            ),
+        ];
+        let req_lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let mut cursor = std::io::Cursor::new(req_lines.as_bytes());
+        let mut out = Vec::new();
+        run_mcp_stdio_loop(&mut cursor, &mut out, &mgr, &provider).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[1]["error"]["data"]["detail"],
+            "MCP_HTTP_WRITE_APPROVAL_REQUIRED"
+        );
+        assert_eq!(
+            lines[2]["error"]["data"]["detail"],
+            "MCP_HTTP_PATH_NOT_ALLOWED"
+        );
+        assert_eq!(
+            lines[3]["error"]["data"]["detail"],
+            "MCP_HTTP_METHOD_NOT_ALLOWED"
+        );
+        assert_eq!(
+            lines[4]["error"]["data"]["detail"],
+            "MCP_HTTP_PATH_NOT_ALLOWED"
+        );
+    }

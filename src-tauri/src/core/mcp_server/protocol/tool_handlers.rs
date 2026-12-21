@@ -317,6 +317,10 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         .and_then(|v| v.as_str())
                         .unwrap_or("Bearer ");
                     let body = tool_args.get("body").and_then(|v| v.as_str());
+                    let explicit_write_approved = tool_args
+                        .get("explicit_write_approved")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let secret_kind_val = tool_args
                         .get("secret_kind")
                         .cloned()
@@ -327,16 +331,24 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                             blind_exec::validate_blind_secret_kind(&kind)?;
                             let (secret, allowed_domains) =
                                 provider.resolve_secret_and_domains_for_http(entity_id, &kind)?;
+                            let metadata = provider.get_entity_metadata(entity_id)?;
+                            let attr_val = metadata
+                                .get("attributes")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            let mut acl_policy = http_proxy::extract_http_acl_policy(&attr_val);
+                            acl_policy.allowed_domains = allowed_domains;
                             let cred_fp = compute_credential_sha256_12(secret.as_str());
-                            let resp = http_proxy::execute_domain_locked_http(
+                            let resp = http_proxy::execute_domain_locked_http_with_acl(
                                 method,
                                 url,
-                                &allowed_domains,
+                                &acl_policy,
                                 header_name,
                                 header_prefix,
                                 &secret,
                                 body,
                                 &active_otps,
+                                explicit_write_approved,
                             )?;
                             let target_host = http_proxy::normalize_host_from_url_or_domain(url)
                                 .unwrap_or_else(|| "<unknown>".to_string());

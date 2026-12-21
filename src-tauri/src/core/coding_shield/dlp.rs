@@ -15,6 +15,8 @@ use crate::core::storage::cold::ColdStore;
 use crate::core::storage::envelope;
 use crate::ipc::IpcError;
 
+use super::avignore::AvIgnore;
+use super::rules;
 use super::{short_secret_fingerprint, CodingHostPaths};
 
 const MAX_DLP_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -57,119 +59,8 @@ pub struct DlpScanReportDto {
     pub audit_seq: u64,
 }
 
-fn shannon_entropy(s: &str) -> f64 {
-    let mut counts = [0usize; 256];
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 0.0;
-    }
-    for &b in bytes {
-        counts[b as usize] += 1;
-    }
-    let len = bytes.len() as f64;
-    let mut ent = 0.0;
-    for &c in &counts {
-        if c > 0 {
-            let p = c as f64 / len;
-            ent -= p * p.log2();
-        }
-    }
-    ent
-}
-
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
-}
-
-fn extract_token_at(line: &str, start: usize) -> &str {
-    let bytes = line.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && is_token_char(bytes[end]) {
-        end += 1;
-    }
-    &line[start..end]
-}
-
 fn detect_leaked_patterns_in_line(line: &str) -> Vec<(&'static str, String)> {
-    let mut hits: Vec<(&'static str, String)> = Vec::new();
-    let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
-
-    // 1. 私钥头（仅指纹化整行头标记，绝不留存明文）
-    if let Some(pos) = line.find("-----BEGIN ") {
-        if line[pos..].contains("PRIVATE KEY-----") {
-            let end = line[pos..]
-                .find("PRIVATE KEY-----")
-                .map(|rel| pos + rel + "PRIVATE KEY-----".len())
-                .unwrap_or(line.len());
-            seen_ranges.push((pos, end));
-            hits.push(("pem_private_key", line[pos..end].to_string()));
-        }
-    }
-
-    // 2. 确定性云服务 / 大模型前缀
-    let prefixes: &[(&str, &str, usize)] = &[
-        ("sk-ant-", "anthropic_api_key", 24),
-        ("sk-proj-", "openai_api_key", 24),
-        ("sk-", "openai_api_key", 24),
-        ("AIza", "gemini_api_key", 24),
-        ("AKIA", "aws_access_key", 20),
-        ("ghp_", "github_pat", 24),
-        ("github_pat_", "github_pat", 24),
-        ("glpat-", "gitlab_pat", 20),
-        ("xoxb-", "slack_token", 20),
-        ("xoxp-", "slack_token", 20),
-        ("xoxa-", "slack_token", 20),
-    ];
-
-    for &(prefix, kind, min_len) in prefixes {
-        let mut search_from = 0usize;
-        while let Some(rel) = line[search_from..].find(prefix) {
-            let abs = search_from + rel;
-            let tok = extract_token_at(line, abs);
-            let end = abs + tok.len();
-            let overlaps = seen_ranges.iter().any(|&(s, e)| abs < e && end > s);
-            if !overlaps && tok.len() >= min_len {
-                if kind == "aws_access_key"
-                    && !(tok.len() == 20 && tok[4..].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-                {
-                    search_from = end.max(abs + 1);
-                    continue;
-                }
-                seen_ranges.push((abs, end));
-                hits.push((kind, tok.to_string()));
-            }
-            search_from = end.max(abs + 1);
-        }
-    }
-
-    // 3. 高熵 Bearer / 环境变量赋值令牌
-    let lower = line.to_ascii_lowercase();
-    for marker in ["bearer ", "api_key=", "apikey=", "token=", "secret="] {
-        let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(marker) {
-            let abs = search_from + rel;
-            let mut val_start = abs + marker.len();
-            let bytes = line.as_bytes();
-            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'"' | b'\'') {
-                val_start += 1;
-            }
-            let tok = extract_token_at(line, val_start);
-            let end = val_start + tok.len();
-            let overlaps = seen_ranges.iter().any(|&(s, e)| val_start < e && end > s);
-            if !overlaps
-                && tok.len() >= 20
-                && !tok.starts_with("av://")
-                && !tok.starts_with("${")
-                && shannon_entropy(tok) >= 3.5
-            {
-                seen_ranges.push((val_start, end));
-                hits.push(("high_entropy_token", tok.to_string()));
-            }
-            search_from = end.max(abs + 1);
-        }
-    }
-
-    hits
+    rules::detect_secret_leaks_in_line(line)
 }
 
 fn collect_vault_secret_fingerprints(
@@ -241,6 +132,9 @@ fn collect_files_recursive(
         if path.is_dir() {
             collect_files_recursive(&path, source_kind, depth + 1, out);
         } else if path.is_file() {
+            if path.file_name().and_then(|n| n.to_str()) == Some(".avignore") {
+                continue;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -281,6 +175,36 @@ pub fn scan_transcript_and_shell_dlp(
     let mut seen_paths = HashSet::new();
     targets.retain(|(_, p)| seen_paths.insert(p.clone()));
 
+    // 自动加载当前目录与扫描根目录的 .avignore（绝不豁免核心金库文件与私钥块）
+    let mut ignore_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        ignore_dirs.push(cwd);
+    }
+    for extra in extra_paths {
+        let dir = if extra.is_dir() {
+            extra.clone()
+        } else {
+            extra
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| extra.clone())
+        };
+        if !ignore_dirs.iter().any(|d| d == &dir) {
+            ignore_dirs.push(dir);
+        }
+    }
+    let ignore_contexts: Vec<(PathBuf, AvIgnore)> = ignore_dirs
+        .into_iter()
+        .filter_map(|dir| {
+            let ignore = AvIgnore::load_from_dir(&dir);
+            if ignore.is_empty() {
+                None
+            } else {
+                Some((dir, ignore))
+            }
+        })
+        .collect();
+
     let mut findings = Vec::new();
     let mut scanned_files_count = 0usize;
 
@@ -317,6 +241,13 @@ pub fn scan_transcript_and_shell_dlp(
             line_no += 1;
             let hits = detect_leaked_patterns_in_line(&line);
             for (pattern_kind, raw_secret) in hits {
+                let suppressed = ignore_contexts.iter().any(|(base, ignore)| {
+                    let rel = AvIgnore::relative_path(base, &path);
+                    ignore.is_suppressed(&rel, pattern_kind)
+                });
+                if suppressed {
+                    continue;
+                }
                 let z = Zeroizing::new(raw_secret);
                 let fp = short_secret_fingerprint(pwd_hmac, z.trim());
                 drop(z); // 立即销毁原始匹配片段，零明文留存
@@ -346,15 +277,7 @@ pub fn scan_transcript_and_shell_dlp(
                         )
                     };
 
-                let severity = match pattern_kind {
-                    "pem_private_key"
-                    | "aws_access_key"
-                    | "openai_api_key"
-                    | "anthropic_api_key"
-                    | "gemini_api_key"
-                    | "github_pat" => "critical",
-                    _ => "high",
-                };
+                let severity = rules::severity_for_rule(pattern_kind).unwrap_or("high");
                 let fingerprint_prefix = fp.chars().take(12).collect::<String>();
 
                 findings.push(DlpFindingDto {

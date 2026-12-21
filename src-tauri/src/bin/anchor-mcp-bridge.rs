@@ -82,6 +82,7 @@ fn print_usage() {
           anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
           anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
           anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
+            (PreToolUse + UserPromptSubmit/prompt_submit/prompt-submit; auto-loads .avignore from event cwd/process cwd)\n\
           anchor-mcp-bridge --scan <dir> [--json]\n\
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
@@ -1787,6 +1788,8 @@ fn main() -> ExitCode {
         use std::io::Read as _;
         let mut raw = String::new();
         let _ = io::stdin().read_to_string(&mut raw);
+        // evaluate_coding_guard_event 支持 PreToolUse 与 UserPromptSubmit/prompt-submit 别名事件，
+        // 并按事件 cwd（缺省为当前进程工作目录）自动加载 .avignore 误报排除清单。
         let decision = anchor_vault_lib::evaluate_coding_guard_event(&raw);
         if decision.blocked {
             if let Ok(json_str) = serde_json::to_string(&decision) {
