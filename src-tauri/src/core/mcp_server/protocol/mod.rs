@@ -170,6 +170,15 @@ pub trait McpVaultProvider {
         Err(IpcError::not_found("当前 Provider 未实现域锁定 HTTP 密料解析"))
     }
 
+    /// Wave R6-3A · 解析持久化 `http_acl_rules`（单源三维 ACL）；默认 `Ok(None)` 保持既有 Mock/兼容路径。
+    fn resolve_http_acl_policy(
+        &self,
+        _client_id: &str,
+        _entity_id: &str,
+    ) -> Result<Option<http_proxy::HttpProxyAclPolicy>, IpcError> {
+        Ok(None)
+    }
+
     fn derive_ephemeral_totp(&self, _entity_id: &str, _now_ms: i64) -> Result<Value, IpcError> {
         Err(IpcError::not_found("当前 Provider 未实现 TOTP 动态码派生"))
     }

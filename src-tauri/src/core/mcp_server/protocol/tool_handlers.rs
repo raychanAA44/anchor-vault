@@ -336,7 +336,12 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 .get("attributes")
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
-                            let mut acl_policy = http_proxy::extract_http_acl_policy(&attr_val);
+                            let mut acl_policy = match provider
+                                .resolve_http_acl_policy(&client.client_id, entity_id)?
+                            {
+                                Some(policy) => policy,
+                                None => http_proxy::extract_http_acl_policy(&attr_val),
+                            };
                             acl_policy.allowed_domains = allowed_domains;
                             let cred_fp = compute_credential_sha256_12(secret.as_str());
                             let resp = http_proxy::execute_domain_locked_http_with_acl(

@@ -1,4 +1,4 @@
-# Anchor Vault (mm) · 开发宪法（v7.0 · Schema v10 · SSOT）
+# Anchor Vault (mm) · 开发宪法（v7.0 · Schema v12 · SSOT）
 
 > **致所有 Coding Agents**：编写、修改或审查任何代码之前，必须通读并无条件遵守本文件。
 > 唯一权威规格真源（SSOT）位于 `idea/00-AnchorVault现行真源/`，裁决优先级：`SPEC.md (v7.0)` $>$ `ARCHITECTURE.md (v2.0)` $>$ `M00 (v1.3)` / `M01 (v6.1)` / `M02 (v3.0)` / `M04 (v4.0)` / `M05 (v4.0)` / `M06 (v1.0)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.2+` / `M01 IPC v1.3.1` / `M03-M05 v1.0+`）。
@@ -8,8 +8,8 @@
 ## 一、产品北极星（不可偏移）
 
 **Anchor Vault** 是一款**纯离线优先（Zero Outbound by Default）**、面向个人与开发者的人机共治离线主权身份与凭据控制面。
-技术栈：`Tauri 2.0 (Rust Edition 2021/2024)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4` + `SQLCipher (WAL + FTS5, LATEST_SCHEMA_VERSION = 10)` + `SHA-256 内容寻址加密冷块（cold/）`。
-主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）；底层 `tauri::generate_handler!` 实装 **`212` 条 `vault_*` IPC 命令**（`src-tauri/src/lib.rs`，非 `vault_` 前缀 `0` 条；已于 `WO-R6-01A` 清理 2 条孤儿 `vault_machine_identity_*`）。
+技术栈：`Tauri 2.0 (Rust Edition 2021/2024)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4` + `SQLCipher (WAL + FTS5, LATEST_SCHEMA_VERSION = 12)` + `SHA-256 内容寻址加密冷块（cold/）`。
+主架构：顶栏单一档案作用域切换 + **4 主导航（`首页 / 资产[目录·账本·关联] / 注册 / 邮箱`）** + 全局 **`+ 速录`**（3 步无键盘录入）+ 一键锁定钮 + 底部非阻塞数字助手（`⌘J` / `Ctrl+J`，默认收起）；底层 `tauri::generate_handler!` 实装 **`234` 条 `vault_*` IPC 命令**（`src-tauri/src/lib.rs`，非 `vault_` 前缀 `0` 条；单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁；已于 `WO-R6-01A` 清理 2 条孤儿 `vault_machine_identity_*`，并含 `WO-R6-03A` 新增 3 条 `vault_http_acl_*`）。
 
 ---
 
@@ -39,7 +39,8 @@
 
 ## 三、提交前倒置自检清单（Judge Gate）
 
-- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 10`，`0010_r5_trust_foundation.sql`）、`M01 IPC 契约 v1.3.1`（`212` 条 `vault_*`、10 项 `IpcErrorCode`）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
+- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 12`，`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）、`M01 IPC 契约 v1.3.1`（`234` 条 `vault_*`、零孤儿、10 项 `IpcErrorCode`、单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
+- [ ] **R6 收口水位**：Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。
 - [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 与 `ADV-01`–`ADV-20` 对应门禁通过；全新安装数据目录默认落 `LocalAppData`（向下兼容 Roaming 存量库）。
 - [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。
 

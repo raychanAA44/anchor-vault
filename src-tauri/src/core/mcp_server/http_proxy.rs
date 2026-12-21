@@ -55,7 +55,7 @@ pub fn resolve_http_credential_target(
 
 pub const MAX_HTTP_PROXY_BODY_BYTES: usize = 256 * 1024;
 const HTTP_PROXY_TIMEOUT_SECS: u64 = 15;
-const ALLOWED_HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+pub const ALLOWED_HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 pub const DEFAULT_HTTP_READONLY_METHODS: &[&str] = &["GET", "HEAD"];
 const WRITE_HTTP_METHODS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 
@@ -94,6 +94,34 @@ impl HttpApprovalMode {
             Self::ReadOnlyAuto => "read_only_auto",
             Self::EachWrite => "each_write",
             Self::EachAll => "each_all",
+        }
+    }
+
+    /// Schema v11 `http_acl_rules.approval_mode` 严格映射（DB CHECK: `each | session | auto_readonly`）：
+    /// * `each` ↔ `EachWrite`（默认：读方法直接放行，写方法需本次显式单次审批）
+    /// * `auto_readonly` ↔ `ReadOnlyAuto`（强制只读 `GET`/`HEAD`，即使方法白名单含写方法也绝不自动放行）
+    /// * `session` ↔ `EachAll`（任意方法均需每次显式审批，最严 Fail-Closed 口径）
+    /// 非法字符串返回 `None`，写入侧拒绝、读取侧回退 `EachWrite`。
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "each" => Some(Self::EachWrite),
+            "session" => Some(Self::EachAll),
+            "auto_readonly" => Some(Self::ReadOnlyAuto),
+            _ => None,
+        }
+    }
+
+    /// 读取侧 Fail-Closed 回退：未知 DB 枚举一律退回 `EachWrite`（默认更安全，绝不退为只读自动放行）。
+    pub fn from_db_str_or_each(raw: &str) -> Self {
+        Self::from_db_str(raw).unwrap_or(Self::EachWrite)
+    }
+
+    /// 反向持久化映射：写入 `http_acl_rules.approval_mode` 的唯一合法 DB 枚举值。
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::ReadOnlyAuto => "auto_readonly",
+            Self::EachWrite => "each",
+            Self::EachAll => "session",
         }
     }
 }

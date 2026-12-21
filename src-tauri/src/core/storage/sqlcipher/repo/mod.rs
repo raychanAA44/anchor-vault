@@ -103,6 +103,7 @@ mod drafts_usage;
 mod edges_groups;
 mod entities;
 mod helpers;
+mod http_acl;
 pub mod import_batches;
 mod mail;
 pub mod platform_policy;
@@ -114,6 +115,7 @@ pub use self::drafts_usage::*;
 pub use self::edges_groups::*;
 pub use self::entities::*;
 pub use self::helpers::*;
+pub use self::http_acl::*;
 pub use self::mail::*;
 pub use self::shred_whitelist::*;
 

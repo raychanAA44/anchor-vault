@@ -29,6 +29,41 @@ pub use ipc::{IpcError, IpcErrorCode};
 
 #[doc(hidden)]
 #[cfg(any(debug_assertions, test))]
+pub use commands::{
+    delete_http_acl_for_runtime, list_http_acl_for_runtime, upsert_http_acl_for_runtime,
+};
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub use core::mcp_server;
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub use core::storage::keys::VaultKeys;
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub use core::storage::sqlcipher::repo;
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub use ipc::{
+    DeleteHttpAclRuleRequest, DeleteHttpAclRuleResponse, HttpAclRuleDto, ListHttpAclRulesQuery,
+    UpsertHttpAclRuleRequest,
+};
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub use runtime::VaultRuntime as VaultRuntimeForTest;
+
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
+pub fn __test_set_v6_full_masking(enabled: bool) {
+    let mode = if enabled {
+        commands::V6MaskingMode::Full
+    } else {
+        commands::V6MaskingMode::Balanced
+    };
+    commands::set_masking_mode_for_test(mode);
+}
+
+#[doc(hidden)]
+#[cfg(any(debug_assertions, test))]
 pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     use std::fs;
     use std::process::Command;
@@ -1381,6 +1416,9 @@ pub fn run() {
             commands_ch02::vault_privacy_strip_image_metadata,
             commands_ch02::vault_privacy_apply_watermark,
             commands_ch02::vault_privacy_decode_sd_jwt,
+            commands_ch02::vault_http_acl_upsert,
+            commands_ch02::vault_http_acl_list,
+            commands_ch02::vault_http_acl_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Anchor Vault");

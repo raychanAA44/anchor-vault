@@ -1,7 +1,7 @@
-# M02 实施契约 · SQLCipher 存储、加密冷块与风控引擎（v1.2 · 现行生效 · v1.5 实装定稿 · 对齐 `89ad826`）
+# M02 实施契约 · SQLCipher 存储、加密冷块与风控引擎（v1.2 · 现行生效 · Wave R6 收口实装定稿 · Schema v12）
 
 > **文档层级**：第三层 · 模块施工技术参照（实施契约层 · 编号 `1 / 3`）
-> **归属模块与波次**：`[[M02_内核加密存储与风控引擎]] (v2.1)` · **Wave R1 现行生效（`schema_version = 2`）** · **v1.5 实装定稿：`LATEST_SCHEMA_VERSION = 10`（`0001`→`0010` 顺序迁移）；Wave R6 的 `Schema v11–v12` 保持冻结预留、未实装未启动**
+> **归属模块与波次**：`[[M02_内核加密存储与风控引擎]] (v2.1)` · **Wave R1 现行生效（`schema_version = 2`）** · **Wave R6 收口实装定稿：`LATEST_SCHEMA_VERSION = 12`（`0001`→`0012` 顺序迁移；`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）**
 > **消费对象**：`commander`、`dev-worker`、`judge`（按本文件直接敲代码与写黑盒断言，严禁自由增删列名、破坏索引隔离或私改加密信封字节序）。
 
 ---
@@ -595,9 +595,9 @@ UPDATE vault_settings SET schema_version = 2 WHERE id = 1;
 
 ---
 
-## 六、已实装顺序迁移实录补登（Schema v8 `0008`、Schema v9 `0009` 与 Schema v10 `0010` · 对齐 `89ad826`）
+## 六、已实装顺序迁移实录补登（Schema v8 `0008` → Schema v12 `0012`）
 
-> 按「实证扶正」原则，在 100% 保留前五章 `schema_version = 1..2`（对应代码顺序迁移 `0001_ch02.sql` → `0007_v6_schema.sql`）全部既有 DDL 与 `DB-01`–`DB-18` 的前提下，补登主仓已实装封板的第 8、9、10 步迁移（第 10 步 `0010_r5_trust_foundation.sql` 为 v1.5 实装定稿，精确 DDL 与口径见第七节 7.1）：
+> 按「实证扶正」原则，在 100% 保留前五章 `schema_version = 1..2`（对应代码顺序迁移 `0001_ch02.sql` → `0007_v6_schema.sql`）全部既有 DDL 与 `DB-01`–`DB-18` 的前提下，补登主仓已实装封板的第 8–12 步迁移（`0008` → `0012`，精确 DDL 与口径见第七节）：
 
 ### 6.1 `0008_ai_providers_and_traces.sql`（Schema v8 · `SLICE-R4-8` `d9ec4d1` 已封板）
 * 新增 4 张纯加性表：`ai_providers`（严禁存明文 API Key，仅持 `credential_entity_id` 指针，覆盖 `ollama_native | openai_compat | anthropic | gemini`、代理模式、日 Token 预算护栏与 `sync_scope`）、`ai_sessions`、`ai_messages`（仅落盘经 Airlock 脱敏后的 `sanitized_body`）与 `ai_traces`（记录 `route_tier`、`outcome`、`cred_sha256_prefix`、`airlock_redacted_count` 与延迟）。
@@ -606,13 +606,19 @@ UPDATE vault_settings SET schema_version = 2 WHERE id = 1;
 * 新增 `platform_policies` STRICT 表，物理分列 `official_fact_json`（仅经防幻觉 `evidence_json` + `published_date` 校验后经 Diff 更新）与 `user_override_json`（用户实测覆写层，官方刷新永不覆盖）。
 
 ### 6.3 `0010_r5_trust_foundation.sql`（Schema v10 · Wave R5 `adab542` 已实装封板）
-* 纯加性单事务迁移 `schema_version 9 -> 10`，新增 3 张 STRICT 表：`audit_chain_events`、`rejected_proposal_tombstones`、`machine_identities`（DDL、索引与实装口径见 7.1）；`LATEST_SCHEMA_VERSION = 10`。
+* 纯加性单事务迁移 `schema_version 9 -> 10`，新增 3 张 STRICT 表：`audit_chain_events`、`rejected_proposal_tombstones`、`machine_identities`（DDL、索引与实装口径见 7.1）。
+
+### 6.4 `0011_passkeys_and_http_acl.sql`（Schema v11 · Wave R6-2A `WO-R6-02A` 已实装封板）
+* 纯加性单事务迁移 `schema_version 10 -> 11`；新增 `passkeys`（原生 FIDO2/WebAuthn 非敏元数据，私钥严格落 `.avcb blob_kind = 6`，零入 FTS5）与 `http_acl_rules`（每 `(client_id, entity_id)` HTTP 方法/路径前缀白名单与审批模式底座），并创建 `trg_passkeys_immutable_fields` 不可变触发器与 `idx_passkeys_rp_id` / `idx_http_acl_rules_client` 索引（精确 DDL 与消费口径见 7.2）。
+
+### 6.5 `0012_share_travel_spend_guard.sql`（Schema v12 · Wave R6-2C `WO-R6-02C` 已实装封板）
+* 纯加性单事务迁移 `schema_version 11 -> 12`；`groups` 新增 `travel_safe` / `share_group_id` 两列；新增 `emergency_policies`、`spend_requests`、`spend_guard_limits`、`spend_reconciliation_bills` 四张 STRICT 表与配套索引；零明文 PAN/CVV 列、零 Shamir 分片列（精确 DDL 与消费口径见 7.3）；`LATEST_SCHEMA_VERSION = 12`。
 
 ---
 
-## 七、v1.5 实装定稿（Schema v10）与 Wave R6 冻结预留（Schema v11–v12）
+## 七、实装定稿（Schema v10–v12 · Wave R5 → Wave R6 收口）
 
-> **状态口径（2026-12-17 · HEAD `89ad826`）**：`Schema v10` 已随 Wave R5 实装封板，`LATEST_SCHEMA_VERSION = 10`；迁移前仍强制触发 30 步快照引擎生成 `PreMigration` 快照。`Schema v11–v12`（7.2 / 7.3 / 7.4）保持 **Wave R6 冻结预留、未实装未启动**，严禁抢跑。早期预留稿中的 `audit_chain` / `staging_rejections` / `AuthorizedScope` / `nhi_metadata` 未按原名落盘，v1.5 一律以下列实装名为准。
+> **状态口径（WO-R6-03A · 现行）**：`Schema v10 / v11 / v12` 均已实装封板，`LATEST_SCHEMA_VERSION = 12`（`src-tauri/src/core/storage/sqlcipher/migrations.rs:14`）；迁移前仍强制触发 30 步快照引擎生成 `PreMigration` 快照。真实迁移文件为 `0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql`（早期预留稿命名 `0011_passkeys_and_spend_guard.sql` / `0012_share_travel_and_vc_wallet.sql` 已作废，一律以下列实装名为准）；`migrations.rs` 顺序注册 `MIGRATION_0011_PASSKEYS_AND_HTTP_ACL` / `MIGRATION_0012_SHARE_TRAVEL_SPEND_GUARD`。
 
 ### 7.1 `0010_r5_trust_foundation.sql`（Wave R5 · v1.5 实装定稿 · Schema v10）
 
@@ -670,20 +676,20 @@ CREATE INDEX IF NOT EXISTS idx_machine_identities_owner
 ```
 
 **实装口径（以代码为准）**：
-- **迁移注册**：真实文件为 `src-tauri/src/core/storage/migrations/0010_r5_trust_foundation.sql`（非早期预留稿的 `0010_audit_chain_and_nhi.sql`）；`sqlcipher/migrations.rs` 以 `MIGRATION_0010_R5_TRUST_FOUNDATION` 注册 `apply_migration_0010`，`pub const LATEST_SCHEMA_VERSION: i64 = 10;`（`sqlcipher/migrations.rs:14`）。
+- **迁移注册**：真实文件为 `src-tauri/src/core/storage/migrations/0010_r5_trust_foundation.sql`（非早期预留稿的 `0010_audit_chain_and_nhi.sql`）；`sqlcipher/migrations.rs` 以 `MIGRATION_0010_R5_TRUST_FOUNDATION` 注册 `apply_migration_0010`；现行 `pub const LATEST_SCHEMA_VERSION: i64 = 12;`（`sqlcipher/migrations.rs:14`，`0011` / `0012` 顺序迁移见 7.2 / 7.3）。
 - **哈希链审计**：`core::audit_chain::{compute_entry_hash, append_audit_event, execute_with_audit_before_destroy, verify_audit_chain, list_audit_chain_events}` 操作 `audit_chain_events`；`prev_hash`/`entry_hash` 均为 64-hex（SHA-256），`seq` 严格递增前后咬合；每次开库自动全链校验，异常经 `vault://audit-integrity-alert` 推送 `AuditIntegrityAlertDto`；高敏销毁/墓碑写入遵循「先落盘审计回执、后执行销毁」。
 - **被拒提案防回流**：`core::staging::create_staging_proposal_with_tombstone` 调 `core::audit_chain::{compute_proposal_tombstone_hmac, record_rejected_proposal_tombstone, is_proposal_tombstoned}`；`fingerprint_hmac` 为 HMAC-SHA256（密钥由 DEK 派生的 `pwd_hmac` 域提供，仅存 64-hex 指纹、零明文，跨同步与主口令轮换稳定命中）；命中即返回 `conflict`（detail `PROPOSAL_TOMBSTONED`）。
 - **会话强隔离**：实装类型为 `McpSessionBoundary { bound_profile_id, bound_project_scope }`（`src-tauri/src/core/mcp_server/mod.rs`），由 `vault_mcp_bind_client_boundary` 经 `bind_client_session_boundary` 绑定并持久化白名单快照；工具执行与 FTS5 降级检索复用同一作用域过滤谓词，调用方自填跨档案参数被忽略/拦截。
 - **NHI 台账**：`machine_identities` 由 `core::audit_chain::{upsert_machine_identity, list_machine_identities}` 与 `core::nhi` 读写（`credential_kind` 含 `api_key`/`service_account`/`oauth_app`/`ssh_deploy_key`/`webhook_secret`/`mcp_token`/`other`，`status` 含 `active`/`expiring`/`drifted`/`revoked`/`archived`）；R5-3 配置接管自动登记机器身份，R5-4 体检与轮换以本表为唯一台账。
 
-### 7.2 `0011_passkeys_and_spend_guard.sql`（Wave R6 · 冻结预留 · 未实装未启动 · Schema v11）
+### 7.2 `0011_passkeys_and_http_acl.sql`（Schema v11 · Wave R6-2A `WO-R6-02A` 已实装封板）
+
 ```sql
--- 1. 原生 FIDO2/WebAuthn Passkey 非敏元数据表（私钥严格落 .avcb blob_kind = 6，零入 FTS5）
 CREATE TABLE IF NOT EXISTS passkeys (
     id                  TEXT    PRIMARY KEY NOT NULL,
     entity_id           TEXT    REFERENCES entities(id) ON DELETE CASCADE,
-    credential_id_b64u  TEXT    NOT NULL UNIQUE,
-    rp_id               TEXT    NOT NULL,
+    credential_id_b64u  TEXT    NOT NULL UNIQUE CHECK (length(trim(credential_id_b64u)) > 0),
+    rp_id               TEXT    NOT NULL CHECK (length(trim(rp_id)) > 0),
     rp_name             TEXT    NOT NULL DEFAULT '',
     user_handle_b64u    TEXT    NOT NULL,
     user_name           TEXT    NOT NULL DEFAULT '',
@@ -692,77 +698,125 @@ CREATE TABLE IF NOT EXISTS passkeys (
     backup_eligible     INTEGER NOT NULL DEFAULT 1 CHECK (backup_eligible IN (0, 1)),
     backup_state        INTEGER NOT NULL DEFAULT 0 CHECK (backup_state IN (0, 1)),
     aaguid              TEXT    NOT NULL DEFAULT '',
-    private_key_blob_id TEXT    NOT NULL, -- 指向 .avcb (blob_kind = 6)
+    private_key_blob_id TEXT    NOT NULL CHECK (length(trim(private_key_blob_id)) > 0),
+    transports_json     TEXT    NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(transports_json) AND json_type(transports_json) = 'array'),
     last_used_at        INTEGER,
-    created_at          INTEGER NOT NULL,
-    updated_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL CHECK (created_at >= 0),
+    updated_at          INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_passkeys_rp_id ON passkeys(rp_id, entity_id);
+CREATE INDEX IF NOT EXISTS idx_passkeys_rp_id ON passkeys (rp_id, entity_id);
+-- trg_passkeys_immutable_fields：backup_eligible / credential_id_b64u / rp_id / cose_alg 写入后不可变更（PASSKEY_IMMUTABLE_FIELD）
 
--- 2. Agentic Spend Guard 事前消费限额与幂等防重放台账
-CREATE TABLE IF NOT EXISTS spend_requests (
-    id                  TEXT    PRIMARY KEY NOT NULL,
-    idempotency_key     TEXT    NOT NULL UNIQUE,
-    actor_id            TEXT    NOT NULL,
-    payment_entity_id   TEXT    REFERENCES entities(id) ON DELETE SET NULL,
-    merchant_name       TEXT    NOT NULL,
-    merchant_origin     TEXT    NOT NULL,
-    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
-    currency            TEXT    NOT NULL,
-    recurring_interval  TEXT,
-    execution_mode      TEXT    NOT NULL CHECK (execution_mode IN ('spt_token', 'virtual_card', 'browser_autofill')),
-    status              TEXT    NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'consumed')),
-    expires_at          INTEGER NOT NULL,
-    created_at          INTEGER NOT NULL,
-    resolved_at         INTEGER
+CREATE TABLE IF NOT EXISTS http_acl_rules (
+    id                           TEXT    PRIMARY KEY NOT NULL,
+    client_id                    TEXT    NOT NULL CHECK (length(trim(client_id)) > 0),
+    entity_id                    TEXT    REFERENCES entities(id) ON DELETE CASCADE,
+    allowed_methods_json         TEXT    NOT NULL DEFAULT '[]'
+                                 CHECK (json_valid(allowed_methods_json) AND json_type(allowed_methods_json) = 'array'),
+    allowed_path_prefixes_json   TEXT    NOT NULL DEFAULT '[]'
+                                 CHECK (json_valid(allowed_path_prefixes_json) AND json_type(allowed_path_prefixes_json) = 'array'),
+    approval_mode                TEXT    NOT NULL DEFAULT 'each'
+                                 CHECK (approval_mode IN ('each', 'session', 'auto_readonly')),
+    updated_at                   INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_http_acl_rules_client ON http_acl_rules (client_id, entity_id);
 ```
 
-### 7.3 `0012_share_travel_and_vc_wallet.sql`（Wave R6 · 冻结预留 · 未实装未启动 · Schema v12）
+**实装口径（以代码为准）**：
+- **Passkey 私钥隔离**：私钥仅以 PKCS#8 DER 经 `AVPK1\0` 头封装写入 `.avcb` 冷块（`blob_kind = 6 = PASSKEY_BLOB_KIND`，零入 SQL/FTS5）；`WO-R6-02A` 已实装 `core::passkey::*`、`vault_passkey_*` / `vault_cxf_*` 6 条 IPC 与 `DB-22/ADV-13` 集成测试。
+- **`http_acl_rules` 持久化（WO-R6-03A 消费）**：`core::storage::sqlcipher::repo::http_acl` 提供 CRUD + 优先级查表；`VaultRuntimeMcpProvider::resolve_http_acl_policy` 按精确 `(client_id, entity_id)` > 精确 `(client_id, None)` > 通配 `("*", entity_id)` > 通配 `("*", None)` 命中后组装 `HttpProxyAclPolicy` 并强制绑定实体域名白名单；`vault_http_acl_upsert/list/delete` 3 条 IPC 落盘并写 `audit_chain_events`（upsert/delete 写操作受全防窥 `PRIVACY_MASK_BLOCKED` 阻断，删除严格先落审计后删行）。DB `approval_mode` 映射：`each ↔ EachWrite`、`session ↔ EachAll`、`auto_readonly ↔ ReadOnlyAuto`（非法字符串写入拒绝、读取回退 `EachWrite`）；同一 `(client_id, entity_id)` 事务内唯一收敛。
+
+### 7.3 `0012_share_travel_spend_guard.sql`（Schema v12 · Wave R6-2C `WO-R6-02C` 已实装封板）
+
 ```sql
--- 1. 家庭受控共享分组与行程模式标记扩展
-ALTER TABLE groups ADD COLUMN travel_safe     INTEGER NOT NULL DEFAULT 0 CHECK (travel_safe IN (0, 1));
-ALTER TABLE groups ADD COLUMN share_group_id  TEXT; -- 非空表示受 HKDF 域 5 (av.v1.share_group) 独立加密共享组
+ALTER TABLE groups ADD COLUMN travel_safe    INTEGER NOT NULL DEFAULT 0 CHECK (travel_safe IN (0, 1));
+ALTER TABLE groups ADD COLUMN share_group_id TEXT;
 
--- 2. 延时应急访问与 Shamir 分片元数据（不存分片明文）
 CREATE TABLE IF NOT EXISTS emergency_policies (
-    id                    TEXT    PRIMARY KEY NOT NULL,
+    id                    TEXT    PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
     policy_kind           TEXT    NOT NULL CHECK (policy_kind IN ('shamir_m_of_n', 'dead_mans_switch')),
-    threshold_m           INTEGER,
-    total_shares_n        INTEGER,
-    waiting_days          INTEGER,
-    target_scope_json     TEXT    NOT NULL DEFAULT '{}',
+    threshold_m           INTEGER CHECK (threshold_m IS NULL OR threshold_m BETWEEN 2 AND 16),
+    total_shares_n        INTEGER CHECK (total_shares_n IS NULL OR total_shares_n BETWEEN 2 AND 16),
+    waiting_days          INTEGER CHECK (waiting_days IS NULL OR waiting_days >= 0),
+    target_scope_json     TEXT    NOT NULL DEFAULT '{}' CHECK (json_valid(target_scope_json)),
     contact_pubkey_b64    TEXT,
-    status                TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_release', 'revoked')),
-    updated_at            INTEGER NOT NULL
+    status                TEXT    NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active', 'pending_release', 'revoked')),
+    updated_at            INTEGER NOT NULL CHECK (updated_at >= 0),
+    CHECK (threshold_m IS NULL OR total_shares_n IS NULL OR threshold_m <= total_shares_n)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_emergency_policies_status ON emergency_policies (status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS spend_requests (
+    id                  TEXT    PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    idempotency_key     TEXT    NOT NULL UNIQUE CHECK (length(trim(idempotency_key)) > 0),
+    actor_id            TEXT    NOT NULL CHECK (length(trim(actor_id)) > 0),
+    payment_entity_id   TEXT    REFERENCES entities(id) ON DELETE SET NULL,
+    merchant_name       TEXT    NOT NULL CHECK (length(trim(merchant_name)) > 0),
+    merchant_origin     TEXT    NOT NULL CHECK (length(trim(merchant_origin)) > 0),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT    NOT NULL CHECK (length(trim(currency)) > 0),
+    recurring_interval  TEXT,
+    execution_mode      TEXT    NOT NULL CHECK (execution_mode IN ('browser_autofill', 'virtual_card')),
+    status              TEXT    NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'consumed')),
+    expires_at          INTEGER CHECK (expires_at IS NULL OR expires_at >= 0),
+    created_at          INTEGER NOT NULL CHECK (created_at >= 0),
+    resolved_at         INTEGER CHECK (resolved_at IS NULL OR resolved_at >= 0)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_spend_requests_status_created ON spend_requests (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_spend_requests_merchant ON spend_requests (merchant_origin);
+
+CREATE TABLE IF NOT EXISTS spend_guard_limits (
+    id                              TEXT    PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    single_tx_limit_minor           INTEGER NOT NULL CHECK (single_tx_limit_minor >= 0),
+    daily_limit_minor               INTEGER NOT NULL CHECK (daily_limit_minor >= 0),
+    currency                        TEXT    NOT NULL CHECK (length(trim(currency)) > 0),
+    allowed_merchant_origins_json   TEXT    NOT NULL DEFAULT '[]'
+                                    CHECK (json_valid(allowed_merchant_origins_json)
+                                           AND json_type(allowed_merchant_origins_json) = 'array'),
+    blocked_merchant_origins_json   TEXT    NOT NULL DEFAULT '[]'
+                                    CHECK (json_valid(blocked_merchant_origins_json)
+                                           AND json_type(blocked_merchant_origins_json) = 'array'),
+    updated_at                      INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT;
 
--- 3. 可验证数字身份凭证容器（SD-JWT VC / ISO 18013-5 mdoc，原始载荷与绑定私钥入 .avcb blob_kind = 7）
-CREATE TABLE IF NOT EXISTS verifiable_credentials (
-    id                      TEXT    PRIMARY KEY NOT NULL,
-    profile_id              TEXT    REFERENCES profiles(id) ON DELETE SET NULL,
-    format                  TEXT    NOT NULL CHECK (format IN ('sd_jwt_vc', 'iso_mdoc')),
-    issuer_did              TEXT    NOT NULL,
-    credential_type         TEXT    NOT NULL,
-    disclosable_claims_json TEXT    NOT NULL DEFAULT '[]', -- 仅存字段名清单，绝不存明文属性值
-    payload_cold_blob_id    TEXT    NOT NULL,              -- 指向 .avcb (blob_kind = 7, HKDF 域 6 av.v1.vc_wallet)
-    issued_at               INTEGER NOT NULL,
-    expires_at              INTEGER,
-    revoked                 INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
-    updated_at              INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS spend_reconciliation_bills (
+    id                  TEXT    PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    spend_request_id    TEXT    NOT NULL UNIQUE REFERENCES spend_requests(id) ON DELETE CASCADE,
+    merchant_name       TEXT    NOT NULL CHECK (length(trim(merchant_name)) > 0),
+    merchant_origin     TEXT    NOT NULL CHECK (length(trim(merchant_origin)) > 0),
+    amount_minor        INTEGER NOT NULL CHECK (amount_minor > 0),
+    currency            TEXT    NOT NULL CHECK (length(trim(currency)) > 0),
+    status              TEXT    NOT NULL DEFAULT 'pending_reconciliation'
+                        CHECK (status IN ('pending_reconciliation', 'reconciled', 'void')),
+    created_at          INTEGER NOT NULL CHECK (created_at >= 0),
+    reconciled_at       INTEGER CHECK (reconciled_at IS NULL OR reconciled_at >= 0)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_spend_bills_status_created ON spend_reconciliation_bills (status, created_at);
 ```
 
-### 7.4 `.avcb` 冷块 `blob_kind` 与 `vault.meta.json` v3 扩展登记（Wave R6 冻结预留）
-* **（Wave R6 冻结预留，未实装）`.avcb` `blob_kind` 增量枚举**：保留 `1..5` 不变，新增 `6 = passkey_private_key`（使用 `k_coldblob`）、`7 = vc_signed_payload`（使用 `k_vc_wallet = HKDF-SHA256(DEK, "av.v1.vc_wallet")`）。
-* **（Wave R6 冻结预留，未实装）`vault.meta.json` v3**：保留 `format_version = 1/2` 100% 向后兼容；`format_version = 3` 新增定长 4 槽 `key_slots[]`（支撑不可区分 Duress 诱饵槽，空闲槽 CSPRNG 填充）与 `kem_alg: "x25519-mlkem768"` Hybrid PQC 混合封装预留头。
+**实装口径（以代码为准）**：
+- 早期预留稿中的 `verifiable_credentials` 表与 `blob_kind = 7` 未落盘（不作实装口径）；`groups.share_group_id` 承接 HKDF 域 5 (`av.v1.share_group`) 的 `ShareGroupKey` 家庭共享组，`emergency_policies` 不存 Shamir 分片明文，`spend_requests` / `spend_guard_limits` / `spend_reconciliation_bills` 零明文 PAN/CVV 列。
+- 对应集成验收：`tests/r6_02c_offline_roi_adv15_adv16.rs`（`DB-23` Travel Mode 零残留、`ADV-09` Shamir 3-of-5、`DB-24/ADV-16` Spend Guard 轨 B）；迁移后二次 `initialize()` 幂等返回 `12`。
 
-### 7.5 黑盒验收断言矩阵（`DB-19`–`DB-21` 已实装定稿；`DB-22`–`DB-24` 仅 Wave R6 冻结预留）
-| 断言编号 | 对齐对抗项 | 确定性黑盒测试断言（v1.5 已实装定稿；Wave R6 行仅冻结预留） |
+### 7.4 `.avcb` 冷块 `blob_kind` 与 `vault.meta.json` v3 边界登记
+
+* **（已实装 · WO-R6-02A）`.avcb` `blob_kind = 6`**：`PASSKEY_BLOB_KIND = 6`，Passkey 私钥仅以 `AVPK1\0` 封装（PKCS#8 DER）写入冷块，绝不入 SQL/FTS5；保留既有 `1..5` 不变。
+* **（早期预留未落盘）`blob_kind = 7` 与 `vault.meta.json` v3**：`verifiable_credentials` / `vc_signed_payload` 与 `key_slots[]` / Duress 槽未实装，不属现行 `LATEST_SCHEMA_VERSION = 12` 口径；`ShareGroupKey` 信封仅在 `ShareGroupKey` 协议层预留下 `x25519-mlkem768` PQC 字段槽位（`pqc_kem_ciphertext_b64: Option<String>`），不改变静态 `vault.meta.json` v1/v2 信封结构。
+
+### 7.5 黑盒验收断言矩阵（`DB-19`–`DB-24` 现行实装定稿）
+| 断言编号 | 对齐对抗项 | 确定性黑盒测试断言（现行定稿） |
 | :--- | :---: | :--- |
 | **`DB-19`** | `ADV-14` | **（v1.5 实装定稿）** 篡改 `audit_chain_events` 任意历史行或删除末尾行后重新开库，`verify_audit_chain` 立即报错阻断并触发 `vault://audit-integrity-alert`；「先落盘后销毁」审计回执写入失败时主删除回调不执行/事务回滚。 |
 | **`DB-20`** | `ADV-14` | **（v1.5 实装定稿）** 拒绝一条提案写入 `rejected_proposal_tombstones` 后，再次通过自动提取或 `vault.stage`/提案创建入口提交相同归一化值，写闸命中 `fingerprint_hmac` 返回 `conflict`（`PROPOSAL_TOMBSTONED`）；主口令轮换与多端同步后由 DEK 派生 `pwd_hmac` 计算的 HMAC 仍命中历史墓碑。 |
 | **`DB-21`** | `ADV-14` | **（v1.5 实装定稿）** 对 MCP 客户端绑定 `McpSessionBoundary { bound_profile_id, bound_project_scope }` 后，故意传参查询其他档案或触发 FTS5 降级检索路径，返回集合严格不含越权档案任何行，且调用方自填作用域参数被忽略/拦截。 |
-| **`DB-22`** | `ADV-13` | **（Wave R6 冻结预留，未实装）**  导入标准 FIDO CXF v1.0 包（含 Passkey + 密码 + TOTP）后导出再比对 100% 无损；Passkey 私钥入 `blob_kind = 6` 且 `entities_fts` 命中数为 `0`；畸形 CXF 包 100% 单事务回滚。 |
-| **`DB-23`** | `ADV-15` | **（Wave R6 冻结预留，未实装）**  启用与未启用 Duress 槽生成的 `vault.meta.json` v3 字节长度完全相等；开启 Travel Mode 后扫描本地 `.db`/`.wal`/`cold_blobs/` 零非安全组明文或指针残留。 |
-| **`DB-24`** | `ADV-16` | **（Wave R6 冻结预留，未实装）**  提交超单笔/日累计限额、跨商户域名或重复 `idempotency_key` 的 `spend_requests` 均硬拒；合法请求通过后 `audit_chain` 同步追加哈希链记录且无明文 PAN/CVV 落盘。 |
+| **`DB-22`** | `ADV-13` | **（WO-R6-02A 实装定稿）** 导入标准 FIDO CXF v1.0 包（含 Passkey + 密码 + TOTP）后导出再比对 100% 无损；Passkey 私钥入 `blob_kind = 6` 且 `entities_fts` 命中数为 `0`；畸形 CXF 包 100% 单事务回滚（`tests/passkey_cxf_db22_adv13.rs`）。 |
+| **`DB-23`** | `ADV-15` | **（WO-R6-02C 实装定稿 · 以实装测试范围为准）** 开启 Travel Mode 后扫描本地 `.db`/`.wal`/`cold_blobs/` 零非安全组明文或指针残留（`tests/r6_02c_offline_roi_adv15_adv16.rs`）；早期预留的 Duress 槽 / `vault.meta.json` v3 字节等长断言未落盘，留待独立切片。 |
+| **`DB-24`** | `ADV-16` | **（WO-R6-02C 实装定稿）** 提交超单笔/日累计限额、跨商户域名或重复 `idempotency_key` 的 `spend_requests` 均硬拒；合法请求通过后 `audit_chain` 同步追加哈希链记录且无明文 PAN/CVV 落盘。 |
+
+### 7.6 R6 收口横切基线（文档同步速查）
+- `LATEST_SCHEMA_VERSION = 12`（`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）；实装 `vault_*` IPC **234 条**（234/234，零孤儿；单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）。
+- Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`，`tests/http_acl_persistence_e2e.rs`）。
+- `# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。

@@ -265,6 +265,37 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         })
     }
 
+    fn resolve_http_acl_policy(
+        &self,
+        client_id: &str,
+        entity_id: &str,
+    ) -> Result<Option<http_proxy::HttpProxyAclPolicy>, IpcError> {
+        let cid = client_id.trim();
+        let eid = entity_id.trim();
+        if cid.is_empty() || eid.is_empty() {
+            return Ok(None);
+        }
+        self.runtime.with_session(|session| {
+            let Some(rule) =
+                repo::find_http_acl_rule_for_client_entity(&session.db, cid, eid)?
+            else {
+                return Ok(None);
+            };
+            let detail = repo::get_entity(&session.db, eid)?;
+            let attr_val = serde_json::to_value(&detail.entity.attributes)
+                .map_err(|err| IpcError::storage(format!("序列化实体属性失败: {err}")))?;
+            let allowed_domains = http_proxy::extract_entity_allowed_domains(&attr_val);
+            let approval_mode =
+                http_proxy::HttpApprovalMode::from_db_str_or_each(&rule.approval_mode);
+            Ok(Some(http_proxy::HttpProxyAclPolicy {
+                allowed_domains,
+                allowed_methods: rule.allowed_methods,
+                allowed_path_prefixes: rule.allowed_path_prefixes,
+                approval_mode,
+            }))
+        })
+    }
+
     fn derive_ephemeral_totp(&self, entity_id: &str, now_ms: i64) -> Result<Value, IpcError> {
         let trimmed = entity_id.trim();
         if trimmed.is_empty() {
