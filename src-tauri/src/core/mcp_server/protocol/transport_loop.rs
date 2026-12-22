@@ -133,8 +133,24 @@ fn write_ndjson_frame<W: Write>(writer: &mut W, frame: &Value) -> Result<(), Ipc
     Ok(())
 }
 
+/// 双纪元适配：2026-07-28 无状态纪元的请求不进入旧版阻塞式等待/心跳循环，
+/// 统一交由 dispatch / tool_handlers 走 SEP-2322 MRTR（InputRequiredResult + requestState）。
+fn request_is_stateless_2026(req: &Value) -> bool {
+    let meta = req
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .or_else(|| req.get("_meta"));
+    meta.and_then(|m| m.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some(super::MCP_PROTOCOL_VERSION)
+}
+
 fn parse_wait_for_approval_blind_handle_request(line: &str) -> Option<(Value, Value)> {
     let req: Value = serde_json::from_str(line).ok()?;
+    if request_is_stateless_2026(&req) {
+        return None;
+    }
     let id = req.get("id")?.clone();
     if req.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
         return None;
@@ -152,6 +168,9 @@ fn parse_wait_for_approval_blind_handle_request(line: &str) -> Option<(Value, Va
 
 fn parse_browser_autofill_request(line: &str) -> Option<(Value, Value)> {
     let req: Value = serde_json::from_str(line).ok()?;
+    if request_is_stateless_2026(&req) {
+        return None;
+    }
     let id = req.get("id")?.clone();
     if req.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
         return None;

@@ -12,8 +12,10 @@ pub mod repo;
 #[allow(unused_imports)]
 pub use migrations::{apply_all, LATEST_SCHEMA_VERSION};
 
+use std::cell::Cell;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -39,6 +41,49 @@ pub struct SqlCipherDb {
     conn: Connection,
     /// 外键恢复失败且无法安全替换连接时置位：所有入口拒绝继续使用。
     poisoned: bool,
+    /// DB-27（防 CVE-2026-61788）：按需构造只读孪生连接所需的路径与零化密钥。
+    source: Option<DbConnectionSource>,
+    /// DB-27：首句 `PRAGMA query_only = ON;` 的只读孪生连接，仅在受控只读作用域内解析。
+    readonly_twin: OnceLock<Result<Connection, String>>,
+}
+
+struct DbConnectionSource {
+    path: PathBuf,
+    key: Zeroizing<Vec<u8>>,
+}
+
+thread_local! {
+    /// 当前线程是否处于 MCP L0 只读作用域（DB-27）；深度计数允许安全嵌套。
+    static QUERY_ONLY_SCOPE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// DB-27 · 受控只读作用域守卫：Drop 时自动退出，避免线程局部状态泄漏。
+pub struct QueryOnlyScopeGuard {
+    _private: (),
+}
+
+impl Drop for QueryOnlyScopeGuard {
+    fn drop(&mut self) {
+        QUERY_ONLY_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// 进入受控只读作用域：期间 `SqlCipherDb::conn()` 与查询入口固定解析到
+/// 首句执行 `PRAGMA query_only = ON;` 的只读孪生连接，引擎层物理封死写语句。
+pub fn enter_query_only_scope() -> QueryOnlyScopeGuard {
+    QUERY_ONLY_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    QueryOnlyScopeGuard { _private: () }
+}
+
+/// 在受控只读作用域内执行闭包（DB-27）。
+#[cfg(test)]
+pub fn with_query_only_scope<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = enter_query_only_scope();
+    f()
+}
+
+fn query_only_scope_active() -> bool {
+    QUERY_ONLY_SCOPE_DEPTH.with(|depth| depth.get() > 0)
 }
 
 impl std::fmt::Debug for SqlCipherDb {
@@ -68,10 +113,41 @@ impl SqlCipherDb {
         let db = Self {
             conn,
             poisoned: false,
+            source: Some(DbConnectionSource {
+                path: path.to_path_buf(),
+                key: Zeroizing::new(key.to_vec()),
+            }),
+            readonly_twin: OnceLock::new(),
         };
         db.verify_key()?;
         db.apply_pragmas()?;
         Ok(db)
+    }
+
+    /// DB-27（防 CVE-2026-61788）· 受控只读连接打开接口：
+    /// 打开已有加密库、校验密钥后，**第一句** SQL 严格为 `PRAGMA query_only = ON;`，
+    /// 此后由 SQLCipher 引擎层物理拒绝一切 INSERT / UPDATE / DELETE / DDL。
+    pub fn open_read_only(path: &Path, db_key: &[u8]) -> Result<Self, DbError> {
+        let conn = open_query_only_connection(path, db_key)?;
+        Ok(Self {
+            conn,
+            poisoned: false,
+            source: Some(DbConnectionSource {
+                path: path.to_path_buf(),
+                key: Zeroizing::new(db_key.to_vec()),
+            }),
+            readonly_twin: OnceLock::new(),
+        })
+    }
+
+    /// DB-27 · 读取 SQLCipher 引擎态 `PRAGMA query_only` 当前值。
+    pub fn is_query_only(&self) -> Result<bool, DbError> {
+        self.ensure_not_poisoned()?;
+        let value: i64 = self
+            .conn
+            .query_row("PRAGMA query_only;", [], |row| row.get(0))
+            .map_err(|err| DbError::Query(err.to_string()))?;
+        Ok(value == 1)
     }
 
     /// 只打开已存在的加密库：绝不带 `SQLITE_OPEN_CREATE`，缺库必须显式报错。
@@ -101,6 +177,11 @@ impl SqlCipherDb {
         let db = Self {
             conn,
             poisoned: false,
+            source: Some(DbConnectionSource {
+                path: path.to_path_buf(),
+                key: Zeroizing::new(db_key.to_vec()),
+            }),
+            readonly_twin: OnceLock::new(),
         };
         db.verify_key()?;
         let version = db.cipher_version()?;
@@ -240,11 +321,27 @@ impl SqlCipherDb {
     }
 
     /// 供同 crate 的仓储层在显式事务中执行参数化 SQL；业务命令层不得直接持有连接。
+    ///
+    /// DB-27：在受控只读作用域（`enter_query_only_scope`）内固定返回只读孪生连接，
+    /// 首句 `PRAGMA query_only = ON;` 由 SQLCipher 引擎层物理阻断一切写语句；作用域外保持读写主连接。
     pub(crate) fn conn(&self) -> &Connection {
         if self.poisoned {
             panic!("SQLCipher 连接已失效（外键恢复失败），拒绝任何继续使用");
         }
-        &self.conn
+        if !query_only_scope_active() {
+            return &self.conn;
+        }
+        let twin = self.readonly_twin.get_or_init(|| {
+            let Some(source) = self.source.as_ref() else {
+                return Err("当前连接缺少数据库路径/密钥，无法建立 DB-27 只读孪生连接".to_string());
+            };
+            open_query_only_connection(&source.path, source.key.as_slice())
+                .map_err(|err| err.to_string())
+        });
+        match twin {
+            Ok(conn) => conn,
+            Err(msg) => panic!("DB-27 只读连接不可用，拒绝降级到读写连接: {msg}"),
+        }
     }
 
     pub(crate) fn mark_poisoned(&mut self) {
@@ -268,14 +365,14 @@ impl SqlCipherDb {
 
     pub fn execute_batch(&self, sql: &str) -> Result<(), DbError> {
         self.ensure_not_poisoned()?;
-        self.conn
+        self.conn()
             .execute_batch(sql)
             .map_err(|err| DbError::Exec(err.to_string()))
     }
 
     pub fn query_i64(&self, sql: &str) -> Result<i64, DbError> {
         self.ensure_not_poisoned()?;
-        self.conn
+        self.conn()
             .query_row(sql, [], |row| row.get::<_, i64>(0))
             .map_err(|err| DbError::Query(err.to_string()))
     }
@@ -289,7 +386,7 @@ impl SqlCipherDb {
 
     pub fn query_optional_text(&self, sql: &str) -> Result<Option<String>, DbError> {
         self.ensure_not_poisoned()?;
-        self.conn
+        self.conn()
             .query_row(sql, [], |row| row.get::<_, String>(0))
             .optional()
             .map_err(|err| DbError::Query(err.to_string()))
@@ -455,6 +552,65 @@ fn set_key(conn: &Connection, key: &[u8]) -> Result<(), DbError> {
     let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
     conn.execute_batch(pragma.as_str())
         .map_err(|err| DbError::Open(format!("设置 SQLCipher 密钥失败: {err}")))
+}
+
+/// DB-27（防 CVE-2026-61788）· 打开受控只读连接：
+/// 校验密钥通过后执行的第一句 SQL 严格为 `PRAGMA query_only = ON;`，
+/// 并在返回前回读 `PRAGMA query_only` 确认为 1（fail-closed）。
+fn open_query_only_connection(path: &Path, db_key: &[u8]) -> Result<Connection, DbError> {
+    if db_key.len() != KEY_LEN {
+        return Err(DbError::Open(format!(
+            "数据库密钥必须为 {KEY_LEN} 字节，实际 {} 字节",
+            db_key.len()
+        )));
+    }
+    if !path.is_file() {
+        return Err(DbError::Open(format!(
+            "数据库文件不存在: {}",
+            path.display()
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| DbError::Open(err.to_string()))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|err| DbError::Open(format!("设置 busy_timeout 失败: {err}")))?;
+    set_key(&conn, db_key)?;
+
+    // 1) 校验密钥：错误密钥读取 sqlite_master 必返回 NotADatabase。
+    conn.query_row("SELECT count(*) FROM sqlite_master;", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|err| {
+        if is_invalid_key(&err) {
+            DbError::InvalidKey
+        } else {
+            DbError::Query(err.to_string())
+        }
+    })?;
+
+    // 2) 校验通过后的第一句：由 SQLCipher 引擎层物理封死一切写语句。
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|err| DbError::Exec(format!("PRAGMA query_only = ON 执行失败: {err}")))?;
+    let enforced: i64 = conn
+        .query_row("PRAGMA query_only;", [], |row| row.get(0))
+        .map_err(|err| DbError::Query(err.to_string()))?;
+    if enforced != 1 {
+        return Err(DbError::Open(
+            "PRAGMA query_only = ON 未生效，拒绝对外提供非只读连接".to_string(),
+        ));
+    }
+
+    // 3) 仅连接级安全 PRAGMA（非写库语句）。
+    conn.execute_batch(
+        "PRAGMA cipher_memory_security = ON;\
+         PRAGMA foreign_keys = ON;\
+         PRAGMA trusted_schema = OFF;",
+    )
+    .map_err(|err| DbError::Exec(err.to_string()))?;
+    Ok(conn)
 }
 
 fn is_invalid_key(err: &rusqlite::Error) -> bool {
@@ -682,6 +838,114 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 84]);
         fs::write(&path, bytes).unwrap();
         assert!(SqlCipherDb::verify_encrypted_sqlite_file(&path, &[51u8; KEY_LEN]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db27_open_read_only_enforces_query_only_and_blocks_insert_update_delete() {
+        let dir = temp_dir("db27-readonly-open");
+        let path = dir.join("vault.db");
+        let key = [61u8; KEY_LEN];
+        let rw = open_initialized(&path, &key);
+        rw.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_ro', 'identity', 'Readonly Probe', 'normal', '{\"k\":1}', 10, 10);",
+        )
+        .unwrap();
+
+        // DB-27：受控只读接口首句 PRAGMA query_only = ON，读可用、写被 SQLCipher 引擎层硬阻断。
+        let ro = SqlCipherDb::open_read_only(&path, &key).unwrap();
+        assert!(ro.is_query_only().unwrap(), "open_read_only 必须强制 query_only=ON");
+        assert_eq!(
+            ro.query_i64("SELECT count(*) FROM entities;").unwrap(),
+            1
+        );
+        for sql in [
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_blocked', 'identity', 'Blocked', 'normal', '{}', 11, 11);",
+            "UPDATE entities SET display_name = 'Hacked' WHERE id = 'ent_ro';",
+            "DELETE FROM entities WHERE id = 'ent_ro';",
+        ] {
+            let err = ro
+                .execute_batch(sql)
+                .expect_err("DB-27：只读连接必须由 PRAGMA query_only=ON 物理阻断写语句");
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                msg.contains("readonly") || msg.contains("read-only") || msg.contains("query_only"),
+                "预期 SQLCipher 只读阻断错误，实际: {msg}"
+            );
+        }
+        assert_eq!(
+            rw.query_i64("SELECT count(*) FROM entities;").unwrap(),
+            1
+        );
+        assert_eq!(
+            ro.query_text("SELECT display_name FROM entities WHERE id = 'ent_ro';")
+                .unwrap(),
+            "Readonly Probe"
+        );
+        // 读写主连接完全不受只读句柄影响。
+        rw.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_rw_ok', 'identity', 'RW OK', 'normal', '{}', 12, 12);",
+        )
+        .unwrap();
+
+        // 错误密钥 / 缺库一律 fail-closed。
+        assert!(SqlCipherDb::open_read_only(&path, &[62u8; KEY_LEN]).is_err());
+        assert!(SqlCipherDb::open_read_only(&dir.join("missing.db"), &key).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db27_query_only_scope_routes_conn_to_readonly_twin_and_blocks_writes() {
+        let dir = temp_dir("db27-scope-twin");
+        let path = dir.join("vault.db");
+        let key = [63u8; KEY_LEN];
+        let db = open_initialized(&path, &key);
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_scope', 'identity', 'Scope Probe', 'normal', '{}', 20, 20);",
+        )
+        .unwrap();
+
+        // 只读作用域内 conn() / execute_batch / query_* 全部落只读孪生连接。
+        with_query_only_scope(|| {
+            assert_eq!(db.query_i64("SELECT count(*) FROM entities;").unwrap(), 1);
+            let insert_err = db
+                .conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+                     VALUES ('ent_scope_blocked', 'identity', 'Blocked', 'normal', '{}', 21, 21);",
+                    [],
+                )
+                .expect_err("只读作用域内裸 conn() 写语句必须被引擎层阻断");
+            assert!(
+                insert_err.to_string().to_lowercase().contains("readonly"),
+                "unexpected err: {insert_err}"
+            );
+            assert!(db
+                .execute_batch("DELETE FROM entities WHERE id = 'ent_scope';")
+                .is_err());
+            // 嵌套作用域安全。
+            with_query_only_scope(|| {
+                assert!(db
+                    .execute_batch("UPDATE entities SET display_name = 'X' WHERE id = 'ent_scope';")
+                    .is_err());
+            });
+        });
+        // 离开作用域后读写连接恢复，数据未被执行任何写语句。
+        assert_eq!(
+            db.query_text("SELECT display_name FROM entities WHERE id = 'ent_scope';")
+                .unwrap(),
+            "Scope Probe"
+        );
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+             VALUES ('ent_scope_ok', 'identity', 'RW OK', 'normal', '{}', 22, 22);",
+        )
+        .unwrap();
+        assert_eq!(db.query_i64("SELECT count(*) FROM entities;").unwrap(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

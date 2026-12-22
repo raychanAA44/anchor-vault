@@ -3,6 +3,60 @@
 use super::*;
 use super::catalog::{effective_client_profile, is_tool_allowed_for_profile, mcp_tools_catalog};
 use super::dispatch::{boundary_locked_profile_id, ensure_argument_entities_visible_in_locked_profile, ensure_entity_visible_in_locked_profile, session_scoped_entities_summary};
+use crate::core::storage::sqlcipher::enter_query_only_scope;
+
+/// SEP-2322 MRTR：需人类审批或补参的长交互工具集合。
+fn is_mrtr_gated_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "vault.request_blind_handle" | "vault.browser_autofill" | "session.register"
+    )
+}
+
+fn extract_mrtr_request_state<'a>(params: &'a Value, tool_args: &'a Value) -> Option<&'a str> {
+    let meta_state = params
+        .get("_meta")
+        .and_then(|meta| meta.get("requestState").or_else(|| meta.get("request_state")))
+        .and_then(Value::as_str);
+    let params_state = params
+        .get("requestState")
+        .or_else(|| params.get("request_state"))
+        .and_then(Value::as_str);
+    let args_state = tool_args
+        .get("requestState")
+        .or_else(|| tool_args.get("request_state"))
+        .and_then(Value::as_str);
+    meta_state
+        .or(params_state)
+        .or(args_state)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn mrtr_prompt_for(tool_name: &str, tool_args: &Value) -> String {
+    if tool_name == "vault.request_blind_handle" {
+        let mut missing = Vec::new();
+        for field in ["entity_id", "secret_kind", "env_var_name", "allowed_program"] {
+            let empty = tool_args
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map_or(true, str::is_empty);
+            if empty {
+                missing.push(field);
+            }
+        }
+        if !missing.is_empty() {
+            return format!(
+                "需补充参数 {} 并完成桌面端人工审批；请携带 requestState 重试 tools/call",
+                missing.join(", ")
+            );
+        }
+    }
+    format!(
+        "{tool_name} 需桌面端人工审批或进一步澄清；请携带 requestState 重试同一 tools/call 请求"
+    )
+}
 
 pub(super) fn handle_tools_call<P: McpVaultProvider>(
     manager: &McpHostManager,
@@ -100,6 +154,63 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
 
             let active_otps = provider.active_mail_otps();
             let session_boundary = manager.client_session_boundary(&client.client_id);
+
+            // SEP-2322 MRTR：2026-07-28 无状态纪元下，人类审批/补参长交互先回 InputRequiredResult，
+            // 客户端须携带未篡改且未过期的 HMAC requestState 重试同一 tools/call。
+            if McpEraAdapter::is_stateless_request(&params) && is_mrtr_gated_tool(tool_name) {
+                if let Some(state) = extract_mrtr_request_state(&params, &tool_args) {
+                    if let Err(err) = manager.verify_mrtr_request_state(
+                        &client.client_id,
+                        tool_name,
+                        state,
+                        now_ms,
+                    ) {
+                        manager.record_audit(
+                            now_ms,
+                            &client.client_id,
+                            tool_name,
+                            "blocked",
+                            err.detail
+                                .as_deref()
+                                .unwrap_or("MCP_MRTR_REQUEST_STATE_INVALID"),
+                        );
+                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                    }
+                } else {
+                    let request_state = manager.mint_mrtr_request_state(
+                        &client.client_id,
+                        tool_name,
+                        now_ms,
+                        MCP_MRTR_TTL_MS,
+                    );
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        tool_name,
+                        "blocked",
+                        "MCP_MRTR_INPUT_REQUIRED",
+                    );
+                    return jsonrpc_ok(
+                        id,
+                        json!({
+                            "status": "input_required",
+                            "requestState": request_state,
+                            "prompt": mrtr_prompt_for(tool_name, &tool_args),
+                        }),
+                    );
+                }
+            }
+
+            // DB-27：MCP L0 只读路径（vault.query）与 ReadonlyAudit Profile（policy.query 除外）统一切入
+            // 首句 PRAGMA query_only = ON 的只读连接句柄，SQLCipher 引擎层阻断任何写语句。
+            // 说明：policy.query（含只读 action）目前会无条件执行 policy_engine 的
+            // `ensure_baseline_seeded`（INSERT OR IGNORE 写基线种子），在只读连接上会被 query_only
+            // 拒绝；需在后续切片把基线种子下沉到迁移/显式写入路径后再纳入只读句柄。
+            let l0_readonly = tool_name != "policy.query"
+                && (effective_profile == McpClientProfile::ReadonlyAudit
+                    || tool_name == "vault.query");
+            let _l0_readonly_guard = l0_readonly.then(enter_query_only_scope);
+
             let result = match tool_name {
                 "vault.list_entities_summary" => {
                     let limit = tool_args

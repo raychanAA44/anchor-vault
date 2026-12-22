@@ -273,6 +273,8 @@ pub struct McpHostManager {
     cred_rotation: CredRotationTracker,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
     auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
+    /// SEP-2322 MRTR 澄清令牌 HMAC-SHA256 根密钥（进程内随机生成，绝不落盘/回显）。
+    mrtr_hmac_key: [u8; 32],
 }
 
 impl McpHostManager {
@@ -289,6 +291,7 @@ impl McpHostManager {
             cred_rotation: CredRotationTracker::new(),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             auth_requested_hook: Mutex::new(None),
+            mrtr_hmac_key: generate_mrtr_hmac_key(),
         }
     }
 
@@ -916,6 +919,57 @@ impl McpHostManager {
             bound_profile_id: c.bound_profile_id.clone(),
             bound_project_scope: c.bound_project_scope.clone(),
         })
+    }
+
+    /// SEP-2322 MRTR · 签发绑定 `client_id + McpSessionBoundary + tool + TTL` 的不可伪造 HMAC-SHA256 澄清令牌。
+    pub fn mint_mrtr_request_state(
+        &self,
+        client_id: &str,
+        tool_name: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> String {
+        let boundary = self.client_session_boundary(client_id).unwrap_or_default();
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
+        let message = mrtr_request_state_message(client_id, tool_name, &boundary, expires_at_ms);
+        let mac = hmac_sha256_hex(&self.mrtr_hmac_key, message.as_bytes());
+        format!("mrtr1.{expires_at_ms}.{mac}")
+    }
+
+    /// SEP-2322 MRTR · 校验澄清令牌：篡改 / 跨客户端 / 跨边界 / 超 TTL 一律拒收。
+    pub fn verify_mrtr_request_state(
+        &self,
+        client_id: &str,
+        tool_name: &str,
+        request_state: &str,
+        now_ms: i64,
+    ) -> Result<i64, IpcError> {
+        let mut parts = request_state.trim().split('.');
+        let (Some(version), Some(expires_raw), Some(mac), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(mrtr_request_state_invalid_error());
+        };
+        if version != "mrtr1" {
+            return Err(mrtr_request_state_invalid_error());
+        }
+        let Ok(expires_at_ms) = expires_raw.parse::<i64>() else {
+            return Err(mrtr_request_state_invalid_error());
+        };
+        let boundary = self.client_session_boundary(client_id).unwrap_or_default();
+        let message = mrtr_request_state_message(client_id, tool_name, &boundary, expires_at_ms);
+        let expected = hmac_sha256_hex(&self.mrtr_hmac_key, message.as_bytes());
+        if !constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
+            return Err(mrtr_request_state_invalid_error());
+        }
+        if now_ms > expires_at_ms {
+            return Err(IpcError {
+                code: IpcErrorCode::Conflict,
+                message: "MRTR requestState 已过期，请重新发起工具调用".to_string(),
+                detail: Some("MCP_MRTR_REQUEST_STATE_EXPIRED".to_string()),
+            });
+        }
+        Ok(expires_at_ms)
     }
 
     /// 常量时间校验客户端白名单与握手令牌（`SHA-256(salt || ":" || token)`），返回 `(client_name, profile)`。
@@ -1669,6 +1723,77 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn mrtr_request_state_invalid_error() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::InvalidArgument,
+        message: "MRTR requestState 无效或已被篡改".to_string(),
+        detail: Some("MCP_MRTR_REQUEST_STATE_INVALID".to_string()),
+    }
+}
+
+fn mrtr_request_state_message(
+    client_id: &str,
+    tool_name: &str,
+    boundary: &McpSessionBoundary,
+    expires_at_ms: i64,
+) -> String {
+    format!(
+        "mrtr1|{}|{}|{}|{}|{}",
+        client_id.trim(),
+        boundary.bound_profile_id.as_deref().unwrap_or(""),
+        boundary.bound_project_scope.as_deref().unwrap_or(""),
+        tool_name,
+        expires_at_ms
+    )
+}
+
+fn generate_mrtr_hmac_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    if getrandom::getrandom(&mut key).is_ok() {
+        return key;
+    }
+    // 极端熵源故障下的进程内回退：仍混合 PID、时间与栈地址，避免固定密钥。
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(crate::mail::parser::now_millis().to_le_bytes());
+    hasher.update((&key as *const [u8; 32] as usize).to_le_bytes());
+    let digest = hasher.finalize();
+    key.copy_from_slice(&digest[..32]);
+    key
+}
+
+/// RFC 2104 HMAC-SHA256（复用仓内 `sha2`，零新增依赖）。
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut padded_key = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        padded_key[..32].copy_from_slice(&digest);
+    } else {
+        padded_key[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for idx in 0..BLOCK {
+        inner_pad[idx] ^= padded_key[idx];
+        outer_pad[idx] ^= padded_key[idx];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let mac = outer.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in mac {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 static GLOBAL_MCP_HOST: OnceLock<McpHostManager> = OnceLock::new();

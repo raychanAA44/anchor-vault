@@ -18,7 +18,7 @@ mod transport_loop;
 #[allow(unused_imports)]
 pub use catalog::{assert_no_mail_zero_permission, contains_mail_zero_permission_token};
 #[allow(unused_imports)]
-pub use dispatch::{handle_mcp_jsonrpc_line, handle_mcp_jsonrpc_line_opt};
+pub use dispatch::{handle_mcp_jsonrpc_line, handle_mcp_jsonrpc_line_opt, McpEraAdapter};
 pub use provider::VaultRuntimeMcpProvider;
 #[allow(unused_imports)]
 pub use transport_loop::{build_approval_progress_notification, run_mcp_stdio_loop, run_mcp_stdio_loop_with_heartbeat};
@@ -47,7 +47,24 @@ use crate::runtime::VaultRuntime;
 
 pub const MAX_MCP_FRAME_BYTES: usize = 128 * 1024;
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+pub const MCP_COMPAT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MCP_LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
+/// SEP-2549 缓存提示 TTL（毫秒）：静态工具目录 / 资源列表 / 只读资源内容。
+pub const MCP_TOOLS_LIST_CACHE_TTL_MS: u64 = 300_000;
+pub const MCP_RESOURCES_LIST_CACHE_TTL_MS: u64 = 600_000;
+pub const MCP_RESOURCE_READ_CACHE_TTL_MS: u64 = 60_000;
+/// SEP-2322 MRTR 澄清令牌默认有效期（毫秒）。
+pub const MCP_MRTR_TTL_MS: i64 = 300_000;
+
+/// SEP-2549 · 构造 `_meta.cache` 提示对象：`{ ttlMs, cacheScope: "session" }`。
+pub fn mcp_cache_meta(ttl_ms: u64) -> Value {
+    json!({
+        "cache": {
+            "ttlMs": ttl_ms,
+            "cacheScope": "session"
+        }
+    })
+}
 
 const SENSITIVE_FIELD_SUBSTRINGS: &[&str] = &[
     "password",

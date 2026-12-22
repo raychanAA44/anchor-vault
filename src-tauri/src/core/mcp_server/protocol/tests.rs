@@ -1820,3 +1820,1026 @@
             "MCP_HTTP_PATH_NOT_ALLOWED"
         );
     }
+
+    fn meta_v2026_auth(client_id: &str, token: &str) -> Value {
+        json!({
+            "protocolVersion": "2026-07-28",
+            "client_id": client_id,
+            "handshake_token": token,
+            "clientInfo": { "name": "stateless-host", "version": "2.0.0" }
+        })
+    }
+
+    fn meta_v2026_only() -> Value {
+        json!({ "protocolVersion": "2026-07-28" })
+    }
+
+    #[test]
+    fn mcp_era_adapter_negotiates_dual_era_versions() {
+        assert_eq!(
+            McpEraAdapter::negotiate_initialize_version(Some("2025-11-25")),
+            "2025-11-25"
+        );
+        assert_eq!(
+            McpEraAdapter::negotiate_initialize_version(Some("2024-11-05")),
+            "2024-11-05"
+        );
+        assert_eq!(
+            McpEraAdapter::negotiate_initialize_version(None),
+            MCP_PROTOCOL_VERSION
+        );
+        assert!(McpEraAdapter::is_stateless_request(
+            &json!({ "_meta": { "protocolVersion": "2026-07-28" } })
+        ));
+        assert!(!McpEraAdapter::is_stateless_request(
+            &json!({ "_meta": { "protocolVersion": "2025-11-25" } })
+        ));
+        assert!(!McpEraAdapter::is_stateless_request(&json!({})));
+    }
+
+    #[test]
+    fn mcp_2026_07_28_stateless_no_handshake_end_to_end() {
+        let dir = temp_vault_dir("p0_02_stateless");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Stateless Target", "StatelessSecret!2026");
+        let mgr = McpHostManager::new();
+        let now_ms = 1_810_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(
+                "stateless-client",
+                "Stateless Client",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        let (_other_dto, other_token) = mgr
+            .add_whitelisted_client_with_profile(
+                "stateless-other",
+                "Stateless Other",
+                McpClientProfile::ReadonlyAudit,
+                now_ms,
+            )
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mut session = None;
+
+        // 1) 跳过 initialize：仅携带 `_meta.protocolVersion = 2026-07-28` 调 server/discover。
+        let discover = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": { "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(discover.get("error").is_none(), "discover={discover}");
+        assert_eq!(discover["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(discover["result"]["securityGovernance"]["spec"], "2026-07-28");
+        assert_eq!(
+            discover["result"]["securityGovernance"]["tokenPassthroughForbidden"],
+            true
+        );
+        assert_eq!(
+            discover["result"]["securityGovernance"]["sessionIsolation"],
+            "per_client_per_handle"
+        );
+        assert!(discover["result"]["capabilities"]["tools"].is_object());
+        assert!(discover["result"]["capabilities"]["inputRequired"].is_object());
+        let hash = discover["result"]["catalog_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "catalog_sha256 必须为 64 位小写 hex: {hash}"
+        );
+        assert!(session.is_none(), "匿名 discover 不应建立会话");
+
+        // 2) 无 initialize，仅 `_meta` 逐请求鉴权直接 tools/list。
+        let list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": { "_meta": meta_v2026_auth("stateless-client", token.as_str()) }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(list.get("error").is_none(), "list={list}");
+        assert_eq!(list["result"]["_meta"]["cache"]["ttlMs"], 300_000);
+        assert_eq!(list["result"]["_meta"]["cache"]["cacheScope"], "session");
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 18);
+        for tool in tools {
+            assert_eq!(
+                tool["inputSchema"]["$schema"],
+                "https://json-schema.org/draft/2020-12/schema",
+                "tool missing 2020-12 schema: {tool}"
+            );
+            let ann = &tool["annotations"];
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(ann[key].is_boolean(), "missing 4-dim annotation {key}: {tool}");
+            }
+        }
+        assert!(session.is_some(), "stateless _meta 鉴权应绑定当前管道句柄");
+
+        // 3) 同句柄后续请求只需 `_meta.protocolVersion`（session 已绑定）。
+        let res_list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/list",
+                "params": { "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(res_list.get("error").is_none(), "res_list={res_list}");
+        assert_eq!(res_list["result"]["_meta"]["cache"]["ttlMs"], 600_000);
+        assert_eq!(res_list["result"]["_meta"]["cache"]["cacheScope"], "session");
+
+        let res_read = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": "av://vault/overview", "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(res_read.get("error").is_none(), "res_read={res_read}");
+        assert_eq!(res_read["result"]["_meta"]["cache"]["ttlMs"], 60_000);
+        assert_eq!(
+            res_read["result"]["_meta"]["cache"]["cacheScope"],
+            "session"
+        );
+        let overview: Value = serde_json::from_str(
+            res_read["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(overview["entities_total"], 1);
+
+        // 4) tools/call(vault.query) 无握手全绿。
+        let call = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.query",
+                    "arguments": { "mode": "entities" },
+                    "_meta": meta_v2026_only()
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(call.get("error").is_none(), "call={call}");
+        assert_eq!(call["result"]["isError"], false);
+        assert_eq!(
+            call["result"]["content"][0]["json"]["items"][0]["id"],
+            entity_id.as_str()
+        );
+
+        // 5) per_client_per_handle 隔离：同句柄冒充其它客户端被拒。
+        let mismatch = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/list",
+                "params": { "_meta": meta_v2026_auth("stateless-other", other_token.as_str()) }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            mismatch["error"]["data"]["detail"],
+            "MCP_SESSION_CLIENT_MISMATCH",
+            "mismatch={mismatch}"
+        );
+
+        // 6) 无会话且无 `_meta` 凭据仍 fail-closed（绝不放行无状态裸请求）。
+        let mut bare_session = None;
+        let unauth = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut bare_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/list",
+                "params": { "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            unauth["error"]["data"]["detail"],
+            "MCP_CLIENT_NOT_WHITELISTED",
+            "unauth={unauth}"
+        );
+
+        // 7) transport_loop 无握手端到端：stdio 循环无需 initialize 即可完成全链路。
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/list",
+                "params": { "_meta": meta_v2026_auth("stateless-client", token.as_str()) }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": { "uri": "av://schema/entities", "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.query",
+                    "arguments": { "mode": "entities" },
+                    "_meta": meta_v2026_only()
+                }
+            })
+            .to_string(),
+            // 旧版阻塞式 wait_for_approval 在 2026-07-28 纪元不阻塞，转为 MRTR InputRequiredResult。
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.request_blind_handle",
+                    "arguments": {
+                        "entity_id": entity_id,
+                        "secret_kind": "password",
+                        "env_var_name": "AV_STATELESS_WAIT",
+                        "allowed_program": "node",
+                        "wait_for_approval": true,
+                        "wait_timeout_secs": 30
+                    },
+                    "_meta": meta_v2026_only()
+                }
+            })
+            .to_string(),
+        ];
+        let req_lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let mut cursor = std::io::Cursor::new(req_lines.as_bytes());
+        let mut out = Vec::new();
+        run_mcp_stdio_loop(&mut cursor, &mut out, &mgr, &provider).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4, "无握手 stdio 必须逐帧返回响应: {lines:?}");
+        assert!(lines[0]["result"]["tools"].is_array());
+        assert!(lines[1]["result"]["contents"].is_array());
+        assert_eq!(lines[2]["result"]["isError"], false);
+        assert_eq!(lines[3]["result"]["status"], "input_required");
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_2025_11_25_legacy_initialize_compat_and_token_passthrough_block() {
+        let dir = temp_vault_dir("p0_02_legacy_compat");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Legacy Target", "LegacySecret!2026");
+        let mgr = McpHostManager::new();
+        let now_ms = 1_811_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(
+                "legacy-client",
+                "Legacy 2025 Client",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mut session = None;
+
+        // 1) 旧版 2025-11-25 initialize 握手完整兼容。
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy-2025", "version": "1.0" },
+                    "client_id": "legacy-client",
+                    "handshake_token": token.as_str()
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(init.get("error").is_none(), "init={init}");
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(
+            init["result"]["authenticatedClient"]["profile"],
+            "dev_blind_exec"
+        );
+        assert_eq!(
+            init["result"]["securityGovernance"]["tokenPassthroughForbidden"],
+            true
+        );
+
+        // notifications/initialized 无 id 静默消费。
+        let notif = handle_mcp_jsonrpc_line_opt(
+            &mgr,
+            &provider,
+            &mut session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            now_ms,
+        );
+        assert!(notif.is_none(), "notification 不得回包");
+
+        // 2) tools/list → tools/call 全绿，且仍携带 2026-07-28 规范字段。
+        let list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            now_ms,
+        );
+        assert!(list.get("error").is_none(), "list={list}");
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["_meta"]["cache"]["ttlMs"], 300_000);
+
+        let call = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "vault.query", "arguments": { "mode": "entities" } }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(call.get("error").is_none(), "call={call}");
+        assert_eq!(call["result"]["isError"], false);
+
+        // 3) reject_mcp_token_passthrough 100% 拦截（旧版会话 + 无状态纪元双路径）。
+        let tp_legacy = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.query",
+                    "arguments": {
+                        "mode": "entities",
+                        "headers": { "Authorization": "Bearer upstream-leaked-jwt" }
+                    }
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            tp_legacy["error"]["data"]["detail"],
+            "MCP_TOKEN_PASSTHROUGH_FORBIDDEN",
+            "tp_legacy={tp_legacy}"
+        );
+
+        let mut stateless_session = None;
+        let tp_stateless = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut stateless_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.query",
+                    "arguments": {
+                        "mode": "entities",
+                        "upstream_token": "sk-upstream-should-never-pass"
+                    },
+                    "_meta": meta_v2026_auth("legacy-client", token.as_str())
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            tp_stateless["error"]["data"]["detail"],
+            "MCP_TOKEN_PASSTHROUGH_FORBIDDEN",
+            "tp_stateless={tp_stateless}"
+        );
+
+        // 4) Coding Shield 专用客户端最小方法白名单：仅新增放行 server/discover。
+        let (_shield_dto, shield_token) = mgr
+            .upsert_coding_shield_client("cursor", &[entity_id.clone()], now_ms)
+            .unwrap();
+        let mut shield_session = None;
+        let shield_init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut shield_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "client_id": "coding_shield:cursor",
+                    "handshake_token": shield_token.as_str()
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(shield_init.get("error").is_none(), "shield_init={shield_init}");
+        let shield_discover = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut shield_session,
+            r#"{"jsonrpc":"2.0","id":21,"method":"server/discover"}"#,
+            now_ms,
+        );
+        assert!(
+            shield_discover.get("error").is_none(),
+            "coding shield 客户端应允许 server/discover: {shield_discover}"
+        );
+        assert_eq!(
+            shield_discover["result"]["authenticatedClient"]["client_id"],
+            "coding_shield:cursor"
+        );
+        for (idx, method) in ["tools/list", "tools/call", "resources/list"].iter().enumerate() {
+            let frame = match *method {
+                "tools/call" => json!({
+                    "jsonrpc": "2.0",
+                    "id": 30 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "vault.query", "arguments": {} }
+                }),
+                _ => json!({ "jsonrpc": "2.0", "id": 30 + idx, "method": *method }),
+            };
+            let blocked = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut shield_session,
+                &frame.to_string(),
+                now_ms,
+            );
+            assert_eq!(
+                blocked["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+                "method={method} resp={blocked}"
+            );
+            assert_eq!(blocked["error"]["code"], -32001, "resp={blocked}");
+        }
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_2026_07_28_discover_hash_errors_and_mrtr_request_state() {
+        let dir = temp_vault_dir("p0_02_discover_mrtr");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "MRTR Target", "MrtrSecret!2026");
+        let mgr = McpHostManager::new();
+        let now_ms = 1_812_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(
+                "mrtr-client",
+                "MRTR Client",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        let (_other_dto, other_token) = mgr
+            .add_whitelisted_client_with_profile(
+                "mrtr-other",
+                "MRTR Other",
+                McpClientProfile::DevBlindExec,
+                now_ms,
+            )
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mut session = None;
+
+        // 无握手建立会话。
+        let list = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": { "_meta": meta_v2026_auth("mrtr-client", token.as_str()) }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(list.get("error").is_none(), "list={list}");
+
+        // 1) server/discover 的 catalog_sha256 确定性（64-hex 且两次一致、匹配目录指纹）。
+        let discover1 = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "server/discover",
+                "params": { "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        let discover2 = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "server/discover",
+                "params": { "_meta": meta_v2026_only() }
+            })
+            .to_string(),
+            now_ms + 5,
+        );
+        let h1 = discover1["result"]["catalog_sha256"].as_str().unwrap();
+        let h2 = discover2["result"]["catalog_sha256"].as_str().unwrap();
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2, "catalog_sha256 必须跨请求确定性一致");
+        assert_eq!(
+            h1,
+            super::catalog::mcp_catalog_sha256(McpClientProfile::DevBlindExec).as_str(),
+            "discover hash 必须钉选当前 Profile 的规范目录指纹"
+        );
+        assert_eq!(
+            discover1["result"]["authenticatedClient"]["client_id"],
+            "mrtr-client"
+        );
+
+        // 2) 未知 / 越界资源 URI 精确返回 -32602，且不泄露跨档案实体存在性。
+        for uri in [
+            "av://entity/prf_personal/PersonalSecret",
+            "av://vault/unknown-resource",
+            "",
+        ] {
+            let bad = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": uri, "_meta": meta_v2026_only() }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert_eq!(
+                bad["error"]["code"], -32602,
+                "uri={uri} resp={bad}"
+            );
+            assert!(
+                !bad.to_string().contains("PersonalSecret"),
+                "不得回显未知/越界实体线索: {bad}"
+            );
+        }
+
+        // 3) SEP-2322 MRTR：人类审批路径首次返回 InputRequiredResult（含 HMAC requestState）。
+        let mrtr_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.request_blind_handle",
+                "arguments": {
+                    "entity_id": entity_id,
+                    "secret_kind": "password",
+                    "env_var_name": "AV_MRTR_SECRET",
+                    "allowed_program": "node",
+                    "action_summary": "MRTR 审批验证"
+                },
+                "_meta": meta_v2026_only()
+            }
+        });
+        let input_required = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &mrtr_req.to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            input_required["result"]["status"], "input_required",
+            "input_required={input_required}"
+        );
+        let request_state = input_required["result"]["requestState"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            request_state.starts_with("mrtr1.") && request_state.len() > 80,
+            "requestState={request_state}"
+        );
+        assert!(
+            input_required["result"]["prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("requestState"),
+            "prompt 必须说明澄清重试方式: {input_required}"
+        );
+
+        // 4) 篡改 requestState 100% 拒收（-32602 / MCP_MRTR_REQUEST_STATE_INVALID）。
+        let tampered = if request_state.ends_with('0') {
+            format!("{}1", &request_state[..request_state.len() - 1])
+        } else {
+            format!("{}0", &request_state[..request_state.len() - 1])
+        };
+        let mut tampered_req = mrtr_req.clone();
+        tampered_req["params"]["_meta"]["requestState"] = json!(tampered);
+        let rejected = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &tampered_req.to_string(),
+            now_ms,
+        );
+        assert_eq!(rejected["error"]["code"], -32602, "rejected={rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["detail"],
+            "MCP_MRTR_REQUEST_STATE_INVALID"
+        );
+        // 跨客户端冒用同一 requestState 也必须拒收。
+        let mut cross_client_req = mrtr_req.clone();
+        cross_client_req["params"]["_meta"] = meta_v2026_auth("mrtr-other", other_token.as_str());
+        cross_client_req["params"]["_meta"]["requestState"] = json!(request_state.as_str());
+        // 使用全新会话句柄，避免先被 per_client_per_handle 隔离拦截，确保真正命中 HMAC client_id 绑定校验。
+        let mut cross_client_session: Option<AuthenticatedMcpClient> = None;
+        let cross_rejected = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut cross_client_session,
+            &cross_client_req.to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            cross_client_session
+                .as_ref()
+                .map(|c| c.client_id.as_str()),
+            Some("mrtr-other"),
+            "cross_rejected={cross_rejected}"
+        );
+        assert_eq!(cross_rejected["error"]["code"], -32602, "cross_rejected={cross_rejected}");
+        assert_eq!(
+            cross_rejected["error"]["data"]["detail"],
+            "MCP_MRTR_REQUEST_STATE_INVALID",
+            "cross_rejected={cross_rejected}"
+        );
+
+        // 5) 未篡改且未过期 → 正常继续进入人工审批挂起流程。
+        let mut resumed_req = mrtr_req.clone();
+        resumed_req["params"]["_meta"]["requestState"] = json!(request_state.as_str());
+        let resumed = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resumed_req.to_string(),
+            now_ms,
+        );
+        assert!(resumed.get("error").is_none(), "resumed={resumed}");
+        assert_eq!(
+            resumed["result"]["content"][0]["json"]["status"],
+            "pending_approval"
+        );
+
+        // 6) 补参澄清骨架：缺少必要参数时 prompt 明确列出待补字段。
+        let missing_args = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "vault.request_blind_handle",
+                    "arguments": {},
+                    "_meta": meta_v2026_only()
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(missing_args["result"]["status"], "input_required");
+        let prompt = missing_args["result"]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("entity_id") && prompt.contains("secret_kind"), "prompt={prompt}");
+
+        // 7) TTL 过期 / 边界变更绑定：直接验证 manager 的签发与校验。
+        let short_state =
+            mgr.mint_mrtr_request_state("mrtr-client", "vault.request_blind_handle", now_ms, 1_000);
+        assert!(mgr
+            .verify_mrtr_request_state("mrtr-client", "vault.request_blind_handle", &short_state, now_ms + 999)
+            .is_ok());
+        let expired = mgr
+            .verify_mrtr_request_state(
+                "mrtr-client",
+                "vault.request_blind_handle",
+                &short_state,
+                now_ms + 1_001,
+            )
+            .expect_err("过期 requestState 必须拒收");
+        assert_eq!(
+            expired.detail.as_deref(),
+            Some("MCP_MRTR_REQUEST_STATE_EXPIRED")
+        );
+        let boundary_state =
+            mgr.mint_mrtr_request_state("mrtr-client", "vault.request_blind_handle", now_ms, 60_000);
+        mgr.bind_client_session_boundary("mrtr-client", Some("prf_work".to_string()), None)
+            .unwrap();
+        let boundary_err = mgr
+            .verify_mrtr_request_state(
+                "mrtr-client",
+                "vault.request_blind_handle",
+                &boundary_state,
+                now_ms + 1,
+            )
+            .expect_err("边界变更后旧 requestState 必须失效");
+        assert_eq!(
+            boundary_err.detail.as_deref(),
+            Some("MCP_MRTR_REQUEST_STATE_INVALID")
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_db27_l0_readonly_paths_and_readonly_profile_block_writes_at_engine_layer() {
+        use std::sync::{Arc, Mutex};
+
+        struct WriteProbeProvider<'a> {
+            runtime: &'a VaultRuntime,
+            probe_errors: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl WriteProbeProvider<'_> {
+            fn attempt_write(&self) -> Result<(), IpcError> {
+                self.runtime.with_session(|session| {
+                    let batch_err = session
+                        .db
+                        .execute_batch(
+                            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, created_at, updated_at)\
+                             VALUES ('ent_db27_injected', 'identity', 'DB27 Blocked', 'normal', '{}', 99, 99);",
+                        )
+                        .expect_err("DB-27：L0 只读路径上的写语句必须被 SQLCipher 拒绝");
+                    self.probe_errors
+                        .lock()
+                        .unwrap()
+                        .push(batch_err.to_string());
+                    let conn_err = session
+                        .db
+                        .conn()
+                        .execute("DELETE FROM entities;", [])
+                        .expect_err("DB-27：只读孪生连接上的裸 conn() 写语句必须被拒绝");
+                    self.probe_errors
+                        .lock()
+                        .unwrap()
+                        .push(conn_err.to_string());
+                    Ok(())
+                })
+            }
+        }
+
+        impl McpVaultProvider for WriteProbeProvider<'_> {
+            fn is_unlocked(&self) -> bool {
+                true
+            }
+            fn assert_not_full_masking(&self) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn list_entities_summary(&self, _limit: u32) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "items": [], "count": 0 }))
+            }
+            fn get_entity_metadata(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn check_risk_propagation(&self, _entity_id: &str) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn propose_change(
+                &self,
+                _request: CreateStagingProposalRequest,
+            ) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+            fn resolve_entity_label_for_blind_handle(
+                &self,
+                _entity_id: &str,
+            ) -> Result<String, IpcError> {
+                Ok("probe".to_string())
+            }
+            fn active_mail_otps(&self) -> Vec<Zeroizing<String>> {
+                Vec::new()
+            }
+            fn vault_query_scoped(
+                &self,
+                _args: &Value,
+                _boundary: Option<&crate::core::mcp_server::McpSessionBoundary>,
+                _now_ms: i64,
+            ) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "mode": "entities", "items": [], "count": 0 }))
+            }
+            fn policy_query(
+                &self,
+                _profile: McpClientProfile,
+                _args: &Value,
+                _now_ms: i64,
+            ) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "action": "list", "policies": [] }))
+            }
+            fn vault_overview(&self) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "entities_total": 0, "edges_total": 0, "pending_proposals": 0 }))
+            }
+            fn env_bindings_summary(&self) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "bindings": [], "count": 0 }))
+            }
+            fn policies_summary(&self, _now_ms: i64) -> Result<Value, IpcError> {
+                self.attempt_write()?;
+                Ok(json!({ "total_policies": 0, "policies": [] }))
+            }
+        }
+
+        let dir = temp_vault_dir("p0_02_db27");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "DB27 Target", "Db27Secret!2026");
+        let mgr = McpHostManager::new();
+        let now_ms = 1_813_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(
+                "ro-db27",
+                "Readonly DB27 Client",
+                McpClientProfile::ReadonlyAudit,
+                now_ms,
+            )
+            .unwrap();
+        let probe_errors = Arc::new(Mutex::new(Vec::new()));
+        let provider = WriteProbeProvider {
+            runtime: &runtime,
+            probe_errors: Arc::clone(&probe_errors),
+        };
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "ro-db27", "handshake_token": token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(init.get("error").is_none(), "init={init}");
+
+        // vault.query（DB-27 L0 只读路径）
+        let q = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "vault.query", "arguments": { "mode": "entities" } }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(q.get("error").is_none(), "vault.query={q}");
+        assert_eq!(q["result"]["isError"], false);
+
+        // resources/read（L0 只读路径）
+        let r = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": "av://vault/overview" }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(r.get("error").is_none(), "resources/read={r}");
+
+        // ReadonlyAudit Profile 的其它工具调用同样走只读连接句柄。
+        let s = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "vault.list_entities_summary", "arguments": { "limit": 5 } }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(s.get("error").is_none(), "summary={s}");
+
+        let errors = probe_errors.lock().unwrap().clone();
+        assert_eq!(
+            errors.len(),
+            6,
+            "3 路径（vault.query / resources/read / ReadonlyAudit summary）× (execute_batch + conn()) 均应触发引擎层写阻断: {errors:?}"
+        );
+        for err in &errors {
+            let lower = err.to_lowercase();
+            assert!(
+                lower.contains("readonly") || lower.contains("read-only") || lower.contains("query_only"),
+                "预期 SQLCipher query_only 阻断错误，实际: {err}"
+            );
+        }
+
+        // 真实数据库未发生任何注入写入。
+        let count = runtime
+            .with_session(|session| {
+                session
+                    .db
+                    .query_i64("SELECT count(*) FROM entities;")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(count, 1, "注入写语句必须全部被引擎层阻断");
+        let _ = entity_id;
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
