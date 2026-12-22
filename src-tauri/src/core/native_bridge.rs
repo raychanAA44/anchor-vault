@@ -79,11 +79,12 @@ fn pair_secret_cache() -> &'static Mutex<Option<CachedPairSecret>> {
     PAIR_SECRET_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// 锁屏 / 全防窥：同步清零本会话配对密钥内存缓存（幂等）。
+/// 锁屏 / 全防窥：同步清零本会话配对密钥内存缓存与所有活体 E2E 会话密钥（幂等）。
 pub fn on_vault_locked() {
     if let Ok(mut guard) = pair_secret_cache().lock() {
         *guard = None;
     }
+    crate::core::native_messaging::on_vault_locked_sessions();
 }
 
 /// 读取当前解锁会话有效的 256-bit 配对密钥；锁屏、会话代次变更或未配对一律返回 `None`。
@@ -560,8 +561,14 @@ struct AppNativeProvider {
 
 impl NativeMessagingVaultProvider for AppNativeProvider {
     fn is_unlocked(&self) -> bool {
-        mark_native_handshake();
-        !self.app.state::<VaultRuntime>().is_locked()
+        let runtime = self.app.state::<VaultRuntime>();
+        if runtime.is_locked() {
+            on_vault_locked();
+            false
+        } else {
+            mark_native_handshake();
+            true
+        }
     }
 
     fn masking_mode(&self) -> NativeMaskingMode {
@@ -587,6 +594,12 @@ impl NativeMessagingVaultProvider for AppNativeProvider {
         let state = self.app.state::<VaultRuntime>();
         crate::core::native_messaging::VaultRuntimeNativeProvider::new(state.inner())
             .request_fill(entity_id, domain)
+    }
+
+    fn record_autofill_blocked(&self, domain: &str, reason: &str) {
+        let state = self.app.state::<VaultRuntime>();
+        crate::core::native_messaging::VaultRuntimeNativeProvider::new(state.inner())
+            .record_autofill_blocked(domain, reason);
     }
 
     fn wake_desktop(&self, reason: Option<&str>) -> Result<(), IpcError> {

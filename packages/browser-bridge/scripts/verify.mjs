@@ -25,6 +25,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, "..");
 
 const MAX_DIST_BYTES = 30720; // 30 KiB hard ceiling
+const MAX_TARGET_BYTES = 28200; // WO-P0-01 tightened runtime bundle target
 const DIST_FILES = [
   "manifest.json",
   "popup.html",
@@ -177,6 +178,12 @@ function runProtocolTests() {
   assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "ab" }).valid, false);
   assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "zz".repeat(32) }).valid, false);
 
+  const epkOk = "04" + "ab".repeat(64);
+  assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "ab".repeat(32), epk: epkOk, client_id: "ext" }).valid, true);
+  assert.equal(validateRequest({ op: "auth_verify", version: 1, proof: "ab".repeat(32), epk: "zz" }).valid, false);
+  assert.equal(buildAuthVerifyRequest("ab".repeat(32), epkOk, "ext").epk, epkOk);
+  assert.equal(buildAuthVerifyRequest("ab".repeat(32), epkOk, "ext").client_id, "ext");
+
   assert.equal(validateRequest({ op: "write_vault", version: 1 }).valid, false);
   assert.equal(validateRequest({ op: "read_cookies", version: 1 }).valid, false);
 
@@ -185,10 +192,14 @@ function runProtocolTests() {
   assert.equal(validateResponse({ ok: false }).valid, false);
   assert.equal(validateResponse({ ok: true, op: "query_domain", items: [] }).valid, true);
   assert.equal(validateResponse({ ok: true, op: "query_domain" }).valid, false);
-  assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd".repeat(32) }).valid, true);
+  assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd".repeat(32), epk: epkOk }).valid, true);
+  assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd".repeat(32) }).valid, false);
   assert.equal(validateResponse({ ok: true, op: "auth_challenge", nonce: "cd" }).valid, false);
   assert.equal(validateResponse({ ok: true, op: "request_fill", status: "confirmation_required" }).valid, true);
   assert.equal(validateResponse({ ok: true, op: "request_fill" }).valid, false);
+  assert.equal(validateResponse({ ok: true, op: "request_fill", enc: { n: "11".repeat(12), c: "22".repeat(32), s: 1 } }).valid, true);
+  assert.equal(validateResponse({ ok: true, op: "request_fill", enc: { n: "11".repeat(12), c: "2222", s: 1 } }).valid, false);
+  assert.equal(validateResponse({ ok: true, op: "request_fill", enc: { n: "11".repeat(12), c: "22".repeat(32), s: 0 } }).valid, false);
 }
 
 function runAuditAndSizeGate() {
@@ -249,8 +260,20 @@ function runAuditAndSizeGate() {
   }
   console.log(`[3/3] Extension dist total size: ${totalDistBytes} B / ${MAX_DIST_BYTES} B (< 30 KiB)`);
 
+  const srcRead = (rel) => fs.readFileSync(path.join(pkgRoot, rel), "utf8");
+  const contentSrc = srcRead("src/content.js"), bgSrc = srcRead("src/background.js"), protoSrc = srcRead("src/protocol.js");
+  for (const needle of ['self.origin!=="null"', "isSecureContext===true", "is_sandboxed_null_origin", "has_hidden_trap_fields", "elementsFromPoint", 'pointerEvents!=="none"', "opacity", 'visibility==="visible"', 'display!=="none"', "getBoundingClientRect"]) {
+    assert.ok(contentSrc.includes(needle), `content.js missing defense marker: ${needle}`);
+  }
+  for (const needle of ["ECDH", "HKDF", "AES-GCM", "additionalData", "is_sandboxed_null_origin"]) {
+    assert.ok(bgSrc.includes(needle), `background.js missing defense marker: ${needle}`);
+  }
+  assert.ok(protoSrc.includes("is_sandboxed_null_origin") && protoSrc.includes("encrypted_payload"), "protocol.js missing sandbox/encrypted response contract");
+  assert.ok(!/from\s+["'](?!\.\/)/.test(bgSrc + protoSrc + contentSrc), "no third-party JS imports allowed");
+
   assert.equal(violations, 0, `Audit failed with ${violations} violations`);
   assert.ok(totalDistBytes < MAX_DIST_BYTES, `Bundle size ${totalDistBytes} B exceeds ${MAX_DIST_BYTES} B`);
+  assert.ok(totalDistBytes <= MAX_TARGET_BYTES, `Bundle size ${totalDistBytes} B exceeds tightened target ${MAX_TARGET_BYTES} B`);
 }
 
 async function runHardeningTests() {
@@ -262,8 +285,10 @@ async function runHardeningTests() {
   // --- background.js: 活动标签复核 + 两阶段 grant 确认 + 响应不含密料/TOTP ---
   const calls = [], sent = [], listeners = [];
   const storage = { bridge_pair_secret: "11".repeat(32) };
-  let tabs = [], handler = null, reply = { filledPass: true }, sendHook = null;
+  let tabs = [], handler = null, reply = { filledPass: true }, sendHook = null, probeHook = null;
   let serverSecret = "11".repeat(32), pendingNonce = null, portDisc = null;
+  const webcrypto = globalThis.crypto, hexBuf = (b) => Buffer.from(new Uint8Array(b)).toString("hex"), te = new TextEncoder();
+  let srvEcdh = null, srvPub = "", srvKey = null, srvSeq = 0, srvCid = "ext", wireHook = null, disconnects = 0;
   const port = {
     onMessage: { addListener: (f) => { port.emit = f; } },
     onDisconnect: { addListener: (f) => { portDisc = f; } },
@@ -272,26 +297,56 @@ async function runHardeningTests() {
       let r;
       if (m.op === "auth_challenge") {
         pendingNonce = randomBytes(32).toString("hex");
-        r = { ok: true, op: "auth_challenge", status: "challenge_issued", nonce: pendingNonce };
+        srvEcdh = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+        srvPub = hexBuf(await webcrypto.subtle.exportKey("raw", srvEcdh.publicKey));
+        r = { ok: true, op: "auth_challenge", status: "challenge_issued", nonce: pendingNonce, epk: srvPub };
       } else if (m.op === "auth_verify") {
         const expect = pendingNonce ? createHmac("sha256", Buffer.from(serverSecret, "hex")).update(pendingNonce).digest("hex") : "";
         const valid = Boolean(pendingNonce) && m.proof === expect;
-        pendingNonce = null;
-        r = valid
+        let key = null;
+        if (valid && srvEcdh && typeof m.epk === "string") {
+          try {
+            const cp = await webcrypto.subtle.importKey("raw", Buffer.from(m.epk, "hex"), { name: "ECDH", namedCurve: "P-256" }, false, []);
+            const sh = await webcrypto.subtle.deriveBits({ name: "ECDH", public: cp }, srvEcdh.privateKey, 256);
+            const ik = await webcrypto.subtle.importKey("raw", sh, "HKDF", false, ["deriveKey"]);
+            key = await webcrypto.subtle.deriveKey(
+              { name: "HKDF", hash: "SHA-256", salt: te.encode(pendingNonce), info: te.encode(`av-bridge-e2e-v1|${m.epk.toLowerCase()}|${srvPub}`) },
+              ik, { name: "AES-GCM", length: 256 }, false, ["encrypt"],
+            );
+            srvCid = String(m.client_id || "ext");
+            srvSeq = 0;
+          } catch { key = null; }
+        }
+        srvKey = key; srvEcdh = null; pendingNonce = null;
+        r = valid && key
           ? { ok: true, op: "auth_verify", status: "authenticated" }
           : { ok: false, op: "auth_verify", error: { code: "forbidden", message: "NATIVE_BRIDGE_AUTH_FAILED" } };
       } else {
         r = await handler(m);
       }
+      if (r && r.ok && srvKey && (r.fill || r.autofill)) {
+        const op = r.op || m.op, k = op === "request_fill" ? "fill" : "autofill";
+        if (r[k]) {
+          srvSeq += 1;
+          const iv = webcrypto.getRandomValues(new Uint8Array(12));
+          const ct = new Uint8Array(await webcrypto.subtle.encrypt(
+            { name: "AES-GCM", iv, additionalData: te.encode(`${srvCid}|${op}|${srvSeq}`), tagLength: 128 },
+            srvKey, te.encode(JSON.stringify(r[k])),
+          ));
+          r = { ...r, enc: { n: hexBuf(iv), c: hexBuf(ct), s: srvSeq } };
+          delete r[k];
+        }
+      }
+      if (wireHook && r) r = await wireHook(m, r);
       if (r) port.emit({ ...r, req_id: m.req_id });
     },
-    disconnect() { const f = portDisc; portDisc = null; if (f) f(); },
+    disconnect() { disconnects += 1; srvKey = null; srvSeq = 0; srvEcdh = null; pendingNonce = null; const f = portDisc; portDisc = null; if (f) f(); },
   };
   const probeFor = (id, m) => {
     const t = tabs.find((x) => x.id === id), u = new URL(t?.url || "https://invalid.example/");
     return {
       actual_url: t?.url || "", actual_host: u.hostname, is_https: u.protocol === "https:",
-      is_top_frame: true, has_hidden_trap_fields: false, page_nonce: m.nonce || "nonce-x", captured_at_ms: Date.now(),
+      is_top_frame: true, is_sandboxed_null_origin: false, has_hidden_trap_fields: false, page_nonce: m.nonce || "nonce-x", captured_at_ms: Date.now(),
     };
   };
   globalThis.chrome = {
@@ -308,7 +363,7 @@ async function runHardeningTests() {
       get: async (id) => tabs.find((t) => t.id === id),
       sendMessage: async (id, m, opt) => {
         sent.push({ id, m: { ...m }, opt });
-        if (m.type === "bridge:collect_probe") return probeFor(id, m);
+        if (m.type === "bridge:collect_probe") return probeHook ? probeHook(id, m) : probeFor(id, m);
         return sendHook ? sendHook(id, m) : reply;
       },
       onActivated: { addListener() {} },
@@ -327,6 +382,8 @@ async function runHardeningTests() {
     handler = fn || fillRes();
     reply = { filledPass: true, filledUser: true, filledTotp: false };
     sendHook = null;
+    wireHook = null;
+    probeHook = null;
   };
   const injects = () => sent.filter((x) => x.m?.type === "bridge:inject_fill");
   const probes = () => sent.filter((x) => x.m?.type === "bridge:collect_probe");
@@ -503,24 +560,36 @@ async function runHardeningTests() {
 
   // --- content.js: arm 无密料；异步 confirm 通过前不持有密料；回调后复检 Origin；拒填清密料 ---
   const contentCode = fs.readFileSync(path.join(pkgRoot, "src/content.js"), "utf8");
-  const makeContent = (url, iframe = false) => {
+  const makeContent = (url, iframe = false, opt = {}) => {
     class Inp {
-      constructor(type, name) { Object.assign(this, { type, name, value: "", id: "", placeholder: "", autocomplete: "", maxLength: 0, disabled: false, readOnly: false }); }
+      constructor(type, name, idx) {
+        Object.assign(this, { type, name, value: "", id: "", placeholder: "", autocomplete: "", maxLength: 0, disabled: false, readOnly: false });
+        this._r = { left: 10, top: 10 + idx * 40, width: 100, height: 20, right: 110, bottom: 30 + idx * 40 };
+        this._s = opt.style?.[idx] || null;
+      }
       getAttribute(k) { return this[k] ?? null; }
       dispatchEvent() {}
-      getBoundingClientRect() { return { width: 100 }; }
+      getBoundingClientRect() { return { ...this._r }; }
     }
-    const inputs = [new Inp("password", "password"), new Inp("text", "username"), new Inp("text", "otp")];
+    const inputs = [new Inp("password", "password", 0), new Inp("text", "username", 1), new Inp("text", "otp", 2)];
     const u = new URL(url);
     const loc = { protocol: u.protocol, hostname: u.hostname, href: u.href, origin: u.origin };
     let listener = null;
     const msgs = [], confirms = [];
+    const baseStyle = { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" };
     const c = {
       document: {
         querySelectorAll: (sel) => {
           if (sel === "input") return inputs;
           if (sel.includes('type="password"')) return inputs.filter((e) => e.type === "password");
           return inputs.filter((e) => e.type !== "password");
+        },
+        elementsFromPoint: (x, y) => {
+          if (opt.hit) return opt.hit(inputs, x, y);
+          return inputs.filter((e) => {
+            const r = e.getBoundingClientRect();
+            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+          });
         },
       },
       location: loc,
@@ -532,14 +601,18 @@ async function runHardeningTests() {
         },
       },
       HTMLInputElement: Inp,
-      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      getComputedStyle: (el) => ({ ...baseStyle, ...(el?._s || {}) }),
       Event: class {},
       crypto: { randomUUID: () => "nonce" },
+      origin: opt.origin ?? u.origin,
+      isSecureContext: opt.secure !== false,
+      innerWidth: 1024,
+      innerHeight: 768,
     };
-    c.self = c; c.top = iframe ? {} : c;
+    c.self = c; c.window = c; c.top = iframe ? {} : c;
     createContext(c);
     runInContext(contentCode, c);
-    return { loc, inputs, msgs, confirms, listener };
+    return { loc, inputs, msgs, confirms, listener, c };
   };
   const sendContent = (env, m, sender = { id: "ext" }) => new Promise((resolve) => { env.listener(m, sender, resolve); });
   const setLoc = (env, url) => {
@@ -597,6 +670,122 @@ async function runHardeningTests() {
   env = makeContent(AL); m = { type: "bridge:inject_fill", origin: A, grant: "g8" }; await blockedArm(env, m, { id: "evil" });
   env = makeContent(AL); m = { type: "bridge:inject_fill", origin: A }; await blockedArm(env, m);
   assert.ok(!JSON.stringify(env.msgs).includes("P@ssw0rd!"));
+
+  // --- ADV-20(a): sandbox null-origin / insecure context fail-closed ---
+  for (const opt of [{ origin: "null" }, { secure: false }]) {
+    env = makeContent(AL, false, opt);
+    assert.equal(await sendContent(env, { type: "bridge:collect_probe", nonce: "n20" }), null);
+    assert.equal(env.msgs.some((x) => x.type === "bridge:content_probe"), false);
+    m = { type: "bridge:inject_fill", origin: A, grant: "g20" };
+    await blockedArm(env, m);
+  }
+  env = makeContent(AL);
+  const pOk = await sendContent(env, { type: "bridge:collect_probe", nonce: "n20ok" });
+  assert.equal(pOk.is_sandboxed_null_origin, false);
+  assert.equal(pOk.has_hidden_trap_fields, false);
+
+  // --- ADV-20(b): DOM occlusion hidden-trap collection ---
+  const badDom = [
+    { style: { 0: { opacity: "0.89" } } },
+    { style: { 0: { visibility: "hidden" } } },
+    { style: { 0: { display: "none" } } },
+    { style: { 0: { pointerEvents: "none" } } },
+    { hit: () => [{ tagName: "DIV" }] },
+    { hit: () => [{ tagName: "IFRAME" }] },
+  ];
+  for (const bo of badDom) {
+    env = makeContent(AL, false, bo);
+    const pr = await sendContent(env, { type: "bridge:collect_probe", nonce: "n-trap" });
+    assert.equal(pr.has_hidden_trap_fields, true, `trap not detected: ${JSON.stringify(bo)}`);
+  }
+  env = makeContent(AL);
+  env.inputs[0]._r = { left: -200, top: 10, width: 100, height: 20, right: -100, bottom: 30 };
+  assert.equal((await sendContent(env, { type: "bridge:collect_probe", nonce: "n-off" })).has_hidden_trap_fields, true);
+  env = makeContent(AL);
+  env.inputs[0]._r = { left: 10, top: 10, width: 100, height: 0, right: 110, bottom: 10 };
+  assert.equal((await sendContent(env, { type: "bridge:collect_probe", nonce: "n-zero" })).has_hidden_trap_fields, true);
+
+  // --- ADV-20(b): injection-instant secondary check (TOCTOU) aborts ---
+  env = makeContent(AL);
+  await sendContent(env, { type: "bridge:collect_probe", nonce: "n-toctou" });
+  env.inputs[1]._s = { opacity: "0.3" };
+  m = { type: "bridge:inject_fill", origin: A, grant: "g20t" };
+  pending = sendContent(env, m);
+  assert.equal(env.confirms.length, 1);
+  const tr = { ok: true, username: "alice@example.test", password: "P@ssw0rd!", totp_code: "654321" };
+  env.confirms[0].cb(tr);
+  out = await pending;
+  assert.equal(out.blocked, true);
+  assert.equal(out.has_hidden_trap_fields, true);
+  assert.deepEqual(values(env), ["", "", ""]);
+  assert.equal(tr.username, ""); assert.equal(tr.password, ""); assert.equal(tr.totp_code, "");
+
+  // --- ADV-20(a/b): background rejects sandboxed probe and hidden-trap page_probe ---
+  reset(AL);
+  probeHook = async (id, m) => ({ ...probeFor(id, m), is_sandboxed_null_origin: true });
+  let br = await ask(fillMsg);
+  assert.equal(br.ok, false); assert.equal(br.error.code, "forbidden");
+  assert.equal(injects().length, 0); assert.equal(calls.length, 0);
+
+  reset(AL, async (m) => m.op === "page_probe" && m.has_hidden_trap_fields === true
+    ? { ok: false, op: "page_probe", error: { code: "forbidden", message: "HIDDEN_TRAP_FIELDS_FORBIDDEN" } }
+    : { ok: true, op: m.op, fill: m.op === "request_fill" ? fill() : undefined });
+  probeHook = async (id, m) => ({ ...probeFor(id, m), has_hidden_trap_fields: true });
+  br = await ask(fillMsg);
+  assert.equal(br.ok, false); assert.equal(br.error.code, "forbidden");
+  assert.ok(calls.some((m) => m.op === "page_probe" && m.has_hidden_trap_fields === true));
+  assert.equal(injects().length, 0);
+
+  // --- ADV-20(c): E2E handshake + replay seq + tamper 1 bit + plaintext rejection ---
+  reset(AL);
+  await ask({ type: "bridge:auth_reset" }, popup);
+  disconnects = 0;
+  let captured = null;
+  wireHook = async (m, r) => { if (m.op === "request_fill" && r?.enc) captured = r; return r; };
+  br = await ask(fillMsg);
+  assert.equal(br.ok, true);
+  const av = calls.find((m) => m.op === "auth_verify");
+  assert.ok(av && /^[0-9a-f]{130}$/.test(av.epk) && av.client_id === "ext");
+  assert.ok(captured?.enc && captured.enc.s === 1 && !Object.hasOwn(captured, "fill"));
+  assert.ok(!JSON.stringify(calls).includes("P@ssw0rd!"));
+  wireHook = null;
+  let d0 = disconnects;
+  wireHook = async (m, r) => m.op === "request_fill" ? captured : r;
+  br = await ask(fillMsg);
+  assert.equal(br.ok, false); assert.equal(br.error.code, "forbidden");
+  assert.equal(disconnects, d0 + 1, "replay must drop connection and destroy session key");
+  assert.ok(!JSON.stringify(br).includes("P@ssw0rd!"));
+  wireHook = null;
+  reset(AL);
+  br = await ask(fillMsg);
+  assert.equal(br.ok, true, "fresh handshake after replay destruction");
+  assert.ok(calls.some((m) => m.op === "auth_challenge") && calls.some((m) => m.op === "auth_verify"));
+
+  reset(AL);
+  d0 = disconnects;
+  wireHook = async (m, r) => {
+    if (m.op !== "request_fill" || !r?.enc) return r;
+    const b0 = (parseInt(r.enc.c.slice(0, 2), 16) ^ 1).toString(16).padStart(2, "0") + r.enc.c.slice(2);
+    return { ...r, enc: { ...r.enc, c: b0 } };
+  };
+  br = await ask(fillMsg);
+  assert.equal(br.ok, false); assert.equal(br.error.code, "forbidden");
+  assert.equal(disconnects, d0 + 1, "tamper must drop connection and destroy session key");
+  assert.ok(!JSON.stringify(br).includes("P@ssw0rd!"));
+  wireHook = null;
+  reset(AL);
+  br = await ask(fillMsg);
+  assert.equal(br.ok, true, "fresh handshake after tamper destruction");
+
+  reset(AL);
+  d0 = disconnects;
+  const plain = { ok: true, op: "request_fill", fill: fill() };
+  wireHook = async (m, r) => m.op === "request_fill" ? plain : r;
+  br = await ask(fillMsg);
+  assert.equal(br.ok, false); assert.equal(br.error.code, "forbidden");
+  assert.equal(disconnects, d0 + 1, "plaintext sensitive response must be rejected");
+  assert.ok(!JSON.stringify(br).includes("P@ssw0rd!"));
+  wireHook = null;
 }
 
 runProtocolTests();

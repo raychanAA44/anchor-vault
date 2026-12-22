@@ -48,6 +48,7 @@ pub enum AutofillBlockReason {
     InsecureHttp,
     UnauthorizedAgent,
     HiddenFormOrIframe,
+    SandboxedNullOrigin,
     ReplayOrExpiredNonce,
     PrivacyMaskBlocked,
     VaultLocked,
@@ -60,6 +61,7 @@ impl AutofillBlockReason {
             Self::InsecureHttp => "当前网页未使用加密连接（HTTPS），已拦截密码填充",
             Self::UnauthorizedAgent => "该 AI 代理未获得当前账号的代填授权，已拒绝请求",
             Self::HiddenFormOrIframe => "检测到异常隐藏表单字段，已暂停自动填充",
+            Self::SandboxedNullOrigin => "检测到沙盒空来源、非安全上下文或非顶层页面，已拒绝自动填充",
             Self::ReplayOrExpiredNonce => "页面防重放令牌已失效或被重放，已拦截自动填充",
             Self::PrivacyMaskBlocked => "公共防窥保护中，已暂停代填放行",
             Self::VaultLocked => "金库已锁定，已拦截自动填充",
@@ -106,8 +108,15 @@ pub struct BrowserPageProbe {
     pub actual_host: String,
     pub is_https: bool,
     pub is_top_frame: bool,
+    /// CVE-2025-65203 沙盒空来源 / 非安全上下文标记：缺失时默认 Fail-Closed 为 true。
+    #[serde(default = "probe_sandboxed_default_true")]
+    pub is_sandboxed_null_origin: bool,
     pub has_hidden_trap_fields: bool,
     pub captured_at_ms: i64,
+}
+
+fn probe_sandboxed_default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,21 +573,42 @@ pub fn prepare_agentic_autofill(
         candidate
     };
 
+    if probe.is_sandboxed_null_origin {
+        let mut err = block_with_audit(
+            runtime,
+            client_id,
+            &probe.actual_host,
+            AutofillBlockReason::SandboxedNullOrigin,
+        );
+        err.detail = Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN".to_string());
+        return Err(err);
+    }
     if !probe.is_https {
-        return Err(block_with_audit(
+        let mut err = block_with_audit(
             runtime,
             client_id,
             &probe.actual_host,
             AutofillBlockReason::InsecureHttp,
-        ));
+        );
+        err.detail = Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN".to_string());
+        return Err(err);
     }
     if !probe.is_top_frame || probe.has_hidden_trap_fields {
-        return Err(block_with_audit(
+        let mut err = block_with_audit(
             runtime,
             client_id,
             &probe.actual_host,
             AutofillBlockReason::HiddenFormOrIframe,
-        ));
+        );
+        err.detail = Some(
+            if !probe.is_top_frame {
+                "SANDBOXED_NULL_ORIGIN_FORBIDDEN"
+            } else {
+                "HIDDEN_TRAP_FIELDS_FORBIDDEN"
+            }
+            .to_string(),
+        );
+        return Err(err);
     }
 
     let real_host = normalize_domain(&probe.actual_host).ok_or_else(|| {
@@ -1048,6 +1078,7 @@ mod tests {
             actual_host: host.to_string(),
             is_https: https,
             is_top_frame: top,
+            is_sandboxed_null_origin: false,
             has_hidden_trap_fields: trap,
             captured_at_ms: now_ms(),
         }
@@ -1177,6 +1208,88 @@ mod tests {
     }
 
     #[test]
+    fn adv20_sandboxed_null_origin_and_hidden_trap_fields_fail_closed_with_audit() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntime::open_dev(&dir.0, keys).unwrap();
+        seed_account(
+            &rt,
+            "P0-01 Bank",
+            "https://login.p0-01-sandbox.example/signin",
+            "u@p0-01-sandbox.example",
+            "P0-Sandbox-Secret#1",
+            None,
+            Vec::new(),
+        );
+
+        let mut sandboxed = make_probe(
+            "nonce-adv20-sb",
+            "https://login.p0-01-sandbox.example",
+            "login.p0-01-sandbox.example",
+            true,
+            true,
+            false,
+        );
+        sandboxed.is_sandboxed_null_origin = true;
+        for probe_case in [
+            sandboxed,
+            make_probe("nonce-adv20-http", "http://login.p0-01-sandbox.example", "login.p0-01-sandbox.example", false, true, false),
+            make_probe("nonce-adv20-frame", "https://login.p0-01-sandbox.example", "login.p0-01-sandbox.example", true, false, false),
+        ] {
+            let err = prepare_agentic_autofill(
+                &rt,
+                "adv20",
+                "Agent",
+                &McpSessionBoundary::default(),
+                "p0-01-sandbox.example",
+                AutofillIntent::Credentials,
+                None,
+                Some(probe_case),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+            assert_eq!(err.detail.as_deref(), Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN"));
+            assert!(!err.message.contains("P0-Sandbox-Secret#1"));
+        }
+        assert!(take_approved_fill_for_browser("p0-01-sandbox.example").is_none());
+
+        let trap = make_probe(
+            "nonce-adv20-trap",
+            "https://login.p0-01-sandbox.example",
+            "login.p0-01-sandbox.example",
+            true,
+            true,
+            true,
+        );
+        let err = prepare_agentic_autofill(
+            &rt,
+            "adv20",
+            "Agent",
+            &McpSessionBoundary::default(),
+            "p0-01-sandbox.example",
+            AutofillIntent::Credentials,
+            None,
+            Some(trap),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
+        assert_eq!(err.detail.as_deref(), Some("HIDDEN_TRAP_FIELDS_FORBIDDEN"));
+        assert!(!err.message.contains("P0-Sandbox-Secret#1"));
+        assert!(take_approved_fill_for_browser("p0-01-sandbox.example").is_none());
+
+        let events = rt
+            .with_session(|s| crate::core::audit_chain::list_audit_chain_events(s.db.conn(), 200))
+            .unwrap();
+        assert!(events.iter().any(|e| e.action_kind == "agentic_autofill_blocked"
+            && e.summary_json.contains("sandboxed_null_origin")
+            && !e.summary_json.contains("P0-Sandbox-Secret#1")));
+        assert!(events.iter().any(|e| e.action_kind == "agentic_autofill_blocked"
+            && e.summary_json.contains("hidden_form_or_iframe")
+            && !e.summary_json.contains("P0-Sandbox-Secret#1")));
+    }
+
+    #[test]
     fn adv11_enforces_mcp_session_boundary_against_cross_profile_exfiltration() {
         let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
         let dir = temp_vault_dir();
@@ -1272,7 +1385,7 @@ mod tests {
                         actual_host: "x.poolcap.dev".to_string(),
                         is_https: true,
                         is_top_frame: true,
-                        has_hidden_trap_fields: false,
+                        is_sandboxed_null_origin: false, has_hidden_trap_fields: false,
                         captured_at_ms: base - 30_000 + (i as i64) * 100,
                     },
                 );
@@ -1284,7 +1397,7 @@ mod tests {
             actual_host: "x.poolcap.dev".to_string(),
             is_https: true,
             is_top_frame: true,
-            has_hidden_trap_fields: false,
+            is_sandboxed_null_origin: false, has_hidden_trap_fields: false,
             captured_at_ms: base,
         });
         {
@@ -1329,7 +1442,7 @@ mod tests {
             actual_host: "login.ttlprobe.dev".to_string(),
             is_https: true,
             is_top_frame: true,
-            has_hidden_trap_fields: false,
+            is_sandboxed_null_origin: false, has_hidden_trap_fields: false,
             captured_at_ms: now_ms() - PAGE_PROBE_TTL_MS - 1_000,
         });
         let err = prepare_agentic_autofill(
