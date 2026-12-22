@@ -1,0 +1,14 @@
+# 构建产物固定到 D 盘 ASCII 路径：
+# 仓库本体位于含中文的 D:\租界\...，OpenSSL 的 Perl 构建脚本无法处理非 ASCII 路径；
+# 同时避免占用空间紧张的 C:。该路径为机器级固定路径，换机时按 BUILDING.md 调整。
+[build]
+target-dir = "D:/.cargo-target/anchor-vault"
+
+# 测试默认单线程：仓库内存在基于墙钟的 10ms 性能断言（graph.rs），
+# 并行执行时会被调度抖动误伤。生产构建不受影响。
+[env]
+RUST_TEST_THREADS = "1"
+
+# OpenSSL 静态库未随附 PDB，链接时 LNK4099 属无害噪声；仅忽略该调试信息告警。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/IGNORE:4099"]
