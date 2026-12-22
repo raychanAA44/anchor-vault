@@ -1236,7 +1236,8 @@
             );
         }
 
-        // 专用 coding_shield:<tool_id> 客户端保留正常解析路径
+        // 专用 coding_shield:<tool_id> 客户端：省略 argv 必须 Fail-Closed（ARGV_BINDING_REQUIRED），
+        // 携带规范化 argv/哈希并持有有效 session 租约后正常解析。
         let (_dto, shield_token) = mgr
             .upsert_coding_shield_client("cursor", &[entity_id.clone()], now_ms)
             .unwrap();
@@ -1255,18 +1256,61 @@
             now_ms,
         );
         assert!(shield_init.get("error").is_none(), "shield_init={shield_init}");
-        let ok = handle_mcp_jsonrpc_line(
+        let missing_argv = handle_mcp_jsonrpc_line(
             &mgr,
             &provider,
             &mut shield_session,
             &resolve_frame(11),
             now_ms,
         );
+        assert_eq!(
+            missing_argv["error"]["data"]["detail"], "ARGV_BINDING_REQUIRED",
+            "missing_argv={missing_argv}"
+        );
+        assert!(!missing_argv.to_string().contains("ShieldSecret"));
+
+        let leased_argv = vec!["node".to_string(), "worker.js".to_string()];
+        let leased_argv_sha = blind_exec::argv_sha256_from_array(&leased_argv).unwrap();
+        let single_binding_sha = blind_exec::session_binding_sha256(
+            &leased_argv_sha,
+            &[format!("TARGET_SECRET={pointer}")],
+        )
+        .unwrap();
+        mgr.issue_session_approval_lease(
+            "coding_shield:cursor",
+            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+            &single_binding_sha,
+            15 * 60 * 1000,
+            now_ms,
+            "node worker.js",
+        )
+        .unwrap();
+        let ok = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut shield_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "coding_shield/resolve_env",
+                "params": {
+                    "bindings": [
+                        { "env_var": "TARGET_SECRET", "pointer": pointer }
+                    ],
+                    "argv": leased_argv,
+                    "argv_sha256": leased_argv_sha,
+                    "binding_sha256": single_binding_sha,
+                    "approval_tier": "session"
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
         assert!(ok.get("error").is_none(), "dedicated resolve failed: {ok}");
         assert_eq!(ok["result"]["resolved"]["TARGET_SECRET"], "ShieldSecret!2026");
         assert_eq!(ok["result"]["count"], 1);
 
-        // 多 tool 合并白名单 + 重启恢复后仍可正常解析
+        // 多 tool 合并白名单 + 重启恢复后，签发对应 session 租约可正常解析
         let entity2 = seed_platform_account(&runtime, "ShieldTargetTwo", "ShieldSecretTwo!2026");
         let (_dto, rotated_token) = mgr
             .upsert_coding_shield_client("cursor", &[entity2.clone()], now_ms + 1)
@@ -1302,6 +1346,25 @@
             now_ms + 2,
         );
         assert!(restored_init.get("error").is_none(), "restored_init={restored_init}");
+        let pointer2 = format!("av://entity/{entity2}/password");
+        let multi_binding_sha = blind_exec::session_binding_sha256(
+            &leased_argv_sha,
+            &[
+                format!("ENTITY_ONE={pointer}"),
+                format!("ENTITY_TWO={pointer2}"),
+            ],
+        )
+        .unwrap();
+        restored
+            .issue_session_approval_lease(
+                "coding_shield:cursor",
+                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                &multi_binding_sha,
+                15 * 60 * 1000,
+                now_ms + 2,
+                "node worker.js multi",
+            )
+            .unwrap();
         let multi_bindings = json!({
             "jsonrpc": "2.0",
             "id": 21,
@@ -1309,8 +1372,12 @@
             "params": {
                 "bindings": [
                     { "env_var": "ENTITY_ONE", "pointer": pointer },
-                    { "env_var": "ENTITY_TWO", "pointer": format!("av://entity/{entity2}/password") }
-                ]
+                    { "env_var": "ENTITY_TWO", "pointer": pointer2 }
+                ],
+                "argv": leased_argv,
+                "argv_sha256": leased_argv_sha,
+                "binding_sha256": multi_binding_sha,
+                "approval_tier": "session"
             }
         })
         .to_string();
@@ -3601,15 +3668,6 @@
         let argv = vec!["git".to_string(), "status".to_string()];
         let argv_sha = blind_exec::argv_sha256_from_array(&argv).unwrap();
         let binding_sha = blind_exec::session_binding_sha256(&argv_sha, &bindings).unwrap();
-        mgr.issue_session_approval_lease(
-            &client_id,
-            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
-            &binding_sha,
-            15 * 60 * 1000,
-            now_ms,
-            "bridge inject-env git status",
-        )
-        .unwrap();
 
         let resolve_frame = |id: u64,
                              argv: &[&str],
@@ -3637,6 +3695,97 @@
             })
             .to_string()
         };
+
+        // 0. 严格 Fail-Closed：从未签发 session 租约时必须硬拒 SESSION_APPROVAL_REQUIRED，绝不回退放行
+        let no_lease = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(100, &["git", "status"], None, None, &pointer),
+            now_ms,
+        );
+        assert_eq!(no_lease["error"]["data"]["ipc_code"], "forbidden", "no_lease={no_lease}");
+        assert_eq!(no_lease["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED");
+        assert!(!no_lease.to_string().contains("BridgeSecret"));
+
+        // 0b. 尝试将 coding_shield/resolve_env 降级为 standing 必须硬拒 STANDING_FORBIDDEN_FOR_MUTATION
+        let standing_try = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "coding_shield/resolve_env",
+                "params": {
+                    "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": pointer }],
+                    "argv": argv,
+                    "argv_sha256": argv_sha,
+                    "binding_sha256": binding_sha,
+                    "approval_tier": "standing"
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            standing_try["error"]["data"]["detail"], "STANDING_FORBIDDEN_FOR_MUTATION",
+            "standing_try={standing_try}"
+        );
+        assert!(!standing_try.to_string().contains("BridgeSecret"));
+
+        mgr.issue_session_approval_lease(
+            &client_id,
+            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+            &binding_sha,
+            15 * 60 * 1000,
+            now_ms,
+            "bridge inject-env git status",
+        )
+        .unwrap();
+
+        // 1. 即使持有活跃租约，省略 argv / argv_sha256 / binding_sha256 任一字段均必拒 ARGV_BINDING_REQUIRED
+        for (idx, omitted_params) in [
+            json!({
+                "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": pointer }]
+            }),
+            json!({
+                "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": pointer }],
+                "argv": argv,
+                "binding_sha256": binding_sha
+            }),
+            json!({
+                "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": pointer }],
+                "argv": argv,
+                "argv_sha256": argv_sha
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let omitted_resp = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 110 + idx as u64,
+                    "method": "coding_shield/resolve_env",
+                    "params": omitted_params
+                })
+                .to_string(),
+                now_ms + 1,
+            );
+            assert_eq!(
+                omitted_resp["error"]["data"]["ipc_code"], "invalid_argument",
+                "omitted_idx={idx} resp={omitted_resp}"
+            );
+            assert_eq!(
+                omitted_resp["error"]["data"]["detail"], "ARGV_BINDING_REQUIRED",
+                "omitted_idx={idx} resp={omitted_resp}"
+            );
+            assert!(!omitted_resp.to_string().contains("BridgeSecret"));
+        }
 
         let ok = handle_mcp_jsonrpc_line(
             &mgr,
@@ -3685,6 +3834,24 @@
         );
         assert_eq!(forged["error"]["data"]["detail"], "ARGV_HASH_MISMATCH");
 
+        let forged_binding = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(
+                41,
+                &["git", "status"],
+                None,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                &pointer,
+            ),
+            now_ms + 3,
+        );
+        assert_eq!(
+            forged_binding["error"]["data"]["detail"], "SESSION_HASH_MISMATCH",
+            "forged_binding={forged_binding}"
+        );
+
         let other_pointer = format!("av://{entity_id}/api_key");
         let other_ptr_resp = handle_mcp_jsonrpc_line(
             &mgr,
@@ -3698,7 +3865,34 @@
             "other_ptr={other_ptr_resp}"
         );
 
-        // 锁屏 stop() 瞬间租约清零：不再命中 session 租约，回退既有 coding_shield 专用白名单通道
+        // TTL 到期后必须硬拒 SESSION_APPROVAL_REQUIRED（零回退）
+        let expired_resp = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(55, &["git", "status"], None, None, &pointer),
+            now_ms + 15 * 60 * 1000 + 1,
+        );
+        assert_eq!(
+            expired_resp["error"]["data"]["ipc_code"], "forbidden",
+            "expired={expired_resp}"
+        );
+        assert_eq!(
+            expired_resp["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED",
+            "expired={expired_resp}"
+        );
+        assert!(!expired_resp.to_string().contains("BridgeSecret"));
+
+        // 重签后锁屏 stop() 瞬间租约清零：重新启用后必须硬拒 SESSION_APPROVAL_REQUIRED（严禁回退放行）
+        mgr.issue_session_approval_lease(
+            &client_id,
+            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+            &binding_sha,
+            15 * 60 * 1000,
+            now_ms + 40,
+            "bridge inject-env git status reissued",
+        )
+        .unwrap();
         mgr.stop(now_ms + 50);
         assert!(mgr.list_session_approval_leases(now_ms + 50).is_empty());
         assert!(!mgr.has_active_session_approval_scope(
@@ -3714,22 +3908,23 @@
             &resolve_frame(6, &["git", "status"], None, None, &pointer),
             now_ms + 51,
         );
-        assert!(
-            after_stop.get("error").is_none(),
-            "after stop should fall back to legacy allowlisted path: {after_stop}"
+        assert_eq!(
+            after_stop["error"]["data"]["ipc_code"], "forbidden",
+            "after stop must fail closed: {after_stop}"
         );
         assert_eq!(
-            after_stop["result"]["resolved"]["OPENAI_API_KEY"],
-            "BridgeSecret!2026"
+            after_stop["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED",
+            "after stop must require re-approval: {after_stop}"
         );
+        assert!(!after_stop.to_string().contains("BridgeSecret"));
         let stop_status = mgr.status(false, now_ms + 52);
         assert!(
             stop_status.recent_audit.iter().any(|e| {
                 e.action == "coding_shield/resolve_env"
-                    && e.outcome == "ok"
-                    && !e.detail.contains("session_lease")
+                    && e.outcome == "blocked"
+                    && e.detail == "SESSION_APPROVAL_REQUIRED"
             }),
-            "lease must be cleared after stop: {:?}",
+            "blocked audit after stop missing: {:?}",
             stop_status.recent_audit
         );
 

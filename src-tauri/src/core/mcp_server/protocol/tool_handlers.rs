@@ -1416,126 +1416,46 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
             }
 
-            // WO-P0-03 · 桥接 `--inject-env` 路径：强制绑定规范化 argv 全参数数组 SHA-256 + 绑定指针集合
-            let mut inject_env_lease_id: Option<String> = None;
-            let argv_binding_requested = params.get("argv").is_some()
-                || params.get("argv_sha256").is_some()
-                || params.get("binding_sha256").is_some();
-            if argv_binding_requested {
-                let Some(argv_arr) = params.get("argv").and_then(|v| v.as_array()) else {
-                    let err = IpcError::invalid_argument("coding_shield/resolve_env 缺少 argv 数组");
-                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                };
-                if argv_arr.is_empty() || argv_arr.len() > 129 {
-                    let err = IpcError::invalid_argument("argv 数量必须在 1..=129 之间");
-                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                }
-                let mut argv_vec: Vec<String> = Vec::with_capacity(argv_arr.len());
-                for item in argv_arr {
-                    let Some(s) = item.as_str() else {
-                        let err = IpcError::invalid_argument("argv 必须为字符串数组");
-                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            // WO-P0-03 · 轴 2 审批档位硬门禁：`--inject-env` 严禁降级为 standing
+            match requested_approval_tier(&params) {
+                Ok(Some(http_proxy::ApprovalTier::Standing)) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        "coding_shield/resolve_env",
+                        "blocked",
+                        http_proxy::STANDING_FORBIDDEN_FOR_MUTATION,
+                    );
+                    let err = IpcError {
+                        code: IpcErrorCode::ValidationFailed,
+                        message: "standing 审批档位仅限 L0 唯读/无状态探活，禁止用于 coding_shield/resolve_env（STANDING_FORBIDDEN_FOR_MUTATION）"
+                            .to_string(),
+                        detail: Some(http_proxy::STANDING_FORBIDDEN_FOR_MUTATION.to_string()),
                     };
-                    argv_vec.push(s.to_string());
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                 }
-                let computed_argv_sha = match blind_exec::argv_sha256_from_array(&argv_vec) {
-                    Ok(v) => v,
-                    Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
-                };
-                if let Some(claimed) = params.get("argv_sha256").and_then(|v| v.as_str()) {
-                    if !claimed.trim().eq_ignore_ascii_case(&computed_argv_sha) {
-                        manager.record_audit(
-                            now_ms,
-                            &client.client_id,
-                            "coding_shield/resolve_env",
-                            "blocked",
-                            "ARGV_HASH_MISMATCH",
-                        );
-                        let err = IpcError {
-                            code: IpcErrorCode::ValidationFailed,
-                            message: "桥接层 argv_sha256 与规范化 argv 全参数数组不一致（ARGV_HASH_MISMATCH）"
-                                .to_string(),
-                            detail: Some("ARGV_HASH_MISMATCH".to_string()),
-                        };
-                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                    }
-                }
-                let mut binding_pointers: Vec<String> = Vec::with_capacity(bindings.len());
-                for item in bindings {
-                    let env_var = item
-                        .get("env_var")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or_default();
-                    let pointer = item
-                        .get("pointer")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or_default();
-                    binding_pointers.push(format!("{env_var}={pointer}"));
-                }
-                let computed_binding_sha = match blind_exec::session_binding_sha256(
-                    &computed_argv_sha,
-                    &binding_pointers,
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
-                };
-                if let Some(claimed) = params.get("binding_sha256").and_then(|v| v.as_str()) {
-                    if !claimed.trim().eq_ignore_ascii_case(&computed_binding_sha) {
-                        manager.record_audit(
-                            now_ms,
-                            &client.client_id,
-                            "coding_shield/resolve_env",
-                            "blocked",
-                            "SESSION_HASH_MISMATCH",
-                        );
-                        let err = IpcError {
-                            code: IpcErrorCode::ValidationFailed,
-                            message: "桥接层 binding_sha256 与规范化绑定指针集合不一致（SESSION_HASH_MISMATCH）"
-                                .to_string(),
-                            detail: Some("SESSION_HASH_MISMATCH".to_string()),
-                        };
-                        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                    }
-                }
-                match manager.match_session_approval_lease(
-                    &client.client_id,
-                    http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
-                    &computed_binding_sha,
-                    now_ms,
-                ) {
-                    Some(lease) => inject_env_lease_id = Some(lease.lease_id),
-                    None => {
-                        if manager.has_active_session_approval_scope(
-                            &client.client_id,
-                            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
-                            now_ms,
-                        ) {
-                            // 已有 session 租约作用域但 argv/绑定指针摘要未命中：拒绝并要求重新人工确认
-                            manager.record_audit(
-                                now_ms,
-                                &client.client_id,
-                                "coding_shield/resolve_env",
-                                "blocked",
-                                http_proxy::SESSION_APPROVAL_REQUIRED,
-                            );
-                            let err = IpcError {
-                                code: IpcErrorCode::Forbidden,
-                                message: format!(
-                                    "--inject-env 会话租约未命中（argv/绑定指针变更即失效，argv_sha256={computed_argv_sha}），需重新人工确认"
-                                ),
-                                detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
-                            };
-                            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
-                        }
-                        // 从未签发 session 租约：回退既有 coding_shield 专用客户端实体白名单授权通道（兼容既有 e2e）；
-                        // 但 argv/binding 规范化摘要校验仍然强制生效（防篡改/防参数漂移伪报）。
-                    }
+                Ok(_) => {}
+                Err(err) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        "coding_shield/resolve_env",
+                        "blocked",
+                        err.detail.as_deref().unwrap_or("APPROVAL_TIER_INVALID"),
+                    );
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                 }
             }
 
-            let mut resolved_obj = serde_json::Map::new();
+            // 轴 1 · 能力边界前置校验（在校验租约与解析任何密料之前，先完成 env_var / av:// / 实体白名单校验）
+            struct ValidatedResolveBinding {
+                env_var: String,
+                entity_id: String,
+                primary_kind: SecretKind,
+            }
+            let mut validated_bindings: Vec<ValidatedResolveBinding> =
+                Vec::with_capacity(bindings.len());
+            let mut binding_pointers: Vec<String> = Vec::with_capacity(bindings.len());
             for item in bindings {
                 let env_var = item
                     .get("env_var")
@@ -1601,17 +1521,166 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                         return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                     }
                 };
+                binding_pointers.push(format!("{env_var}={pointer_raw}"));
+                validated_bindings.push(ValidatedResolveBinding {
+                    env_var: env_var.to_string(),
+                    entity_id: parsed.entity_id,
+                    primary_kind,
+                });
+            }
+
+            // WO-P0-03 · 轴 2 严格 Fail-Closed：桥接 `--inject-env` 必须提供规范化 argv、argv_sha256、binding_sha256
+            // 且精确命中有效 SessionApprovalLease（未签发 / 变更 / 过期 / 锁屏清零一律硬拒，零回退）。
+            let Some(argv_arr) = params.get("argv").and_then(|v| v.as_array()) else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 argv 数组以绑定规范化 argv SHA-256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+            if argv_arr.is_empty() || argv_arr.len() > 129 {
+                let err = IpcError::invalid_argument("argv 数量必须在 1..=129 之间");
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let Some(claimed_argv_sha) = params
+                .get("argv_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 argv_sha256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+            let Some(claimed_binding_sha) = params
+                .get("binding_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 binding_sha256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+
+            let mut argv_vec: Vec<String> = Vec::with_capacity(argv_arr.len());
+            for item in argv_arr {
+                let Some(s) = item.as_str() else {
+                    let err = IpcError::invalid_argument("argv 必须为字符串数组");
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                };
+                argv_vec.push(s.to_string());
+            }
+            let computed_argv_sha = match blind_exec::argv_sha256_from_array(&argv_vec) {
+                Ok(v) => v,
+                Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            };
+            if !claimed_argv_sha.eq_ignore_ascii_case(&computed_argv_sha) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_HASH_MISMATCH",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::ValidationFailed,
+                    message: "桥接层 argv_sha256 与规范化 argv 全参数数组不一致（ARGV_HASH_MISMATCH）"
+                        .to_string(),
+                    detail: Some("ARGV_HASH_MISMATCH".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let computed_binding_sha = match blind_exec::session_binding_sha256(
+                &computed_argv_sha,
+                &binding_pointers,
+            ) {
+                Ok(v) => v,
+                Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            };
+            if !claimed_binding_sha.eq_ignore_ascii_case(&computed_binding_sha) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "SESSION_HASH_MISMATCH",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::ValidationFailed,
+                    message: "桥接层 binding_sha256 与规范化绑定指针集合不一致（SESSION_HASH_MISMATCH）"
+                        .to_string(),
+                    detail: Some("SESSION_HASH_MISMATCH".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let Some(inject_env_lease) = manager.match_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                &computed_binding_sha,
+                now_ms,
+            ) else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    http_proxy::SESSION_APPROVAL_REQUIRED,
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: format!(
+                        "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认"
+                    ),
+                    detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+
+            let mut resolved_obj = serde_json::Map::new();
+            for item in &validated_bindings {
                 let secret = match provider
                     .resolve_secret_for_blind_exec_for_client(
-                        &parsed.entity_id,
-                        &primary_kind,
+                        &item.entity_id,
+                        &item.primary_kind,
                         Some(&client.client_id),
                     )
                 {
                     Ok(s) => s,
-                    Err(_) if !matches!(primary_kind, SecretKind::Password) => {
+                    Err(_) if !matches!(item.primary_kind, SecretKind::Password) => {
                         match provider.resolve_secret_for_blind_exec_for_client(
-                            &parsed.entity_id,
+                            &item.entity_id,
                             &SecretKind::Password,
                             Some(&client.client_id),
                         ) {
@@ -1640,17 +1709,15 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                     }
                 };
                 resolved_obj.insert(
-                    env_var.to_string(),
+                    item.env_var.clone(),
                     Value::String(secret.as_str().to_string()),
                 );
             }
 
-            let audit_detail = match inject_env_lease_id.as_deref() {
-                Some(lease_id) => format!(
-                    "按需内存环境变量注入解析完成（零明文落盘，session_lease={lease_id}，argv/绑定指针精确命中）"
-                ),
-                None => "按需内存环境变量注入解析完成（零明文落盘）".to_string(),
-            };
+            let audit_detail = format!(
+                "按需内存环境变量注入解析完成（零明文落盘，session_lease={}，argv_sha256={}，argv/绑定指针精确命中）",
+                inject_env_lease.lease_id, computed_argv_sha
+            );
             manager.record_audit(
                 now_ms,
                 &client.client_id,
@@ -1658,26 +1725,25 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 "ok",
                 &audit_detail,
             );
-            if let Some(lease_id) = inject_env_lease_id.as_deref() {
-                append_audit_via_provider(
-                    provider,
-                    client.profile,
-                    &client.client_id,
-                    "mcp_inject_env_session_lease",
-                    None,
-                    json!({
-                        "lease_id": lease_id,
-                        "count": bindings.len(),
-                        "non_sensitive": true,
-                    }),
-                    now_ms,
-                );
-            }
+            append_audit_via_provider(
+                provider,
+                client.profile,
+                &client.client_id,
+                "mcp_inject_env_session_lease",
+                None,
+                json!({
+                    "lease_id": inject_env_lease.lease_id,
+                    "argv_sha256": computed_argv_sha,
+                    "count": validated_bindings.len(),
+                    "non_sensitive": true,
+                }),
+                now_ms,
+            );
             jsonrpc_ok(
                 id,
                 json!({
                     "resolved": resolved_obj,
-                    "count": bindings.len(),
+                    "count": validated_bindings.len(),
                 }),
             )
 }

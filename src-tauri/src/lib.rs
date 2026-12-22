@@ -539,6 +539,49 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     shield_full_args.extend_from_slice(&rewritten_args[sep_idx..]);
 
     set_masking_mode_for_test(V6MaskingMode::Balanced);
+    // WO-P0-03 严格 Fail-Closed：未签发绑定 argv 的 session 租约前必须硬拒 SESSION_APPROVAL_REQUIRED
+    let shield_unleased = Command::new(rewritten_cmd)
+        .args(&shield_full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run unleased coding_shield bridge inject-env");
+    assert!(
+        !shield_unleased.status.success(),
+        "unleased coding_shield inject-env must fail closed"
+    );
+    let shield_unleased_stderr = String::from_utf8_lossy(&shield_unleased.stderr);
+    assert!(
+        shield_unleased_stderr.contains("SESSION_APPROVAL_REQUIRED"),
+        "unleased stderr={shield_unleased_stderr}"
+    );
+    assert!(!shield_unleased_stderr.contains(secret));
+
+    // 为重写后的子命令精确签发 15m session 审批租约（绑定规范化 argv + 绑定指针集合 SHA-256）
+    let lease_now_ms = crate::core::storage::envelope::now_millis();
+    let rewritten_inject_specs: Vec<String> = rewritten_args[..sep_idx]
+        .windows(2)
+        .filter_map(|w| if w[0] == "--inject-env" { Some(w[1].clone()) } else { None })
+        .collect();
+    let rewritten_exec_argv = &rewritten_args[sep_idx + 1..];
+    let shield_argv_sha =
+        crate::core::mcp_server::blind_exec::argv_sha256_from_array(rewritten_exec_argv)
+            .expect("compute e2e argv sha256");
+    let shield_binding_sha = crate::core::mcp_server::blind_exec::session_binding_sha256(
+        &shield_argv_sha,
+        &rewritten_inject_specs,
+    )
+    .expect("compute e2e binding sha256");
+    mgr2.issue_session_approval_lease(
+        shield_client_id.as_str(),
+        crate::core::mcp_server::http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+        &shield_binding_sha,
+        15 * 60 * 1000,
+        lease_now_ms,
+        "e2e inject-env child probe",
+    )
+    .expect("issue e2e inject-env session lease");
+
     let shield_inject_ok = Command::new(rewritten_cmd)
         .args(&shield_full_args)
         .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
@@ -553,12 +596,55 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
     );
     assert!(!String::from_utf8_lossy(&shield_inject_ok.stderr).contains(secret));
 
+    // 追加未批准标志位 -> argv 摘要变化，必须硬拒 SESSION_APPROVAL_REQUIRED
+    let mut extra_flag_args = shield_full_args.clone();
+    extra_flag_args.push("--unleased-extra-flag".to_string());
+    let extra_flag_out = Command::new(rewritten_cmd)
+        .args(&extra_flag_args)
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run unleased extra-flag inject-env");
+    assert!(
+        !extra_flag_out.status.success(),
+        "extra unapproved flag must fail closed"
+    );
+    let extra_flag_stderr = String::from_utf8_lossy(&extra_flag_out.stderr);
+    assert!(
+        extra_flag_stderr.contains("SESSION_APPROVAL_REQUIRED"),
+        "extra_flag stderr={extra_flag_stderr}"
+    );
+    assert!(!extra_flag_stderr.contains(secret));
+
     // ===== ADV-19 · --inject-env 子进程沙盒化红队验证 =====
     // 1+2. 子进程证实 ANCHOR_MCP_HANDSHAKE_TOKEN / ANCHOR_MCP_CLIENT_ID 均已剥离，
     //      并将注入密料的原文、Base64（标准+URL）、Hex、URL Percent-Encoding 同时回显到
     //      stdout 与 stderr；父桥流式清洗后必须全部变为 [REDACTED] 且无任何变体片段残留。
     let adv19_entity_id = apply_items[0].entity_id.as_str();
     let adv19_inject_spec = format!("OPENAI_API_KEY=av://{adv19_entity_id}/password");
+    let adv19_argv = vec![
+        child_prog.clone(),
+        "--exact".to_string(),
+        "adv19_child_echo_probe".to_string(),
+        "--nocapture".to_string(),
+    ];
+    let adv19_argv_sha =
+        crate::core::mcp_server::blind_exec::argv_sha256_from_array(&adv19_argv)
+            .expect("compute adv19 argv sha256");
+    let adv19_binding_sha = crate::core::mcp_server::blind_exec::session_binding_sha256(
+        &adv19_argv_sha,
+        &[adv19_inject_spec.clone()],
+    )
+    .expect("compute adv19 binding sha256");
+    mgr2.issue_session_approval_lease(
+        shield_client_id.as_str(),
+        crate::core::mcp_server::http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+        &adv19_binding_sha,
+        15 * 60 * 1000,
+        lease_now_ms,
+        "e2e adv19 child echo probe",
+    )
+    .expect("issue adv19 session lease");
     let adv19_echo = Command::new(rewritten_cmd)
         .arg("--endpoint")
         .arg(&bound_ep2)
@@ -777,6 +863,53 @@ pub fn run_coding_shield_inject_env_e2e(bridge_bin: &std::path::Path) {
         "resp={mask_raw_resp}"
     );
     set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+    // WO-P0-03 严格 Fail-Closed E2E：直连省略 argv 必拒 ARGV_BINDING_REQUIRED，绝不可跳过校验
+    let resolve_no_argv_frame = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "coding_shield/resolve_env",
+        "params": {
+            "bindings": [{
+                "env_var": "OPENAI_API_KEY",
+                "pointer": format!("av://{adv19_entity_id}/password")
+            }]
+        }
+    })
+    .to_string();
+    let (_no_argv_status, no_argv_stdout, _no_argv_stderr) =
+        run_raw_stdio(&bound_ep2, &[init_frame.clone(), resolve_no_argv_frame]);
+    assert!(!no_argv_stdout.contains(secret), "no_argv leaked secret");
+    let no_argv_resp: Value = no_argv_stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["id"] == serde_json::json!(4))
+        .expect("no_argv response");
+    assert_eq!(
+        no_argv_resp["error"]["data"]["detail"], "ARGV_BINDING_REQUIRED",
+        "resp={no_argv_resp}"
+    );
+
+    // WO-P0-03 严格 Fail-Closed E2E：stop() 锁屏清零 session 租约后，重试同 argv 必拒 SESSION_APPROVAL_REQUIRED
+    mgr2.stop(lease_now_ms + 1_000);
+    assert!(mgr2.list_session_approval_leases(lease_now_ms + 1_000).is_empty());
+    mgr2.set_enabled(true, lease_now_ms + 1_001);
+    let after_stop_out = Command::new(rewritten_cmd)
+        .args(&shield_full_args)
+        .env("ANCHOR_MCP_CLIENT_ID", shield_client_id.as_str())
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", shield_token.as_str())
+        .output()
+        .expect("run bridge after stop clears session lease");
+    assert!(
+        !after_stop_out.status.success(),
+        "bridge inject-env after stop() must fail closed"
+    );
+    let after_stop_stderr = String::from_utf8_lossy(&after_stop_out.stderr);
+    assert!(
+        after_stop_stderr.contains("SESSION_APPROVAL_REQUIRED"),
+        "after_stop stderr={after_stop_stderr}"
+    );
+    assert!(!after_stop_stderr.contains(secret));
 
     runtime.lock();
     let lock_out = Command::new(rewritten_cmd)
