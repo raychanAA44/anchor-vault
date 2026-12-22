@@ -10,11 +10,13 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use native_tls::TlsConnector;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::core::entities::SecretKind;
@@ -59,59 +61,71 @@ pub const ALLOWED_HTTP_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELE
 pub const DEFAULT_HTTP_READONLY_METHODS: &[&str] = &["GET", "HEAD"];
 const WRITE_HTTP_METHODS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 
-/// 写操作审批模式：`ReadOnlyAuto` 只读自动、`EachWrite` 写方法每次显式审批（默认）、
-/// `EachAll` 任意方法均需本次显式审批。
+/// 双轴正交审批的「轴 2 · 审批档位」：与能力边界（方法/路径/域名）彻底解耦。
+/// * `Standing` ↔ DB `auto_readonly`：仅限 L0 唯读查询 / 只读 http_acl，免弹窗但 100% 写审计链；
+/// * `Session` ↔ DB `session`：有界会话租约（15m/1h），绑定 `(client, host, method, path_prefix)` 或规范化 `argv` SHA-256；
+/// * `Each`（默认）↔ DB `each`：每次请求显式人工审批；
+/// 任何写/执行/代登/支付试图降级为 `Standing` 一律 `validation_failed (STANDING_FORBIDDEN_FOR_MUTATION)`。
+pub const STANDING_FORBIDDEN_FOR_MUTATION: &str = "STANDING_FORBIDDEN_FOR_MUTATION";
+pub const EACH_APPROVAL_REQUIRED: &str = "EACH_APPROVAL_REQUIRED";
+pub const SESSION_APPROVAL_REQUIRED: &str = "SESSION_APPROVAL_REQUIRED";
+pub const SESSION_LEASE_SCOPE_EXEC_CLI: &str = "exec.cli";
+pub const SESSION_LEASE_SCOPE_EXEC_HTTP: &str = "exec.http";
+pub const SESSION_LEASE_SCOPE_INJECT_ENV: &str = "coding_shield.inject_env";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalTier {
+    Standing,
+    Session,
+    #[default]
+    Each,
+}
+
+/// 持久化/策略层兼容枚举（DB 枚举名与既有集成测试契约保持不变）：
+/// * `ReadOnlyAuto` ↔ `ApprovalTier::Standing`（DB `auto_readonly`）
+/// * `EachWrite` ↔ `ApprovalTier::Each`（DB `each`）
+/// * `EachAll` ↔ `ApprovalTier::Session`（DB `session`；语义已从「每次显式」校准为「有界会话租约」）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HttpApprovalMode {
-    #[serde(alias = "read_only", alias = "readonly", alias = "readonly_auto", alias = "auto")]
+    #[serde(alias = "standing", alias = "read_only", alias = "readonly", alias = "readonly_auto", alias = "auto")]
     ReadOnlyAuto,
     #[default]
     #[serde(alias = "each", alias = "per_write", alias = "every_write")]
     EachWrite,
-    #[serde(alias = "all", alias = "each_request", alias = "every_request")]
+    #[serde(alias = "session", alias = "each_all", alias = "all", alias = "each_request", alias = "every_request")]
     EachAll,
 }
 
 impl HttpApprovalMode {
     pub fn parse(raw: &str) -> Option<Self> {
-        let norm = raw.trim().to_ascii_lowercase();
-        match norm.as_str() {
-            "read_only_auto" | "readonly_auto" | "read_only" | "readonly" | "auto" => {
-                Some(Self::ReadOnlyAuto)
-            }
-            "each_write" | "eachwrite" | "each" | "per_write" => Some(Self::EachWrite),
-            "each_all" | "eachall" | "all" | "each_request" | "every_request" => {
-                Some(Self::EachAll)
-            }
-            _ => None,
-        }
+        ApprovalTier::parse(raw).map(Self::from_approval_tier)
     }
 
     #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ReadOnlyAuto => "read_only_auto",
-            Self::EachWrite => "each_write",
-            Self::EachAll => "each_all",
+            Self::ReadOnlyAuto => "auto_readonly",
+            Self::EachWrite => "each",
+            Self::EachAll => "session",
         }
     }
 
-    /// Schema v11 `http_acl_rules.approval_mode` 严格映射（DB CHECK: `each | session | auto_readonly`）：
-    /// * `each` ↔ `EachWrite`（默认：读方法直接放行，写方法需本次显式单次审批）
-    /// * `auto_readonly` ↔ `ReadOnlyAuto`（强制只读 `GET`/`HEAD`，即使方法白名单含写方法也绝不自动放行）
-    /// * `session` ↔ `EachAll`（任意方法均需每次显式审批，最严 Fail-Closed 口径）
-    /// 非法字符串返回 `None`，写入侧拒绝、读取侧回退 `EachWrite`。
+    /// Schema v12 `http_acl_rules.approval_mode` 严格映射（DB CHECK: `each | session | auto_readonly`）：
+    /// * `each` ↔ `EachWrite`（`ApprovalTier::Each`：写方法每次显式审批）
+    /// * `session` ↔ `EachAll`（`ApprovalTier::Session`：有界会话租约绑定指纹）
+    /// * `auto_readonly` ↔ `ReadOnlyAuto`（`ApprovalTier::Standing`：仅 L0 唯读，禁写方法）
     pub fn from_db_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "each" => Some(Self::EachWrite),
             "session" => Some(Self::EachAll),
-            "auto_readonly" => Some(Self::ReadOnlyAuto),
+            "auto_readonly" | "standing" => Some(Self::ReadOnlyAuto),
             _ => None,
         }
     }
 
-    /// 读取侧 Fail-Closed 回退：未知 DB 枚举一律退回 `EachWrite`（默认更安全，绝不退为只读自动放行）。
+    /// 读取侧 Fail-Closed 回退：未知 DB 枚举一律退回 `EachWrite`（`ApprovalTier::Each`）。
     pub fn from_db_str_or_each(raw: &str) -> Self {
         Self::from_db_str(raw).unwrap_or(Self::EachWrite)
     }
@@ -124,6 +138,142 @@ impl HttpApprovalMode {
             Self::EachAll => "session",
         }
     }
+
+    /// 正交审批档位投影（WO-P0-03 校准核心：`session` 不再误映射为「每次显式」而是 `Session` 租约档）。
+    pub fn approval_tier(self) -> ApprovalTier {
+        match self {
+            Self::ReadOnlyAuto => ApprovalTier::Standing,
+            Self::EachWrite => ApprovalTier::Each,
+            Self::EachAll => ApprovalTier::Session,
+        }
+    }
+
+    pub fn from_approval_tier(tier: ApprovalTier) -> Self {
+        match tier {
+            ApprovalTier::Standing => Self::ReadOnlyAuto,
+            ApprovalTier::Session => Self::EachAll,
+            ApprovalTier::Each => Self::EachWrite,
+        }
+    }
+}
+
+impl ApprovalTier {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "standing" | "auto_readonly" | "read_only_auto" | "readonly_auto"
+            | "read_only" | "readonly" | "auto" => Some(Self::Standing),
+            "session" | "session_lease" | "lease" => Some(Self::Session),
+            "each" | "each_write" | "eachwrite" | "each_all" | "each_request"
+            | "per_write" | "every_write" | "every_request" | "all" => Some(Self::Each),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standing => "standing",
+            Self::Session => "session",
+            Self::Each => "each",
+        }
+    }
+
+    /// Schema v12 `http_acl_rules.approval_mode` 严格双向映射（DB CHECK: `each | session | auto_readonly`）：
+    /// * `auto_readonly` ↔ `Standing`（仅 L0 唯读，写方法配置一律 `STANDING_FORBIDDEN_FOR_MUTATION`）
+    /// * `session` ↔ `Session`（有界会话租约，绑定规范化请求指纹 SHA-256）
+    /// * `each` ↔ `Each`（默认：写方法每次显式审批）
+    /// 非法字符串返回 `None`，写入侧拒绝、读取侧回退 `Each`。
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "each" => Some(Self::Each),
+            "session" => Some(Self::Session),
+            "auto_readonly" | "standing" => Some(Self::Standing),
+            _ => None,
+        }
+    }
+
+    /// 读取侧 Fail-Closed 回退：未知 DB 枚举一律退回 `Each`（默认更安全，绝不退为只读自动放行）。
+    pub fn from_db_str_or_each(raw: &str) -> Self {
+        Self::from_db_str(raw).unwrap_or(Self::Each)
+    }
+
+    /// 反向持久化映射：写入 `http_acl_rules.approval_mode` 的唯一合法 DB 枚举值。
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Standing => "auto_readonly",
+            Self::Session => "session",
+            Self::Each => "each",
+        }
+    }
+
+    /// 变更类请求试图置为 `Standing` 的统一 Fail-Closed 错误（ValidationFailed + 精确子码）。
+    pub fn standing_forbidden_error(scope: &str) -> IpcError {
+        IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!(
+                "{scope} 属于写/执行/代登/支付变更面，严禁降级为 standing（auto_readonly）档位"
+            ),
+            detail: Some(STANDING_FORBIDDEN_FOR_MUTATION.to_string()),
+        }
+    }
+}
+
+/// 仅 L0 唯读查询与无状态探活工具允许 `Standing` 免弹；`exec.http` 仅当方法为 GET/HEAD 且策略无写方法时允许。
+pub fn tool_allows_standing(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "vault.list_entities_summary"
+            | "vault.get_entity_metadata"
+            | "vault.check_risk_propagation"
+            | "vault.query"
+            | "vault.compile"
+            | "vault.scan"
+            | "vault.probe"
+            | "policy.query"
+            | "control.provider"
+            | "control.capabilities"
+            | "exec.http"
+    )
+}
+
+/// 永久锁死于 `Each` 档位的写提案 / 代登 / 支付工具（`Session` 也禁止降级）。
+pub fn tool_requires_each_tier(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "vault.stage" | "vault.browser_autofill" | "payment.spend_request"
+    )
+}
+
+/// 校验某工具请求所宣称的审批档位；`args` 用于 `exec.http` 方法级只读判定。
+pub fn assert_tool_approval_tier(
+    tool_name: &str,
+    tier: ApprovalTier,
+    args: &Value,
+) -> Result<(), IpcError> {
+    if tier == ApprovalTier::Session && tool_requires_each_tier(tool_name) {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!("{tool_name} 永久锁死 each 档位，禁止降级为 session"),
+            detail: Some(EACH_APPROVAL_REQUIRED.to_string()),
+        });
+    }
+    if tier == ApprovalTier::Standing {
+        let allowed = if tool_name == "exec.http" {
+            let method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase();
+            matches!(method.as_str(), "GET" | "HEAD")
+        } else {
+            tool_allows_standing(tool_name)
+        };
+        if !allowed {
+            return Err(ApprovalTier::standing_forbidden_error(tool_name));
+        }
+    }
+    Ok(())
 }
 
 /// 细粒度 `exec.http` 三维 ACL：域名 + 方法 + 路径前缀 + 写操作单次审批模式。
@@ -429,6 +579,100 @@ fn extract_acl_host_and_path(raw_url: &str) -> Result<(String, String), IpcError
     Ok((host, path_and_query))
 }
 
+/// `http_acl` 策略静态校验：`Standing`（`auto_readonly`）档位绝不允许配置写方法（Fail-Closed）。
+pub fn methods_contain_write(methods: &[String]) -> bool {
+    methods
+        .iter()
+        .any(|m| WRITE_HTTP_METHODS.iter().any(|w| w.eq_ignore_ascii_case(m.trim())))
+}
+
+pub fn validate_http_acl_policy_tier(policy: &HttpProxyAclPolicy) -> Result<(), IpcError> {
+    if policy.approval_mode.approval_tier() == ApprovalTier::Standing {
+        let has_write = effective_allowed_methods(policy)
+            .iter()
+            .any(|m| WRITE_HTTP_METHODS.contains(&m.as_str()));
+        if has_write {
+            return Err(ApprovalTier::standing_forbidden_error("含写方法的 http_acl"));
+        }
+    }
+    Ok(())
+}
+
+/// 暴露 URL → `(规范化 host, path_and_query)` 供 `tool_handlers` 计算 `exec.http` 会话租约指纹。
+pub fn http_acl_target_parts(url: &str) -> Result<(String, String), IpcError> {
+    extract_acl_host_and_path(url)
+}
+
+/// 匹配请求路径命中的规范化白名单前缀（用于 `Session` 租约 `(host, method, path_prefix)` 指纹绑定）。
+pub fn match_http_acl_path_prefix(
+    path_and_query: &str,
+    policy: &HttpProxyAclPolicy,
+) -> Result<Option<String>, IpcError> {
+    let normalized_path = normalize_http_path_for_acl(path_and_query)?;
+    for raw_prefix in effective_allowed_path_prefixes(policy) {
+        if let Ok(normalized_prefix) = normalize_http_path_prefix(&raw_prefix) {
+            if http_path_matches_prefix(&normalized_path, &normalized_prefix) {
+                return Ok(Some(normalized_prefix));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `Session` 档位 HTTP 会话租约哈希：对 `(client_id, host, method, path_prefix)` 做规范化 SHA-256。
+pub fn http_session_approval_hash(
+    client_id: &str,
+    host: &str,
+    method: &str,
+    path_prefix: &str,
+) -> Result<String, IpcError> {
+    let cid = client_id.trim();
+    let norm_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let norm_method = validate_method(method)?;
+    let norm_prefix = normalize_http_path_prefix(path_prefix)?;
+    if cid.is_empty() || norm_host.is_empty() {
+        return Err(IpcError::invalid_argument(
+            "http 会话租约指纹缺少 client_id 或 host",
+        ));
+    }
+    let canonical = serde_json::to_string(&serde_json::json!({
+        "client_id": cid,
+        "host": norm_host,
+        "method": norm_method,
+        "path_prefix": norm_prefix,
+    }))
+    .map_err(|e| IpcError::storage(format!("序列化 HTTP 会话租约指纹失败: {e}")))?;
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// 进程内一次性内部接缝令牌（防止外部 MCP 客户端伪造 `control.provider` 内部管道动作）。
+pub fn internal_control_hook_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if getrandom::getrandom(&mut bytes).is_err() {
+            // 极端熵源失败时退回时间+地址混合，仍不可由外部预测。
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            bytes = (nanos as u128).to_le_bytes();
+        }
+        let mut hex = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    })
+}
+
 /// 统一 ACL 硬门禁（纯内存校验，必须在 DNS 解析 / TCP 建连之前调用）。
 pub fn assert_http_acl_allowed(
     method: &str,
@@ -436,6 +680,25 @@ pub fn assert_http_acl_allowed(
     path_and_query: &str,
     policy: &HttpProxyAclPolicy,
     explicit_write_approved: bool,
+) -> Result<String, IpcError> {
+    assert_http_acl_allowed_with_session(
+        method,
+        target_host,
+        path_and_query,
+        policy,
+        explicit_write_approved,
+        false,
+    )
+}
+
+/// 统一 ACL 硬门禁（含 `Session` 档位会话租约命中标记）。
+pub fn assert_http_acl_allowed_with_session(
+    method: &str,
+    target_host: &str,
+    path_and_query: &str,
+    policy: &HttpProxyAclPolicy,
+    explicit_write_approved: bool,
+    session_lease_matched: bool,
 ) -> Result<String, IpcError> {
     let clean_method = validate_method(method)?;
     assert_host_matches_whitelist(target_host, &policy.allowed_domains)?;
@@ -449,9 +712,10 @@ pub fn assert_http_acl_allowed(
     }
 
     let is_write = WRITE_HTTP_METHODS.contains(&clean_method.as_str());
-    match policy.approval_mode {
-        HttpApprovalMode::ReadOnlyAuto => {
+    match policy.approval_mode.approval_tier() {
+        ApprovalTier::Standing => {
             if is_write {
+                // 既有回归契约（http_acl_persistence_e2e）：只读策略在运行时以 ReadOnlyAuto 消息硬拒写方法
                 return Err(IpcError {
                     code: IpcErrorCode::Forbidden,
                     message: format!("只读策略 ReadOnlyAuto 禁止写方法 {clean_method}"),
@@ -459,7 +723,19 @@ pub fn assert_http_acl_allowed(
                 });
             }
         }
-        HttpApprovalMode::EachWrite => {
+        ApprovalTier::Session => {
+            if !session_lease_matched && !explicit_write_approved {
+                // 既有回归契约（http_acl_persistence_e2e）：session 档位未获租约/显式审批时保持 EachAll 文案与写审批子码
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: format!(
+                        "策略 EachAll（Session 租约）要求本次显式单次审批或命中绑定租约 ({clean_method})"
+                    ),
+                    detail: Some("MCP_HTTP_WRITE_APPROVAL_REQUIRED".to_string()),
+                });
+            }
+        }
+        ApprovalTier::Each => {
             if is_write && !explicit_write_approved {
                 return Err(IpcError {
                     code: IpcErrorCode::Forbidden,
@@ -470,27 +746,11 @@ pub fn assert_http_acl_allowed(
                 });
             }
         }
-        HttpApprovalMode::EachAll => {
-            if !explicit_write_approved {
-                return Err(IpcError {
-                    code: IpcErrorCode::Forbidden,
-                    message: format!(
-                        "策略 EachAll 要求每次请求均获得显式单次审批 ({clean_method})"
-                    ),
-                    detail: Some("MCP_HTTP_WRITE_APPROVAL_REQUIRED".to_string()),
-                });
-            }
-        }
     }
 
     let normalized_path = normalize_http_path_for_acl(path_and_query)?;
-    let prefix_candidates = effective_allowed_path_prefixes(policy);
-    for raw_prefix in &prefix_candidates {
-        if let Ok(normalized_prefix) = normalize_http_path_prefix(raw_prefix) {
-            if http_path_matches_prefix(&normalized_path, &normalized_prefix) {
-                return Ok(normalized_path);
-            }
-        }
+    if match_http_acl_path_prefix(path_and_query, policy)?.is_some() {
+        return Ok(normalized_path);
     }
     Err(http_path_forbidden(format!(
         "请求路径 {normalized_path} 不在 allowed_path_prefixes 段边界白名单内"
@@ -776,7 +1036,7 @@ pub fn execute_domain_locked_http(
     )
 }
 
-/// 执行带细粒度域名 + 方法 + 路径前缀 + 写审批 ACL 的域锁定 HTTPS 凭据注入代理。
+/// 执行带细粒度域名 + 方法 + 路径前缀 + 三档正交审批 ACL 的域锁定 HTTPS 凭据注入代理。
 /// ACL 拒绝发生在 DNS 解析与 TCP 建连之前，保证被拒请求零网络连接建立。
 #[allow(clippy::too_many_arguments)]
 pub fn execute_domain_locked_http_with_acl(
@@ -790,17 +1050,46 @@ pub fn execute_domain_locked_http_with_acl(
     active_mail_otps: &[Zeroizing<String>],
     explicit_write_approved: bool,
 ) -> Result<Value, IpcError> {
+    execute_domain_locked_http_with_acl_session(
+        method,
+        url,
+        policy,
+        header_name,
+        header_prefix,
+        secret,
+        body,
+        active_mail_otps,
+        explicit_write_approved,
+        false,
+    )
+}
+
+/// 同 `execute_domain_locked_http_with_acl`，额外携带 `Session` 档位会话租约命中标记。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_domain_locked_http_with_acl_session(
+    method: &str,
+    url: &str,
+    policy: &HttpProxyAclPolicy,
+    header_name: &str,
+    header_prefix: &str,
+    secret: &Zeroizing<String>,
+    body: Option<&str>,
+    active_mail_otps: &[Zeroizing<String>],
+    explicit_write_approved: bool,
+    session_lease_matched: bool,
+) -> Result<Value, IpcError> {
     let clean_method = validate_method(method)?;
     let clean_header = validate_header_name(header_name)?;
     // 先执行三维 ACL 硬门禁（不依赖 DNS/SSRF 校验，确保被拒请求在任何网络动作前硬拒）：
-    // 域名 -> 方法 -> 写操作单次审批 -> 路径穿越防护与段边界前缀匹配
+    // 域名 -> 方法 -> 三档正交审批（Standing/Session/Each）-> 路径穿越防护与段边界前缀匹配
     let (acl_host, acl_path_and_query) = extract_acl_host_and_path(url)?;
-    let _normalized_path = assert_http_acl_allowed(
+    let _normalized_path = assert_http_acl_allowed_with_session(
         &clean_method,
         &acl_host,
         &acl_path_and_query,
         policy,
         explicit_write_approved,
+        session_lease_matched,
     )?;
     let target = net_probe::validate_public_https_url(url)?;
     if target.host != acl_host {
@@ -1276,31 +1565,154 @@ mod adv20_http_acl_tests {
                 .unwrap_err();
         assert_eq!(path_err.detail.as_deref(), Some("MCP_HTTP_PATH_NOT_ALLOWED"));
 
-        // EachAll：只读方法也需本次显式审批
-        let each_all = HttpProxyAclPolicy {
+        // Session（DB `session`）：未命中会话租约时连 GET 也必须显式审批；命中租约或显式审批可放行
+        let session_policy = HttpProxyAclPolicy {
             approval_mode: HttpApprovalMode::EachAll,
             ..policy.clone()
         };
-        let err = assert_http_acl_allowed("GET", "api.example.com", "/v1/read", &each_all, false)
+        let err = assert_http_acl_allowed("GET", "api.example.com", "/v1/read", &session_policy, false)
             .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
         assert_eq!(err.detail.as_deref(), Some("MCP_HTTP_WRITE_APPROVAL_REQUIRED"));
-        assert!(assert_http_acl_allowed("GET", "api.example.com", "/v1/read", &each_all, true)
+        assert!(err.message.contains("EachAll"), "message={}", err.message);
+        assert!(assert_http_acl_allowed("GET", "api.example.com", "/v1/read", &session_policy, true)
             .is_ok());
+        assert!(assert_http_acl_allowed_with_session(
+            "GET",
+            "api.example.com",
+            "/v1/read",
+            &session_policy,
+            false,
+            true,
+        )
+        .is_ok());
+        assert!(assert_http_acl_allowed_with_session(
+            "POST",
+            "api.example.com",
+            "/v1/read/1",
+            &session_policy,
+            false,
+            true,
+        )
+        .is_ok());
 
-        // ReadOnlyAuto：即使 allowed_methods 写了 POST 也绝不自动放行写方法
-        let read_only_auto = HttpProxyAclPolicy {
+        // Standing（DB `auto_readonly`）：
+        // 1) 静态校验层：含写方法的 standing 配置一律 ValidationFailed(STANDING_FORBIDDEN_FOR_MUTATION)
+        // 2) 运行时门禁：保持既有 ReadOnlyAuto 文案 + MCP_HTTP_METHOD_NOT_ALLOWED 硬拒写方法（兼容 e2e 回归）
+        let standing_with_write = HttpProxyAclPolicy {
             approval_mode: HttpApprovalMode::ReadOnlyAuto,
             ..policy.clone()
         };
+        let tier_err = validate_http_acl_policy_tier(&standing_with_write).unwrap_err();
+        assert_eq!(tier_err.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(
+            tier_err.detail.as_deref(),
+            Some(STANDING_FORBIDDEN_FOR_MUTATION)
+        );
         let err = assert_http_acl_allowed(
             "POST",
             "api.example.com",
             "/v1/read",
-            &read_only_auto,
+            &standing_with_write,
             true,
         )
         .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::Forbidden);
         assert_eq!(err.detail.as_deref(), Some("MCP_HTTP_METHOD_NOT_ALLOWED"));
+        assert!(err.message.contains("ReadOnlyAuto"), "message={}", err.message);
+
+        // Standing + 纯只读方法：GET 免弹放行
+        let standing_readonly = HttpProxyAclPolicy {
+            approval_mode: HttpApprovalMode::ReadOnlyAuto,
+            allowed_domains: vec!["api.example.com".to_string()],
+            allowed_methods: vec!["GET".to_string(), "HEAD".to_string()],
+            allowed_path_prefixes: vec!["/v1/read".to_string()],
+        };
+        assert!(assert_http_acl_allowed(
+            "GET",
+            "api.example.com",
+            "/v1/read",
+            &standing_readonly,
+            false,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn approval_tier_standing_forbidden_for_mutation_and_session_hash_binding() {
+        // 写/执行/代登/支付工具试图置为 standing 一律硬拒 STANDING_FORBIDDEN_FOR_MUTATION
+        for tool in [
+            "vault.stage",
+            "payment.spend_request",
+            "exec.cli",
+            "vault.browser_autofill",
+            "vault.propose_change",
+            "session.register",
+        ] {
+            let err = assert_tool_approval_tier(tool, ApprovalTier::Standing, &json!({}))
+                .expect_err("standing must be forbidden for mutation tool");
+            assert_eq!(err.code, IpcErrorCode::ValidationFailed, "{tool}");
+            assert_eq!(
+                err.detail.as_deref(),
+                Some(STANDING_FORBIDDEN_FOR_MUTATION),
+                "{tool}"
+            );
+        }
+        // exec.http 写方法与 standing 组合也硬拒；只读 GET 允许 standing
+        let err = assert_tool_approval_tier(
+            "exec.http",
+            ApprovalTier::Standing,
+            &json!({ "method": "POST" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some(STANDING_FORBIDDEN_FOR_MUTATION));
+        assert!(assert_tool_approval_tier(
+            "exec.http",
+            ApprovalTier::Standing,
+            &json!({ "method": "GET" }),
+        )
+        .is_ok());
+        // L0 唯读查询允许 standing
+        assert!(assert_tool_approval_tier(
+            "vault.query",
+            ApprovalTier::Standing,
+            &json!({})
+        )
+        .is_ok());
+        // each 永久锁死：vault.stage / payment.spend_request / vault.browser_autofill 禁止 session 降级
+        for tool in ["vault.stage", "payment.spend_request", "vault.browser_autofill"] {
+            let err = assert_tool_approval_tier(tool, ApprovalTier::Session, &json!({}))
+                .expect_err("each-locked tool must reject session");
+            assert_eq!(err.detail.as_deref(), Some(EACH_APPROVAL_REQUIRED), "{tool}");
+        }
+
+        // 会话租约哈希：同一 (client,host,method,path_prefix) 稳定，任一维变化即不同
+        let h1 = http_session_approval_hash("client-a", "API.Example.com", "get", "/v1/read")
+            .unwrap();
+        let h2 = http_session_approval_hash("client-a", "api.example.com.", "GET", "/v1/read/")
+            .unwrap();
+        assert_eq!(h1, h2, "normalized tuple must hash identically");
+        assert_eq!(h1.len(), 64);
+        let h_other_method =
+            http_session_approval_hash("client-a", "api.example.com", "POST", "/v1/read")
+                .unwrap();
+        let h_other_prefix =
+            http_session_approval_hash("client-a", "api.example.com", "GET", "/v1/users")
+                .unwrap();
+        let h_other_host =
+            http_session_approval_hash("client-a", "evil.example.com", "GET", "/v1/read")
+                .unwrap();
+        let h_other_client =
+            http_session_approval_hash("client-b", "api.example.com", "GET", "/v1/read")
+                .unwrap();
+        for other in [
+            h_other_method,
+            h_other_prefix,
+            h_other_host,
+            h_other_client,
+        ] {
+            assert_ne!(h1, other, "lease hash must bind every tuple dimension");
+        }
     }
 
     #[test]

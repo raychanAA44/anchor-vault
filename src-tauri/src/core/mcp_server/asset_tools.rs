@@ -23,13 +23,14 @@ use crate::core::net_probe;
 use crate::core::paste_compiler;
 use crate::core::risk;
 use crate::core::shred_scanner;
+use crate::core::spend_guard;
 use crate::core::staging;
 use crate::core::storage::cold::ColdStore;
 use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
-    CreateStagingProposalRequest, IpcError, IpcErrorCode, McpClientProfile, StagingSource,
-    UpsertAiProviderRequest,
+    CreateStagingProposalRequest, IpcError, IpcErrorCode, McpClientProfile, StagingAction,
+    StagingSource, UpsertAiProviderRequest,
 };
 use crate::local_engine::airlock;
 use crate::runtime::VaultSession;
@@ -739,7 +740,9 @@ fn query_billing(
         .map_err(|e| IpcError::storage(format!("读取 billing 行失败: {e}")))?;
 
     let mut items = Vec::new();
-    let mut totals_by_currency: BTreeMap<String, f64> = BTreeMap::new();
+    // WO-P0-03 · 彻底消除 f64 累加与 /100.0：按币种累加最小货币单位整数，双栏输出 major/minor
+    let mut totals_minor_by_currency: BTreeMap<String, i64> = BTreeMap::new();
+    let mut totals_major_by_currency: BTreeMap<String, String> = BTreeMap::new();
 
     for (id, etype, name, attrs_raw, status) in rows.flatten() {
         let mut attrs: Value = serde_json::from_str(&attrs_raw).unwrap_or_else(|_| json!({}));
@@ -751,26 +754,36 @@ fn query_billing(
             &["renewal_date", "next_billing_date", "expires_at", "expiry_date"],
         );
         let currency = find_string_field(&attrs, &["currency", "billing_currency"])
-            .unwrap_or_else(|| "USD".to_string());
-        let amount = find_number_field(&attrs, &["amount", "price", "monthly_cost", "annual_cost"])
+            .unwrap_or_else(|| "USD".to_string())
+            .trim()
+            .to_ascii_uppercase();
+        let amount_minor: Option<i64> = find_decimal_text_field(&attrs, &["amount_minor"])
+            .and_then(|raw| parse_minor_text(&raw))
             .or_else(|| {
-                find_number_field(&attrs, &["amount_minor"]).map(|minor| minor / 100.0)
+                find_decimal_text_field(
+                    &attrs,
+                    &["amount", "price", "monthly_cost", "annual_cost"],
+                )
+                .and_then(|raw| spend_guard::parse_amount_major_to_minor(&currency, &raw).ok())
             });
+        let amount_major: Option<String> = amount_minor
+            .and_then(|minor| spend_guard::format_amount_minor_to_major(&currency, minor).ok());
         let plan = find_string_field(&attrs, &["plan", "tier", "subscription_plan"]);
 
         let is_billing_relevant = billing_cycle.is_some()
             || renewal_date.is_some()
-            || amount.is_some()
+            || amount_minor.is_some()
             || plan.is_some()
             || matches!(etype.as_str(), "card" | "server" | "domain");
 
         if !is_billing_relevant {
             continue;
         }
-        if let Some(val) = amount {
-            *totals_by_currency
-                .entry(currency.to_ascii_uppercase())
-                .or_insert(0.0) += val;
+        if let Some(minor) = amount_minor {
+            let entry = totals_minor_by_currency
+                .entry(currency.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(minor);
         }
         items.push(json!({
             "entity_id": id,
@@ -780,15 +793,23 @@ fn query_billing(
             "plan": plan,
             "billing_cycle": billing_cycle,
             "renewal_date": renewal_date,
-            "currency": currency.to_ascii_uppercase(),
-            "amount": amount,
+            "currency": currency,
+            "amount_minor": amount_minor,
+            "amount_major": amount_major,
         }));
+    }
+    for (currency, minor) in &totals_minor_by_currency {
+        if let Ok(major) = spend_guard::format_amount_minor_to_major(currency, *minor) {
+            totals_major_by_currency.insert(currency.clone(), major);
+        }
     }
 
     Ok(json!({
         "mode": "billing",
         "total_count": items.len(),
-        "totals_by_currency": totals_by_currency,
+        "totals_by_currency": totals_major_by_currency,
+        "totals_major_by_currency": totals_major_by_currency,
+        "totals_minor_by_currency": totals_minor_by_currency,
         "items": items,
     }))
 }
@@ -948,32 +969,48 @@ fn find_string_field(node: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
-fn find_number_field(node: &Value, keys: &[&str]) -> Option<f64> {
+fn find_decimal_text_field(node: &Value, keys: &[&str]) -> Option<String> {
     match node {
         Value::Object(map) => {
             for k in keys {
                 if let Some(v) = map.get(*k) {
-                    if let Some(n) = v.as_f64() {
-                        return Some(n);
-                    }
-                    if let Some(s) = v.as_str() {
-                        if let Ok(n) = s.trim().parse::<f64>() {
-                            return Some(n);
+                    match v {
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
+                            }
                         }
+                        Value::Number(n) => return Some(n.to_string()),
+                        _ => {}
                     }
                 }
             }
             for (_, v) in map {
-                if v.is_object() {
-                    if let Some(found) = find_number_field(v, keys) {
+                if v.is_object() || v.is_array() {
+                    if let Some(found) = find_decimal_text_field(v, keys) {
                         return Some(found);
                     }
                 }
             }
             None
         }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_decimal_text_field(item, keys)),
         _ => None,
     }
+}
+
+fn parse_minor_text(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        || trimmed.len() > 18
+    {
+        return None;
+    }
+    trimmed.parse::<i64>().ok().filter(|v| *v > 0)
 }
 
 /// 2. `vault.scan`（L0/L1）：白名单项目密钥扫描 + `.anchorvault.json` 差异 / Airlock 文本解析。
@@ -1400,21 +1437,142 @@ pub fn vault_probe(
     }
 }
 
-/// 4. `vault.stage`（L1）：幂等暂存提案入口（防重复刷单，强制 `StagingSource::Mcp` 或 `Ide`）。
+const STATIC_STAGE_REQUEST_KEYS: &[&str] = &[
+    "default",
+    "static",
+    "global",
+    "const",
+    "constant",
+    "retry",
+    "idempotent",
+    "fixed",
+    "none",
+    "null",
+    "undefined",
+    "key",
+    "request_key",
+    "idempotency_key",
+    "placeholder",
+];
+
+fn stage_validation_error(message: impl Into<String>, detail: &str) -> IpcError {
+    IpcError {
+        code: IpcErrorCode::ValidationFailed,
+        message: message.into(),
+        detail: Some(detail.to_string()),
+    }
+}
+
+/// WO-P0-03 · 校验 `vault.stage` 逐次请求幂等键（`request_key` / 兼容 `idempotency_key`）：
+/// 拒绝空值、过短（< 8）或明显静态常量键（default/static/global/const/retry 等）。
+pub fn validate_stage_request_key(raw: &str) -> Result<String, IpcError> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err(stage_validation_error(
+            "request_key 不能为空",
+            "STAGE_REQUEST_KEY_INVALID",
+        ));
+    }
+    if key.len() < 8 || key.len() > 128 {
+        return Err(stage_validation_error(
+            "request_key 长度须为 8..=128 字符（逐次请求唯一，禁止复用静态常量键）",
+            "STAGE_REQUEST_KEY_INVALID",
+        ));
+    }
+    let lower = key.to_ascii_lowercase();
+    if STATIC_STAGE_REQUEST_KEYS.contains(&lower.as_str()) {
+        return Err(stage_validation_error(
+            format!("request_key 禁止使用明显静态常量键: {key}"),
+            "STAGE_REQUEST_KEY_INVALID",
+        ));
+    }
+    let mut chars = key.chars();
+    if let Some(first) = chars.next() {
+        if chars.all(|c| c == first) {
+            return Err(stage_validation_error(
+                "request_key 不得为单字符重复（低熵静态键）",
+                "STAGE_REQUEST_KEY_INVALID",
+            ));
+        }
+    }
+    Ok(key.to_string())
+}
+
+fn extract_stage_request_key(args: &Value) -> Result<Option<String>, IpcError> {
+    let Some(raw_val) = args
+        .get("request_key")
+        .or_else(|| args.get("idempotency_key"))
+    else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    let raw = raw_val.as_str().ok_or_else(|| {
+        stage_validation_error("request_key 必须为字符串", "STAGE_REQUEST_KEY_INVALID")
+    })?;
+    validate_stage_request_key(raw).map(Some)
+}
+
+fn proposal_target_entity_ids(req: &CreateStagingProposalRequest) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(target) = req
+        .target_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(target.to_string());
+    }
+    for item in &req.payload.entity_items {
+        if item.action == StagingAction::Create {
+            continue;
+        }
+        if let Some(target) = item
+            .target_entity_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(target.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 4. `vault.stage`（L1）：逐次 `request_key` 幂等 + `expected_etag` 乐观并发锁暂存入口（防重复刷单与静默覆盖人类改动）。
 pub fn vault_stage(
     db: &SqlCipherDb,
     cold: &ColdStore,
     args: &Value,
     default_source: StagingSource,
 ) -> Result<Value, IpcError> {
-    let idempotency_key = args
-        .get("idempotency_key")
-        .and_then(|v| v.as_str())
+    // 轴 2：`vault.stage` 永久锁死 `each`，standing/session 降级一律 Fail-Closed。
+    if let Some(raw_tier) = args
+        .get("approval_tier")
+        .or_else(|| args.get("approval_mode"))
+        .and_then(Value::as_str)
+    {
+        let tier = http_proxy::ApprovalTier::parse(raw_tier).ok_or_else(|| {
+            stage_validation_error("approval_tier 非法", "APPROVAL_TIER_INVALID")
+        })?;
+        http_proxy::assert_tool_approval_tier("vault.stage", tier, args)?;
+    }
+
+    let request_key = extract_stage_request_key(args)?;
+    let client_namespace = args
+        .get("client_id")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .unwrap_or("mcp");
+    let cache_key = request_key
+        .as_ref()
+        .map(|key| format!("{client_namespace}::{key}"));
 
-    if let Some(ref key) = idempotency_key {
+    if let Some(ref key) = cache_key {
         let guard = stage_idempotency_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1447,6 +1605,82 @@ pub fn vault_stage(
         },
     };
 
+    let expected_etag = args
+        .get("expected_etag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut resolved_target_etag: Option<String> = None;
+    if let Some(ref etag) = expected_etag {
+        if etag.chars().count() > 128 {
+            return Err(stage_validation_error(
+                "expected_etag 长度不得超过 128 字符",
+                "STAGE_ETAG_INVALID",
+            ));
+        }
+        let targets = proposal_target_entity_ids(&req);
+        if targets.is_empty() {
+            return Err(stage_validation_error(
+                "expected_etag 需要提案包含至少一个已存在目标实体",
+                "STAGE_ETAG_INVALID",
+            ));
+        }
+        for target in &targets {
+            let current_etag = staging::entity_etag(db.conn(), target)?;
+            if &current_etag != etag {
+                return Err(staging::stale_entity_etag_conflict(format!(
+                    "目标实体 {target} 的 expected_etag 已过期（期望 {etag}，当前 {current_etag}），拒绝静默覆盖人类改动"
+                )));
+            }
+            resolved_target_etag = Some(current_etag);
+            let current_rev = staging::entity_revision(db.conn(), target)?;
+            if req
+                .target_entity_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| t == target.as_str())
+            {
+                match req.expected_target_revision.as_deref().map(str::trim) {
+                    Some(existing) if existing != current_rev => {
+                        return Err(staging::stale_entity_etag_conflict(format!(
+                            "目标实体 {target} 版本锚点已过期（期望 {existing}，当前 {current_rev}）"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => req.expected_target_revision = Some(current_rev.clone()),
+                }
+            }
+            for item in req.payload.entity_items.iter_mut() {
+                if item.action == StagingAction::Create {
+                    continue;
+                }
+                if item.target_entity_id.as_deref().map(str::trim) != Some(target.as_str()) {
+                    continue;
+                }
+                match item
+                    .expected_target_revision
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    Some(existing) if existing != current_rev => {
+                        return Err(staging::stale_entity_etag_conflict(format!(
+                            "目标实体 {target} 项版本锚点已过期（期望 {existing}，当前 {current_rev}）"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => item.expected_target_revision = Some(current_rev.clone()),
+                }
+            }
+        }
+    }
+
+    if resolved_target_etag.is_none() {
+        if let Some(target) = proposal_target_entity_ids(&req).first() {
+            resolved_target_etag = staging::entity_etag(db.conn(), target).ok();
+        }
+    }
+
     let _queue_guard = stage_queue_mutex()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -1457,12 +1691,15 @@ pub fn vault_stage(
         "status": proposal.status,
         "source": proposal.source,
         "action": proposal.action,
-        "idempotency_key": idempotency_key,
+        "request_key": request_key,
+        "idempotency_key": request_key,
+        "expected_etag": expected_etag,
+        "etag": resolved_target_etag,
         "deduplicated": false,
         "created_at": proposal.created_at,
     });
 
-    if let Some(key) = idempotency_key {
+    if let Some(key) = cache_key {
         let mut guard = stage_idempotency_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner());

@@ -2843,3 +2843,963 @@
         runtime.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn init_p0_03_session(
+        mgr: &McpHostManager,
+        provider: &VaultRuntimeMcpProvider<'_>,
+        client_id: &str,
+        client_name: &str,
+        profile: McpClientProfile,
+        now_ms: i64,
+    ) -> Option<AuthenticatedMcpClient> {
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .add_whitelisted_client_with_profile(client_id, client_name, profile, now_ms)
+            .unwrap();
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            mgr,
+            provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": client_id, "handshake_token": token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(init.get("error").is_none(), "init failed: {init}");
+        session
+    }
+
+    fn call_p0_03_tool(
+        mgr: &McpHostManager,
+        provider: &VaultRuntimeMcpProvider<'_>,
+        session: &mut Option<AuthenticatedMcpClient>,
+        id: u64,
+        name: &str,
+        arguments: Value,
+        now_ms: i64,
+    ) -> Value {
+        handle_mcp_jsonrpc_line(
+            mgr,
+            provider,
+            session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string(),
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn p0_03_standing_forbidden_for_mutation_tools_and_standing_readonly_audited() {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir("p0_03_standing");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let now_ms = 1_810_000_000_000i64;
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mgr = McpHostManager::new();
+        let mut session = init_p0_03_session(
+            &mgr,
+            &provider,
+            "p003-admin",
+            "P003 Admin",
+            McpClientProfile::AdminCurator,
+            now_ms,
+        );
+
+        let forbidden_cases: Vec<(&str, Value)> = vec![
+            (
+                "vault.stage",
+                json!({ "proposal": {}, "approval_tier": "standing" }),
+            ),
+            (
+                "payment.spend_request",
+                json!({
+                    "idempotency_key": "p003-pay-standing",
+                    "merchant_name": "Example Shop",
+                    "merchant_origin": "https://shop.example.com",
+                    "currency": "USD",
+                    "amount_major": "12.34",
+                    "approval_tier": "standing"
+                }),
+            ),
+            (
+                "exec.cli",
+                json!({ "program": "git", "args": ["status"], "approval_tier": "standing" }),
+            ),
+            (
+                "vault.browser_autofill",
+                json!({ "target_url": "https://example.com/login", "approval_tier": "standing" }),
+            ),
+            (
+                "vault.request_blind_handle",
+                json!({
+                    "entity_id": "ent_x",
+                    "secret_kind": "password",
+                    "env_var_name": "AV_X",
+                    "allowed_program": "git",
+                    "approval_tier": "standing"
+                }),
+            ),
+            (
+                "exec.http",
+                json!({
+                    "entity_id": "ent_x",
+                    "secret_kind": "api_key",
+                    "method": "POST",
+                    "url": "https://api.example.com/v1/read",
+                    "approval_tier": "standing"
+                }),
+            ),
+        ];
+        for (idx, (tool, args)) in forbidden_cases.into_iter().enumerate() {
+            let resp = call_p0_03_tool(
+                &mgr,
+                &provider,
+                &mut session,
+                10 + idx as u64,
+                tool,
+                args,
+                now_ms,
+            );
+            assert_eq!(
+                resp["error"]["data"]["ipc_code"], "validation_failed",
+                "tool={tool} resp={resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "STANDING_FORBIDDEN_FOR_MUTATION",
+                "tool={tool} resp={resp}"
+            );
+        }
+
+        // L0 唯读 vault.query 允许 standing 免弹，并写非敏 audit_chain_events
+        let query_resp = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            30,
+            "vault.query",
+            json!({ "mode": "entities", "approval_tier": "standing" }),
+            now_ms,
+        );
+        assert!(
+            query_resp.get("error").is_none(),
+            "standing vault.query failed: {query_resp}"
+        );
+        let audited = runtime
+            .with_session(|s| {
+                s.db.query_i64(
+                    "SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = 'mcp_standing_auto_readonly';",
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(
+            audited, 1,
+            "standing L0 must append non-sensitive audit_chain_events"
+        );
+        let status = mgr.status(false, now_ms + 10);
+        assert!(
+            status
+                .recent_audit
+                .iter()
+                .any(|e| e.action == "vault.query" && e.outcome == "standing_auto"),
+            "missing standing_auto audit: {:?}",
+            status.recent_audit
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_payment_spend_request_fixed_point_amount_dual_column_guard() {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir("p0_03_payment");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let now_ms = 1_811_000_000_000i64;
+        runtime
+            .with_session(|s| {
+                crate::core::spend_guard::set_spend_guard_limits(
+                    &s.db,
+                    &crate::core::spend_guard::SpendGuardLimitsInput {
+                        single_tx_limit_minor: 1_000_000,
+                        daily_limit_minor: 5_000_000,
+                        currency: "USD".to_string(),
+                        allowed_merchant_origins: vec!["https://shop.example.com".to_string()],
+                        blocked_merchant_origins: Vec::new(),
+                    },
+                    now_ms,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mgr = McpHostManager::new();
+        let mut session = init_p0_03_session(
+            &mgr,
+            &provider,
+            "p003-pay",
+            "P003 Pay",
+            McpClientProfile::AdminCurator,
+            now_ms,
+        );
+
+        let ok = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            2,
+            "payment.spend_request",
+            json!({
+                "idempotency_key": "p003-pay-0001",
+                "merchant_name": "Example Shop",
+                "merchant_origin": "https://shop.example.com",
+                "currency": "USD",
+                "amount_major": "12.34"
+            }),
+            now_ms,
+        );
+        assert!(ok.get("error").is_none(), "payment ok failed: {ok}");
+        let payload = &ok["result"]["content"][0]["json"];
+        assert_eq!(payload["amount_minor"], 1234);
+        assert_eq!(payload["amount_major"], "12.34");
+        assert_eq!(payload["currency"], "USD");
+        assert_eq!(payload["status"], "pending");
+        let db_minor = runtime
+            .with_session(|s| {
+                s.db.query_i64(
+                    "SELECT amount_minor FROM spend_requests WHERE idempotency_key = 'p003-pay-0001';",
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(db_minor, 1234);
+        let audited = runtime
+            .with_session(|s| {
+                s.db.query_i64(
+                    "SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = 'mcp_payment_spend_request';",
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(audited, 1);
+
+        let mismatch = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            3,
+            "payment.spend_request",
+            json!({
+                "idempotency_key": "p003-pay-0002",
+                "merchant_name": "Example Shop",
+                "merchant_origin": "https://shop.example.com",
+                "currency": "USD",
+                "amount_major": "12.34",
+                "amount_minor": 123400
+            }),
+            now_ms,
+        );
+        assert_eq!(
+            mismatch["error"]["data"]["ipc_code"], "validation_failed",
+            "mismatch={mismatch}"
+        );
+        assert_eq!(mismatch["error"]["data"]["detail"], "AMOUNT_UNIT_MISMATCH");
+
+        let jpy = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            4,
+            "payment.spend_request",
+            json!({
+                "idempotency_key": "p003-pay-0003",
+                "merchant_name": "Example Shop",
+                "merchant_origin": "https://shop.example.com",
+                "currency": "JPY",
+                "amount_major": "100.5"
+            }),
+            now_ms,
+        );
+        assert_eq!(jpy["error"]["data"]["ipc_code"], "validation_failed", "jpy={jpy}");
+        assert_eq!(jpy["error"]["data"]["detail"], "AMOUNT_PRECISION_INVALID");
+
+        let consistent = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            5,
+            "payment.spend_request",
+            json!({
+                "idempotency_key": "p003-pay-0004",
+                "merchant_name": "Example Shop",
+                "merchant_origin": "https://shop.example.com",
+                "currency": "USD",
+                "amount_major": "12.34",
+                "amount_minor": 1234
+            }),
+            now_ms,
+        );
+        assert!(consistent.get("error").is_none(), "consistent failed: {consistent}");
+        let standing = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            6,
+            "payment.spend_request",
+            json!({
+                "idempotency_key": "p003-pay-0005",
+                "merchant_name": "Example Shop",
+                "merchant_origin": "https://shop.example.com",
+                "currency": "USD",
+                "amount_major": "12.34",
+                "approval_tier": "standing"
+            }),
+            now_ms,
+        );
+        assert_eq!(
+            standing["error"]["data"]["detail"],
+            "STANDING_FORBIDDEN_FOR_MUTATION"
+        );
+        let rows = runtime
+            .with_session(|s| {
+                s.db.query_i64("SELECT COUNT(*) FROM spend_requests;")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(rows, 2, "only the two accepted requests should persist");
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_exec_cli_session_lease_binds_argv_and_clears_on_lock() {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir("p0_03_exec_cli_lease");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Git Session Target", "DummyGitSecret!2026");
+        let now_ms = 1_812_000_000_000i64;
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mgr = McpHostManager::new();
+        let mut session = init_p0_03_session(
+            &mgr,
+            &provider,
+            "p003-cli",
+            "P003 CLI",
+            McpClientProfile::DevBlindExec,
+            now_ms,
+        );
+
+        let req = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            2,
+            "vault.request_blind_handle",
+            json!({
+                "entity_id": entity_id,
+                "secret_kind": "password",
+                "env_var_name": "AV_P003_SESSION_SECRET",
+                "allowed_program": "git",
+                "args": ["status"],
+                "action_summary": "验收：绑定 git status 会话租约",
+                "approval_tier": "session"
+            }),
+            now_ms,
+        );
+        assert!(req.get("error").is_none(), "request_blind_handle failed: {req}");
+        let request_id = req["result"]["content"][0]["json"]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pending = mgr.list_pending_auth(now_ms);
+        assert_eq!(pending.len(), 1);
+        let summary = pending[0].action_summary.clone();
+        assert!(summary.contains("[av:tier=session]"), "summary={summary}");
+        assert!(summary.contains("[av:argv_sha256="), "summary={summary}");
+        assert!(summary.contains("[av:session_hash="), "summary={summary}");
+        let resolved = mgr
+            .resolve_pending_auth_with_lease(&request_id, true, None, Some(15), now_ms + 1)
+            .unwrap();
+        assert!(resolved.approved);
+        let leases = mgr.list_session_approval_leases(now_ms + 1);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].scope, http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI);
+
+        let exec_args = |argv: Vec<&str>, program: &str| {
+            json!({
+                "program": program,
+                "args": argv,
+                "entity_id": entity_id,
+                "secret_kind": "password",
+                "env_var_name": "AV_P003_SESSION_SECRET",
+                "approval_tier": "session",
+                "timeout_secs": 20
+            })
+        };
+        let ok = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            3,
+            "exec.cli",
+            exec_args(vec!["status"], "git"),
+            now_ms + 2,
+        );
+        assert!(ok.get("error").is_none(), "exec.cli session lease failed: {ok}");
+        assert_eq!(ok["result"]["content"][0]["json"]["exit_code"], 0);
+        let status = mgr.status(false, now_ms + 3);
+        assert!(
+            status.recent_audit.iter().any(|e| {
+                e.action == "exec.cli" && e.outcome == "ok" && e.detail.contains("session 租约")
+            }),
+            "recent={:?}",
+            status.recent_audit
+        );
+        let audited = runtime
+            .with_session(|s| {
+                s.db.query_i64(
+                    "SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = 'mcp_exec_cli_session_lease';",
+                )
+                .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(audited, 1, "session lease exec must append audit_chain_events");
+
+        let changed_flag = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            4,
+            "exec.cli",
+            exec_args(vec!["status", "--ignored"], "git"),
+            now_ms + 4,
+        );
+        assert_eq!(
+            changed_flag["error"]["data"]["ipc_code"], "forbidden",
+            "changed_flag={changed_flag}"
+        );
+        assert_eq!(
+            changed_flag["error"]["data"]["detail"],
+            "SESSION_APPROVAL_REQUIRED"
+        );
+        let changed_program = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            5,
+            "exec.cli",
+            exec_args(vec!["status"], "curl"),
+            now_ms + 5,
+        );
+        assert_eq!(
+            changed_program["error"]["data"]["detail"],
+            "SESSION_APPROVAL_REQUIRED"
+        );
+
+        mgr.stop(now_ms + 10);
+        assert!(mgr.list_session_approval_leases(now_ms + 10).is_empty());
+        assert!(!mgr.has_active_session_approval_scope(
+            "p003-cli",
+            http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI,
+            now_ms + 10
+        ));
+        let after_lock = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            6,
+            "exec.cli",
+            exec_args(vec!["status"], "git"),
+            now_ms + 11,
+        );
+        assert_eq!(
+            after_lock["error"]["data"]["detail"], "MCP_HOST_DISABLED",
+            "after_lock={after_lock}"
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_vault_stage_request_key_idempotency_and_expected_etag_optimistic_lock() {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir("p0_03_stage_etag");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Stage Target", "StageSecret!2026");
+        let now_ms = 1_813_000_000_000i64;
+        let etag_v1 = runtime
+            .with_session(|s| crate::core::staging::entity_etag(s.db.conn(), &entity_id))
+            .unwrap();
+        assert!(etag_v1.starts_with("etag_v1_"), "etag={etag_v1}");
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mgr = McpHostManager::new();
+        let mut session = init_p0_03_session(
+            &mgr,
+            &provider,
+            "p003-stage",
+            "P003 Stage",
+            McpClientProfile::AdminCurator,
+            now_ms,
+        );
+
+        let proposal = |expected_rev: &str| {
+            json!({
+                "source": "mcp",
+                "actor": "agent",
+                "action": "update",
+                "payload": {
+                    "entity_items": [{
+                        "item_id": "item_p003_stage",
+                        "action": "update",
+                        "target_entity_id": entity_id,
+                        "expected_target_revision": expected_rev,
+                        "entity_type": "platform_account",
+                        "field_patches": [{
+                            "field_path": "attributes.notes",
+                            "op": "set",
+                            "value": "staged by p0-03"
+                        }]
+                    }],
+                    "edge_items": [],
+                    "note": "p0-03 stage"
+                }
+            })
+        };
+        let stage_args = |req_key: &str, etag: &str, rev: &str| {
+            json!({
+                "request_key": req_key,
+                "expected_etag": etag,
+                "proposal": proposal(rev)
+            })
+        };
+
+        let first = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            2,
+            "vault.stage",
+            stage_args("p003-stage-0001", &etag_v1, "rev_1"),
+            now_ms,
+        );
+        assert!(first.get("error").is_none(), "first stage failed: {first}");
+        let first_json = &first["result"]["content"][0]["json"];
+        let proposal_id = first_json["proposal_id"].as_str().unwrap().to_string();
+        assert_eq!(first_json["deduplicated"], false);
+        assert_eq!(first_json["request_key"], "p003-stage-0001");
+        assert_eq!(first_json["etag"], etag_v1);
+
+        let second = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            3,
+            "vault.stage",
+            stage_args("p003-stage-0001", &etag_v1, "rev_1"),
+            now_ms + 1,
+        );
+        assert!(second.get("error").is_none(), "replay stage failed: {second}");
+        assert_eq!(
+            second["result"]["content"][0]["json"]["proposal_id"],
+            proposal_id
+        );
+        assert_eq!(
+            second["result"]["content"][0]["json"]["deduplicated"],
+            true
+        );
+        let staged_rows = runtime
+            .with_session(|s| {
+                s.db.query_i64(&format!(
+                    "SELECT COUNT(*) FROM staging_proposals WHERE id = '{proposal_id}';"
+                ))
+                .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(staged_rows, 1);
+
+        for (idx, bad_key) in ["default", "static", "global", "const", "retry", "abc", ""]
+            .into_iter()
+            .enumerate()
+        {
+            let resp = call_p0_03_tool(
+                &mgr,
+                &provider,
+                &mut session,
+                10 + idx as u64,
+                "vault.stage",
+                json!({
+                    "request_key": bad_key,
+                    "expected_etag": etag_v1,
+                    "proposal": proposal("rev_1")
+                }),
+                now_ms + 2,
+            );
+            assert_eq!(
+                resp["error"]["data"]["ipc_code"], "validation_failed",
+                "key={bad_key} resp={resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "STAGE_REQUEST_KEY_INVALID",
+                "key={bad_key}"
+            );
+        }
+
+        // 人类原地编辑 -> 旧 expected_etag 暂存 100% Conflict(STALE_ENTITY_ETAG)
+        runtime
+            .with_session(|s| {
+                s.db.conn()
+                    .execute(
+                        "UPDATE entities SET version = version + 1, updated_at = updated_at + 1 WHERE id = ?1;",
+                        rusqlite::params![entity_id.as_str()],
+                    )
+                    .map_err(|e| IpcError::storage(e.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+        let stale_stage = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            20,
+            "vault.stage",
+            stage_args("p003-stage-0002", &etag_v1, "rev_1"),
+            now_ms + 3,
+        );
+        assert_eq!(
+            stale_stage["error"]["data"]["ipc_code"], "conflict",
+            "stale_stage={stale_stage}"
+        );
+        assert_eq!(
+            stale_stage["error"]["data"]["detail"],
+            "STALE_ENTITY_ETAG"
+        );
+
+        // 提交端：先用新 etag 暂存，再原地编辑实体，批准时 100% Conflict(STALE_ENTITY_ETAG)
+        let etag_v2 = runtime
+            .with_session(|s| crate::core::staging::entity_etag(s.db.conn(), &entity_id))
+            .unwrap();
+        let staged_v2 = call_p0_03_tool(
+            &mgr,
+            &provider,
+            &mut session,
+            21,
+            "vault.stage",
+            stage_args("p003-stage-0003", &etag_v2, "rev_2"),
+            now_ms + 4,
+        );
+        assert!(staged_v2.get("error").is_none(), "stage v2 failed: {staged_v2}");
+        let proposal_id_v2 = staged_v2["result"]["content"][0]["json"]["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        runtime
+            .with_session(|s| {
+                s.db.conn()
+                    .execute(
+                        "UPDATE entities SET version = version + 1 WHERE id = ?1;",
+                        rusqlite::params![entity_id.as_str()],
+                    )
+                    .map_err(|e| IpcError::storage(e.to_string()))?;
+                Ok(())
+            })
+            .unwrap();
+        let commit_err = runtime
+            .with_session(|s| {
+                crate::core::staging::resolve_staging_proposal(
+                    &s.db,
+                    &s.cold,
+                    &crate::ipc::ResolveStagingRequest {
+                        proposal_id: proposal_id_v2.clone(),
+                        action: crate::ipc::ResolveStagingAction::Approve,
+                        selection: None,
+                        expected_target_revision: Some("rev_2".to_string()),
+                        resolved_by: None,
+                        note: None,
+                        conflict_resolutions: Vec::new(),
+                    },
+                )
+            })
+            .unwrap_err();
+        assert_eq!(commit_err.code, crate::ipc::IpcErrorCode::Conflict);
+        assert_eq!(commit_err.detail.as_deref(), Some("STALE_ENTITY_ETAG"));
+        let total_staged = runtime
+            .with_session(|s| {
+                s.db.query_i64("SELECT COUNT(*) FROM staging_proposals;")
+                    .map_err(|e| IpcError::storage(e.to_string()))
+            })
+            .unwrap();
+        assert_eq!(total_staged, 2, "stale stage must not insert dirty rows");
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_inject_env_session_lease_binds_argv_and_binding_pointers() {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir("p0_03_inject_env_lease");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Bridge Target", "BridgeSecret!2026");
+        let now_ms = 1_814_000_000_000i64;
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mgr = McpHostManager::new();
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .upsert_coding_shield_client("cursor", &[entity_id.clone()], now_ms)
+            .unwrap();
+        let client_id = crate::core::mcp_server::coding_shield_client_id("cursor");
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": client_id, "handshake_token": token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(init.get("error").is_none(), "init={init}");
+
+        let pointer = format!("av://{entity_id}/password");
+        let bindings = vec![format!("OPENAI_API_KEY={pointer}")];
+        let argv = vec!["git".to_string(), "status".to_string()];
+        let argv_sha = blind_exec::argv_sha256_from_array(&argv).unwrap();
+        let binding_sha = blind_exec::session_binding_sha256(&argv_sha, &bindings).unwrap();
+        mgr.issue_session_approval_lease(
+            &client_id,
+            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+            &binding_sha,
+            15 * 60 * 1000,
+            now_ms,
+            "bridge inject-env git status",
+        )
+        .unwrap();
+
+        let resolve_frame = |id: u64,
+                             argv: &[&str],
+                             claimed_argv_sha: Option<&str>,
+                             claimed_binding_sha: Option<&str>,
+                             ptr: &str| {
+            let argv_vec: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let computed_argv = blind_exec::argv_sha256_from_array(&argv_vec).unwrap();
+            let computed_binding = blind_exec::session_binding_sha256(
+                &computed_argv,
+                &[format!("OPENAI_API_KEY={ptr}")],
+            )
+            .unwrap();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "coding_shield/resolve_env",
+                "params": {
+                    "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": ptr }],
+                    "argv": argv_vec,
+                    "argv_sha256": claimed_argv_sha.unwrap_or(computed_argv.as_str()),
+                    "binding_sha256": claimed_binding_sha.unwrap_or(computed_binding.as_str()),
+                    "approval_tier": "session"
+                }
+            })
+            .to_string()
+        };
+
+        let ok = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(2, &["git", "status"], None, None, &pointer),
+            now_ms + 1,
+        );
+        assert!(ok.get("error").is_none(), "resolve_env ok failed: {ok}");
+        assert_eq!(ok["result"]["resolved"]["OPENAI_API_KEY"], "BridgeSecret!2026");
+
+        let changed = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(
+                3,
+                &["git", "status", "--ignored"],
+                None,
+                None,
+                &pointer,
+            ),
+            now_ms + 2,
+        );
+        assert_eq!(
+            changed["error"]["data"]["ipc_code"], "forbidden",
+            "changed={changed}"
+        );
+        assert_eq!(
+            changed["error"]["data"]["detail"],
+            "SESSION_APPROVAL_REQUIRED"
+        );
+
+        let forged = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(
+                4,
+                &["git", "status", "--ignored"],
+                Some(&argv_sha),
+                None,
+                &pointer,
+            ),
+            now_ms + 3,
+        );
+        assert_eq!(forged["error"]["data"]["detail"], "ARGV_HASH_MISMATCH");
+
+        let other_pointer = format!("av://{entity_id}/api_key");
+        let other_ptr_resp = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(5, &["git", "status"], None, None, &other_pointer),
+            now_ms + 4,
+        );
+        assert_eq!(
+            other_ptr_resp["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED",
+            "other_ptr={other_ptr_resp}"
+        );
+
+        // 锁屏 stop() 瞬间租约清零：不再命中 session 租约，回退既有 coding_shield 专用白名单通道
+        mgr.stop(now_ms + 50);
+        assert!(mgr.list_session_approval_leases(now_ms + 50).is_empty());
+        assert!(!mgr.has_active_session_approval_scope(
+            &client_id,
+            http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+            now_ms + 50
+        ));
+        mgr.set_enabled(true, now_ms + 51);
+        let after_stop = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &resolve_frame(6, &["git", "status"], None, None, &pointer),
+            now_ms + 51,
+        );
+        assert!(
+            after_stop.get("error").is_none(),
+            "after stop should fall back to legacy allowlisted path: {after_stop}"
+        );
+        assert_eq!(
+            after_stop["result"]["resolved"]["OPENAI_API_KEY"],
+            "BridgeSecret!2026"
+        );
+        let stop_status = mgr.status(false, now_ms + 52);
+        assert!(
+            stop_status.recent_audit.iter().any(|e| {
+                e.action == "coding_shield/resolve_env"
+                    && e.outcome == "ok"
+                    && !e.detail.contains("session_lease")
+            }),
+            "lease must be cleared after stop: {:?}",
+            stop_status.recent_audit
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_admin_curator_catalog_registers_payment_spend_request_with_schema_and_hash() {
+        let catalog = super::catalog::mcp_tools_catalog(McpClientProfile::AdminCurator);
+        let tools = catalog["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            19,
+            "AdminCurator 保持 19 工具配额（payment.spend_request 占用 legacy vault.propose_change 目录槽位）"
+        );
+        let payment = tools
+            .iter()
+            .find(|t| t["name"] == "payment.spend_request")
+            .expect("payment.spend_request must be registered");
+        assert_eq!(
+            payment["inputSchema"]["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        let ann = &payment["annotations"];
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(ann[key].is_boolean(), "missing 4-dim annotation {key}: {payment}");
+        }
+        assert_eq!(ann["readOnlyHint"], false);
+        assert_eq!(ann["destructiveHint"], true);
+        assert_eq!(ann["openWorldHint"], false);
+        assert_eq!(
+            payment["inputSchema"]["properties"]["amount_major"]["type"],
+            json!(["string", "number"])
+        );
+        // 写入白名单保留两者：AdminCurator 仍可调用 legacy propose_change（仅目录投影让位配额）
+        assert!(super::catalog::is_tool_allowed_for_profile(
+            "vault.propose_change",
+            McpClientProfile::AdminCurator
+        ));
+        assert!(super::catalog::is_tool_allowed_for_profile(
+            "payment.spend_request",
+            McpClientProfile::AdminCurator
+        ));
+        assert!(super::catalog::is_tool_allowed_for_profile(
+            "payment.spend_request",
+            McpClientProfile::DevBlindExec
+        ));
+        assert!(!super::catalog::is_tool_allowed_for_profile(
+            "payment.spend_request",
+            McpClientProfile::ReadonlyAudit
+        ));
+
+        // DevBlindExec 维持最小权限目录：18 工具既有契约不回归（payment 可调用但不在目录投影内）
+        let dev = super::catalog::mcp_tools_catalog(McpClientProfile::DevBlindExec);
+        let dev_tools = dev["tools"].as_array().unwrap();
+        assert_eq!(dev_tools.len(), 18);
+        assert!(dev_tools.iter().all(|t| t["name"] != "payment.spend_request"));
+        let ro = super::catalog::mcp_tools_catalog(McpClientProfile::ReadonlyAudit);
+        assert_eq!(ro["tools"].as_array().unwrap().len(), 8);
+
+        // catalog_sha256 确定性（AdminCurator 新增工具后 64-hex 稳定）
+        let h1 = super::catalog::mcp_catalog_sha256(McpClientProfile::AdminCurator);
+        let h2 = super::catalog::mcp_catalog_sha256(McpClientProfile::AdminCurator);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert!(h1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }

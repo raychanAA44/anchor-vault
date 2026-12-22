@@ -9,6 +9,7 @@
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::core::audit_chain::append_audit_event;
 use crate::core::crypto;
@@ -24,6 +25,10 @@ pub const SPEND_TRACK_B_ONLY: &str = "SPEND_TRACK_B_ONLY";
 pub const SPEND_REQUEST_EXPIRED: &str = "SPEND_REQUEST_EXPIRED";
 pub const SPEND_REQUEST_ALREADY_RESOLVED: &str = "SPEND_REQUEST_ALREADY_RESOLVED";
 pub const SPEND_CURRENCY_MISMATCH: &str = "SPEND_CURRENCY_MISMATCH";
+pub const AMOUNT_UNIT_MISMATCH: &str = "AMOUNT_UNIT_MISMATCH";
+pub const AMOUNT_PRECISION_INVALID: &str = "AMOUNT_PRECISION_INVALID";
+pub const AMOUNT_MAJOR_INVALID: &str = "AMOUNT_MAJOR_INVALID";
+pub const AMOUNT_REQUIRED: &str = "AMOUNT_REQUIRED";
 pub const SPEND_LIMITS_ID: &str = "global";
 pub const DEFAULT_SPEND_REQUEST_TTL_MS: i64 = 15 * 60 * 1000;
 pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -325,6 +330,179 @@ fn normalize_currency(raw: &str) -> Result<String, IpcError> {
         ));
     }
     Ok(upper)
+}
+
+fn amount_validation_error(message: impl Into<String>, detail: &str) -> IpcError {
+    IpcError {
+        code: crate::ipc::IpcErrorCode::ValidationFailed,
+        message: message.into(),
+        detail: Some(detail.to_string()),
+    }
+}
+
+/// ISO-4217 最小货币单位小数位（纯整数表驱动，零浮点）：
+/// `JPY/KRW/VND` 0 位，`KWD/BHD/OMR` 3 位，其余常见币种（USD/CNY/EUR/HKD/GBP 等）2 位。
+pub fn currency_minor_unit_digits(currency: &str) -> Result<u8, IpcError> {
+    let code = normalize_currency(currency)?;
+    Ok(match code.as_str() {
+        "JPY" | "KRW" | "VND" | "CLP" | "ISK" => 0,
+        "KWD" | "BHD" | "OMR" | "JOD" | "TND" | "IQD" | "LYD" => 3,
+        _ => 2,
+    })
+}
+
+fn pow10_u64(exp: u8) -> Result<u64, IpcError> {
+    let mut out: u64 = 1;
+    for _ in 0..exp {
+        out = out
+            .checked_mul(10)
+            .ok_or_else(|| amount_validation_error("金额换算溢出", AMOUNT_MAJOR_INVALID))?;
+    }
+    Ok(out)
+}
+
+/// LLM 边界面主单位十进制字符串 → 最小货币单位整数（纯整数定点，严禁 `f64` 乘除）。
+/// * 拒绝空串、负号、科学计数法、下划线、千分位逗号与多小数点；
+/// * 小数位超过币种最小单位位数（如 `JPY` 传 `"100.5"`）100% 硬拒 `AMOUNT_PRECISION_INVALID`；
+/// * 结果必须为正整数（`> 0`）。
+pub fn parse_amount_major_to_minor(currency: &str, major: &str) -> Result<i64, IpcError> {
+    let digits = currency_minor_unit_digits(currency)?;
+    let trimmed = major.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(amount_validation_error(
+            "amount_major 不能为空且长度不得超过 32",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err(amount_validation_error(
+            "amount_major 必须为非负十进制数（不接受符号前缀）",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| !(b.is_ascii_digit() || b == b'.'))
+    {
+        return Err(amount_validation_error(
+            "amount_major 仅允许 ASCII 数字与单个小数点（禁用科学计数法/千分位）",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    let mut parts = trimmed.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return Err(amount_validation_error(
+            "amount_major 含多个小数点",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(amount_validation_error(
+            "amount_major 整数部分必须为纯 ASCII 数字",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    if let Some(frac) = frac_part {
+        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(amount_validation_error(
+                "amount_major 小数部分必须为纯 ASCII 数字",
+                AMOUNT_MAJOR_INVALID,
+            ));
+        }
+        if frac.len() > digits as usize {
+            return Err(amount_validation_error(
+                format!(
+                    "币种 {} 最小单位仅 {digits} 位小数，拒绝 amount_major={trimmed}（禁止截断/四舍五入）",
+                    currency.trim().to_ascii_uppercase()
+                ),
+                AMOUNT_PRECISION_INVALID,
+            ));
+        }
+    }
+    let scale = pow10_u64(digits)?;
+    let int_val: u64 = int_part
+        .parse()
+        .map_err(|_| amount_validation_error("amount_major 整数部分溢出", AMOUNT_MAJOR_INVALID))?;
+    let frac_str = frac_part.unwrap_or("");
+    let mut padded = String::with_capacity(digits as usize);
+    padded.push_str(frac_str);
+    while padded.len() < digits as usize {
+        padded.push('0');
+    }
+    let frac_val: u64 = if digits == 0 {
+        0
+    } else {
+        padded
+            .parse()
+            .map_err(|_| amount_validation_error("amount_major 小数部分非法", AMOUNT_MAJOR_INVALID))?
+    };
+    let minor_u64 = int_val
+        .checked_mul(scale)
+        .and_then(|v| v.checked_add(frac_val))
+        .ok_or_else(|| amount_validation_error("amount_major 换算溢出", AMOUNT_MAJOR_INVALID))?;
+    if minor_u64 == 0 || minor_u64 > i64::MAX as u64 {
+        return Err(amount_validation_error(
+            "amount_major 必须为正数且不超过 i64 上限",
+            AMOUNT_MAJOR_INVALID,
+        ));
+    }
+    Ok(minor_u64 as i64)
+}
+
+/// 最小货币单位整数 → 主单位十进制字符串（纯整数除法/取模，严禁 `f64`）。
+pub fn format_amount_minor_to_major(currency: &str, minor: i64) -> Result<String, IpcError> {
+    let digits = currency_minor_unit_digits(currency)?;
+    let sign = if minor < 0 { "-" } else { "" };
+    let abs = minor.unsigned_abs();
+    if digits == 0 {
+        return Ok(format!("{sign}{abs}"));
+    }
+    let scale = pow10_u64(digits)?;
+    let major = abs / scale;
+    let frac = abs % scale;
+    Ok(format!(
+        "{sign}{major}.{frac:0width$}",
+        width = digits as usize
+    ))
+}
+
+/// LLM 双栏校核：`amount_major` 与 `amount_minor` 同时存在时精确相等，否则 `AMOUNT_UNIT_MISMATCH`。
+pub fn reconcile_amount_unit(
+    currency: &str,
+    amount_major: Option<&str>,
+    amount_minor: Option<i64>,
+) -> Result<i64, IpcError> {
+    match (amount_major, amount_minor) {
+        (None, None) => Err(amount_validation_error(
+            "必须提供 amount_major 或 amount_minor 之一",
+            AMOUNT_REQUIRED,
+        )),
+        (Some(major), None) => parse_amount_major_to_minor(currency, major),
+        (None, Some(minor)) => {
+            if minor <= 0 {
+                return Err(amount_validation_error(
+                    "amount_minor 必须为正整数（最小货币单位）",
+                    "SPEND_INVALID_AMOUNT",
+                ));
+            }
+            Ok(minor)
+        }
+        (Some(major), Some(minor)) => {
+            let parsed = parse_amount_major_to_minor(currency, major)?;
+            if parsed != minor {
+                return Err(amount_validation_error(
+                    format!(
+                        "amount_major={major} 按 {} 定点换算为 {parsed} minor，与 amount_minor={minor} 不一致",
+                        currency.trim().to_ascii_uppercase()
+                    ),
+                    AMOUNT_UNIT_MISMATCH,
+                ));
+            }
+            Ok(minor)
+        }
+    }
 }
 
 fn normalize_origin_list_for_config(raw: &[String]) -> Result<Vec<String>, IpcError> {
@@ -688,6 +866,172 @@ pub fn submit_spend_request(
         .ok_or_else(|| IpcError::storage("Spend 请求写入后回读失败"))
 }
 
+fn amount_major_arg_text(args: &Value) -> Result<Option<String>, IpcError> {
+    match args.get("amount_major") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err(amount_validation_error(
+            "amount_major 必须为十进制字符串（或 JSON 数字）",
+            AMOUNT_MAJOR_INVALID,
+        )),
+    }
+}
+
+fn amount_minor_arg(args: &Value) -> Result<Option<i64>, IpcError> {
+    match args.get("amount_minor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| {
+            amount_validation_error(
+                "amount_minor 必须为整数（最小货币单位）",
+                "SPEND_INVALID_AMOUNT",
+            )
+        }),
+    }
+}
+
+/// WO-P0-03 · MCP `payment.spend_request` 边界面：双栏定点校核 + `each` 档位永久锁死 + 非敏审计链。
+pub fn handle_mcp_spend_request(
+    db: &SqlCipherDb,
+    client_id: &str,
+    args: &Value,
+    gate: &SpendGateContext,
+    now_ms: i64,
+) -> Result<Value, IpcError> {
+    use crate::core::mcp_server::http_proxy::{assert_tool_approval_tier, ApprovalTier};
+    if let Some(raw_tier) = args
+        .get("approval_tier")
+        .or_else(|| args.get("approval_mode"))
+        .and_then(Value::as_str)
+    {
+        let tier = ApprovalTier::parse(raw_tier).ok_or_else(|| {
+            amount_validation_error("approval_tier 非法", "APPROVAL_TIER_INVALID")
+        })?;
+        assert_tool_approval_tier("payment.spend_request", tier, args)?;
+    }
+
+    let currency = args
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let amount_major_text = amount_major_arg_text(args)?;
+    let amount_minor_input = amount_minor_arg(args)?;
+    let amount_minor = reconcile_amount_unit(
+        currency,
+        amount_major_text.as_deref(),
+        amount_minor_input,
+    )?;
+
+    let idempotency_key = args
+        .get("idempotency_key")
+        .or_else(|| args.get("request_key"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let merchant_name = args
+        .get("merchant_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let merchant_origin = args
+        .get("merchant_origin")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let actor_id = args
+        .get("actor_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let cid = client_id.trim();
+            if cid.is_empty() {
+                "mcp_client"
+            } else {
+                cid
+            }
+        });
+    let payment_entity_id = args
+        .get("payment_entity_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let recurring_interval = args
+        .get("recurring_interval")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let execution_mode = match args
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("browser_autofill")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "browser_autofill" => SpendExecutionMode::BrowserAutofill,
+        "virtual_card" => SpendExecutionMode::VirtualCard,
+        other => {
+            return Err(amount_validation_error(
+                format!("不支持的 execution_mode: {other}"),
+                "SPEND_TRACK_B_ONLY",
+            ))
+        }
+    };
+    let expires_at = match args.get("expires_at") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().ok_or_else(|| {
+            amount_validation_error("expires_at 必须为整数毫秒时间戳", "SPEND_INVALID_AMOUNT")
+        })?),
+    };
+
+    let input = SpendRequestInput {
+        idempotency_key: idempotency_key.to_string(),
+        actor_id: actor_id.to_string(),
+        payment_entity_id,
+        merchant_name: merchant_name.to_string(),
+        merchant_origin: merchant_origin.to_string(),
+        amount_minor,
+        currency: currency.to_string(),
+        recurring_interval,
+        execution_mode,
+        expires_at,
+    };
+    let record = submit_spend_request(db, &input, gate, now_ms)?;
+    let amount_major_out = format_amount_minor_to_major(&record.currency, record.amount_minor)?;
+    let _ = append_audit_event(
+        db.conn(),
+        "mcp_payment_spend_request",
+        &format!("mcp:{}", client_id.trim()),
+        Some(&record.id),
+        &json!({
+            "request_id": record.id,
+            "idempotency_key": record.idempotency_key,
+            "status": record.status,
+            "currency": record.currency,
+            "amount_minor": record.amount_minor,
+            "amount_major": amount_major_out,
+            "merchant_origin": record.merchant_origin,
+            "execution_mode": record.execution_mode,
+            "approval_tier": "each",
+            "non_sensitive": true,
+        }),
+        now_ms,
+    );
+    Ok(json!({
+        "request_id": record.id,
+        "idempotency_key": record.idempotency_key,
+        "status": record.status,
+        "amount_minor": record.amount_minor,
+        "amount_major": amount_major_out,
+        "currency": record.currency,
+        "merchant_name": record.merchant_name,
+        "merchant_origin": record.merchant_origin,
+        "execution_mode": record.execution_mode,
+        "approval_tier": "each",
+        "expires_at": record.expires_at,
+        "created_at": record.created_at,
+    }))
+}
+
 enum ResolveInternal {
     Done(SpendResolveOutcome),
     Expired,
@@ -960,5 +1304,62 @@ mod tests {
             .detail
             .unwrap_or_default()
             .contains(SPEND_PRIVACY_MASK_BLOCKED));
+    }
+
+    #[test]
+    fn fixed_point_amount_major_minor_conversion_has_zero_float_drift() {
+        // 验收场景 3：USD 12.34 -> 1234 精确入账
+        assert_eq!(parse_amount_major_to_minor("USD", "12.34").unwrap(), 1234);
+        assert_eq!(parse_amount_major_to_minor("usd", " 0.01 ").unwrap(), 1);
+        assert_eq!(parse_amount_major_to_minor("CNY", "100").unwrap(), 10000);
+        assert_eq!(parse_amount_major_to_minor("EUR", "12.3").unwrap(), 1230);
+        assert_eq!(parse_amount_major_to_minor("HKD", "0.10").unwrap(), 10);
+        // 0 位小数币种（JPY/KRW/VND）整数值合法，传小数 100% 硬拒
+        assert_eq!(parse_amount_major_to_minor("JPY", "100").unwrap(), 100);
+        assert_eq!(parse_amount_major_to_minor("KRW", "1500").unwrap(), 1500);
+        for zero_decimal in ["JPY", "KRW", "VND"] {
+            let err = parse_amount_major_to_minor(zero_decimal, "100.5").unwrap_err();
+            assert_eq!(err.code, IpcErrorCode::ValidationFailed, "{zero_decimal}");
+            assert_eq!(err.detail.as_deref(), Some(AMOUNT_PRECISION_INVALID));
+        }
+        // 3 位小数币种（KWD/BHD/OMR）
+        assert_eq!(parse_amount_major_to_minor("KWD", "12.345").unwrap(), 12345);
+        let err = parse_amount_major_to_minor("KWD", "12.3456").unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some(AMOUNT_PRECISION_INVALID));
+        // 非法格式硬拒（禁用符号 / 科学计数法 / 千分位 / 多小数点）
+        for bad in ["", "-1", "+1", "1e3", "1,000", "1.2.3", ".5", "abc", " "] {
+            let err = parse_amount_major_to_minor("USD", bad).unwrap_err();
+            assert_eq!(
+                err.code,
+                IpcErrorCode::ValidationFailed,
+                "bad major={bad}"
+            );
+        }
+        // 双栏校核：一致通过
+        assert_eq!(
+            reconcile_amount_unit("USD", Some("12.34"), Some(1234)).unwrap(),
+            1234
+        );
+        // 双栏不一致（100x 单位混淆）100% 返回 AMOUNT_UNIT_MISMATCH
+        let err = reconcile_amount_unit("USD", Some("12.34"), Some(123400)).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(err.detail.as_deref(), Some(AMOUNT_UNIT_MISMATCH));
+        let err = reconcile_amount_unit("JPY", Some("100.5"), None).unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some(AMOUNT_PRECISION_INVALID));
+        let err = reconcile_amount_unit("USD", None, None).unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some(AMOUNT_REQUIRED));
+
+        // 主单位格式化：纯整数除法，超出 f64 精度亦不丢位
+        assert_eq!(format_amount_minor_to_major("USD", 1234).unwrap(), "12.34");
+        assert_eq!(format_amount_minor_to_major("USD", 1).unwrap(), "0.01");
+        assert_eq!(format_amount_minor_to_major("JPY", 100).unwrap(), "100");
+        assert_eq!(
+            format_amount_minor_to_major("KWD", 12345).unwrap(),
+            "12.345"
+        );
+        let beyond_f64 = 9_007_199_254_740_993i64; // 2^53 + 1
+        let formatted = format_amount_minor_to_major("USD", beyond_f64).unwrap();
+        assert_eq!(formatted, "90071992547409.93");
+        assert_eq!(parse_amount_major_to_minor("USD", &formatted).unwrap(), beyond_f64);
     }
 }

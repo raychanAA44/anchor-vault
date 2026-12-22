@@ -580,6 +580,55 @@ fn format_vault_rpc_error(err: &Value, step: &str) -> String {
     }
 }
 
+fn bridge_sha256_hex(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// WO-P0-03 · 桥接层 `--inject-env` 会话租约绑定：
+/// 规范化 `argv` 全参数数组 SHA-256（与宿主 `blind_exec::argv_sha256_from_array` 同源）+ 绑定指针集合摘要。
+fn compute_inject_env_binding_hashes(
+    config: &BridgeConfig,
+) -> Result<(Vec<String>, String, String), String> {
+    let raw_program = config
+        .exec_command
+        .first()
+        .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
+    let clean_program = anchor_vault_lib::validate_allowed_program(raw_program)
+        .map_err(|err| format!("拒绝启动目标子进程 `{}`: {err}", raw_program.trim()))?;
+    if config.exec_command.len() > 129 {
+        return Err("argv 参数数量不得超过 128".to_string());
+    }
+    let mut argv: Vec<String> = Vec::with_capacity(config.exec_command.len());
+    argv.push(clean_program);
+    for arg in &config.exec_command[1..] {
+        if arg.len() > 4096 {
+            return Err("单个 argv 参数长度不得超过 4096".to_string());
+        }
+        argv.push(arg.clone());
+    }
+    let argv_json = serde_json::to_string(&argv)
+        .map_err(|e| format!("序列化规范化 argv 失败: {e}"))?;
+    let argv_sha256 = bridge_sha256_hex(argv_json.as_bytes());
+    let mut pointers: Vec<String> = config
+        .inject_envs
+        .iter()
+        .map(|(k, p)| format!("{}={}", k.trim(), p.trim()))
+        .collect();
+    pointers.sort();
+    pointers.dedup();
+    let bindings_json = serde_json::to_string(&pointers)
+        .map_err(|e| format!("序列化绑定指针集合失败: {e}"))?;
+    let payload = format!("argv_sha256={argv_sha256}\nbindings={bindings_json}");
+    let binding_sha256 = bridge_sha256_hex(payload.as_bytes());
+    Ok((argv, argv_sha256, binding_sha256))
+}
+
 fn execute_inject_env_sequence<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -609,6 +658,8 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
         return Err(format_vault_rpc_error(err, "initialize"));
     }
 
+    // WO-P0-03 · 强制绑定规范化 argv 全参数数组 SHA-256 + 绑定指针集合摘要（任一参数/指针变更即未命中租约）
+    let (argv_canonical, argv_sha256, binding_sha256) = compute_inject_env_binding_hashes(config)?;
     let bindings: Vec<Value> = config
         .inject_envs
         .iter()
@@ -621,7 +672,11 @@ fn execute_inject_env_sequence<R: BufRead, W: Write>(
             "id": 2,
             "method": "coding_shield/resolve_env",
             "params": {
-                "bindings": bindings
+                "bindings": bindings,
+                "argv": argv_canonical,
+                "argv_sha256": argv_sha256,
+                "binding_sha256": binding_sha256,
+                "approval_tier": "session",
             }
         })
     );
@@ -2279,6 +2334,55 @@ mod tests {
     }
 
     #[test]
+    fn inject_env_binding_hashes_match_host_vectors_and_bind_argv_and_pointers() {
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: false,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_demo/api_key".to_string())],
+            exec_command: vec!["git".to_string(), "status".to_string()],
+        };
+        let (argv, argv_sha, binding_sha) = compute_inject_env_binding_hashes(&cfg).unwrap();
+        assert_eq!(argv, vec!["git".to_string(), "status".to_string()]);
+        assert_eq!(
+            argv_sha,
+            "15b47992ef93bf8f8ed8539d455d4cda7b7668b8298002f332480799fe618e4f"
+        );
+        assert_eq!(
+            binding_sha,
+            "94a87e5046a871ef420f2c62141812ab6f3cf8fc538d4c1c0096d53aeff94032"
+        );
+
+        // 追加标志位 / 换程序 -> argv 摘要与最终绑定摘要均变化
+        let mut extra_flag = cfg.clone();
+        extra_flag.exec_command.push("--ignored".to_string());
+        let (_, argv_sha_flag, binding_sha_flag) =
+            compute_inject_env_binding_hashes(&extra_flag).unwrap();
+        assert_ne!(argv_sha, argv_sha_flag);
+        assert_ne!(binding_sha, binding_sha_flag);
+
+        let mut other_program = cfg.clone();
+        other_program.exec_command = vec!["curl".to_string(), "status".to_string()];
+        let (_, argv_sha_curl, binding_sha_curl) =
+            compute_inject_env_binding_hashes(&other_program).unwrap();
+        assert_ne!(argv_sha, argv_sha_curl);
+        assert_ne!(binding_sha, binding_sha_curl);
+
+        // 仅绑定指针变更 -> argv 摘要不变但最终会话绑定摘要变化
+        let mut other_binding = cfg.clone();
+        other_binding.inject_envs =
+            vec![("GITHUB_TOKEN".to_string(), "av://ent_other/oauth_token".to_string())];
+        let (_, argv_sha_other, binding_sha_other) =
+            compute_inject_env_binding_hashes(&other_binding).unwrap();
+        assert_eq!(argv_sha, argv_sha_other);
+        assert_ne!(binding_sha, binding_sha_other);
+    }
+
+    #[test]
     fn inject_env_sequence_resolves_and_formats_locked_errors_in_plain_language() {
         let cfg = BridgeConfig {
             endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
@@ -2289,7 +2393,7 @@ mod tests {
             scan_dir: None,
             json_output: false,
             inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string())],
-            exec_command: vec!["cmd".to_string()],
+            exec_command: vec!["node".to_string(), "server.js".to_string()],
         };
 
         let ok_frames = concat!(
@@ -2303,6 +2407,22 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].0, "OPENAI_API_KEY");
         assert_eq!(resolved[0].1.as_str(), "sk-test-mem-only");
+        let written: Vec<Value> = String::from_utf8(writer.clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1]["params"]["argv"], json!(["node", "server.js"]));
+        assert_eq!(
+            written[1]["params"]["argv_sha256"],
+            bridge_sha256_hex(b"[\"node\",\"server.js\"]")
+        );
+        assert_eq!(
+            written[1]["params"]["binding_sha256"],
+            compute_inject_env_binding_hashes(&cfg).unwrap().2
+        );
+        assert_eq!(written[1]["params"]["approval_tier"], "session");
 
         let locked_frames = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\n",
