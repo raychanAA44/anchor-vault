@@ -13,10 +13,13 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use hkdf::Hkdf;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::commands_ch02::{current_masking_mode, V6MaskingMode};
@@ -42,10 +45,64 @@ pub const NATIVE_BRIDGE_UNAUTHENTICATED_DETAIL: &str = "NATIVE_BRIDGE_UNAUTHENTI
 
 const MAX_PAGE_PROBES: usize = 256;
 
+struct PendingChallenge {
+    nonce: Zeroizing<[u8; AUTH_NONCE_BYTES]>,
+    ephemeral_secret: Zeroizing<[u8; 32]>,
+    public_key_hex: String,
+}
+
+struct E2eState {
+    key: Zeroizing<[u8; 32]>,
+    client_id: String,
+    next_seq: u64,
+    last_incoming_seq: u64,
+}
+
+struct SessionCore {
+    authenticated: AtomicBool,
+    pending: Mutex<Option<PendingChallenge>>,
+    e2e: Mutex<Option<E2eState>>,
+}
+
+impl SessionCore {
+    fn revoke(&self) {
+        self.authenticated.store(false, Ordering::SeqCst);
+        self.revoke_e2e_and_challenge();
+    }
+
+    fn revoke_e2e_and_challenge(&self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.e2e.lock() {
+            *guard = None;
+        }
+    }
+}
+
+static ACTIVE_SESSIONS: OnceLock<Mutex<Vec<Weak<SessionCore>>>> = OnceLock::new();
+
+fn active_sessions() -> &'static Mutex<Vec<Weak<SessionCore>>> {
+    ACTIVE_SESSIONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 锁屏时同步清零所有活体连接会话的 E2E 密钥与待验挑战（幂等；保留认证标志以便锁态返回 CRYPTO_LOCKED）。
+pub(crate) fn on_vault_locked_sessions() {
+    if let Ok(mut guard) = active_sessions().lock() {
+        guard.retain(|weak| {
+            if let Some(core) = weak.upgrade() {
+                core.revoke_e2e_and_challenge();
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 /// 每条连接 / stdio 会话独立的认证状态：默认未认证（Fail-Closed）。
 pub struct NativeBridgeSession {
-    authenticated: AtomicBool,
-    pending_nonce: Mutex<Option<Zeroizing<[u8; AUTH_NONCE_BYTES]>>>,
+    core: Arc<SessionCore>,
 }
 
 impl Default for NativeBridgeSession {
@@ -56,56 +113,260 @@ impl Default for NativeBridgeSession {
 
 impl NativeBridgeSession {
     pub fn new() -> Self {
-        Self {
+        let core = Arc::new(SessionCore {
             authenticated: AtomicBool::new(false),
-            pending_nonce: Mutex::new(None),
+            pending: Mutex::new(None),
+            e2e: Mutex::new(None),
+        });
+        if let Ok(mut guard) = active_sessions().lock() {
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.push(Arc::downgrade(&core));
         }
+        Self { core }
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.authenticated.load(Ordering::SeqCst)
+        self.core.authenticated.load(Ordering::SeqCst)
     }
 
-    /// 清除认证态与待验挑战（挑战随机数随 `Zeroizing` 立即清零）。
+    /// 清除认证态、待验挑战与 E2E 会话密钥（`Zeroizing` 立即清零）。
     pub fn revoke(&self) {
-        self.authenticated.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.pending_nonce.lock() {
+        self.core.revoke();
+    }
+
+    fn revoke_e2e_key(&self) {
+        if let Ok(mut guard) = self.core.e2e.lock() {
             *guard = None;
         }
     }
 
-    fn issue_challenge(&self) -> Result<String, IpcError> {
+    fn issue_challenge(&self) -> Result<(String, String), IpcError> {
         let nonce = crate::core::crypto::random_bytes::<AUTH_NONCE_BYTES>()
             .map_err(|e| IpcError::storage(format!("生成桥接认证挑战随机数失败: {e}")))?;
-        let hex = crate::core::crypto::hex_encode(&nonce);
+        let mut ephemeral = None;
+        let mut public_hex = String::new();
+        for _ in 0..8 {
+            let candidate = crate::core::crypto::random_bytes::<32>()
+                .map_err(|e| IpcError::storage(format!("生成 ECDH 临时密钥失败: {e}")))?;
+            if let Ok(secret) = p256::SecretKey::from_slice(&candidate) {
+                public_hex = crate::core::crypto::hex_encode(
+                    secret.public_key().to_encoded_point(false).as_bytes(),
+                );
+                ephemeral = Some(Zeroizing::new(candidate));
+                break;
+            }
+        }
+        let Some(ephemeral_secret) = ephemeral else {
+            return Err(IpcError::storage("生成 ECDH 临时密钥失败"));
+        };
+        let nonce_hex = crate::core::crypto::hex_encode(&nonce);
         let mut guard = self
-            .pending_nonce
+            .core
+            .pending
             .lock()
             .map_err(|_| IpcError::storage("桥接认证挑战锁已中毒"))?;
-        *guard = Some(Zeroizing::new(nonce));
-        Ok(hex)
+        *guard = Some(PendingChallenge {
+            nonce: Zeroizing::new(nonce),
+            ephemeral_secret,
+            public_key_hex: public_hex.clone(),
+        });
+        Ok((nonce_hex, public_hex))
     }
 
-    /// 校验 `HMAC-SHA256(bridge_pair_secret, nonce_hex)`（常量时间比对）；无论成败立即销毁挑战防重放。
-    /// 协议真源为扩展客户端（`background.js` 的 `hmacHex(sec, ch.nonce)`）：对挑战的
-    /// 十六进制字符串 UTF-8 字节计算 HMAC，而非对原始随机字节计算。
-    fn verify_proof(&self, proof_hex: &str, secret: &[u8; 32]) -> bool {
-        let nonce = match self.pending_nonce.lock() {
+    fn pending_epk_for(&self, nonce_hex: &str) -> Option<String> {
+        let guard = self.core.pending.lock().ok()?;
+        let pending = guard.as_ref()?;
+        if crate::core::crypto::hex_encode(&pending.nonce[..]) == nonce_hex {
+            Some(pending.public_key_hex.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 校验 `HMAC-SHA256(bridge_pair_secret, nonce_hex)` 并可选协商一次性 ECDH 会话密钥。
+    /// 无论成败立即销毁挑战防重放；E2E 失败时不置认证态（Fail-Closed）。
+    fn verify_proof_and_e2e(
+        &self,
+        proof_hex: &str,
+        secret: &[u8; 32],
+        client_epk: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<(), IpcError> {
+        let pending = match self.core.pending.lock() {
             Ok(mut guard) => guard.take(),
-            Err(_) => return false,
+            Err(_) => return Err(auth_failed_error()),
         };
-        let Some(nonce) = nonce else {
-            return false;
+        let Some(pending) = pending else {
+            return Err(auth_failed_error());
         };
-        let nonce_hex = crate::core::crypto::hex_encode(&nonce[..]);
+        let nonce_hex = crate::core::crypto::hex_encode(&pending.nonce[..]);
         let expected = crate::core::crypto::hmac_sha256(secret, nonce_hex.as_bytes());
         let expected_hex = crate::core::crypto::hex_encode(&expected);
-        let ok = constant_time_eq(proof_hex.as_bytes(), expected_hex.as_bytes());
-        if ok {
-            self.authenticated.store(true, Ordering::SeqCst);
+        if !constant_time_eq(proof_hex.as_bytes(), expected_hex.as_bytes()) {
+            return Err(auth_failed_error());
         }
-        ok
+        if let Some(peer_epk) = client_epk {
+            let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128)
+            else {
+                return Err(e2e_failed_error());
+            };
+            let key = derive_e2e_session_key(
+                &pending.ephemeral_secret,
+                &pending.public_key_hex,
+                &nonce_hex,
+                peer_epk,
+            )?;
+            let mut e2e = self
+                .core
+                .e2e
+                .lock()
+                .map_err(|_| e2e_failed_error())?;
+            *e2e = Some(E2eState {
+                key: Zeroizing::new(key),
+                client_id: cid.to_string(),
+                next_seq: 1,
+                last_incoming_seq: 0,
+            });
+        }
+        self.core.authenticated.store(true, Ordering::SeqCst);
+        Ok(())
     }
+
+    fn has_e2e_key(&self) -> bool {
+        self.core
+            .e2e
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// 加密敏感填充响应载荷（AES-256-GCM，AAD 绑定 client_id / op / 单调 seq）。
+    fn seal_wire(
+        &self,
+        op: &str,
+        plaintext: &[u8],
+    ) -> Result<NativeEncryptedPayload, IpcError> {
+        let mut guard = self
+            .core
+            .e2e
+            .lock()
+            .map_err(|_| IpcError::storage("E2E 会话密钥锁已中毒"))?;
+        let Some(state) = guard.as_mut() else {
+            return Err(IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "E2E 会话密钥不存在，拒绝明文下发".to_string(),
+                detail: Some("NATIVE_BRIDGE_E2E_NO_KEY".to_string()),
+            });
+        };
+        let seq = state.next_seq;
+        let nonce = crate::core::crypto::random_bytes::<12>()
+            .map_err(|e| IpcError::storage(format!("生成会话 nonce 失败: {e}")))?;
+        let aad = format!("{}|{}|{}", state.client_id, op, seq);
+        let (ciphertext, tag) = aes_gcm_seal(&state.key, &nonce, aad.as_bytes(), plaintext);
+        let mut combined = ciphertext;
+        combined.extend_from_slice(&tag);
+        state.next_seq = seq + 1;
+        Ok(NativeEncryptedPayload {
+            n: crate::core::crypto::hex_encode(&nonce),
+            c: crate::core::crypto::hex_encode(&combined),
+            s: seq,
+        })
+    }
+
+    /// 验证并解密一条已封会话帧；重放旧 seq、乱序或密文篡改立即销毁会话密钥并返回 Forbidden。
+    #[allow(dead_code)]
+    fn open_encrypted_frame(
+        &self,
+        op: &str,
+        enc: &NativeEncryptedPayload,
+    ) -> Result<Vec<u8>, IpcError> {
+        let mut guard = self
+            .core
+            .e2e
+            .lock()
+            .map_err(|_| replay_or_tamper_error())?;
+        let opened = {
+            let Some(state) = guard.as_mut() else {
+                return Err(replay_or_tamper_error());
+            };
+            if enc.s != state.last_incoming_seq + 1 {
+                None
+            } else {
+                let aad = format!("{}|{}|{}", state.client_id, op, enc.s);
+                hex_to_bytes(&enc.n)
+                    .filter(|n| n.len() == 12)
+                    .and_then(|n| {
+                        let mut nonce = [0u8; 12];
+                        nonce.copy_from_slice(&n);
+                        hex_to_bytes(&enc.c).and_then(|data| {
+                            aes_gcm_open(&state.key, &nonce, aad.as_bytes(), &data).ok()
+                        })
+                    })
+            }
+        };
+        match opened {
+            Some(plaintext) => {
+                if let Some(state) = guard.as_mut() {
+                    state.last_incoming_seq = enc.s;
+                }
+                Ok(plaintext)
+            }
+            None => {
+                *guard = None;
+                self.core.authenticated.store(false, Ordering::SeqCst);
+                Err(replay_or_tamper_error())
+            }
+        }
+    }
+}
+
+fn auth_failed_error() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Forbidden,
+        message: "桥接配对挑战校验失败或已重放".to_string(),
+        detail: Some("NATIVE_BRIDGE_AUTH_FAILED".to_string()),
+    }
+}
+
+fn e2e_failed_error() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Forbidden,
+        message: "桥接 E2E 会话密钥协商失败，已拒绝".to_string(),
+        detail: Some("NATIVE_BRIDGE_E2E_FAILED".to_string()),
+    }
+}
+
+fn replay_or_tamper_error() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Forbidden,
+        message: "重放或篡改的加密帧，已销毁会话密钥并拒绝".to_string(),
+        detail: Some("NATIVE_BRIDGE_REPLAY_OR_TAMPER".to_string()),
+    }
+}
+
+fn derive_e2e_session_key(
+    server_secret: &[u8; 32],
+    server_epk_hex: &str,
+    nonce_hex: &str,
+    client_epk_hex: &str,
+) -> Result<[u8; 32], IpcError> {
+    let peer_bytes = hex_to_bytes(client_epk_hex).ok_or_else(e2e_failed_error)?;
+    let peer = p256::PublicKey::from_sec1_bytes(&peer_bytes).map_err(|_| e2e_failed_error())?;
+    let secret = p256::SecretKey::from_slice(server_secret).map_err(|_| e2e_failed_error())?;
+    let scalar = secret.to_nonzero_scalar();
+    let shared_point =
+        (p256::ProjectivePoint::from(*peer.as_affine()) * scalar.as_ref()).to_affine();
+    let shared_encoded = shared_point.to_encoded_point(false);
+    let shared_bytes = shared_encoded.as_bytes();
+    if shared_bytes.len() != 65 {
+        return Err(e2e_failed_error());
+    }
+    let mut key = [0u8; 32];
+    let hkdf = Hkdf::<Sha256>::new(Some(nonce_hex.as_bytes()), &shared_bytes[1..33]);
+    let info = format!("av-bridge-e2e-v1|{}|{}", client_epk_hex.to_ascii_lowercase(), server_epk_hex);
+    hkdf.expand(info.as_bytes(), &mut key)
+        .map_err(|_| e2e_failed_error())?;
+    Ok(key)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -117,6 +378,228 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeEncryptedPayload {
+    pub n: String,
+    pub c: String,
+    pub s: u64,
+}
+
+fn hex_to_bytes(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() % 2 != 0 {
+        return None;
+    }
+    let raw = text.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+fn aes256_expand_key(key: &[u8; 32]) -> [u8; 240] {
+    let mut words = [0u8; 240];
+    words[..32].copy_from_slice(key);
+    let rcon: [u8; 7] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
+    let mut i = 8usize;
+    while i < 60 {
+        let mut temp = [
+            words[(i - 1) * 4],
+            words[(i - 1) * 4 + 1],
+            words[(i - 1) * 4 + 2],
+            words[(i - 1) * 4 + 3],
+        ];
+        if i % 8 == 0 {
+            temp.rotate_left(1);
+            for b in &mut temp {
+                *b = AES_SBOX[*b as usize];
+            }
+            temp[0] ^= rcon[(i / 8) - 1];
+        } else if i % 8 == 4 {
+            for b in &mut temp {
+                *b = AES_SBOX[*b as usize];
+            }
+        }
+        for j in 0..4 {
+            words[i * 4 + j] = words[(i - 8) * 4 + j] ^ temp[j];
+        }
+        i += 1;
+    }
+    words
+}
+
+fn aes256_encrypt_block(round_keys: &[u8; 240], block: &[u8; 16]) -> [u8; 16] {
+    let mut state = *block;
+    for i in 0..16 {
+        state[i] ^= round_keys[i];
+    }
+    for round in 1..=14 {
+        for b in &mut state {
+            *b = AES_SBOX[*b as usize];
+        }
+        let t = state;
+        state[1] = t[5];
+        state[5] = t[9];
+        state[9] = t[13];
+        state[13] = t[1];
+        state[2] = t[10];
+        state[6] = t[14];
+        state[10] = t[2];
+        state[14] = t[6];
+        state[3] = t[15];
+        state[7] = t[3];
+        state[11] = t[7];
+        state[15] = t[11];
+        if round != 14 {
+            for col in 0..4 {
+                let i = col * 4;
+                let (a0, a1, a2, a3) = (state[i], state[i + 1], state[i + 2], state[i + 3]);
+                let xt = |x: u8| (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 };
+                let (x0, x1, x2, x3) = (xt(a0), xt(a1), xt(a2), xt(a3));
+                state[i] = x0 ^ x1 ^ a1 ^ a2 ^ a3;
+                state[i + 1] = a0 ^ x1 ^ x2 ^ a2 ^ a3;
+                state[i + 2] = a0 ^ a1 ^ x2 ^ x3 ^ a3;
+                state[i + 3] = x0 ^ a0 ^ a1 ^ a2 ^ x3;
+            }
+        }
+        for i in 0..16 {
+            state[i] ^= round_keys[round * 16 + i];
+        }
+    }
+    state
+}
+
+fn ghash_mul(x: u128, y: u128) -> u128 {
+    let r = 0xe100_0000_0000_0000_0000_0000_0000_0000u128;
+    let mut z = 0u128;
+    let mut v = y;
+    for i in (0..128).rev() {
+        if (x >> i) & 1 == 1 {
+            z ^= v;
+        }
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb == 1 {
+            v ^= r;
+        }
+    }
+    z
+}
+
+fn ghash(h: u128, aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut y = 0u128;
+    {
+        let mut absorb = |bytes: &[u8]| {
+            let mut block = [0u8; 16];
+            block[..bytes.len()].copy_from_slice(bytes);
+            y = ghash_mul(y ^ u128::from_be_bytes(block), h);
+        };
+        for chunk in aad.chunks(16) {
+            absorb(chunk);
+        }
+        for chunk in ciphertext.chunks(16) {
+            absorb(chunk);
+        }
+        let mut lengths = [0u8; 16];
+        lengths[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        lengths[8..].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
+        absorb(&lengths);
+    }
+    y.to_be_bytes()
+}
+
+fn gcm_keystream_xor(round_keys: &[u8; 240], nonce: &[u8; 12], input: &[u8]) -> Vec<u8> {
+    let mut counter = [0u8; 16];
+    counter[..12].copy_from_slice(nonce);
+    counter[15] = 1;
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(16) {
+        let value = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]])
+            .wrapping_add(1);
+        counter[12..].copy_from_slice(&value.to_be_bytes());
+        let stream = aes256_encrypt_block(round_keys, &counter);
+        for (i, byte) in chunk.iter().enumerate() {
+            out.push(byte ^ stream[i]);
+        }
+    }
+    out
+}
+
+fn gcm_tag(round_keys: &[u8; 240], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let h = u128::from_be_bytes(aes256_encrypt_block(round_keys, &[0u8; 16]));
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    let mask = aes256_encrypt_block(round_keys, &j0);
+    let hash = ghash(h, aad, ciphertext);
+    let mut tag = [0u8; 16];
+    for i in 0..16 {
+        tag[i] = hash[i] ^ mask[i];
+    }
+    tag
+}
+
+fn aes_gcm_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let mut round_keys = aes256_expand_key(key);
+    let ciphertext = gcm_keystream_xor(&round_keys, nonce, plaintext);
+    let tag = gcm_tag(&round_keys, nonce, aad, &ciphertext);
+    round_keys.as_mut_slice().zeroize();
+    (ciphertext, tag)
+}
+
+#[allow(dead_code)]
+fn aes_gcm_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, ()> {
+    if sealed.len() < 16 {
+        return Err(());
+    }
+    let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+    let mut round_keys = aes256_expand_key(key);
+    let expected = gcm_tag(&round_keys, nonce, aad, ciphertext);
+    let valid = constant_time_eq(tag, &expected);
+    let out = if valid {
+        gcm_keystream_xor(&round_keys, nonce, ciphertext)
+    } else {
+        Vec::new()
+    };
+    round_keys.as_mut_slice().zeroize();
+    if valid {
+        Ok(out)
+    } else {
+        Err(())
+    }
 }
 
 struct RecordedPageProbe {
@@ -339,6 +822,8 @@ pub trait NativeMessagingVaultProvider {
     fn wake_desktop(&self, _reason: Option<&str>) -> Result<(), IpcError> {
         Ok(())
     }
+    /// 记录非敏审计事件（沙盒空来源 / 隐藏陷阱探针拒填），默认无操作供测试桩覆写。
+    fn record_autofill_blocked(&self, _domain: &str, _reason: &str) {}
     /// 当前已解锁会话中受 ColdStore 加密保护的 256-bit 桥接配对密钥（锁定/未配对返回 None）。
     fn bridge_pair_secret(&self) -> Option<Zeroizing<[u8; 32]>> {
         None
@@ -573,6 +1058,9 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
         return resp;
     };
     let sensitive = matches!(op, "query_domain" | "request_fill" | "poll_autofill" | "page_probe");
+    if !provider.is_unlocked() {
+        session.revoke_e2e_key();
+    }
     if sensitive && !session.is_authenticated() {
         let mut r = NativeResponse::err(
             Some(op),
@@ -588,7 +1076,7 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
 
     let mut resp = match op {
         "auth_challenge" => match session.issue_challenge() {
-            Ok(nonce) => NativeResponse {
+            Ok((nonce, _epk)) => NativeResponse {
                 ok: true,
                 version: NATIVE_PROTOCOL_VERSION,
                 op: Some("auth_challenge".to_string()),
@@ -638,8 +1126,21 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
                 r.req_id = req_id;
                 return r;
             };
-            if session.verify_proof(&proof, &secret) {
-                NativeResponse {
+            let client_epk = obj
+                .get("epk")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            let client_id = obj
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+            match session.verify_proof_and_e2e(
+                &proof,
+                &secret,
+                client_epk.as_deref(),
+                client_id.as_deref(),
+            ) {
+                Ok(()) => NativeResponse {
                     ok: true,
                     version: NATIVE_PROTOCOL_VERSION,
                     op: Some("auth_verify".to_string()),
@@ -653,18 +1154,12 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
                     req_id: None,
                     nonce: None,
                     error: None,
+                },
+                Err(err) => {
+                    let mut r = NativeResponse::err(Some("auth_verify"), err);
+                    r.req_id = req_id;
+                    return r;
                 }
-            } else {
-                let mut r = NativeResponse::err(
-                    Some("auth_verify"),
-                    IpcError {
-                        code: IpcErrorCode::Forbidden,
-                        message: "桥接配对挑战校验失败或已重放".to_string(),
-                        detail: Some("NATIVE_BRIDGE_AUTH_FAILED".to_string()),
-                    },
-                );
-                r.req_id = req_id;
-                return r;
             }
         }
         "ping" => NativeResponse {
@@ -743,15 +1238,46 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
             let actual_host = obj.get("actual_host").and_then(|v| v.as_str()).unwrap_or("").to_string();
             // RD-R5.5-04：按上报探针的合法 host 归约 eTLD+1 精准出队；无效 host 不出队。
             let probe_etld1 = normalize_domain(&actual_host).map(|h| extract_etld1(&h));
+            let is_sandboxed_null_origin = obj
+                .get("is_sandboxed_null_origin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let is_https = obj.get("is_https").and_then(|v| v.as_bool()).unwrap_or(false);
             let is_top_frame = obj.get("is_top_frame").and_then(|v| v.as_bool()).unwrap_or(false);
             let has_hidden_trap_fields = obj.get("has_hidden_trap_fields").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_sandboxed_null_origin || !is_https || !is_top_frame {
+                provider.record_autofill_blocked(&actual_host, "SANDBOXED_NULL_ORIGIN_FORBIDDEN");
+                let mut r = NativeResponse::err(
+                    Some("page_probe"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "检测到沙盒空来源、非 HTTPS 或非顶层页面，已拒绝记录探针".to_string(),
+                        detail: Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
+            if has_hidden_trap_fields {
+                provider.record_autofill_blocked(&actual_host, "HIDDEN_TRAP_FIELDS_FORBIDDEN");
+                let mut r = NativeResponse::err(
+                    Some("page_probe"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "检测到 DOM 遮挡或隐藏陷阱表单字段，已拒绝记录探针".to_string(),
+                        detail: Some("HIDDEN_TRAP_FIELDS_FORBIDDEN".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
             let probe = crate::core::agentic_autofill::BrowserPageProbe {
                 page_nonce: nonce.to_string(),
                 actual_url,
                 actual_host,
                 is_https,
                 is_top_frame,
+                is_sandboxed_null_origin,
                 has_hidden_trap_fields,
                 captured_at_ms: now_ms(),
             };
@@ -964,6 +1490,32 @@ pub fn handle_native_request_value_with_session<P: NativeMessagingVaultProvider>
                     return r;
                 }
             };
+            if probe.is_sandboxed_null_origin || !probe.is_https || !probe.is_top_frame {
+                provider.record_autofill_blocked(&domain, "SANDBOXED_NULL_ORIGIN_FORBIDDEN");
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "检测到沙盒空来源、非 HTTPS 或非顶层页面，已拒绝填充".to_string(),
+                        detail: Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
+            if probe.has_hidden_trap_fields {
+                provider.record_autofill_blocked(&domain, "HIDDEN_TRAP_FIELDS_FORBIDDEN");
+                let mut r = NativeResponse::err(
+                    Some("request_fill"),
+                    IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "检测到 DOM 遮挡或隐藏陷阱表单字段，已拒绝填充".to_string(),
+                        detail: Some("HIDDEN_TRAP_FIELDS_FORBIDDEN".to_string()),
+                    },
+                );
+                r.req_id = req_id;
+                return r;
+            }
             if provider.is_high_risk_fill(entity_id, &domain) {
                 let mut r = match provider.request_high_risk_confirmation(entity_id, &domain, &probe) {
                     Ok(Some(request_id)) => NativeResponse {
@@ -1056,11 +1608,60 @@ pub fn handle_native_frame_with_session<P: NativeMessagingVaultProvider>(
         ),
         Err(err) => NativeResponse::err(None, err),
     };
-    encode_native_frame(&response).unwrap_or_else(|_| {
-        let fallback = NativeResponse::err(None, IpcError::storage("响应帧超出 64 KiB 上限"));
-        encode_native_frame(&fallback).expect("fallback frame fits")
-    })
+    encode_wire_response(session, response)
 }
+
+fn encode_wire_response(session: &NativeBridgeSession, mut response: NativeResponse) -> Vec<u8> {
+    let op = response.op.clone().unwrap_or_default();
+    let mut sealed: Option<NativeEncryptedPayload> = None;
+    if response.ok && session.has_e2e_key() {
+        if let Some(fill) = response.fill.take() {
+            let plaintext = Zeroizing::new(serde_json::to_vec(&fill).unwrap_or_default());
+            match session.seal_wire("request_fill", &plaintext) {
+                Ok(enc) => sealed = Some(enc),
+                Err(err) => {
+                    return encode_native_frame(&NativeResponse::err(Some("request_fill"), err))
+                        .unwrap_or_else(|_| response_frame_fallback());
+                }
+            }
+        } else if let Some(autofill) = response.autofill.take() {
+            let plaintext = Zeroizing::new(serde_json::to_vec(&autofill).unwrap_or_default());
+            match session.seal_wire(&op, &plaintext) {
+                Ok(enc) => sealed = Some(enc),
+                Err(err) => {
+                    let op_name = if op.is_empty() { None } else { Some(op.as_str()) };
+                    return encode_native_frame(&NativeResponse::err(op_name, err))
+                        .unwrap_or_else(|_| response_frame_fallback());
+                }
+            }
+        }
+    }
+    let mut value = match serde_json::to_value(&response) {
+        Ok(value) => value,
+        Err(_) => return response_frame_fallback(),
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if response.ok && op == "auth_challenge" {
+            if let Some(nonce_hex) = response.nonce.as_deref() {
+                if let Some(epk) = session.pending_epk_for(nonce_hex) {
+                    obj.insert("epk".to_string(), serde_json::Value::String(epk));
+                }
+            }
+        }
+        if let Some(enc) = sealed {
+            if let Ok(enc_value) = serde_json::to_value(enc) {
+                obj.insert("enc".to_string(), enc_value);
+            }
+        }
+    }
+    encode_native_frame(&value).unwrap_or_else(|_| response_frame_fallback())
+}
+
+fn response_frame_fallback() -> Vec<u8> {
+    let fallback = NativeResponse::err(None, IpcError::storage("响应帧超出 64 KiB 上限"));
+    encode_native_frame(&fallback).expect("fallback frame fits")
+}
+
 
 fn read_request_frame_raw<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, IpcError> {
     let mut first = [0u8; 1];
@@ -1442,6 +2043,26 @@ impl<'a> NativeMessagingVaultProvider for VaultRuntimeNativeProvider<'a> {
         )
         .map(|approval| approval.map(|a| a.request_id))
     }
+
+    fn record_autofill_blocked(&self, domain: &str, reason: &str) {
+        if self.runtime.is_locked() {
+            return;
+        }
+        let _ = self.runtime.with_session(|session| {
+            let _ = crate::core::audit_chain::append_audit_event(
+                session.db.conn(),
+                "native_bridge_autofill_blocked",
+                "native_bridge",
+                None,
+                &serde_json::json!({
+                    "reason": reason,
+                    "domain_etld1": extract_etld1(domain),
+                }),
+                now_ms(),
+            );
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1457,6 +2078,7 @@ mod tests {
         unlocked: AtomicBool,
         masking: NativeMaskingMode,
         fill_audits: AtomicU32,
+        block_audits: AtomicU32,
         high_risk_requests: AtomicU32,
         pair_secret: Zeroizing<[u8; 32]>,
         allow_high_risk_queue: bool,
@@ -1468,6 +2090,7 @@ mod tests {
                 unlocked: AtomicBool::new(unlocked),
                 masking,
                 fill_audits: AtomicU32::new(0),
+                block_audits: AtomicU32::new(0),
                 high_risk_requests: AtomicU32::new(0),
                 pair_secret: Zeroizing::new([0x11u8; 32]),
                 allow_high_risk_queue: false,
@@ -1508,6 +2131,7 @@ mod tests {
             actual_host: host.to_string(),
             is_https: true,
             is_top_frame: true,
+            is_sandboxed_null_origin: false,
             has_hidden_trap_fields: false,
             captured_at_ms,
         });
@@ -1597,6 +2221,10 @@ mod tests {
             } else {
                 Ok(None)
             }
+        }
+
+        fn record_autofill_blocked(&self, _domain: &str, _reason: &str) {
+            self.block_audits.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2326,6 +2954,7 @@ mod tests {
             actual_host: "login.gamma-poll.com".to_string(),
             is_https: true,
             is_top_frame: true,
+            is_sandboxed_null_origin: false,
             has_hidden_trap_fields: false,
             captured_at_ms: now_ms(),
         };
@@ -2443,5 +3072,273 @@ mod tests {
             Some("NATIVE_BRIDGE_HIGH_RISK_CONFIRM_REQUIRED")
         );
         assert_eq!(provider.high_risk_requests.load(Ordering::SeqCst), 2);
+    }
+
+    fn adv20_e2e_handshake(
+        provider: &MockNativeProvider,
+        session: &NativeBridgeSession,
+        client_id: &str,
+    ) -> [u8; 32] {
+        let challenge_frame =
+            encode_native_frame(&json!({ "op": "auth_challenge", "version": 1 })).unwrap();
+        let challenge =
+            decode_native_frame(&handle_native_frame_with_session(provider, &challenge_frame, session))
+                .unwrap();
+        assert_eq!(challenge["ok"], true);
+        let nonce = challenge["nonce"].as_str().expect("nonce").to_string();
+        let server_epk = challenge["epk"].as_str().expect("epk").to_string();
+        assert_eq!(nonce.len(), 64);
+        assert_eq!(server_epk.len(), 130);
+        let client_secret = [0x33u8; 32];
+        let client_key = p256::SecretKey::from_slice(&client_secret).unwrap();
+        let client_pub = crate::core::crypto::hex_encode(
+            client_key.public_key().to_encoded_point(false).as_bytes(),
+        );
+        let secret = provider.bridge_pair_secret().unwrap();
+        let proof = crate::core::crypto::hmac_sha256_hex(&secret, nonce.as_bytes());
+        let verify_frame = encode_native_frame(&json!({
+            "op": "auth_verify", "version": 1, "proof": proof,
+            "epk": client_pub, "client_id": client_id
+        }))
+        .unwrap();
+        let verify =
+            decode_native_frame(&handle_native_frame_with_session(provider, &verify_frame, session))
+                .unwrap();
+        assert_eq!(verify["ok"], true, "verify failed: {verify}");
+        assert!(session.is_authenticated());
+        assert!(session.has_e2e_key());
+        let peer = p256::PublicKey::from_sec1_bytes(&hex_to_bytes(&server_epk).unwrap()).unwrap();
+        let scalar = client_key.to_nonzero_scalar();
+        let shared_point =
+            (p256::ProjectivePoint::from(*peer.as_affine()) * scalar.as_ref()).to_affine();
+        let shared = shared_point.to_encoded_point(false);
+        let mut key = [0u8; 32];
+        let hkdf = Hkdf::<Sha256>::new(Some(nonce.as_bytes()), &shared.as_bytes()[1..33]);
+        let info = format!("av-bridge-e2e-v1|{}|{}", client_pub, server_epk);
+        hkdf.expand(info.as_bytes(), &mut key).unwrap();
+        key
+    }
+
+    #[test]
+    fn adv20_webcrypto_vectors_match_rust_ecdh_hkdf_aes256gcm() {
+        let server_secret = [0x22u8; 32];
+        let client_pub = "040217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794";
+        let server_pub = "04d65a93977caa3d1b081852ff57a79e465f1660577304baead505dd3a48589cf350185e895372df6221ea3a137557e473fddb6755f05bd507c3c533fce9c91285";
+        let expected_key = "728e38dd4e1a39bf0527dc422c19d85e1fea0e6155a70de710674d822f633917";
+        let expected_ct = "c6b4adfa52d492cce2a163ff631fd237bbc39b45b27f495ba8e7b5e40045f94a9a2d7778114089824244435b2d282b4a8c1bc62bf8c8672af780ad4f11c91b0353b417556d152d54300debff86d1497cefe178c8f17879d12beec53bdd1654e812795f8c2af47a3fc8c9cbc022765a07a08f72c8b3bd49d7916efaa6c376392d98785c257f75b5d562";
+        let server_key = p256::SecretKey::from_slice(&server_secret).unwrap();
+        assert_eq!(
+            crate::core::crypto::hex_encode(
+                server_key.public_key().to_encoded_point(false).as_bytes()
+            ),
+            server_pub
+        );
+        let nonce_hex = "aa".repeat(32);
+        let key =
+            derive_e2e_session_key(&server_secret, server_pub, &nonce_hex, client_pub).unwrap();
+        assert_eq!(crate::core::crypto::hex_encode(&key), expected_key);
+        let nonce = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let aad = b"ext|request_fill|1";
+        let plaintext = br#"{"entity_id":"ent_1","domain":"login.example.com","username":"u@example.com","password":"P@ssw0rd!","totp_code":"654321"}"#;
+        let (ciphertext, tag) = aes_gcm_seal(&key, &nonce, aad, plaintext);
+        let mut combined = ciphertext;
+        combined.extend_from_slice(&tag);
+        assert_eq!(crate::core::crypto::hex_encode(&combined), expected_ct);
+        let opened =
+            aes_gcm_open(&key, &nonce, aad, &hex_to_bytes(expected_ct).unwrap()).unwrap();
+        assert_eq!(opened, plaintext);
+    }
+
+    #[test]
+    fn adv20_e2e_fill_encryption_rejects_replay_tamper_and_revoke() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = NativeBridgeSession::new();
+        let _client_key = adv20_e2e_handshake(&provider, &session, "ext-p001");
+        record_test_probe("nonce-adv20-e2e-1", "login.example.com", now_ms());
+        let req = encode_native_frame(&json!({
+            "op": "request_fill", "version": 1, "entity_id": "ent_acct_1",
+            "domain": "login.example.com", "origin": "https://login.example.com",
+            "page_nonce": "nonce-adv20-e2e-1"
+        }))
+        .unwrap();
+        let frame = handle_native_frame_with_session(&provider, &req, &session);
+        assert!(!String::from_utf8_lossy(&frame).contains("s3cr3t-oneshot-fill!"));
+        let resp = decode_native_frame(&frame).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert!(resp.get("fill").is_none());
+        let enc: NativeEncryptedPayload =
+            serde_json::from_value(resp.get("enc").expect("enc").clone()).unwrap();
+        assert_eq!(enc.s, 1);
+        let plaintext = session.open_encrypted_frame("request_fill", &enc).unwrap();
+        let fill: NativeFillPayload = serde_json::from_slice(&plaintext).unwrap();
+        assert_eq!(fill.password, "s3cr3t-oneshot-fill!");
+        assert_eq!(fill.username.as_deref(), Some("ops@example.com"));
+        let replay = session.open_encrypted_frame("request_fill", &enc).unwrap_err();
+        assert_eq!(replay.code, IpcErrorCode::Forbidden);
+        assert_eq!(
+            replay.detail.as_deref(),
+            Some("NATIVE_BRIDGE_REPLAY_OR_TAMPER")
+        );
+        assert!(!session.has_e2e_key());
+        assert!(!session.is_authenticated());
+
+        let provider2 = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session2 = NativeBridgeSession::new();
+        let _ = adv20_e2e_handshake(&provider2, &session2, "ext-p001");
+        record_test_probe("nonce-adv20-e2e-2", "login.example.com", now_ms());
+        let req2 = encode_native_frame(&json!({
+            "op": "request_fill", "version": 1, "entity_id": "ent_acct_1",
+            "domain": "login.example.com", "origin": "https://login.example.com",
+            "page_nonce": "nonce-adv20-e2e-2"
+        }))
+        .unwrap();
+        let frame2 = handle_native_frame_with_session(&provider2, &req2, &session2);
+        let resp2 = decode_native_frame(&frame2).unwrap();
+        let mut enc2: NativeEncryptedPayload =
+            serde_json::from_value(resp2.get("enc").expect("enc").clone()).unwrap();
+        let mut raw = hex_to_bytes(&enc2.c).unwrap();
+        raw[0] ^= 1;
+        enc2.c = crate::core::crypto::hex_encode(&raw);
+        let tamper = session2.open_encrypted_frame("request_fill", &enc2).unwrap_err();
+        assert_eq!(tamper.code, IpcErrorCode::Forbidden);
+        assert_eq!(
+            tamper.detail.as_deref(),
+            Some("NATIVE_BRIDGE_REPLAY_OR_TAMPER")
+        );
+        assert!(!session2.has_e2e_key());
+
+        let provider3 = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session3 = NativeBridgeSession::new();
+        let _ = adv20_e2e_handshake(&provider3, &session3, "ext-p001");
+        assert!(session3.has_e2e_key());
+        session3.revoke();
+        assert!(!session3.has_e2e_key());
+        assert!(!session3.is_authenticated());
+    }
+
+    #[test]
+    fn adv20_sandboxed_probe_and_hidden_trap_rejected_with_audit() {
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let session = mock_authed_session(&provider);
+        let base = |op: &str| {
+            json!({
+                "op": op, "version": 1, "page_nonce": "probe-adv20",
+                "actual_url": "https://login.example.com", "actual_host": "login.example.com",
+                "is_https": true, "is_top_frame": true,
+                "is_sandboxed_null_origin": false, "has_hidden_trap_fields": false
+            })
+        };
+        let missing = handle_native_request_value_with_session(
+            &provider,
+            &json!({
+                "op": "page_probe", "version": 1, "page_nonce": "probe-adv20-missing",
+                "actual_url": "https://login.example.com", "actual_host": "login.example.com",
+                "is_https": true, "is_top_frame": true
+            }),
+            &session,
+        );
+        assert!(!missing.ok);
+        assert_eq!(
+            missing.error.as_ref().unwrap().detail.as_deref(),
+            Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN")
+        );
+        assert_eq!(provider.block_audits.load(Ordering::SeqCst), 1);
+
+        for (field, value, detail) in [
+            ("is_sandboxed_null_origin", json!(true), "SANDBOXED_NULL_ORIGIN_FORBIDDEN"),
+            ("is_https", json!(false), "SANDBOXED_NULL_ORIGIN_FORBIDDEN"),
+            ("is_top_frame", json!(false), "SANDBOXED_NULL_ORIGIN_FORBIDDEN"),
+            ("has_hidden_trap_fields", json!(true), "HIDDEN_TRAP_FIELDS_FORBIDDEN"),
+        ] {
+            let mut req = base("page_probe");
+            req[field] = value;
+            let resp = handle_native_request_value_with_session(&provider, &req, &session);
+            assert!(!resp.ok, "{field} must reject");
+            let err = resp.error.unwrap();
+            assert_eq!(err.code, IpcErrorCode::Forbidden);
+            assert_eq!(err.detail.as_deref(), Some(detail));
+        }
+        assert_eq!(provider.block_audits.load(Ordering::SeqCst), 5);
+
+        record_page_probe_binding(crate::core::agentic_autofill::BrowserPageProbe {
+            page_nonce: "nonce-adv20-fill-sandbox".to_string(),
+            actual_url: "https://login.example.com".to_string(),
+            actual_host: "login.example.com".to_string(),
+            is_https: true,
+            is_top_frame: true,
+            is_sandboxed_null_origin: true,
+            has_hidden_trap_fields: false,
+            captured_at_ms: now_ms(),
+        });
+        let sandbox_fill = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-adv20-fill-sandbox"),
+        );
+        assert!(!sandbox_fill.ok);
+        assert_eq!(
+            sandbox_fill.error.as_ref().unwrap().detail.as_deref(),
+            Some("SANDBOXED_NULL_ORIGIN_FORBIDDEN")
+        );
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.block_audits.load(Ordering::SeqCst), 6);
+
+        record_page_probe_binding(crate::core::agentic_autofill::BrowserPageProbe {
+            page_nonce: "nonce-adv20-fill-trap".to_string(),
+            actual_url: "https://login.example.com".to_string(),
+            actual_host: "login.example.com".to_string(),
+            is_https: true,
+            is_top_frame: true,
+            is_sandboxed_null_origin: false,
+            has_hidden_trap_fields: true,
+            captured_at_ms: now_ms(),
+        });
+        let trap_fill = mock_fill_request(
+            &provider,
+            &session,
+            "ent_acct_1",
+            "login.example.com",
+            "https://login.example.com",
+            Some("nonce-adv20-fill-trap"),
+        );
+        assert!(!trap_fill.ok);
+        assert_eq!(
+            trap_fill.error.as_ref().unwrap().detail.as_deref(),
+            Some("HIDDEN_TRAP_FIELDS_FORBIDDEN")
+        );
+        assert_eq!(provider.fill_audits.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.block_audits.load(Ordering::SeqCst), 7);
+    }
+
+    #[test]
+    fn adv20_vault_runtime_provider_records_nonsensitive_block_audit() {
+        use crate::core::storage::keys::VaultKeys;
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_adv20_audit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let provider = VaultRuntimeNativeProvider::new(&runtime);
+        provider.record_autofill_blocked("login.example.com", "HIDDEN_TRAP_FIELDS_FORBIDDEN");
+        let events = runtime
+            .with_session(|session| {
+                crate::core::audit_chain::list_audit_chain_events(session.db.conn(), 20)
+            })
+            .unwrap();
+        assert!(events.iter().any(|e| {
+            e.action_kind == "native_bridge_autofill_blocked"
+                && e.summary_json.contains("HIDDEN_TRAP_FIELDS_FORBIDDEN")
+                && e.summary_json.contains("example.com")
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

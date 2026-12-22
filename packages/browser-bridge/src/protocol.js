@@ -1,7 +1,7 @@
 export const NATIVE_HOST_NAME="local.anchor_vault.bridge";
 export const NATIVE_PROTOCOL_VERSION=1;
 export const MAX_NATIVE_FRAME_BYTES=65536;
-const V=NATIVE_PROTOCOL_VERSION,H64=/^[0-9a-f]{64}$/i,str=(v)=>typeof v==="string";
+const V=NATIVE_PROTOCOL_VERSION,H64=/^[0-9a-f]{64}$/i,H130=/^[0-9a-f]{130}$/i,str=(v)=>typeof v==="string";
 export const ALLOWED_OPS=new Set("ping status_probe wake_desktop query_domain request_fill page_probe poll_autofill auth_challenge auth_verify".split(" "));
 export const SENSITIVE_OPS=new Set("query_domain request_fill poll_autofill page_probe".split(" "));
 const SCHEME="ht"+"tps://";
@@ -61,9 +61,12 @@ export const buildPingRequest=()=>R("ping");
 export const buildStatusProbeRequest=()=>R("status_probe");
 export const buildWakeDesktopRequest=(reason="browser_extension")=>R("wake_desktop",{reason});
 export const buildAuthChallengeRequest=()=>R("auth_challenge");
-export const buildAuthVerifyRequest=(proof)=>{
+export const buildAuthVerifyRequest=(proof,epk,client_id)=>{
 if(!str(proof)||!H64.test(proof))throw new RangeError("Invalid proof");
-return R("auth_verify",{proof:proof.toLowerCase()});};
+const r={proof:proof.toLowerCase()};
+if(epk!=null)r.epk=(""+epk).toLowerCase();
+if(client_id!=null)r.client_id=""+client_id;
+return R("auth_verify",r);};
 export const buildQueryDomainRequest=(raw)=>{
 const domain=normHost(raw);
 if(!domain)throw new RangeError("Invalid domain");
@@ -76,7 +79,7 @@ if(!str(page_nonce)||!page_nonce.trim())throw new RangeError("page_nonce require
 return R("request_fill",{entity_id:id.trim(),domain,origin:o.origin,page_nonce:page_nonce.trim()});};
 export const buildPageProbeRequest=(p)=>{
 const url=p?.actual_url||p?.url||"";
-return{op:"page_probe",version:V,page_nonce:p?.page_nonce||"",actual_url:url,actual_host:p?.actual_host||extractDomainInfo(url)?.host||"",is_https:Boolean(p?.is_https??url.toLowerCase().startsWith(SCHEME)),is_top_frame:Boolean(p?.is_top_frame),has_hidden_trap_fields:Boolean(p?.has_hidden_trap_fields??Number(p?.hidden_trap_fields||0)>0)};};
+return{op:"page_probe",version:V,page_nonce:p?.page_nonce||"",actual_url:url,actual_host:p?.actual_host||extractDomainInfo(url)?.host||"",is_https:Boolean(p?.is_https??url.toLowerCase().startsWith(SCHEME)),is_top_frame:Boolean(p?.is_top_frame),is_sandboxed_null_origin:p?.is_sandboxed_null_origin!==false,has_hidden_trap_fields:Boolean(p?.has_hidden_trap_fields??Number(p?.hidden_trap_fields||0)>0)};};
 export const buildPollAutofillRequest=(raw,waitMs=0)=>{
 const domain=normHost(raw);
 if(!domain)throw new RangeError("Invalid domain");
@@ -94,7 +97,7 @@ const d=normHost(m.domain),o=httpsSite(m.origin);
 if(!d)return bad("invalid_domain");
 if(!o||o.etld1!==extractEtld1(d))return bad("invalid_origin");
 return str(m.page_nonce)&&m.page_nonce.trim()?ok():bad("missing_page_nonce");}
-if(m.op==="auth_verify")return str(m.proof)&&H64.test(m.proof)?ok():bad("invalid_proof");
+if(m.op==="auth_verify"){const p=m.proof,e=m.epk,c=m.client_id;return str(p)&&H64.test(p)&&(e===undefined||str(e)&&H130.test(e))&&(c===undefined||str(c)&&c.trim())?ok():bad("invalid_proof");}
 if(m.op==="page_probe"){const n=m.page_nonce??m.probe?.page_nonce;return str(n)&&n.trim()?ok():bad("missing_page_probe");}
 return ok();}
 export function validateResponse(m){
@@ -102,6 +105,7 @@ if(!isObj(m))return bad("response_not_object");
 if(typeof m.ok!=="boolean")return bad("missing_ok_boolean");
 if(!m.ok)return m.error&&str(m.error.code)?ok():bad("missing_error_code");
 if(m.op==="query_domain"&&!Array.isArray(m.items))return bad("missing_items_array");
-if(m.op==="auth_challenge"&&!(str(m.nonce)&&H64.test(m.nonce)))return bad("missing_auth_nonce");
+if(m.op==="auth_challenge"&&!(str(m.nonce)&&H64.test(m.nonce)&&str(m.epk)&&H130.test(m.epk)))return bad("missing_auth_nonce");
+if(m.enc){const e=m.enc;return isObj(e)&&str(e.n)&&/^[0-9a-f]{24}$/i.test(e.n)&&str(e.c)&&/^[0-9a-f]{34,}$/i.test(e.c)&&e.s>0?ok():bad("invalid_encrypted_payload");}
 if(m.op==="request_fill"&&m.status!=="confirmation_required"&&(!m.fill||!str(m.fill.entity_id)||!str(m.fill.domain)))return bad("missing_fill_payload");
 return ok();}
