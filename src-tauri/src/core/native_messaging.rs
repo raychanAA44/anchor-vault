@@ -259,13 +259,18 @@ impl NativeBridgeSession {
             });
         };
         let seq = state.next_seq;
+        let Some(next_seq) = seq.checked_add(1) else {
+            *guard = None;
+            self.core.authenticated.store(false, Ordering::SeqCst);
+            return Err(replay_or_tamper_error());
+        };
         let nonce = crate::core::crypto::random_bytes::<12>()
             .map_err(|e| IpcError::storage(format!("生成会话 nonce 失败: {e}")))?;
         let aad = format!("{}|{}|{}", state.client_id, op, seq);
         let (ciphertext, tag) = aes_gcm_seal(&state.key, &nonce, aad.as_bytes(), plaintext);
         let mut combined = ciphertext;
         combined.extend_from_slice(&tag);
-        state.next_seq = seq + 1;
+        state.next_seq = next_seq;
         Ok(NativeEncryptedPayload {
             n: crate::core::crypto::hex_encode(&nonce),
             c: crate::core::crypto::hex_encode(&combined),
@@ -1614,9 +1619,20 @@ pub fn handle_native_frame_with_session<P: NativeMessagingVaultProvider>(
 fn encode_wire_response(session: &NativeBridgeSession, mut response: NativeResponse) -> Vec<u8> {
     let op = response.op.clone().unwrap_or_default();
     let mut sealed: Option<NativeEncryptedPayload> = None;
-    if response.ok && session.has_e2e_key() {
+    // 服务端双边 Fail-Closed：任何携带明文凭据的 fill / autofill 响应一律强制 E2E 加密，
+    // 绝不因未传 epk 或锁屏清零 E2E 密钥而降级回落明文下发。
+    if response.ok {
         if let Some(fill) = response.fill.take() {
-            let plaintext = Zeroizing::new(serde_json::to_vec(&fill).unwrap_or_default());
+            let plaintext = match serde_json::to_vec(&fill) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(err) => {
+                    return encode_native_frame(&NativeResponse::err(
+                        Some("request_fill"),
+                        IpcError::storage(format!("序列化填充载荷失败: {err}")),
+                    ))
+                    .unwrap_or_else(|_| response_frame_fallback());
+                }
+            };
             match session.seal_wire("request_fill", &plaintext) {
                 Ok(enc) => sealed = Some(enc),
                 Err(err) => {
@@ -1625,7 +1641,17 @@ fn encode_wire_response(session: &NativeBridgeSession, mut response: NativeRespo
                 }
             }
         } else if let Some(autofill) = response.autofill.take() {
-            let plaintext = Zeroizing::new(serde_json::to_vec(&autofill).unwrap_or_default());
+            let plaintext = match serde_json::to_vec(&autofill) {
+                Ok(bytes) => Zeroizing::new(bytes),
+                Err(err) => {
+                    let op_name = if op.is_empty() { None } else { Some(op.as_str()) };
+                    return encode_native_frame(&NativeResponse::err(
+                        op_name,
+                        IpcError::storage(format!("序列化代填载荷失败: {err}")),
+                    ))
+                    .unwrap_or_else(|_| response_frame_fallback());
+                }
+            };
             match session.seal_wire(&op, &plaintext) {
                 Ok(enc) => sealed = Some(enc),
                 Err(err) => {
@@ -3214,6 +3240,53 @@ mod tests {
         session3.revoke();
         assert!(!session3.has_e2e_key());
         assert!(!session3.is_authenticated());
+    }
+
+    #[test]
+    fn adv20_wire_refuses_plaintext_fill_without_e2e_key_and_after_lock_revoke() {
+        // 1) 未协商 epk 的已认证会话请求 fill 时，服务端必须 Fail-Closed 拒发明文
+        let provider = MockNativeProvider::new(true, NativeMaskingMode::Balanced);
+        let legacy_session = mock_authed_session(&provider);
+        assert!(legacy_session.is_authenticated());
+        assert!(!legacy_session.has_e2e_key());
+        record_test_probe("nonce-adv20-no-e2e-1", "login.example.com", now_ms());
+        let req1 = encode_native_frame(&json!({
+            "op": "request_fill", "version": 1, "entity_id": "ent_acct_1",
+            "domain": "login.example.com", "origin": "https://login.example.com",
+            "page_nonce": "nonce-adv20-no-e2e-1"
+        }))
+        .unwrap();
+        let frame1 = handle_native_frame_with_session(&provider, &req1, &legacy_session);
+        assert!(!String::from_utf8_lossy(&frame1).contains("s3cr3t-oneshot-fill!"));
+        let resp1 = decode_native_frame(&frame1).unwrap();
+        assert_eq!(resp1["ok"], false);
+        assert_eq!(resp1["error"]["code"], "forbidden");
+        assert_eq!(resp1["error"]["detail"], "NATIVE_BRIDGE_E2E_NO_KEY");
+        assert!(resp1.get("fill").is_none());
+        assert!(resp1.get("enc").is_none());
+
+        // 2) E2E 握手后触发锁屏清零会话密钥，即便复用旧管道并重新解锁，也绝不可降级明文下发
+        let session = NativeBridgeSession::new();
+        let _ = adv20_e2e_handshake(&provider, &session, "ext-p001-lock");
+        assert!(session.has_e2e_key());
+        on_vault_locked_sessions();
+        assert!(!session.has_e2e_key());
+        assert!(session.is_authenticated());
+        record_test_probe("nonce-adv20-no-e2e-2", "login.example.com", now_ms());
+        let req2 = encode_native_frame(&json!({
+            "op": "request_fill", "version": 1, "entity_id": "ent_acct_1",
+            "domain": "login.example.com", "origin": "https://login.example.com",
+            "page_nonce": "nonce-adv20-no-e2e-2"
+        }))
+        .unwrap();
+        let frame2 = handle_native_frame_with_session(&provider, &req2, &session);
+        assert!(!String::from_utf8_lossy(&frame2).contains("s3cr3t-oneshot-fill!"));
+        let resp2 = decode_native_frame(&frame2).unwrap();
+        assert_eq!(resp2["ok"], false);
+        assert_eq!(resp2["error"]["code"], "forbidden");
+        assert_eq!(resp2["error"]["detail"], "NATIVE_BRIDGE_E2E_NO_KEY");
+        assert!(resp2.get("fill").is_none());
+        assert!(resp2.get("enc").is_none());
     }
 
     #[test]
