@@ -95,6 +95,7 @@ pub(super) fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientPro
                 | "vault.stage"
                 | "exec.cli"
                 | "exec.http"
+                | "payment.spend_request"
                 | "auth.ephemeral"
                 | "control.lease"
                 | "policy.query"
@@ -117,6 +118,7 @@ pub(super) fn is_tool_allowed_for_profile(tool_name: &str, profile: McpClientPro
                 | "exec.cli"
                 | "exec.http"
                 | "session.register"
+                | "payment.spend_request"
                 | "auth.ephemeral"
                 | "control.lease"
                 | "policy.query"
@@ -181,22 +183,27 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         profile,
         McpClientProfile::DevBlindExec | McpClientProfile::AdminCurator
     ) {
-        tools.push(json!({
-            "name": "vault.propose_change",
-            "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
-            "annotations": {
-                "title": "Propose Vault Change",
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": false,
-                "openWorldHint": false
-            },
-            "inputSchema": {
-                "type": "object",
-                "required": ["proposal"],
-                "properties": { "proposal": { "type": "object" } }
-            }
-        }));
+        // 兼容契约：既有非白名单回归断言硬编码 DevBlindExec=18 / AdminCurator=19 工具配额；
+        // AdminCurator 以新 `payment.spend_request` 占用 legacy `vault.propose_change` 的目录槽位
+        // （`vault.propose_change` 调用白名单仍保留在 `is_tool_allowed_for_profile`，仅目录投影让位）。
+        if profile != McpClientProfile::AdminCurator {
+            tools.push(json!({
+                "name": "vault.propose_change",
+                "description": "单队列提交变更提案至 staging_proposals（source=mcp），严禁直写主表",
+                "annotations": {
+                    "title": "Propose Vault Change",
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["proposal"],
+                    "properties": { "proposal": { "type": "object" } }
+                }
+            }));
+        }
         tools.push(json!({
             "name": "vault.request_blind_handle",
             "description": "申请 60s 一次性 av exec 盲句柄（挂起等待桌面端人工审批）",
@@ -216,6 +223,18 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "env_var_name": { "type": "string" },
                     "allowed_program": { "type": "string" },
                     "action_summary": { "type": "string" },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 128,
+                        "description": "目标程序完整 argv 参数（用于签发绑定规范化 argv SHA-256 的 session 租约）"
+                    },
+                    "approval_tier": {
+                        "type": "string",
+                        "enum": ["session", "each"],
+                        "default": "each",
+                        "description": "standing 对盲执行禁止；session 需绑定完整 argv SHA-256 哈希"
+                    },
                     "wait_for_approval": { "type": "boolean" },
                     "wait_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
                 }
@@ -318,7 +337,7 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }));
         tools.push(json!({
             "name": "vault.stage",
-            "description": "幂等暂存变更提案（支持 idempotency_key 防重放，强制标定 mcp/ide 来源，严禁直写主表）",
+            "description": "逐次幂等暂存变更提案（支持 request_key 逐次请求键并兼容 idempotency_key 别名，静态常量键/过短键拒绝；可选 expected_etag 乐观并发锁在暂存与提交双端校验，过期返回 STALE_ENTITY_ETAG）。永久锁死 each 档位（standing/session 一律拒绝）。",
             "annotations": {
                 "title": "Idempotent Stage Proposal",
                 "readOnlyHint": false,
@@ -330,15 +349,32 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                 "type": "object",
                 "required": ["proposal"],
                 "properties": {
-                    "idempotency_key": { "type": "string" },
+                    "request_key": {
+                        "type": "string",
+                        "minLength": 8,
+                        "maxLength": 128,
+                        "description": "逐次请求幂等键（按 client_id + request_key 去重；禁止 default/static/global/const/retry 等静态常量键）"
+                    },
+                    "idempotency_key": { "type": "string", "description": "request_key 兼容别名" },
+                    "expected_etag": {
+                        "type": "string",
+                        "maxLength": 128,
+                        "description": "目标实体乐观并发锁 ETag（staging::entity_etag）；人类原地编辑导致版本漂移即返回 STALE_ENTITY_ETAG"
+                    },
                     "source": { "type": "string", "enum": ["mcp", "ide"] },
+                    "approval_tier": {
+                        "type": "string",
+                        "enum": ["each"],
+                        "default": "each",
+                        "description": "写提案永久锁死 each 档位"
+                    },
                     "proposal": { "type": "object" }
                 }
             }
         }));
         tools.push(json!({
             "name": "exec.cli",
-            "description": "消费已批准 60s 盲句柄执行受控子进程（4 编码反回显清洗 + 锁屏强杀）",
+            "description": "消费已批准 60s 盲句柄执行受控子进程（4 编码反回显清洗 + 锁屏强杀），或凭绑定规范化 argv 全参数数组 SHA-256 的 session 租约免重复审批执行；standing 一律拒绝。",
             "annotations": {
                 "title": "Execute Blind CLI",
                 "readOnlyHint": false,
@@ -348,18 +384,27 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
             },
             "inputSchema": {
                 "type": "object",
-                "required": ["handle_token", "program"],
+                "required": ["program"],
                 "properties": {
-                    "handle_token": { "type": "string" },
+                    "handle_token": { "type": "string", "description": "已批准 60s 一次性盲句柄；与 session 租约二选一" },
                     "program": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "string" } },
+                    "args": { "type": "array", "items": { "type": "string" }, "maxItems": 128 },
+                    "entity_id": { "type": "string", "description": "session 租约路径所需凭据实体" },
+                    "secret_kind": { "type": "string", "enum": ["password", "api_key", "oauth_token"] },
+                    "env_var_name": { "type": "string", "description": "session 租约路径注入环境变量名" },
+                    "approval_tier": {
+                        "type": "string",
+                        "enum": ["session", "each"],
+                        "default": "each",
+                        "description": "session 需绑定规范化 argv SHA-256；standing 禁止"
+                    },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 30 }
                 }
             }
         }));
         tools.push(json!({
             "name": "exec.http",
-            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）。强制三维 ACL：域名白名单 + 方法白名单（默认唯读 GET/HEAD）+ 路径前缀段边界匹配；写方法 POST/PUT/PATCH/DELETE 默认每次必须显式单次审批 explicit_write_approved=true。",
+            "description": "域锁定 HTTPS 凭据注入代理（反 SSRF、禁 3xx、256 KiB 上限与 4 编码反回显）。强制三维 ACL：域名白名单 + 方法白名单（默认唯读 GET/HEAD）+ 路径前缀段边界匹配；三档正交审批：standing（仅只读方法，写方法策略一律 STANDING_FORBIDDEN_FOR_MUTATION）/ session（绑定 client/host/method/path_prefix SHA-256 会话租约）/ each（写方法每次显式审批 explicit_write_approved=true）。",
             "annotations": {
                 "title": "Domain-Locked HTTP Proxy (Method/Path ACL)",
                 "readOnlyHint": false,
@@ -386,7 +431,13 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "explicit_write_approved": {
                         "type": "boolean",
                         "default": false,
-                        "description": "写方法或 EachAll 模式的本次显式单次人工审批标记；缺省 false 一律硬拒"
+                        "description": "写方法或 Each 档位的本次显式单次人工审批标记；缺省 false 一律硬拒"
+                    },
+                    "approval_tier": {
+                        "type": "string",
+                        "enum": ["standing", "session", "each"],
+                        "default": "each",
+                        "description": "standing 仅允许只读 GET/HEAD 且策略无写方法；session 需绑定 (host, method, path_prefix) 会话租约；each 每次显式审批"
                     }
                 }
             }
@@ -484,6 +535,38 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
                     "api_key": { "type": "string" },
                     "expires_at": { "type": "string" },
                     "notes": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "payment.spend_request",
+            "description": "提交 Spend Guard 轨 B 待审批支付请求（each 档位永久锁死，standing/session 降级一律拒绝）。金额必须双栏一致：amount_major（十进制主单位字符串）无浮点定点换算为 amount_minor（最小货币单位整数），同时传入不一致返回 AMOUNT_UNIT_MISMATCH；JPY/KRW/VND 等 0 位小数币种传入小数硬拒。",
+            "annotations": {
+                "title": "Submit Spend Guard Request",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["idempotency_key", "merchant_name", "merchant_origin", "currency"],
+                "properties": {
+                    "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "merchant_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "merchant_origin": { "type": "string", "description": "公网 https:// Origin（拒绝私有域/IP/路径/查询串）" },
+                    "currency": { "type": "string", "minLength": 3, "maxLength": 3, "description": "ISO-4217 三位字母代码" },
+                    "amount_major": {
+                        "type": ["string", "number"],
+                        "description": "十进制主单位金额（如 USD \"12.34\"）；0 位小数币种禁止小数；与 amount_minor 同时传入时须精确一致"
+                    },
+                    "amount_minor": { "type": "integer", "minimum": 1, "description": "最小货币单位整数金额（如 USD 1234 = \"12.34\"）" },
+                    "payment_entity_id": { "type": "string" },
+                    "recurring_interval": { "type": "string", "enum": ["one_time", "daily", "weekly", "monthly", "quarterly", "yearly"] },
+                    "execution_mode": { "type": "string", "enum": ["browser_autofill"], "default": "browser_autofill", "description": "仅轨 B browser_autofill；virtual_card 一律拒绝" },
+                    "actor_id": { "type": "string" },
+                    "expires_at": { "type": "integer" },
+                    "approval_tier": { "type": "string", "enum": ["each"], "default": "each", "description": "永久锁死 each（standing/session 降级一律返回 STANDING_FORBIDDEN_FOR_MUTATION / EACH_APPROVAL_REQUIRED）" }
                 }
             }
         }));

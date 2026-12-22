@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::core::entities::{EntityType, SecretKind, SecretRef};
@@ -128,6 +129,98 @@ pub fn validate_allowed_program(raw: &str) -> Result<String, IpcError> {
         });
     }
     Ok(trimmed.to_string())
+}
+
+/// WO-P0-03 · `SecretKind` → `av://` 指针字段名（与 `parse_av_pointer` 白名单一致）。
+pub fn secret_kind_pointer_field(kind: &SecretKind) -> &'static str {
+    match kind {
+        SecretKind::ApiKey => "api_key",
+        SecretKind::Password => "password",
+        SecretKind::OauthToken => "oauth_token",
+        _ => "secret",
+    }
+}
+
+fn sha256_hex_bytes(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// WO-P0-03 · 规范化 `argv` 全参数数组（含经 `validate_allowed_program` 校验的程序名）→ 稳定 JSON 数组。
+pub fn canonical_argv_json(program: &str, args: &[String]) -> Result<String, IpcError> {
+    let clean_program = validate_allowed_program(program)?;
+    if args.len() > 128 {
+        return Err(IpcError::invalid_argument("argv 参数数量不得超过 128"));
+    }
+    let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
+    argv.push(clean_program);
+    for arg in args {
+        if arg.len() > 4096 {
+            return Err(IpcError::invalid_argument("单个 argv 参数长度不得超过 4096"));
+        }
+        argv.push(arg.clone());
+    }
+    serde_json::to_string(&argv)
+        .map_err(|e| IpcError::storage(format!("序列化规范化 argv 失败: {e}")))
+}
+
+/// WO-P0-03 · 规范化 `argv` 全参数数组的 SHA-256 十六进制摘要（任一参数/标志位变化即不同）。
+pub fn argv_sha256_hex(program: &str, args: &[String]) -> Result<String, IpcError> {
+    Ok(sha256_hex_bytes(canonical_argv_json(program, args)?.as_bytes()))
+}
+
+/// 从已拆分 `argv` 数组（`argv[0]` = program）计算同一 SHA-256 摘要（桥接 `--inject-env` 与服务端同源）。
+pub fn argv_sha256_from_array(argv: &[String]) -> Result<String, IpcError> {
+    let program = argv
+        .first()
+        .ok_or_else(|| IpcError::invalid_argument("argv 不能为空"))?;
+    argv_sha256_hex(program, &argv[1..])
+}
+
+/// 规范化绑定指针集合（如 `ENV=av://ent/password`）：trim、去空、字典序排序、去重。
+pub fn normalize_binding_pointers(bindings: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = bindings
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// WO-P0-03 · 会话审批租约最终指纹：绑定 `argv` SHA-256 + 规范化绑定指针集合。
+/// 任一参数、标志位或绑定指针（`av://` 目标）变更即视为未命中租约，回退人工确认。
+pub fn session_binding_sha256(
+    argv_sha256: &str,
+    binding_pointers: &[String],
+) -> Result<String, IpcError> {
+    let argv_hash = argv_sha256.trim().to_ascii_lowercase();
+    if argv_hash.len() != 64 || !argv_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(IpcError::invalid_argument(
+            "argv_sha256 必须为 64 位十六进制 SHA-256",
+        ));
+    }
+    let normalized = normalize_binding_pointers(binding_pointers);
+    let bindings_json = serde_json::to_string(&normalized)
+        .map_err(|e| IpcError::storage(format!("序列化绑定指针集合失败: {e}")))?;
+    let payload = format!("argv_sha256={argv_hash}\nbindings={bindings_json}");
+    Ok(sha256_hex_bytes(payload.as_bytes()))
+}
+
+/// `exec.cli` / `--inject-env` 统一会话租约指纹：`argv` 全参数数组 + 绑定指针集合。
+pub fn cli_session_binding_sha256(
+    program: &str,
+    args: &[String],
+    binding_pointers: &[String],
+) -> Result<String, IpcError> {
+    let argv_hash = argv_sha256_hex(program, args)?;
+    session_binding_sha256(&argv_hash, binding_pointers)
 }
 
 fn generate_blind_handle_token() -> Result<Zeroizing<String>, IpcError> {
@@ -1213,5 +1306,150 @@ mod cleanroom_tests {
             "expected at least 1 redaction for echoed secret, got {}",
             out.redacted_count
         );
+    }
+}
+
+#[cfg(test)]
+mod argv_lease_tests {
+    use super::*;
+    use crate::core::mcp_server::McpHostManager;
+
+    #[test]
+    fn argv_sha256_is_canonical_and_locks_known_vector() {
+        let args = vec!["status".to_string()];
+        let digest = argv_sha256_hex("git", &args).unwrap();
+        assert_eq!(
+            digest,
+            "15b47992ef93bf8f8ed8539d455d4cda7b7668b8298002f332480799fe618e4f"
+        );
+        let from_array = argv_sha256_from_array(&["git".to_string(), "status".to_string()]).unwrap();
+        assert_eq!(digest, from_array);
+
+        let bindings = vec!["OPENAI_API_KEY=av://ent_demo/api_key".to_string()];
+        let binding_hash = cli_session_binding_sha256("git", &args, &bindings).unwrap();
+        assert_eq!(
+            binding_hash,
+            "94a87e5046a871ef420f2c62141812ab6f3cf8fc538d4c1c0096d53aeff94032"
+        );
+        let reordered = vec![
+            "OTHER=av://ent_x/password".to_string(),
+            "OPENAI_API_KEY=av://ent_demo/api_key".to_string(),
+        ];
+        let reordered2 = vec![
+            "OPENAI_API_KEY=av://ent_demo/api_key".to_string(),
+            "OTHER=av://ent_x/password".to_string(),
+        ];
+        assert_eq!(
+            cli_session_binding_sha256("git", &args, &reordered).unwrap(),
+            cli_session_binding_sha256("git", &args, &reordered2).unwrap()
+        );
+    }
+
+    #[test]
+    fn exec_cli_session_lease_binds_full_argv_and_is_cleared_on_stop() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_790_000_000_000i64;
+        mgr.set_enabled(true, now_ms);
+        let (_dto, _token) = mgr
+            .add_whitelisted_client("cli-agent", "CLI Agent", now_ms)
+            .unwrap();
+
+        let bindings = vec!["OPENAI_API_KEY=av://ent_demo/api_key".to_string()];
+        let approved_argv = vec!["status".to_string()];
+        let approved_hash = cli_session_binding_sha256("git", &approved_argv, &bindings).unwrap();
+
+        let lease = mgr
+            .issue_session_approval_lease(
+                "cli-agent",
+                "exec.cli",
+                &approved_hash,
+                15 * 60 * 1000,
+                now_ms,
+                "git status",
+            )
+            .expect("issue 15m session lease");
+        assert_eq!(lease.expires_at_ms, now_ms + 15 * 60 * 1000);
+
+        // 精确命中：同 argv + 同绑定指针放行
+        assert!(mgr
+            .match_session_approval_lease("cli-agent", "exec.cli", &approved_hash, now_ms + 1_000)
+            .is_some());
+
+        // 追加标志位：["git","status","--ignored"] 未命中
+        let extra_flag_hash = cli_session_binding_sha256(
+            "git",
+            &["status".to_string(), "--ignored".to_string()],
+            &bindings,
+        )
+        .unwrap();
+        assert_ne!(approved_hash, extra_flag_hash);
+        assert!(mgr
+            .match_session_approval_lease(
+                "cli-agent",
+                "exec.cli",
+                &extra_flag_hash,
+                now_ms + 1_000
+            )
+            .is_none());
+
+        // 换程序：["curl", "..."] 未命中
+        let curl_hash =
+            cli_session_binding_sha256("curl", &approved_argv, &bindings).unwrap();
+        assert_ne!(approved_hash, curl_hash);
+        assert!(mgr
+            .match_session_approval_lease("cli-agent", "exec.cli", &curl_hash, now_ms + 1_000)
+            .is_none());
+
+        // 换绑定指针：同样 argv 但不同 av:// 指针未命中
+        let other_binding = vec!["GITHUB_TOKEN=av://ent_other/oauth_token".to_string()];
+        let other_binding_hash =
+            cli_session_binding_sha256("git", &approved_argv, &other_binding).unwrap();
+        assert_ne!(approved_hash, other_binding_hash);
+        assert!(mgr
+            .match_session_approval_lease(
+                "cli-agent",
+                "exec.cli",
+                &other_binding_hash,
+                now_ms + 1_000
+            )
+            .is_none());
+
+        // 跨客户端不命中
+        assert!(mgr
+            .match_session_approval_lease(
+                "other-agent",
+                "exec.cli",
+                &approved_hash,
+                now_ms + 1_000
+            )
+            .is_none());
+
+        // 15m 到期自动失效
+        assert!(mgr
+            .match_session_approval_lease(
+                "cli-agent",
+                "exec.cli",
+                &approved_hash,
+                lease.expires_at_ms + 1
+            )
+            .is_none());
+
+        // 重签后锁屏（stop）瞬间清零
+        mgr.issue_session_approval_lease(
+            "cli-agent",
+            "exec.cli",
+            &approved_hash,
+            60 * 60 * 1000,
+            now_ms,
+            "git status 1h",
+        )
+        .unwrap();
+        assert!(mgr.has_active_session_approval_scope("cli-agent", "exec.cli", now_ms + 10));
+        mgr.stop(now_ms + 20);
+        assert!(!mgr.has_active_session_approval_scope("cli-agent", "exec.cli", now_ms + 20));
+        assert!(mgr
+            .match_session_approval_lease("cli-agent", "exec.cli", &approved_hash, now_ms + 20)
+            .is_none());
+        assert!(mgr.list_session_approval_leases(now_ms + 20).is_empty());
     }
 }

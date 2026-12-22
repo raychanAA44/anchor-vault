@@ -57,6 +57,71 @@
     activeMcpAuth ? Math.max(0, Math.ceil((activeMcpAuth.expires_at_ms - nowMs) / 1000)) : 0,
   );
 
+  // WO-P0-03 · Option A 零 IPC 漂移投影：从 action_summary 的 `[av:*]` 规范元数据标记轻量解析，
+  // 缺省/畸形一律安全回退到「单次确认」，不改 ipc.rs / mcpBridge.ts，不新增 DTO 字段。
+  type ApprovalTierLabel = "each" | "session" | "standing";
+  interface McpAuthProjection {
+    tier: ApprovalTierLabel;
+    tierLabel: string;
+    summaryText: string;
+    argvDigest: string | null;
+    amountMajor: string | null;
+    scope: string | null;
+    program: string | null;
+  }
+
+  function extractAvMarker(summary: string, key: string): string | null {
+    const needle = `[av:${key}=`;
+    const start = summary.indexOf(needle);
+    if (start < 0) return null;
+    const rest = summary.slice(start + needle.length);
+    const end = rest.indexOf("]");
+    if (end < 0) return null;
+    const value = rest.slice(0, end).trim();
+    return value.length > 0 ? value : null;
+  }
+
+  function stripAvMarkers(summary: string): string {
+    return summary
+      .replace(/\s*\[av:[^\]]*\]/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
+
+  function parseApprovalTier(raw: string | null): ApprovalTierLabel {
+    if (raw === "session" || raw === "standing" || raw === "each") return raw;
+    return "each";
+  }
+
+  function tierLabelFor(tier: ApprovalTierLabel, isZh: boolean): string {
+    if (tier === "session") {
+      return isZh ? "会话租约·绑定精确参数" : "Session lease · exact binding";
+    }
+    if (tier === "standing") {
+      return isZh ? "只读自动·审计留痕" : "Standing · audited";
+    }
+    return isZh ? "单次确认" : "Approve each";
+  }
+
+  const authProjection = $derived.by(() => {
+    if (!activeMcpAuth) return null;
+    const rawSummary =
+      typeof activeMcpAuth.action_summary === "string" ? activeMcpAuth.action_summary : "";
+    const tier = parseApprovalTier(extractAvMarker(rawSummary, "tier"));
+    const argvRaw = extractAvMarker(rawSummary, "argv_sha256");
+    const stripped = stripAvMarkers(rawSummary);
+    const projection: McpAuthProjection = {
+      tier,
+      tierLabel: tierLabelFor(tier, zh),
+      summaryText: stripped || (zh ? "请求授权" : "Authorization request"),
+      argvDigest: argvRaw ? argvRaw.slice(0, 12) : null,
+      amountMajor: extractAvMarker(rawSummary, "amount_major"),
+      scope: extractAvMarker(rawSummary, "scope"),
+      program: extractAvMarker(rawSummary, "program"),
+    };
+    return projection;
+  });
+
   $effect(() => {
     if (appState.locked) {
       mcpRequests = [];
@@ -346,13 +411,39 @@
     </span>
     <div class="nb-copy">
       <strong>{activeMcpAuth.client_name}</strong>
-      <span>
+      {#if authProjection}
+        <span
+          class="nb-tier f-mono"
+          data-approval-tier={authProjection.tier}
+          title={zh ? "正交审批档位" : "Orthogonal approval tier"}
+        >{authProjection.tierLabel}</span>
+      {/if}
+      <span
+        class="nb-summary"
+        title={fullMaskBlocked ? undefined : (authProjection?.summaryText ?? activeMcpAuth.action_summary)}
+      >
         {#if fullMaskBlocked}
           •••••• · ••••••
         {:else}
-          {activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
+          {authProjection?.summaryText ?? activeMcpAuth.action_summary} · {activeMcpAuth.target_entity_label}
         {/if}
       </span>
+      {#if !fullMaskBlocked && authProjection}
+        {#if authProjection.argvDigest}
+          <span
+            class="nb-meta f-mono"
+            data-argv-digest={authProjection.argvDigest}
+            title={zh ? "绑定规范化 argv 全参数数组 SHA-256 前 12 位" : "Bound normalized argv SHA-256 prefix"}
+          >argv #{authProjection.argvDigest}</span>
+        {/if}
+        {#if authProjection.amountMajor}
+          <span
+            class="nb-amount f-mono"
+            data-amount-major={authProjection.amountMajor}
+            title={zh ? "主单位金额（amount_major，与 amount_minor 双栏校核）" : "Major-unit amount (amount_major, reconciled with amount_minor)"}
+          >{authProjection.amountMajor}</span>
+        {/if}
+      {/if}
       <span class="nb-ttl f-mono">{activeMcpSecs}s</span>
       {#if fullMaskBlocked}
         <span class="nb-mask f-mono" data-error-code="PRIVACY_MASK_BLOCKED">
@@ -463,6 +554,28 @@
   .nb-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
   .nb-copy strong { font-size: 11.5px; font-weight: 600; color: var(--t-1); flex-shrink: 0; }
   .nb-copy span { font-size: 11.5px; line-height: 1.45; color: var(--t-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nb-copy .nb-tier {
+    display: inline-flex; align-items: center; flex-shrink: 0;
+    height: 16px; padding: 0 6px; border-radius: 999px;
+    border: 1px solid var(--l-g); color: var(--t-2);
+    font-size: 10px; line-height: 1; white-space: nowrap;
+    overflow: visible; text-overflow: clip;
+  }
+  .nb-copy .nb-tier[data-approval-tier="session"] { color: var(--t-1); border-color: var(--l-2); }
+  .nb-copy .nb-tier[data-approval-tier="standing"] { color: var(--t-3); }
+  .nb-copy .nb-summary { min-width: 0; }
+  .nb-copy .nb-meta {
+    flex-shrink: 0; height: 16px; display: inline-flex; align-items: center;
+    font-size: 10px; color: var(--t-3); white-space: nowrap;
+    overflow: visible; text-overflow: clip;
+  }
+  .nb-copy .nb-amount {
+    flex-shrink: 0; height: 16px; display: inline-flex; align-items: center;
+    padding: 0 5px; border: 1px solid var(--l-g); border-radius: 4px;
+    font-size: 10px; color: var(--t-1); white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    overflow: visible; text-overflow: clip;
+  }
 
   .nb-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .nb-btn {

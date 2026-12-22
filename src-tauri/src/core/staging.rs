@@ -29,12 +29,12 @@ use crate::core::storage::sqlcipher::repo;
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
     AllowedMetadataFieldPath, ColdBlobPointerField, CreateStagingProposalRequest, IpcError,
-    ListStagingQuery, MetadataPatchValue, MutationDomain, MutationReceipt, Page, PageRequest,
-    ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse, StagingAction,
-    StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem, StagingFieldPatch,
-    StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection, StagingSource,
-    StagingStatus, SyncConflictChoiceMode, SyncConflictDetail, SyncConflictFieldChoice,
-    SyncConflictKind,
+    IpcErrorCode, ListStagingQuery, MetadataPatchValue, MutationDomain, MutationReceipt, Page,
+    PageRequest, ResolveStagingAction, ResolveStagingRequest, ResolveStagingResponse,
+    StagingAction, StagingColdBlobSlot, StagingDiffSummary, StagingEdgeItem, StagingEntityItem,
+    StagingFieldPatch, StagingFieldPatchOp, StagingPayload, StagingProposal, StagingSelection,
+    StagingSource, StagingStatus, SyncConflictChoiceMode, SyncConflictDetail,
+    SyncConflictFieldChoice, SyncConflictKind,
 };
 
 const PAGE_MAX: usize = 200;
@@ -126,6 +126,31 @@ pub(crate) fn entity_revision(conn: &Connection, entity_id: &str) -> Result<Stri
         .map_err(|err| IpcError::storage(err.to_string()))?
         .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {entity_id}")))?;
     Ok(format!("rev_{version}"))
+}
+
+/// WO-P0-03 · 实体乐观并发锁 ETag：绑定当前 `version` 与 `updated_at` 双维指纹。
+pub const STALE_ENTITY_ETAG: &str = "STALE_ENTITY_ETAG";
+
+pub(crate) fn entity_etag(conn: &Connection, entity_id: &str) -> Result<String, IpcError> {
+    let (version, updated_at): (i64, i64) = conn
+        .query_row(
+            "SELECT version, updated_at FROM entities WHERE id = ?1;",
+            params![entity_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| IpcError::storage(err.to_string()))?
+        .ok_or_else(|| IpcError::not_found(format!("目标实体不存在: {entity_id}")))?;
+    Ok(format!("etag_v{version}_{updated_at}"))
+}
+
+/// WO-P0-03 · 目标实体版本/ETag 漂移的统一 Conflict 错误（`detail = STALE_ENTITY_ETAG`）。
+pub(crate) fn stale_entity_etag_conflict(message: impl Into<String>) -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Conflict,
+        message: message.into(),
+        detail: Some(STALE_ENTITY_ETAG.to_string()),
+    }
 }
 
 fn edge_revision(conn: &Connection, edge_id: &str) -> Result<Option<String>, IpcError> {
@@ -650,7 +675,7 @@ pub(crate) fn insert_proposal_in_tx(
         }
         if let Some(expected) = &expected_target_revision {
             if entity_revision(conn, target)? != *expected {
-                return Err(IpcError::conflict(
+                return Err(stale_entity_etag_conflict(
                     "目标实体版本与 expected_target_revision 不一致",
                 ));
             }
@@ -2591,12 +2616,12 @@ pub fn resolve_staging_proposal_with_pwd_hmac(
         });
         if let Some(expected) = expected {
             if expected.trim() != current {
-                return Err(IpcError::conflict(
+                return Err(stale_entity_etag_conflict(
                     "目标实体已被并发修改，提案版本锚点已过期",
                 ));
             }
         } else {
-            return Err(IpcError::conflict(
+            return Err(stale_entity_etag_conflict(
                 "实体项缺少版本锚点，拒绝静默覆盖并发修改",
             ));
         }
@@ -3840,6 +3865,91 @@ mod tests {
             2,
             "驳回不得改写目标实体版本"
         );
+    }
+
+    #[test]
+    fn entity_etag_binds_version_and_updated_at_and_stale_commit_returns_stale_entity_etag() {
+        let harness = Harness::new("etag_lock");
+        harness.insert_platform("ent_etag", "Acme", 1_000);
+        let before = entity_etag(harness.db.conn(), "ent_etag").unwrap();
+        assert_eq!(before, "etag_v1_1000");
+
+        // 任一维变化（version / updated_at）都导致 ETag 漂移
+        harness
+            .db
+            .conn()
+            .execute("UPDATE entities SET version = 2 WHERE id = 'ent_etag';", [])
+            .unwrap();
+        let after_version = entity_etag(harness.db.conn(), "ent_etag").unwrap();
+        assert_ne!(before, after_version);
+        harness
+            .db
+            .conn()
+            .execute("UPDATE entities SET updated_at = 2000 WHERE id = 'ent_etag';", [])
+            .unwrap();
+        let after_updated = entity_etag(harness.db.conn(), "ent_etag").unwrap();
+        assert_ne!(after_version, after_updated);
+
+        // 复位到 rev_1 / updated_at=1000 后按旧 ETag 正常暂存
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE entities SET version = 1, updated_at = 1000 WHERE id = 'ent_etag';",
+                [],
+            )
+            .unwrap();
+        assert_eq!(entity_etag(harness.db.conn(), "ent_etag").unwrap(), before);
+        let proposal = create_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &CreateStagingProposalRequest {
+                source: StagingSource::Mcp,
+                actor: EntityActor::Agent,
+                target_entity_id: Some("ent_etag".to_string()),
+                expected_target_revision: Some("rev_1".to_string()),
+                action: StagingAction::Update,
+                payload: StagingPayload {
+                    entity_items: vec![entity_patch_item(
+                        "item_etag_patch",
+                        "ent_etag",
+                        "rev_1",
+                        AllowedMetadataFieldPath::AttributesNotes,
+                        "etag write",
+                    )],
+                    edge_items: Vec::new(),
+                    note: None,
+                },
+                diff_summary: None,
+            },
+        )
+        .unwrap();
+
+        // 人类原地编辑导致实体现行版本漂移：提交时 100% 返回 Conflict(STALE_ENTITY_ETAG)
+        harness
+            .db
+            .conn()
+            .execute(
+                "UPDATE entities SET version = 2, updated_at = 2_000 WHERE id = 'ent_etag';",
+                [],
+            )
+            .unwrap();
+        let err = resolve_staging_proposal(
+            &harness.db,
+            &harness.cold,
+            &ResolveStagingRequest {
+                proposal_id: proposal.id.clone(),
+                action: ResolveStagingAction::Approve,
+                selection: None,
+                expected_target_revision: Some("rev_1".to_string()),
+                resolved_by: None,
+                note: None,
+                conflict_resolutions: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::Conflict);
+        assert_eq!(err.detail.as_deref(), Some(STALE_ENTITY_ETAG));
     }
 
     #[test]

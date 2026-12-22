@@ -454,6 +454,98 @@ impl<'a> McpVaultProvider for VaultRuntimeMcpProvider<'a> {
         args: &Value,
         now_ms: i64,
     ) -> Result<Value, IpcError> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        // WO-P0-03 · 内部管道接缝（仅持有进程内随机令牌的 tool_handlers 可调用；外部 MCP 客户端伪造一律拒绝）。
+        if action.starts_with("__mcp_") {
+            let token = args
+                .get("__mcp_internal_token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if token != http_proxy::internal_control_hook_token() {
+                return Err(IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: "内部 MCP 控制面接缝禁止外部客户端直接调用".to_string(),
+                    detail: Some("MCP_INTERNAL_HOOK_FORBIDDEN".to_string()),
+                });
+            }
+            match action {
+                "__mcp_payment_spend_request" => {
+                    if profile != McpClientProfile::AdminCurator {
+                        return Err(IpcError {
+                            code: IpcErrorCode::Forbidden,
+                            message: "仅 admin_curator Profile 允许调用 payment.spend_request".to_string(),
+                            detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+                        });
+                    }
+                    let client_id = args
+                        .get("__mcp_client_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp_client");
+                    let gate = crate::core::spend_guard::SpendGateContext {
+                        vault_locked: self.runtime.is_locked(),
+                        privacy_mask_full: matches!(
+                            crate::commands_ch02::current_masking_mode(),
+                            crate::commands_ch02::V6MaskingMode::Full
+                        ),
+                    };
+                    return self.runtime.with_session(|session| {
+                        crate::core::spend_guard::handle_mcp_spend_request(
+                            &session.db,
+                            client_id,
+                            args,
+                            &gate,
+                            now_ms,
+                        )
+                    });
+                }
+                "__mcp_audit_append" => {
+                    let audit_action = args
+                        .get("audit_action")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp_audit");
+                    let actor = args
+                        .get("actor")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp_client");
+                    let target = args
+                        .get("entity_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let detail = args.get("detail").cloned().unwrap_or_else(|| json!({}));
+                    return self.runtime.with_session(|session| {
+                        crate::core::audit_chain::append_audit_event(
+                            session.db.conn(),
+                            audit_action,
+                            actor,
+                            target,
+                            &detail,
+                            now_ms,
+                        )
+                        .map(|entry| {
+                            json!({
+                                "audited": true,
+                                "audit_seq": entry.seq,
+                                "entry_hash": entry.entry_hash,
+                            })
+                        })
+                    });
+                }
+                _ => {
+                    return Err(IpcError::invalid_argument(format!(
+                        "未知内部 MCP 控制面动作: {action}"
+                    )));
+                }
+            }
+        }
         self.runtime
             .with_session(|session| asset_tools::control_provider(&session.db, profile, args, now_ms))
     }

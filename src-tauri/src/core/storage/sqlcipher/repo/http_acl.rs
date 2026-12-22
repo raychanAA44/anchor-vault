@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::core::audit_chain::append_audit_event;
 use crate::core::mcp_server::http_proxy::{
-    normalize_http_path_prefix, HttpApprovalMode, ALLOWED_HTTP_METHODS,
-    DEFAULT_HTTP_READONLY_METHODS,
+    methods_contain_write, normalize_http_path_prefix, ApprovalTier, HttpApprovalMode,
+    STANDING_FORBIDDEN_FOR_MUTATION, ALLOWED_HTTP_METHODS, DEFAULT_HTTP_READONLY_METHODS,
 };
 use crate::core::storage::sqlcipher::SqlCipherDb;
 use crate::ipc::{
@@ -338,7 +338,20 @@ pub fn upsert_http_acl_rule(
     let entity_id = normalize_entity_id(request.entity_id.as_deref())?;
     let methods = normalize_allowed_methods(&request.allowed_methods)?;
     let prefixes = normalize_allowed_path_prefixes(&request.allowed_path_prefixes)?;
-    let approval_db = normalize_approval_mode(request.approval_mode.as_deref())?.as_db_str();
+    let approval_mode = normalize_approval_mode(request.approval_mode.as_deref())?;
+    let explicit_standing_tier = request
+        .approval_mode
+        .as_deref()
+        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("standing"));
+    if explicit_standing_tier
+        && approval_mode.approval_tier() == ApprovalTier::Standing
+        && methods_contain_write(&methods)
+    {
+        return Err(RepoError::ValidationFailed(format!(
+            "{STANDING_FORBIDDEN_FOR_MUTATION}: 含写方法的 http_acl 规则禁止置为 standing 档位"
+        )));
+    }
+    let approval_db = approval_mode.as_db_str();
     let methods_json = encode_json_array(&methods)?;
     let prefixes_json = encode_json_array(&prefixes)?;
     let requested_id = match request
@@ -496,4 +509,136 @@ pub fn delete_http_acl_rule(
         audit_seq: audit.seq,
         audit_entry_hash: audit.entry_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TestDb {
+        dir: PathBuf,
+        db: SqlCipherDb,
+    }
+
+    impl TestDb {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "anchor-http-acl-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[5u8; 32]).unwrap();
+            db.initialize().unwrap();
+            Self { dir, db }
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn standing_with_write_methods_rejected_and_session_maps_to_approval_tier() {
+        let t = TestDb::new("tier");
+        let now = 1_790_000_000_000i64;
+
+        // 含写方法的 http_acl 试图置为 standing 档位 -> 硬拒 STANDING_FORBIDDEN_FOR_MUTATION
+        let err = upsert_http_acl_rule(
+            &t.db,
+            &UpsertHttpAclRuleRequest {
+                id: None,
+                client_id: "client-a".to_string(),
+                entity_id: None,
+                allowed_methods: vec!["GET".to_string(), "POST".to_string()],
+                allowed_path_prefixes: vec!["/v1".to_string()],
+                approval_mode: Some("standing".to_string()),
+            },
+            now,
+        )
+        .unwrap_err();
+        match err {
+            RepoError::ValidationFailed(msg) => {
+                assert!(
+                    msg.contains(STANDING_FORBIDDEN_FOR_MUTATION),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("expected ValidationFailed, got {other:?}"),
+        }
+
+        // 既有 e2e 回归契约：DB 枚举 `auto_readonly` + 含写方法仍允许落库，运行时以 ReadOnlyAuto 文案硬拒写方法
+        let legacy = upsert_http_acl_rule(
+            &t.db,
+            &UpsertHttpAclRuleRequest {
+                id: None,
+                client_id: "client-legacy".to_string(),
+                entity_id: None,
+                allowed_methods: vec!["GET".to_string(), "POST".to_string()],
+                allowed_path_prefixes: vec!["/v1".to_string()],
+                approval_mode: Some("auto_readonly".to_string()),
+            },
+            now + 3,
+        )
+        .unwrap();
+        assert_eq!(legacy.approval_mode, "auto_readonly");
+        assert_eq!(
+            HttpApprovalMode::from_db_str(&legacy.approval_mode)
+                .map(HttpApprovalMode::approval_tier),
+            Some(ApprovalTier::Standing)
+        );
+
+        // session ↔ ApprovalTier::Session（兼容枚举 EachAll 已校准为有界会话租约档），落库原样回读 "session"
+        let dto = upsert_http_acl_rule(
+            &t.db,
+            &UpsertHttpAclRuleRequest {
+                id: None,
+                client_id: "client-a".to_string(),
+                entity_id: None,
+                allowed_methods: vec!["GET".to_string(), "POST".to_string()],
+                allowed_path_prefixes: vec!["/v1/read".to_string()],
+                approval_mode: Some("session".to_string()),
+            },
+            now + 1,
+        )
+        .unwrap();
+        assert_eq!(dto.approval_mode, "session");
+        // 兼容契约：DB "session" 仍落 HttpApprovalMode::EachAll，但正交审批档位校准为 Session（租约档）
+        assert_eq!(
+            HttpApprovalMode::from_db_str(&dto.approval_mode),
+            Some(HttpApprovalMode::EachAll)
+        );
+        assert_eq!(
+            HttpApprovalMode::from_db_str(&dto.approval_mode)
+                .map(HttpApprovalMode::approval_tier),
+            Some(ApprovalTier::Session)
+        );
+
+        // standing（auto_readonly）仅允许纯只读方法；落库 DB 枚举仍为 auto_readonly
+        let ro = upsert_http_acl_rule(
+            &t.db,
+            &UpsertHttpAclRuleRequest {
+                id: None,
+                client_id: "client-ro".to_string(),
+                entity_id: None,
+                allowed_methods: vec!["GET".to_string(), "HEAD".to_string()],
+                allowed_path_prefixes: vec!["/v1".to_string()],
+                approval_mode: Some("standing".to_string()),
+            },
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(ro.approval_mode, "auto_readonly");
+        assert_eq!(
+            HttpApprovalMode::from_db_str(&ro.approval_mode)
+                .map(HttpApprovalMode::approval_tier),
+            Some(ApprovalTier::Standing)
+        );
+    }
 }

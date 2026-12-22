@@ -118,6 +118,165 @@ impl ScopedLease {
     }
 }
 
+/// WO-P0-03 · 轴 2 `Session` 档位有界审批租约（15m / 1h 上限）。
+/// 与 `ScopedLease`（能力范围租约）正交：仅证明「该客户端在 TTL 内已获准以同一指纹重复调用」，
+/// 指纹绑定规范化 `(host, method, path_prefix)` 或规范化 `argv` + 绑定指针的 SHA-256。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionApprovalLease {
+    pub lease_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub target_hash: String,
+    pub binding_summary: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+pub const MAX_SESSION_APPROVAL_TTL_MS: i64 = 60 * 60 * 1000;
+
+fn session_approval_key(client_id: &str, scope: &str, target_hash: &str) -> String {
+    format!("{client_id}\u{1f}{scope}\u{1f}{target_hash}")
+}
+
+/// WO-P0-03 · 轴 2 `Session` 审批租约存储（挂载于 `McpHostManager`，锁屏 `stop()` 瞬间全量清零）。
+#[derive(Default)]
+pub struct SessionApprovalLeaseStore {
+    leases: Mutex<HashMap<String, SessionApprovalLease>>,
+}
+
+impl SessionApprovalLeaseStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn issue(
+        &self,
+        client_id: &str,
+        scope: &str,
+        target_hash: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+        binding_summary: &str,
+    ) -> Result<SessionApprovalLease, IpcError> {
+        let cid = client_id.trim();
+        let clean_scope = scope.trim();
+        let clean_hash = target_hash.trim();
+        if cid.is_empty() {
+            return Err(IpcError::invalid_argument(
+                "session 审批租约 client_id 不能为空",
+            ));
+        }
+        if clean_scope.is_empty() || clean_scope.len() > 128 {
+            return Err(IpcError::invalid_argument(
+                "session 审批租约 scope 长度须为 1..=128",
+            ));
+        }
+        if clean_hash.is_empty() || clean_hash.len() > 128 {
+            return Err(IpcError::invalid_argument(
+                "session 审批租约 target_hash 不能为空且长度不得超过 128",
+            ));
+        }
+        if ttl_ms <= 0 || ttl_ms > MAX_SESSION_APPROVAL_TTL_MS {
+            return Err(IpcError::validation_failed(format!(
+                "session 审批租约 TTL 须位于 1..={MAX_SESSION_APPROVAL_TTL_MS} 毫秒（15m / 1h 有界）"
+            )));
+        }
+        if now_ms < 0 {
+            return Err(IpcError::invalid_argument("now_ms 必须 >= 0"));
+        }
+        let key = session_approval_key(cid, clean_scope, clean_hash);
+        let lease = SessionApprovalLease {
+            lease_id: generate_prefixed_token("avsa_")?.to_string(),
+            client_id: cid.to_string(),
+            scope: clean_scope.to_string(),
+            target_hash: clean_hash.to_string(),
+            binding_summary: binding_summary.trim().chars().take(256).collect(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, v| v.expires_at_ms > now_ms);
+        guard.insert(key, lease.clone());
+        Ok(lease)
+    }
+
+    pub fn matches(
+        &self,
+        client_id: &str,
+        scope: &str,
+        target_hash: &str,
+        now_ms: i64,
+    ) -> Option<SessionApprovalLease> {
+        let key = session_approval_key(client_id.trim(), scope.trim(), target_hash.trim());
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, v| v.expires_at_ms > now_ms);
+        guard.get(&key).cloned()
+    }
+
+    pub fn has_scope(&self, client_id: &str, scope: &str, now_ms: i64) -> bool {
+        let cid = client_id.trim();
+        let clean_scope = scope.trim();
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, v| v.expires_at_ms > now_ms);
+        guard
+            .values()
+            .any(|v| v.client_id == cid && v.scope == clean_scope)
+    }
+
+    pub fn revoke_all(&self) -> u32 {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard.len() as u32;
+        guard.clear();
+        count
+    }
+
+    pub fn revoke_for_client(&self, client_id: &str) -> u32 {
+        let cid = client_id.trim();
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|_, v| v.client_id != cid);
+        before.saturating_sub(guard.len()) as u32
+    }
+
+    pub fn list_active(&self, now_ms: i64) -> Vec<SessionApprovalLease> {
+        let mut guard = self
+            .leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, v| v.expires_at_ms > now_ms);
+        guard.values().cloned().collect()
+    }
+}
+
+/// 从 `action_summary` 抽取 `[av:key=value]` 规范元数据标记（NoticeBar 零 IPC 漂移投影同源）。
+pub fn extract_av_summary_marker(summary: &str, key: &str) -> Option<String> {
+    let needle = format!("[av:{key}=");
+    let start = summary.find(&needle)? + needle.len();
+    let rest = &summary[start..];
+    let end = rest.find(']')?;
+    let value = rest[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
 pub const ALLOWED_AV_POINTER_FIELDS: &[&str] = &[
     "api_key",
     "password",
@@ -269,6 +428,8 @@ pub struct McpHostManager {
     blind_handles: blind_exec::BlindHandleStore,
     client_active_handles: Mutex<HashMap<String, Vec<TrackedClientHandle>>>,
     leases: Mutex<HashMap<String, ScopedLease>>,
+    /// WO-P0-03 · 轴 2 `Session` 有界审批租约存储（按 `(client_id, scope, target_hash)` 索引，锁屏 `stop()` 全量清零）。
+    session_approval_leases: SessionApprovalLeaseStore,
     register_sessions: register_session::RegisterSessionStore,
     cred_rotation: CredRotationTracker,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
@@ -287,6 +448,7 @@ impl McpHostManager {
             blind_handles: blind_exec::BlindHandleStore::new(),
             client_active_handles: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
+            session_approval_leases: SessionApprovalLeaseStore::new(),
             register_sessions: register_session::RegisterSessionStore::new(),
             cred_rotation: CredRotationTracker::new(),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
@@ -387,6 +549,7 @@ impl McpHostManager {
             c
         };
         let revoked_sessions = self.register_sessions.clear_all();
+        let revoked_session_approvals = self.clear_session_approval_leases();
         self.cred_rotation.clear_all();
         self.blind_handles.clear_all();
         self.record_audit(
@@ -395,9 +558,55 @@ impl McpHostManager {
             "host_stopped",
             "ok",
             &format!(
-                "MCP 宿主已停止并清空挂起授权、盲句柄、租约({revoked_leases})、注册会话({revoked_sessions})，强杀子进程({killed_children})"
+                "MCP 宿主已停止并清空挂起授权、盲句柄、租约({revoked_leases})、注册会话({revoked_sessions})、正交会话审批租约({revoked_session_approvals})，强杀子进程({killed_children})"
             ),
         );
+    }
+
+    /// WO-P0-03 · 签发 `Session` 档位有界审批租约（TTL 上限 1h；同键覆盖旧租约）。
+    pub fn issue_session_approval_lease(
+        &self,
+        client_id: &str,
+        scope: &str,
+        target_hash: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+        binding_summary: &str,
+    ) -> Result<SessionApprovalLease, IpcError> {
+        self.session_approval_leases
+            .issue(client_id, scope, target_hash, ttl_ms, now_ms, binding_summary)
+    }
+
+    /// 命中校验：必须 `(client_id, scope, target_hash)` 全等且未过期，任一参数/绑定指针变更即未命中。
+    pub fn match_session_approval_lease(
+        &self,
+        client_id: &str,
+        scope: &str,
+        target_hash: &str,
+        now_ms: i64,
+    ) -> Option<SessionApprovalLease> {
+        self.session_approval_leases
+            .matches(client_id, scope, target_hash, now_ms)
+    }
+
+    /// 是否存在该 `(client_id, scope)` 的任意活跃租约（用于区分「未命中需重新审批」与「从未签发租约」）。
+    pub fn has_active_session_approval_scope(
+        &self,
+        client_id: &str,
+        scope: &str,
+        now_ms: i64,
+    ) -> bool {
+        self.session_approval_leases
+            .has_scope(client_id, scope, now_ms)
+    }
+
+    /// 锁屏 / 停服瞬间清零全部 `Session` 审批租约，返回清零数量。
+    pub fn clear_session_approval_leases(&self) -> u32 {
+        self.session_approval_leases.revoke_all()
+    }
+
+    pub fn list_session_approval_leases(&self, now_ms: i64) -> Vec<SessionApprovalLease> {
+        self.session_approval_leases.list_active(now_ms)
     }
 
     pub fn record_audit(
@@ -772,6 +981,7 @@ impl McpHostManager {
             before.saturating_sub(leases.len())
         };
         let revoked_sessions = self.register_sessions.revoke_for_client(id);
+        let revoked_session_approvals = self.session_approval_leases.revoke_for_client(id);
 
         self.record_audit(
             now_ms,
@@ -779,7 +989,7 @@ impl McpHostManager {
             "whitelist_remove",
             "ok",
             &format!(
-                "已移除信任 MCP 客户端并同步吊销 pending_auth={revoked_pending}, blind_handles={revoked_handles}, leases={revoked_leases}, register_sessions={revoked_sessions}"
+                "已移除信任 MCP 客户端并同步吊销 pending_auth={revoked_pending}, blind_handles={revoked_handles}, leases={revoked_leases}, register_sessions={revoked_sessions}, session_approvals={revoked_session_approvals}"
             ),
         );
         Ok(())
@@ -1265,6 +1475,7 @@ impl McpHostManager {
         let client_id_for_lease = item.client_id.clone();
         let entity_id_for_lease = item.entity_id.clone();
         let program_for_lease = item.allowed_program.clone();
+        let summary_for_lease = item.action_summary.clone();
         let receipt = self.blind_handles.issue(
             item.client_id.clone(),
             item.entity_id,
@@ -1298,13 +1509,39 @@ impl McpHostManager {
                 Some(lease_ttl_secs),
                 now_ms,
             );
-            match lease_outcome {
+            let mut detail = match lease_outcome {
                 Ok(_) => format!("桌面端用户已批准并签发 60s 一次性盲句柄 + {mins}m 作用域租约"),
                 Err(err) => format!(
                     "已签发 60s 一次性盲句柄，但 {mins}m 租约签发未生效: {}",
                     err.message
                 ),
+            };
+            if let (Some(scope), Some(target_hash)) = (
+                extract_av_summary_marker(&summary_for_lease, "session_scope"),
+                extract_av_summary_marker(&summary_for_lease, "session_hash"),
+            ) {
+                let ttl_ms = i64::from(mins)
+                    .saturating_mul(60_000)
+                    .clamp(1, MAX_SESSION_APPROVAL_TTL_MS);
+                match self.issue_session_approval_lease(
+                    &client_id_for_lease,
+                    &scope,
+                    &target_hash,
+                    ttl_ms,
+                    now_ms,
+                    &format!("blind_exec:{program_for_lease}"),
+                ) {
+                    Ok(lease) => detail.push_str(&format!(
+                        "；已签发 {mins}m 正交会话审批租约({}, argv/绑定指纹 SHA-256)",
+                        lease.lease_id
+                    )),
+                    Err(err) => detail.push_str(&format!(
+                        "；正交会话审批租约签发未生效: {}",
+                        err.message
+                    )),
+                }
             }
+            detail
         } else {
             "桌面端用户已批准并签发 60s 一次性盲句柄".to_string()
         };

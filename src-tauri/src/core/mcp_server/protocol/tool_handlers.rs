@@ -5,6 +5,257 @@ use super::catalog::{effective_client_profile, is_tool_allowed_for_profile, mcp_
 use super::dispatch::{boundary_locked_profile_id, ensure_argument_entities_visible_in_locked_profile, ensure_entity_visible_in_locked_profile, session_scoped_entities_summary};
 use crate::core::storage::sqlcipher::enter_query_only_scope;
 
+/// WO-P0-03 · 解析请求声明的审批档位（`approval_tier` / `approval_mode`，缺省 `None` 走各工具默认口径）。
+fn requested_approval_tier(args: &Value) -> Result<Option<http_proxy::ApprovalTier>, IpcError> {
+    let Some(raw_val) = args
+        .get("approval_tier")
+        .or_else(|| args.get("approval_mode"))
+    else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(None);
+    }
+    let raw = raw_val
+        .as_str()
+        .ok_or_else(|| IpcError::invalid_argument("approval_tier 必须为字符串"))?;
+    http_proxy::ApprovalTier::parse(raw).map(Some).ok_or_else(|| IpcError {
+        code: IpcErrorCode::ValidationFailed,
+        message: format!("不支持的 approval_tier: {raw}"),
+        detail: Some("APPROVAL_TIER_INVALID".to_string()),
+    })
+}
+
+/// WO-P0-03 · 通过既有 `control_provider` trait 委托写非敏 `audit_chain_events`（mock provider 失败静默忽略）。
+#[allow(clippy::too_many_arguments)]
+fn append_audit_via_provider<P: McpVaultProvider>(
+    provider: &P,
+    profile: McpClientProfile,
+    client_id: &str,
+    audit_action: &str,
+    entity_id: Option<&str>,
+    detail: Value,
+    now_ms: i64,
+) {
+    let args = json!({
+        "action": "__mcp_audit_append",
+        "__mcp_internal_token": http_proxy::internal_control_hook_token(),
+        "audit_action": audit_action,
+        "actor": client_id,
+        "entity_id": entity_id,
+        "detail": detail,
+    });
+    let _ = provider.control_provider(profile, &args, now_ms);
+}
+
+fn strip_av_markers_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("[av:") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(']') {
+            Some(end) => rest = &rest[start + end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sanitize_av_marker_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '[' && *c != ']')
+        .take(96)
+        .collect()
+}
+
+/// WO-P0-03 · 为 `vault.request_blind_handle` 的 `action_summary` 注入 NoticeBar 可解析的规范元数据标记
+/// （零新增 DTO 字段 / 零 IPC 漂移）：审批档位、argv SHA-256、scope 与金额主单位。
+#[allow(clippy::too_many_arguments)]
+fn build_blind_handle_action_summary(
+    raw_summary: &str,
+    tier: http_proxy::ApprovalTier,
+    entity_id: &str,
+    kind: &SecretKind,
+    env_var_name: &str,
+    allowed_program: &str,
+    argv_args: Option<&[String]>,
+    amount_major: Option<&str>,
+) -> Result<String, IpcError> {
+    let cleaned_raw = strip_av_markers_text(raw_summary);
+    let base = cleaned_raw.trim();
+    let base = if base.is_empty() {
+        "请求 60s 一次性盲句柄注入"
+    } else {
+        base
+    };
+    if tier == http_proxy::ApprovalTier::Session && argv_args.is_none() {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: "session 档位必须提供 args 以绑定规范化 argv SHA-256".to_string(),
+            detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+        });
+    }
+    let mut out = String::with_capacity(base.len() + 256);
+    out.push_str(&base.chars().take(256).collect::<String>());
+    out.push_str(&format!(" [av:tier={}]", tier.as_str()));
+    out.push_str(" [av:scope=exec.cli]");
+    out.push_str(&format!(
+        " [av:program={}]",
+        sanitize_av_marker_value(allowed_program)
+    ));
+    if let Some(argv_args) = argv_args {
+        let argv_hash = blind_exec::argv_sha256_hex(allowed_program, argv_args)?;
+        out.push_str(&format!(" [av:argv_sha256={argv_hash}]"));
+        if tier == http_proxy::ApprovalTier::Session {
+            let binding_ptr = format!(
+                "{}=av://{}/{}",
+                env_var_name.trim(),
+                entity_id.trim(),
+                blind_exec::secret_kind_pointer_field(kind)
+            );
+            let session_hash = blind_exec::cli_session_binding_sha256(
+                allowed_program,
+                argv_args,
+                &[binding_ptr],
+            )?;
+            out.push_str(&format!(
+                " [av:session_scope={}] [av:session_hash={session_hash}]",
+                http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI
+            ));
+        }
+    }
+    if let Some(amount) = amount_major {
+        out.push_str(&format!(
+            " [av:amount_major={}]",
+            sanitize_av_marker_value(amount)
+        ));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exec_cli_with_session_lease<P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    client: &AuthenticatedMcpClient,
+    lease: &crate::core::mcp_server::SessionApprovalLease,
+    entity_id: &str,
+    kind: &SecretKind,
+    env_var_name: &str,
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+    active_otps: &[Zeroizing<String>],
+    now_ms: i64,
+) -> Result<Value, IpcError> {
+    blind_exec::validate_blind_secret_kind(kind)?;
+    let secret = provider.resolve_secret_for_blind_exec(entity_id, kind)?;
+    let cred_fp = compute_credential_sha256_12(secret.as_str());
+    let exec_res = blind_exec::execute_blind_command(
+        program,
+        args,
+        env_var_name,
+        &secret,
+        active_otps,
+        timeout_secs,
+        now_ms,
+    );
+    match &exec_res {
+        Ok(r) => manager.record_blind_handle_execution_audit(
+            now_ms,
+            &client.client_id,
+            "ok",
+            &cred_fp,
+            program,
+            Some(r.exit_code),
+        ),
+        Err(_) => manager.record_blind_handle_execution_audit(
+            now_ms,
+            &client.client_id,
+            "error",
+            &cred_fp,
+            program,
+            None,
+        ),
+    }
+    let out = exec_res?;
+    let argv_hash = blind_exec::argv_sha256_hex(program, args)?;
+    let detail = format!(
+        "exec.cli 经 session 租约精确 argv 放行 (lease_id={}, scope={}, argv_sha256={}, cred_sha256={}, exit_code={})",
+        lease.lease_id, lease.scope, argv_hash, cred_fp, out.exit_code
+    );
+    manager.record_audit(now_ms, &client.client_id, "exec.cli", "ok", &detail);
+    append_audit_via_provider(
+        provider,
+        client.profile,
+        &client.client_id,
+        "mcp_exec_cli_session_lease",
+        Some(entity_id),
+        json!({
+            "lease_id": lease.lease_id,
+            "scope": lease.scope,
+            "argv_sha256": argv_hash,
+            "cred_sha256": cred_fp,
+            "exit_code": out.exit_code,
+            "non_sensitive": true,
+        }),
+        now_ms,
+    );
+    serde_json::to_value(out)
+        .map_err(|e| IpcError::storage(format!("序列化 exec.cli 结果失败: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exec_cli_with_blind_handle<P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    client: &AuthenticatedMcpClient,
+    handle_token: &str,
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+    active_otps: &[Zeroizing<String>],
+    now_ms: i64,
+) -> Result<Value, IpcError> {
+    let record = manager.consume_blind_handle(handle_token, &client.client_id, program, now_ms)?;
+    let secret = provider.resolve_secret_for_blind_exec(&record.entity_id, &record.secret_kind)?;
+    let cred_fp = compute_credential_sha256_12(secret.as_str());
+    let exec_res = blind_exec::execute_blind_command(
+        program,
+        args,
+        &record.env_var_name,
+        &secret,
+        active_otps,
+        timeout_secs,
+        now_ms,
+    );
+    match &exec_res {
+        Ok(r) => manager.record_blind_handle_execution_audit(
+            now_ms,
+            &client.client_id,
+            "ok",
+            &cred_fp,
+            program,
+            Some(r.exit_code),
+        ),
+        Err(_) => manager.record_blind_handle_execution_audit(
+            now_ms,
+            &client.client_id,
+            "error",
+            &cred_fp,
+            program,
+            None,
+        ),
+    }
+    let out = exec_res?;
+    serde_json::to_value(out)
+        .map_err(|e| IpcError::storage(format!("序列化 exec.cli 结果失败: {e}")))
+}
+
 /// SEP-2322 MRTR：需人类审批或补参的长交互工具集合。
 fn is_mrtr_gated_tool(tool_name: &str) -> bool {
     matches!(
@@ -126,6 +377,7 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                     | "exec.cli"
                     | "exec.http"
                     | "session.register"
+                    | "payment.spend_request"
                     | "auth.ephemeral"
                     | "control.lease"
                     | "control.capabilities"
@@ -150,6 +402,34 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
                     },
                 );
+            }
+
+            // WO-P0-03 · 轴 2：双轴正交审批前置硬门禁（standing 降级写/执行/代登/支付一律 STANDING_FORBIDDEN_FOR_MUTATION）
+            let requested_tier = match requested_approval_tier(&tool_args) {
+                Ok(tier) => tier,
+                Err(err) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        tool_name,
+                        "blocked",
+                        err.detail.as_deref().unwrap_or("APPROVAL_TIER_INVALID"),
+                    );
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                }
+            };
+            if let Some(tier) = requested_tier {
+                if let Err(err) = http_proxy::assert_tool_approval_tier(tool_name, tier, &tool_args)
+                {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        tool_name,
+                        "blocked",
+                        err.detail.as_deref().unwrap_or("STANDING_FORBIDDEN_FOR_MUTATION"),
+                    );
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                }
             }
 
             let active_otps = provider.active_mail_otps();
@@ -209,7 +489,7 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
             let l0_readonly = tool_name != "policy.query"
                 && (effective_profile == McpClientProfile::ReadonlyAudit
                     || tool_name == "vault.query");
-            let _l0_readonly_guard = l0_readonly.then(enter_query_only_scope);
+            let l0_readonly_guard = l0_readonly.then(enter_query_only_scope);
 
             let result = match tool_name {
                 "vault.list_entities_summary" => {
@@ -303,50 +583,104 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         .get("action_summary")
                         .and_then(|v| v.as_str())
                         .unwrap_or("请求 60s 一次性盲句柄注入");
+                    let argv_args: Result<Option<Vec<String>>, IpcError> = match tool_args.get("args")
+                    {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::Array(items)) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            let mut all_strings = true;
+                            for item in items {
+                                match item.as_str() {
+                                    Some(s) => out.push(s.to_string()),
+                                    None => {
+                                        all_strings = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_strings {
+                                Ok(Some(out))
+                            } else {
+                                Err(IpcError::invalid_argument("args 必须为字符串数组"))
+                            }
+                        }
+                        Some(_) => Err(IpcError::invalid_argument("args 必须为字符串数组")),
+                    };
+                    let amount_major_text = tool_args
+                        .get("amount_major")
+                        .and_then(|v| match v {
+                            Value::String(s) => {
+                                let t = s.trim();
+                                if t.is_empty() { None } else { Some(t.to_string()) }
+                            }
+                            Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        });
                     let secret_kind_val = tool_args
                         .get("secret_kind")
                         .cloned()
                         .unwrap_or(Value::Null);
-                    serde_json::from_value::<SecretKind>(secret_kind_val)
-                        .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
-                        .and_then(|kind| {
-                            ensure_entity_visible_in_locked_profile(
-                                provider,
-                                session_boundary.as_ref(),
-                                entity_id,
-                                now_ms,
-                            )?;
-                            blind_exec::validate_blind_secret_kind(&kind)?;
-                            let label = provider.resolve_entity_label_for_blind_handle(entity_id)?;
-                            let pending = manager.enqueue_pending_auth(
-                                &client.client_id,
-                                &client.client_name,
-                                entity_id,
-                                &label,
-                                kind,
-                                env_var_name,
-                                allowed_program,
-                                action_summary,
-                                now_ms,
-                            )?;
-                            provider.on_auth_requested(&pending);
-                            Ok(json!({
-                                "request_id": pending.request_id,
-                                "status": "pending_approval",
-                                "expires_at_ms": pending.expires_at_ms,
-                                "progress_notification": build_approval_progress_notification(
-                                    &pending.request_id,
-                                    0,
-                                    1,
-                                    "等待桌面端用户审批盲句柄请求"
-                                ),
-                            }))
-                        })
+                    argv_args.and_then(|argv_opt| {
+                        serde_json::from_value::<SecretKind>(secret_kind_val)
+                            .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))
+                            .and_then(|kind| {
+                                ensure_entity_visible_in_locked_profile(
+                                    provider,
+                                    session_boundary.as_ref(),
+                                    entity_id,
+                                    now_ms,
+                                )?;
+                                blind_exec::validate_blind_secret_kind(&kind)?;
+                                let tier =
+                                    requested_tier.unwrap_or(http_proxy::ApprovalTier::Each);
+                                http_proxy::assert_tool_approval_tier(
+                                    "vault.request_blind_handle",
+                                    tier,
+                                    &tool_args,
+                                )?;
+                                let summary = build_blind_handle_action_summary(
+                                    action_summary,
+                                    tier,
+                                    entity_id,
+                                    &kind,
+                                    env_var_name,
+                                    allowed_program,
+                                    argv_opt.as_deref(),
+                                    amount_major_text.as_deref(),
+                                )?;
+                                let label =
+                                    provider.resolve_entity_label_for_blind_handle(entity_id)?;
+                                let pending = manager.enqueue_pending_auth(
+                                    &client.client_id,
+                                    &client.client_name,
+                                    entity_id,
+                                    &label,
+                                    kind,
+                                    env_var_name,
+                                    allowed_program,
+                                    &summary,
+                                    now_ms,
+                                )?;
+                                provider.on_auth_requested(&pending);
+                                Ok(json!({
+                                    "request_id": pending.request_id,
+                                    "status": "pending_approval",
+                                    "expires_at_ms": pending.expires_at_ms,
+                                    "progress_notification": build_approval_progress_notification(
+                                        &pending.request_id,
+                                        0,
+                                        1,
+                                        "等待桌面端用户审批盲句柄请求"
+                                    ),
+                                }))
+                            })
+                    })
                 }
-                "exec.cli" => {
+                "exec.cli" => (|| -> Result<Value, IpcError> {
                     let handle_token = tool_args
                         .get("handle_token")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
                         .unwrap_or_default();
                     let program = tool_args
                         .get("program")
@@ -365,47 +699,121 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                         .get("timeout_secs")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(blind_exec::MAX_BLIND_EXEC_TIMEOUT_SECS);
-                    manager
-                        .consume_blind_handle(handle_token, &client.client_id, program, now_ms)
-                        .and_then(|record| {
-                            let secret = provider.resolve_secret_for_blind_exec(
-                                &record.entity_id,
-                                &record.secret_kind,
-                            )?;
-                            let cred_fp = compute_credential_sha256_12(secret.as_str());
-                            let exec_res = blind_exec::execute_blind_command(
+                    let tier = requested_tier.unwrap_or(http_proxy::ApprovalTier::Each);
+                    http_proxy::assert_tool_approval_tier("exec.cli", tier, &tool_args)?;
+                    if handle_token.is_empty()
+                        && requested_tier != Some(http_proxy::ApprovalTier::Each)
+                    {
+                        // WO-P0-03 · Session 档位：强制绑定规范化 argv 全参数数组 + 绑定指针 SHA-256
+                        let argv_hash = blind_exec::argv_sha256_hex(program, &args)?;
+                        let entity_id = tool_args
+                            .get("entity_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let env_var_name = tool_args
+                            .get("env_var_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let kind: SecretKind = serde_json::from_value(
+                            tool_args
+                                .get("secret_kind")
+                                .cloned()
+                                .unwrap_or_else(|| json!("api_key")),
+                        )
+                        .map_err(|_| IpcError::invalid_argument("secret_kind 非法"))?;
+                        blind_exec::validate_blind_secret_kind(&kind)?;
+                        let binding_ptr = if !entity_id.is_empty() && !env_var_name.is_empty() {
+                            format!(
+                                "{env_var_name}=av://{entity_id}/{}",
+                                blind_exec::secret_kind_pointer_field(&kind)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let session_hash = blind_exec::cli_session_binding_sha256(
+                            program,
+                            &args,
+                            &[binding_ptr],
+                        )?;
+                        if let Some(lease) = manager.match_session_approval_lease(
+                            &client.client_id,
+                            http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI,
+                            &session_hash,
+                            now_ms,
+                        ) {
+                            if entity_id.is_empty() || env_var_name.is_empty() {
+                                Err(IpcError {
+                                    code: IpcErrorCode::ValidationFailed,
+                                    message:
+                                        "exec.cli 经 session 租约执行必须提供 entity_id 与 env_var_name"
+                                            .to_string(),
+                                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                                })
+                            } else {
+                                run_exec_cli_with_session_lease(
+                                    manager,
+                                    provider,
+                                    client,
+                                    &lease,
+                                    entity_id,
+                                    &kind,
+                                    env_var_name,
+                                    program,
+                                    &args,
+                                    timeout_secs,
+                                    &active_otps,
+                                    now_ms,
+                                )
+                            }
+                        } else if manager.has_active_session_approval_scope(
+                            &client.client_id,
+                            http_proxy::SESSION_LEASE_SCOPE_EXEC_CLI,
+                            now_ms,
+                        ) {
+                            manager.record_audit(
+                                now_ms,
+                                &client.client_id,
+                                "exec.cli",
+                                "blocked",
+                                http_proxy::SESSION_APPROVAL_REQUIRED,
+                            );
+                            Err(IpcError {
+                                code: IpcErrorCode::Forbidden,
+                                message: format!(
+                                    "exec.cli 会话租约未命中（argv 或绑定指针已变更，argv_sha256={argv_hash}），需重新人工审批"
+                                ),
+                                detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
+                            })
+                        } else {
+                            // 无 handle 且无租约：走既有盲句柄校验失败路径（MCP_BLIND_HANDLE_INVALID_OR_EXPIRED）
+                            run_exec_cli_with_blind_handle(
+                                manager,
+                                provider,
+                                client,
+                                handle_token,
                                 program,
                                 &args,
-                                &record.env_var_name,
-                                &secret,
-                                &active_otps,
                                 timeout_secs,
+                                &active_otps,
                                 now_ms,
-                            );
-                            match &exec_res {
-                                Ok(r) => manager.record_blind_handle_execution_audit(
-                                    now_ms,
-                                    &client.client_id,
-                                    "ok",
-                                    &cred_fp,
-                                    program,
-                                    Some(r.exit_code),
-                                ),
-                                Err(_) => manager.record_blind_handle_execution_audit(
-                                    now_ms,
-                                    &client.client_id,
-                                    "error",
-                                    &cred_fp,
-                                    program,
-                                    None,
-                                ),
-                            }
-                            let out = exec_res?;
-                            serde_json::to_value(out).map_err(|e| {
-                                IpcError::storage(format!("序列化 exec.cli 结果失败: {e}"))
-                            })
-                        })
-                }
+                            )
+                        }
+                    } else {
+                        run_exec_cli_with_blind_handle(
+                            manager,
+                            provider,
+                            client,
+                            handle_token,
+                            program,
+                            &args,
+                            timeout_secs,
+                            &active_otps,
+                            now_ms,
+                        )
+                    }
+                })(),
                 "exec.http" => {
                     let entity_id = tool_args
                         .get("entity_id")
@@ -447,15 +855,43 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 .get("attributes")
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
-                            let mut acl_policy = match provider
+                            let (mut acl_policy, policy_from_db_rule) = match provider
                                 .resolve_http_acl_policy(&client.client_id, entity_id)?
                             {
-                                Some(policy) => policy,
-                                None => http_proxy::extract_http_acl_policy(&attr_val),
+                                Some(policy) => (policy, true),
+                                None => (http_proxy::extract_http_acl_policy(&attr_val), false),
                             };
                             acl_policy.allowed_domains = allowed_domains;
+                            if !policy_from_db_rule {
+                                // 实体属性策略显式 standing/auto_readonly + 写方法一律 Fail-Closed；
+                                // DB 规则路径保持既有 http_acl_persistence_e2e 的 ReadOnlyAuto 运行时文案契约。
+                                http_proxy::validate_http_acl_policy_tier(&acl_policy)?;
+                            }
+                            let tier = requested_tier.unwrap_or(http_proxy::ApprovalTier::Each);
+                            http_proxy::assert_tool_approval_tier("exec.http", tier, &tool_args)?;
+                            let clean_method = method.trim().to_ascii_uppercase();
+                            let (acl_host, acl_path_and_query) =
+                                http_proxy::http_acl_target_parts(url)?;
+                            let matched_prefix = http_proxy::match_http_acl_path_prefix(
+                                &acl_path_and_query,
+                                &acl_policy,
+                            )?
+                            .unwrap_or_else(|| "/".to_string());
+                            let http_lease_hash = http_proxy::http_session_approval_hash(
+                                &client.client_id,
+                                &acl_host,
+                                &clean_method,
+                                &matched_prefix,
+                            )?;
+                            let session_lease = manager.match_session_approval_lease(
+                                &client.client_id,
+                                http_proxy::SESSION_LEASE_SCOPE_EXEC_HTTP,
+                                &http_lease_hash,
+                                now_ms,
+                            );
+                            let session_lease_matched = session_lease.is_some();
                             let cred_fp = compute_credential_sha256_12(secret.as_str());
-                            let resp = http_proxy::execute_domain_locked_http_with_acl(
+                            let resp = http_proxy::execute_domain_locked_http_with_acl_session(
                                 method,
                                 url,
                                 &acl_policy,
@@ -465,6 +901,7 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 body,
                                 &active_otps,
                                 explicit_write_approved,
+                                session_lease_matched,
                             )?;
                             let target_host = http_proxy::normalize_host_from_url_or_domain(url)
                                 .unwrap_or_else(|| "<unknown>".to_string());
@@ -474,9 +911,61 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 "exec.http",
                                 "ok",
                                 &format!(
-                                    "域锁定代理完成 (host={target_host}, cred_sha256={cred_fp})"
+                                    "域锁定代理完成 (host={target_host}, cred_sha256={cred_fp}, tier={}, session_lease={}, path_prefix={matched_prefix})",
+                                    tier.as_str(),
+                                    session_lease
+                                        .as_ref()
+                                        .map(|l| l.lease_id.as_str())
+                                        .unwrap_or("none")
                                 ),
                             );
+                            let policy_tier = acl_policy.approval_mode.approval_tier();
+                            if tier != http_proxy::ApprovalTier::Standing
+                                && policy_tier == http_proxy::ApprovalTier::Standing
+                            {
+                                manager.record_audit(
+                                    now_ms,
+                                    &client.client_id,
+                                    "exec.http",
+                                    "standing_auto",
+                                    "standing 只读 http_acl 自动放行（免弹 NoticeBar，写非敏审计链）",
+                                );
+                                append_audit_via_provider(
+                                    provider,
+                                    effective_profile,
+                                    &client.client_id,
+                                    "mcp_standing_auto_readonly",
+                                    Some(entity_id),
+                                    json!({
+                                        "tool": "exec.http",
+                                        "host": acl_host,
+                                        "method": clean_method,
+                                        "path_prefix": matched_prefix,
+                                        "approval_tier": "standing",
+                                        "non_sensitive": true,
+                                    }),
+                                    now_ms,
+                                );
+                            }
+                            if let Some(lease) = session_lease.as_ref() {
+                                append_audit_via_provider(
+                                    provider,
+                                    effective_profile,
+                                    &client.client_id,
+                                    "mcp_exec_http_session_lease",
+                                    Some(entity_id),
+                                    json!({
+                                        "lease_id": lease.lease_id,
+                                        "host": acl_host,
+                                        "method": clean_method,
+                                        "path_prefix": matched_prefix,
+                                        "lease_hash": http_lease_hash,
+                                        "cred_sha256": cred_fp,
+                                        "non_sensitive": true,
+                                    }),
+                                    now_ms,
+                                );
+                            }
                             Ok(resp)
                         })
                 }
@@ -701,7 +1190,34 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                     now_ms,
                 )
                 .and_then(|()| provider.vault_probe(&tool_args, now_ms)),
-                "vault.stage" => provider.vault_stage(&tool_args),
+                "vault.stage" => {
+                    // 注入已认证 client_id 供 `(client_id, request_key)` 幂等去重命名空间使用（覆盖客户端伪造值）
+                    let mut stage_args = tool_args.clone();
+                    if let Some(obj) = stage_args.as_object_mut() {
+                        obj.insert("client_id".to_string(), json!(client.client_id));
+                    }
+                    provider.vault_stage(&stage_args)
+                }
+                "payment.spend_request" => {
+                    // 复用既有 `control_provider` trait 委托接缝（trait 定义位于白名单外 protocol/mod.rs）
+                    // 并携进程内随机内部令牌，外部 MCP 客户端伪造同名 action 会被 provider 拒绝。
+                    let mut pay_args = tool_args.clone();
+                    if let Some(obj) = pay_args.as_object_mut() {
+                        obj.insert(
+                            "action".to_string(),
+                            json!("__mcp_payment_spend_request"),
+                        );
+                        obj.insert(
+                            "__mcp_internal_token".to_string(),
+                            json!(http_proxy::internal_control_hook_token()),
+                        );
+                        obj.insert(
+                            "__mcp_client_id".to_string(),
+                            json!(client.client_id),
+                        );
+                    }
+                    provider.control_provider(effective_profile, &pay_args, now_ms)
+                }
                 "vault.compile" => ensure_argument_entities_visible_in_locked_profile(
                     provider,
                     session_boundary.as_ref(),
@@ -760,8 +1276,35 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                 }
             };
 
+            // WO-P0-03 · 先释放 DB-27 `query_only` 作用域，再写 `standing` 档位的非敏审计链事件
+            drop(l0_readonly_guard);
+
             match result {
                 Ok(payload) => {
+                    if requested_tier == Some(http_proxy::ApprovalTier::Standing) {
+                        manager.record_audit(
+                            now_ms,
+                            &client.client_id,
+                            tool_name,
+                            "standing_auto",
+                            "standing 档位 L0 唯读/探活自动放行（免弹 NoticeBar，写非敏审计链）",
+                        );
+                        append_audit_via_provider(
+                            provider,
+                            effective_profile,
+                            &client.client_id,
+                            "mcp_standing_auto_readonly",
+                            None,
+                            json!({
+                                "tool": tool_name,
+                                "client_id": client.client_id,
+                                "profile": profile_slug(effective_profile),
+                                "approval_tier": "standing",
+                                "non_sensitive": true,
+                            }),
+                            now_ms,
+                        );
+                    }
                     manager.record_audit(now_ms, &client.client_id, tool_name, "ok", "工具调用完成");
                     jsonrpc_ok(
                         id,
@@ -873,7 +1416,46 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
             }
 
-            let mut resolved_obj = serde_json::Map::new();
+            // WO-P0-03 · 轴 2 审批档位硬门禁：`--inject-env` 严禁降级为 standing
+            match requested_approval_tier(&params) {
+                Ok(Some(http_proxy::ApprovalTier::Standing)) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        "coding_shield/resolve_env",
+                        "blocked",
+                        http_proxy::STANDING_FORBIDDEN_FOR_MUTATION,
+                    );
+                    let err = IpcError {
+                        code: IpcErrorCode::ValidationFailed,
+                        message: "standing 审批档位仅限 L0 唯读/无状态探活，禁止用于 coding_shield/resolve_env（STANDING_FORBIDDEN_FOR_MUTATION）"
+                            .to_string(),
+                        detail: Some(http_proxy::STANDING_FORBIDDEN_FOR_MUTATION.to_string()),
+                    };
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    manager.record_audit(
+                        now_ms,
+                        &client.client_id,
+                        "coding_shield/resolve_env",
+                        "blocked",
+                        err.detail.as_deref().unwrap_or("APPROVAL_TIER_INVALID"),
+                    );
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                }
+            }
+
+            // 轴 1 · 能力边界前置校验（在校验租约与解析任何密料之前，先完成 env_var / av:// / 实体白名单校验）
+            struct ValidatedResolveBinding {
+                env_var: String,
+                entity_id: String,
+                primary_kind: SecretKind,
+            }
+            let mut validated_bindings: Vec<ValidatedResolveBinding> =
+                Vec::with_capacity(bindings.len());
+            let mut binding_pointers: Vec<String> = Vec::with_capacity(bindings.len());
             for item in bindings {
                 let env_var = item
                     .get("env_var")
@@ -939,17 +1521,166 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                         return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
                     }
                 };
+                binding_pointers.push(format!("{env_var}={pointer_raw}"));
+                validated_bindings.push(ValidatedResolveBinding {
+                    env_var: env_var.to_string(),
+                    entity_id: parsed.entity_id,
+                    primary_kind,
+                });
+            }
+
+            // WO-P0-03 · 轴 2 严格 Fail-Closed：桥接 `--inject-env` 必须提供规范化 argv、argv_sha256、binding_sha256
+            // 且精确命中有效 SessionApprovalLease（未签发 / 变更 / 过期 / 锁屏清零一律硬拒，零回退）。
+            let Some(argv_arr) = params.get("argv").and_then(|v| v.as_array()) else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 argv 数组以绑定规范化 argv SHA-256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+            if argv_arr.is_empty() || argv_arr.len() > 129 {
+                let err = IpcError::invalid_argument("argv 数量必须在 1..=129 之间");
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let Some(claimed_argv_sha) = params
+                .get("argv_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 argv_sha256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+            let Some(claimed_binding_sha) = params
+                .get("binding_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_BINDING_REQUIRED",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::InvalidArgument,
+                    message: "coding_shield/resolve_env 必须提供 binding_sha256（ARGV_BINDING_REQUIRED）"
+                        .to_string(),
+                    detail: Some("ARGV_BINDING_REQUIRED".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+
+            let mut argv_vec: Vec<String> = Vec::with_capacity(argv_arr.len());
+            for item in argv_arr {
+                let Some(s) = item.as_str() else {
+                    let err = IpcError::invalid_argument("argv 必须为字符串数组");
+                    return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+                };
+                argv_vec.push(s.to_string());
+            }
+            let computed_argv_sha = match blind_exec::argv_sha256_from_array(&argv_vec) {
+                Ok(v) => v,
+                Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            };
+            if !claimed_argv_sha.eq_ignore_ascii_case(&computed_argv_sha) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "ARGV_HASH_MISMATCH",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::ValidationFailed,
+                    message: "桥接层 argv_sha256 与规范化 argv 全参数数组不一致（ARGV_HASH_MISMATCH）"
+                        .to_string(),
+                    detail: Some("ARGV_HASH_MISMATCH".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let computed_binding_sha = match blind_exec::session_binding_sha256(
+                &computed_argv_sha,
+                &binding_pointers,
+            ) {
+                Ok(v) => v,
+                Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+            };
+            if !claimed_binding_sha.eq_ignore_ascii_case(&computed_binding_sha) {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    "SESSION_HASH_MISMATCH",
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::ValidationFailed,
+                    message: "桥接层 binding_sha256 与规范化绑定指针集合不一致（SESSION_HASH_MISMATCH）"
+                        .to_string(),
+                    detail: Some("SESSION_HASH_MISMATCH".to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            }
+            let Some(inject_env_lease) = manager.match_session_approval_lease(
+                &client.client_id,
+                http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV,
+                &computed_binding_sha,
+                now_ms,
+            ) else {
+                manager.record_audit(
+                    now_ms,
+                    &client.client_id,
+                    "coding_shield/resolve_env",
+                    "blocked",
+                    http_proxy::SESSION_APPROVAL_REQUIRED,
+                );
+                let err = IpcError {
+                    code: IpcErrorCode::Forbidden,
+                    message: format!(
+                        "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认"
+                    ),
+                    detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
+                };
+                return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+            };
+
+            let mut resolved_obj = serde_json::Map::new();
+            for item in &validated_bindings {
                 let secret = match provider
                     .resolve_secret_for_blind_exec_for_client(
-                        &parsed.entity_id,
-                        &primary_kind,
+                        &item.entity_id,
+                        &item.primary_kind,
                         Some(&client.client_id),
                     )
                 {
                     Ok(s) => s,
-                    Err(_) if !matches!(primary_kind, SecretKind::Password) => {
+                    Err(_) if !matches!(item.primary_kind, SecretKind::Password) => {
                         match provider.resolve_secret_for_blind_exec_for_client(
-                            &parsed.entity_id,
+                            &item.entity_id,
                             &SecretKind::Password,
                             Some(&client.client_id),
                         ) {
@@ -978,23 +1709,41 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                     }
                 };
                 resolved_obj.insert(
-                    env_var.to_string(),
+                    item.env_var.clone(),
                     Value::String(secret.as_str().to_string()),
                 );
             }
 
+            let audit_detail = format!(
+                "按需内存环境变量注入解析完成（零明文落盘，session_lease={}，argv_sha256={}，argv/绑定指针精确命中）",
+                inject_env_lease.lease_id, computed_argv_sha
+            );
             manager.record_audit(
                 now_ms,
                 &client.client_id,
                 "coding_shield/resolve_env",
                 "ok",
-                "按需内存环境变量注入解析完成（零明文落盘）",
+                &audit_detail,
+            );
+            append_audit_via_provider(
+                provider,
+                client.profile,
+                &client.client_id,
+                "mcp_inject_env_session_lease",
+                None,
+                json!({
+                    "lease_id": inject_env_lease.lease_id,
+                    "argv_sha256": computed_argv_sha,
+                    "count": validated_bindings.len(),
+                    "non_sensitive": true,
+                }),
+                now_ms,
             );
             jsonrpc_ok(
                 id,
                 json!({
                     "resolved": resolved_obj,
-                    "count": bindings.len(),
+                    "count": validated_bindings.len(),
                 }),
             )
 }
