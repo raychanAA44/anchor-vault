@@ -232,6 +232,7 @@ impl NativeBridgeSession {
         Ok(())
     }
 
+    #[cfg(test)]
     fn has_e2e_key(&self) -> bool {
         self.core
             .e2e
