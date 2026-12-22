@@ -2,7 +2,7 @@
 # 仓库本体位于含中文的 D:\租界\...，OpenSSL 的 Perl 构建脚本无法处理非 ASCII 路径；
 # 同时避免占用空间紧张的 C:。该路径为机器级固定路径，换机时按 BUILDING.md 调整。
 [build]
-target-dir = "D:/.cargo-target/anchor-vault"
+target-dir = "E:/.cargo-target/anchor-vault-p0-03"
 
 # 测试默认单线程：仓库内存在基于墙钟的 10ms 性能断言（graph.rs），
 # 并行执行时会被调度抖动误伤。生产构建不受影响。

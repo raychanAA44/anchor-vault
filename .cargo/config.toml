@@ -1,0 +1,14 @@
+# 构建产物按工单隔离到 E 盘 ASCII 路径（2026-12-22 口径）。
+# 用户级 CARGO_TARGET_DIR 已删除：target 归属一律由本文件声明，不再依赖命令里临时写的
+# $env:CARGO_TARGET_DIR —— 漏写会落到 <worktree>\target，凭空多一套冷缓存。
+# 必须 ASCII 的原因：OpenSSL 的 Perl 构建脚本无法处理非 ASCII 路径。
+# 与 src-tauri/.cargo/config.toml 同值时，从仓库根或 src-tauri 任意 cwd 构建指向同一目录。
+
+[build]
+target-dir = "E:/.cargo-target/anchor-vault-p0-03"
+
+[env]
+RUST_TEST_THREADS = "1"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/IGNORE:4099"]
