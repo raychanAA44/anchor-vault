@@ -11,7 +11,8 @@ set(ANCHOR_MOBILE_FFI_INCLUDE_DIR
     CACHE PATH "Path to anchor_mobile_ffi.h")
 
 # Prebuilt Rust staticlib (`libanchor_mobile_ffi.a`, crate-type staticlib) linked into the JNI .so.
-set(ANCHOR_MOBILE_FFI_STATICLIB "" CACHE FILEPATH "Prebuilt Rust staticlib libanchor_mobile_ffi.a for the target ABI")
+set(ANCHOR_MOBILE_FFI_STATICLIB "" CACHE FILEPATH "Prebuilt Rust staticlib libanchor_mobile_ffi.a for a single ABI")
+set(ANCHOR_MOBILE_FFI_TARGET_DIR "" CACHE PATH "Cargo target directory containing <triple>/release/libanchor_mobile_ffi.a for multi-ABI builds")
 
 if(NOT ANCHOR_MOBILE_FFI_STATICLIB)
     if(ANDROID_ABI STREQUAL "arm64-v8a")
@@ -22,8 +23,13 @@ if(NOT ANCHOR_MOBILE_FFI_STATICLIB)
         set(_anchor_triple "")
     endif()
     if(_anchor_triple)
-        set(ANCHOR_MOBILE_FFI_STATICLIB
-            "${CMAKE_CURRENT_SOURCE_DIR}/../../../../target/${_anchor_triple}/release/libanchor_mobile_ffi.a")
+        if(ANCHOR_MOBILE_FFI_TARGET_DIR)
+            set(ANCHOR_MOBILE_FFI_STATICLIB
+                "${ANCHOR_MOBILE_FFI_TARGET_DIR}/${_anchor_triple}/release/libanchor_mobile_ffi.a")
+        else()
+            set(ANCHOR_MOBILE_FFI_STATICLIB
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../../../target/${_anchor_triple}/release/libanchor_mobile_ffi.a")
+        endif()
     endif()
 endif()
 
