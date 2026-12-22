@@ -1,6 +1,11 @@
 //! MCP 工具目录、客户端 Profile 裁剪与 `mail_messages` 零权限硬墙校验。
 
+use sha2::{Digest, Sha256};
+
 use super::*;
+
+/// SEP-2106 · 所有工具 `inputSchema` 统一声明 JSON Schema 2020-12 方言。
+pub const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 
 const MAIL_ZERO_PERMISSION_TOKENS: &[&str] = &[
     "mail_messages",
@@ -546,5 +551,72 @@ pub(super) fn mcp_tools_catalog(profile: McpClientProfile) -> Value {
         }
     }));
 
+    // SEP-2106：逐个工具补 `$schema`，既有四维 annotations 原样保留。
+    for tool in tools.iter_mut() {
+        if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
+            schema.insert(
+                "$schema".to_string(),
+                Value::String(JSON_SCHEMA_DRAFT_2020_12.to_string()),
+            );
+        }
+    }
+
     json!({ "tools": tools })
+}
+
+/// 规范 JSON（对象键字典序）序列化，作为 `catalog_sha256` 的确定性指纹输入。
+fn canonical_json_string(value: &Value) -> String {
+    fn write_canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::String(s) => {
+                out.push_str(&Value::String(s.clone()).to_string());
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (idx, key) in keys.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    if let Some(child) = map.get(key.as_str()) {
+                        write_canonical(child, out);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+/// 确定性 `catalog_sha256`（64 位小写 hex）：对指定 Profile 可见工具目录做规范 JSON SHA-256，
+/// 供 2026-07-28 客户端跨工具防投毒钉选（pin）使用。
+pub(super) fn mcp_catalog_sha256(profile: McpClientProfile) -> String {
+    let catalog = mcp_tools_catalog(profile);
+    let canonical = canonical_json_string(&catalog);
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }

@@ -14,7 +14,10 @@
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::core::mcp_server::protocol::McpVaultProvider;
+use crate::core::mcp_server::protocol::{
+    mcp_cache_meta, McpVaultProvider, MCP_RESOURCES_LIST_CACHE_TTL_MS,
+    MCP_RESOURCE_READ_CACHE_TTL_MS,
+};
 use crate::ipc::IpcError;
 use crate::local_engine::airlock;
 
@@ -45,7 +48,8 @@ pub fn list_resources() -> Value {
                 "description": "内置与已更新的平台安全/轮换/注册政策摘要（官方层 + 用户覆写层合并视图，零密料）",
                 "mimeType": "application/json"
             }
-        ]
+        ],
+        "_meta": mcp_cache_meta(MCP_RESOURCES_LIST_CACHE_TTL_MS)
     })
 }
 
@@ -86,10 +90,12 @@ pub fn read_resource<P: McpVaultProvider>(
         "av://vault/overview" => provider.vault_overview()?,
         "av://env/bindings" => provider.env_bindings_summary()?,
         "av://policies/summary" => provider.policies_summary(crate::mail::parser::now_millis())?,
-        other => {
-            return Err(IpcError::not_found(format!(
-                "未知的 MCP 资源 URI: {other}"
-            )));
+        _ => {
+            // SEP-2164：未知或越界资源统一返回 JSON-RPC -32602（Invalid params），
+            // 且消息不回显任何实体/档案存在性线索。
+            return Err(IpcError::invalid_argument(
+                "未知或不受支持的 MCP 资源 URI（或超出当前会话边界）".to_string(),
+            ));
         }
     };
 
@@ -104,7 +110,8 @@ pub fn read_resource<P: McpVaultProvider>(
                 "mimeType": "application/json",
                 "text": clean
             }
-        ]
+        ],
+        "_meta": mcp_cache_meta(MCP_RESOURCE_READ_CACHE_TTL_MS)
     }))
 }
 

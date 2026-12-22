@@ -1,8 +1,177 @@
 //! MCP JSON-RPC 2.0 方法分发（initialize / resources / prompts / tools/list 等）与会话锁档边界守卫。
 
 use super::*;
-use super::catalog::{effective_client_profile, mcp_tools_catalog};
+use super::catalog::{effective_client_profile, mcp_catalog_sha256, mcp_tools_catalog};
 use super::tool_handlers::{handle_coding_shield_resolve_env, handle_tools_call};
+
+/// 双纪元传输适配器（SEP-2575 / SEP-2567）：
+/// - 默认无状态纪元 `2026-07-28`：无需 `initialize` 握手，每笔请求由 `_meta` 携带协议版本与客户端元数据；
+/// - 向下兼容 `2025-11-25` / `2024-11-05` `initialize` 握手。
+#[derive(Debug, Clone, Copy)]
+pub struct McpEraAdapter;
+
+impl McpEraAdapter {
+    /// `initialize` 协商：兼容旧版回显，未知版本回落至默认无状态纪元。
+    pub fn negotiate_initialize_version(requested: Option<&str>) -> &'static str {
+        match requested.map(str::trim) {
+            Some(v) if v == MCP_COMPAT_PROTOCOL_VERSION => MCP_COMPAT_PROTOCOL_VERSION,
+            Some(v) if v == MCP_LEGACY_PROTOCOL_VERSION => MCP_LEGACY_PROTOCOL_VERSION,
+            _ => MCP_PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn request_protocol_version(params: &Value) -> Option<&str> {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 是否为无状态纪元 `2026-07-28` 请求（从每笔请求 `_meta.protocolVersion` 判定）。
+    pub fn is_stateless_request(params: &Value) -> bool {
+        Self::request_protocol_version(params) == Some(MCP_PROTOCOL_VERSION)
+    }
+
+    pub fn request_client_id(params: &Value) -> Option<&str> {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get("client_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn request_handshake_token(params: &Value) -> Option<&str> {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get("handshake_token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 解析/建立当前请求的已认证客户端：
+    /// - 已有管道会话（旧版 initialize 或本句柄上一笔无状态请求）时保持 `per_client_per_handle` 隔离；
+    /// - 无会话时仅接受 `_meta.protocolVersion = "2026-07-28"` 携带的 `client_id + handshake_token` 逐请求鉴权；
+    /// - 静态 `server/discover` / `ping` 允许匿名探活（零档案数据）。
+    pub(super) fn resolve_request_session(
+        manager: &McpHostManager,
+        session_client: &mut Option<AuthenticatedMcpClient>,
+        method: &str,
+        params: &Value,
+        now_ms: i64,
+    ) -> Result<(), IpcError> {
+        let meta_client_id = Self::request_client_id(params);
+        let meta_token = Self::request_handshake_token(params);
+        let stateless = Self::is_stateless_request(params);
+        if let Some(existing) = session_client.as_ref() {
+            if let Some(cid) = meta_client_id {
+                if cid != existing.client_id {
+                    return Err(IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message:
+                            "per_client_per_handle 会话隔离：当前管道句柄已绑定其它客户端"
+                                .to_string(),
+                        detail: Some("MCP_SESSION_CLIENT_MISMATCH".to_string()),
+                    });
+                }
+                if let Some(tok) = meta_token {
+                    manager.authenticate_client(cid, tok, now_ms)?;
+                }
+            }
+            return Ok(());
+        }
+        if let (Some(cid), Some(tok)) = (meta_client_id, meta_token) {
+            if stateless || method == "server/discover" || method == "coding_shield/resolve_env" {
+                let (client_name, profile) = manager.authenticate_client(cid, tok, now_ms)?;
+                *session_client = Some(AuthenticatedMcpClient {
+                    client_id: cid.to_string(),
+                    client_name,
+                    profile,
+                });
+                return Ok(());
+            }
+        }
+        if matches!(method, "server/discover" | "ping") {
+            return Ok(());
+        }
+        Err(IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "请先通过白名单 initialize 握手，或在 _meta 中携带 2026-07-28 客户端凭据"
+                .to_string(),
+            detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+        })
+    }
+}
+
+fn handle_server_discover(
+    manager: &McpHostManager,
+    session_client: Option<&AuthenticatedMcpClient>,
+    id: Value,
+) -> Value {
+    let mut authenticated_client = None;
+    let effective_profile = match session_client {
+        Some(client) => {
+            let Some(active) = manager.client_profile(&client.client_id) else {
+                return jsonrpc_err(
+                    id,
+                    -32001,
+                    &IpcError {
+                        code: IpcErrorCode::Forbidden,
+                        message: "客户端已从白名单移除或被吊销".to_string(),
+                        detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+                    },
+                );
+            };
+            let effective = effective_client_profile(client.profile, active);
+            authenticated_client = Some(json!({
+                "client_id": client.client_id.clone(),
+                "client_name": client.client_name.clone(),
+                "profile": effective,
+            }));
+            effective
+        }
+        None => McpClientProfile::ReadonlyAudit,
+    };
+    let catalog_sha256 = mcp_catalog_sha256(effective_profile);
+    let mut result = json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "supportedProtocolVersions": [
+            MCP_PROTOCOL_VERSION,
+            MCP_COMPAT_PROTOCOL_VERSION,
+            MCP_LEGACY_PROTOCOL_VERSION
+        ],
+        "securityGovernance": {
+            "spec": MCP_PROTOCOL_VERSION,
+            "tokenPassthroughForbidden": true,
+            "sessionIsolation": "per_client_per_handle"
+        },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false },
+            "discovery": { "method": "server/discover", "stateless": true },
+            "inputRequired": { "supported": true, "ttlMs": MCP_MRTR_TTL_MS }
+        },
+        "serverInfo": {
+            "name": "anchor-vault-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "catalog_sha256": catalog_sha256,
+        "requestMeta": {
+            "protocolVersionField": "_meta.protocolVersion",
+            "statelessAuthFields": ["_meta.client_id", "_meta.handshake_token"],
+            "clientMetadataField": "_meta.clientInfo"
+        },
+        "_meta": mcp_cache_meta(MCP_TOOLS_LIST_CACHE_TTL_MS)
+    });
+    if let Some(client) = authenticated_client {
+        result["authenticatedClient"] = client;
+    }
+    jsonrpc_ok(id, result)
+}
 
 /// 处理单条本地 JSON-RPC 2.0 + MCP 请求帧（硬上限 128 KiB；兼容既有单测，通知帧回退空 result）。
 #[allow(dead_code)]
@@ -54,7 +223,15 @@ pub fn handle_mcp_jsonrpc_line_opt<P: McpVaultProvider>(
     let Some(id) = req.get("id").cloned() else {
         return None;
     };
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let mut params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    // 兼容顶层 `_meta`：若 params._meta 缺失则无损并入，所有传输语义统一读取 `params._meta`。
+    if params.get("_meta").is_none() {
+        if let (Some(top_meta), Some(params_obj)) =
+            (req.get("_meta").cloned(), params.as_object_mut())
+        {
+            params_obj.insert("_meta".to_string(), top_meta);
+        }
+    }
 
     Some(dispatch_mcp_jsonrpc_request(
         manager,
@@ -219,10 +396,21 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
         if let Err(err) = reject_mcp_token_passthrough(&params) {
             return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
         }
+        // 双纪元适配：旧版会话沿用 initialize 建立的 session_client；
+        // 2026-07-28 无状态请求可由 `_meta` 逐请求鉴权并绑定到当前管道句柄。
+        if let Err(err) =
+            McpEraAdapter::resolve_request_session(manager, session_client, method, &params, now_ms)
+        {
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
     }
-    // P0-5 · Coding Shield 最小权限专用客户端：仅允许 initialize / ping / coding_shield/resolve_env，
+    // P0-5 · Coding Shield 最小权限专用客户端：仅允许 initialize / ping / server/discover / coding_shield/resolve_env，
     // 其余方法（tools/list、tools/call、resources/*、prompts/* 等）一律硬拒并记审计。
-    if method != "initialize" && method != "ping" && method != "coding_shield/resolve_env" {
+    if method != "initialize"
+        && method != "ping"
+        && method != "server/discover"
+        && method != "coding_shield/resolve_env"
+    {
         if let Some(client) = session_client.as_ref() {
             if manager.is_coding_shield_only_client(&client.client_id) {
                 manager.record_audit(
@@ -238,7 +426,7 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     &IpcError {
                         code: IpcErrorCode::Forbidden,
                         message: format!(
-                            "Coding Shield 专用客户端仅允许 initialize / ping / coding_shield/resolve_env，禁止调用: {method}"
+                            "Coding Shield 专用客户端仅允许 initialize / ping / server/discover / coding_shield/resolve_env，禁止调用: {method}"
                         ),
                         detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
                     },
@@ -249,6 +437,7 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
 
     match method {
         "ping" => jsonrpc_ok(id, json!({})),
+        "server/discover" => handle_server_discover(manager, session_client.as_ref(), id),
         "initialize" => {
             let client_id = params
                 .get("client_id")
@@ -258,10 +447,9 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 .get("handshake_token")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let negotiated_version = match params.get("protocolVersion").and_then(|v| v.as_str()) {
-                Some(v) if v == MCP_LEGACY_PROTOCOL_VERSION => MCP_LEGACY_PROTOCOL_VERSION,
-                _ => MCP_PROTOCOL_VERSION,
-            };
+            let negotiated_version = McpEraAdapter::negotiate_initialize_version(
+                params.get("protocolVersion").and_then(|v| v.as_str()),
+            );
             match manager.authenticate_client(client_id, handshake_token, now_ms) {
                 Ok((client_name, profile)) => {
                     *session_client = Some(AuthenticatedMcpClient {
@@ -350,6 +538,11 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 .get("uri")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            // DB-27：resources/read 只读路径下沉至首句 PRAGMA query_only = ON 的只读连接句柄。
+            // 例外：av://policies/summary 会触发 policy_engine 的基线种子 INSERT（见 receipt PUSHBACK_CHALLENGE）。
+            let l0_readonly_resource = uri.trim() != "av://policies/summary";
+            let _l0_readonly_scope =
+                l0_readonly_resource.then(crate::core::storage::sqlcipher::enter_query_only_scope);
             let active_otps = provider.active_mail_otps();
             let session_boundary = manager.client_session_boundary(&client.client_id);
             if boundary_locked_profile_id(session_boundary.as_ref()).is_some() {
@@ -372,7 +565,8 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                                     "uri": uri.trim(),
                                     "mimeType": "application/json",
                                     "text": clean,
-                                }]
+                                }],
+                                "_meta": mcp_cache_meta(MCP_RESOURCE_READ_CACHE_TTL_MS)
                             }),
                         ),
                         Err(err) => {
@@ -477,7 +671,10 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 );
             };
             let effective_profile = effective_client_profile(client.profile, active_profile);
-            jsonrpc_ok(id, mcp_tools_catalog(effective_profile))
+            let mut catalog = mcp_tools_catalog(effective_profile);
+            // SEP-2549：工具目录随响应携带 `_meta.cache`，降低宿主重复拉取的 Token 税。
+            catalog["_meta"] = mcp_cache_meta(MCP_TOOLS_LIST_CACHE_TTL_MS);
+            jsonrpc_ok(id, catalog)
         }
         "tools/call" => handle_tools_call(manager, provider, session_client, id, params, now_ms),
         "coding_shield/resolve_env" => {

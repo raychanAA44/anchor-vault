@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
 const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
+const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 12;
 
@@ -230,7 +231,28 @@ where
     }))
 }
 
-/// 拦截客户端发出的标准 `initialize` JSON-RPC 帧；若 `params.client_id` / `params.handshake_token` 缺失，则透明注入后转发。
+fn inject_missing_auth_field(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    let missing = obj
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    if missing {
+        if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert(key.to_string(), Value::String(v.to_string()));
+        }
+    }
+}
+
+/// 双纪元鉴权注入：
+/// - 旧版 `initialize`：向 `params.client_id` / `params.handshake_token` 透明补齐缺失凭据；
+/// - 2026-07-28 无握手请求：仅向已存在的 `params._meta`（或顶层 `_meta`）补齐缺失的
+///   `client_id` / `handshake_token`，完整透传 `protocolVersion` / `clientInfo` 等客户端元数据；
+/// - 其它帧原样透传（不重排、不篡改）。
 fn inject_initialize_auth(
     raw_line: &str,
     client_id: Option<&str>,
@@ -249,7 +271,48 @@ fn inject_initialize_auth(
         .map(|m| m == "initialize")
         .unwrap_or(false);
     if !is_initialize {
-        return raw_line.to_string();
+        let meta_in_params = val
+            .get("params")
+            .and_then(|p| p.get("_meta"))
+            .cloned();
+        let meta_top = val.get("_meta").cloned();
+        let (meta_target, meta_snapshot) = if meta_in_params.is_some() {
+            ("params", meta_in_params)
+        } else {
+            ("top", meta_top)
+        };
+        let is_stateless_2026 = meta_snapshot
+            .as_ref()
+            .and_then(|meta| meta.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            == Some(STATELESS_PROTOCOL_VERSION);
+        if !is_stateless_2026 {
+            return raw_line.to_string();
+        }
+        let Some(obj) = val.as_object_mut() else {
+            return raw_line.to_string();
+        };
+        let meta_obj = if meta_target == "params" {
+            obj.get_mut("params")
+                .and_then(|p| p.as_object_mut())
+                .and_then(|p| p.get_mut("_meta"))
+                .and_then(|m| m.as_object_mut())
+        } else {
+            obj.get_mut("_meta").and_then(|m| m.as_object_mut())
+        };
+        let Some(meta_obj) = meta_obj else {
+            return raw_line.to_string();
+        };
+        inject_missing_auth_field(meta_obj, "client_id", client_id);
+        inject_missing_auth_field(meta_obj, "handshake_token", handshake_token);
+        return match serde_json::to_string(&val) {
+            Ok(mut serialized) => {
+                serialized.push('\n');
+                serialized
+            }
+            Err(_) => raw_line.to_string(),
+        };
     }
     let Some(obj) = val.as_object_mut() else {
         return raw_line.to_string();
@@ -259,29 +322,8 @@ fn inject_initialize_auth(
         *params_val = json!({});
     }
     if let Some(params_obj) = params_val.as_object_mut() {
-        let missing_cid = params_obj
-            .get("client_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if missing_cid {
-            if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
-                params_obj.insert("client_id".to_string(), Value::String(cid.to_string()));
-            }
-        }
-        let missing_tok = params_obj
-            .get("handshake_token")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if missing_tok {
-            if let Some(tok) = handshake_token.map(str::trim).filter(|s| !s.is_empty()) {
-                params_obj.insert(
-                    "handshake_token".to_string(),
-                    Value::String(tok.to_string()),
-                );
-            }
-        }
+        inject_missing_auth_field(params_obj, "client_id", client_id);
+        inject_missing_auth_field(params_obj, "handshake_token", handshake_token);
     }
     match serde_json::to_string(&val) {
         Ok(mut serialized) => {
@@ -297,6 +339,97 @@ fn execute_doctor_sequence<R: BufRead, W: Write>(
     writer: &mut W,
     config: &BridgeConfig,
 ) -> Result<DoctorReport, String> {
+    // 1) 2026-07-28 无握手探活：server/discover（_meta 携带协议版本与客户端元数据），无需 initialize。
+    let doctor_client_info = json!({
+        "name": "anchor-mcp-bridge-doctor",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let discover_raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "protocolVersion": STATELESS_PROTOCOL_VERSION,
+                "clientInfo": doctor_client_info,
+            }
+        }
+    })
+    .to_string();
+    let discover_frame = inject_initialize_auth(
+        &discover_raw,
+        config.client_id.as_deref(),
+        config.handshake_token.as_deref(),
+    );
+    let discover_resp =
+        send_and_recv_jsonrpc(reader, writer, &discover_frame, "server/discover")?;
+    let discover_ok = discover_resp.get("error").is_none()
+        && discover_resp
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+            == Some(STATELESS_PROTOCOL_VERSION);
+    if discover_ok {
+        let result = discover_resp
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let auth_client = result.get("authenticatedClient");
+        let client_id = auth_client
+            .and_then(|c| c.get("client_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let client_name = auth_client
+            .and_then(|c| c.get("client_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let profile = auth_client
+            .and_then(|c| c.get("profile"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let list_raw = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "protocolVersion": STATELESS_PROTOCOL_VERSION,
+                    "clientInfo": {
+                        "name": "anchor-mcp-bridge-doctor",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }
+        })
+        .to_string();
+        let list_frame = inject_initialize_auth(
+            &list_raw,
+            config.client_id.as_deref(),
+            config.handshake_token.as_deref(),
+        );
+        let list_resp = send_and_recv_jsonrpc(reader, writer, &list_frame, "tools/list")?;
+        if let Some(err) = list_resp.get("error") {
+            return Err(format_vault_rpc_error(err, "tools/list"));
+        }
+        let tools_count = list_resp
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .map(|arr| arr.len())
+            .unwrap_or(0);
+        return Ok(DoctorReport {
+            endpoint: config.endpoint.clone(),
+            client_id,
+            client_name,
+            profile,
+            tools_count,
+        });
+    }
+
+    // 2) 向后兼容：2025-11-25 / 2024-11-05 initialize 握手 + ping + tools/list。
     let init_raw = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -1923,6 +2056,7 @@ mod tests {
     #[test]
     fn doctor_sequence_verifies_initialize_ping_and_tools_list() {
         let fake_responses = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"unknown method server/discover\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"authenticatedClient\":{\"client_id\":\"cursor\",\"client_name\":\"Cursor IDE\",\"profile\":\"dev_blind_exec\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"vault.query\"},{\"name\":\"policy.query\"}]}}\n"
@@ -1947,11 +2081,73 @@ mod tests {
 
         let sent = String::from_utf8(writer).expect("utf8");
         let sent_lines: Vec<&str> = sent.lines().collect();
-        assert_eq!(sent_lines.len(), 3);
+        assert_eq!(sent_lines.len(), 4);
         let first: Value = serde_json::from_str(sent_lines[0]).unwrap();
-        assert_eq!(first["method"], "initialize");
-        assert_eq!(first["params"]["client_id"], "cursor");
-        assert_eq!(first["params"]["handshake_token"], "avm_tok");
+        assert_eq!(first["method"], "server/discover");
+        assert_eq!(first["params"]["_meta"]["protocolVersion"], "2026-07-28");
+        assert_eq!(first["params"]["_meta"]["client_id"], "cursor");
+        assert_eq!(first["params"]["_meta"]["handshake_token"], "avm_tok");
+        let second: Value = serde_json::from_str(sent_lines[1]).unwrap();
+        assert_eq!(second["method"], "initialize");
+        assert_eq!(second["params"]["client_id"], "cursor");
+        assert_eq!(second["params"]["handshake_token"], "avm_tok");
+    }
+
+    #[test]
+    fn doctor_sequence_prefers_stateless_discover_without_initialize() {
+        let fake_responses = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2026-07-28\",\"authenticatedClient\":{\"client_id\":\"cursor\",\"client_name\":\"Cursor IDE\",\"profile\":\"readonly_audit\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"vault.query\"},{\"name\":\"policy.query\"}],\"_meta\":{\"cache\":{\"ttlMs\":300000,\"cacheScope\":\"session\"}}}}\n"
+        );
+        let mut reader = Cursor::new(fake_responses.as_bytes());
+        let mut writer: Vec<u8> = Vec::new();
+        let cfg = BridgeConfig {
+            endpoint: r"\\.\pipe\anchor-vault-mcp".to_string(),
+            client_id: Some("cursor".to_string()),
+            handshake_token: Some("avm_tok".to_string()),
+            doctor: true,
+            coding_guard: false,
+            scan_dir: None,
+            json_output: false,
+            inject_envs: Vec::new(),
+            exec_command: Vec::new(),
+        };
+        let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
+        assert_eq!(report.client_id, "cursor");
+        assert_eq!(report.profile, "readonly_audit");
+        assert_eq!(report.tools_count, 2);
+
+        let sent = String::from_utf8(writer).expect("utf8");
+        let sent_lines: Vec<&str> = sent.lines().collect();
+        assert_eq!(sent_lines.len(), 2, "无握手探活不得发送 initialize");
+        let first: Value = serde_json::from_str(sent_lines[0]).unwrap();
+        assert_eq!(first["method"], "server/discover");
+        assert_eq!(first["params"]["_meta"]["protocolVersion"], "2026-07-28");
+        assert_eq!(first["params"]["_meta"]["clientInfo"]["name"], "anchor-mcp-bridge-doctor");
+        assert_eq!(first["params"]["_meta"]["client_id"], "cursor");
+        assert_eq!(first["params"]["_meta"]["handshake_token"], "avm_tok");
+        let second: Value = serde_json::from_str(sent_lines[1]).unwrap();
+        assert_eq!(second["method"], "tools/list");
+        assert_eq!(second["params"]["_meta"]["protocolVersion"], "2026-07-28");
+        assert_eq!(second["params"]["_meta"]["client_id"], "cursor");
+        assert_eq!(second["params"]["_meta"]["handshake_token"], "avm_tok");
+    }
+
+    #[test]
+    fn inject_initialize_auth_injects_stateless_meta_and_preserves_client_metadata() {
+        let raw = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"protocolVersion":"2026-07-28","clientInfo":{"name":"future-host","version":"9.9"},"client_id":"explicit-id"}}}"#;
+        let out = inject_initialize_auth(raw, Some("env-id"), Some("avm_env_tok"));
+        let parsed: Value = serde_json::from_str(out.trim()).expect("valid json");
+        assert_eq!(parsed["method"], "tools/list");
+        assert_eq!(parsed["params"]["_meta"]["protocolVersion"], "2026-07-28");
+        assert_eq!(parsed["params"]["_meta"]["clientInfo"]["name"], "future-host");
+        assert_eq!(parsed["params"]["_meta"]["clientInfo"]["version"], "9.9");
+        assert_eq!(parsed["params"]["_meta"]["client_id"], "explicit-id");
+        assert_eq!(parsed["params"]["_meta"]["handshake_token"], "avm_env_tok");
+
+        let legacy_meta = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"vault.query","arguments":{},"_meta":{"progressToken":"p1"}}}"#;
+        let passthrough = inject_initialize_auth(legacy_meta, Some("env-id"), Some("avm_env_tok"));
+        assert_eq!(passthrough, legacy_meta);
     }
 
     fn make_temp_scan_dir(tag: &str) -> std::path::PathBuf {
