@@ -68,6 +68,8 @@
     amountMajor: string | null;
     scope: string | null;
     program: string | null;
+    sessionScope: string | null;
+    sessionHash: string | null;
   }
 
   function extractAvMarker(summary: string, key: string): string | null {
@@ -118,9 +120,33 @@
       amountMajor: extractAvMarker(rawSummary, "amount_major"),
       scope: extractAvMarker(rawSummary, "scope"),
       program: extractAvMarker(rawSummary, "program"),
+      sessionScope: extractAvMarker(rawSummary, "session_scope"),
+      sessionHash: extractAvMarker(rawSummary, "session_hash"),
     };
     return projection;
   });
+
+  // WO-UX-W1-01 · 前端防呆（与 Rust `validate_session_lease_grant` 同构）：仅 session 档位、非消费审批且
+  // 携带合法 session_scope + session_hash 才允许渲染长租约按钮；其余一律按 each 单次确认处理。
+  const canGrantSessionLease = $derived(
+    Boolean(
+      authProjection &&
+        authProjection.tier === "session" &&
+        !authProjection.amountMajor &&
+        authProjection.sessionScope &&
+        authProjection.sessionHash,
+    ),
+  );
+  const isEachOnly = $derived(!canGrantSessionLease);
+
+  function guardEachOnlyEnter(e: KeyboardEvent): void {
+    if (!isEachOnly || e.key !== "Enter") return;
+    const target = e.target;
+    if (target instanceof Element && target.closest("[data-mcp-approve-btn]")) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
 
   $effect(() => {
     if (appState.locked) {
@@ -474,21 +500,44 @@
       <button
         type="button"
         class="nb-btn nb-btn-gold"
+        data-mcp-approve-btn
         disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+        title={isEachOnly
+          ? (zh ? "高危/单次确认需显式点击本按钮（Enter 键已拦截防误放行）" : "Single-use approval requires an explicit click (Enter blocked)")
+          : (zh ? "批准本次 60s 一次性盲句柄" : "Approve single 60s blind handle")}
         onclick={() => { void resolveAuth(activeMcpAuth, true); }}
+        onkeydown={guardEachOnlyEnter}
       >
         {zh ? "批准本次" : "Approve Once"}
       </button>
-      <button
-        type="button"
-        class="nb-btn nb-btn-gold"
-        disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
-        title={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
-        aria-label={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
-        onclick={() => { void resolveAuth(activeMcpAuth, true, 15); }}
-      >
-        {zh ? "批准 15m" : "Approve 15m"}
-      </button>
+      {#if canGrantSessionLease}
+        <button
+          type="button"
+          class="nb-btn nb-btn-gold"
+          data-mcp-approve-btn
+          disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+          title={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
+          aria-label={zh ? "批准本次并授予 15 分钟同范围租约" : "Approve and grant 15-minute scoped lease"}
+          onclick={() => { void resolveAuth(activeMcpAuth, true, 15); }}
+          onkeydown={guardEachOnlyEnter}
+        >
+          {zh ? "批准 15m" : "Approve 15m"}
+        </button>
+        {#if authProjection?.sessionScope === "inject_env"}
+          <button
+            type="button"
+            class="nb-btn nb-btn-gold"
+            data-mcp-approve-btn
+            disabled={busyRequestId === activeMcpAuth.request_id || fullMaskBlocked}
+            title={zh ? "批准本次并授予 1 小时同范围租约（上限 1h）" : "Approve and grant 1-hour scoped lease (max 1h)"}
+            aria-label={zh ? "批准本次并授予 1 小时同范围租约" : "Approve and grant 1-hour scoped lease"}
+            onclick={() => { void resolveAuth(activeMcpAuth, true, 60); }}
+            onkeydown={guardEachOnlyEnter}
+          >
+            {zh ? "批准 1h" : "Approve 1h"}
+          </button>
+        {/if}
+      {/if}
       <button
         type="button"
         class="nb-btn"
@@ -543,10 +592,8 @@
     padding: 0 18px;
     background: var(--bg-1); border-bottom: 1px solid var(--err);
     box-shadow: inset 0 -1px 0 rgba(212, 91, 91, 0.22);
-    animation: nb-in 0.18s ease both;
   }
   .notice-bar.warn { border-bottom-color: var(--warn); box-shadow: inset 0 -1px 0 rgba(221,160,59,0.2); }
-  @keyframes nb-in { from { transform: translateY(-100%); } to { transform: none; } }
 
   .nb-icon { color: var(--err); display: inline-flex; flex-shrink: 0; }
   .notice-bar.warn .nb-icon { color: var(--warn); }
@@ -582,6 +629,10 @@
     border: 1px solid var(--l-2); background: transparent; color: var(--t-2);
     font-family: var(--font-sans); font-size: 0.85rem; line-height: 1.45; padding: 2px 8px;
     border-radius: 5px; cursor: pointer;
+    transition:
+      border-color var(--av-t2, 165ms) ease,
+      color var(--av-t2, 165ms) ease,
+      background-color var(--av-t2, 165ms) ease;
   }
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .nb-btn:disabled { opacity: 0.45; cursor: not-allowed; }

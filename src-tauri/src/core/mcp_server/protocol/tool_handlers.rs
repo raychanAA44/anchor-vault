@@ -1651,6 +1651,50 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 &computed_binding_sha,
                 now_ms,
             ) else {
+                // WO-UX-W1-01 · 首跑 `--inject-env` 自动入队待审（幂等去重），由桌面 `NoticeBar` 一键签发 15m/60m 租约；
+                // 本次调用仍严格 Fail-Closed 返回 SESSION_APPROVAL_REQUIRED，绝不放行未授权解析。
+                let pending_request_id: Option<String> =
+                    match blind_exec::validate_allowed_program(&argv_vec[0]) {
+                        Ok(clean_program) => {
+                            let first = &validated_bindings[0];
+                            let entity_label = provider
+                                .resolve_entity_label_for_blind_handle(&first.entity_id)
+                                .unwrap_or_else(|_| first.entity_id.clone());
+                            let target_label = if validated_bindings.len() > 1 {
+                                format!("{entity_label} (+{})", validated_bindings.len() - 1)
+                            } else {
+                                entity_label
+                            };
+                            let env_var_name = blind_exec::validate_env_var_name(&first.env_var)
+                                .unwrap_or_else(|_| "AV_INJECT_ENV".to_string());
+                            let base_summary = strip_av_markers_text(&format!(
+                                "--inject-env 请求授权 ({target_label})"
+                            ));
+                            let action_summary = format!(
+                                "{base_summary} [av:tier=session] [av:argv_sha256={computed_argv_sha}] [av:session_scope=inject_env] [av:session_hash={computed_binding_sha}]"
+                            );
+                            match manager.enqueue_or_reuse_pending_auth(
+                                &client.client_id,
+                                &client.client_name,
+                                &first.entity_id,
+                                &target_label,
+                                first.primary_kind.clone(),
+                                &env_var_name,
+                                &clean_program,
+                                &action_summary,
+                                now_ms,
+                            ) {
+                                Ok((pending, created)) => {
+                                    if created {
+                                        provider.on_auth_requested(&pending);
+                                    }
+                                    Some(pending.request_id)
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        Err(_) => None,
+                    };
                 manager.record_audit(
                     now_ms,
                     &client.client_id,
@@ -1658,10 +1702,14 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                     "blocked",
                     http_proxy::SESSION_APPROVAL_REQUIRED,
                 );
+                let pending_hint = match &pending_request_id {
+                    Some(pid) => format!("；已入队待审请求，pending_request_id={pid}"),
+                    None => String::new(),
+                };
                 let err = IpcError {
                     code: IpcErrorCode::Forbidden,
                     message: format!(
-                        "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认"
+                        "--inject-env 会话租约未命中或已失效（argv/绑定指针须精确匹配有效租约，argv_sha256={computed_argv_sha}），需重新人工确认{pending_hint}"
                     ),
                     detail: Some(http_proxy::SESSION_APPROVAL_REQUIRED.to_string()),
                 };
