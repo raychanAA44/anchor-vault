@@ -4,14 +4,18 @@ on:
   push:
     paths:
       - 'crates/anchor-mobile-ffi/**'
+      - 'apps/mobile/android-native/**'
       - 'scripts/verify-android-16kb.ps1'
+      - 'scripts/verify-android-phase2b.ps1'
       - '.github/workflows/android-16kb-gate.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
   pull_request:
     paths:
       - 'crates/anchor-mobile-ffi/**'
+      - 'apps/mobile/android-native/**'
       - 'scripts/verify-android-16kb.ps1'
+      - 'scripts/verify-android-phase2b.ps1'
       - '.github/workflows/android-16kb-gate.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -43,3 +47,171 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-android-16kb.ps1
+
+  android-demo-harness-apk-gate:
+    name: ':demo-harness APK 16KB zipalign + 5-perm + Release strip + 8-JNI gate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install dual-ABI Rust Android targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Setup Android NDK r28c (r28+)
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          add-to-path: false
+
+      - name: Install Android SDK 36, Build-Tools 36.0.0, CMake 3.22.1 & link NDK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | awk 'NR==1{print}')"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;3.22.1"
+
+          NDK_REV="$(grep -E '^Pkg\.Revision' "$ANDROID_NDK_HOME/source.properties" | cut -d'=' -f2 | tr -d ' \r\n')"
+          if [ -z "$NDK_REV" ]; then
+            echo "ERROR: failed to read Pkg.Revision from $ANDROID_NDK_HOME/source.properties"
+            exit 1
+          fi
+          mkdir -p "$SDK_ROOT/ndk"
+          ln -sfn "$ANDROID_NDK_HOME" "$SDK_ROOT/ndk/$NDK_REV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          echo "ANCHOR_ANDROID_NDK_VERSION=$NDK_REV" >> "$GITHUB_ENV"
+          echo "Configured SDK_ROOT=$SDK_ROOT NDK_REV=$NDK_REV"
+
+      - name: Build dual-ABI Rust libanchor_mobile_ffi.a (arm64-v8a + x86_64)
+        run: |
+          set -euo pipefail
+          BIN_DIR="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG_ARM64="$(ls "$BIN_DIR"/aarch64-linux-android*-clang | sort -V | awk 'NR==1{print}')"
+          CLANG_X86_64="$(ls "$BIN_DIR"/x86_64-linux-android*-clang | sort -V | awk 'NR==1{print}')"
+          LLVM_AR="$BIN_DIR/llvm-ar"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_ARM64"
+          export CC_aarch64_linux_android="$CLANG_ARM64"
+          export AR_aarch64_linux_android="$LLVM_AR"
+
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CLANG_X86_64"
+          export CC_x86_64_linux_android="$CLANG_X86_64"
+          export AR_x86_64_linux_android="$LLVM_AR"
+
+          cargo build -p anchor-mobile-ffi --target aarch64-linux-android --release
+          cargo build -p anchor-mobile-ffi --target x86_64-linux-android --release
+          ls -lh target/aarch64-linux-android/release/libanchor_mobile_ffi.a \
+                 target/x86_64-linux-android/release/libanchor_mobile_ffi.a
+
+      - name: Assemble :demo-harness Debug & Release APKs + unit tests
+        env:
+          ANCHOR_MOBILE_FFI_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          cd apps/mobile/android-native
+          chmod +x ./gradlew
+          ./gradlew :testDebugUnitTest :demo-harness:assembleDebug :demo-harness:assembleRelease \
+            --no-daemon --console=plain
+
+      - name: Enforce 5-permission, zipalign -P 16, apksigner, stripped 16KB ELF & 8-JNI gates
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          AAPT2="$BT/aapt2"
+          ZIPALIGN="$BT/zipalign"
+          APKSIGNER="$BT/apksigner"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$NDK_BIN/llvm-readelf"
+          LLVM_NM="$NDK_BIN/llvm-nm"
+
+          DEBUG_APK="apps/mobile/android-native/demo-harness/build/outputs/apk/debug/demo-harness-debug.apk"
+          RELEASE_APK="apps/mobile/android-native/demo-harness/build/outputs/apk/release/demo-harness-release.apk"
+
+          ls -lh "$DEBUG_APK" "$RELEASE_APK"
+
+          EXPECTED_PERMS=$(printf '%s\n' \
+            "android.permission.ACCESS_NETWORK_STATE" \
+            "android.permission.CAMERA" \
+            "android.permission.POST_NOTIFICATIONS" \
+            "android.permission.USE_BIOMETRIC" \
+            "android.permission.VIBRATE")
+
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+
+          for APK in "$DEBUG_APK" "$RELEASE_APK"; do
+            echo "==> Checking permissions for $APK"
+            "$AAPT2" dump permissions "$APK" > "$TMP_OUT/perms.txt"
+            ACTUAL_PERMS=$(sed -n "s/^uses-permission: name='\([^']*\)'.*/\1/p" "$TMP_OUT/perms.txt" | sort -u)
+            echo "$ACTUAL_PERMS"
+            if echo "$ACTUAL_PERMS" | grep -qx "android.permission.INTERNET"; then
+              echo "FAIL: Forbidden INTERNET permission in $APK"
+              exit 1
+            fi
+            if [ "$ACTUAL_PERMS" != "$EXPECTED_PERMS" ]; then
+              echo "FAIL: Permission mismatch in $APK"
+              exit 1
+            fi
+
+            echo "==> Checking zipalign -c -P 16 -v 4 for $APK"
+            "$ZIPALIGN" -c -P 16 -v 4 "$APK" > "$TMP_OUT/zipalign.txt"
+            grep -E 'libanchor_mobile_ffi\.so|Verification' "$TMP_OUT/zipalign.txt"
+
+            echo "==> Checking apksigner verify for $APK"
+            "$APKSIGNER" verify --verbose "$APK" > "$TMP_OUT/apksigner.txt"
+            head -n 8 "$TMP_OUT/apksigner.txt"
+          done
+
+          EXTRACT_DIR="$TMP_OUT/apk_release"
+          unzip -q "$RELEASE_APK" -d "$EXTRACT_DIR"
+
+          for ABI in arm64-v8a x86_64; do
+            SO="$EXTRACT_DIR/lib/$ABI/libanchor_mobile_ffi.so"
+            if [ ! -f "$SO" ]; then
+              echo "FAIL: Missing $ABI .so in Release APK"
+              exit 1
+            fi
+            "$READELF" -l "$SO" > "$TMP_OUT/readelf_l.txt"
+            "$READELF" -S "$SO" > "$TMP_OUT/readelf_S.txt"
+            "$LLVM_NM" -D --defined-only "$SO" > "$TMP_OUT/nm.txt"
+
+            LOADS=$(grep -cE '^\s*LOAD\s+' "$TMP_OUT/readelf_l.txt" || true)
+            ALIGNED=$(grep -E '^\s*LOAD\s+' "$TMP_OUT/readelf_l.txt" | grep -cE '0x4000\s*$' || true)
+            DBG_SECS=$(grep -cE '\.debug_|\.symtab' "$TMP_OUT/readelf_S.txt" || true)
+            JNI_EXPORTS=$(grep -c 'Java_local_anchorvault_mobile_AnchorNativeCrypto_' "$TMP_OUT/nm.txt" || true)
+            SIZE_BYTES=$(stat -c%s "$SO")
+            echo "RELEASE_ELF[$ABI]: size=${SIZE_BYTES}B loads=$LOADS aligned_0x4000=$ALIGNED debug_symtab_secs=$DBG_SECS jni_exports=$JNI_EXPORTS"
+            if [ "$LOADS" -eq 0 ] || [ "$ALIGNED" -ne "$LOADS" ]; then
+              echo "FAIL: 16KB ELF alignment check failed for $ABI"
+              exit 1
+            fi
+            if [ "$DBG_SECS" -ne 0 ]; then
+              echo "FAIL: Unstripped debug/symtab sections ($DBG_SECS) found in $ABI"
+              exit 1
+            fi
+            if [ "$JNI_EXPORTS" -ne 8 ]; then
+              echo "FAIL: Expected 8 JNI exports for $ABI, got $JNI_EXPORTS"
+              exit 1
+            fi
+          done
+          echo "PASS: :demo-harness APK static 16KB / 5-permission / strip / 8-JNI gates all green."

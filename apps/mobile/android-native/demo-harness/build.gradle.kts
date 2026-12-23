@@ -6,7 +6,9 @@ plugins {
 android {
     namespace = "local.anchorvault.mobile.harness"
     compileSdk = 36
-    ndkVersion = "30.0.16248370"
+    ndkVersion = project.providers.gradleProperty("anchorAndroidNdkVersion").orNull
+        ?: project.providers.environmentVariable("ANCHOR_ANDROID_NDK_VERSION").orNull
+        ?: "30.0.16248370"
 
     defaultConfig {
         applicationId = "local.anchorvault.mobile.harness"
