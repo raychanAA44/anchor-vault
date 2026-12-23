@@ -60,3 +60,7 @@ docs/anchor_vault_*_audit_pack.zip
 docs/问题截图/
 docs/问题截图.zip
 
+# --- Android 16 原生壳构建缓存 ---
+apps/mobile/android-native/.cxx/
+apps/mobile/android-native/.gradle/
+apps/mobile/android-native/.kotlin/

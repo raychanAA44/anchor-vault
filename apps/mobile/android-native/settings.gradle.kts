@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "anchor-mobile-android-native"
+include(":demo-harness")

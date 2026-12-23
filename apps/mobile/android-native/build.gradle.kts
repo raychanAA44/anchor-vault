@@ -23,6 +23,12 @@ android {
                 if (!ffiStaticlib.isNullOrBlank()) {
                     arguments += "-DANCHOR_MOBILE_FFI_STATICLIB=$ffiStaticlib"
                 }
+                val ffiTargetDir = project.providers.gradleProperty("anchorMobileFfiTargetDir").orNull
+                    ?: project.providers.environmentVariable("ANCHOR_MOBILE_FFI_TARGET_DIR").orNull
+                    ?: project.providers.environmentVariable("CARGO_TARGET_DIR").orNull
+                if (!ffiTargetDir.isNullOrBlank()) {
+                    arguments += "-DANCHOR_MOBILE_FFI_TARGET_DIR=${ffiTargetDir.replace('\\', '/')}"
+                }
             }
         }
 
@@ -65,6 +71,8 @@ android {
 
     sourceSets {
         getByName("main") {
+            manifest.srcFile("AndroidManifest.xml")
+            res.srcDirs("res")
             java.srcDirs("src/main/kotlin")
         }
         getByName("test") {
