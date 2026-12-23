@@ -24,6 +24,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Override Windows-local .cargo/config.toml target-dir ("D:/.cargo-target/...") on Linux runners.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
 jobs:
   android-16kb-gate:
     name: aarch64-linux-android 16KB ELF alignment
