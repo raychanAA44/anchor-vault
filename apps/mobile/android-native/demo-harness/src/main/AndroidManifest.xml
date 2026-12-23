@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Zero extra permissions: inherits exact 5 minimal permissions from the library manifest. -->
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/harness_app_name"
+        android:supportsRtl="true"
+        tools:replace="android:label">
+
+        <!-- Isolate AutofillService into :autofill so dumpsys meminfo measures exact < 10 MB PSS. -->
+        <service
+            android:name="local.anchorvault.mobile.AnchorAutofillService"
+            android:process=":autofill"
+            tools:node="merge" />
+
+        <activity
+            android:name=".HarnessMainActivity"
+            android:exported="true"
+            android:label="@string/harness_app_name"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".AutofillTargetActivity"
+            android:exported="true"
+            android:label="@string/autofill_target_title" />
+    </application>
+
+</manifest>

@@ -44,7 +44,10 @@ add_library(anchor_mobile_ffi SHARED anchor_mobile_jni.c)
 target_include_directories(anchor_mobile_ffi PRIVATE "${ANCHOR_MOBILE_FFI_INCLUDE_DIR}")
 target_compile_options(anchor_mobile_ffi PRIVATE -std=c99 -Wall -Wextra -Werror)
 # 16 KB page-size alignment (Android 15+/16 16 KB devices; Google Play 2027-02-01 requirement).
+# Non-Debug builds also strip local symtab/DWARF sections while preserving JNI dynamic exports.
 target_link_options(anchor_mobile_ffi PRIVATE
     -Wl,-z,max-page-size=16384
-    -Wl,-z,common-page-size=16384)
+    -Wl,-z,common-page-size=16384
+    -Wl,--gc-sections
+    $<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-all>)
 target_link_libraries(anchor_mobile_ffi PRIVATE "${ANCHOR_MOBILE_FFI_STATICLIB}" log dl m)

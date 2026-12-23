@@ -1,0 +1,3 @@
+*.bat text eol=crlf
+*.sh text eol=lf
+apps/mobile/android-native/gradlew text eol=lf

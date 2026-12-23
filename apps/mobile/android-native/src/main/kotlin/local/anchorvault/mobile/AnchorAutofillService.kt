@@ -223,8 +223,15 @@ class AnchorAutofillService : AutofillService() {
             .setDialogPresentation(presentation)
             .setMenuPresentation(presentation)
             .build()
-        return Dataset.Builder(presentations)
+        // Bind empty placeholder Fields (null AutofillValue = zero plaintext in FillResponse) so
+        // Dataset.Builder.build() satisfies Android's non-empty field requirement while gating
+        // actual credential delivery behind setAuthentication(AnchorAutofillUnlockActivity).
+        val placeholderField = android.service.autofill.Field.Builder().build()
+        val builder = Dataset.Builder(presentations)
             .setAuthentication(pendingIntent.intentSender)
-            .build()
+        for (autofillId in autofillIds) {
+            builder.setField(autofillId, placeholderField)
+        }
+        return builder.build()
     }
 }

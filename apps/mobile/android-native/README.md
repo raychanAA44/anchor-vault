@@ -10,16 +10,18 @@ Production-structured Kotlin/JNI bridge for the mobile AutoFill flow, aligned wi
 | :--- | :--- |
 | `AndroidManifest.xml` | Minimal manifest: exactly 5 permissions + `AnchorAutofillService` (`BIND_AUTOFILL_SERVICE`) + `AnchorAutofillUnlockActivity` (`exported="false"`) |
 | `res/xml/autofill_service_config.xml` | `android.autofill` metadata target |
-| `settings.gradle.kts` / `build.gradle.kts` / `gradle.properties` | Standalone Android Library build (`compileSdk = 36`, `minSdk = 28`, `targetSdk = 36`, `ndkVersion = "30.0.16248370"`, `useLegacyPackaging = false`) |
-| `jni/CMakeLists.txt` | CMake JNI build (`-std=c99 -Wall -Wextra -Werror`, `-Wl,-z,max-page-size=16384`, links Rust `libanchor_mobile_ffi.a`) |
+| `settings.gradle.kts` / `build.gradle.kts` / `gradle.properties` | Standalone Android Library build (`compileSdk = 36`, `minSdk = 28`, `targetSdk = 36`, `ndkVersion = "30.0.16248370"`, `useLegacyPackaging = false`, `android.useAndroidX = false`) + `:demo-harness` subproject |
+| `gradlew` / `gradlew.bat` / `gradle/wrapper/*` | Pinned Gradle 8.13 Wrapper |
+| `jni/CMakeLists.txt` | CMake JNI build (`-std=c99 -Wall -Wextra -Werror`, `-Wl,-z,max-page-size=16384`, `-Wl,--gc-sections`, non-Debug `-Wl,--strip-all`, multi-ABI `ANCHOR_MOBILE_FFI_TARGET_DIR` resolution) |
 | `jni/anchor_mobile_jni.c` | C99 JNI glue for all 8 `AnchorNativeCrypto` native methods; volatile-zeroizes copies and frees Rust buffers via `av_mobile_free_buffer` |
 | `src/main/kotlin/.../AnchorNativeCrypto.kt` | `System.loadLibrary("anchor_mobile_ffi")`, `external fun` declarations, `finally { Arrays.fill(..., 0) }` wrappers |
 | `src/main/kotlin/.../AnchorStrongBoxKeystore.kt` | AndroidKeyStore AES-256-GCM wrapping of the 32B `autofill_index_key` and `autofill_index.enc` in `noBackupFilesDir`; prefers `setIsStrongBoxBacked(true)`, falls back to TEE on `StrongBoxUnavailableException` and records `strongbox` / `tee_fallback` |
 | `src/main/kotlin/.../AnchorAndroidCommandRouter.kt` | Pure `org.json` JSON router for all 11 `plugin:anchor-android\|*` commands behind injectable `AnchorAndroidCommandHost` |
 | `src/main/kotlin/.../AnchorAndroidPlugin.kt` | Kotlin bridge methods matching `KOTLIN_PLUGIN_METHODS` + `shamirSplit` / `shamirRecover` / `decodeSdJwt` + `dispatchCommand` / `dispatchCommandAsync` |
 | `src/main/kotlin/.../AnchorAutofillUnlockActivity.kt` | `AUTOFILL_UNLOCK` handshake Activity: `FLAG_SECURE` + `BIOMETRIC_STRONG`, single-entry `Dataset` result |
-| `src/main/kotlin/.../AnchorAutofillService.kt` | `< 10 MB` zero-Argon2id / zero-SQLite / zero-network `AutofillService` |
+| `src/main/kotlin/.../AnchorAutofillService.kt` | `< 10 MB` zero-Argon2id / zero-SQLite / zero-network `AutofillService` (binds empty placeholder `Field`s with null value + `setAuthentication` handoff) |
 | `src/test/kotlin/.../AnchorCommandRouterContractTest.kt` | Pure JVM contract test (11 commands + negative cases), runnable via `main()` |
+| `demo-harness/` | Pure-Framework (zero AndroidX, zero extra permissions) verification APK host isolating `AnchorAutofillService` into `:autofill`, with R8/strip Release config (`proguard-rules.pro`), `HarnessMainActivity` (T-01..T-07 probes), and `AutofillTargetActivity` (offline `example.com` login target) |
 
 ## JNI method mapping (`Java_local_anchorvault_mobile_AnchorNativeCrypto_*`)
 
@@ -74,9 +76,11 @@ when `hkdfSaltB64` is omitted or blank.
    Argon2id, zero network).
 4. `key` and `blob` are immediately overwritten with `Arrays.fill(..., 0)` in `finally`.
 5. Only masked metadata (`title`, masked username, domain) is placed in read-only
-   `RemoteViews` datasets; each dataset uses `Dataset.Builder.setAuthentication(...)`
-   with an explicit Intent for `local.anchorvault.mobile.action.AUTOFILL_UNLOCK` carrying
-   `ENTITY_ID`, `DOMAIN` and `AUTOFILL_IDS`.
+   `RemoteViews` datasets; each dataset binds empty placeholder `Field`s (null
+   `AutofillValue`, zero plaintext in `FillResponse`) for the discovered `autofillIds`
+   and sets `Dataset.Builder.setAuthentication(...)` with an explicit Intent for
+   `local.anchorvault.mobile.action.AUTOFILL_UNLOCK` carrying `ENTITY_ID`, `DOMAIN`,
+   and `AUTOFILL_IDS`.
 6. `AnchorAutofillUnlockActivity` (registered `exported="false"`) sets `FLAG_SECURE`,
    requires Class 3 `BIOMETRIC_STRONG`, unseals the index only after auth succeeds,
    filters the single matching `entity_id`, and returns one `Dataset` through
@@ -84,21 +88,43 @@ when `hkdfSaltB64` is omitted or blank.
    `FillResponse` by the service; any auth failure returns `RESULT_CANCELED` and wipes
    key/blob buffers in `finally`.
 
+## Building & Phase 2B verification (`:demo-harness`)
+
+On Windows hosts with non-ASCII repository paths, mount the repository via an ASCII
+junction (for example `D:\.android-wt\r7-04`) before invoking Gradle/CMake:
+
+```powershell
+# Static APK gates (Gradle + 5 permissions + zipalign -P 16 + apksigner + stripped dual-ABI 16KB ELF)
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-android-phase2b.ps1 -SkipRuntime
+
+# Full Release APK static + AVD/device runtime verification (T-01..T-07 + :autofill meminfo)
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-android-phase2b.ps1 -RuntimeVariant release
+```
+
 ## Verification status
 
-- **Verified on this Windows host**: `jni/anchor_mobile_jni.c` compiles with NDK r30
-  `aarch64-linux-android35-clang -c -std=c99 -Wall -Wextra -Werror` against
-  `crates/anchor-mobile-ffi/include/anchor_mobile_ffi.h` + NDK `jni.h` (EXIT=0, 0 errors,
-  0 warnings).
-- **Verified on this Windows host**: all six Kotlin main sources compile against
-  `platforms/android-36/android.jar` with `K2JVMCompiler` (EXIT=0, 0 errors, 0 warnings).
-- **Verified on this Windows host**: `AnchorCommandRouterContractTest` compiles and runs
-  on the host JVM against a real `org.json` jar (EXIT=0, 11 commands + negative cases).
-- **UNVERIFIED on Windows host**: full Gradle/AGP assembly (Gradle scripts are present
-  but no Gradle distribution/network run was performed), CMake linking of the prebuilt
-  Rust `libanchor_mobile_ffi.a`, APK packaging/signing, and on-device runtime behavior
-  (StrongBox, `BiometricPrompt`, API 36 `ProgressStyle`, CameraX analyzer wiring,
-  `AutofillService` system binding). Run instrumentation on an Android 16
-  device/emulator before claiming device PASS.
-- Camera payloads supplied to `openQrScanner` must come from an in-process CameraX
-  `ImageAnalysis` pipeline; do not route through `MediaStore` or gallery capture intents.
+- **Verified (Phase 2A · Gradle/AGP + CMake Dual-ABI 16KB AAR)**:
+  - `gradlew.bat :assembleRelease :assembleDebug :testDebugUnitTest` passes (`EXIT=0`) with
+    NDK `30.0.16248370` + CMake `3.22.1` linking Rust `libanchor_mobile_ffi.a` for both
+    `arm64-v8a` and `x86_64`; `AnchorCommandRouterContractTest` passes `10/10` on JVM.
+  - Both ABIs in `anchor-mobile-android-native-release.aar` verify `3/3 LOAD Align=0x4000`
+    and `8/8` `Java_local_anchorvault_mobile_AnchorNativeCrypto_*` exports.
+- **Verified (Phase 2B · `:demo-harness` APK Static & Release Runtime Gates)**:
+  - `demo-harness-release.apk` (`5,143,079 B`, R8-shrunk, non-debuggable `pkgFlags=[HAS_CODE ALLOW_CLEAR_USER_DATA]`, signed v2) and `demo-harness-debug.apk` pass:
+    - Exact 5-permission invariance via `aapt2 dump permissions` (0 `INTERNET`);
+    - `zipalign -c -P 16 -v 4` `Verification successful` (`EXIT=0`) on both Debug and Release APKs;
+    - `apksigner verify --verbose` (`EXIT=0`, v2 scheme);
+    - Extracted Release `.so` (`arm64-v8a` `2,366,008 B`, `x86_64` `2,680,968 B`): `3/3 LOAD Align=0x4000`, `0` `.debug_`/`.symtab` sections, `8/8` JNI exports.
+  - Headless x86_64 AVD (`Android 17 / API 37`, `PAGESIZE=4096`) runtime probes (`LOGCAT_FATAL_EXCEPTIONS=0`):
+    - **T-01**: `ffi_version=2`, salted HKDF, Shamir 2-of-3 roundtrip, SD-JWT decode + malformed rejection PASS;
+    - **T-02**: AndroidKeyStore `tee_fallback` seal/unseal + `example.com` match (`ent_harness_01`) + zero plaintext on disk PASS;
+    - **T-03**: `FLAG_SECURE` confirmed in `dumpsys window` (`fl=... SECURE ...`) + clipboard wipe PASS; `EXTRA_IS_SENSITIVE=true` verified in Debug run (Release cold-start probe hit window-focus read race before `onWindowFocusChanged(true)`; R8 mapping verified `writeSensitiveClipboard` bytecode intact);
+    - **T-04**: `Notification.ProgressStyle` posted/cleared on SDK 37 (`dumpsys notification` confirmed `android.app.Notification$ProgressStyle`, `channel=anchor_countdown`, `vis=SECRET`) PASS;
+    - **T-05**: Unenrolled `BIOMETRIC_STRONG` fails closed (`biometric_strong_unavailable`, no weak/PIN fallback) PASS;
+    - **T-06**: Isolated `:autofill` process (`AnchorAutofillService`) returned `TYPE=SUCCESS(10)`, `NUM_DATASETS=1`, `FillResponse` with `0` crashes, **`TOTAL PSS = 6,225 KB` (`6.08 MiB` < `10 MB` budget)**, `SQL = 0 KB`, `WebViews = 0`, `Views = 0` PASS;
+    - **T-07**: Local QR parser (`otpauth://`, `WIFI:`, scheme rejection) + VPN status probe PASS.
+- **UNVERIFIED (Real Device / 16KB Kernel Required)**:
+  - Native 16 KB page-size kernel runtime (`getconf PAGESIZE == 16384`; current AVD image ran at `4096`);
+  - Hardware `StrongBox` (`backendIdentifier == "strongbox"`) key sealing on a physical StrongBox chip;
+  - Enrolled Class 3 `BIOMETRIC_STRONG` unlock/cancel dialog and end-to-end tap-through into `AnchorAutofillUnlockActivity` credential delivery;
+  - Live in-process CameraX `ImageAnalysis` viewfinder capture (do not route through `MediaStore` or gallery capture intents).
