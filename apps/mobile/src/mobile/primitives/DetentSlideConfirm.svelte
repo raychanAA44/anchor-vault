@@ -72,16 +72,22 @@
     }
   }
 
+  function onVisibilityChange(): void {
+    if (document.hidden) abortSlide();
+  }
+
   onMount(() => {
     window.addEventListener("blur", abortSlide);
     window.addEventListener("keydown", onWindowKeyDown);
     window.addEventListener("touchcancel", abortSlide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
   });
 
   onDestroy(() => {
     window.removeEventListener("blur", abortSlide);
     window.removeEventListener("keydown", onWindowKeyDown);
     window.removeEventListener("touchcancel", abortSlide);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     abortSlide();
   });
 </script>
@@ -94,6 +100,7 @@
       background-color: var(--err-soft);
       border-color: var(--err);
       touch-action: none;
+      -webkit-touch-callout: none;
       opacity: {disabled ? 0.5 : 1};
     "
     role="slider"
@@ -112,7 +119,7 @@
     ontouchcancel={abortSlide}
   >
     <div
-      class="absolute inset-y-0 left-0 m3-effects"
+      class="absolute inset-y-0 left-0 {dragging ? '' : 'm3-effects'}"
       style="
         width: 100%;
         background-color: var(--err);
@@ -130,14 +137,14 @@
     </div>
 
     <div
-      class="absolute left-0.5 top-0.5 h-12 w-12 rounded-full flex items-center justify-center m3-spatial"
+      class="absolute left-0.5 top-0.5 h-12 w-12 rounded-full flex items-center justify-center {dragging ? '' : 'm3-spatial'}"
       style="
         background-color: var(--err);
         color: #ffffff;
         transform: translateX({trackEl ? progress * Math.max(0, trackEl.clientWidth - 52) : 0}px);
       "
     >
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+      <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
         <path d="M5 12h14M13 5l7 7-7 7" />
       </svg>
     </div>

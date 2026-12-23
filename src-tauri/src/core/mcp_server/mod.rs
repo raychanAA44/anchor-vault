@@ -277,6 +277,59 @@ pub fn extract_av_summary_marker(summary: &str, key: &str) -> Option<String> {
     }
 }
 
+/// WO-UX-W1-01 · 后端唯一权威源：批准并请求签发会话租约前的校验。
+/// 仅 `tier == "session"`（缺失/`each`/`standing` 一律硬拒）、无 `amount_major`（消费审批锁死 `each`）、
+/// 具备合法 `session_scope`（1..=128，仅字母数字与 `. _ -`）与 `session_hash`（64-hex）且分钟数位于 `1..=60`
+/// 时才允许签发；其余返回 `ValidationFailed + EACH_APPROVAL_REQUIRED`，由调用方在移除待审项前拦截。
+fn validate_session_lease_grant(
+    action_summary: &str,
+    grant_lease_minutes: u32,
+) -> Result<(String, String), IpcError> {
+    if !(1..=60).contains(&grant_lease_minutes) {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!(
+                "会话租约分钟数须位于 1..=60（15m / 1h 有界），收到 {grant_lease_minutes}"
+            ),
+            detail: Some("LEASE_TTL_OUT_OF_RANGE".to_string()),
+        });
+    }
+    let reject = || IpcError {
+        code: IpcErrorCode::ValidationFailed,
+        message: "该待审请求为单次确认（each）或消费审批或缺少有效会话绑定，禁止签发会话租约（EACH_APPROVAL_REQUIRED）"
+            .to_string(),
+        detail: Some(http_proxy::EACH_APPROVAL_REQUIRED.to_string()),
+    };
+    if extract_av_summary_marker(action_summary, "tier").as_deref() != Some("session") {
+        return Err(reject());
+    }
+    if extract_av_summary_marker(action_summary, "amount_major").is_some() {
+        return Err(reject());
+    }
+    let Some(raw_scope) = extract_av_summary_marker(action_summary, "session_scope") else {
+        return Err(reject());
+    };
+    let Some(target_hash) = extract_av_summary_marker(action_summary, "session_hash") else {
+        return Err(reject());
+    };
+    let scope_valid = raw_scope.len() <= 128
+        && raw_scope
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let hash_valid = target_hash.len() == 64
+        && target_hash.chars().all(|c| c.is_ascii_hexdigit());
+    if !scope_valid || !hash_valid {
+        return Err(reject());
+    }
+    // NoticeBar 逻辑 scope `inject_env` 映射到 canonical 租约 scope `coding_shield.inject_env`
+    let canonical_scope = if raw_scope == "inject_env" {
+        http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV.to_string()
+    } else {
+        raw_scope
+    };
+    Ok((canonical_scope, target_hash))
+}
+
 pub const ALLOWED_AV_POINTER_FIELDS: &[&str] = &[
     "api_key",
     "password",
@@ -1253,6 +1306,58 @@ impl McpHostManager {
         Ok(dto)
     }
 
+    /// WO-UX-W1-01 · 幂等入队：已存在同 `(client_id, session_scope, session_hash)` 且未过期的待审项时
+    /// 复用既有 `request_id`（不重复堆叠队列），返回 `(dto, created)`；`created == false` 时调用方不得重复弹窗。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_or_reuse_pending_auth(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        entity_id: &str,
+        target_entity_label: &str,
+        secret_kind: SecretKind,
+        env_var_name: &str,
+        allowed_program: &str,
+        action_summary: &str,
+        now_ms: i64,
+    ) -> Result<(McpPendingAuthDto, bool), IpcError> {
+        let scope = extract_av_summary_marker(action_summary, "session_scope");
+        let target_hash = extract_av_summary_marker(action_summary, "session_hash");
+        if let (Some(scope), Some(target_hash)) = (scope.as_deref(), target_hash.as_deref()) {
+            let mut guard = self
+                .pending_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|_, v| v.expires_at_ms >= now_ms);
+            if let Some(existing) = guard
+                .values()
+                .filter(|v| {
+                    v.client_id == client_id
+                        && v.expires_at_ms >= now_ms
+                        && extract_av_summary_marker(&v.action_summary, "session_scope").as_deref()
+                            == Some(scope)
+                        && extract_av_summary_marker(&v.action_summary, "session_hash").as_deref()
+                            == Some(target_hash)
+                })
+                .min_by_key(|v| v.created_at_ms)
+            {
+                return Ok((existing.clone(), false));
+            }
+        }
+        let dto = self.enqueue_pending_auth(
+            client_id,
+            client_name,
+            entity_id,
+            target_entity_label,
+            secret_kind,
+            env_var_name,
+            allowed_program,
+            action_summary,
+            now_ms,
+        )?;
+        Ok((dto, true))
+    }
+
     /// Wave R4-12 · 原子入队挂起审批并提前注册等待通道（在 `auth_requested_hook` 触发前完成注册，杜绝并发竞态）。
     pub fn enqueue_pending_auth_with_waiter(
         &self,
@@ -1436,15 +1541,48 @@ impl McpHostManager {
         now_ms: i64,
     ) -> Result<ResolveMcpAuthResponse, IpcError> {
         let req_id = request_id.trim();
-        let pending = {
+        let preview = {
             let mut guard = self
                 .pending_auth
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|_, v| v.expires_at_ms >= now_ms);
+            guard.get(req_id).cloned()
+        };
+        let Some(preview) = preview else {
+            return Err(IpcError::not_found("待授权请求不存在或已过期"));
+        };
+        // WO-UX-W1-01 · 后端为唯一权威源：先校验再移除/签发；非法租约请求硬拒并保留原待审项、零句柄/零租约。
+        let mut validated_session_lease: Option<(String, String)> = None;
+        if approve {
+            if let Some(mins) = grant_lease_minutes.filter(|&m| m > 0) {
+                match validate_session_lease_grant(&preview.action_summary, mins) {
+                    Ok(binding) => validated_session_lease = Some(binding),
+                    Err(err) => {
+                        let reason = err
+                            .detail
+                            .as_deref()
+                            .unwrap_or(http_proxy::EACH_APPROVAL_REQUIRED);
+                        self.record_audit(
+                            now_ms,
+                            &preview.client_id,
+                            "resolve_auth",
+                            "blocked",
+                            reason,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let item = {
+            let mut guard = self
+                .pending_auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(req_id)
         };
-        let Some(item) = pending else {
+        let Some(item) = item else {
             return Err(IpcError::not_found("待授权请求不存在或已过期"));
         };
         if !approve {
@@ -1475,7 +1613,6 @@ impl McpHostManager {
         let client_id_for_lease = item.client_id.clone();
         let entity_id_for_lease = item.entity_id.clone();
         let program_for_lease = item.allowed_program.clone();
-        let summary_for_lease = item.action_summary.clone();
         let receipt = self.blind_handles.issue(
             item.client_id.clone(),
             item.entity_id,
@@ -1516,10 +1653,7 @@ impl McpHostManager {
                     err.message
                 ),
             };
-            if let (Some(scope), Some(target_hash)) = (
-                extract_av_summary_marker(&summary_for_lease, "session_scope"),
-                extract_av_summary_marker(&summary_for_lease, "session_hash"),
-            ) {
+            if let Some((scope, target_hash)) = validated_session_lease {
                 let ttl_ms = i64::from(mins)
                     .saturating_mul(60_000)
                     .clamp(1, MAX_SESSION_APPROVAL_TTL_MS);

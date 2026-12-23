@@ -33,6 +33,8 @@
   let activeSessionToken = $state<number | null>(null);
 
   const overlayId = $derived(`sheet:${testId}`);
+  // WO-UX-W1-01 · 拖拽跟手期临时停用过渡，松手回弹恢复 `m3-spatial` 既有弹簧曲线
+  const isDragging = $derived(dragStartY !== null || dragDeltaY !== 0);
 
   // 接入全局 OverlayCoordinator：主舞台退避、下层 inert、Esc 退栈与关闭焦点还原
   $effect(() => {
@@ -235,6 +237,7 @@
         max-height: {detent}dvh;
         min-height: {Math.min(detent, 42)}dvh;
         transform: translateY({dragDeltaY}px);
+        transition: {isDragging ? "none" : ""};
         box-shadow: inset 0 1px 0 var(--specular-lip), var(--card-shadow);
         padding-bottom: calc(12px + var(--safe-bottom));
       "

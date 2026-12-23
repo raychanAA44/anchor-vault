@@ -983,7 +983,7 @@ mod tests {
                 crate::core::entities::SecretKind::ApiKey,
                 "GH_TOKEN",
                 "gh",
-                "批准盲执行 gh",
+                "批准盲执行 gh [av:tier=session] [av:session_scope=exec_cli] [av:session_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]",
                 now_ms,
             )
             .expect("enqueue pending");

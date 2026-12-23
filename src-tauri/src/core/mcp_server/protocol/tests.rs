@@ -3998,3 +3998,506 @@
         assert_eq!(h1.len(), 64);
         assert!(h1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     }
+
+    // ---- WO-UX-W1-01 · NoticeBar 防呆 + inject-env 首跑自动入队/租约闭环 ----
+
+    fn w1_extract_pending_id(resp: &Value) -> Option<String> {
+        let msg = resp["error"]["message"].as_str()?;
+        let rest = msg.split("pending_request_id=").nth(1)?;
+        rest.split_whitespace().next().map(|s| s.to_string())
+    }
+
+    fn w1_resolve_env_frame(id: u64, argv: &[&str], env_var: &str, ptr: &str) -> String {
+        let argv_vec: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let computed_argv = blind_exec::argv_sha256_from_array(&argv_vec).unwrap();
+        let computed_binding =
+            blind_exec::session_binding_sha256(&computed_argv, &[format!("{env_var}={ptr}")])
+                .unwrap();
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "coding_shield/resolve_env",
+            "params": {
+                "bindings": [{ "env_var": env_var, "pointer": ptr }],
+                "argv": argv_vec,
+                "argv_sha256": computed_argv,
+                "binding_sha256": computed_binding,
+                "approval_tier": "session"
+            }
+        })
+        .to_string()
+    }
+
+    fn w1_setup_inject_env_session(
+        tag: &str,
+        now_ms: i64,
+    ) -> (
+        std::path::PathBuf,
+        VaultRuntime,
+        McpHostManager,
+        String,
+        Option<AuthenticatedMcpClient>,
+    ) {
+        let _reset = MaskingResetGuard;
+        let _ = crate::commands_ch02::set_masking_mode_inner(
+            crate::commands_ch02::V6MaskingMode::Balanced,
+        );
+        let dir = temp_vault_dir(tag);
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let entity_id = seed_platform_account(&runtime, "Bridge Target", "BridgeSecret!2026");
+        let mgr = McpHostManager::new();
+        mgr.set_enabled(true, now_ms);
+        let (_dto, token) = mgr
+            .upsert_coding_shield_client("cursor", &[entity_id.clone()], now_ms)
+            .unwrap();
+        let client_id = crate::core::mcp_server::coding_shield_client_id("cursor");
+        let mut session = None;
+        let init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &VaultRuntimeMcpProvider::new(&runtime),
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": client_id, "handshake_token": token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(init.get("error").is_none(), "init={init}");
+        (dir, runtime, mgr, entity_id, session)
+    }
+
+    #[test]
+    fn resolve_pending_auth_rejects_lease_grant_on_each_only_tier() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_815_000_000_000i64;
+        let pending = mgr
+            .enqueue_pending_auth(
+                "cursor-1",
+                "Cursor IDE",
+                "ent-gh-01",
+                "GitHub Prod",
+                crate::core::entities::SecretKind::ApiKey,
+                "GH_TOKEN",
+                "gh",
+                "批准盲执行 gh [av:tier=each] [av:argv_sha256=abc]",
+                now_ms,
+            )
+            .expect("enqueue each pending");
+        let err = mgr
+            .resolve_pending_auth_with_lease(&pending.request_id, true, Some(60), Some(15), now_ms)
+            .expect_err("each-only pending must reject lease grant");
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed, "err={err:?}");
+        assert_eq!(err.detail.as_deref(), Some("EACH_APPROVAL_REQUIRED"));
+        assert!(mgr.list_all_leases(now_ms).is_empty());
+        assert!(mgr.list_session_approval_leases(now_ms).is_empty());
+        let status = mgr.status(false, now_ms);
+        assert_eq!(status.active_blind_handles_count, 0);
+        assert!(
+            mgr.list_pending_auth(now_ms)
+                .iter()
+                .any(|p| p.request_id == pending.request_id),
+            "待审项不得被非法租约请求吞掉"
+        );
+        assert!(
+            status.recent_audit.iter().any(|e| {
+                e.action == "resolve_auth"
+                    && e.outcome == "blocked"
+                    && e.detail == "EACH_APPROVAL_REQUIRED"
+            }),
+            "missing blocked audit: {:?}",
+            status.recent_audit
+        );
+
+        // 缺失 tier 标记按安全默认回退 each：同样硬拒
+        let no_tier = mgr
+            .enqueue_pending_auth(
+                "cursor-1",
+                "Cursor IDE",
+                "ent-gh-01",
+                "GitHub Prod",
+                crate::core::entities::SecretKind::ApiKey,
+                "GH_TOKEN",
+                "gh",
+                "批准盲执行 gh",
+                now_ms + 1,
+            )
+            .expect("enqueue untiered pending");
+        let err2 = mgr
+            .resolve_pending_auth_with_lease(
+                &no_tier.request_id,
+                true,
+                Some(60),
+                Some(15),
+                now_ms + 1,
+            )
+            .expect_err("missing tier must default to each and reject lease grant");
+        assert_eq!(err2.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(err2.detail.as_deref(), Some("EACH_APPROVAL_REQUIRED"));
+        assert!(mgr
+            .list_pending_auth(now_ms + 1)
+            .iter()
+            .any(|p| p.request_id == no_tier.request_id));
+        assert!(mgr.list_all_leases(now_ms + 1).is_empty());
+        assert!(mgr.list_session_approval_leases(now_ms + 1).is_empty());
+    }
+
+    #[test]
+    fn resolve_pending_auth_rejects_lease_grant_on_spend_amount_major() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_815_100_000_000i64;
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let summary = format!(
+            "支付消费审批 [av:tier=session] [av:scope=payment.spend_request] [av:session_scope=exec.cli] [av:session_hash={hash}] [av:amount_major=12.34]"
+        );
+        let pending = mgr
+            .enqueue_pending_auth(
+                "cursor-pay",
+                "Cursor Pay",
+                "ent-pay-01",
+                "Example Shop",
+                crate::core::entities::SecretKind::ApiKey,
+                "PAY_KEY",
+                "gh",
+                &summary,
+                now_ms,
+            )
+            .expect("enqueue spend pending");
+        let err = mgr
+            .resolve_pending_auth_with_lease(&pending.request_id, true, Some(60), Some(60), now_ms)
+            .expect_err("amount_major spend approval must reject lease grant");
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed, "err={err:?}");
+        assert_eq!(err.detail.as_deref(), Some("EACH_APPROVAL_REQUIRED"));
+        assert!(mgr.list_all_leases(now_ms).is_empty());
+        assert!(mgr.list_session_approval_leases(now_ms).is_empty());
+        assert_eq!(mgr.status(false, now_ms).active_blind_handles_count, 0);
+        assert!(mgr
+            .list_pending_auth(now_ms)
+            .iter()
+            .any(|p| p.request_id == pending.request_id));
+    }
+
+    #[test]
+    fn coding_shield_resolve_env_miss_enqueues_pending_auth_and_dedups_retries() {
+        let now_ms = 1_816_000_000_000i64;
+        let (dir, runtime, mgr, entity_id, mut session) =
+            w1_setup_inject_env_session("w1_inject_env_dedup", now_ms);
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let pointer = format!("av://{entity_id}/password");
+        let bindings = vec![format!("OPENAI_API_KEY={pointer}")];
+        let argv = vec!["git".to_string(), "status".to_string()];
+        let argv_sha = blind_exec::argv_sha256_from_array(&argv).unwrap();
+        let binding_sha = blind_exec::session_binding_sha256(&argv_sha, &bindings).unwrap();
+
+        let first = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(10, &["git", "status"], "OPENAI_API_KEY", &pointer),
+            now_ms,
+        );
+        assert_eq!(
+            first["error"]["data"]["ipc_code"], "forbidden",
+            "first={first}"
+        );
+        assert_eq!(first["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED");
+        let first_pid =
+            w1_extract_pending_id(&first).expect("pending_request_id in error message");
+        assert!(first_pid.starts_with("mcpreq_"), "pid={first_pid}");
+        let pending_list = mgr.list_pending_auth(now_ms);
+        assert_eq!(pending_list.len(), 1, "pending={pending_list:?}");
+        let pending = &pending_list[0];
+        assert_eq!(pending.request_id, first_pid);
+        assert_eq!(pending.client_id, "coding_shield:cursor");
+        assert_eq!(pending.entity_id, entity_id);
+        assert_eq!(pending.allowed_program, "git");
+        assert_eq!(pending.env_var_name, "OPENAI_API_KEY");
+        assert!(!pending.target_entity_label.is_empty());
+        let summary = pending.action_summary.clone();
+        assert!(summary.contains("[av:tier=session]"), "summary={summary}");
+        assert!(
+            summary.contains(&format!("[av:argv_sha256={argv_sha}]")),
+            "summary={summary}"
+        );
+        assert!(
+            summary.contains("[av:session_scope=inject_env]"),
+            "summary={summary}"
+        );
+        assert!(
+            summary.contains(&format!("[av:session_hash={binding_sha}]")),
+            "summary={summary}"
+        );
+        assert!(!first.to_string().contains("BridgeSecret"));
+
+        // 同 (client_id, session_scope=inject_env, session_hash) 重试：复用同 request_id，不重复堆叠队列
+        let retry = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(11, &["git", "status"], "OPENAI_API_KEY", &pointer),
+            now_ms + 1,
+        );
+        assert_eq!(retry["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED");
+        assert_eq!(
+            w1_extract_pending_id(&retry).as_deref(),
+            Some(first_pid.as_str())
+        );
+        assert_eq!(mgr.list_pending_auth(now_ms + 1).len(), 1);
+
+        // 小写 env_var 不满足盲句柄严格大写展示规范时安全回退 AV_INJECT_ENV，仍不吞 SESSION_APPROVAL_REQUIRED
+        let lower = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(12, &["git", "status"], "openai_api_key", &pointer),
+            now_ms + 2,
+        );
+        assert_eq!(lower["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED");
+        let lower_pid = w1_extract_pending_id(&lower).expect("lower pending id");
+        let lower_pending = mgr
+            .list_pending_auth(now_ms + 2)
+            .into_iter()
+            .find(|p| p.request_id == lower_pid)
+            .expect("lower pending dto");
+        assert_eq!(lower_pending.env_var_name, "AV_INJECT_ENV");
+        assert_eq!(mgr.list_pending_auth(now_ms + 2).len(), 2);
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coding_shield_resolve_env_approving_15m_or_60m_lease_unblocks_next_call() {
+        let now_ms = 1_816_100_000_000i64;
+        let (dir, runtime, mgr, entity_id, mut session) =
+            w1_setup_inject_env_session("w1_inject_env_lease", now_ms);
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let pointer = format!("av://{entity_id}/password");
+        let bindings = vec![format!("OPENAI_API_KEY={pointer}")];
+        let argv = vec!["git".to_string(), "status".to_string()];
+        let argv_sha = blind_exec::argv_sha256_from_array(&argv).unwrap();
+        let binding_sha = blind_exec::session_binding_sha256(&argv_sha, &bindings).unwrap();
+
+        // 1. 首跑未命中租约：Fail-Closed + 自动入队
+        let first = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(10, &["git", "status"], "OPENAI_API_KEY", &pointer),
+            now_ms,
+        );
+        assert_eq!(first["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED");
+        let pending_id = w1_extract_pending_id(&first).expect("pending_request_id");
+        assert_eq!(mgr.list_pending_auth(now_ms).len(), 1);
+
+        // 2. 桌面批准 15m：签发 canonical inject_env 会话租约
+        let approved = mgr
+            .resolve_pending_auth_with_lease(&pending_id, true, Some(60), Some(15), now_ms + 1)
+            .expect("approve 15m lease");
+        assert!(approved.approved && approved.blind_handle.is_some());
+        let lease15 = mgr
+            .list_session_approval_leases(now_ms + 1)
+            .into_iter()
+            .find(|l| l.target_hash == binding_sha)
+            .expect("15m session approval lease");
+        assert_eq!(lease15.scope, http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV);
+        assert_eq!(lease15.expires_at_ms - lease15.created_at_ms, 15 * 60 * 1000);
+        assert!(mgr
+            .list_all_leases(now_ms + 1)
+            .iter()
+            .any(|l| l.scope == format!("blind_exec:{entity_id}:git")));
+
+        // 3. 同 argv + 同绑定重试即命中租约放行
+        let ok15 = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(11, &["git", "status"], "OPENAI_API_KEY", &pointer),
+            now_ms + 2,
+        );
+        assert!(ok15.get("error").is_none(), "ok15={ok15}");
+        assert_eq!(
+            ok15["result"]["resolved"]["OPENAI_API_KEY"],
+            "BridgeSecret!2026"
+        );
+
+        // 4. 改参数（argv 变化）再次硬拒并入队；批准 60m 后放行
+        let changed_argv = vec![
+            "git".to_string(),
+            "status".to_string(),
+            "--ignored".to_string(),
+        ];
+        let changed_argv_sha = blind_exec::argv_sha256_from_array(&changed_argv).unwrap();
+        let changed_binding_sha =
+            blind_exec::session_binding_sha256(&changed_argv_sha, &bindings).unwrap();
+        let changed = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(
+                12,
+                &["git", "status", "--ignored"],
+                "OPENAI_API_KEY",
+                &pointer,
+            ),
+            now_ms + 3,
+        );
+        assert_eq!(
+            changed["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED"
+        );
+        let changed_pid = w1_extract_pending_id(&changed).expect("changed pending id");
+        assert_ne!(changed_pid, pending_id);
+        let approved60 = mgr
+            .resolve_pending_auth_with_lease(&changed_pid, true, Some(60), Some(60), now_ms + 4)
+            .expect("approve 60m lease");
+        assert!(approved60.approved);
+        let lease60 = mgr
+            .list_session_approval_leases(now_ms + 4)
+            .into_iter()
+            .find(|l| l.target_hash == changed_binding_sha)
+            .expect("60m session approval lease");
+        assert_eq!(lease60.scope, http_proxy::SESSION_LEASE_SCOPE_INJECT_ENV);
+        assert_eq!(lease60.expires_at_ms - lease60.created_at_ms, 60 * 60 * 1000);
+        let ok60 = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(
+                13,
+                &["git", "status", "--ignored"],
+                "OPENAI_API_KEY",
+                &pointer,
+            ),
+            now_ms + 5,
+        );
+        assert!(ok60.get("error").is_none(), "ok60={ok60}");
+        assert_eq!(
+            ok60["result"]["resolved"]["OPENAI_API_KEY"],
+            "BridgeSecret!2026"
+        );
+
+        // 5. 锁屏 stop() 清零全部会话租约：重启用后同请求再次硬拒 SESSION_APPROVAL_REQUIRED
+        mgr.stop(now_ms + 10);
+        assert!(mgr.list_session_approval_leases(now_ms + 10).is_empty());
+        mgr.set_enabled(true, now_ms + 11);
+        let after_stop = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut session,
+            &w1_resolve_env_frame(
+                14,
+                &["git", "status", "--ignored"],
+                "OPENAI_API_KEY",
+                &pointer,
+            ),
+            now_ms + 12,
+        );
+        assert_eq!(
+            after_stop["error"]["data"]["detail"], "SESSION_APPROVAL_REQUIRED",
+            "after_stop={after_stop}"
+        );
+        assert!(!after_stop.to_string().contains("BridgeSecret"));
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn resolve_pending_auth_rejects_lease_grant_when_ttl_exceeds_60m() {
+        let mgr = McpHostManager::new();
+        let now_ms = 1_816_200_000_000i64;
+        let hash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let summary = format!(
+            "--inject-env 请求授权 [av:tier=session] [av:argv_sha256={hash}] [av:session_scope=inject_env] [av:session_hash={hash}]"
+        );
+        let pending = mgr
+            .enqueue_pending_auth(
+                "coding_shield:cursor",
+                "Cursor Shield",
+                "ent-ttl-01",
+                "Bridge Target",
+                crate::core::entities::SecretKind::Password,
+                "AV_INJECT_ENV",
+                "git",
+                &summary,
+                now_ms,
+            )
+            .expect("enqueue valid session pending");
+
+        let err = mgr
+            .resolve_pending_auth_with_lease(&pending.request_id, true, Some(60), Some(61), now_ms)
+            .expect_err("61m lease must be rejected by 1..=60 bound");
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed, "err={err:?}");
+        assert_eq!(err.detail.as_deref(), Some("LEASE_TTL_OUT_OF_RANGE"));
+        assert!(mgr.list_all_leases(now_ms).is_empty());
+        assert!(mgr.list_session_approval_leases(now_ms).is_empty());
+        let status = mgr.status(false, now_ms);
+        assert_eq!(status.active_blind_handles_count, 0);
+        assert!(
+            mgr.list_pending_auth(now_ms)
+                .iter()
+                .any(|p| p.request_id == pending.request_id),
+            "超限拒绝不得吞掉原待审项"
+        );
+        assert!(
+            status.recent_audit.iter().any(|e| {
+                e.action == "resolve_auth"
+                    && e.outcome == "blocked"
+                    && e.detail == "LEASE_TTL_OUT_OF_RANGE"
+            }),
+            "missing blocked audit: {:?}",
+            status.recent_audit
+        );
+    }
+
+    #[test]
+    fn coding_shield_resolve_env_forbidden_shell_argv0_does_not_enqueue_pending_auth() {
+        let now_ms = 1_816_300_000_000i64;
+        let (dir, runtime, mgr, entity_id, mut session) =
+            w1_setup_inject_env_session("w1_inject_env_shell_block", now_ms);
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let pointer = format!("av://{entity_id}/password");
+        let dummy_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        for shell_bin in ["powershell.exe", "cmd.exe", "bash"] {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "coding_shield/resolve_env",
+                "params": {
+                    "bindings": [{ "env_var": "OPENAI_API_KEY", "pointer": pointer }],
+                    "argv": [shell_bin, "-c", "echo hi"],
+                    "argv_sha256": dummy_sha,
+                    "binding_sha256": dummy_sha,
+                    "approval_tier": "session"
+                }
+            })
+            .to_string();
+            let resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &frame, now_ms);
+            assert_eq!(
+                resp["error"]["data"]["ipc_code"], "forbidden",
+                "shell={shell_bin} resp={resp}"
+            );
+            assert_eq!(
+                resp["error"]["data"]["detail"], "MCP_BLIND_EXEC_SHELL_FORBIDDEN",
+                "shell={shell_bin} resp={resp}"
+            );
+            assert!(
+                w1_extract_pending_id(&resp).is_none(),
+                "被禁 Shell `{shell_bin}` 不得生成 pending_request_id: {resp}"
+            );
+            assert!(
+                !resp.to_string().contains("BridgeSecret"),
+                "不得泄露明文: {resp}"
+            );
+        }
+        assert!(
+            mgr.list_pending_auth(now_ms).is_empty(),
+            "被禁 Shell 严禁入队 pending_auth"
+        );
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
