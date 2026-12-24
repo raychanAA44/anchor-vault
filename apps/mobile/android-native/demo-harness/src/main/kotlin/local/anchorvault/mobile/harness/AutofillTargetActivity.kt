@@ -32,7 +32,8 @@ class AutofillTargetActivity : Activity() {
     ) : EditText(context) {
         override fun onProvideAutofillStructure(structure: ViewStructure, flags: Int) {
             super.onProvideAutofillStructure(structure, flags)
-            structure.setWebDomain(webDomainValue)
+            // Explicit https:// origin populates both webScheme="https" and webDomain="example.com" on API 28+.
+            structure.setWebDomain("https://$webDomainValue")
         }
     }
 

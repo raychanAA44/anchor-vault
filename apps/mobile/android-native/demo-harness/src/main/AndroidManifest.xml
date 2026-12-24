@@ -10,11 +10,7 @@
         android:supportsRtl="true"
         tools:replace="android:label">
 
-        <!-- Isolate AutofillService into :autofill so dumpsys meminfo measures exact < 10 MB PSS. -->
-        <service
-            android:name="local.anchorvault.mobile.AnchorAutofillService"
-            android:process=":autofill"
-            tools:node="merge" />
+        <!-- AnchorAutofillService inherits android:process=":autofill" directly from the library manifest. -->
 
         <activity
             android:name=".HarnessMainActivity"

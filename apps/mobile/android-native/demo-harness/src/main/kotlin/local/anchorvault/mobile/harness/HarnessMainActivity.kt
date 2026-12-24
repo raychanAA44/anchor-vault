@@ -45,6 +45,8 @@ class HarnessMainActivity : Activity() {
 
     private lateinit var plugin: AnchorAndroidPlugin
     private lateinit var outputView: TextView
+    private var pendingCoreProbes: Boolean = false
+    private var coreProbeFallback: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,6 +61,23 @@ class HarnessMainActivity : Activity() {
             setIntent(intent)
             handleProbeIntent(intent)
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pendingCoreProbes) {
+            pendingCoreProbes = false
+            coreProbeFallback?.let { window.decorView.removeCallbacks(it) }
+            coreProbeFallback = null
+            window.decorView.postDelayed({ runCoreProbes() }, 120L)
+        }
+    }
+
+    override fun onDestroy() {
+        coreProbeFallback?.let { window.decorView.removeCallbacks(it) }
+        coreProbeFallback = null
+        pendingCoreProbes = false
+        super.onDestroy()
     }
 
     private fun buildUi() {
@@ -99,7 +118,7 @@ class HarnessMainActivity : Activity() {
     private fun handleProbeIntent(launchIntent: Intent?) {
         val mode = launchIntent?.getStringExtra(EXTRA_PROBE)?.trim()?.lowercase().orEmpty()
         when (mode) {
-            "all", "core" -> window.decorView.post { runCoreProbes() }
+            "all", "core" -> scheduleCoreProbesAfterFocus()
             "notify_on" -> window.decorView.post {
                 val ok = plugin.updateCountdownNotification(true, 45, "OTP Lease 45s")
                 emitEvent("notify_on", JSONObject().put("ok", ok).put("sdk", Build.VERSION.SDK_INT))
@@ -112,6 +131,27 @@ class HarnessMainActivity : Activity() {
             "autofill" -> window.decorView.post { openAutofillTarget(true) }
             else -> {}
         }
+    }
+
+    private fun scheduleCoreProbesAfterFocus() {
+        coreProbeFallback?.let { window.decorView.removeCallbacks(it) }
+        coreProbeFallback = null
+        if (hasWindowFocus()) {
+            pendingCoreProbes = false
+            window.decorView.postDelayed({ runCoreProbes() }, 80L)
+            return
+        }
+        // Android 10+ requires window focus to read ClipboardManager.primaryClipDescription (T-03).
+        pendingCoreProbes = true
+        val fallback = Runnable {
+            if (pendingCoreProbes) {
+                pendingCoreProbes = false
+                coreProbeFallback = null
+                runCoreProbes()
+            }
+        }
+        coreProbeFallback = fallback
+        window.decorView.postDelayed(fallback, 2500L)
     }
 
     private fun runCoreProbes() {
