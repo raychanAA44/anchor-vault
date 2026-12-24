@@ -5,7 +5,7 @@
      - 纯语义色 Token、零 Emoji、零 transition: all、零 backdrop-filter。
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     appState,
     setMaskingMode,
@@ -23,6 +23,7 @@
     type PlatformPolicyViewDto,
     type PolicyImpactedEntityDto,
   } from "../../ipc/policyBridge";
+  import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
 
   let policies = $state<PlatformPolicyViewDto[]>([]);
   let selectedId = $state<string | null>(null);
@@ -35,6 +36,8 @@
   let busyPack = $state(false);
   let panelError = $state<string | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let policyNewKey = $state<string | null>(null);
+  let policyNewTimer = 0;
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
@@ -80,6 +83,76 @@
       return String(v);
     }
   }
+
+  // W2-02：布尔策略项即开关（merged 反映覆写后现行值，切换即回写 overrideDraft 草稿）
+  const policySwitchItems = $derived.by<RuleToggleItem[]>(() => {
+    const p = selectedPolicy;
+    if (!p) return [];
+    const merged = p.merged_fact ?? {};
+    const official = p.official_fact ?? {};
+    const prov = p.field_provenance ?? {};
+    let draftOverride: Record<string, unknown> = {};
+    try {
+      const parsedDraft: unknown = JSON.parse(overrideDraft.trim() || "{}");
+      if (parsedDraft && typeof parsedDraft === "object" && !Array.isArray(parsedDraft)) {
+        draftOverride = parsedDraft as Record<string, unknown>;
+      }
+    } catch {
+      draftOverride = {};
+    }
+    return Object.keys(merged)
+      .filter((key) => typeof merged[key] === "boolean" || typeof draftOverride[key] === "boolean")
+      .sort()
+      .map((key) => ({
+        id: key,
+        title: key,
+        enabled: key in draftOverride ? Boolean(draftOverride[key]) : Boolean(merged[key]),
+        isNew: policyNewKey === key,
+        conditions: [
+          key in draftOverride || prov[key] === "user_override"
+            ? zh
+              ? "用户覆写"
+              : "Override"
+            : zh
+              ? "官方事实"
+              : "Official",
+        ],
+        meta:
+          key in official
+            ? `${zh ? "官方值" : "Official"}: ${String(official[key])}`
+            : undefined,
+      }));
+  });
+
+  function handlePolicyToggle(item: RuleToggleItem, nextEnabled: boolean): void {
+    if (busySave || appState.locked) return;
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("切换策略开关", "Toggle policy switch");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(overrideDraft.trim() || "{}");
+    } catch {
+      panelError = zh ? "用户覆写 JSON 语法无效，无法切换开关" : "Invalid override JSON; cannot toggle";
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      panelError = zh ? "用户覆写必须为 JSON 对象" : "User override must be a JSON object";
+      return;
+    }
+    (parsed as Record<string, unknown>)[item.id] = nextEnabled;
+    overrideDraft = JSON.stringify(parsed, null, 2);
+    policyNewKey = item.id;
+    window.clearTimeout(policyNewTimer);
+    policyNewTimer = window.setTimeout(() => {
+      policyNewKey = null;
+    }, 360);
+  }
+
+  onDestroy(() => {
+    window.clearTimeout(policyNewTimer);
+  });
 
   function selectPlatform(p: PlatformPolicyViewDto): void {
     selectedId = p.platform_id;
@@ -421,6 +494,25 @@
           </div>
         {/each}
       </div>
+    </div>
+
+    <!-- W2-02 策略开关：布尔覆盖约束即时联动草稿与脏态守卫 -->
+    <div class="pp-sec">
+      <div class="pp-sec-head f-mono">
+        <span>{zh ? "策略开关与覆盖约束" : "Policy switches & override constraints"}</span>
+      </div>
+      {#if fullMaskBlocked}
+        <div class="pp-empty f-mono">
+          {zh ? "防窥模式已暂停开关编辑（仍可只读查看）" : "Privacy mask pauses switch editing (read-only)"}
+        </div>
+      {/if}
+      <RuleToggleList
+        items={policySwitchItems}
+        disabled={busySave || fullMaskBlocked || appState.locked}
+        emptyText={zh ? "当前平台暂无布尔策略开关" : "No boolean policy switches for this platform"}
+        listLabel={zh ? "平台策略开关" : "Platform policy switches"}
+        onToggle={handlePolicyToggle}
+      />
     </div>
 
     <!-- 用户覆写编辑区 -->

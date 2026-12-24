@@ -3,7 +3,27 @@
  *
  * 严格与 `src-tauri/src/ipc.rs` 及 `commands/net_probe.rs` / `commands/inward_search.rs` 对齐；
  * 纯浏览器预览态下安全降级（不发网络请求、不报错）。
+ *
+ * WO-UX-W2-01 增量：HTTP ACL 三维规则（`vault_http_acl_*`）桥接，复用既有
+ * 234/234 IPC 契约，类型直引 `../generated/ipcTypes` 单源真源；预览态下
+ * 列表回退空数组、写操作显式报错，绝不以假值冒充真实联调。
  */
+
+import type {
+  DeleteHttpAclRuleRequest,
+  DeleteHttpAclRuleResponse,
+  HttpAclRuleDto,
+  ListHttpAclRulesQuery,
+  UpsertHttpAclRuleRequest,
+} from "../generated/ipcTypes";
+
+export type {
+  DeleteHttpAclRuleRequest,
+  DeleteHttpAclRuleResponse,
+  HttpAclRuleDto,
+  ListHttpAclRulesQuery,
+  UpsertHttpAclRuleRequest,
+};
 
 export interface NetProbeStatusDto {
   enabled: boolean;
@@ -162,4 +182,32 @@ export async function queryInwardSearch(
     };
   }
   return invokeTauri<InwardSearchQueryResponse>("vault_inward_search_query", { request });
+}
+
+/** HTTP ACL 规则列表（解锁态只读；浏览器预览态回退空数组）。 */
+export async function listHttpAclRules(
+  query?: ListHttpAclRulesQuery,
+): Promise<HttpAclRuleDto[]> {
+  if (!hasTauriRuntime()) return [];
+  return invokeTauri<HttpAclRuleDto[]>("vault_http_acl_list", { query: query ?? null });
+}
+
+/** 新增/更新 HTTP ACL 规则（写操作经后端审计链落盘；预览态显式报错）。 */
+export async function upsertHttpAclRule(
+  request: UpsertHttpAclRuleRequest,
+): Promise<HttpAclRuleDto> {
+  if (!hasTauriRuntime()) {
+    throw new Error("浏览器预览态无后端：HTTP ACL 规则不可写入（请在桌面端操作）");
+  }
+  return invokeTauri<HttpAclRuleDto>("vault_http_acl_upsert", { request });
+}
+
+/** 删除 HTTP ACL 规则（先落盘审计回执再删除；预览态显式报错）。 */
+export async function deleteHttpAclRule(
+  request: DeleteHttpAclRuleRequest,
+): Promise<DeleteHttpAclRuleResponse> {
+  if (!hasTauriRuntime()) {
+    throw new Error("浏览器预览态无后端：HTTP ACL 规则不可删除（请在桌面端操作）");
+  }
+  return invokeTauri<DeleteHttpAclRuleResponse>("vault_http_acl_delete", { request });
 }
