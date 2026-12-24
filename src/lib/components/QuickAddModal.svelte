@@ -22,6 +22,7 @@
   import { generatePasswordForPlatform, validatePasswordForPlatform } from "../register/password";
   import { formatMaskedValue } from "../vault/masking";
   import BrandLogo from "./shared/BrandLogo.svelte";
+  import PaymentCardInput from "./shared/PaymentCardInput.svelte";
   import VaultIcon from "./VaultIcon.svelte";
   import type {
     AccountAuthMethod,
@@ -72,6 +73,10 @@
   let ssoParentId = $state("");
   let extraExpanded = $state(false);
   let paymentMethodId = $state("");
+  let payEntryMode = $state<"existing" | "new">("existing");
+  let paySummaryLast4 = $state("");
+  let paySummaryBrand = $state("");
+  let paySummaryValid = $state(false);
   let billingEnabled = $state(false);
   let billingCycle = $state<BillingCycle>("monthly");
   let billingAmountMajor = $state("20");
@@ -173,6 +178,10 @@
     billingEnabled = false;
     originalLoginId = "";
     paymentMethodId = "";
+    payEntryMode = "existing";
+    paySummaryLast4 = "";
+    paySummaryBrand = "";
+    paySummaryValid = false;
     passwordValue = "";
     showPwdPlain = false;
     ssoParentId = ssoCandidates[0]?.id ?? "";
@@ -583,6 +592,40 @@
                     <span>{zh ? "原始登录名（找回用）" : "Original Login ID"}</span>
                     <input class="qa-input f-mono" type="text" bind:value={originalLoginId} placeholder="steam_id / handle" />
                   </label>
+                </div>
+
+                <div class="qa-pay-entry" data-qa-pay-entry="true">
+                  <div class="qa-pay-tabs" role="group" aria-label={zh ? "支付卡录入方式" : "Payment card entry"}>
+                    <button
+                      type="button"
+                      class="qa-mini-chip"
+                      class:is-gold={payEntryMode === "existing"}
+                      onclick={() => { payEntryMode = "existing"; paySummaryLast4 = ""; paySummaryValid = false; }}
+                    >{zh ? "选择已有卡" : "Existing card"}</button>
+                    <button
+                      type="button"
+                      class="qa-mini-chip"
+                      class:is-gold={payEntryMode === "new"}
+                      onclick={() => { payEntryMode = "new"; }}
+                    >{zh ? "录入新卡校验" : "Verify a new card"}</button>
+                  </div>
+                  {#if payEntryMode === "new"}
+                    <PaymentCardInput
+                      idPrefix="qa-pay"
+                      enableCvv={false}
+                      compact
+                      onChange={(p) => {
+                        paySummaryLast4 = p.last4;
+                        paySummaryBrand = p.issuer || p.brand;
+                        paySummaryValid = p.valid;
+                      }}
+                    />
+                    {#if paySummaryValid && paySummaryLast4}
+                      <div class="qa-pay-ok f-mono" role="status">
+                        {paySummaryBrand} {formatMaskedValue(paySummaryLast4, "card", appState.maskingMode)} · {zh ? "本地校验通过" : "Local check passed"}
+                      </div>
+                    {/if}
+                  {/if}
                 </div>
 
                 <div class="qa-bill-row">
@@ -1046,6 +1089,21 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .qa-pay-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .qa-pay-tabs {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .qa-pay-ok {
+    font-size: 0.74rem;
+    color: var(--ok);
+    font-variant-numeric: tabular-nums;
   }
   .qa-bill-row {
     display: flex;

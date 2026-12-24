@@ -34,6 +34,7 @@
     type McpLeaseDto,
     type McpPendingAuthDto,
   } from "../../ipc/mcpBridge";
+  import AgentIdentityCard from "../nhi/AgentIdentityCard.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
@@ -1010,6 +1011,12 @@
         {#each clients as c (c.client_id)}
           {@const isElevated = c.profile === "dev_blind_exec" || c.profile === "admin_curator"}
           {@const boundary = resolveClientBoundary(c)}
+          {@const clientLease = activeLeases.find((l) => l.client_id === c.client_id) ?? null}
+          {@const clientProfileLabel = c.profile === "admin_curator"
+            ? (zh ? "策展管理" : "Admin Curator")
+            : c.profile === "dev_blind_exec"
+              ? (zh ? "开发盲执行" : "Dev Blind Exec")
+              : (zh ? "只读审计" : "Readonly Audit")}
           <div class="mhp-row">
             <div class="mhp-row-meta">
               <div class="mhp-row-name-line">
@@ -1054,6 +1061,20 @@
                   </button>
                 </div>
               {/if}
+              <AgentIdentityCard
+                density="compact"
+                title={c.client_name}
+                kindLabel={clientProfileLabel}
+                statusTone={hostStatus?.enabled ? "ok" : "neutral"}
+                statusLabel={hostStatus?.enabled ? (zh ? "监听中" : "Active") : (zh ? "宿主未开" : "Standby")}
+                scopes={boundary?.bound_profile_id || boundary?.bound_project_scope ? [formatBoundaryLabel(boundary)] : []}
+                secretRef={c.token_fingerprint}
+                countdownSec={clientLease ? remainingSecs(clientLease.expires_at_ms) : null}
+                countdownPeriodSec={60}
+                auditAtMs={c.added_at_ms}
+                actionLabel={zh ? "定范围" : "Scope"}
+                onAction={() => openScopeEditor(c)}
+              />
             </div>
             <div class="mhp-row-acts">
               <button
