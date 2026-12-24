@@ -299,7 +299,7 @@ struct PurgeCounts {
 
 /// 激活 Travel Mode：审计回执先落盘，单事务物理清除非安全组数据，提交后 VACUUM + WAL 截断并删孤儿冷块。
 pub fn activate_travel_mode(
-    db: &SqlCipherDb,
+    db: &mut SqlCipherDb,
     cold: &ColdStore,
     backup_anchor_sha256: &str,
     actor: &str,
@@ -438,8 +438,46 @@ pub fn activate_travel_mode(
     // 提交后强制物理压实与 WAL 截断，确保删除内容不残留在页空洞或 WAL 帧中。
     db.execute_batch("VACUUM;")
         .map_err(|err| storage_error("Travel Mode VACUUM 失败", err))?;
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+    // DB-25：先释放只读孪生连接，再实读 checkpoint 三元组并校验磁盘 WAL 零字节，任何未截断即 Fail-Closed。
+    db.close_readonly_twin();
+    let (busy, log, checkpointed) = db
+        .conn()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
         .map_err(|err| storage_error("Travel Mode WAL 截断失败", err))?;
+    if busy != 0 {
+        return Err(IpcError::storage(format!(
+            "TRAVEL_WAL_NOT_TRUNCATED: busy={busy}, log={log}, checkpointed={checkpointed}"
+        )));
+    }
+    if let Some(db_path) = db.db_path() {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+        match std::fs::metadata(&wal_path) {
+            Ok(meta) if meta.len() != 0 => {
+                return Err(IpcError::storage(format!(
+                    "TRAVEL_WAL_NOT_ZERO_BYTES: {} 仍为 {} 字节",
+                    wal_path.display(),
+                    meta.len()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(IpcError::storage(format!(
+                    "TRAVEL_WAL_METADATA_FAILED: {}: {err}",
+                    wal_path.display()
+                )));
+            }
+        }
+    }
+    let conn = db.conn();
 
     // 删除不再被任何剩余行引用的冷块文件。
     let mut purged_cold_blob_count = 0u64;

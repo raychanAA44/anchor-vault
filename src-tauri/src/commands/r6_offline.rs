@@ -276,12 +276,15 @@ pub fn vault_travel_activate(
     let actor = request.actor.as_deref().unwrap_or("human");
     state.with_session(|session| {
         let report = travel_mode::activate_travel_mode(
-            &session.db,
+            &mut session.db,
             &session.cold,
             &request.backup_anchor_sha256,
             actor,
             now,
         )?;
+        crate::core::native_bridge::on_vault_locked();
+        crate::core::agentic_autofill::on_vault_locked_or_full_mask();
+        crate::core::quick_access::on_vault_locked_or_full_mask();
         Ok(TravelActivateResponse {
             backup_anchor_sha256: report.backup_anchor_sha256,
             kept_group_count: report.kept_group_count,

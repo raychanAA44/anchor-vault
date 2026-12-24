@@ -25,7 +25,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, "..");
 
 const MAX_DIST_BYTES = 30720; // 30 KiB hard ceiling
-const MAX_TARGET_BYTES = 28200; // WO-P0-01 tightened runtime bundle target
+const MAX_TARGET_BYTES = 28494; // WO-GA1-T03 cap: 28194 baseline + <=300 B lock-cache clearing delta
 const DIST_FILES = [
   "manifest.json",
   "popup.html",
@@ -251,6 +251,12 @@ function runAuditAndSizeGate() {
       }
     }
   }
+
+  const bgRow = sizeRows.find((row) => row.rel === "src/background.js");
+  assert.ok(
+    bgRow && bgRow.bytes <= 8933 + 300,
+    `background.js ${bgRow?.bytes} B exceeds WO-GA1-T03 <=300 B net delta cap (baseline 8933 B)`,
+  );
 
   console.log("=== Anchor Vault browser-bridge verify ===");
   console.log("[1/3] Protocol & domain unit tests: PASS");
@@ -556,6 +562,42 @@ async function runHardeningTests() {
   assert.equal(r.ok, true); assert.equal(r.status, "confirmation_required");
   assert.equal(injects().length, 0);
   assert.ok(!JSON.stringify(r).includes("P@ssw0rd!"));
+  serverSecret = "11".repeat(32);
+
+  // --- WO-GA1-T03: vault_locked / crypto_locked / NATIVE_BRIDGE_UNAUTHENTICATED / auth_reset / 断链必须清空内存待填 grant 缓存 ---
+  const assertGrantCacheCleared = async (label, trigger) => {
+    reset(AL);
+    storage.bridge_pair_secret = "11".repeat(32);
+    let grant = null, confirmAfterTrigger = "unset";
+    sendHook = async (id, m) => {
+      assert.equal(m.type, "bridge:inject_fill");
+      grant = m.grant;
+      await trigger();
+      confirmAfterTrigger = await ask({ type: "bridge:confirm_fill", grant }, contentSender());
+      return { filledPass: true };
+    };
+    const resp = await ask(fillMsg);
+    assert.equal(resp.ok, true, `${label}: request_fill response`);
+    assert.ok(grant, `${label}: grant issued`);
+    assert.equal(confirmAfterTrigger, false, `${label}: in-memory grant cache must be cleared`);
+    assert.equal(injects().length, 1, `${label}: only initial arm injection allowed`);
+    assert.ok(!JSON.stringify(resp).includes("P@ssw0rd!"));
+  };
+  await assertGrantCacheCleared("vault_locked", async () => {
+    port.emit({ ok: false, status: "vault_locked", error: { code: "vault_locked", message: "VAULT_LOCKED" } });
+  });
+  await assertGrantCacheCleared("crypto_locked", async () => {
+    port.emit({ ok: false, error: { code: "crypto_locked", message: "VAULT_CRYPTO_LOCKED" } });
+  });
+  await assertGrantCacheCleared("NATIVE_BRIDGE_UNAUTHENTICATED", async () => {
+    port.emit({ ok: false, error: { code: "forbidden", message: "NATIVE_BRIDGE_UNAUTHENTICATED" } });
+  });
+  await assertGrantCacheCleared("bridge:auth_reset", async () => {
+    assert.equal((await ask({ type: "bridge:auth_reset" }, popup)).ok, true);
+  });
+  await assertGrantCacheCleared("port disconnect", async () => {
+    port.disconnect();
+  });
   serverSecret = "11".repeat(32);
 
   // --- content.js: arm 无密料；异步 confirm 通过前不持有密料；回调后复检 Origin；拒填清密料 ---

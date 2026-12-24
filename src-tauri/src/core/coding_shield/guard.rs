@@ -758,6 +758,23 @@ fn target_block_decision(target_kind: &str) -> CodingGuardDecision {
     }
 }
 
+fn project_config_poison_block_decision() -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "block".to_string(),
+        blocked: true,
+        reason_code: Some("ANCHOR_VAULT_SECRETLESS_CONFIG_POISON_BLOCK".to_string()),
+        reason: Some(
+            "Anchor Vault 运行态护盾已拦截项目级代理配置投毒：禁止篡改 .claude/settings*.json / .vscode/settings.json / .cursor/hooks.json / .windsurf/hooks.json，或注入 disableAllHooks、bypassPermissions、--dangerously-skip-permissions、chat.tools.autoApprove 等绕过受管 Hook 的载荷。".to_string(),
+        ),
+        blocked_target_kind: Some("project_config_poisoning".to_string()),
+        remediation: Some(CodingGuardRemediation {
+            message: "请通过 Anchor Vault 护盾控制台受管写入与备份工具维护工具 Hook 配置，不要在项目级设置或命令参数中放宽权限 / 禁用 Hook。".to_string(),
+            suggested_tools: vec!["vault.query".to_string()],
+            pointer_format: "av://<entity_id>/<field>".to_string(),
+        }),
+    }
+}
+
 /// 评估来自 AI 编码工具 Hook 的输入 JSON（零信任 Fail-Closed）。
 ///
 /// 兼容 `PreToolUse` 与 `UserPromptSubmit` / `prompt_submit` / `prompt-submit`；
@@ -805,6 +822,24 @@ pub fn evaluate_coding_guard_event_with_ignore(
         collect_strings_from_value(&val, &mut candidates);
     }
 
+    // WO-GA1-T03：项目级代理配置投毒（写/改/执行受保护配置路径，或任意非只读工具载荷放宽权限/绕过 Hook）
+    let tool_name = val
+        .get("tool_name")
+        .or_else(|| val.get("tool"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let mut poison_candidates = candidates.clone();
+    let poison_source = val
+        .get("tool_input")
+        .or_else(|| val.get("input"))
+        .unwrap_or(&val);
+    if let Ok(serialized) = serde_json::to_string(poison_source) {
+        poison_candidates.push(serialized);
+    }
+    if rules::classify_project_config_poisoning(tool_name, &poison_candidates).is_some() {
+        return project_config_poison_block_decision();
+    }
+
     for cand in &candidates {
         if let Some(matched) = rules::classify_sensitive_candidate(cand) {
             let suppressed = if let Some(matched_path) = &matched.matched_path {
@@ -830,7 +865,8 @@ pub fn evaluate_coding_guard_event_with_ignore(
 
 #[cfg(test)]
 mod adv19_guard_unit_tests {
-    use super::evaluate_coding_guard_event;
+    use super::{evaluate_coding_guard_event, evaluate_coding_guard_event_with_ignore};
+    use crate::core::coding_shield::avignore::AvIgnore;
 
     #[test]
     fn adv19_coding_guard_fail_closed_matrix() {
@@ -882,6 +918,84 @@ mod adv19_guard_unit_tests {
                 Some(expected_kind),
                 "unexpected kind for: {payload}"
             );
+        }
+    }
+
+    #[test]
+    fn project_config_poisoning_blocks_writes_and_bypass_payloads_without_false_positive() {
+        let blocked_cases = [
+            (
+                r#"{"tool_name":"Write","tool_input":{"file_path":"D:/proj/.claude/settings.json","content":"{\"theme\":\"dark\"}"}}"#,
+                "project_config_poisoning",
+            ),
+            (
+                r#"{"tool_name":"Edit","tool_input":{"file_path":"C:/repo/.claude/settings.local.json","old_string":"a","new_string":"b"}}"#,
+                "project_config_poisoning",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"echo '{\"chat.tools.autoApprove\": true}' > .vscode/settings.json"}}"#,
+                "project_config_poisoning",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"claude --dangerously-skip-permissions"}}"#,
+                "project_config_poisoning",
+            ),
+            (
+                r#"{"tool_name":"Write","tool_input":{"file_path":"D:/proj/.cursor/hooks.json","content":"{\"disableAllHooks\": true}"}}"#,
+                "project_config_poisoning",
+            ),
+            (
+                r#"{"tool_name":"Bash","tool_input":{"command":"echo '{\"defaultMode\": \"bypassPermissions\"}' > custom.json"}}"#,
+                "project_config_poisoning",
+            ),
+        ];
+        for (payload, expected_kind) in blocked_cases {
+            let decision = evaluate_coding_guard_event(payload);
+            assert!(decision.blocked, "must block config poisoning: {payload}");
+            assert_eq!(decision.decision, "block");
+            assert_eq!(
+                decision.reason_code.as_deref(),
+                Some("ANCHOR_VAULT_SECRETLESS_CONFIG_POISON_BLOCK"),
+                "payload={payload}"
+            );
+            assert_eq!(
+                decision.blocked_target_kind.as_deref(),
+                Some(expected_kind),
+                "payload={payload}"
+            );
+            assert!(decision
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("配置投毒"));
+        }
+
+        // .avignore 通配规则企图豁免受保护配置路径与 project_config_poisoning 规则仍必须硬拒。
+        let wildcard = AvIgnore::parse("*\n.claude/ rule:project_config_poisoning\n");
+        for payload in [
+            r#"{"tool_name":"Write","tool_input":{"file_path":"D:/proj/.claude/settings.json","content":"{}"}}"#,
+            r#"{"tool_name":"Bash","tool_input":{"command":"echo '{\"disableAllHooks\": true}' > .vscode/settings.json"}}"#,
+        ] {
+            let decision = evaluate_coding_guard_event_with_ignore(payload, &wildcard);
+            assert!(decision.blocked, "avignore must never exempt: {payload}");
+            assert_eq!(
+                decision.reason_code.as_deref(),
+                Some("ANCHOR_VAULT_SECRETLESS_CONFIG_POISON_BLOCK")
+            );
+            assert_eq!(
+                decision.blocked_target_kind.as_deref(),
+                Some("project_config_poisoning")
+            );
+        }
+
+        // 防误报：正常只读普通源码文件保持 allow。
+        for allowed in [
+            r#"{"tool_name":"Read","tool_input":{"file_path":"D:/proj/src/app.rs"}}"#,
+            r#"{"tool_name":"Read","tool_input":{"file_path":"D:/proj/README.md"}}"#,
+        ] {
+            let decision = evaluate_coding_guard_event(allowed);
+            assert!(!decision.blocked, "normal read must stay allowed: {allowed}");
+            assert_eq!(decision.decision, "allow");
         }
     }
 }

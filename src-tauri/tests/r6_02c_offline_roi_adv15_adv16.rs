@@ -280,7 +280,7 @@ fn insert_entity(
 
 #[test]
 fn db23_travel_mode_requires_backup_anchor_and_physically_purges_non_safe_residue() {
-    let (dir, db, cold) = open_vault("travel");
+    let (dir, mut db, cold) = open_vault("travel");
     let marker_safe_entity = format!("TRAVELSAFE{}{}", "A7C2", "91D0");
     let marker_unsafe_entity = format!("TRAVELUNSAFE{}{}", "B7C2", "91D0");
     let marker_unsafe_attr = format!("TRAVELATTRMARK{}", "C7C291D0");
@@ -422,14 +422,16 @@ fn db23_travel_mode_requires_backup_anchor_and_physically_purges_non_safe_residu
     );
 
     // Fail-Closed：缺锚点 / 畸形锚点一律拒绝，且不产生审计与删除。
-    let err = travel_mode::activate_travel_mode(&db, &cold, "   ", "human:alice", NOW_MS).unwrap_err();
+    let err =
+        travel_mode::activate_travel_mode(&mut db, &cold, "   ", "human:alice", NOW_MS).unwrap_err();
     assert_eq!(err.code, IpcErrorCode::ValidationFailed);
     assert!(err
         .detail
         .unwrap_or_default()
         .contains("TRAVEL_BACKUP_ANCHOR_REQUIRED"));
-    let err = travel_mode::activate_travel_mode(&db, &cold, "not-a-sha256", "human:alice", NOW_MS)
-        .unwrap_err();
+    let err =
+        travel_mode::activate_travel_mode(&mut db, &cold, "not-a-sha256", "human:alice", NOW_MS)
+            .unwrap_err();
     assert!(err
         .detail
         .unwrap_or_default()
@@ -442,10 +444,17 @@ fn db23_travel_mode_requires_backup_anchor_and_physically_purges_non_safe_residu
 
     // 标记安全组（未标记组与实际未分组实体均按 fail-closed 口径清除）。
     travel_mode::set_group_travel_safe(&db, "grp_safe", true, NOW_MS).unwrap();
+    // DB-25：先预热并缓存同进程只读孪生连接，验证激活 Travel Mode 时能释放它并完成 WAL 归零。
+    db.warm_readonly_twin().unwrap();
+    assert!(db.has_readonly_twin(), "DB-25 前置：只读孪生连接必须已实际打开");
     let uppercase_anchor = "AB".repeat(32);
     let report =
-        travel_mode::activate_travel_mode(&db, &cold, &uppercase_anchor, "human:alice", NOW_MS)
+        travel_mode::activate_travel_mode(&mut db, &cold, &uppercase_anchor, "human:alice", NOW_MS)
             .unwrap();
+    assert!(
+        !db.has_readonly_twin(),
+        "DB-25：Travel Mode 截断 WAL 前必须释放只读孪生连接"
+    );
     assert_eq!(report.backup_anchor_sha256, "ab".repeat(32));
     assert_eq!(report.kept_group_count, 1);
     assert_eq!(report.purged_group_count, 2);
@@ -540,8 +549,17 @@ fn db23_travel_mode_requires_backup_anchor_and_physically_purges_non_safe_residu
         "wal"
     );
     let wal_path = dir.join("vault.db-wal");
-    if let Ok(meta) = fs::metadata(&wal_path) {
-        assert_eq!(meta.len(), 0, "WAL 必须被 TRUNCATE 截断为零字节");
+    match fs::metadata(&wal_path) {
+        Ok(meta) => assert_eq!(
+            meta.len(),
+            0,
+            "DB-25：开启过 readonly_twin 后 WAL 必须被 TRUNCATE 截断为零字节"
+        ),
+        Err(err) => assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "DB-25：读取 vault.db-wal 元数据失败: {err}"
+        ),
     }
 
     // 落盘二进制扫描：vault.db / vault.db-wal / cold/ 文件名与内容零敏感特征串。
