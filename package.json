@@ -18,7 +18,7 @@
   "type": "module",
   "name": "anchor-vault",
   "private": true,
-  "version": "1.5.1",
+  "version": "2.5.0",
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5",
     "@tailwindcss/vite": "^4",

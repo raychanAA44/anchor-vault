@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-vault"
-version = "1.5.1"
+version = "2.5.0"
 dependencies = [
  "ammonia",
  "anchor-mobile-ffi",
