@@ -1,6 +1,6 @@
 [package]
 name = "anchor-vault"
-version = "1.5.1"
+version = "2.5.0"
 description = "Anchor Vault · 纯离线数字身份拓扑与运行时凭据中枢"
 edition = "2021"
 
