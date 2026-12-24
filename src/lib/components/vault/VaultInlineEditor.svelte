@@ -4,9 +4,11 @@
      - 内置紧凑历史时间轴微面板（由顶栏「历史」钮开关），支持一键复制旧值
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { appState, showPrivacyMaskBlockedToast } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
+  import { registerEscHandler } from "../../stores/navigationStore.svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     vaultStore,
@@ -33,54 +35,153 @@
   let editingField = $state<EditableAccountField | null>(null);
   let draftValue = $state("");
   let savedFlash = $state<string | null>(null);
+  let statusMessage = $state("");
+  let savedTimer: ReturnType<typeof setTimeout> | null = null;
 
   const noteValue = $derived(vaultStore.recoveryNotes[account.id] ?? "");
   const historyRows = $derived(getAccountFieldHistory(account.id));
 
   $effect(() => {
-    // 切换账号时退出编辑态
+    // 切换账号时退出编辑态并清零草稿缓冲
     void account.id;
     editingField = null;
+    draftValue = "";
   });
 
+  // 全防窥激活瞬间：退出编辑并原地清零草稿缓冲
   $effect(() => {
-    if (fullMaskBlocked && editingField === "password_value") {
-      cancelEdit();
-    }
+    const masked = fullMaskBlocked;
+    if (!masked) return;
+    untrack(() => {
+      if (editingField !== null) {
+        cancelEdit("blocked");
+      } else {
+        draftValue = "";
+      }
+    });
   });
 
-  onMount(() =>
-    registerDirtyGuard(
+  // 锁屏瞬间：无条件退出编辑并原地清零草稿缓冲
+  $effect(() => {
+    const locked = appState.locked;
+    if (!locked) return;
+    untrack(() => {
+      if (editingField !== null) {
+        cancelEdit("blocked");
+      } else {
+        draftValue = "";
+      }
+    });
+  });
+
+  // W2-04：进入/退出原地编辑时维护 OverlayCoordinator 栈帧（逐层 Esc 退栈）
+  $effect(() => {
+    if (editingField === null) return;
+    const stage = typeof document !== "undefined" ? document.getElementById("main-stage") : null;
+    const wasInert = Boolean(
+      stage &&
+        (stage.hasAttribute("inert") ||
+          ("inert" in stage && (stage as HTMLElement & { inert?: boolean }).inert === true)),
+    );
+    const tok = sharedOverlayCoordinator.pushOverlay({
+      id: "inline-editor",
+      triggersStageRetreat: false,
+      dismissibleByEsc: true,
+      onRequestClose: () => cancelEdit("user"),
+    });
+    // 原地编辑为非模态内联态：避免主舞台被全局 inert 冻结（不越界改共享协调器）
+    if (stage && !wasInert) {
+      if ("inert" in stage) (stage as HTMLElement & { inert: boolean }).inert = false;
+      stage.removeAttribute("inert");
+      stage.removeAttribute("aria-hidden");
+    }
+    return () => {
+      sharedOverlayCoordinator.popOverlay("inline-editor", tok);
+    };
+  });
+
+  onMount(() => {
+    const unregisterDirty = registerDirtyGuard(
       "inline-editor",
       zh ? "原地编辑" : "Inline edit",
       () => editingField !== null,
-    ),
-  );
+    );
+    const unregisterEsc = registerEscHandler("inline-editor", () => {
+      if (editingField === null) return false;
+      cancelEdit("user");
+      return true;
+    });
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      unregisterDirty();
+      unregisterEsc();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  });
+
+  onDestroy(() => {
+    editingField = null;
+    draftValue = "";
+    statusMessage = "";
+    if (savedTimer) {
+      clearTimeout(savedTimer);
+      savedTimer = null;
+    }
+  });
+
+  function handleVisibilityChange(): void {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      cancelEdit("hidden");
+    }
+  }
 
   function startEdit(field: EditableAccountField, currentVal: string) {
+    if (appState.locked) return;
     if (fullMaskBlocked && field === "password_value") {
       showPrivacyMaskBlockedToast("编辑明文密码", "Edit plaintext password");
+      statusMessage = zh ? "全防窥已拦截主密码编辑" : "Full mask blocked password edit";
+      draftValue = "";
       return;
     }
     editingField = field;
     draftValue = currentVal;
+    statusMessage = "";
   }
 
-  function cancelEdit() {
+  function cancelEdit(reason: "user" | "blocked" | "hidden" = "user") {
+    const hadEdit = editingField !== null;
     editingField = null;
+    draftValue = "";
+    if (!hadEdit) return;
+    statusMessage =
+      reason === "blocked"
+        ? (zh ? "全防窥或锁定已拦截编辑，敏感草稿已清零" : "Edit blocked by privacy mask or lock; draft wiped")
+        : reason === "hidden"
+          ? (zh ? "窗口已隐藏，敏感草稿已清零" : "Window hidden; draft wiped")
+          : (zh ? "已取消编辑" : "Edit cancelled");
   }
 
   function commitEdit(field: EditableAccountField, label: string) {
     if (editingField !== field) return;
+    if (field === "password_value" && (fullMaskBlocked || appState.locked)) {
+      cancelEdit("blocked");
+      return;
+    }
     const trimmed = draftValue.trim();
     const changed = updateEntityField(account.id, field, trimmed);
     editingField = null;
+    draftValue = "";
     if (changed) {
       savedFlash = field;
       onSaved?.(label);
-      setTimeout(() => {
+      statusMessage = zh ? `已保存「${label}」` : `Saved ${label}`;
+      if (savedTimer) clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => {
         if (savedFlash === field) savedFlash = null;
+        savedTimer = null;
       }, 1600);
+    } else {
+      statusMessage = zh ? "未检测到变更" : "No changes";
     }
   }
 
@@ -90,13 +191,15 @@
       commitEdit(field, label);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      cancelEdit();
+      e.stopPropagation();
+      cancelEdit("user");
     }
   }
 
   function copyVal(leaseKey: string, val: string, label: string) {
     if (fullMaskBlocked) {
       showPrivacyMaskBlockedToast("复制明文字段", "Copy plaintext field");
+      statusMessage = zh ? "全防窥已拦截复制" : "Full mask blocked copy";
       return;
     }
     if (!val) return;
@@ -105,9 +208,10 @@
   }
 </script>
 
-<div class="vie-root" data-inline-editor="true">
+<div class="vie-root" data-inline-editor="true" data-has-active-row={editingField !== null ? "true" : "false"}>
+  <span class="vie-sr" role="status" aria-live="polite" data-inline-editor-status="true">{statusMessage}</span>
   <!-- 账号名称 -->
-  <div class="vie-row" data-field-row="display_name">
+  <div class="vie-row" data-field-row="display_name" data-row-active={editingField === "display_name" ? "true" : "false"}>
     <span class="vie-k">{zh ? "账号称呼" : "Account"}</span>
     <div class="vie-v-wrap">
       {#if editingField === "display_name"}
@@ -146,7 +250,7 @@
   </div>
 
   <!-- 登录标识 -->
-  <div class="vie-row" data-field-row="login_identifier">
+  <div class="vie-row" data-field-row="login_identifier" data-row-active={editingField === "login_identifier" ? "true" : "false"}>
     <span class="vie-k">{zh ? "登录标识" : "Login"}</span>
     <div class="vie-v-wrap">
       {#if editingField === "login_identifier"}
@@ -208,10 +312,10 @@
 
   <!-- 主密码 -->
   {#if account.auth_method !== "sso"}
-    <div class="vie-row" data-field-row="password_value">
+    <div class="vie-row" data-field-row="password_value" data-row-active={editingField === "password_value" ? "true" : "false"}>
       <span class="vie-k">{account.auth_method === "passkey" ? (zh ? "备用密码" : "Backup Password") : (zh ? "主密码" : "Password")}</span>
       <div class="vie-v-wrap">
-        {#if editingField === "password_value"}
+        {#if editingField === "password_value" && !fullMaskBlocked && !appState.locked}
           <input
             type="text"
             class="vie-input f-mono"
@@ -267,7 +371,7 @@
   {/if}
 
   <!-- 原始登录名 -->
-  <div class="vie-row" data-field-row="original_login_id">
+  <div class="vie-row" data-field-row="original_login_id" data-row-active={editingField === "original_login_id" ? "true" : "false"}>
     <span class="vie-k">{zh ? "原始登录名" : "Original ID"}</span>
     <div class="vie-v-wrap">
       {#if editingField === "original_login_id"}
@@ -306,7 +410,7 @@
   </div>
 
   <!-- 备注 -->
-  <div class="vie-row" data-field-row="note">
+  <div class="vie-row" data-field-row="note" data-row-active={editingField === "note" ? "true" : "false"}>
     <span class="vie-k">{zh ? "备注" : "Note"}</span>
     <div class="vie-v-wrap">
       {#if editingField === "note"}
@@ -396,6 +500,18 @@
 </div>
 
 <style>
+  .vie-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .vie-root {
     border-radius: 0;
     background: transparent;
@@ -412,12 +528,33 @@
     margin: 0 -8px;
     border-radius: var(--r-control, 7px);
     border-bottom: 1px solid var(--l-1);
-    transition: background-color 140ms ease;
+    opacity: 1;
+    transition:
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vie-row:hover {
     background: var(--hov);
   }
+  .vie-root[data-has-active-row="true"] .vie-row {
+    opacity: 0.28;
+  }
+  .vie-root[data-has-active-row="true"] .vie-row[data-row-active="true"] {
+    opacity: 1;
+    background: var(--hov);
+    border-bottom-color: var(--l-g);
+  }
+  .vie-root[data-has-active-row="true"] .vie-row:not([data-row-active="true"]):hover,
+  .vie-root[data-has-active-row="true"] .vie-row:not([data-row-active="true"]):focus-within {
+    opacity: 0.72;
+  }
   .vie-row:last-child { border-bottom: none; }
+  @media (prefers-reduced-motion: reduce) {
+    .vie-row {
+      transition: none;
+    }
+  }
 
   .vie-k {
     font-size: 12px;
