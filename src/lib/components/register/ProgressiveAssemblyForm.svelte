@@ -18,6 +18,7 @@
   import { formatMaskedValue } from "../../vault/masking";
   import type { CurrencyCode, DomainExtraFieldKey, PlatformSpec } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
+  import PaymentCardInput from "../shared/PaymentCardInput.svelte";
   import AnchoredPopover from "../shared/AnchoredPopover.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import CollisionGateBar from "./CollisionGateBar.svelte";
@@ -102,6 +103,10 @@
   let tplName = $state("");
   let showPwdPlain = $state(true);
   let lastPlatformId = $state("");
+  let cardEntryMode = $state<"existing" | "new">("existing");
+  let paySummaryLast4 = $state("");
+  let paySummaryBrand = $state("");
+  let paySummaryValid = $state(false);
 
   onMount(() =>
     registerDirtyGuard(
@@ -127,6 +132,10 @@
       manualExtras = [];
       extraOpen = false;
       redlineOpen = false;
+      cardEntryMode = "existing";
+      paySummaryLast4 = "";
+      paySummaryBrand = "";
+      paySummaryValid = false;
     }
   });
 
@@ -719,6 +728,36 @@
             <option value={c.id}>{c.label}</option>
           {/each}
         </select>
+        <div class="quick-pill-row" role="group" aria-label={zh ? "支付卡录入方式" : "Payment card entry"}>
+          <button
+            type="button"
+            class="q-chip"
+            class:active={cardEntryMode === "existing"}
+            onclick={() => { cardEntryMode = "existing"; paySummaryLast4 = ""; paySummaryValid = false; }}
+          >{zh ? "选择已有卡" : "Existing card"}</button>
+          <button
+            type="button"
+            class="q-chip"
+            class:active={cardEntryMode === "new"}
+            onclick={() => { cardEntryMode = "new"; }}
+          >{zh ? "新增/校对卡面" : "New / verify card"}</button>
+        </div>
+        {#if cardEntryMode === "new"}
+          <PaymentCardInput
+            idPrefix="reg-pay"
+            enableCvv={true}
+            onChange={(p) => {
+              paySummaryLast4 = p.last4;
+              paySummaryBrand = p.issuer || p.brand;
+              paySummaryValid = p.valid;
+            }}
+          />
+          {#if paySummaryValid && paySummaryLast4}
+            <span class="pay-ok f-mono" role="status">
+              {paySummaryBrand} {formatMaskedValue(paySummaryLast4, "card", appState.maskingMode)} · {zh ? "本地校验通过" : "Local check passed"}
+            </span>
+          {/if}
+        {/if}
       </div>
     {/if}
 
@@ -1255,6 +1294,11 @@
     background: var(--act);
     color: var(--gold);
     font-weight: 600;
+  }
+  .pay-ok {
+    font-size: 11px;
+    color: var(--ok);
+    font-variant-numeric: tabular-nums;
   }
   .bill-inline {
     display: grid;

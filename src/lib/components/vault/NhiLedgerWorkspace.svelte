@@ -28,6 +28,7 @@
     refreshNhiLedger,
   } from "../../stores/nhiState.svelte";
   import VaultIcon from "../VaultIcon.svelte";
+  import AgentIdentityCard from "../nhi/AgentIdentityCard.svelte";
 
   type FilterKind = "all" | "risk" | "active_30d" | "managed";
 
@@ -436,6 +437,27 @@
             </button>
           </div>
         </header>
+
+        <AgentIdentityCard
+          density="full"
+          title={selectedItem.display_name}
+          issuer={selectedItem.issuer}
+          kindLabel={credentialKindLabel(selectedItem.credential_kind)}
+          statusTone={urg.tone}
+          statusLabel={urg.label}
+          scopes={selectedItem.declared_scopes}
+          boundaryLabel={selectedItem.owner_display_name
+            ? `${zh ? "归属" : "Owner"}: ${selectedItem.owner_display_name}`
+            : sourceLabel(selectedItem.source)}
+          riskLabel={selectedItem.risk_flags.length > 0
+            ? riskLabel(selectedItem.risk_flags[0]!).title
+            : (zh ? "未检出风险" : "No risks detected")}
+          secretRef={selectedItem.av_pointer ?? null}
+          expiresAtMs={selectedItem.expires_at_ms ?? null}
+          auditAtMs={selectedItem.usage_30d.last_call_at_ms ?? selectedItem.updated_at_ms}
+          actionLabel={zh ? "三步零停机轮换" : "3-Step Rotate"}
+          onAction={() => openNhiRotationModal(selectedItem.id, "vault")}
+        />
 
         {#if selectedItem.av_pointer}
           <div class="nhi-ptr-bar f-mono">
