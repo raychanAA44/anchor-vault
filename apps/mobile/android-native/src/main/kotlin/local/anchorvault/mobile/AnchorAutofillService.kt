@@ -12,31 +12,30 @@ import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
+import android.util.Log
 import android.view.View
 import android.view.autofill.AutofillId
 import android.widget.RemoteViews
+import local.anchorvault.mobile.AnchorAutofillSecurityPolicy.AutofillFieldKind
+import local.anchorvault.mobile.AnchorAutofillSecurityPolicy.AutofillTreeNode
 import org.json.JSONArray
 import java.util.Arrays
-import java.util.Locale
 
 /**
  * `< 10 MB` zero-Argon2id, zero-SQLite, zero-network AutofillService.
  *
- * On each fill request it extracts web domains, unseals the 32-byte
- * `autofill_index_key` + `autofill_index.enc` through [AnchorStrongBoxKeystore],
- * queries matches via the C-ABI v2 FFI (`av_autofill_query_domain_json`), wipes the
- * key/blob buffers immediately, and builds read-only authenticated-dataset
- * suggestions. Passwords never enter the FillResponse; selecting a suggestion
- * hands off to the main vault/biometric flow through [AUTH_HANDOFF_ACTION].
+ * Enforces `ADV-21` (`AutoFail` / `AutoSpill`) via [AnchorAutofillSecurityPolicy] before
+ * touching StrongBox/FFI: rejects plaintext `http`, untrusted hosts/WebViews, and strips
+ * cross-origin iframe fields. Passwords never enter the FillResponse; selecting a
+ * suggestion hands off to the biometric flow through [AUTH_HANDOFF_ACTION].
  */
 class AnchorAutofillService : AutofillService() {
     companion object {
+        private const val TAG = "AV_AUTOFILL"
         const val AUTH_HANDOFF_ACTION = "local.anchorvault.mobile.action.AUTOFILL_UNLOCK"
         const val EXTRA_ENTITY_ID = "local.anchorvault.mobile.extra.ENTITY_ID"
         const val EXTRA_DOMAIN = "local.anchorvault.mobile.extra.DOMAIN"
         const val EXTRA_AUTOFILL_IDS = "local.anchorvault.mobile.extra.AUTOFILL_IDS"
-        private const val MAX_DOMAIN_CHARS = 512
-        private const val MAX_AUTOFILL_IDS = 32
     }
 
     private data class Candidate(
@@ -60,27 +59,36 @@ class AnchorAutofillService : AutofillService() {
                 callback.onSuccess(null)
                 return
             }
-            val domains = collectDomains(structure)
-            if (domains.isEmpty()) {
+            val treeRoots = snapshotStructure(structure)
+            val evaluation = AnchorAutofillSecurityPolicy.evaluate(
+                servicePackageName = applicationContext.packageName,
+                clientPackageName = structure.activityComponent?.packageName,
+                roots = treeRoots,
+            )
+            val targetDomain = evaluation.targetDomain
+            if (!evaluation.allowed || targetDomain == null || evaluation.eligibleIds.isEmpty()) {
+                Log.i(
+                    TAG,
+                    "FILL_POLICY allowed=false reason=${evaluation.rejectReason} ids=${evaluation.eligibleIds.size} samePkg=${structure.activityComponent?.packageName == applicationContext.packageName}",
+                )
                 callback.onSuccess(null)
                 return
             }
-            autofillIds.addAll(collectAutofillIds(structure))
-            if (autofillIds.isEmpty()) {
-                callback.onSuccess(null)
-                return
-            }
+            autofillIds.addAll(evaluation.eligibleIds)
             val store = AnchorStrongBoxKeystore(applicationContext)
             val vaultId = store.loadVaultId()
             val loadedKey = store.loadAutofillIndexKey()
             val loadedBlob = store.loadAutofillIndexBlob()
             key = loadedKey
             blob = loadedBlob
-            for (domain in domains) {
-                val json = AnchorNativeCrypto.queryDomainJson(loadedBlob, vaultId, loadedKey, domain)
-                collectCandidates(json, candidates)
-            }
+            val json = AnchorNativeCrypto.queryDomainJson(loadedBlob, vaultId, loadedKey, targetDomain)
+            collectCandidates(json, candidates)
+            Log.i(
+                TAG,
+                "FILL_POLICY allowed=true ids=${autofillIds.size} candidates=${candidates.size}",
+            )
         } catch (error: Exception) {
+            Log.w(TAG, "FILL_ERROR type=${error.javaClass.simpleName}")
             callback.onFailure(error.message ?: "autofill_failed")
             return
         } finally {
@@ -106,23 +114,47 @@ class AnchorAutofillService : AutofillService() {
         callback.onSuccess()
     }
 
-    private fun collectDomains(structure: AssistStructure): List<String> {
-        val domains = LinkedHashSet<String>()
+    private fun snapshotStructure(structure: AssistStructure): List<AutofillTreeNode<AutofillId>> {
+        val roots = ArrayList<AutofillTreeNode<AutofillId>>(structure.windowNodeCount)
         for (windowIndex in 0 until structure.windowNodeCount) {
-            val root = structure.getWindowNodeAt(windowIndex).rootViewNode
-            collectDomainsFromNode(root, domains)
+            val rootNode = structure.getWindowNodeAt(windowIndex).rootViewNode
+            if (rootNode != null) {
+                roots.add(snapshotViewNode(rootNode))
+            }
         }
-        return domains.toList()
+        return roots
     }
 
-    private fun collectDomainsFromNode(node: AssistStructure.ViewNode, out: MutableSet<String>) {
-        val domain = node.webDomain?.trim()?.lowercase(Locale.US)
-        if (!domain.isNullOrEmpty() && domain.length <= MAX_DOMAIN_CHARS) {
-            out.add(domain)
+    private fun snapshotViewNode(node: AssistStructure.ViewNode): AutofillTreeNode<AutofillId> {
+        val autofillId = node.autofillId
+        val kind = if (autofillId != null && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
+            val hints = node.autofillHints ?: emptyArray()
+            when {
+                hints.any { it == View.AUTOFILL_HINT_PASSWORD } -> AutofillFieldKind.PASSWORD
+                hints.any { it == View.AUTOFILL_HINT_USERNAME || it == View.AUTOFILL_HINT_EMAIL_ADDRESS } ->
+                    AutofillFieldKind.USERNAME
+                else -> AutofillFieldKind.OTHER
+            }
+        } else {
+            null
         }
-        for (childIndex in 0 until node.childCount) {
-            collectDomainsFromNode(node.getChildAt(childIndex), out)
+        val children = if (node.childCount > 0) {
+            ArrayList<AutofillTreeNode<AutofillId>>(node.childCount).apply {
+                for (index in 0 until node.childCount) {
+                    add(snapshotViewNode(node.getChildAt(index)))
+                }
+            }
+        } else {
+            emptyList()
         }
+        return AutofillTreeNode(
+            id = if (kind != null) autofillId else null,
+            fieldKind = kind,
+            webDomain = node.webDomain,
+            webScheme = node.webScheme,
+            isFocused = node.isFocused,
+            children = children,
+        )
     }
 
     private fun collectCandidates(json: String, out: MutableMap<String, Candidate>) {
@@ -138,54 +170,6 @@ class AnchorAutofillService : AutofillService() {
             val maskedUser = maskUsername(entry.optString("username"))
             val displayName = if (maskedUser.isEmpty()) title else "$title · $maskedUser"
             out[entityId] = Candidate(entityId, domain, displayName)
-        }
-    }
-
-    private fun collectAutofillIds(structure: AssistStructure): ArrayList<AutofillId> {
-        val usernameIds = LinkedHashSet<AutofillId>()
-        val otherIds = LinkedHashSet<AutofillId>()
-        val passwordIds = LinkedHashSet<AutofillId>()
-        for (windowIndex in 0 until structure.windowNodeCount) {
-            collectAutofillIdsFromNode(
-                structure.getWindowNodeAt(windowIndex).rootViewNode,
-                usernameIds,
-                otherIds,
-                passwordIds,
-            )
-        }
-        val ordered = ArrayList<AutofillId>(MAX_AUTOFILL_IDS)
-        for (id in usernameIds + otherIds + passwordIds) {
-            if (ordered.size >= MAX_AUTOFILL_IDS) {
-                break
-            }
-            ordered.add(id)
-        }
-        return ordered
-    }
-
-    private fun collectAutofillIdsFromNode(
-        node: AssistStructure.ViewNode,
-        usernameIds: MutableSet<AutofillId>,
-        otherIds: MutableSet<AutofillId>,
-        passwordIds: MutableSet<AutofillId>,
-    ) {
-        val id = node.autofillId
-        if (id != null && node.autofillType == View.AUTOFILL_TYPE_TEXT) {
-            val hints = node.autofillHints ?: emptyArray()
-            when {
-                hints.any { it == View.AUTOFILL_HINT_PASSWORD } -> passwordIds.add(id)
-                hints.any { it == View.AUTOFILL_HINT_USERNAME || it == View.AUTOFILL_HINT_EMAIL_ADDRESS } ->
-                    usernameIds.add(id)
-                else -> otherIds.add(id)
-            }
-        }
-        for (childIndex in 0 until node.childCount) {
-            collectAutofillIdsFromNode(
-                node.getChildAt(childIndex),
-                usernameIds,
-                otherIds,
-                passwordIds,
-            )
         }
     }
 

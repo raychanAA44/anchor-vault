@@ -577,6 +577,197 @@ private fun testAllCommandsAndFailClosed() {
     pass("all 11 commands routed + fail-closed")
 }
 
+private fun testAutofillAdv21SecurityPolicy() {
+    val servicePkg = "local.anchorvault.mobile.harness"
+    val chromePkg = "com.android.chrome"
+
+    // 1. Plaintext HTTP page -> rejected (INSECURE_SCHEME)
+    val httpTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            webDomain = "example.com",
+            webScheme = "http",
+            children = listOf(
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "u1",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                    isFocused = true,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "p1",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.PASSWORD,
+                ),
+            ),
+        ),
+    )
+    val resHttp = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, httpTree)
+    check(!resHttp.allowed && resHttp.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.INSECURE_SCHEME, "http must be rejected: $resHttp")
+
+    // 2. Trusted browser HTTPS main frame + cross-origin HTTPS ad iframe -> only main-frame ids kept
+    val iframeTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            webDomain = "example.com",
+            webScheme = "https",
+            children = listOf(
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "main_user",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                    isFocused = true,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "main_pass",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.PASSWORD,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    webDomain = "ads." + "example.org",
+                    webScheme = "https",
+                    children = listOf(
+                        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                            id = "iframe_trap_user",
+                            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                        ),
+                        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                            id = "iframe_trap_pass",
+                            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.PASSWORD,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val resIframe = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, iframeTree)
+    check(
+        resIframe.allowed &&
+            resIframe.targetDomain == "example.com" &&
+            resIframe.eligibleIds == listOf("main_user", "main_pass"),
+        "cross-origin iframe fields must be stripped: $resIframe",
+    )
+
+    // 3a. Focus inside cross-origin iframe -> fail-closed whole tree
+    val crossFocusTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            webDomain = "example.com",
+            webScheme = "https",
+            children = listOf(
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "main_user",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    webDomain = "ads." + "example.org",
+                    webScheme = "https",
+                    children = listOf(
+                        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                            id = "iframe_focused",
+                            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                            isFocused = true,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val resCrossFocus = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, crossFocusTree)
+    check(!resCrossFocus.allowed && resCrossFocus.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.CROSS_ORIGIN_CONFLICT, "cross-origin focus must reject: $resCrossFocus")
+
+    // 3b. Mixed HTTP iframe inside HTTPS parent -> fail-closed whole tree (never inherit https)
+    val mixedHttpTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            webDomain = "example.com",
+            webScheme = "https",
+            children = listOf(
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "main_user",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                    isFocused = true,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    webDomain = "legacy." + "example.org",
+                    webScheme = "http",
+                    children = listOf(
+                        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                            id = "legacy_input",
+                            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.OTHER,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    val resMixedHttp = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, mixedHttpTree)
+    check(!resMixedHttp.allowed && resMixedHttp.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.INSECURE_SCHEME, "mixed http node must fail-closed: $resMixedHttp")
+
+    // 4. Untrusted third-party WebView forging webDomain -> rejected (UNTRUSTED_HOST)
+    val forgedTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            id = "forged_user",
+            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+            webDomain = "bank." + "example.com",
+            webScheme = "https",
+            isFocused = true,
+        ),
+    )
+    val resUntrusted = AnchorAutofillSecurityPolicy.evaluate(servicePkg, "com.untrusted.webviewapp", forgedTree)
+    check(!resUntrusted.allowed && resUntrusted.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.UNTRUSTED_HOST, "untrusted WebView host must reject: $resUntrusted")
+
+    // 5. Same-package harness with explicit https -> allowed; missing scheme -> rejected
+    val harnessHttpsTree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            children = listOf(
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "h_user",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                    webDomain = "example.com",
+                    webScheme = "https",
+                    isFocused = true,
+                ),
+                AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                    id = "h_pass",
+                    fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.PASSWORD,
+                    webDomain = "example.com",
+                    webScheme = "https",
+                ),
+            ),
+        ),
+    )
+    val resHarnessOk = AnchorAutofillSecurityPolicy.evaluate(servicePkg, servicePkg, harnessHttpsTree)
+    check(
+        resHarnessOk.allowed &&
+            resHarnessOk.targetDomain == "example.com" &&
+            resHarnessOk.eligibleIds == listOf("h_user", "h_pass"),
+        "same-package https harness must pass: $resHarnessOk",
+    )
+    val harnessNoScheme = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            id = "h_user",
+            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+            webDomain = "example.com",
+            webScheme = null,
+            isFocused = true,
+        ),
+    )
+    val resHarnessNoScheme = AnchorAutofillSecurityPolicy.evaluate(servicePkg, servicePkg, harnessNoScheme)
+    check(!resHarnessNoScheme.allowed && resHarnessNoScheme.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.INSECURE_SCHEME, "harness without https scheme must reject: $resHarnessNoScheme")
+
+    // 6. Malformed / empty / overlong (>512 chars) domains -> rejected
+    val overlong = "a".repeat(505) + ".example.com"
+    val doubleDot = "bad" + ".." + "example.com"
+    val badSpace = "bad host" + ".example.com"
+    for (badDomain in listOf("", "   ", "notadomain", doubleDot, badSpace, overlong)) {
+        val badTree = listOf(
+            AnchorAutofillSecurityPolicy.AutofillTreeNode(
+                id = "bad_u",
+                fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+                webDomain = badDomain,
+                webScheme = "https",
+                isFocused = true,
+            ),
+        )
+        val resBad = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, badTree)
+        check(!resBad.allowed && resBad.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.MALFORMED_DOMAIN, "malformed domain '$badDomain' must reject: $resBad")
+    }
+    pass("ADV-21 AnchorAutofillSecurityPolicy matrix (6 scenarios)")
+}
+
 fun main() {
     testBiometric()
     testFlagSecure()
@@ -588,5 +779,6 @@ fun main() {
     testShamirRecover()
     testDecodeSdJwt()
     testAllCommandsAndFailClosed()
+    testAutofillAdv21SecurityPolicy()
     println("ALL_ROUTER_CONTRACT_TESTS_PASSED cases=$passedCases")
 }

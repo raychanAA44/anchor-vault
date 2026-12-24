@@ -17,7 +17,8 @@ param(
     [string]$RuntimeVariant = 'release',
     [switch]$SkipBuild,
     [switch]$SkipRuntime,
-    [switch]$ForceRecreateAvd
+    [switch]$ForceRecreateAvd,
+    [switch]$Require16KbPageSize
 )
 
 $ErrorActionPreference = 'Stop'
@@ -169,6 +170,27 @@ try {
         Log ("GRADLE_EXIT={0}" -f $gExit)
         if ($gExit -ne 0) { throw "Gradle build failed (exit=$gExit)" }
 
+        # Execute compiled pure-JVM Kotlin contract + ADV-21 test entry directly (zero extra Gradle deps).
+        $javaExe = Join-Path $JavaHome 'bin\java.exe'
+        $mainClasses = Join-Path $AndroidNativeDir 'build\tmp\kotlin-classes\debug'
+        $testClasses = Join-Path $AndroidNativeDir 'build\tmp\kotlin-classes\debugUnitTest'
+        $gradleHome = if ($env:GRADLE_USER_HOME) { $env:GRADLE_USER_HOME } else { Join-Path $env:USERPROFILE '.gradle' }
+        $gradleCache = Join-Path $gradleHome 'caches\modules-2\files-2.1'
+        $kotlinStdlib = Get-ChildItem -Path (Join-Path $gradleCache 'org.jetbrains.kotlin\kotlin-stdlib') -Filter 'kotlin-stdlib-*.jar' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'sources|javadoc|jdk7|jdk8' } | Sort-Object Name -Descending | Select-Object -First 1
+        $orgJsonJar = Get-ChildItem -Path (Join-Path $gradleCache 'org.json\json') -Filter 'json-*.jar' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'sources|javadoc' } | Sort-Object Name -Descending | Select-Object -First 1
+        if ((Test-Path $mainClasses) -and (Test-Path $testClasses) -and $kotlinStdlib -and $orgJsonJar) {
+            $cp = "$testClasses;$mainClasses;$($kotlinStdlib.FullName);$($orgJsonJar.FullName)"
+            $ErrorActionPreference = 'Continue'
+            $ktTestOut = & $javaExe -cp $cp local.anchorvault.mobile.AnchorCommandRouterContractTestKt 2>&1
+            $ktTestExit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            $ktTestOut | ForEach-Object { Log ("  [jvm-contract] " + $_) }
+            Log ("JVM_CONTRACT_ADV21_EXIT={0}" -f $ktTestExit)
+            if ($ktTestExit -ne 0) { throw "JVM contract + ADV-21 test suite failed (exit=$ktTestExit)" }
+        } else {
+            throw "Compiled JVM contract test classes or jars not found under $AndroidNativeDir"
+        }
+
         $releaseApk = if (Test-Path $releaseSignedApk) { $releaseSignedApk } else { $releaseUnsignedApk }
         if (-not (Test-Path $debugApk)) { throw "Debug APK missing: $debugApk" }
         if (-not (Test-Path $releaseApk)) { throw "Release APK missing: $releaseApk" }
@@ -282,6 +304,7 @@ try {
         $emuStderr = Join-Path $OutDir 'emulator.stderr.log'
         $emuProc = Start-Process -FilePath $emulator -ArgumentList @(
             '-avd', $AvdName,
+            '-no-snapshot-load', '-no-snapshot-save',
             '-no-window', '-no-audio', '-no-boot-anim',
             '-gpu', 'swiftshader_indirect'
         ) -RedirectStandardOutput $emuStdout -RedirectStandardError $emuStderr -WindowStyle Hidden -PassThru
@@ -299,6 +322,9 @@ try {
     $pageSize = (& $adb shell getconf PAGESIZE | Out-String).Trim()
     $cpuAbi = (& $adb shell getprop ro.product.cpu.abi | Out-String).Trim()
     Log ("RUNTIME_ENV: variant=$RuntimeVariant sdk=$sdkVer release=$relVer pagesize=$pageSize abi=$cpuAbi")
+    if ($Require16KbPageSize -and $pageSize -ne '16384') {
+        throw "Require16KbPageSize gate failed: expected getconf PAGESIZE == 16384, got '$pageSize'"
+    }
 
     Log '=== STEP 4/5: CLEAN INSTALL APK & EXECUTE RUNTIME PROBES (T-01..T-07) ==='
     $pkg = 'local.anchorvault.mobile.harness'
@@ -411,7 +437,7 @@ try {
     $afKey = ($afDump | Select-String -Pattern 'AnchorAutofillService|FillResponse|Dataset|datasets|Sessions:|lastFillContext|mResponses|error|fail|Exception' | Select-Object -First 25 | ForEach-Object { $_.Line.Trim() }) -join ' | '
     Log ("DUMPSYS_AUTOFILL_KEY: $afKey")
 
-    $logcatDump = & $adb logcat -d -s AV_HARNESS:I AndroidRuntime:E AutofillManager:W AutofillService:W 2>&1
+    $logcatDump = & $adb logcat -d -s AV_HARNESS:I AV_AUTOFILL:I AV_AUTOFILL:W AndroidRuntime:E AutofillManager:W AutofillService:W 2>&1
     Set-Content -Path (Join-Path $OutDir 'logcat_harness.txt') -Encoding UTF8 -Value ($logcatDump -join "`n")
     $crashHits = @($logcatDump | Select-String -Pattern 'FATAL EXCEPTION')
     Log ("LOGCAT_FATAL_EXCEPTIONS=$($crashHits.Count)")

@@ -21,7 +21,8 @@
             android:name="local.anchorvault.mobile.AnchorAutofillService"
             android:exported="true"
             android:label="Anchor Vault Autofill"
-            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE"
+            android:process=":autofill">
             <intent-filter>
                 <action android:name="android.service.autofill.AutofillService" />
             </intent-filter>
