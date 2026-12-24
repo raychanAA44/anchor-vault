@@ -1,5 +1,5 @@
-<!-- Anchor Vault WO-UX-D2-01 · 账本内置 Agentic Spend Guard（轨 B）限额卡
-     情境归位至「资产 · 账本」：紧凑条默认折叠，展开原位编辑限额并经 SpendSigningSheet 原位审单；
+<!-- Anchor Vault WO-UX-D2-01 / WO-UX-D3-01 · Agentic Spend Guard（轨 B）限额卡
+     账本情境默认折叠通栏；embedded 模式移除折叠顶条供设置安全页签零重复复用；
      锁屏/全防窥/卸载即清零临态审单数据，零新后端命令、零卡号暴露。 -->
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -22,12 +22,19 @@
   import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
   import SpendSigningSheet, { type SpendSheetReceipt } from "../spend/SpendSigningSheet.svelte";
 
+  interface Props {
+    embedded?: boolean;
+    defaultExpanded?: boolean;
+  }
+
+  let { embedded = false, defaultExpanded = false }: Props = $props();
+
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
   const fullMask = $derived(appState.maskingMode === "full" || appState.mask);
   const blocked = $derived(fullMask || isPreview || appState.locked);
 
-  let expanded = $state(false);
+  let expanded = $state(untrack(() => defaultExpanded));
   let rootEl = $state<HTMLElement | null>(null);
   let lastFocusSeq = 0;
   let busy = $state(false);
@@ -60,11 +67,14 @@
   const allowedCount = $derived(splitOrigins(allowedText).length);
   const blockedCount = $derived(splitOrigins(blockedText).length);
 
-  function clearReviewState(): void {
+  export function clearReviewState(): void {
     actorId = "";
     merchantName = "";
     merchantOrigin = "";
     amountMinor = 0;
+    submitCurrency = "CNY";
+    execMode = "browser_autofill";
+    createBill = false;
     submitResult = null;
     resolveResult = null;
     err = null;
@@ -76,10 +86,10 @@
     if (appState.locked) clearReviewState();
   });
 
-  // ⌘K 消费护栏指令直达时自动展开并滚动定位至账本护栏卡
+  // ⌘K 消费护栏指令直达时自动展开并滚动定位至账本护栏卡（embedded 设置宿主不参与账本定位）
   $effect(() => {
     const seq = navigationStore.ledgerSpendGuardOpenSeq;
-    if (seq > 0 && seq !== lastFocusSeq && !appState.locked) {
+    if (!embedded && seq > 0 && seq !== lastFocusSeq && !appState.locked) {
       untrack(() => {
         lastFocusSeq = seq;
         expanded = true;
@@ -248,35 +258,44 @@
   }
 </script>
 
-<section bind:this={rootEl} class="lsg-card" data-ledger-spend-guard="true" aria-label={zh ? "代理消费护栏" : "Agentic spend guard"}>
-  <div class="lsg-head">
-    <div class="lsg-title-col">
-      <span class="lsg-title">{zh ? "代理消费护栏" : "Agentic spend guard"}</span>
-      <span class="lsg-sub f-mono">{zh ? "轨 B · 账本原位限额与审单" : "Track B · limits & signing in ledger"}</span>
+<section
+  bind:this={rootEl}
+  class="lsg-card"
+  class:lsg-embedded={embedded}
+  data-ledger-spend-guard="true"
+  data-embedded={embedded ? "true" : undefined}
+  aria-label={zh ? "代理消费护栏" : "Agentic spend guard"}
+>
+  {#if !embedded}
+    <div class="lsg-head">
+      <div class="lsg-title-col">
+        <span class="lsg-title">{zh ? "代理消费护栏" : "Agentic spend guard"}</span>
+        <span class="lsg-sub f-mono">{zh ? "轨 B · 账本原位限额与审单" : "Track B · limits & signing in ledger"}</span>
+      </div>
+      <div class="lsg-summary f-mono" aria-live="polite">
+        {#if fullMask || appState.locked}
+          <span>••••••</span>
+        {:else if limitsConfigured}
+          <span>{zh ? "单笔" : "Single"} {singleLimit} {currency}</span>
+          <span>{zh ? "日累计" : "Daily"} {dailyLimit} {currency}</span>
+          <span>{zh ? "允许商户" : "Allowed"} {allowedCount}</span>
+          <span>{zh ? "禁止商户" : "Blocked"} {blockedCount}</span>
+        {:else if limitsLoaded}
+          <span>{zh ? "尚未配置限额" : "No limits set"}</span>
+        {:else}
+          <span>{isPreview ? R6_PREVIEW_HINT : zh ? "读取中…" : "Loading…"}</span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="lsg-toggle"
+        aria-expanded={expanded}
+        onclick={() => { expanded = !expanded; }}
+      >{expanded ? (zh ? "收起" : "Collapse") : (zh ? "编辑限额" : "Edit limits")}</button>
     </div>
-    <div class="lsg-summary f-mono" aria-live="polite">
-      {#if fullMask || appState.locked}
-        <span>••••••</span>
-      {:else if limitsConfigured}
-        <span>{zh ? "单笔" : "Single"} {singleLimit} {currency}</span>
-        <span>{zh ? "日累计" : "Daily"} {dailyLimit} {currency}</span>
-        <span>{zh ? "允许商户" : "Allowed"} {allowedCount}</span>
-        <span>{zh ? "禁止商户" : "Blocked"} {blockedCount}</span>
-      {:else if limitsLoaded}
-        <span>{zh ? "尚未配置限额" : "No limits set"}</span>
-      {:else}
-        <span>{isPreview ? R6_PREVIEW_HINT : zh ? "读取中…" : "Loading…"}</span>
-      {/if}
-    </div>
-    <button
-      type="button"
-      class="lsg-toggle"
-      aria-expanded={expanded}
-      onclick={() => { expanded = !expanded; }}
-    >{expanded ? (zh ? "收起" : "Collapse") : (zh ? "编辑限额" : "Edit limits")}</button>
-  </div>
+  {/if}
 
-  {#if expanded}
+  {#if embedded || expanded}
     <div class="lsg-body">
       {#if isPreview}
         <div class="lsg-hint f-mono" role="status">{R6_PREVIEW_HINT} · {zh ? "预览只读" : "Preview read-only"}</div>
@@ -401,6 +420,19 @@
     border: 1px solid rgba(26, 25, 23, 0.08);
     box-shadow: 0 2px 10px rgba(26, 25, 23, 0.035);
   }
+  .lsg-card.lsg-embedded {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+    gap: 8px;
+  }
+  :global([data-theme="light"]) .lsg-card.lsg-embedded {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+  }
   .lsg-head {
     display: flex;
     align-items: center;
@@ -465,6 +497,10 @@
     gap: 8px;
     border-top: 1px solid var(--l-1);
     padding-top: 10px;
+  }
+  .lsg-card.lsg-embedded .lsg-body {
+    border-top: none;
+    padding-top: 0;
   }
   .lsg-sub-label {
     font-size: 11.5px;
