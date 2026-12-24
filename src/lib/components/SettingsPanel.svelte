@@ -73,8 +73,8 @@
   function tabForSection(sec: string | null | undefined): SettingsTab | null {
     if (!sec) return null;
     if (sec === "05" || sec === "06" || sec === "07") return "network";
-    if (sec === "08" || sec === "09" || sec === "10" || sec === "sync") return "backup";
-    if (sec === "02" || sec === "security") return "security";
+    if (sec === "08" || sec === "09" || sec === "10" || sec === "sync" || sec === "r6-passkey-cxf" || sec === "r6-resilience") return "backup";
+    if (sec === "02" || sec === "security" || sec === "r6-spend-privacy") return "security";
     if (sec === "01" || sec === "04" || sec === "general") return "general";
     return null;
   }
@@ -148,7 +148,7 @@
     });
     if (!pid && !secFocus) return;
     const sel = pid ? '[data-proxy-id="' + pid + '"]' : '[data-section="' + (secFocus ?? "") + '"]';
-    void tick().then(() => {
+    void tick().then(() => tick()).then(() => {
       const el = document.querySelector(sel);
       if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest" });
     });

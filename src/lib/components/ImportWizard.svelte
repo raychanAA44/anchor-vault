@@ -203,6 +203,7 @@
   }
 
   let topTab = $state<"classic" | "cxf">("classic");
+  let cxfDirection = $state<"import" | "export">("import");
   const topTabs = $derived([
     { key: "classic", label: zh ? "常规文件导入" : "Standard import" },
     { key: "cxf", label: zh ? "FIDO CXF 2 步迁移" : "FIDO CXF 2-step" },
@@ -514,6 +515,8 @@
   let wasWizardOpen = false;
   $effect(() => {
     const open = !appState.locked && navigationStore.activeDrawer === "import_wizard";
+    const reqTab = navigationStore.importWizardInitialTab;
+    const reqDir = navigationStore.importWizardCxfDirection;
     if (!open) {
       if (wasWizardOpen) {
         wasWizardOpen = false;
@@ -524,11 +527,14 @@
       }
       return;
     }
-    if (wasWizardOpen) return;
-    wasWizardOpen = true;
     untrack(() => {
-      void listImportBatches().catch(() => {});
-      void listGroups().catch(() => {});
+      topTab = reqTab;
+      cxfDirection = reqDir;
+      if (!wasWizardOpen) {
+        wasWizardOpen = true;
+        void listImportBatches().catch(() => {});
+        void listGroups().catch(() => {});
+      }
     });
   });
 
@@ -572,7 +578,7 @@
     {/if}
 
     {#if topTab === "cxf"}
-      <CxfMigrationPanel active={navigationStore.activeDrawer === "import_wizard" && !appState.locked} />
+      <CxfMigrationPanel active={navigationStore.activeDrawer === "import_wizard" && !appState.locked} initialDirection={cxfDirection} />
     {:else if view === "history"}
       <div class="iw-body">
         <div class="iw-row">

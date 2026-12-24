@@ -1,6 +1,6 @@
 <!-- Anchor Vault · FIDO CXF v1.0 两步无损迁移面板（导入向导内嵌，零新 IPC；离开/防窥/锁屏即清零） -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import { cxfExport, cxfImport, extractR6ErrorMessage, passkeyList, R6_PREVIEW_HINT } from "../../ipc/r6Bridge";
@@ -9,13 +9,26 @@
   import VernierTabs from "../shared/VernierTabs.svelte";
   import VaultIcon from "../VaultIcon.svelte";
 
-  let { active = true }: { active?: boolean } = $props();
+  let {
+    active = true,
+    initialDirection = "import",
+  }: {
+    active?: boolean;
+    initialDirection?: "import" | "export";
+  } = $props();
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
   const fullMask = $derived(appState.mask || appState.maskingMode === "full");
 
   let direction = $state<"import" | "export">("import");
+  $effect(() => {
+    const init = initialDirection;
+    untrack(() => {
+      direction = init;
+      step = 1;
+    });
+  });
   let step = $state<1 | 2>(1);
   let busy = $state(false);
   let err = $state<string | null>(null);

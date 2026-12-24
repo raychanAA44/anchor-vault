@@ -565,7 +565,8 @@
   .sss-backdrop {
     position: fixed;
     inset: 0;
-    z-index: var(--av-z2, 40);
+    /* 高于右侧抽屉与命令面板 (160~192)，严格低于锁屏 (240) 与防窥幕布 (280) */
+    z-index: 210;
     display: flex;
     align-items: flex-end;
     justify-content: center;
