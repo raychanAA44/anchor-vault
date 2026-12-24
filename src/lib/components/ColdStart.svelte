@@ -4,7 +4,7 @@
      Step 3：双轨起步 —— 拖拽导入 CSV/1Password/Bitwarden + 12 个热门 BrandLogo 平台瓷砖点选
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import {
     appState,
@@ -48,11 +48,22 @@
   } from "../types";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VaultIcon from "./VaultIcon.svelte";
+  import { EquilibriumSweep, isReducedMotionActive } from "../shared-ux/shared-ui";
+  import { PHYSICS_TIMING_MS } from "../shared-ux/shared-tokens/physics";
 
   const zh = $derived(appState.lang === "zh");
 
   let step = $state<1 | 2 | 3>(1);
   let forgedInSession = $state(false);
+  let sweepActive = $state(false);
+  let sweepKey = $state(0);
+  let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let primaryActionEl = $state<HTMLButtonElement | null>(null);
+  let stepPaneEl = $state<HTMLElement | null>(null);
+  let stepTitleEl = $state<HTMLElement | null>(null);
+  let stepLiveMessage = $state("");
+  let focusSeq = 0;
+  let lastFocusView = "";
 
   const isMandatorySetup = $derived(
     hasTauriRuntime() &&
@@ -192,6 +203,36 @@
   let recoveryVerifyError = $state<string | null>(null);
   let recoveryDrillEnabled = $state(false);
   let recoveryWiped = $state(false);
+  const recoveryGateVisible = $derived(recoveryGateOpen && recoveryWords.length > 0);
+
+  // W2-06：换步 / 恢复短语视图切换后自动移焦步骤主标题，并通过 aria-live 播报进度
+  $effect(() => {
+    const isOpen = appState.coldStartOpen;
+    const currentStep = step;
+    const gate = recoveryGateVisible;
+    const langZh = zh;
+    if (!isOpen) {
+      lastFocusView = "";
+      stepLiveMessage = "";
+      focusSeq += 1;
+      return;
+    }
+    const viewKey = gate ? "recovery" : `step-${currentStep}`;
+    stepLiveMessage = gate
+      ? (langZh ? "恢复短语封缄：24 词备份与 3 词核验" : "Recovery phrase seal: 24-word backup and 3-word verification")
+      : currentStep === 1
+        ? (langZh ? "第 1 步，共 3 步：设置本地主密码与防窥模式" : "Step 1 of 3: Set master passphrase and masking")
+        : currentStep === 2
+          ? (langZh ? "第 2 步，共 3 步：建立主档案与默认结算币种" : "Step 2 of 3: Primary profile and currency")
+          : (langZh ? "第 3 步，共 3 步：导入旧密码库或选择常用平台" : "Step 3 of 3: Import vault or pick starter platforms");
+    if (viewKey === lastFocusView) return;
+    lastFocusView = viewKey;
+    const seq = ++focusSeq;
+    void tick().then(() => {
+      if (seq !== focusSeq) return;
+      stepTitleEl?.focus({ preventScroll: true });
+    });
+  });
 
   let kitMode = $state<"pdf" | "manual">("pdf");
   let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
@@ -203,6 +244,25 @@
   let kitReceipt = $state<ExportEmergencyKitPdfResponse | null>(null);
   let unlistenKitProgress: UnlistenFn | null = null;
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
+  function triggerEquilibriumSweep(): void {
+    if (isReducedMotionActive()) return;
+    sweepKey += 1;
+    sweepActive = true;
+    if (sweepTimer) clearTimeout(sweepTimer);
+    // 单次 T4=360ms 平衡扫光，禁止循环
+    sweepTimer = setTimeout(() => {
+      sweepActive = false;
+      sweepTimer = null;
+    }, PHYSICS_TIMING_MS.T4);
+  }
+
+  function transitionStep(next: 1 | 2 | 3): void {
+    if (step === next) return;
+    const forward = next > step;
+    step = next;
+    if (forward) triggerEquilibriumSweep();
+  }
 
   function wipeRecoveryWords() {
     recoveryWords = [];
@@ -258,7 +318,7 @@
     void confirmEmergencyKitVerified()
       .then((st) => setEmergencyKitStatus(st))
       .catch(() => null);
-    step = 2;
+    transitionStep(2);
     showToast(zh ? "24 词主权封缄完成 · 前端内存已清零" : "24-word backup sealed & wiped");
   }
 
@@ -320,7 +380,7 @@
     confirm = "";
     kitReceipt = null;
     wipeRecoveryWords();
-    step = 2;
+    transitionStep(2);
   }
 
   onMount(() => {
@@ -367,6 +427,11 @@
   onDestroy(() => {
     unlistenKitProgress?.();
     unlistenKitProgress = null;
+    if (sweepTimer) {
+      clearTimeout(sweepTimer);
+      sweepTimer = null;
+    }
+    sweepActive = false;
     wipeSecrets();
   });
 
@@ -413,7 +478,7 @@
           recoveryWiped = false;
           return;
         }
-        step = 2;
+        transitionStep(2);
       } catch (err) {
         forgeError = err instanceof Error ? err.message : String(err);
       } finally {
@@ -427,7 +492,7 @@
       recoveryWiped = false;
       return;
     }
-    step = 2;
+    transitionStep(2);
   }
 
   function handleComplete() {
@@ -440,6 +505,7 @@
       selected_platform_ids: selectedTileIds,
     });
     wipeSecrets();
+    triggerEquilibriumSweep();
     appState.coldStartOpen = false;
     appState.page = "overview";
     showToast(
@@ -474,12 +540,87 @@
     triggerImportFromDrop(f?.name);
   }
 
+  const TABBABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function isEditableTarget(el: Element | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
+  function isInteractiveTarget(el: Element | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    return Boolean(el.closest('a[href], button, input, select, textarea, [role="button"]'));
+  }
+
+  function focusPrimaryAction(): boolean {
+    const btn = primaryActionEl;
+    if (!btn || btn.disabled) return false;
+    btn.focus({ preventScroll: true });
+    return typeof document === "undefined" || document.activeElement === btn;
+  }
+
+  function runPrimaryAction(): void {
+    if (!appState.coldStartOpen || appState.locked) return;
+    if (recoveryGateVisible) {
+      if (kitMode === "pdf") {
+        if (!kitReceipt || !kitDeferAck || kitBusy) return;
+        enterVaultAfterKit();
+      } else {
+        confirmRecoveryBackup();
+      }
+      return;
+    }
+    if (step === 1) {
+      if (forging) return;
+      void handleStep1Next();
+      return;
+    }
+    if (step === 2) {
+      transitionStep(3);
+      return;
+    }
+    handleComplete();
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (!appState.coldStartOpen) return;
+    if (e.isComposing) return;
     if (e.key === "Escape" && canSkipToHome) {
       e.preventDefault();
       handleSkip();
+      return;
     }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "Enter") {
+      e.preventDefault();
+      runPrimaryAction();
+      return;
+    }
+    if (e.key !== "Tab" || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.defaultPrevented) return;
+    const active =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (isEditableTarget(active)) return;
+    if (active && isInteractiveTarget(active)) {
+      if (!stepPaneEl || !stepPaneEl.contains(active)) return;
+      const focusables = Array.from(
+        stepPaneEl.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR),
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+      const idx = focusables.indexOf(active);
+      if (idx < 0 || idx < focusables.length - 1) return;
+      if (focusPrimaryAction()) e.preventDefault();
+      return;
+    }
+    const inStepRoot =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      Boolean(stepPaneEl && (stepPaneEl === active || stepPaneEl.contains(active)));
+    if (!inStepRoot) return;
+    if (focusPrimaryAction()) e.preventDefault();
   }
 </script>
 
@@ -488,6 +629,8 @@
 {#if appState.coldStartOpen}
   <div class="cs-backdrop" role="dialog" aria-modal="true" aria-label={zh ? "冷启动快配向导" : "Quick setup wizard"}>
     <div class="cs-shell">
+      <EquilibriumSweep active={sweepActive} triggerKey={sweepKey} theme={appState.theme} />
+      <div class="cs-sr" role="status" aria-live="polite" data-cs-step-live="true">{stepLiveMessage}</div>
       <!-- 顶部导航条 -->
       <header class="cs-head">
         <div class="cs-brand">
@@ -497,7 +640,7 @@
         </div>
 
         <div class="cs-steps" aria-label={zh ? "步骤进度" : "Progress"}>
-          <button type="button" class="cs-dot-step" class:active={step === 1} class:done={step > 1} onclick={() => { step = 1; }}>
+          <button type="button" class="cs-dot-step" class:active={step === 1} class:done={step > 1} onclick={() => transitionStep(1)}>
             <span class="cs-num f-mono">1</span>
             <span>{zh ? "安全偏好" : "Security"}</span>
           </button>
@@ -508,7 +651,7 @@
             class:active={step === 2}
             class:done={step > 2}
             disabled={isMandatorySetup}
-            onclick={() => { if (!isMandatorySetup) step = 2; }}
+            onclick={() => { if (!isMandatorySetup) transitionStep(2); }}
           >
             <span class="cs-num f-mono">2</span>
             <span>{zh ? "基础档案" : "Profile"}</span>
@@ -519,7 +662,7 @@
             class="cs-dot-step"
             class:active={step === 3}
             disabled={isMandatorySetup}
-            onclick={() => { if (!isMandatorySetup) step = 3; }}
+            onclick={() => { if (!isMandatorySetup) transitionStep(3); }}
           >
             <span class="cs-num f-mono">3</span>
             <span>{zh ? "双轨起步" : "Start"}</span>
@@ -550,11 +693,11 @@
 
       <!-- 主内容区 -->
       <div class="cs-body" data-cs-recovery-wiped={recoveryWiped ? "true" : "false"} data-cs-recovery-len={recoveryWords.length}>
-        {#if recoveryGateOpen && recoveryWords.length > 0}
-          <section class="cs-pane" data-cs-recovery-gate="true">
+        {#if recoveryGateVisible}
+          <section class="cs-pane" data-cs-recovery-gate="true" bind:this={stepPaneEl}>
             <div class="cs-rec-hd">
               <div>
-                <h2 class="cs-title">{zh ? "24 词主权恢复短语封缄" : "Seal 24-Word Recovery Phrase"}</h2>
+                <h2 class="cs-title" tabindex="-1" bind:this={stepTitleEl} data-cs-step-title="recovery">{zh ? "24 词主权恢复短语封缄" : "Seal 24-Word Recovery Phrase"}</h2>
                 <div class="cs-rec-sub">
                   {zh ? "唯一离线急救凭据，严禁截图或上传云盘；封缄后内存立即清零。" : "Offline emergency key only. Wipes from memory once sealed."}
                 </div>
@@ -707,8 +850,8 @@
             {/if}
           </section>
         {:else if step === 1}
-          <section class="cs-pane">
-            <h2 class="cs-title">{zh ? "设置本地主密码与防窥模式" : "Set Master Passphrase & Masking"}</h2>
+          <section class="cs-pane" data-cs-step-pane="1" bind:this={stepPaneEl}>
+            <h2 class="cs-title" tabindex="-1" bind:this={stepTitleEl} data-cs-step-title="1">{zh ? "设置本地主密码与防窥模式" : "Set Master Passphrase & Masking"}</h2>
 
             <div class="cs-form-grid">
               <div class="cs-field">
@@ -804,8 +947,8 @@
             {/if}
           </section>
         {:else if step === 2}
-          <section class="cs-pane">
-            <h2 class="cs-title">{zh ? "建立主档案与默认结算币种" : "Primary Profile & Currency"}</h2>
+          <section class="cs-pane" data-cs-step-pane="2" bind:this={stepPaneEl}>
+            <h2 class="cs-title" tabindex="-1" bind:this={stepTitleEl} data-cs-step-title="2">{zh ? "建立主档案与默认结算币种" : "Primary Profile & Currency"}</h2>
 
             <div class="cs-form-grid">
               <div class="cs-field">
@@ -844,8 +987,8 @@
             </div>
           </section>
         {:else}
-          <section class="cs-pane">
-            <h2 class="cs-title">{zh ? "导入旧密码库，或点选常用平台直接起步" : "Import Vault or Pick Starter Platforms"}</h2>
+          <section class="cs-pane" data-cs-step-pane="3" bind:this={stepPaneEl}>
+            <h2 class="cs-title" tabindex="-1" bind:this={stepTitleEl} data-cs-step-title="3">{zh ? "导入旧密码库，或点选常用平台直接起步" : "Import Vault or Pick Starter Platforms"}</h2>
 
             <div
               class="cs-dropzone"
@@ -860,8 +1003,9 @@
             >
               <VaultIcon name="upload" size={18} />
               <div class="cs-drop-copy">
-                <span class="cs-drop-title">{zh ? "拖入 1Password / Bitwarden / Chrome 导出的 .csv / .json / .1pux" : "Drop .csv / .json / .1pux from 1Password, Bitwarden or Chrome"}</span>
+                <span class="cs-drop-title">{zh ? "拖入 FIDO CXF / 1Password / Bitwarden / CSV 导出的 .json / .1pux / .csv" : "Drop .json / .1pux / .csv from FIDO CXF, 1Password, Bitwarden or CSV"}</span>
                 <span class="cs-drop-sub">{zh ? "点击亦可直接打开本地离线导入向导" : "Or click to launch offline import wizard"}</span>
+                <span class="cs-drop-cxf f-mono" data-cs-cxf-compatible="true">{zh ? "FIDO CXF v1.0 · 2 步迁移兼容" : "FIDO CXF v1.0 · 2-step migration ready"}</span>
               </div>
             </div>
 
@@ -895,7 +1039,7 @@
       <!-- 底栏动作 -->
       <footer class="cs-foot">
         {#if step > 1}
-          <button type="button" class="cs-btn-ghost" onclick={() => { step = (step - 1) as 1 | 2; }}>
+          <button type="button" class="cs-btn-ghost" onclick={() => transitionStep((step - 1) as 1 | 2)}>
             {zh ? "上一步" : "Back"}
           </button>
         {:else}
@@ -903,7 +1047,7 @@
         {/if}
 
         <div class="cs-foot-right">
-          {#if recoveryGateOpen}
+          {#if recoveryGateVisible}
             {#if kitMode === "pdf"}
               <button
                 type="button"
@@ -911,9 +1055,13 @@
                 disabled={!kitReceipt || !kitDeferAck}
                 title={zh ? "保存急救卡后清空内存并继续" : "Enter vault after saving kit"}
                 onclick={enterVaultAfterKit}
+                bind:this={primaryActionEl}
+                data-cs-primary-action="true"
+                aria-keyshortcuts="Alt+Enter"
               >
                 <VaultIcon name="check" size={14} />
                 <span>{zh ? "进入工作台" : "Enter Vault"}</span>
+                <kbd class="cs-kbd f-mono" data-cs-key-hint="true">{zh ? "继续 [Tab]" : "Continue [Tab]"}</kbd>
               </button>
             {:else}
               <button
@@ -922,9 +1070,13 @@
                 data-cs-recovery-confirm="true"
                 title={zh ? "确认封缄并进入建档" : "Confirm seal and continue to profile"}
                 onclick={confirmRecoveryBackup}
+                bind:this={primaryActionEl}
+                data-cs-primary-action="true"
+                aria-keyshortcuts="Alt+Enter"
               >
                 <VaultIcon name="check" size={14} />
                 <span>{zh ? "确认封缄" : "Confirm Seal"}</span>
+                <kbd class="cs-kbd f-mono" data-cs-key-hint="true">{zh ? "继续 [Tab]" : "Continue [Tab]"}</kbd>
               </button>
             {/if}
           {:else if step === 1}
@@ -934,8 +1086,12 @@
               disabled={forging}
               title={zh ? "下一步：建立基础档案" : "Next: Set up primary profile"}
               onclick={() => void handleStep1Next()}
+              bind:this={primaryActionEl}
+              data-cs-primary-action="true"
+              aria-keyshortcuts="Alt+Enter"
             >
               <span>{forging ? (zh ? "铸造中…" : "Forging…") : (zh ? "下一步" : "Next")}</span>
+              <kbd class="cs-kbd f-mono" data-cs-key-hint="true">{zh ? "继续 [Tab]" : "Continue [Tab]"}</kbd>
               <VaultIcon name="arrow_right" size={14} />
             </button>
           {:else if step === 2}
@@ -943,9 +1099,13 @@
               type="button"
               class="cs-btn-primary"
               title={zh ? "下一步：选择常用平台" : "Next: Pick starter platforms"}
-              onclick={() => { step = 3; }}
+              onclick={() => transitionStep(3)}
+              bind:this={primaryActionEl}
+              data-cs-primary-action="true"
+              aria-keyshortcuts="Alt+Enter"
             >
               <span>{zh ? "下一步" : "Next"}</span>
+              <kbd class="cs-kbd f-mono" data-cs-key-hint="true">{zh ? "继续 [Tab]" : "Continue [Tab]"}</kbd>
               <VaultIcon name="arrow_right" size={14} />
             </button>
           {:else}
@@ -954,9 +1114,13 @@
               class="cs-btn-primary"
               title={zh ? "完成初始化并进入首页" : "Finish setup and open Home"}
               onclick={handleComplete}
+              bind:this={primaryActionEl}
+              data-cs-primary-action="true"
+              aria-keyshortcuts="Alt+Enter"
             >
               <VaultIcon name="check" size={14} />
               <span>{zh ? "完成进入" : "Finish"}</span>
+              <kbd class="cs-kbd f-mono" data-cs-key-hint="true">{zh ? "继续 [Tab]" : "Continue [Tab]"}</kbd>
             </button>
           {/if}
         </div>
@@ -966,6 +1130,18 @@
 {/if}
 
 <style>
+  .cs-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .cs-backdrop {
     position: fixed;
     inset: 0;
@@ -980,6 +1156,7 @@
     background: rgba(236, 231, 220, 0.9);
   }
   .cs-shell {
+    position: relative;
     width: 100%;
     max-width: 780px;
     background: var(--bg-1);
@@ -1120,6 +1297,9 @@
     font-size: 20px;
     font-weight: 600;
     color: var(--t-1);
+  }
+  .cs-title:focus {
+    outline: none;
   }
 
   .cs-form-grid {
@@ -1324,6 +1504,11 @@
     font-size: 11.5px;
     color: var(--t-3);
   }
+  .cs-drop-cxf {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--gold);
+  }
 
   .cs-section-row {
     display: flex;
@@ -1433,6 +1618,19 @@
     opacity: 0.55;
     cursor: not-allowed;
   }
+  .cs-kbd {
+    flex-shrink: 0;
+    padding: 2px 5px;
+    border-radius: 3px;
+    border: 1px solid color-mix(in srgb, var(--gold-ink) 32%, transparent);
+    background: color-mix(in srgb, var(--gold-ink) 12%, transparent);
+    color: var(--gold-ink);
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0;
+    white-space: nowrap;
+  }
   .cs-rec-hd { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
   .cs-rec-sub { font-size: 11.5px; color: var(--t-3); margin-top: 2px; }
   .cs-rec-copy {
@@ -1541,5 +1739,13 @@
     font-size: 11px;
     color: var(--t-2);
     word-break: break-all;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cs-mode-card,
+    .cs-dropzone,
+    .cs-tile {
+      transition: none;
+    }
   }
 </style>
