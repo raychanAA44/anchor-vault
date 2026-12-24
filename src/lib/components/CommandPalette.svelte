@@ -8,12 +8,13 @@
   import { invoke } from "@tauri-apps/api/core";
   import { appState, showToast } from "../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
-  import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy, setVaultSubView } from "../stores/vaultStore.svelte";
   import {
     openDocumentPrivacyDrawer,
     openDrawer,
     openImportWizard,
     openTravelShield,
+    requestLedgerSpendGuardFocus,
   } from "../stores/navigationStore.svelte";
   import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
   import { entityStatusLabel, entityTypeLabel, normalizeEntityType, t, type CanonicalEntityType } from "../i18n";
@@ -266,17 +267,17 @@
       r6("r6-passkey-create", "新建 Passkey", "Create passkey", "passkey_create", "passkey webauthn 注册 新建", at("r6-passkey-cxf")),
       r6("r6-passkey-sign", "Passkey 断言签名", "Passkey assertion signing", "passkey_sign_assertion", "passkey assertion sign 断言 签名", at("r6-passkey-cxf")),
       r6("r6-passkey-delete", "删除 Passkey", "Delete passkey", "passkey_delete", "passkey delete 删除", at("r6-passkey-cxf")),
-      r6("r6-cxf-export", "FIDO CXF 无损导出", "FIDO CXF lossless export", "cxf_export", "cxf fido export 导出 迁移", () => openImportWizard()),
-      r6("r6-cxf-import", "FIDO CXF 无损导入", "FIDO CXF lossless import", "cxf_import", "cxf fido import 导入 迁移", () => openImportWizard()),
+      r6("r6-cxf-export", "FIDO CXF 无损导出", "FIDO CXF lossless export", "cxf_export", "cxf fido export 导出 迁移", () => openImportWizard({ tab: "cxf", cxfDirection: "export" })),
+      r6("r6-cxf-import", "FIDO CXF 无损导入", "FIDO CXF lossless import", "cxf_import", "cxf fido import 导入 迁移", () => openImportWizard({ tab: "cxf", cxfDirection: "import" })),
       r6("r6-shamir-split", "Shamir M-of-N 离线分片", "Shamir M-of-N offline split", "shamir_split", "shamir split 分片 灾备", at("r6-resilience")),
       r6("r6-shamir-recover", "Shamir M-of-N 分片重组", "Shamir M-of-N recover", "shamir_recover", "shamir recover 重组 恢复", at("r6-resilience")),
       r6("r6-travel-safe", "Travel Mode 标记安全分组", "Travel Mode mark group safe", "travel_set_group_safe", "travel 过境 安全分组", () => openTravelShield()),
       r6("r6-travel-activate", "Travel Mode 过境物理瘦身", "Travel Mode physical slimming", "travel_activate", "travel 过境 瘦身 激活", () => openTravelShield()),
       r6("r6-share-create", "家庭共享子库建组", "Family share group create", "share_group_create", "share 家庭共享 子库 建组", at("r6-resilience")),
       r6("r6-share-rotate", "家庭共享子库密钥轮换", "Family share key rotation", "share_group_rotate_key", "share rotate 密钥轮换", at("r6-resilience")),
-      r6("r6-spend-limits", "Spend Guard 消费限额配置", "Spend Guard limits", "spend_guard_limits", "spend guard 限额 消费护栏", at("r6-spend-privacy")),
-      r6("r6-spend-submit", "Spend Guard 消费申请提交", "Spend Guard request submit", "spend_guard_submit", "spend guard submit 申请提交", at("r6-spend-privacy")),
-      r6("r6-spend-resolve", "Spend Guard 人工审单签核", "Spend Guard human signing", "spend_guard_resolve", "spend guard resolve 审单 签核", at("r6-spend-privacy")),
+      r6("r6-spend-limits", "Spend Guard 消费限额配置", "Spend Guard limits", "spend_guard_limits", "spend guard 限额 消费护栏", () => { appState.page = "vault"; setVaultSubView("ledger"); requestLedgerSpendGuardFocus(); }),
+      r6("r6-spend-submit", "Spend Guard 消费申请提交", "Spend Guard request submit", "spend_guard_submit", "spend guard submit 申请提交", () => { appState.page = "vault"; setVaultSubView("ledger"); requestLedgerSpendGuardFocus(); }),
+      r6("r6-spend-resolve", "Spend Guard 人工审单签核", "Spend Guard human signing", "spend_guard_resolve", "spend guard resolve 审单 签核", () => { appState.page = "vault"; setVaultSubView("ledger"); requestLedgerSpendGuardFocus(); }),
       r6("r6-privacy-strip", "证件图片 EXIF 元数据擦除", "Document EXIF strip", "privacy_strip_image_metadata", "exif strip 擦除 证件隐私", () => openDocumentPrivacyDrawer()),
       r6("r6-privacy-watermark", "证件斜向防盗水印生成", "Diagonal document watermark", "privacy_apply_watermark", "watermark 水印 斜向 防盗", () => openDocumentPrivacyDrawer()),
       r6("r6-privacy-sdjwt", "只读 SD-JWT 凭证本地解码", "Read-only SD-JWT local decode", "privacy_decode_sd_jwt", "sd-jwt sdjwt decode 解码 凭证", () => openDocumentPrivacyDrawer()),

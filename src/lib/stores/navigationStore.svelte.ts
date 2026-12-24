@@ -84,6 +84,9 @@ export const navigationStore = $state({
   /** 顶栏过境盾牌 Popover 开关（供 ⌘K 与 TopBar 协同唤起，锁屏强制清零）。 */
   travelShieldOpen: false as boolean,
   importWizardOpen: false as boolean,
+  importWizardInitialTab: "classic" as "classic" | "cxf",
+  importWizardCxfDirection: "import" as "import" | "export",
+  ledgerSpendGuardOpenSeq: 0 as number,
   settingsFocusProxyId: null as string | null,
   settingsFocusSection: null as string | null,
   entityHistoryEntityId: null as string | null,
@@ -197,9 +200,24 @@ export function openDrawer(
   syncDrawerFlags();
 }
 
-/** 互斥打开 5 步导入向导（自动关闭设置/SSH/详情/邮件抽屉，保证单右抽屉 <= 1）。 */
-export function openImportWizard(opts?: { triggerEl?: HTMLElement | null }): void {
+/** 互斥打开 5 步导入向导（支持直达常规导入或 FIDO CXF 2 步迁移轨，保证单右抽屉 <= 1）。 */
+export function openImportWizard(opts?: {
+  triggerEl?: HTMLElement | null;
+  tab?: "classic" | "cxf";
+  cxfDirection?: "import" | "export";
+}): void {
+  navigationStore.importWizardInitialTab = opts?.tab ?? "classic";
+  navigationStore.importWizardCxfDirection = opts?.cxfDirection ?? "import";
   openDrawer("import_wizard", { triggerEl: opts?.triggerEl ?? null });
+}
+
+/** 请求展开并定位资产账本内置的 Spend Guard 限额卡（同时收起互斥抽屉与过境盾牌）。 */
+export function requestLedgerSpendGuardFocus(): void {
+  navigationStore.travelShieldOpen = false;
+  if (navigationStore.activeDrawer !== "none") {
+    closeDrawer(false);
+  }
+  navigationStore.ledgerSpendGuardOpenSeq += 1;
 }
 
 /** 互斥打开离线证件隐私抽屉（EXIF 擦除 / 斜向水印 / 只读 SD-JWT），自动收起顶栏过境盾牌。 */
@@ -342,6 +360,9 @@ export function resetNavigationStore(): void {
   navigationStore.activeDrawer = "none";
   navigationStore.travelShieldOpen = false;
   navigationStore.importWizardOpen = false;
+  navigationStore.importWizardInitialTab = "classic";
+  navigationStore.importWizardCxfDirection = "import";
+  navigationStore.ledgerSpendGuardOpenSeq = 0;
   navigationStore.settingsFocusProxyId = null;
   navigationStore.settingsFocusSection = null;
   navigationStore.entityHistoryEntityId = null;

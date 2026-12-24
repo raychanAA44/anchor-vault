@@ -1,7 +1,8 @@
 <!-- Anchor Vault · R6 设置备份页签折叠区：原生 Passkey 托管与 FIDO CXF v1.0 迁移（默认收起，敏感输出离开即清零） -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { navigationStore } from "../../stores/navigationStore.svelte";
   import { hasTauriRuntime, privateCopy } from "../../stores/vaultStore.svelte";
   import {
     cxfExport,
@@ -71,6 +72,22 @@
   // 锁屏即清空全部本地敏感缓冲，避免明文滞留
   $effect(() => {
     if (appState.locked) clearAll();
+  });
+
+  // ⌘K 直达该设置段时自动展开并按需刷新 Passkey 列表
+  $effect(() => {
+    if (
+      navigationStore.activeDrawer === "settings" &&
+      navigationStore.settingsFocusSection === "r6-passkey-cxf" &&
+      !appState.locked
+    ) {
+      untrack(() => {
+        if (!open) {
+          open = true;
+          if (items.length === 0 && !isPreview) void refreshList();
+        }
+      });
+    }
   });
 
   onDestroy(() => clearSensitive());

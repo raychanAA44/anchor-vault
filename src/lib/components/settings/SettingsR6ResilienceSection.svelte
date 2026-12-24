@@ -1,7 +1,8 @@
 <!-- Anchor Vault · R6 设置备份页签折叠高敏灾备区：Shamir 分片 / 行程模式 / 家庭共享（默认收起，敏感输出离开即清零） -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { appState } from "../../stores/appState.svelte";
+  import { navigationStore } from "../../stores/navigationStore.svelte";
   import { hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     extractR6ErrorMessage,
@@ -76,6 +77,19 @@
 
   $effect(() => {
     if (appState.locked) clearAll();
+  });
+
+  // ⌘K 直达灾备/家庭共享段时自动展开
+  $effect(() => {
+    if (
+      navigationStore.activeDrawer === "settings" &&
+      navigationStore.settingsFocusSection === "r6-resilience" &&
+      !appState.locked
+    ) {
+      untrack(() => {
+        if (!open) open = true;
+      });
+    }
   });
 
   onDestroy(() => clearSensitive());

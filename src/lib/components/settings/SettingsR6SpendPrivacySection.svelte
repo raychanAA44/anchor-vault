@@ -3,6 +3,7 @@
   import { onDestroy } from "svelte";
   import { untrack } from "svelte";
   import { appState } from "../../stores/appState.svelte";
+  import { navigationStore } from "../../stores/navigationStore.svelte";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import {
     extractR6ErrorMessage,
@@ -92,6 +93,18 @@
     if (appState.locked) {
       clearAll();
       sheetMode = null;
+    }
+  });
+
+  $effect(() => {
+    if (
+      navigationStore.activeDrawer === "settings" &&
+      navigationStore.settingsFocusSection === "r6-spend-privacy" &&
+      !appState.locked
+    ) {
+      untrack(() => {
+        if (!open) open = true;
+      });
     }
   });
 

@@ -2,8 +2,9 @@
      情境归位至「资产 · 账本」：紧凑条默认折叠，展开原位编辑限额并经 SpendSigningSheet 原位审单；
      锁屏/全防窥/卸载即清零临态审单数据，零新后端命令、零卡号暴露。 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { appState } from "../../stores/appState.svelte";
+  import { navigationStore } from "../../stores/navigationStore.svelte";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import {
     extractR6ErrorMessage,
@@ -27,6 +28,8 @@
   const blocked = $derived(fullMask || isPreview || appState.locked);
 
   let expanded = $state(false);
+  let rootEl = $state<HTMLElement | null>(null);
+  let lastFocusSeq = 0;
   let busy = $state(false);
   let err = $state<string | null>(null);
   let ok = $state<string | null>(null);
@@ -71,6 +74,21 @@
 
   $effect(() => {
     if (appState.locked) clearReviewState();
+  });
+
+  // ⌘K 消费护栏指令直达时自动展开并滚动定位至账本护栏卡
+  $effect(() => {
+    const seq = navigationStore.ledgerSpendGuardOpenSeq;
+    if (seq > 0 && seq !== lastFocusSeq && !appState.locked) {
+      untrack(() => {
+        lastFocusSeq = seq;
+        expanded = true;
+        if (!limitsLoaded && !isPreview) void loadLimits();
+        void tick().then(() => {
+          if (rootEl) rootEl.scrollIntoView({ block: "nearest" });
+        });
+      });
+    }
   });
 
   onMount(() => {
@@ -230,7 +248,7 @@
   }
 </script>
 
-<section class="lsg-card" data-ledger-spend-guard="true" aria-label={zh ? "代理消费护栏" : "Agentic spend guard"}>
+<section bind:this={rootEl} class="lsg-card" data-ledger-spend-guard="true" aria-label={zh ? "代理消费护栏" : "Agentic spend guard"}>
   <div class="lsg-head">
     <div class="lsg-title-col">
       <span class="lsg-title">{zh ? "代理消费护栏" : "Agentic spend guard"}</span>
