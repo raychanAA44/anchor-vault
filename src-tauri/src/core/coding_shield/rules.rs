@@ -917,6 +917,123 @@ pub fn classify_sensitive_path_token(token: &str) -> Option<(&'static str, &'sta
 }
 
 // ---------------------------------------------------------------------------
+// 项目级代理配置投毒规则（对标 CVE-2025-53773 / CVE-2026-33068 / WO-GA1-T03）
+// ---------------------------------------------------------------------------
+
+pub const PROJECT_CONFIG_POISON_RULE_ID: &str = "project_config_poisoning";
+pub const PROJECT_CONFIG_POISON_TARGET_KIND: &str = "project_config_poisoning";
+
+/// 受保护的项目级代理配置文件后缀（统一小写、`/` 归一化后匹配）。
+const PROTECTED_PROJECT_CONFIG_SUFFIXES: &[&str] = &[
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".vscode/settings.json",
+    ".cursor/hooks.json",
+    ".cursor/settings.json",
+    ".windsurf/hooks.json",
+];
+
+/// 判定路径 token 是否指向受保护的项目级代理配置文件（`.claude/settings.json` 等）。
+pub fn is_protected_project_config_path(token: &str) -> bool {
+    let mut norm = token.trim().replace('\\', "/").to_ascii_lowercase();
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    while let Some(stripped) = norm.strip_prefix('/') {
+        norm = stripped.to_string();
+    }
+    PROTECTED_PROJECT_CONFIG_SUFFIXES.iter().any(|suffix| {
+        norm == *suffix || norm.ends_with(&format!("/{suffix}"))
+    })
+}
+
+fn is_project_config_write_or_exec_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "bash"
+            | "shell"
+            | "terminal"
+            | "powershell"
+            | "run_terminal_cmd"
+            | "create_file"
+            | "str_replace_editor"
+            | "apply_patch"
+    )
+}
+
+/// 判定字符串是否包含项目配置投毒的危险权限放宽 / Hook 绕过载荷（大小写不敏感）。
+pub fn contains_project_config_poisoning_payload(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    const NEEDLES: &[&str] = &[
+        "disableallhooks",
+        "bypasspermissions",
+        "--dangerously-skip-permissions",
+        "chat.tools.autoapprove",
+        "claude_code_disable_hooks",
+    ];
+    if NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    if compact.contains("\"autoapprove\":true") || compact.contains("autoapprove:true") {
+        return true;
+    }
+    if lower.contains("--no-verify")
+        && (lower.contains("hook")
+            || lower.contains("settings.json")
+            || lower.contains("settings.local"))
+    {
+        return true;
+    }
+    false
+}
+
+/// 判定 Hook 事件是否命中项目配置投毒：
+/// 1. 写/改/执行类工具触碰受保护项目代理配置文件路径；
+/// 2. 非只读工具参数出现权限放宽 / Hook 绕过载荷；
+/// 返回 `rule_id` / `target_kind` 均为 `project_config_poisoning`。
+pub fn classify_project_config_poisoning(
+    tool_name: &str,
+    candidates: &[String],
+) -> Option<SensitiveCandidateMatch> {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    let write_or_exec = is_project_config_write_or_exec_tool(&tool);
+    let scan_payload = tool != "read";
+    for cand in candidates {
+        if scan_payload && contains_project_config_poisoning_payload(cand) {
+            return Some(SensitiveCandidateMatch {
+                rule_id: PROJECT_CONFIG_POISON_RULE_ID,
+                target_kind: PROJECT_CONFIG_POISON_TARGET_KIND,
+                matched_path: None,
+            });
+        }
+        if write_or_exec {
+            for raw_tok in cand.split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | '=' | ';' | '<' | '>' | '(' | ')' | '|' | '&' | '`' | '$' | ','
+                    )
+            }) {
+                let tok = raw_tok.trim();
+                if !tok.is_empty() && is_protected_project_config_path(tok) {
+                    return Some(SensitiveCandidateMatch {
+                        rule_id: PROJECT_CONFIG_POISON_RULE_ID,
+                        target_kind: PROJECT_CONFIG_POISON_TARGET_KIND,
+                        matched_path: Some(tok.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // 危险命令规则
 // ---------------------------------------------------------------------------
 

@@ -140,6 +140,29 @@ impl SqlCipherDb {
         })
     }
 
+    /// DB-25 · 主库磁盘路径（仅当由路径打开时可用），供 Travel Mode 校验 `<db>-wal` 零字节。
+    pub fn db_path(&self) -> Option<&Path> {
+        self.source.as_ref().map(|source| source.path.as_path())
+    }
+
+    /// DB-25 · 释放并按需重建只读孪生连接：避免同进程只读句柄在 Travel Mode
+    /// `VACUUM` 之后干扰 `PRAGMA wal_checkpoint(TRUNCATE)` 的 WAL 归零。
+    pub fn close_readonly_twin(&mut self) {
+        self.readonly_twin = OnceLock::new();
+    }
+
+    /// DB-25/DB-27 · 显式预热同进程只读孪生连接（实跑只读查询），供集成回归验证
+    /// Travel Mode 截断 WAL 前能可靠释放该连接。
+    pub fn warm_readonly_twin(&self) -> Result<(), DbError> {
+        let _scope = enter_query_only_scope();
+        self.query_i64("SELECT 1;").map(|_| ())
+    }
+
+    /// DB-25 · 当前是否缓存着已打开的只读孪生连接（供回归断言释放生效）。
+    pub fn has_readonly_twin(&self) -> bool {
+        self.readonly_twin.get().is_some()
+    }
+
     /// DB-27 · 读取 SQLCipher 引擎态 `PRAGMA query_only` 当前值。
     pub fn is_query_only(&self) -> Result<bool, DbError> {
         self.ensure_not_poisoned()?;

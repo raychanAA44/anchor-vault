@@ -98,9 +98,10 @@ impl AvIgnore {
             || norm.starts_with("cold/")
             || norm.contains("/cold/")
             || norm == "cold"
+            || super::rules::is_protected_project_config_path(&norm)
     }
 
-    /// 核心密料规则不可被 `.avignore` 豁免。
+    /// 核心密料与项目配置投毒规则不可被 `.avignore` 豁免。
     pub fn is_core_protected_rule(rule_id: &str) -> bool {
         matches!(
             rule_id.to_ascii_lowercase().as_str(),
@@ -110,6 +111,7 @@ impl AvIgnore {
                 | "mcp_or_vault_config"
                 | "vault_db_file"
                 | "vault_cold_dir"
+                | "project_config_poisoning"
         )
     }
 
@@ -251,6 +253,11 @@ mod tests {
         assert!(AvIgnore::is_core_protected_path("cold/abcdef.bin"));
         assert!(AvIgnore::is_core_protected_path("C:/Users/a/.cursor/mcp.json"));
         assert!(AvIgnore::is_core_protected_path("Deploy/server.pem"));
+        assert!(AvIgnore::is_core_protected_path(".claude/settings.json"));
+        assert!(AvIgnore::is_core_protected_path("D:/proj/.claude/settings.local.json"));
+        assert!(AvIgnore::is_core_protected_path(".vscode/settings.json"));
+        assert!(AvIgnore::is_core_protected_path("C:/repo/.cursor/hooks.json"));
+        assert!(AvIgnore::is_core_protected_path(".windsurf/hooks.json"));
         assert!(!ignore.is_suppressed("vault.envelope", "high_entropy_token"));
         assert!(!ignore.is_suppressed("vault.db", "env_file"));
         assert!(!ignore.is_suppressed("vault/vault.bio_slot.json", "mcp_or_vault_config"));
@@ -258,6 +265,8 @@ mod tests {
         assert!(!ignore.is_suppressed("mcp.json", "mcp_or_vault_config"));
         assert!(!ignore.is_suppressed("fixtures/server.pem", "pem_private_key"));
         assert!(!ignore.is_suppressed("fixtures/sample.env", "pem_private_key"));
+        assert!(!ignore.is_suppressed("project/.claude/settings.json", "project_config_poisoning"));
+        assert!(!ignore.is_suppressed("anything.rs", "project_config_poisoning"));
         assert!(ignore.is_suppressed("fixtures/sample.env", "env_file"));
     }
 }
