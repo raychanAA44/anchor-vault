@@ -17,8 +17,16 @@
     requestMobileLock,
     showMobileToast,
     openSheet,
+    setPendingQrScan,
   } from "@mobile/stores/mobileState.svelte";
-  import { setFlagSecure, triggerHaptic } from "@mobile/native/androidBridge";
+  import {
+    KOTLIN_PLUGIN_METHODS,
+    isTauriAndroidRuntime,
+    setFlagSecure,
+    triggerHaptic,
+  } from "@mobile/native/androidBridge";
+  import { resolvePlatformByDomainOrName } from "@shared/registry/platformRegistry";
+  import type { PendingQrScanResult } from "@mobile/stores/mobileState.svelte";
 
   let searchQuery = $state("");
   let settingsSessionToken = $state<number | null>(null);
@@ -55,6 +63,162 @@
       mobileState.systemVpnActive ? "warn" : "default",
       2200,
     );
+  }
+
+  // ---- RD02 Wave 3 扫码解析（纯离线本地，零外网；原始 secret / Wi-Fi 密码解析后立即丢弃） ----
+  let qrManualPayload = $state("");
+  let qrScanBusy = $state(false);
+  let qrScanError = $state("");
+
+  const DRILL_TOTP =
+    "otpauth://totp/GitHub:ops@us-core.io?secret=JBSWY3DPEHPK3PXP&issuer=GitHub";
+  const DRILL_WIFI = "WIFI:T:WPA;S:AnchorOffice;P:demo-wifi-pass;;";
+
+  function safeDecode(value: string): string {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+
+  function parseWifiFields(body: string): Map<string, string> {
+    const segments: string[] = [];
+    let current = "";
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i] ?? "";
+      if (ch === "\\" && i + 1 < body.length) {
+        current += body[i + 1] ?? "";
+        i += 1;
+      } else if (ch === ";") {
+        segments.push(current);
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    if (current) segments.push(current);
+    const fields = new Map<string, string>();
+    for (const seg of segments) {
+      const sep = seg.indexOf(":");
+      if (sep <= 0) continue;
+      fields.set(seg.slice(0, sep).trim().toUpperCase(), seg.slice(sep + 1));
+    }
+    return fields;
+  }
+
+  function parseQrPayload(raw: string): PendingQrScanResult | null {
+    const text = raw.trim();
+    if (!text) return null;
+
+    if (/^otpauth:\/\/totp\//i.test(text)) {
+      let label = "";
+      let issuerParam = "";
+      let hasSecret = false;
+      try {
+        const url = new URL(text);
+        label = safeDecode(url.pathname.replace(/^\/totp\//i, ""));
+        issuerParam = url.searchParams.get("issuer") ?? "";
+        hasSecret = Boolean(url.searchParams.get("secret"));
+      } catch {
+        return null;
+      }
+      const colonIdx = label.indexOf(":");
+      const issuerFromLabel = colonIdx > 0 ? label.slice(0, colonIdx).trim() : "";
+      const accountFromLabel =
+        colonIdx >= 0 ? label.slice(colonIdx + 1).trim() : label.trim();
+      const issuer = issuerParam || issuerFromLabel || "2FA";
+      const accountLabel = accountFromLabel || issuer;
+      const hit =
+        resolvePlatformByDomainOrName(issuer) ??
+        resolvePlatformByDomainOrName(accountLabel);
+      return {
+        kind: "totp",
+        issuer,
+        accountLabel,
+        platformId: hit?.id,
+        hasSecret,
+        scannedAtMs: Date.now(),
+      };
+    }
+
+    if (/^WIFI:/i.test(text)) {
+      const fields = parseWifiFields(text.slice(5));
+      const ssid = fields.get("S") ?? "";
+      const security = fields.get("T") ?? "WPA";
+      const hasSecret = Boolean(fields.get("P"));
+      // P 字段原始密码仅在此判定存在性，随后丢弃，绝不写入全局状态
+      return {
+        kind: "wifi",
+        issuer: ssid || "Wi-Fi",
+        accountLabel: ssid,
+        wifiSsid: ssid || undefined,
+        wifiSecurity: security || undefined,
+        hasSecret,
+        scannedAtMs: Date.now(),
+      };
+    }
+
+    return null;
+  }
+
+  function acceptQrRaw(raw: string): boolean {
+    const scan = parseQrPayload(raw);
+    if (!scan) {
+      qrScanError = "未识别该码内容，仅支持 otpauth:// 2FA 与 WIFI: 码";
+      triggerHaptic("error");
+      showMobileToast("未识别的二维码内容", "warn", 2200);
+      return false;
+    }
+    qrScanError = "";
+    qrManualPayload = "";
+    closeTopSheet();
+    setPendingQrScan(scan);
+    openSheet("quick_add");
+    triggerHaptic("click");
+    showMobileToast(
+      scan.kind === "totp" ? "已识别 2FA 令牌，进入速录回填" : "已识别 Wi-Fi 凭据，进入速录",
+      "success",
+    );
+    return true;
+  }
+
+  async function invokeNativeScan(): Promise<void> {
+    qrScanBusy = true;
+    qrScanError = "";
+    try {
+      if (!isTauriAndroidRuntime()) {
+        qrScanError = "当前为离线预览，无法打开真机相机；请粘贴码内容或点演练";
+        triggerHaptic("error");
+        showMobileToast("无真机相机：请手动粘贴或演练扫码", "warn", 2200);
+        return;
+      }
+      const { invoke } = await import("@tauri-apps/api/core");
+      const raw = await invoke<unknown>(KOTLIN_PLUGIN_METHODS.CAMERAX_SCAN);
+      const text =
+        typeof raw === "string"
+          ? raw
+          : raw && typeof raw === "object"
+            ? String(
+                (raw as Record<string, unknown>).raw ??
+                  (raw as Record<string, unknown>).text ??
+                  (raw as Record<string, unknown>).payload ??
+                  "",
+              )
+            : "";
+      if (!text) {
+        qrScanError = "真机相机未返回码内容，请重试或手动粘贴";
+        triggerHaptic("error");
+        return;
+      }
+      acceptQrRaw(text);
+    } catch {
+      qrScanError = "真机相机调用失败，请重试或手动粘贴码内容";
+      triggerHaptic("error");
+      showMobileToast("真机相机未返回结果", "warn", 2200);
+    } finally {
+      qrScanBusy = false;
+    }
   }
 
   function startColdStartDrill(): void {
@@ -371,31 +535,78 @@
   </div>
 </DetentSheet>
 
-<!-- 4. 扫码 Sheet -->
+<!-- 4. 扫码 Sheet（RD02 Wave 3 降级：关 Sheet 后经 pendingQrScan 交接晶片，零透底变形） -->
 <DetentSheet
   open={topSheet === "qr_scanner"}
   title="扫 2FA / Wi-Fi 二维码"
-  subtitle="真机调用系统相机（当前为离线预览模式）"
-  initialDetent={38}
-  onClose={() => closeTopSheet()}
+  subtitle="真机调用系统相机 · 离线预览可粘贴或演练"
+  initialDetent={65}
+  onClose={() => {
+    qrManualPayload = "";
+    qrScanError = "";
+    closeTopSheet();
+  }}
   testId="qr-scanner-sheet"
 >
-  <div class="space-y-3 py-2 text-center">
+  <div class="space-y-3 py-2">
     <p class="text-[13px]" style="color: var(--ink-secondary);">
-      当前预览无法打开真机相机，可一键演练识别 2FA 二维码并跳转速录。
+      真机运行时打开系统相机扫码；浏览器预览无相机时，请粘贴码内容或一键演练。识别成功后先关闭本页，再进入速录晶片回填，密钥不落盘展示。
     </p>
     <button
       type="button"
       class="touch-target w-full rounded-2xl font-semibold text-[13.5px] m3-press"
       style="background-color: var(--accent); color: var(--accent-ink);"
-      onclick={() => {
-        closeTopSheet();
-        openSheet("quick_add");
-        showMobileToast("已识别 2FA 二维码，进入速录", "success");
-      }}
+      onclick={() => void invokeNativeScan()}
+      disabled={qrScanBusy}
+      data-qr-native-scan
     >
-      演练识别并进入速录
+      {qrScanBusy ? "正在打开真机相机…" : "打开真机相机扫码"}
     </button>
+
+    <input
+      type="text"
+      bind:value={qrManualPayload}
+      placeholder="粘贴 otpauth:// 或 WIFI: 码内容"
+      class="w-full h-12 rounded-2xl border px-4 text-[13px] mono"
+      style="background-color: var(--surface-elevated); border-color: var(--hairline-strong); color: var(--ink);"
+      data-qr-manual-input
+    />
+    <button
+      type="button"
+      class="touch-target w-full rounded-2xl border font-semibold text-[13.5px] m3-press"
+      style="background-color: var(--surface-elevated); border-color: var(--accent); color: var(--accent);"
+      onclick={() => acceptQrRaw(qrManualPayload)}
+      data-qr-manual-parse
+    >
+      解析并进入速录回填
+    </button>
+
+    <div class="grid grid-cols-2 gap-2">
+      <button
+        type="button"
+        class="touch-target rounded-2xl border text-[13px] font-semibold m3-press"
+        style="background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
+        onclick={() => acceptQrRaw(DRILL_TOTP)}
+        data-qr-drill-totp
+      >
+        演练 2FA 码
+      </button>
+      <button
+        type="button"
+        class="touch-target rounded-2xl border text-[13px] font-semibold m3-press"
+        style="background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
+        onclick={() => acceptQrRaw(DRILL_WIFI)}
+        data-qr-drill-wifi
+      >
+        演练 Wi-Fi 码
+      </button>
+    </div>
+
+    {#if qrScanError}
+      <p class="text-[12.5px]" style="color: var(--err);" role="status" data-qr-scan-error>
+        {qrScanError}
+      </p>
+    {/if}
   </div>
 </DetentSheet>
 

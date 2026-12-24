@@ -34,6 +34,8 @@
 
   const currency = $derived<CurrencyCode>(mobileState.ledgerCurrency);
   let selectedDomain = $state<ServiceDomain | null>(null);
+  let ledgerView = $state<"donut" | "stack">("donut");
+  let selectedCardId = $state<string | null>(null);
 
   const scopeId = $derived(mobileState.activeProfileId ?? "all");
   const report = $derived(getScopedLedgerReport(scopeId, currency));
@@ -110,6 +112,37 @@
     selectedDomain = selectedDomain === dom ? null : dom;
     triggerHaptic("tick");
   }
+
+  // 叠卡视图：按月支出降序严格封顶 4 张（对齐桌面 FocusCardDeckMaxVisible 口径）
+  const stackDomains = $derived(
+    [...nonZeroDomains].sort((a, b) => b.monthly_minor - a.monthly_minor).slice(0, 4),
+  );
+
+  const selectedCard = $derived(cards.find((c) => c.id === selectedCardId) ?? null);
+  const linkedUpcomingCount = $derived(
+    selectedCardId
+      ? report.upcoming_30d.filter((u) => u.payment_method_id === selectedCardId).length
+      : 0,
+  );
+  const ledgerLiveText = $derived.by(() => {
+    if (selectedCard) {
+      return `已轻触尾号 ${selectedCard.tail4} 的卡，未来 30 天续费中 ${linkedUpcomingCount} 项归属此卡并已高亮`;
+    }
+    if (selectedDomain) {
+      return `已选中${getServiceDomainLabel(selectedDomain, "zh")}，显示 ${drilledPaidSubs.length} 项精确付费明细`;
+    }
+    return "";
+  });
+
+  function toggleLedgerView(view: "donut" | "stack"): void {
+    ledgerView = view;
+    triggerHaptic("tick");
+  }
+
+  function toggleCardLink(cardId: string): void {
+    selectedCardId = selectedCardId === cardId ? null : cardId;
+    triggerHaptic("tick");
+  }
 </script>
 
 <div class="space-y-4" data-testid="vault-ledger-tab" data-ledger-currency={currency}>
@@ -170,21 +203,52 @@
     style="background-color: var(--surface);"
     data-ledger-donut-card
   >
-    <div class="flex items-center justify-between">
+    <div class="flex items-center justify-between gap-2">
       <span class="text-[13px] font-semibold">服务域支出分布（点击下钻）</span>
-      {#if selectedDomain}
+      <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="账本视图切换">
         <button
           type="button"
-          class="touch-target min-h-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
-          style="color: var(--accent);"
-          onclick={() => (selectedDomain = null)}
+          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] border text-[12px] font-semibold m3-press"
+          style="
+            background-color: {ledgerView === 'donut' ? 'var(--accent)' : 'var(--surface-elevated)'};
+            color: {ledgerView === 'donut' ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
+            border-color: {ledgerView === 'donut' ? 'var(--accent)' : 'var(--hairline)'};
+          "
+          aria-pressed={ledgerView === "donut"}
+          onclick={() => toggleLedgerView("donut")}
+          data-ledger-view-btn="donut"
         >
-          清除选中
+          环图
         </button>
-      {/if}
+        <button
+          type="button"
+          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] border text-[12px] font-semibold m3-press"
+          style="
+            background-color: {ledgerView === 'stack' ? 'var(--accent)' : 'var(--surface-elevated)'};
+            color: {ledgerView === 'stack' ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
+            border-color: {ledgerView === 'stack' ? 'var(--accent)' : 'var(--hairline)'};
+          "
+          aria-pressed={ledgerView === "stack"}
+          onclick={() => toggleLedgerView("stack")}
+          data-ledger-view-btn="stack"
+        >
+          叠卡
+        </button>
+        {#if selectedDomain}
+          <button
+            type="button"
+            class="touch-target min-h-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+            style="color: var(--accent);"
+            onclick={() => (selectedDomain = null)}
+          >
+            清除选中
+          </button>
+        {/if}
+      </div>
     </div>
 
-    <div class="flex items-center gap-4">
+    {#if ledgerView === "donut"}
+    <div class="flex items-center gap-4" data-ledger-donut>
       <svg width="140" height="140" viewBox="0 0 132 132" class="shrink-0" shape-rendering="geometricPrecision">
         <circle cx="66" cy="66" r="54" fill="none" stroke="var(--hairline)" stroke-width="14" />
         <g transform="rotate(-90 66 66)">
@@ -247,6 +311,43 @@
       </div>
     </div>
 
+    {:else}
+      <!-- 叠卡视图：封顶 4 张，每级露头 48px（64px 卡高 - 16px 叠压，>=40px 且触控达标），轻触走既有域下钻 -->
+      <div class="space-y-0" data-ledger-stack>
+        {#if stackDomains.length === 0}
+          <div class="text-[12.5px] py-2" style="color: var(--ink-muted);">暂无付费订阅支出</div>
+        {:else}
+          {#each stackDomains as seg, idx (seg.domain)}
+            <button
+              type="button"
+              class="ledger-stack-card w-full h-[64px] px-3.5 flex items-center justify-between gap-2 text-left rounded-[var(--mr-control,12px)] border m3-press"
+              style="
+                position: relative;
+                z-index: {10 - idx};
+                margin-top: {idx === 0 ? '0px' : '-16px'};
+                background-color: {selectedDomain === seg.domain ? 'var(--accent-soft)' : 'var(--surface-elevated)'};
+                border-color: {selectedDomain === seg.domain ? 'var(--accent)' : 'var(--hairline)'};
+              "
+              aria-pressed={selectedDomain === seg.domain}
+              onclick={() => toggleDomainDrill(seg.domain)}
+              data-ledger-stack-card={seg.domain}
+              data-stack-peek="48"
+              data-domain-sub-count={seg.subscription_count}
+            >
+              <span class="flex items-center gap-2 min-w-0">
+                <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background-color: {DOMAIN_COLORS[seg.domain] || '#CAA862'};"></span>
+                <span class="text-[12.5px] font-semibold truncate">{getServiceDomainLabel(seg.domain, "zh")}</span>
+                <span class="text-[12px] mono" style="color: var(--ink-muted);">{seg.subscription_count} 项</span>
+              </span>
+              <span class="text-[12.5px] mono font-semibold whitespace-nowrap">
+                {formatDisambiguatedCurrency(seg.monthly_minor, currency)}
+              </span>
+            </button>
+          {/each}
+        {/if}
+      </div>
+    {/if}
+
     <!-- 精确付费下钻芯片（严格等于 subscription_count） -->
     {#if selectedDomain}
       <div class="pt-2.5 border-t space-y-2" style="border-color: var(--hairline);" data-ledger-drill-list={selectedDomain}>
@@ -283,46 +384,69 @@
     style="background-color: var(--surface);"
     data-ledger-card-loads
   >
-    <div class="text-[13px] font-semibold">单卡月度扣款负荷（轻触穿透）</div>
+    <div class="text-[13px] font-semibold">单卡月度扣款负荷（轻触联动下方续费 · 目录按钮穿透）</div>
+    {#if selectedCard}
+      <div class="text-[12px]" style="color: var(--accent);" data-ledger-selected-card-hint>
+        已联动尾号 {selectedCard.tail4} 的卡，下方续费已同步高亮，再次轻触取消
+      </div>
+    {/if}
     <div class="divide-y" style="border-color: var(--hairline);">
       {#each cards as card (card.id)}
         {@const load = report.card_loads.find((b) => b.payment_method_id === card.id)}
         {@const mMinor = load?.monthly_minor ?? 0}
         {@const pct = Math.min(100, Math.round((mMinor / maxCardMonthly) * 100))}
-        <button
-          type="button"
-          class="w-full min-h-[52px] py-3 px-1 text-left space-y-2 border-b last:border-b-0 m3-press"
-          style="
-            background-color: transparent;
-            border-color: var(--hairline);
-          "
-          onclick={() => jumpToVaultByCard(card.id)}
-          data-ledger-card-row={card.id}
+        {@const isLinkedCard = selectedCardId === card.id}
+        <div
+          class="flex items-stretch gap-1 border-b last:border-b-0"
+          style="border-color: var(--hairline);"
         >
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 min-w-0">
-              <span class="text-[13px] font-semibold truncate">{card.bankName}</span>
-              <span class="text-[12px] mono font-semibold shrink-0 whitespace-nowrap" style="color: var(--ink-secondary);" data-card-tail4={card.tail4}>•••• {card.tail4}</span>
+          <button
+            type="button"
+            class="ledger-linkable flex-1 min-w-0 min-h-[52px] py-3 px-2 text-left space-y-2 rounded-[var(--mr-control,12px)] border m3-press"
+            style="
+              background-color: {isLinkedCard ? 'var(--accent-soft)' : 'transparent'};
+              border-color: {isLinkedCard ? 'var(--accent)' : 'transparent'};
+            "
+            aria-pressed={isLinkedCard}
+            onclick={() => toggleCardLink(card.id)}
+            data-ledger-card-row={card.id}
+            data-card-linked={isLinkedCard ? "true" : "false"}
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[13px] font-semibold truncate">{card.bankName}</span>
+                <span class="text-[12px] mono font-semibold shrink-0 whitespace-nowrap" style="color: var(--ink-secondary);" data-card-tail4={card.tail4}>•••• {card.tail4}</span>
+              </div>
+              <span class="text-[12.5px] mono font-semibold shrink-0 whitespace-nowrap">
+                {formatDisambiguatedCurrency(mMinor, currency)}/月
+              </span>
             </div>
-            <span class="text-[12.5px] mono font-semibold shrink-0 whitespace-nowrap">
-              {formatDisambiguatedCurrency(mMinor, currency)}/月
-            </span>
-          </div>
-          <div class="h-[5px] w-full rounded-full overflow-hidden" style="background-color: var(--surface-well);">
-            <div
-              class="h-full rounded-full"
-              style="
-                width: {pct}%;
-                background-color: {card.status === 'expired' ? 'var(--err)' : 'var(--accent)'};
-              "
-            ></div>
-          </div>
-          {#if card.status === "expired"}
-            <div class="flex items-center text-[12px]" style="color: var(--err);">
-              <span class="rounded px-1.5 py-0.5 text-[12px] font-semibold" style="background-color: var(--err-soft); color: var(--err);">已过期 · 建议尽快换绑</span>
+            <div class="h-[5px] w-full rounded-full overflow-hidden" style="background-color: var(--surface-well);">
+              <div
+                class="h-full rounded-full"
+                style="
+                  width: {pct}%;
+                  background-color: {card.status === 'expired' ? 'var(--err)' : 'var(--accent)'};
+                "
+              ></div>
             </div>
-          {/if}
-        </button>
+            {#if card.status === "expired"}
+              <div class="flex items-center text-[12px]" style="color: var(--err);">
+                <span class="rounded px-1.5 py-0.5 text-[12px] font-semibold" style="background-color: var(--err-soft); color: var(--err);">已过期 · 建议尽快换绑</span>
+              </div>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="touch-target min-h-[48px] min-w-[48px] shrink-0 self-center px-2 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+            style="color: var(--accent);"
+            aria-label={`穿透到 ${card.bankName} 目录`}
+            onclick={() => jumpToVaultByCard(card.id)}
+            data-ledger-card-jump={card.id}
+          >
+            目录 ›
+          </button>
+        </div>
       {/each}
     </div>
   </section>
@@ -342,15 +466,23 @@
           {@const urgent = up.days_until <= 7}
           {@const card = cards.find((c) => c.id === up.payment_method_id)}
           {@const rawSub = vaultStore.subscriptions.find((s) => s.id === up.subscription_id)}
+          {@const linkedToSelectedCard = Boolean(selectedCardId) && up.payment_method_id === selectedCardId}
+          {@const dimmedBySelectedCard = Boolean(selectedCardId) && !linkedToSelectedCard}
           <button
             type="button"
-            class="min-h-[56px] w-full py-2.5 px-1 flex items-center justify-between gap-2 text-left border-b last:border-b-0 m3-press"
-            style="background-color: transparent; border-color: var(--hairline);"
+            class="ledger-linkable min-h-[56px] w-full py-2.5 px-2 flex items-center justify-between gap-2 text-left border-b last:border-b-0 m3-press"
+            style="
+              background-color: {linkedToSelectedCard ? 'var(--accent-soft)' : 'transparent'};
+              border-color: {linkedToSelectedCard ? 'var(--accent)' : 'var(--hairline)'};
+              opacity: {dimmedBySelectedCard ? 0.42 : 1};
+            "
             onclick={() => {
               mobileState.selectedAccountId = up.account_id;
               openSheet("account_detail");
             }}
             data-upcoming-item={up.subscription_id}
+            data-upcoming-linked={linkedToSelectedCard ? "true" : "false"}
+            data-upcoming-dimmed={dimmedBySelectedCard ? "true" : "false"}
           >
             <div class="flex items-center gap-2.5 min-w-0">
               <MobileBrandBadge platformId={up.platform_id || "custom"} size="sm" />
@@ -380,4 +512,38 @@
       </div>
     {/if}
   </section>
+
+  <div class="ledger-sr-only" aria-live="polite" data-ledger-live>{ledgerLiveText}</div>
 </div>
+
+<style>
+  .ledger-linkable {
+    transition:
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .ledger-stack-card {
+    transition:
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      transform var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .ledger-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ledger-linkable,
+    .ledger-stack-card {
+      transition: none;
+    }
+  }
+</style>
