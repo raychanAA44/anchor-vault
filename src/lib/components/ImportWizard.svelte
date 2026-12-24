@@ -49,6 +49,8 @@
     ImportTargetField,
   } from "../types";
   import { entityTypeLabel } from "../i18n";
+  import CxfMigrationPanel from "./import/CxfMigrationPanel.svelte";
+  import VernierTabs from "./shared/VernierTabs.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -200,6 +202,11 @@
     return [{ name: "CSV", extensions: ["csv"] }];
   }
 
+  let topTab = $state<"classic" | "cxf">("classic");
+  const topTabs = $derived([
+    { key: "classic", label: zh ? "常规文件导入" : "Standard import" },
+    { key: "cxf", label: zh ? "FIDO CXF 2 步迁移" : "FIDO CXF 2-step" },
+  ]);
   let view = $state<"wizard" | "history">("wizard");
   let step = $state(1);
   let format = $state<ImportSourceFormat>("csv");
@@ -232,6 +239,12 @@
   const includedCount = $derived(
     (preview?.preview_items ?? []).filter((r) => !excluded.includes(r.row_number)).length,
   );
+
+  function switchTopTab(next: "classic" | "cxf"): void {
+    if (topTab === next) return;
+    topTab = next;
+    stepError = null;
+  }
 
   function errMsg(raw: unknown): string {
     if (raw && typeof raw === "object") {
@@ -534,19 +547,33 @@
         <span class="f-mono iw-sub">{zh ? "极简 2 步 · 本地离线解析" : "2-step · local offline import"}</span>
       </div>
       <span class="iw-head-actions">
-        <div class="seg" role="tablist" aria-label={zh ? "导入视图" : "Import views"}>
-          <button class="seg-b" class:on={view === "wizard"} role="tab" aria-selected={view === "wizard"} onclick={() => { view = "wizard"; }}>{zh ? "新建导入" : "New import"}</button>
-          <button class="seg-b" class:on={view === "history"} role="tab" aria-selected={view === "history"} onclick={() => { view = "history"; void refreshHistory(); }}>{zh ? "导入历史与回滚" : "History and rollback"}</button>
-        </div>
+        {#if topTab === "classic"}
+          <div class="seg" role="tablist" aria-label={zh ? "导入视图" : "Import views"}>
+            <button class="seg-b" class:on={view === "wizard"} role="tab" aria-selected={view === "wizard"} onclick={() => { view = "wizard"; }}>{zh ? "新建导入" : "New import"}</button>
+            <button class="seg-b" class:on={view === "history"} role="tab" aria-selected={view === "history"} onclick={() => { view = "history"; void refreshHistory(); }}>{zh ? "导入历史与回滚" : "History and rollback"}</button>
+          </div>
+        {/if}
         <button class="lnk btn-xs" onclick={() => closeDrawer(true)} aria-label={zh ? "关闭" : "Close"}>{zh ? "收起" : "Collapse"}</button>
       </span>
     </header>
+
+    <div class="iw-track-tabs">
+      <VernierTabs
+        items={topTabs}
+        activeKey={topTab}
+        onSelect={(k) => { switchTopTab(k === "cxf" ? "cxf" : "classic"); }}
+        ariaLabel={zh ? "导入模式" : "Import modes"}
+        size="compact"
+      />
+    </div>
 
     {#if isPreview}
       <div class="iw-note">{zh ? "离线预览模式 · 当前操作不会写入本地金库" : "Offline preview mode · Changes will not persist"}</div>
     {/if}
 
-    {#if view === "history"}
+    {#if topTab === "cxf"}
+      <CxfMigrationPanel active={navigationStore.activeDrawer === "import_wizard" && !appState.locked} />
+    {:else if view === "history"}
       <div class="iw-body">
         <div class="iw-row">
           <span class="f-mono iw-count">{zh ? `共 ${vaultStore.importBatches.length} 批次` : `${vaultStore.importBatches.length} batches`}</span>
@@ -944,6 +971,10 @@
   .iw-title strong { font-size: 13px; color: var(--t-1); }
   .iw-sub { font-size: 11.5px; color: var(--t-4); line-height: 1.45; }
   .iw-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .iw-track-tabs {
+    display: flex; align-items: center; padding: 2px 12px 0;
+    border-bottom: 1px solid var(--l-1); flex: none; min-width: 0;
+  }
   .iw-note {
     padding: 5px 12px; border-bottom: 1px solid var(--l-1);
     font-size: 11.5px; line-height: 1.45; color: var(--t-3); background: var(--bg-0);

@@ -26,6 +26,8 @@
   import type { QuickAddAccountRecord, RecoveryArtifactType } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
+  import VernierTabs from "../shared/VernierTabs.svelte";
+  import SovereignResilienceTab from "./SovereignResilienceTab.svelte";
 
   let {
     open = false,
@@ -74,6 +76,15 @@
 
   let drawerEl = $state<HTMLElement | null>(null);
   let historyExpanded = $state(true);
+  let recoveryTab = $state<"account" | "sovereign">("account");
+  const recoveryTabs = $derived([
+    { key: "account", label: zh ? "账号 5 态应急" : "Account 5-state" },
+    { key: "sovereign", label: zh ? "主权分片与家庭共享" : "Sovereign shards & share" },
+  ]);
+
+  $effect(() => {
+    if (!open || appState.locked || appState.privacyCurtainActive) recoveryTab = "account";
+  });
 
   $effect(() => {
     if (open && liveAccount && !appState.locked && !appState.privacyCurtainActive) {
@@ -258,7 +269,20 @@
         </button>
       </header>
 
+      <div class="rk-tabs">
+        <VernierTabs
+          items={recoveryTabs}
+          activeKey={recoveryTab}
+          onSelect={(k) => { recoveryTab = k === "sovereign" ? "sovereign" : "account"; }}
+          ariaLabel={zh ? "找回与支持包模式" : "Recovery kit modes"}
+          size="compact"
+        />
+      </div>
+
       <div class="rk-body">
+        {#if recoveryTab === "sovereign"}
+          <SovereignResilienceTab active={open && recoveryTab === "sovereign" && !appState.locked} />
+        {:else}
         <!-- 顶部 2026 平台防坑红线微条 -->
         {#if policyInfo.redline}
           <div class="rk-redline-bar" data-rk-policy-redline>
@@ -626,6 +650,7 @@
             </button>
           </div>
         </section>
+        {/if}
       </div>
     </div>
   </div>
@@ -708,6 +733,14 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+  .rk-tabs {
+    display: flex;
+    align-items: center;
+    padding: 2px 18px 0;
+    border-bottom: 1px solid var(--l-1);
+    flex: none;
+    min-width: 0;
   }
   .rk-redline-bar {
     display: flex;
