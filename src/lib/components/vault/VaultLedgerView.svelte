@@ -15,6 +15,7 @@
   import type { CurrencyCode, ServiceDomain } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
+  import LedgerSpendGuardCard from "./LedgerSpendGuardCard.svelte";
   import { OdometerNumber, StaticNumericTransition } from "../../shared-ux/shared-ui";
 
   let {
@@ -120,6 +121,44 @@
     return m;
   });
 
+  // WO-UX-D2-01 · Wave 3 跨列悬停/焦点联动：左列扇区/图例/单卡负荷行 ↔ 右列 30 天续费项双向高亮
+  let domainView = $state<"donut" | "stack">("donut");
+  let hoverDomain = $state<ServiceDomain | null>(null);
+  let hoverCardId = $state<string | null>(null);
+  let hoverRenewalId = $state<string | null>(null);
+
+  const renewalHoverItem = $derived(
+    hoverRenewalId !== null
+      ? ledger.upcoming_30d.find((i) => i.subscription_id === hoverRenewalId) ?? null
+      : null,
+  );
+
+  const renewalHoverDomain = $derived<ServiceDomain | null>(
+    renewalHoverItem !== null
+      ? accountDomainById.get(renewalHoverItem.account_id) ?? renewalHoverItem.domain
+      : null,
+  );
+
+  const linkDomain = $derived<ServiceDomain | null>(hoverDomain ?? renewalHoverDomain);
+  const linkCard = $derived<string | null>(
+    hoverCardId ?? renewalHoverItem?.payment_method_id ?? null,
+  );
+  const effectiveDomain = $derived<ServiceDomain | null>(selectedDomain ?? linkDomain);
+
+  const stackDomains = $derived(
+    [...donutSegments].sort((a, b) => b.monthly_minor - a.monthly_minor).slice(0, 4),
+  );
+
+  const linkAnnounce = $derived.by(() => {
+    if (hoverRenewalId !== null)
+      return zh ? "已高亮该续费项关联的服务域与扣款卡" : "Highlighted the domain and card linked to this renewal";
+    if (hoverDomain !== null)
+      return zh ? "已高亮该服务域在未来 30 天的续费项" : "Highlighted 30-day renewals for this domain";
+    if (hoverCardId !== null)
+      return zh ? "已高亮该扣款卡在未来 30 天的续费项" : "Highlighted 30-day renewals for this card";
+    return "";
+  });
+
   const maxCardMonthly = $derived(
     Math.max(1, ...ledger.card_loads.map((c) => c.monthly_minor)),
   );
@@ -175,17 +214,65 @@
     <section class="vl-card" aria-label={zh ? "6 大服务域支出占比" : "Spend by service domain"}>
       <header class="vl-card-head">
         <h3>{zh ? "6 大服务域支出占比" : "Spend by Service Domain"}</h3>
-        {#if drilledDomain}
-          <button type="button" class="vl-back-btn" onclick={() => { selectedDomain = null; }}>
-            <VaultIcon name="close" size={11} />
-            <span>{zh ? "返回 6 域总览" : "Back to all"}</span>
-          </button>
-        {:else}
-          <span class="vl-head-hint">{zh ? "点击扇区或图例下钻子类" : "Click slice to drill down"}</span>
-        {/if}
+        <div class="vl-head-right">
+          <div class="vl-view-toggle" role="group" aria-label={zh ? "占比视图切换" : "Spend view"}>
+            <button
+              type="button"
+              class="vl-view-btn"
+              class:active={domainView === "donut"}
+              aria-pressed={domainView === "donut"}
+              onclick={() => { domainView = "donut"; }}
+            >{zh ? "环图" : "Donut"}</button>
+            <button
+              type="button"
+              class="vl-view-btn"
+              class:active={domainView === "stack"}
+              aria-pressed={domainView === "stack"}
+              onclick={() => { domainView = "stack"; }}
+            >{zh ? "叠卡" : "Stack"}</button>
+          </div>
+          {#if drilledDomain}
+            <button type="button" class="vl-back-btn" onclick={() => { selectedDomain = null; }}>
+              <VaultIcon name="close" size={11} />
+              <span>{zh ? "返回 6 域总览" : "Back to all"}</span>
+            </button>
+          {:else}
+            <span class="vl-head-hint">{zh ? "点击扇区或图例下钻子类" : "Click slice to drill down"}</span>
+          {/if}
+        </div>
       </header>
 
       <div class="vl-donut-row">
+        {#if domainView === "stack"}
+          <div class="vl-stack-box" role="group" aria-label={zh ? "服务域支出叠卡" : "Domain spend stack"}>
+            {#if stackDomains.length === 0}
+              <div class="vl-empty">{zh ? "暂无支出占比" : "No spend yet"}</div>
+            {:else}
+              {#each stackDomains as seg, i (seg.domain)}
+                <button
+                  type="button"
+                  class="vl-stack-card"
+                  class:active={selectedDomain === seg.domain}
+                  class:link-active={linkDomain === seg.domain}
+                  style={`left:${i * 44}px; z-index:${stackDomains.length - i};`}
+                  aria-label={`${seg.label} ${formatDisambiguatedCurrency(seg.monthly_minor, targetCurrency)} ${Math.round(seg.share_ratio * 100)}%`}
+                  onclick={() => toggleDomain(seg.domain)}
+                  onmouseenter={() => { hoverDomain = seg.domain; }}
+                  onmouseleave={() => { hoverDomain = null; }}
+                  onfocus={() => { hoverDomain = seg.domain; }}
+                  onblur={() => { hoverDomain = null; }}
+                >
+                  <span class="vl-stack-strip" style={`background:${seg.color}`}></span>
+                  <span class="vl-stack-body">
+                    <span class="vl-stack-name">{seg.label}</span>
+                    <span class="vl-stack-amt f-mono">{formatDisambiguatedCurrency(seg.monthly_minor, targetCurrency)} / {zh ? "月" : "mo"}</span>
+                    <span class="vl-stack-pct f-mono">{Math.round(seg.share_ratio * 100)}% · {seg.count} {zh ? "项" : "items"}</span>
+                  </span>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        {:else}
         <div class="vl-svg-box">
           <svg viewBox="0 0 220 220" width="188" height="188" role="img" aria-label={zh ? "服务域支出环图" : "Domain spend donut"}>
             <circle cx="110" cy="110" r={RADIUS} fill="none" stroke="var(--l-1)" stroke-width="24" />
@@ -200,12 +287,16 @@
                 stroke-dasharray={seg.dasharray}
                 stroke-dashoffset={seg.dashoffset}
                 transform="rotate(-90 110 110)"
-                opacity={selectedDomain && selectedDomain !== seg.domain ? 0.35 : 1}
+                opacity={effectiveDomain && effectiveDomain !== seg.domain ? 0.35 : 1}
                 class="vl-arc"
                 role="button"
                 tabindex="0"
                 aria-label={`${seg.label} ${formatDisambiguatedCurrency(seg.monthly_minor, targetCurrency)}`}
                 onclick={() => toggleDomain(seg.domain)}
+                onmouseenter={() => { hoverDomain = seg.domain; }}
+                onmouseleave={() => { hoverDomain = null; }}
+                onfocus={() => { hoverDomain = seg.domain; }}
+                onblur={() => { hoverDomain = null; }}
                 onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleDomain(seg.domain); } }}
               />
             {/each}
@@ -215,6 +306,7 @@
             </text>
           </svg>
         </div>
+        {/if}
 
         <div class="vl-legend">
           {#each donutSegments as seg (seg.domain)}
@@ -222,8 +314,14 @@
               type="button"
               class="vl-leg-row"
               class:active={selectedDomain === seg.domain}
+              class:link-active={linkDomain === seg.domain}
+              class:link-dim={linkDomain !== null && linkDomain !== seg.domain}
               data-ledger-domain={seg.domain}
               onclick={() => toggleDomain(seg.domain)}
+              onmouseenter={() => { hoverDomain = seg.domain; }}
+              onmouseleave={() => { hoverDomain = null; }}
+              onfocus={() => { hoverDomain = seg.domain; }}
+              onblur={() => { hoverDomain = null; }}
             >
               <span class="vl-leg-dot" style={`background:${seg.color}`}></span>
               <span class="vl-leg-name">{seg.label}</span>
@@ -275,7 +373,14 @@
             <button
               type="button"
               class="vl-load-row"
+              class:link-active={linkCard === load.payment_method_id}
+              class:link-dim={linkCard !== null && linkCard !== load.payment_method_id}
+              data-load-card={load.payment_method_id}
               onclick={() => onFilterByCard?.(load.payment_method_id)}
+              onmouseenter={() => { hoverCardId = load.payment_method_id; }}
+              onmouseleave={() => { hoverCardId = null; }}
+              onfocus={() => { hoverCardId = load.payment_method_id; }}
+              onblur={() => { hoverCardId = null; }}
             >
               <div class="vl-load-top">
                 <span class="vl-load-name">{cardDisplayName(load.payment_method_id)}</span>
@@ -305,16 +410,32 @@
             <div class="vl-empty">{zh ? "未来 30 天暂无待扣款订阅" : "No renewals due in 30 days"}</div>
           {:else}
             {#each ledger.upcoming_30d as item (item.subscription_id)}
-              {@const itemDomain = accountDomainById.get(item.account_id)}
+              {@const itemDomain = accountDomainById.get(item.account_id) ?? item.domain}
               {@const isDomainMatch = selectedDomain !== null && itemDomain === selectedDomain}
               {@const isDomainDim = selectedDomain !== null && itemDomain !== selectedDomain}
+              {@const isLinkMatch =
+                hoverRenewalId === item.subscription_id ||
+                (linkDomain !== null && itemDomain === linkDomain) ||
+                (linkCard !== null && item.payment_method_id === linkCard)}
+              {@const isLinkDim = !isLinkMatch && (linkDomain !== null || linkCard !== null)}
               <div
                 class="vl-ren-row"
                 class:urgent={item.days_until <= 7}
                 class:domain-match={isDomainMatch}
                 class:domain-dim={isDomainDim}
+                class:link-match={isLinkMatch}
+                class:link-dim={isLinkDim}
+                role="option"
+                aria-selected={isLinkMatch}
+                tabindex="0"
                 data-renewal-domain={itemDomain ?? ""}
+                data-renewal-card={item.payment_method_id ?? ""}
                 data-renewal-match={selectedDomain === null ? "none" : isDomainMatch ? "true" : "false"}
+                data-link-match={isLinkMatch ? "true" : "false"}
+                onmouseenter={() => { hoverRenewalId = item.subscription_id; }}
+                onmouseleave={() => { hoverRenewalId = null; }}
+                onfocus={() => { hoverRenewalId = item.subscription_id; }}
+                onblur={() => { hoverRenewalId = null; }}
               >
                 <BrandLogo platformId={item.platform_id} name={item.label} size="sm" />
                 <div class="vl-ren-meta">
@@ -336,6 +457,11 @@
       </section>
     </div>
   </div>
+
+  <!-- WO-UX-D2-01 · Spend Guard 情境归位：账本底沿通栏紧凑条（默认折叠，不打破双列齐平） -->
+  <LedgerSpendGuardCard />
+
+  <span class="vl-sr-only" aria-live="polite">{linkAnnounce}</span>
 </div>
 
 <style>
@@ -491,6 +617,125 @@
     font-size: 11px;
     cursor: pointer;
   }
+  .vl-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .vl-view-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--bg-in);
+    border: none;
+  }
+  :global([data-theme="light"]) .vl-view-toggle {
+    background: #E5DFD2;
+  }
+  .vl-view-btn {
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t-2);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .vl-view-btn:hover:not(.active) {
+    color: var(--t-1);
+    background: var(--hov);
+  }
+  .vl-view-btn.active {
+    background: var(--gold);
+    color: var(--gold-ink);
+  }
+
+  /* WO-UX-D2-01 · 叠卡视图：最多 4 张微缩服务域卡，横向叠放每卡露头 44px，纯 transform 微抬 */
+  .vl-stack-box {
+    flex: 0 0 282px;
+    max-width: 100%;
+    height: 188px;
+    position: relative;
+    min-width: 0;
+  }
+  .vl-stack-card {
+    position: absolute;
+    top: 10px;
+    width: 150px;
+    height: 168px;
+    padding: 0;
+    border: 1px solid var(--l-1);
+    border-radius: 12px;
+    background: var(--bg-1);
+    color: var(--t-1);
+    box-shadow: var(--dark-ridge);
+    overflow: hidden;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    transition:
+      transform var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  :global([data-theme="light"]) .vl-stack-card {
+    background: #F6F2EA;
+    border: 1px solid rgba(26, 25, 23, 0.08);
+    box-shadow: 0 2px 10px rgba(26, 25, 23, 0.05);
+  }
+  .vl-stack-card:hover,
+  .vl-stack-card:focus-visible {
+    transform: translateY(-6px);
+  }
+  .vl-stack-card.active {
+    border-color: var(--gold);
+    box-shadow: inset 0 0 0 1px var(--gold), var(--dark-ridge);
+  }
+  .vl-stack-card.link-active {
+    border-color: var(--gold);
+  }
+  .vl-stack-strip {
+    display: block;
+    height: 8px;
+    flex-shrink: 0;
+  }
+  .vl-stack-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    min-width: 0;
+  }
+  .vl-stack-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--t-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .vl-stack-amt {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--gold);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .vl-stack-pct {
+    font-size: 11px;
+    color: var(--t-3);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 
   .vl-donut-row {
     display: flex;
@@ -505,7 +750,7 @@
   }
   .vl-arc {
     cursor: pointer;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vl-center-k {
     font-size: 11px;
@@ -540,7 +785,18 @@
     font-size: 12.5px;
     text-align: left;
     cursor: pointer;
-    transition: background-color 140ms ease, border-radius 140ms ease;
+    transition:
+      background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  .vl-leg-row.link-active {
+    background: var(--act);
+    border-radius: var(--r-control, 7px);
+    box-shadow: inset 2px 0 0 var(--gold);
+  }
+  .vl-leg-row.link-dim {
+    opacity: 0.42;
   }
   .vl-leg-row:last-child {
     border-bottom: none;
@@ -646,7 +902,10 @@
     border-bottom: 1px solid var(--l-1);
     border-radius: 0;
     background: transparent;
-    transition: opacity var(--av-t2, 165ms) ease, background-color 140ms ease, border-radius 140ms ease;
+    transition:
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vl-ren-row:last-child {
     border-bottom: none;
@@ -662,6 +921,19 @@
   }
   .vl-ren-row.domain-dim {
     opacity: 0.34;
+  }
+  .vl-ren-row.link-match {
+    border-radius: 8px;
+    box-shadow: inset 2px 0 0 var(--gold);
+    background: var(--act);
+    opacity: 1;
+  }
+  .vl-ren-row.link-dim {
+    opacity: 0.42;
+  }
+  .vl-ren-row:focus-visible {
+    outline: 1px solid var(--gold);
+    outline-offset: -1px;
   }
   .vl-ren-meta {
     min-width: 0;
@@ -735,10 +1007,20 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    transition: background-color 140ms ease;
+    transition:
+      background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vl-load-row:hover {
     background: var(--hov);
+  }
+  .vl-load-row.link-active {
+    background: var(--act);
+    box-shadow: inset 2px 0 0 var(--gold);
+  }
+  .vl-load-row.link-dim {
+    opacity: 0.42;
   }
   .vl-load-top {
     display: flex;
@@ -770,5 +1052,27 @@
     text-align: center;
     color: var(--t-3);
     font-size: 12px;
+  }
+  .vl-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .vl-arc,
+    .vl-leg-row,
+    .vl-ren-row,
+    .vl-load-row,
+    .vl-view-btn,
+    .vl-stack-card {
+      transition: none;
+    }
+    .vl-stack-card:hover,
+    .vl-stack-card:focus-visible {
+      transform: none;
+    }
   }
 </style>

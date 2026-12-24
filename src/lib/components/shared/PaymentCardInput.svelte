@@ -11,12 +11,14 @@
     lookupBinOffline,
   } from "../../vault/binLookup";
   import {
-    cardError,
+    cardErrorStrict,
     cvvError,
     digitsOnly,
-    expiryError,
+    expiryErrorStrict,
     extractLast4,
-    isValidCardNumber,
+    isExpiryExpired,
+    isValidCardNumberStrict,
+    isValidLuhn,
     parseExpiry,
   } from "../../vault/validators";
   import { formatMaskedValue } from "../../vault/masking";
@@ -89,52 +91,19 @@
     return fallback[brand] ?? "";
   });
 
-  function passesLuhn(digits: string): boolean {
-    if (digits.length < 12) return false;
-    let sum = 0;
-    let alternate = false;
-    for (let i = digits.length - 1; i >= 0; i -= 1) {
-      let n = Number(digits[i]);
-      if (alternate) {
-        n *= 2;
-        if (n > 9) n -= 9;
-      }
-      sum += n;
-      alternate = !alternate;
-    }
-    return sum % 10 === 0;
-  }
-
-  const cardBaseError = $derived(cardError(cardDigits, appState.lang));
-  const luhnOk = $derived(cardDigits.length >= 12 && passesLuhn(cardDigits));
+  const cardBaseError = $derived(cardErrorStrict(cardDigits, appState.lang));
+  const luhnOk = $derived(isValidLuhn(cardDigits));
   const cardErrText = $derived.by(() => {
     if (!cardDigits) return "";
-    if (cardBaseError) return touchedCard || cardDigits.length >= 12 ? cardBaseError : "";
-    if (!luhnOk) {
-      return touchedCard || cardDigits.length >= 12
-        ? zh
-          ? "卡号未通过本地 Luhn 校验"
-          : "Card failed local Luhn check"
-        : "";
-    }
-    return "";
+    return touchedCard || cardDigits.length >= 12 ? cardBaseError : "";
   });
 
-  const expiryBaseError = $derived(expiryError(expiry, appState.lang));
+  const expiryBaseError = $derived(expiryErrorStrict(expiry, appState.lang));
   const expiryParsed = $derived(parseExpiry(expiry));
-  const expiryExpired = $derived.by(() => {
-    if (!expiryParsed) return false;
-    const now = new Date();
-    return (
-      expiryParsed.year < now.getFullYear() ||
-      (expiryParsed.year === now.getFullYear() && expiryParsed.month < now.getMonth() + 1)
-    );
-  });
+  const expiryExpired = $derived(isExpiryExpired(expiry));
   const expiryErrText = $derived.by(() => {
     if (!digitsOnly(expiry)) return "";
-    if (expiryBaseError) return touchedExpiry || digitsOnly(expiry).length >= 4 ? expiryBaseError : "";
-    if (expiryExpired) return zh ? "该卡已过期" : "Card expired";
-    return "";
+    return touchedExpiry || digitsOnly(expiry).length >= 4 ? expiryBaseError : "";
   });
 
   const cvvBaseError = $derived(cvvError(cvv, appState.lang));
@@ -142,7 +111,7 @@
   const cvvValid = $derived(cvv === "" || cvvBaseError === "");
 
   const cardFaceValid = $derived(
-    isValidCardNumber(cardDigits) && luhnOk && expiryParsed !== null && !expiryExpired,
+    isValidCardNumberStrict(cardDigits) && luhnOk && expiryParsed !== null && !expiryExpired,
   );
 
   function caretAfterDigits(formatted: string, digitCount: number): number {
