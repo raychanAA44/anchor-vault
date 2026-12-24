@@ -92,7 +92,7 @@ fn parse_jwt_segments(jwt: &str, label: &str) -> Result<(Value, Value), MobileFf
     Ok((header, payload))
 }
 
-fn collect_sd_digests(value: &Value, out: &mut Vec<String>) {
+fn collect_sd_digests(value: &Value, out: &mut Vec<String>) -> Result<(), MobileFfiError> {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
@@ -100,9 +100,12 @@ fn collect_sd_digests(value: &Value, out: &mut Vec<String>) {
                     if let Value::Array(items) = child {
                         for item in items {
                             if let Some(digest) = item.as_str() {
-                                if !out.iter().any(|existing| existing == digest) {
-                                    out.push(digest.to_string());
+                                if out.iter().any(|existing| existing == digest) {
+                                    return Err(format_err(
+                                        "SD-JWT _sd 数组存在重复摘要（SD_JWT_DUPLICATE_DIGEST）",
+                                    ));
                                 }
+                                out.push(digest.to_string());
                             }
                         }
                     }
@@ -110,22 +113,54 @@ fn collect_sd_digests(value: &Value, out: &mut Vec<String>) {
                 }
                 if key == "..." {
                     if let Some(digest) = child.as_str() {
-                        if !out.iter().any(|existing| existing == digest) {
-                            out.push(digest.to_string());
+                        if out.iter().any(|existing| existing == digest) {
+                            return Err(format_err(
+                                "SD-JWT 披露摘要存在重复（SD_JWT_DUPLICATE_DIGEST）",
+                            ));
                         }
+                        out.push(digest.to_string());
                     }
                     continue;
                 }
-                collect_sd_digests(child, out);
+                collect_sd_digests(child, out)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_sd_digests(item, out);
+                collect_sd_digests(item, out)?;
             }
         }
         _ => {}
     }
+    Ok(())
+}
+
+fn validate_sd_jwt_issuer_header(header: &Value) -> Result<(), MobileFfiError> {
+    let alg = header
+        .get("alg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if alg.is_empty() || alg.eq_ignore_ascii_case("none") {
+        return Err(format_err(
+            "SD-JWT issuer header 禁止 alg=none 或缺失 alg（SD_JWT_ALG_NONE_FORBIDDEN）",
+        ));
+    }
+    if let Some(typ_val) = header.get("typ") {
+        let Some(typ_raw) = typ_val.as_str() else {
+            return Err(format_err(
+                "SD-JWT issuer header typ 必须为字符串（SD_JWT_TYP_INVALID）",
+            ));
+        };
+        let norm = typ_raw.trim().to_ascii_lowercase();
+        let stripped = norm.strip_prefix("application/").unwrap_or(&norm);
+        if !matches!(stripped, "dc+sd-jwt" | "sd+jwt" | "vc+sd-jwt") {
+            return Err(format_err(format!(
+                "SD-JWT issuer header typ 不受支持: {typ_raw}（SD_JWT_TYP_INVALID）"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// 只读解析 IETF SD-JWT：`<issuer_jwt>~<disc1>~<disc2>~[kb_jwt]`，按 SHA-256(disclosure) 校验 `_sd` 哈希匹配。
@@ -150,6 +185,7 @@ pub fn decode_sd_jwt_readonly(token: &str) -> Result<SdJwtDecoded, MobileFfiErro
         ));
     }
     let (issuer_header, issuer_payload) = parse_jwt_segments(parts[0], "issuer")?;
+    validate_sd_jwt_issuer_header(&issuer_header)?;
 
     let sd_alg = issuer_payload
         .get("_sd_alg")
@@ -175,7 +211,7 @@ pub fn decode_sd_jwt_readonly(token: &str) -> Result<SdJwtDecoded, MobileFfiErro
     }
 
     let mut expected_digests = Vec::new();
-    collect_sd_digests(&issuer_payload, &mut expected_digests);
+    collect_sd_digests(&issuer_payload, &mut expected_digests)?;
 
     let mut disclosures = Vec::with_capacity(disclosure_segments.len());
     let mut provided_digests = Vec::with_capacity(disclosure_segments.len());

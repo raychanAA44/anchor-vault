@@ -13,7 +13,7 @@
 //! 5. **自动联动**：提供存量实体受影响反查、`session.register(prepare)` 自动附带政策摘要与风险提示、
 //!    以及 MCP 13 正交工具面最后一项 `policy.query`。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -227,8 +227,25 @@ pub fn builtin_baseline_seeds(now_ms: i64) -> Vec<PlatformPolicyRecord> {
 }
 
 /// 确保内置离线政策基线种子已入库（幂等 `INSERT OR IGNORE`，不覆盖用户覆写层或已更新事实）。
+///
+/// DB-27 / `[P2-1]`：先只读检查基线是否已全量存在；已种全或在受控 `query_only` 只读作用域内
+/// 零写表直接返回，消除 `policy.query` 与 `av://policies/summary` 的只读句柄例外。
 pub fn ensure_baseline_seeded(db: &SqlCipherDb, now_ms: i64) -> Result<(), IpcError> {
     let seeds = builtin_baseline_seeds(now_ms);
+    let existing = repo_policy::list_policies(db)?;
+    let existing_ids: HashSet<&str> = existing
+        .iter()
+        .map(|rec| rec.platform_id.as_str())
+        .collect();
+    if seeds
+        .iter()
+        .all(|seed| existing_ids.contains(seed.platform_id.as_str()))
+    {
+        return Ok(());
+    }
+    if crate::core::storage::sqlcipher::query_only_scope_active() {
+        return Ok(());
+    }
     repo_policy::seed_policies_if_missing(db, &seeds)?;
     Ok(())
 }

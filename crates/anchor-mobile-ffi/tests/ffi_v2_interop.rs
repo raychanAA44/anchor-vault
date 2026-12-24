@@ -636,14 +636,14 @@ fn ffi_shamir_split_recover_all_ten_combinations_and_tamper_guards() {
         );
         assert_eq!(rc, AV_FFI_OK);
         let split_json = take_json_buffer(out_ptr, out_len);
-        assert_eq!(split_json["version"], 1);
+        assert_eq!(split_json["version"], SHAMIR_VERSION);
         assert_eq!(split_json["threshold"], 3);
         assert_eq!(split_json["total_shares"], 5);
         assert_eq!(split_json["vault_id_prefix"], TEST_PREFIX);
         let shares = split_json["shares"].as_array().expect("shares array");
         assert_eq!(shares.len(), 5);
         for (idx, share) in shares.iter().enumerate() {
-            assert_eq!(share["version"], 1);
+            assert_eq!(share["version"], SHAMIR_VERSION);
             assert_eq!(share["threshold"], 3);
             assert_eq!(share["total_shares"], 5);
             assert_eq!(share["share_index"], idx + 1);
@@ -652,7 +652,7 @@ fn ffi_shamir_split_recover_all_ten_combinations_and_tamper_guards() {
             assert!(card.starts_with(PAPER_CARD_HEADER));
             let lines: Vec<&str> = card.lines().collect();
             assert_eq!(lines[0], PAPER_CARD_HEADER);
-            assert!(lines[1].starts_with("version: 1"));
+            assert!(lines[1].starts_with(&format!("version: {SHAMIR_VERSION}")));
             assert!(lines[2].starts_with("threshold: 3"));
             assert!(lines[3].starts_with("total: 5"));
             assert!(lines[4].starts_with(&format!("index: {}", idx + 1)));
@@ -825,7 +825,7 @@ fn desktop_build_share(
     }
     let mut header = Vec::new();
     header.extend_from_slice(SHAMIR_MAGIC);
-    header.extend_from_slice(&[SHAMIR_VERSION, threshold, total, index, prefix.len() as u8]);
+    header.extend_from_slice(&[anchor_mobile_ffi::shamir::SHAMIR_VERSION_V1, threshold, total, index, prefix.len() as u8]);
     header.extend_from_slice(prefix.as_bytes());
     header.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     let mut signed = header.clone();
@@ -837,7 +837,8 @@ fn desktop_build_share(
     encoded.extend_from_slice(&sha);
     let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
     let card = format!(
-        "{PAPER_CARD_HEADER}\nversion: {SHAMIR_VERSION}\nthreshold: {threshold}\ntotal: {total}\nindex: {index}\nvault_prefix: {prefix}\ncrc32: {crc:08x}\nsha256: {sha_hex}\nshare_b64: {}\n",
+        "{PAPER_CARD_HEADER}\nversion: {}\nthreshold: {threshold}\ntotal: {total}\nindex: {index}\nvault_prefix: {prefix}\ncrc32: {crc:08x}\nsha256: {sha_hex}\nshare_b64: {}\n",
+        anchor_mobile_ffi::shamir::SHAMIR_VERSION_V1,
         B64_STD.encode(&encoded)
     );
     (encoded, card)
@@ -886,7 +887,7 @@ fn ffi_shamir_desktop_format_interop_both_directions() {
             .map(|line| line.split_once(':').expect("kv"))
             .map(|(k, v)| (k.trim(), v.trim()))
             .collect();
-        assert_eq!(fields.get("version"), Some(&"1"));
+        assert_eq!(fields.get("version"), Some(&"2"));
         assert_eq!(fields.get("index").map(|v| v.parse::<u8>().unwrap()), Some(share.index));
         assert_eq!(fields.get("vault_prefix"), Some(&TEST_PREFIX));
         let encoded = B64_STD.decode(fields["share_b64"]).expect("b64");
@@ -899,7 +900,14 @@ fn ffi_shamir_desktop_format_interop_both_directions() {
     assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     assert_eq!(gf_mul(0x57, 0x83), 0xc1);
     let encoded = encode_share(&shares[0]).expect("encode");
-    assert_eq!(encoded.len(), 9 + TEST_PREFIX.len() + 4 + secret.len() + 36);
+    assert_eq!(
+        encoded.len(),
+        9 + TEST_PREFIX.len()
+            + 4
+            + anchor_mobile_ffi::shamir::SHAMIR_SLIP39_HMAC_TAG_LEN
+            + secret.len()
+            + 36
+    );
 }
 
 #[test]
@@ -1237,4 +1245,38 @@ fn ffi_v2_null_pointer_out_of_bounds_and_free_safety() {
             AV_FFI_ERR_INVALID_ARGUMENT
         );
     }
+}
+
+#[test]
+fn db26_shamir_slip39_hmac_and_rfc9901_sd_jwt_strict_guards() {
+    // 1. DB-26 SLIP-0039 4B HMAC：混合两套不同秘密但同元数据的合法 v2 分片必拒
+    let secret_a = fixture_secret();
+    let mut secret_b = fixture_secret();
+    secret_b[0] ^= 0x01;
+    let shares_a = split_secret(&secret_a, 2, 3, TEST_PREFIX).expect("split a");
+    let shares_b = split_secret(&secret_b, 2, 3, TEST_PREFIX).expect("split b");
+    assert_eq!(shares_a[0].version, SHAMIR_VERSION);
+    let err = anchor_mobile_ffi::shamir::combine_shares(&[shares_a[0].clone(), shares_b[1].clone()])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("SHAMIR_SHARE_INTEGRITY_FAILED"),
+        "unexpected err: {err}"
+    );
+
+    // 2. RFC 9901 SD-JWT：dc+sd-jwt 放行，alg=none / 非法 typ / 重复 _sd 硬拒
+    let (disc, digest) = disclosure_segment("salt-ffi-9901", "given_name", &json!("Alice"));
+    let h_ok = b64u(br#"{"alg":"ES256","typ":"dc+sd-jwt"}"#);
+    let p_ok = b64u(serde_json::to_string(&json!({"_sd_alg":"sha-256","_sd":[digest]})).unwrap().as_bytes());
+    let decoded = anchor_mobile_ffi::sd_jwt::decode_sd_jwt_readonly(&format!("{h_ok}.{p_ok}.sig~{disc}~"))
+        .expect("dc+sd-jwt valid");
+    assert!(decoded.all_disclosures_matched);
+
+    let h_none = b64u(br#"{"alg":"none","typ":"dc+sd-jwt"}"#);
+    assert!(anchor_mobile_ffi::sd_jwt::decode_sd_jwt_readonly(&format!("{h_none}.{p_ok}.sig~{disc}~")).is_err());
+
+    let h_bad_typ = b64u(br#"{"alg":"ES256","typ":"jwt"}"#);
+    assert!(anchor_mobile_ffi::sd_jwt::decode_sd_jwt_readonly(&format!("{h_bad_typ}.{p_ok}.sig~{disc}~")).is_err());
+
+    let p_dup = b64u(serde_json::to_string(&json!({"_sd_alg":"sha-256","_sd":[digest, digest]})).unwrap().as_bytes());
+    assert!(anchor_mobile_ffi::sd_jwt::decode_sd_jwt_readonly(&format!("{h_ok}.{p_dup}.sig~{disc}~")).is_err());
 }

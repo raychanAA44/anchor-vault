@@ -1389,11 +1389,11 @@ fn privacy_toolbox_strips_jpeg_png_metadata_applies_watermark_and_decodes_sd_jwt
     );
     assert!(!kb_decoded.signature_checked);
 
-    // 未知 _sd_alg / 畸形输入拒绝。
+    // 未知 _sd_alg / RFC 9901 严检（alg=none、非法 typ、重复 _sd）/ 畸形输入拒绝。
     let bad_alg_payload = json!({"_sd_alg": "sha-512", "_sd": []});
     let bad_alg_jwt = format!(
         "{}.{}.{}",
-        b64u(b"{}"),
+        b64u(br#"{"alg":"ES256","typ":"dc+sd-jwt"}"#),
         b64u(bad_alg_payload.to_string().as_bytes()),
         b64u(b"sig")
     );
@@ -1402,5 +1402,16 @@ fn privacy_toolbox_strips_jpeg_png_metadata_applies_watermark_and_decodes_sd_jwt
         .detail
         .unwrap_or_default()
         .contains("SD_JWT_UNSUPPORTED_SD_ALG"));
+    let alg_none_jwt = format!(
+        "{}.{}.{}",
+        b64u(br#"{"alg":"none","typ":"dc+sd-jwt"}"#),
+        b64u(br#"{"_sd":[]}"#),
+        b64u(b"sig")
+    );
+    assert!(privacy_toolbox::decode_sd_jwt_readonly(&alg_none_jwt)
+        .unwrap_err()
+        .detail
+        .unwrap_or_default()
+        .contains("SD_JWT_ALG_NONE_FORBIDDEN"));
     assert!(privacy_toolbox::decode_sd_jwt_readonly("not-a-jwt").is_err());
 }

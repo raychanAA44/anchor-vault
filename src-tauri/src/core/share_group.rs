@@ -22,9 +22,55 @@ use crate::ipc::{IpcError, IpcErrorCode};
 /// HKDF 域 5：家庭共享组专用派生域（与 DB / 热图 / 冷块 / 邮件 / 口令 HMAC 域严格隔离）。
 pub const HKDF_DOMAIN_SHARE_GROUP: &[u8] = b"av.v1.share_group";
 pub const KEM_ALG_X25519_ED25519_V1: &str = "x25519-ed25519-v1";
+/// Hybrid PQC 主槽位：对齐 IETF `draft-connolly-cfrg-xwing-kem`（ML-KEM-768 + X25519）。
+pub const KEM_ALG_XWING_MLKEM768_X25519: &str = "xwing-mlkem768-x25519";
+/// 旧版 Hybrid PQC 兼容别名（保留向前兼容解析）。
 pub const KEM_ALG_X25519_MLKEM768: &str = "x25519-mlkem768";
+/// IETF X-Wing 规范固定字节长度（ML-KEM-768 ek=1184B + X25519 pk=32B = 1216B；ct=1088B+32B=1120B；seed=32B）。
+pub const XWING_PK_LEN: usize = 1216;
+pub const XWING_CT_LEN: usize = 1120;
+pub const XWING_SEED_LEN: usize = 32;
 pub const SHARE_GROUP_KEY_STORAGE_VERSION: u8 = 1;
 pub const SHARE_GROUP_KEY_STORAGE_LEN: usize = 1 + 8 + KEY_LEN;
+
+/// 校验 IETF X-Wing 公钥/密文/种子长度边界（Fail-Closed）。
+pub fn validate_xwing_material(
+    pk: Option<&[u8]>,
+    ct: Option<&[u8]>,
+    seed: Option<&[u8]>,
+) -> Result<(), IpcError> {
+    if let Some(bytes) = pk {
+        if bytes.len() != XWING_PK_LEN {
+            return Err(validation_error(
+                format!("X-Wing 公钥长度必须为 {XWING_PK_LEN} 字节，实际 {}", bytes.len()),
+                "SHARE_GROUP_XWING_PK_LEN_INVALID",
+            ));
+        }
+    }
+    if let Some(bytes) = ct {
+        if bytes.len() != XWING_CT_LEN {
+            return Err(validation_error(
+                format!("X-Wing 密文长度必须为 {XWING_CT_LEN} 字节，实际 {}", bytes.len()),
+                "SHARE_GROUP_XWING_CT_LEN_INVALID",
+            ));
+        }
+    }
+    if let Some(bytes) = seed {
+        if bytes.len() != XWING_SEED_LEN {
+            return Err(validation_error(
+                format!("X-Wing 种子长度必须为 {XWING_SEED_LEN} 字节，实际 {}", bytes.len()),
+                "SHARE_GROUP_XWING_SEED_LEN_INVALID",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 判定是否为受支持的 Hybrid PQC KEM 算法（主槽位 `xwing-mlkem768-x25519` 或兼容别名 `x25519-mlkem768`）。
+#[inline]
+pub fn is_supported_pqc_kem_alg(kem_alg: &str) -> bool {
+    kem_alg == KEM_ALG_XWING_MLKEM768_X25519 || kem_alg == KEM_ALG_X25519_MLKEM768
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -291,11 +337,29 @@ impl ShareGroupKey {
                 "SHARE_GROUP_KEM_ALG_INVALID",
             ));
         }
-        if kem_alg != KEM_ALG_X25519_ED25519_V1 && kem_alg != KEM_ALG_X25519_MLKEM768 {
+        if kem_alg != KEM_ALG_X25519_ED25519_V1 && !is_supported_pqc_kem_alg(kem_alg) {
             return Err(validation_error(
                 "ShareGroup 成员信封 kem_alg 不受支持",
                 "SHARE_GROUP_KEM_ALG_INVALID",
             ));
+        }
+        if kem_alg == KEM_ALG_XWING_MLKEM768_X25519 {
+            let pk_bytes = BASE64_STD.decode(recipient.as_bytes()).map_err(|_| {
+                validation_error(
+                    "X-Wing recipient_pubkey_b64 Base64 解码失败",
+                    "SHARE_GROUP_XWING_PK_LEN_INVALID",
+                )
+            })?;
+            let ct_bytes = match pqc_kem_ciphertext_b64.as_deref() {
+                Some(raw) => Some(BASE64_STD.decode(raw.trim().as_bytes()).map_err(|_| {
+                    validation_error(
+                        "X-Wing pqc_kem_ciphertext_b64 Base64 解码失败",
+                        "SHARE_GROUP_XWING_CT_LEN_INVALID",
+                    )
+                })?),
+                None => None,
+            };
+            validate_xwing_material(Some(&pk_bytes), ct_bytes.as_deref(), None)?;
         }
 
         let ephemeral_bytes = crypto::random_bytes::<KEY_LEN>()

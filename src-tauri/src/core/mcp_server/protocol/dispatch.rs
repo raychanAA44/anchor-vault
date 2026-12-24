@@ -538,11 +538,10 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                 .get("uri")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            // DB-27：resources/read 只读路径下沉至首句 PRAGMA query_only = ON 的只读连接句柄。
-            // 例外：av://policies/summary 会触发 policy_engine 的基线种子 INSERT（见 receipt PUSHBACK_CHALLENGE）。
-            let l0_readonly_resource = uri.trim() != "av://policies/summary";
+            // DB-27 / [P2-1]：全部 resources/read 只读路径（含 av://policies/summary）统一
+            // 下沉至首句 PRAGMA query_only = ON 的只读连接句柄，零例外。
             let _l0_readonly_scope =
-                l0_readonly_resource.then(crate::core::storage::sqlcipher::enter_query_only_scope);
+                crate::core::storage::sqlcipher::enter_query_only_scope();
             let active_otps = provider.active_mail_otps();
             let session_boundary = manager.client_session_boundary(&client.client_id);
             if boundary_locked_profile_id(session_boundary.as_ref()).is_some() {
