@@ -9,7 +9,12 @@
   import { appState, showToast } from "../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy } from "../stores/vaultStore.svelte";
-  import { openImportWizard } from "../stores/navigationStore.svelte";
+  import {
+    openDocumentPrivacyDrawer,
+    openDrawer,
+    openImportWizard,
+    openTravelShield,
+  } from "../stores/navigationStore.svelte";
   import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
   import { entityStatusLabel, entityTypeLabel, normalizeEntityType, t, type CanonicalEntityType } from "../i18n";
   import { isMac, modCombo } from "../platform";
@@ -24,9 +29,11 @@
 
   interface Item {
     id: string;
-    group: "nav" | "asset" | "action";
+    group: "nav" | "asset" | "r6" | "action";
     label: string;
     hint: string;
+    /** 中英文与能力代号双语检索词（R6 项专用，模糊命中不依赖当前界面语言） */
+    keywords?: string;
     assetId?: string;
     entityType?: CanonicalEntityType;
     action: () => void;
@@ -233,17 +240,66 @@
     },
   ]);
 
+  // WO-UX-D2-02 · 19 项 Wave R6 能力全量注册至 ⌘K，中英文关键词均可直达情境视图/抽屉（避免 5 步翻找设置）。
+  const r6Items = $derived.by<Item[]>(() => {
+    const isZh = appState.lang === "zh";
+    const at = (section: string): (() => void) => () => {
+      openDrawer("settings", { settingsFocusSection: section });
+    };
+    const r6 = (
+      id: string,
+      labelZh: string,
+      labelEn: string,
+      code: string,
+      keywords: string,
+      action: () => void,
+    ): Item => ({
+      id,
+      group: "r6",
+      label: isZh ? labelZh : labelEn,
+      hint: `R6 · ${code}`,
+      keywords: `${labelZh} ${labelEn} ${code} r6 ${keywords}`,
+      action,
+    });
+    return [
+      r6("r6-passkey-list", "原生 Passkey 列表与托管", "Native passkey list & custody", "passkey_list", "passkey webauthn 密钥", at("r6-passkey-cxf")),
+      r6("r6-passkey-create", "新建 Passkey", "Create passkey", "passkey_create", "passkey webauthn 注册 新建", at("r6-passkey-cxf")),
+      r6("r6-passkey-sign", "Passkey 断言签名", "Passkey assertion signing", "passkey_sign_assertion", "passkey assertion sign 断言 签名", at("r6-passkey-cxf")),
+      r6("r6-passkey-delete", "删除 Passkey", "Delete passkey", "passkey_delete", "passkey delete 删除", at("r6-passkey-cxf")),
+      r6("r6-cxf-export", "FIDO CXF 无损导出", "FIDO CXF lossless export", "cxf_export", "cxf fido export 导出 迁移", () => openImportWizard()),
+      r6("r6-cxf-import", "FIDO CXF 无损导入", "FIDO CXF lossless import", "cxf_import", "cxf fido import 导入 迁移", () => openImportWizard()),
+      r6("r6-shamir-split", "Shamir M-of-N 离线分片", "Shamir M-of-N offline split", "shamir_split", "shamir split 分片 灾备", at("r6-resilience")),
+      r6("r6-shamir-recover", "Shamir M-of-N 分片重组", "Shamir M-of-N recover", "shamir_recover", "shamir recover 重组 恢复", at("r6-resilience")),
+      r6("r6-travel-safe", "Travel Mode 标记安全分组", "Travel Mode mark group safe", "travel_set_group_safe", "travel 过境 安全分组", () => openTravelShield()),
+      r6("r6-travel-activate", "Travel Mode 过境物理瘦身", "Travel Mode physical slimming", "travel_activate", "travel 过境 瘦身 激活", () => openTravelShield()),
+      r6("r6-share-create", "家庭共享子库建组", "Family share group create", "share_group_create", "share 家庭共享 子库 建组", at("r6-resilience")),
+      r6("r6-share-rotate", "家庭共享子库密钥轮换", "Family share key rotation", "share_group_rotate_key", "share rotate 密钥轮换", at("r6-resilience")),
+      r6("r6-spend-limits", "Spend Guard 消费限额配置", "Spend Guard limits", "spend_guard_limits", "spend guard 限额 消费护栏", at("r6-spend-privacy")),
+      r6("r6-spend-submit", "Spend Guard 消费申请提交", "Spend Guard request submit", "spend_guard_submit", "spend guard submit 申请提交", at("r6-spend-privacy")),
+      r6("r6-spend-resolve", "Spend Guard 人工审单签核", "Spend Guard human signing", "spend_guard_resolve", "spend guard resolve 审单 签核", at("r6-spend-privacy")),
+      r6("r6-privacy-strip", "证件图片 EXIF 元数据擦除", "Document EXIF strip", "privacy_strip_image_metadata", "exif strip 擦除 证件隐私", () => openDocumentPrivacyDrawer()),
+      r6("r6-privacy-watermark", "证件斜向防盗水印生成", "Diagonal document watermark", "privacy_apply_watermark", "watermark 水印 斜向 防盗", () => openDocumentPrivacyDrawer()),
+      r6("r6-privacy-sdjwt", "只读 SD-JWT 凭证本地解码", "Read-only SD-JWT local decode", "privacy_decode_sd_jwt", "sd-jwt sdjwt decode 解码 凭证", () => openDocumentPrivacyDrawer()),
+      r6("r6-http-acl", "HTTP 代理白名单 / 开发护盾", "HTTP proxy allowlist / coding shield", "http_acl", "http acl coding_shield 代理白名单 开发护盾 mcp", () => {
+        appState.consoleOpen = true;
+        appState.consoleTab = "mcp";
+      }),
+    ];
+  });
+
   const results = $derived.by<Item[]>(() => {
     const q = query.trim().toLowerCase();
-    const hit = (i: Item) => !q || `${i.label} ${i.hint}`.toLowerCase().includes(q);
+    const hit = (i: Item) =>
+      !q || `${i.label} ${i.hint} ${i.keywords ?? ""}`.toLowerCase().includes(q);
     // 资产组已由 SQLCipher 侧 text 检索，本地不再二次裁剪。
-    return [...navItems.filter(hit), ...entityItems, ...actionItems.filter(hit)];
+    return [...navItems.filter(hit), ...entityItems, ...r6Items.filter(hit), ...actionItems.filter(hit)];
   });
 
   const grouped = $derived.by(() => {
-    const groups: Array<{ key: "nav" | "asset" | "action"; label: string; items: Item[] }> = [
+    const groups: Array<{ key: "nav" | "asset" | "r6" | "action"; label: string; items: Item[] }> = [
       { key: "nav", label: t("palette_nav"), items: [] },
       { key: "asset", label: t("palette_assets"), items: [] },
+      { key: "r6", label: appState.lang === "zh" ? "R6 能力直达" : "R6 capabilities", items: [] },
       { key: "action", label: t("palette_actions"), items: [] },
     ];
     for (const item of results) groups.find((g) => g.key === item.group)?.items.push(item);

@@ -16,6 +16,7 @@
   import { isMac, modCombo } from "../platform";
   import VaultIcon from "./VaultIcon.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
+  import TravelShieldPopover from "./topbar/TravelShieldPopover.svelte";
   import type { Page } from "../stores/appState.svelte";
 
   const zh = $derived(appState.lang === "zh");
@@ -190,6 +191,8 @@
     >
       <VaultIcon name={appState.maskingMode === "full" ? "eye_off" : "eye"} size={14} />
     </button>
+
+    <TravelShieldPopover />
 
     <button
       type="button"

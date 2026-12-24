@@ -13,6 +13,7 @@
 <script lang="ts">
   import { onDestroy, tick, type Snippet } from "svelte";
   import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
+  import { appState } from "../../stores/appState.svelte";
 
   type Placement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
 
@@ -22,6 +23,11 @@
     placement?: Placement;
     width?: string;
     ariaLabel?: string;
+    /** Wave 3 非敏悬停预览：hover 时由指针悬停（延迟后）开合，click 时沿用受控 open 语义 */
+    triggerMode?: "click" | "hover";
+    hoverDelayMs?: number;
+    /** 默认 false：锁屏 / 全防窥（⌘.）态硬禁悬停预览，仅显式 opt-in 才放行 */
+    allowHoverWhenMasked?: boolean;
     trigger: Snippet;
     content: Snippet;
   }
@@ -32,20 +38,72 @@
     placement = "bottom-start",
     width = "280px",
     ariaLabel = "Anchored details",
+    triggerMode = "click",
+    hoverDelayMs = 180,
+    allowHoverWhenMasked = false,
     trigger,
     content,
   }: Props = $props();
+
+  // ---- Wave 3 非敏悬停预览态（仅 hover 模式生效，click 模式行为零变更） ----
+  let hoverOpen = $state(false);
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  const hoverHardBlocked = $derived(
+    triggerMode === "hover" &&
+      !allowHoverWhenMasked &&
+      (appState.locked || appState.mask || appState.maskingMode === "full"),
+  );
+  const isOpen = $derived(triggerMode === "hover" ? hoverOpen && !hoverHardBlocked : open);
+
+  function clearHoverTimer(): void {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  }
+
+  function closeCurrent(): void {
+    clearHoverTimer();
+    if (triggerMode === "hover") {
+      hoverOpen = false;
+    } else {
+      onClose();
+    }
+  }
+
+  function onHoverEnter(): void {
+    if (triggerMode !== "hover" || hoverHardBlocked || appState.locked) return;
+    clearHoverTimer();
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      if (!hoverHardBlocked && !appState.locked) hoverOpen = true;
+    }, Math.max(0, hoverDelayMs));
+  }
+
+  function onHoverLeave(): void {
+    clearHoverTimer();
+    if (triggerMode === "hover") hoverOpen = false;
+  }
+
+  // 硬安全门禁：进入锁屏 / 全防窥态瞬间取消待定悬停并立即关闭已开预览。
+  $effect(() => {
+    if (hoverHardBlocked) {
+      clearHoverTimer();
+      if (hoverOpen) hoverOpen = false;
+      if (triggerMode === "hover" && open) onClose();
+    }
+  });
 
   const instanceId = Symbol("anchored-popover");
   const overlayId = `anchored-popover:${Math.random().toString(36).slice(2, 8)}`;
 
   $effect(() => {
-    if (open) {
+    if (isOpen) {
       const tok = sharedOverlayCoordinator.pushOverlay({
         id: overlayId,
         containerEl: panelEl,
         triggersStageRetreat: false,
-        onRequestClose: onClose,
+        onRequestClose: closeCurrent,
       });
       return () => {
         sharedOverlayCoordinator.popOverlay(overlayId, tok);
@@ -89,22 +147,22 @@
   }
 
   function onDocPointerDown(e: PointerEvent) {
-    if (!open || !rootEl) return;
+    if (!isOpen || !rootEl) return;
     if (!rootEl.contains(e.target as Node)) {
-      onClose();
+      closeCurrent();
     }
   }
 
   function onDocKeydown(e: KeyboardEvent) {
-    if (!open) return;
+    if (!isOpen) return;
     if (e.key === "Escape") {
       e.stopPropagation();
-      onClose();
+      closeCurrent();
     }
   }
 
   $effect(() => {
-    if (!open) {
+    if (!isOpen) {
       if (activePopoverId === instanceId) {
         activePopoverId = null;
         activePopoverClose = null;
@@ -120,7 +178,7 @@
       prevClose?.();
     }
     activePopoverId = instanceId;
-    activePopoverClose = onClose;
+    activePopoverClose = closeCurrent;
 
     resolvedPlacement = placement;
     void tick().then(resolveQuadrant);
@@ -135,6 +193,8 @@
   });
 
   onDestroy(() => {
+    clearHoverTimer();
+    hoverOpen = false;
     if (activePopoverId === instanceId) {
       activePopoverId = null;
       activePopoverClose = null;
@@ -142,10 +202,16 @@
   });
 </script>
 
-<span bind:this={rootEl} class="anchored-popover-root">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<span
+  bind:this={rootEl}
+  class="anchored-popover-root"
+  onmouseenter={triggerMode === "hover" ? onHoverEnter : undefined}
+  onmouseleave={triggerMode === "hover" ? onHoverLeave : undefined}
+>
   {@render trigger()}
 
-  {#if open}
+  {#if isOpen}
     <div
       bind:this={panelEl}
       class="ap-panel ap-{resolvedPlacement}"
@@ -174,6 +240,7 @@
     padding: 10px 12px;
     color: var(--t-1);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+    transition: opacity var(--av-t2, 165ms) ease, transform var(--av-t2, 165ms) ease;
     animation: ap-detent-in 140ms var(--ease-detent, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 

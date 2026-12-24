@@ -31,6 +31,7 @@
   import SecurityAuditDrawer from "./lib/components/SecurityAuditDrawer.svelte";
   import SyncChannelDrawer from "./lib/components/settings/SyncChannelDrawer.svelte";
   import SshWorkshopDrawer from "./lib/components/vault/SshWorkshopDrawer.svelte";
+  import DocumentPrivacyDrawer from "./lib/components/vault/DocumentPrivacyDrawer.svelte";
   import NhiRotationDrawer from "./lib/components/vault/NhiRotationDrawer.svelte";
   import { clearNhiTransientState } from "./lib/stores/nhiState.svelte";
 
@@ -1089,6 +1090,7 @@
   <SecurityAuditDrawer />
   <SyncChannelDrawer />
   <SshWorkshopDrawer />
+  <DocumentPrivacyDrawer />
   <NhiRotationDrawer />
   <ColdStart />
   <LockScreen />

@@ -16,6 +16,7 @@ export type RightDrawerKind =
   | "ssh_workshop"
   | "mail_channel"
   | "entity_history"
+  | "document_privacy"
   | "import_wizard";
 
 export interface NavigationOrigin {
@@ -80,6 +81,8 @@ interface EscEntry {
 /** 单右侧抽屉互斥槽 + 跨页交接上下文（Svelte 5 Runes 响应式单例）。 */
 export const navigationStore = $state({
   activeDrawer: "none" as RightDrawerKind,
+  /** 顶栏过境盾牌 Popover 开关（供 ⌘K 与 TopBar 协同唤起，锁屏强制清零）。 */
+  travelShieldOpen: false as boolean,
   importWizardOpen: false as boolean,
   settingsFocusProxyId: null as string | null,
   settingsFocusSection: null as string | null,
@@ -185,6 +188,7 @@ export function openDrawer(
   drawer: Exclude<RightDrawerKind, "none">,
   opts?: OpenDrawerOptions,
 ): void {
+  navigationStore.travelShieldOpen = false;
   navigationStore.activeDrawer = drawer;
   navigationStore.settingsFocusProxyId = opts?.settingsFocusProxyId ?? null;
   navigationStore.settingsFocusSection = opts?.settingsFocusSection ?? null;
@@ -196,6 +200,32 @@ export function openDrawer(
 /** 互斥打开 5 步导入向导（自动关闭设置/SSH/详情/邮件抽屉，保证单右抽屉 <= 1）。 */
 export function openImportWizard(opts?: { triggerEl?: HTMLElement | null }): void {
   openDrawer("import_wizard", { triggerEl: opts?.triggerEl ?? null });
+}
+
+/** 互斥打开离线证件隐私抽屉（EXIF 擦除 / 斜向水印 / 只读 SD-JWT），自动收起顶栏过境盾牌。 */
+export function openDocumentPrivacyDrawer(opts?: { triggerEl?: HTMLElement | null }): void {
+  openDrawer("document_privacy", { triggerEl: opts?.triggerEl ?? null });
+}
+
+/** 唤起顶栏过境盾牌 Popover（⌘K 与 TopBar 盾牌钮共用，记录触发钮供关闭归还焦点）。 */
+export function openTravelShield(opts?: { triggerEl?: HTMLElement | null }): void {
+  // 无触发元素时先清零旧焦点锚点，避免收起盾牌时误聚焦到陈旧抽屉触发钮。
+  const el = opts?.triggerEl ?? null;
+  navigationStore.lastFocusEl =
+    el && typeof HTMLElement !== "undefined" && el instanceof HTMLElement ? el : null;
+  navigationStore.travelShieldOpen = true;
+}
+
+/** 收起顶栏过境盾牌 Popover 并按需归还焦点至触发钮。 */
+export function closeTravelShield(restoreFocus = true): void {
+  navigationStore.travelShieldOpen = false;
+  if (!restoreFocus) return;
+  const el = navigationStore.lastFocusEl;
+  if (el && el.isConnected) {
+    queueMicrotask(() => {
+      if (el.isConnected) el.focus();
+    });
+  }
 }
 
 /** 关闭导入向导抽屉并按需归还焦点。 */
@@ -310,6 +340,7 @@ export function handleTopmostEsc(): boolean {
 /** 锁屏强制清零：清空抽屉、交接、返回栈、非密草案、Esc 栈与焦点。 */
 export function resetNavigationStore(): void {
   navigationStore.activeDrawer = "none";
+  navigationStore.travelShieldOpen = false;
   navigationStore.importWizardOpen = false;
   navigationStore.settingsFocusProxyId = null;
   navigationStore.settingsFocusSection = null;
