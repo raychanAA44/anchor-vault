@@ -1,6 +1,7 @@
 <script lang="ts">
   import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
+  import QrResultChip from "@mobile/primitives/QrResultChip.svelte";
   import { listAllPlatforms, getPlatformSpec } from "@shared/registry/platformRegistry";
   import { AUTH_PARADIGM_META, resolvePlatformPolicyDefaults } from "@shared/registry/platformPolicies";
   import { vaultStore, quickAddAccount } from "@shared/stores/vaultStore.svelte";
@@ -9,6 +10,7 @@
   import {
     mobileState,
     closeTopSheet,
+    clearPendingQrScan,
     showMobileToast,
   } from "@mobile/stores/mobileState.svelte";
   import { triggerHaptic } from "@mobile/native/androidBridge";
@@ -104,6 +106,40 @@
     triggerHaptic("tick");
   }
 
+  function applyQrScan(): void {
+    const scan = mobileState.pendingQrScan;
+    if (!scan) return;
+    if (scan.kind === "totp") {
+      if (scan.platformId && getPlatformSpec(scan.platformId)) {
+        selectedPlatformId = scan.platformId;
+      }
+      if (scan.accountLabel) {
+        loginIdentifier = scan.accountLabel;
+      }
+      step = 2;
+      triggerHaptic("click");
+      showMobileToast("已回填扫码平台与账号", "success");
+    } else {
+      triggerHaptic("click");
+      showMobileToast(
+        `已识别 Wi-Fi「${scan.wifiSsid || scan.issuer}」，密码不落盘，请到 Wi-Fi 区保存`,
+        "success",
+      );
+    }
+    clearPendingQrScan();
+  }
+
+  function dismissQrScan(): void {
+    clearPendingQrScan();
+    triggerHaptic("tick");
+  }
+
+  $effect(() => {
+    if (mobileState.locked || mobileState.maskMode === "full") {
+      clearPendingQrScan();
+    }
+  });
+
   function handlePasswordCopy(e: ClipboardEvent): void {
     if (isFullShield) {
       e.preventDefault();
@@ -137,6 +173,7 @@
       password_value: hidePasswordField ? undefined : passwordValue || genStrongPassword(16),
     });
 
+    clearPendingQrScan();
     triggerHaptic("heavy");
     closeTopSheet();
     showMobileToast(`已速录 ${currentSpec.display_name}（${paradigmMeta.zh}）`, "success");
@@ -148,10 +185,16 @@
   title="3 步无键盘速录"
   subtitle={`步骤 ${step} / 3 · 48 平台 2026 认证范式自动适配`}
   initialDetent={92}
-  onClose={() => closeTopSheet()}
+  onClose={() => {
+    clearPendingQrScan();
+    closeTopSheet();
+  }}
   testId="quick-add-sheet"
 >
   <div class="space-y-4 pb-4" data-quickadd-step={step} data-quickadd-platform={currentSpec?.id}>
+    {#if mobileState.pendingQrScan && !mobileState.locked && mobileState.maskMode !== "full"}
+      <QrResultChip scan={mobileState.pendingQrScan} onApply={applyQrScan} onDismiss={dismissQrScan} />
+    {/if}
     <div class="grid grid-cols-3 gap-1.5">
       {#each [1, 2, 3] as s}
         <div class="h-1 rounded-full" style="background-color: {step >= s ? 'var(--accent)' : 'var(--hairline)'};"></div>

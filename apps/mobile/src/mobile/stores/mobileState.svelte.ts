@@ -47,6 +47,22 @@ export interface RegisterPrefillContext {
   source?: "fab" | "mail_bridge" | "directory";
 }
 
+/**
+ * RD02 Wave 3 · 扫码结果晶片一次性交接摘要（仅非高敏摘要）：
+ * 解析完成后立即丢弃原始 TOTP secret / Wi-Fi 密码，仅保留 `hasSecret` 标记，
+ * 严禁在全局状态明文滞留任何密钥字符串。锁屏 / 全防窥切变时强制清零。
+ */
+export interface PendingQrScanResult {
+  kind: "totp" | "wifi";
+  issuer: string;
+  accountLabel: string;
+  platformId?: string;
+  wifiSsid?: string;
+  wifiSecurity?: string;
+  hasSecret: boolean;
+  scannedAtMs: number;
+}
+
 export interface MobileToastState {
   visible: boolean;
   message: string;
@@ -90,6 +106,7 @@ export const mobileState = $state({
   quickAddPresetPlatform: null as string | null,
   quickAddPresetEmail: null as string | null,
   registerPrefill: null as RegisterPrefillContext | null,
+  pendingQrScan: null as PendingQrScanResult | null,
   registerOtpDockActive: false,
   liveOtpDismissed: false,
   failedAttempts: 0,
@@ -182,6 +199,7 @@ export function toggleMobileMaskMode(): void {
   mobileState.privacyRippleSeq += 1;
   if (next === "full") {
     mobileState.privacyResetSeq += 1;
+    mobileState.pendingQrScan = null;
     wipeSensitiveClipboard("防窥盾已激活并清空剪贴板");
   }
   const msg =
@@ -241,6 +259,15 @@ export function openMailReaderSheet(mailId: string): void {
   openSheet("mail_reader");
 }
 
+/** 写入扫码摘要（仅非高敏摘要，调用方须先丢弃原始 secret / Wi-Fi 密码） */
+export function setPendingQrScan(scan: PendingQrScanResult): void {
+  mobileState.pendingQrScan = scan;
+}
+
+export function clearPendingQrScan(): void {
+  mobileState.pendingQrScan = null;
+}
+
 export function openRegisterSheet(prefill?: RegisterPrefillContext): void {
   mobileState.registerPrefill = prefill ?? null;
   openSheet("register_sheet");
@@ -257,6 +284,9 @@ export function closeTopSheet(): boolean {
     if (popped === "register_sheet") {
       mobileState.registerOtpDockActive = false;
     }
+    if (popped === "quick_add") {
+      mobileState.pendingQrScan = null;
+    }
     return true;
   }
   return false;
@@ -265,6 +295,7 @@ export function closeTopSheet(): boolean {
 export function closeAllSheets(): void {
   mobileState.sheetStack = [];
   mobileState.actionFanOpen = false;
+  mobileState.pendingQrScan = null;
   mobileState.registerOtpDockActive = false;
   sharedOverlayCoordinator.clearAllOverlays();
 }
@@ -332,6 +363,7 @@ export function requestMobileLock(): void {
   mobileState.quickAddPresetPlatform = null;
   mobileState.quickAddPresetEmail = null;
   mobileState.registerPrefill = null;
+  mobileState.pendingQrScan = null;
   mobileState.registerOtpDockActive = false;
   mobileState.r6CapabilitiesSheetOpen = false;
   mobileState.privacyCurtainActive = false;
