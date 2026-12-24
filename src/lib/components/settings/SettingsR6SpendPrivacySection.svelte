@@ -25,6 +25,8 @@
     SpendResolveDecisionDto,
     WatermarkOutputFormat,
   } from "../../generated/ipcTypes";
+  import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
+  import SpendSigningSheet, { type SpendSheetReceipt } from "../spend/SpendSigningSheet.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -67,6 +69,9 @@
   let sdToken = $state("");
   let sdResult = $state<PrivacyDecodeSdJwtResponse | null>(null);
 
+  // WO-UX-W2-01 · 原位审单 Sheet（spend 轨 B 审批 / sd_jwt 只读核验双模式）
+  let sheetMode = $state<"spend" | "sd_jwt" | null>(null);
+
   function clearSensitive(): void {
     stripB64 = "";
     stripResult = null;
@@ -84,7 +89,10 @@
   }
 
   $effect(() => {
-    if (appState.locked) clearAll();
+    if (appState.locked) {
+      clearAll();
+      sheetMode = null;
+    }
   });
 
   $effect(() => {
@@ -102,6 +110,34 @@
 
   function splitOrigins(text: string): string[] {
     return text.split(/[\n,，]/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  // WO-UX-W2-01 · 商户来源可视化：允许/禁止即开关，切换即回写下方文本域（保存仍走原限额按钮）
+  const merchantSwitchItems = $derived.by<RuleToggleItem[]>(() => [
+    ...splitOrigins(allowedText).map((origin) => ({
+      id: `allowed:${origin}`,
+      title: origin,
+      enabled: true,
+      tone: "default" as const,
+      conditions: [zh ? "允许商户" : "Allowed merchant"],
+    })),
+    ...splitOrigins(blockedText).map((origin) => ({
+      id: `blocked:${origin}`,
+      title: origin,
+      enabled: false,
+      tone: "danger" as const,
+      conditions: [zh ? "禁止商户" : "Blocked merchant"],
+    })),
+  ]);
+
+  function handleMerchantToggle(item: RuleToggleItem, nextEnabled: boolean): void {
+    if (fullMask || isPreview) return;
+    const origin = item.title;
+    const allowed = splitOrigins(allowedText).filter((o) => o !== origin);
+    const blocked = splitOrigins(blockedText).filter((o) => o !== origin);
+    (nextEnabled ? allowed : blocked).push(origin);
+    allowedText = [...new Set(allowed)].join("\n");
+    blockedText = [...new Set(blocked)].join("\n");
   }
 
   async function loadLimits(): Promise<void> {
@@ -200,6 +236,56 @@
     } finally {
       busy = false;
     }
+  }
+
+  // WO-UX-W2-01 · Sheet 摩擦确认通过后轨 B 批准（复用既有 resolve IPC，错误上抛由 Sheet 展示）
+  async function approveViaSheet(): Promise<SpendSheetReceipt> {
+    if (!resolveRequestId.trim() || !actorId.trim()) {
+      throw new Error(
+        zh ? "请先提交申请并填写处置标识后再审单签核" : "Submit a request and actor id before signing",
+      );
+    }
+    const res = await spendGuardResolve({
+      request_id: resolveRequestId.trim(),
+      decision: "approve",
+      actor_id: actorId.trim(),
+      create_reconciliation_bill: resolveBill,
+    });
+    resolveResult = res;
+    if (!res.receipt) {
+      throw new Error(zh ? "处置未返回授权回执" : "No authorization receipt returned");
+    }
+    return {
+      receiptId: res.receipt.receipt_id,
+      auditSeq: res.audit_seq,
+      containsCardData: res.receipt.contains_card_data,
+    };
+  }
+
+  async function rejectViaSheet(): Promise<void> {
+    if (!resolveRequestId.trim() || !actorId.trim()) {
+      throw new Error(
+        zh ? "请先提交申请并填写处置标识后再拒绝" : "Submit a request and actor id before rejecting",
+      );
+    }
+    const res = await spendGuardResolve({
+      request_id: resolveRequestId.trim(),
+      decision: "reject",
+      actor_id: actorId.trim(),
+      create_reconciliation_bill: false,
+    });
+    resolveResult = res;
+  }
+
+  async function sdConfirmViaSheet(): Promise<SpendSheetReceipt> {
+    if (!sdResult) {
+      throw new Error(zh ? "请先完成本地只读解码再核验" : "Decode locally before verification");
+    }
+    return {
+      summary: zh
+        ? `已匹配 ${sdResult.matched_disclosure_count} 项 · 全部匹配 ${sdResult.all_disclosures_matched ? "YES" : "NO"}`
+        : `matched ${sdResult.matched_disclosure_count} · all matched ${sdResult.all_disclosures_matched ? "YES" : "NO"}`,
+    };
   }
 
   function readFileAsB64(file: File, apply: (b64: string) => void): void {
@@ -383,6 +469,13 @@
         <span>{zh ? "禁止商户来源（每行或逗号分隔）" : "Blocked merchant origins (one per line or comma separated)"}</span>
         <textarea class="r6-textarea f-mono" bind:value={blockedText} rows="2" autocomplete="off" spellcheck={false} disabled={fullMask}></textarea>
       </label>
+      <RuleToggleList
+        items={merchantSwitchItems}
+        disabled={fullMask || isPreview}
+        emptyText={zh ? "暂无商户规则（在上方文本域逐行填写来源）" : "No merchant rules yet (add origins above)"}
+        listLabel={zh ? "允许与禁止商户规则" : "Allowed and blocked merchant rules"}
+        onToggle={handleMerchantToggle}
+      />
       <div class="r6-actions">
         <button type="button" class="btn btn-xs" onclick={() => void loadLimits()} disabled={busy || isPreview}>{zh ? "重新读取" : "Reload"}</button>
         <button type="button" class="btn btn-xs btn-gold" onclick={() => void saveLimits()} disabled={busy || isPreview || fullMask}>{zh ? "保存限额" : "Save limits"}</button>
@@ -402,6 +495,7 @@
       </div>
       <div class="r6-actions">
         <button type="button" class="btn btn-xs" onclick={() => void doSubmit()} disabled={busy || isPreview || fullMask}>{zh ? "提交申请" : "Submit"}</button>
+        <button type="button" class="btn btn-xs btn-gold" onclick={() => { sheetMode = "spend"; }} disabled={busy || isPreview || fullMask || !merchantName.trim() || !merchantOrigin.trim()}>{zh ? "原位审单签核（Sheet）" : "In-place signing sheet"}</button>
       </div>
       {#if submitResult}
         <div class="r6-meta f-mono">{submitResult.request.id} · {submitResult.request.status} · {submitResult.request.merchant_name} · {submitResult.request.amount_minor} {submitResult.request.currency}</div>
@@ -482,6 +576,7 @@
       </label>
       <div class="r6-actions">
         <button type="button" class="btn btn-xs btn-gold" onclick={() => void doDecodeSd()} disabled={busy || isPreview || !sdToken.trim()}>{zh ? "本地解码" : "Decode locally"}</button>
+        <button type="button" class="btn btn-xs" onclick={() => { sheetMode = "sd_jwt"; }} disabled={busy || fullMask || !sdResult}>{zh ? "选择性披露核验视图（Sheet）" : "Disclosure verification sheet"}</button>
       </div>
       {#if sdResult}
         <div class="r6-meta f-mono">
@@ -507,6 +602,38 @@
         <pre class="r6-pre f-mono">{claimValueText(sdResult.issuer_payload)}</pre>
       {/if}
     </div>
+  {/if}
+
+  {#if sheetMode}
+    <SpendSigningSheet
+      mode={sheetMode}
+      merchantName={submitResult?.request.merchant_name ?? merchantName}
+      merchantOrigin={submitResult?.request.merchant_origin ?? merchantOrigin}
+      amountMinor={submitResult?.request.amount_minor ?? amountMinor}
+      currency={submitResult?.request.currency ?? submitCurrency}
+      executionModeLabel={(submitResult?.request.execution_mode ?? execMode) === "virtual_card"
+        ? zh
+          ? "虚拟卡"
+          : "Virtual card"
+        : zh
+          ? "浏览器自动填充"
+          : "Browser autofill"}
+      disclosures={sheetMode === "sd_jwt" && sdResult
+        ? sdResult.disclosures.map((d) => ({
+            name: d.claim_name ?? (zh ? "未命名声明" : "Unnamed claim"),
+            matched: d.matched,
+            digest: d.digest_b64u,
+          }))
+        : []}
+      sdAlg={sdResult?.sd_alg ?? ""}
+      signatureChecked={sdResult?.signature_checked ?? false}
+      keyBindingPresent={sdResult?.key_binding_present ?? false}
+      onConfirm={sheetMode === "spend" ? approveViaSheet : sdConfirmViaSheet}
+      onReject={sheetMode === "spend" ? rejectViaSheet : undefined}
+      onClose={() => {
+        sheetMode = null;
+      }}
+    />
   {/if}
 </section>
 

@@ -1,6 +1,6 @@
 <!-- Anchor Vault Wave R4-4 · 受控联网沙盒面板（独立 IP 健康探测 + 内向受控 Search MCP） -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     appState,
     setMaskingMode,
@@ -8,17 +8,22 @@
     showToast,
   } from "../../stores/appState.svelte";
   import {
+    deleteHttpAclRule,
     getInwardSearchStatus,
     getNetProbeStatus,
+    listHttpAclRules,
     queryInwardSearch,
     runNetProbe,
     setInwardSearchEnabled,
     setNetProbeEnabled,
+    upsertHttpAclRule,
+    type HttpAclRuleDto,
     type InwardSearchQueryResponse,
     type InwardSearchStatusDto,
     type NetProbeRunResponse,
     type NetProbeStatusDto,
   } from "../../ipc/r4NetBridge";
+  import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
@@ -38,6 +43,17 @@
   let searchError = $state<string | null>(null);
   let busySearchToggle = $state(false);
   let busySearchRun = $state(false);
+
+  // WO-UX-W2-01 · HTTP ACL 三维规则（方法 / 路径前缀 / 审批档位）
+  let aclRules = $state<HttpAclRuleDto[]>([]);
+  let aclError = $state<string | null>(null);
+  let aclBusy = $state(false);
+  let aclClientId = $state("");
+  let aclMethodsText = $state("GET, HEAD");
+  let aclPathsText = $state("/v1/*");
+  let aclApproval = $state("session");
+  let aclNewId = $state<string | null>(null);
+  let aclNewTimer = 0;
 
   function extractErrMsg(err: unknown, fallback: string): string {
     if (typeof err === "string" && err.trim()) return err.trim();
@@ -65,7 +81,166 @@
       clearSearchTransient();
       probeStatus = null;
       searchStatus = null;
+      aclRules = [];
+      aclError = null;
+      aclNewId = null;
+      aclClientId = "";
     }
+  });
+
+  const sandboxSwitchItems = $derived.by<RuleToggleItem[]>(() => [
+    {
+      id: "net-probe",
+      title: zh ? "IP 健康探测" : "IP Health Probe",
+      subtitle: zh ? "独立公网 HTTPS 健康探测" : "Standalone public HTTPS health probe",
+      enabled: probeStatus?.enabled ?? false,
+      disabled: busyProbeToggle || locked,
+      conditions: [zh ? "默认关闭" : "Default off", zh ? "仅公网" : "Public only", zh ? "禁跳转" : "No redirect"],
+    },
+    {
+      id: "inward-search",
+      title: zh ? "内向 Search MCP" : "Inward Search MCP",
+      subtitle: zh ? "站内受控只读搜索" : "Inward controlled read-only search",
+      enabled: searchStatus?.enabled ?? false,
+      disabled: busySearchToggle || locked,
+      conditions: [zh ? "默认关闭" : "Default off", zh ? "自动脱敏" : "Auto-redacted"],
+    },
+  ]);
+
+  function approvalLabel(mode: string): string {
+    if (mode === "each") return zh ? "每请求审批" : "Approve each";
+    if (mode === "session") return zh ? "会话审批" : "Session approval";
+    if (mode === "auto_readonly") return zh ? "只读自动" : "Auto readonly";
+    return mode;
+  }
+
+  const aclItems = $derived.by<RuleToggleItem[]>(() =>
+    aclRules.map((rule) => ({
+      id: rule.id,
+      title: rule.client_id,
+      subtitle: rule.entity_id ? `${zh ? "实体" : "Entity"} ${rule.entity_id}` : undefined,
+      enabled: true,
+      isNew: aclNewId === rule.id,
+      conditions: [
+        ...rule.allowed_methods,
+        ...rule.allowed_path_prefixes,
+        approvalLabel(rule.approval_mode),
+      ],
+    })),
+  );
+
+  function splitCsv(text: string): string[] {
+    return text
+      .split(/[\n,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  async function loadAclRules(): Promise<void> {
+    if (locked) return;
+    try {
+      aclRules = await listHttpAclRules();
+    } catch (err) {
+      aclError = extractErrMsg(
+        err,
+        zh ? "读取 HTTP ACL 规则失败" : "Failed to load HTTP ACL rules",
+      );
+    }
+  }
+
+  async function handleAclAdd(): Promise<void> {
+    if (aclBusy || locked) return;
+    if (fullMaskBlocked) {
+      aclError = zh
+        ? "全防窥遮蔽模式已阻断新增 HTTP ACL 规则"
+        : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("新增 HTTP ACL", "Add HTTP ACL rule");
+      return;
+    }
+    const clientId = aclClientId.trim();
+    const methods = splitCsv(aclMethodsText).map((m) => m.toUpperCase());
+    const paths = splitCsv(aclPathsText);
+    if (!clientId || methods.length === 0 || paths.length === 0) {
+      aclError = zh
+        ? "请填写客户端标识、允许方法与路径前缀"
+        : "Enter client id, allowed methods and path prefixes";
+      return;
+    }
+    aclBusy = true;
+    aclError = null;
+    try {
+      const saved = await upsertHttpAclRule({
+        client_id: clientId,
+        allowed_methods: methods,
+        allowed_path_prefixes: paths,
+        approval_mode: aclApproval,
+      });
+      aclRules = [saved, ...aclRules.filter((r) => r.id !== saved.id)];
+      aclNewId = saved.id;
+      window.clearTimeout(aclNewTimer);
+      aclNewTimer = window.setTimeout(() => {
+        aclNewId = null;
+      }, 360);
+      showToast(
+        zh
+          ? `HTTP ACL 规则已保存 · ${saved.client_id}`
+          : `HTTP ACL rule saved · ${saved.client_id}`,
+      );
+    } catch (err) {
+      aclError = extractErrMsg(
+        err,
+        zh ? "保存 HTTP ACL 规则失败" : "Failed to save HTTP ACL rule",
+      );
+    } finally {
+      aclBusy = false;
+    }
+  }
+
+  async function handleAclDeleteById(ruleId: string): Promise<void> {
+    if (aclBusy || locked) return;
+    if (fullMaskBlocked) {
+      aclError = zh
+        ? "全防窥遮蔽模式已阻断删除 HTTP ACL 规则"
+        : "Blocked in full privacy mask mode";
+      showPrivacyMaskBlockedToast("删除 HTTP ACL", "Delete HTTP ACL rule");
+      return;
+    }
+    aclBusy = true;
+    aclError = null;
+    try {
+      const resp = await deleteHttpAclRule({ id: ruleId });
+      aclRules = aclRules.filter((r) => r.id !== ruleId);
+      showToast(
+        zh
+          ? `HTTP ACL 规则已删除 · audit ${resp.audit_seq}`
+          : `HTTP ACL rule deleted · audit ${resp.audit_seq}`,
+      );
+    } catch (err) {
+      aclError = extractErrMsg(
+        err,
+        zh ? "删除 HTTP ACL 规则失败" : "Failed to delete HTTP ACL rule",
+      );
+    } finally {
+      aclBusy = false;
+    }
+  }
+
+  // ACL 规则无独立 enabled 列：开关语义为“规则在册即放行”，关即删除该规则（与删除按钮同效）。
+  function handleAclToggle(item: RuleToggleItem, nextEnabled: boolean): void {
+    if (nextEnabled === item.enabled) return;
+    if (!nextEnabled) void handleAclDeleteById(item.id);
+  }
+
+  function handleSandboxToggle(item: RuleToggleItem, nextEnabled: boolean): void {
+    if (item.id === "net-probe") {
+      void handleToggleProbe(nextEnabled);
+    } else if (item.id === "inward-search") {
+      void handleToggleSearch(nextEnabled);
+    }
+  }
+
+  onDestroy(() => {
+    window.clearTimeout(aclNewTimer);
   });
 
   async function refreshStatuses(): Promise<void> {
@@ -87,11 +262,12 @@
 
   onMount(() => {
     void refreshStatuses();
+    void loadAclRules();
   });
 
-  async function handleToggleProbe(): Promise<void> {
+  async function handleToggleProbe(explicitNext?: boolean): Promise<void> {
     if (busyProbeToggle || locked) return;
-    const nextEnabled = !(probeStatus?.enabled ?? false);
+    const nextEnabled = explicitNext ?? !(probeStatus?.enabled ?? false);
     if (nextEnabled && fullMaskBlocked) {
       probeError = zh
         ? "全防窥遮蔽模式已阻断开启探测"
@@ -148,9 +324,9 @@
     }
   }
 
-  async function handleToggleSearch(): Promise<void> {
+  async function handleToggleSearch(explicitNext?: boolean): Promise<void> {
     if (busySearchToggle || locked) return;
-    const nextEnabled = !(searchStatus?.enabled ?? false);
+    const nextEnabled = explicitNext ?? !(searchStatus?.enabled ?? false);
     if (nextEnabled && fullMaskBlocked) {
       searchError = zh
         ? "全防窥遮蔽模式已阻断开启检索"
@@ -247,6 +423,24 @@
     </div>
   {/if}
 
+  <!-- 核心开关：沙盒两项能力统一由规则开关清单承载（保留下方表单与结果区） -->
+  <div class="nsp-sec">
+    <div class="nsp-sec-head">
+      <span class="nsp-sec-title">{zh ? "沙盒核心开关" : "Sandbox core switches"}</span>
+    </div>
+    <RuleToggleList
+      items={sandboxSwitchItems}
+      disabled={locked}
+      listLabel={zh ? "受控联网沙盒核心开关" : "Controlled network sandbox switches"}
+      onToggle={handleSandboxToggle}
+    />
+    {#if fullMaskBlocked}
+      <div class="nsp-empty f-mono">
+        {zh ? "全防窥态已阻断开启探测 / 检索（关闭仍可用）" : "Full mask blocks enabling probe / search (disabling allowed)"}
+      </div>
+    {/if}
+  </div>
+
   <!-- 1. 独立 IP 健康探测沙盒 -->
   <div class="nsp-sec">
     <div class="nsp-sec-head">
@@ -257,15 +451,6 @@
           {probeStatus?.enabled ? (zh ? "已开启" : "ON") : (zh ? "已关闭" : "OFF")}
         </span>
       </div>
-      <button
-        type="button"
-        class="btn btn-xs"
-        class:btn-gold={!probeStatus?.enabled}
-        disabled={busyProbeToggle || locked || (!probeStatus?.enabled && fullMaskBlocked)}
-        onclick={() => { void handleToggleProbe(); }}
-      >
-        {probeStatus?.enabled ? (zh ? "关闭" : "Disable") : (zh ? "开启" : "Enable")}
-      </button>
     </div>
 
     {#if probeStatus?.enabled && !locked}
@@ -329,15 +514,6 @@
           {searchStatus?.enabled ? (zh ? "已开启" : "ON") : (zh ? "已关闭" : "OFF")}
         </span>
       </div>
-      <button
-        type="button"
-        class="btn btn-xs"
-        class:btn-gold={!searchStatus?.enabled}
-        disabled={busySearchToggle || locked || (!searchStatus?.enabled && fullMaskBlocked)}
-        onclick={() => { void handleToggleSearch(); }}
-      >
-        {searchStatus?.enabled ? (zh ? "关闭" : "Disable") : (zh ? "开启" : "Enable")}
-      </button>
     </div>
 
     {#if searchStatus?.enabled && !locked}
@@ -415,6 +591,78 @@
           {/each}
         </div>
       {/if}
+    {/if}
+  </div>
+
+  <!-- 3. HTTP 代理方法/路径白名单（HTTP ACL） -->
+  <div class="nsp-sec">
+    <div class="nsp-sec-head">
+      <span class="nsp-sec-title">{zh ? "HTTP 代理方法/路径白名单（HTTP ACL）" : "HTTP proxy method/path allowlist (HTTP ACL)"}</span>
+    </div>
+    <RuleToggleList
+      items={aclItems}
+      disabled={aclBusy || locked || fullMaskBlocked}
+      emptyText={zh ? "暂无 HTTP ACL 规则" : "No HTTP ACL rules"}
+      listLabel={zh ? "HTTP ACL 规则" : "HTTP ACL rules"}
+      onToggle={handleAclToggle}
+      onDelete={(item) => { void handleAclDeleteById(item.id); }}
+    />
+    <div class="nsp-col">
+      <input
+        class="nsp-input f-mono"
+        type={fullMaskBlocked ? "password" : "text"}
+        bind:value={aclClientId}
+        placeholder={zh ? "客户端标识（如 mcp-client）" : "Client id (e.g. mcp-client)"}
+        aria-label={zh ? "HTTP ACL 客户端标识" : "HTTP ACL client id"}
+        autocomplete="off"
+        spellcheck={false}
+        disabled={aclBusy || locked || fullMaskBlocked}
+      />
+      <div class="nsp-form-row">
+        <input
+          class="nsp-input f-mono"
+          type={fullMaskBlocked ? "password" : "text"}
+          bind:value={aclMethodsText}
+          placeholder={zh ? "允许方法（逗号分隔，如 GET, HEAD）" : "Allowed methods (comma separated)"}
+          aria-label={zh ? "允许的 HTTP 方法" : "Allowed HTTP methods"}
+          autocomplete="off"
+          spellcheck={false}
+          disabled={aclBusy || locked || fullMaskBlocked}
+        />
+        <input
+          class="nsp-input f-mono"
+          type={fullMaskBlocked ? "password" : "text"}
+          bind:value={aclPathsText}
+          placeholder={zh ? "路径前缀（逗号分隔，如 /v1/*）" : "Path prefixes (comma separated)"}
+          aria-label={zh ? "允许的路径前缀" : "Allowed path prefixes"}
+          autocomplete="off"
+          spellcheck={false}
+          disabled={aclBusy || locked || fullMaskBlocked}
+        />
+      </div>
+      <div class="nsp-form-row">
+        <select
+          class="nsp-input f-mono"
+          bind:value={aclApproval}
+          aria-label={zh ? "审批档位" : "Approval tier"}
+          disabled={aclBusy || locked || fullMaskBlocked}
+        >
+          <option value="each">{zh ? "每请求审批" : "Approve each"}</option>
+          <option value="session">{zh ? "会话审批" : "Session approval"}</option>
+          <option value="auto_readonly">{zh ? "只读自动放行" : "Auto readonly"}</option>
+        </select>
+        <button
+          type="button"
+          class="btn btn-xs btn-gold"
+          disabled={aclBusy || locked || fullMaskBlocked || !aclClientId.trim()}
+          onclick={() => { void handleAclAdd(); }}
+        >
+          {aclBusy ? (zh ? "保存中" : "Saving") : (zh ? "新增规则" : "Add rule")}
+        </button>
+      </div>
+    </div>
+    {#if aclError}
+      <div class="nsp-err" role="alert">{aclError}</div>
     {/if}
   </div>
 </section>
