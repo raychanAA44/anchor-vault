@@ -633,7 +633,9 @@ fn passkey_credential_from_record(
         Value::Bool(record.backup_eligible),
     );
     map.insert("backupState".to_string(), Value::Bool(record.backup_state));
-    if !record.transports.is_empty() || map.contains_key("transports") {
+    // FIDO CXF 2026-03-09 CDDL 勘误：选填数组 transports 为空时省略，不序列化空数组 []；
+    // 若基线元数据携带 WebAuthn L3 `prf` 扩展对象则无损保留。
+    if !record.transports.is_empty() {
         map.insert(
             "transports".to_string(),
             Value::Array(
@@ -644,6 +646,13 @@ fn passkey_credential_from_record(
                     .collect(),
             ),
         );
+    } else {
+        map.remove("transports");
+    }
+    if let Some(prf) = map.get("prf") {
+        if prf.is_null() {
+            map.remove("prf");
+        }
     }
     Ok(Value::Object(map))
 }
@@ -1433,9 +1442,21 @@ fn process_credential(
                 parse_bool_flex(cred.get("backupState"), false, "passkey.backupState")?;
             let transports = parse_string_array(cred.get("transports"), "passkey.transports")?;
             let aaguid = opt_string_field(cred, "aaguid", "passkey")?.unwrap_or_default();
+            // WebAuthn L3 `prf` 扩展槽位（WO-GA2-T04）：允许 null 或对象，无损留存于加密元数据。
+            if let Some(prf_val) = cred.get("prf") {
+                if !prf_val.is_null() && !prf_val.is_object() {
+                    return Err(validation_error(
+                        "passkey.prf 必须为 JSON 对象或 null",
+                        "CXF_PASSKEY_PRF_INVALID",
+                    ));
+                }
+            }
 
             if let Some(meta_map) = meta_cred.as_object_mut() {
                 meta_map.remove("key");
+                if transports.is_empty() {
+                    meta_map.remove("transports");
+                }
             } else {
                 return Err(validation_error(
                     "passkey credential 必须为对象",

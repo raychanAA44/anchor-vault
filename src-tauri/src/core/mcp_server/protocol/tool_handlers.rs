@@ -481,14 +481,22 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                 }
             }
 
-            // DB-27：MCP L0 只读路径（vault.query）与 ReadonlyAudit Profile（policy.query 除外）统一切入
-            // 首句 PRAGMA query_only = ON 的只读连接句柄，SQLCipher 引擎层阻断任何写语句。
-            // 说明：policy.query（含只读 action）目前会无条件执行 policy_engine 的
-            // `ensure_baseline_seeded`（INSERT OR IGNORE 写基线种子），在只读连接上会被 query_only
-            // 拒绝；需在后续切片把基线种子下沉到迁移/显式写入路径后再纳入只读句柄。
-            let l0_readonly = tool_name != "policy.query"
-                && (effective_profile == McpClientProfile::ReadonlyAudit
-                    || tool_name == "vault.query");
+            // DB-27 / WO-GA2-T04 [P2-1]：MCP L0 只读路径（vault.query、policy.query 只读查询）与
+            // ReadonlyAudit Profile 统一切入首句 PRAGMA query_only = ON 的只读连接句柄，
+            // SQLCipher 引擎层物理阻断任何写语句（policy_engine::ensure_baseline_seeded 已改为先只读查表）。
+            let policy_action = tool_args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let policy_query_is_readonly = tool_name == "policy.query"
+                && !matches!(
+                    policy_action,
+                    "set_override" | "apply_diff" | "refresh" | "import_pack"
+                );
+            let l0_readonly = effective_profile == McpClientProfile::ReadonlyAudit
+                || tool_name == "vault.query"
+                || policy_query_is_readonly;
             let l0_readonly_guard = l0_readonly.then(enter_query_only_scope);
 
             let result = match tool_name {

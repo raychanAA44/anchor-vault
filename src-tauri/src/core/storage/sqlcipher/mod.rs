@@ -12,10 +12,9 @@ pub mod repo;
 #[allow(unused_imports)]
 pub use migrations::{apply_all, LATEST_SCHEMA_VERSION};
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -41,10 +40,12 @@ pub struct SqlCipherDb {
     conn: Connection,
     /// 外键恢复失败且无法安全替换连接时置位：所有入口拒绝继续使用。
     poisoned: bool,
-    /// DB-27（防 CVE-2026-61788）：按需构造只读孪生连接所需的路径与零化密钥。
-    source: Option<DbConnectionSource>,
-    /// DB-27：首句 `PRAGMA query_only = ON;` 的只读孪生连接，仅在受控只读作用域内解析。
-    readonly_twin: OnceLock<Result<Connection, String>>,
+    /// DB-27 / WO-GA2-T04 [P2-2]：按需构造与换密热重建只读孪生连接所需的路径与零化密钥。
+    /// 注：`SqlCipherDb` 因持有 `!Sync` 的 `rusqlite::Connection` 本身即 `!Sync`，
+    /// `rekey`/`exit_wal_and_rekey` 仅在只读作用域外调用，确保无并发/悬垂借用。
+    source: UnsafeCell<Option<DbConnectionSource>>,
+    /// DB-27 / WO-GA2-T04 [P2-2]：首句 `PRAGMA query_only = ON;` 的只读孪生连接（支持失败重试与换密热重建）。
+    readonly_twin: UnsafeCell<Option<Box<Connection>>>,
 }
 
 struct DbConnectionSource {
@@ -82,8 +83,26 @@ pub fn with_query_only_scope<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn query_only_scope_active() -> bool {
+pub(crate) fn query_only_scope_active() -> bool {
     QUERY_ONLY_SCOPE_DEPTH.with(|depth| depth.get() > 0)
+}
+
+fn decode_hex_key(hex: &str) -> Result<Vec<u8>, DbError> {
+    if hex.len() != KEY_LEN * 2 {
+        return Err(DbError::Open("新数据库密钥必须是 64 位十六进制字符".to_string()));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(KEY_LEN);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| DbError::Open("新数据库密钥含非法十六进制字符".to_string()))?;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| DbError::Open("新数据库密钥含非法十六进制字符".to_string()))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
 }
 
 impl std::fmt::Debug for SqlCipherDb {
@@ -113,11 +132,11 @@ impl SqlCipherDb {
         let db = Self {
             conn,
             poisoned: false,
-            source: Some(DbConnectionSource {
+            source: UnsafeCell::new(Some(DbConnectionSource {
                 path: path.to_path_buf(),
                 key: Zeroizing::new(key.to_vec()),
-            }),
-            readonly_twin: OnceLock::new(),
+            })),
+            readonly_twin: UnsafeCell::new(None),
         };
         db.verify_key()?;
         db.apply_pragmas()?;
@@ -132,23 +151,57 @@ impl SqlCipherDb {
         Ok(Self {
             conn,
             poisoned: false,
-            source: Some(DbConnectionSource {
+            source: UnsafeCell::new(Some(DbConnectionSource {
                 path: path.to_path_buf(),
                 key: Zeroizing::new(db_key.to_vec()),
-            }),
-            readonly_twin: OnceLock::new(),
+            })),
+            readonly_twin: UnsafeCell::new(None),
         })
     }
 
     /// DB-25 · 主库磁盘路径（仅当由路径打开时可用），供 Travel Mode 校验 `<db>-wal` 零字节。
     pub fn db_path(&self) -> Option<&Path> {
-        self.source.as_ref().map(|source| source.path.as_path())
+        // SAFETY: `SqlCipherDb` is `!Sync`; `source` path is never mutated after open.
+        unsafe { (*self.source.get()).as_ref().map(|source| source.path.as_path()) }
     }
 
-    /// DB-25 · 释放并按需重建只读孪生连接：避免同进程只读句柄在 Travel Mode
-    /// `VACUUM` 之后干扰 `PRAGMA wal_checkpoint(TRUNCATE)` 的 WAL 归零。
+    /// DB-25 / WO-GA2-T04 [P2-2] · 释放只读孪生连接（下次只读查询按当前密钥按需重建）。
     pub fn close_readonly_twin(&mut self) {
-        self.readonly_twin = OnceLock::new();
+        assert!(
+            !query_only_scope_active(),
+            "禁止在 DB-27 只读作用域内关闭只读孪生连接"
+        );
+        *self.readonly_twin.get_mut() = None;
+    }
+
+    /// WO-GA2-T04 [P2-2] · 换密前关闭旧只读孪生连接并刷新源密钥（确保 `rekey` / `exit_wal_and_rekey`
+    /// 不受同进程旧只读句柄持锁干扰，且换密后只读查询自动以新密钥重建不报 `SQLITE_NOTADB`）。
+    fn close_readonly_twin_for_rekey(&self) -> Result<(), DbError> {
+        if query_only_scope_active() {
+            return Err(DbError::Exec(
+                "禁止在 DB-27 只读作用域内执行数据库换钥".to_string(),
+            ));
+        }
+        // SAFETY: `SqlCipherDb` is `!Sync` and we verified `!query_only_scope_active()`,
+        // so no `&Connection` reference borrowed from `readonly_twin` can be live.
+        unsafe {
+            *self.readonly_twin.get() = None;
+        }
+        Ok(())
+    }
+
+    fn update_source_key_after_rekey(&self, new_key: &[u8]) {
+        assert!(
+            !query_only_scope_active(),
+            "禁止在 DB-27 只读作用域内刷新源密钥"
+        );
+        // SAFETY: `SqlCipherDb` is `!Sync` and `!query_only_scope_active()`.
+        unsafe {
+            if let Some(source) = (*self.source.get()).as_mut() {
+                source.key = Zeroizing::new(new_key.to_vec());
+            }
+            *self.readonly_twin.get() = None;
+        }
     }
 
     /// DB-25/DB-27 · 显式预热同进程只读孪生连接（实跑只读查询），供集成回归验证
@@ -160,7 +213,8 @@ impl SqlCipherDb {
 
     /// DB-25 · 当前是否缓存着已打开的只读孪生连接（供回归断言释放生效）。
     pub fn has_readonly_twin(&self) -> bool {
-        self.readonly_twin.get().is_some()
+        // SAFETY: `SqlCipherDb` is `!Sync`.
+        unsafe { (*self.readonly_twin.get()).is_some() }
     }
 
     /// DB-27 · 读取 SQLCipher 引擎态 `PRAGMA query_only` 当前值。
@@ -200,11 +254,11 @@ impl SqlCipherDb {
         let db = Self {
             conn,
             poisoned: false,
-            source: Some(DbConnectionSource {
+            source: UnsafeCell::new(Some(DbConnectionSource {
                 path: path.to_path_buf(),
                 key: Zeroizing::new(db_key.to_vec()),
-            }),
-            readonly_twin: OnceLock::new(),
+            })),
+            readonly_twin: UnsafeCell::new(None),
         };
         db.verify_key()?;
         let version = db.cipher_version()?;
@@ -354,16 +408,22 @@ impl SqlCipherDb {
         if !query_only_scope_active() {
             return &self.conn;
         }
-        let twin = self.readonly_twin.get_or_init(|| {
-            let Some(source) = self.source.as_ref() else {
-                return Err("当前连接缺少数据库路径/密钥，无法建立 DB-27 只读孪生连接".to_string());
-            };
-            open_query_only_connection(&source.path, source.key.as_slice())
-                .map_err(|err| err.to_string())
-        });
-        match twin {
-            Ok(conn) => conn,
-            Err(msg) => panic!("DB-27 只读连接不可用，拒绝降级到读写连接: {msg}"),
+        // SAFETY: `SqlCipherDb` is `!Sync`, so no concurrent thread can access `readonly_twin`.
+        // `Box<Connection>` provides a stable heap address while the scope is active, and
+        // `rekey`/`exit_wal_and_rekey`/`close_readonly_twin` forbid mutation inside a query_only scope.
+        unsafe {
+            let slot = &mut *self.readonly_twin.get();
+            if slot.is_none() {
+                let Some(source) = (*self.source.get()).as_ref() else {
+                    panic!("DB-27 只读连接不可用，拒绝降级到读写连接: 当前连接缺少数据库路径/密钥");
+                };
+                match open_query_only_connection(&source.path, source.key.as_slice()) {
+                    Ok(conn) => *slot = Some(Box::new(conn)),
+                    Err(err) => panic!("DB-27 只读连接不可用，拒绝降级到读写连接: {err}"),
+                }
+            }
+            slot.as_deref()
+                .expect("DB-27 只读孪生连接初始化后必须非空")
         }
     }
 
@@ -420,9 +480,12 @@ impl SqlCipherDb {
         if new_key.len() != KEY_LEN {
             return Err(DbError::Open("新密钥长度非法".to_string()));
         }
+        self.close_readonly_twin_for_rekey()?;
         let key_hex = Zeroizing::new(crate::core::crypto::hex_encode(new_key));
         let pragma = Zeroizing::new(format!("PRAGMA rekey = \"x'{}'\";", key_hex.as_str()));
-        self.execute_batch(pragma.as_str())
+        self.execute_batch(pragma.as_str())?;
+        self.update_source_key_after_rekey(new_key);
+        Ok(())
     }
 
     /// 静默排空 WAL：先 TRUNCATE 一次，再确认 `(busy, log, checkpointed) == (0, 0, 0)`。
@@ -472,6 +535,9 @@ impl SqlCipherDb {
                 "新数据库密钥必须是 64 位十六进制字符".to_string(),
             ));
         }
+        let new_key_bytes = Zeroizing::new(decode_hex_key(new_db_key_hex)?);
+        // WO-GA2-T04 [P2-2]：先释放同进程旧只读孪生连接，避免持锁阻断 WAL 退出与换钥。
+        self.close_readonly_twin_for_rekey()?;
         self.checkpoint_truncate_quiesced()?;
 
         let mode = self
@@ -490,6 +556,7 @@ impl SqlCipherDb {
         let key_hex = Zeroizing::new(new_db_key_hex.to_string());
         let pragma = Zeroizing::new(format!("PRAGMA rekey = \"x'{}'\";", key_hex.as_str()));
         self.execute_batch(pragma.as_str())?;
+        self.update_source_key_after_rekey(&new_key_bytes);
 
         // DELETE + FULL 下 rekey 已同步写盘；这里再确认连接仍可读且确实处于 DELETE 模式。
         self.verify_key()?;
@@ -808,12 +875,34 @@ mod tests {
         )
         .unwrap();
 
+        // WO-GA2-T04 [P2-2]：换密前先预热只读孪生连接，验证 exit_wal_and_rekey 会释放旧连接并刷新源密钥，
+        // 换密后再进入 DB-27 只读作用域必须自动以新密钥重建且不报 SQLITE_NOTADB。
+        db.warm_readonly_twin().unwrap();
+        assert!(db.has_readonly_twin());
+
         let new_hex = crate::core::crypto::hex_encode(&new_key);
         db.exit_wal_and_rekey(&new_hex).unwrap();
+        assert!(!db.has_readonly_twin());
         assert_eq!(
             db.query_text("PRAGMA journal_mode;").unwrap().trim(),
             "delete"
         );
+        {
+            let _ro = enter_query_only_scope();
+            assert_eq!(
+                db.query_text("SELECT display_name FROM entities WHERE id='ent_rekey';")
+                    .unwrap(),
+                "Rekey"
+            );
+            assert!(
+                db.execute_batch(
+                    "UPDATE entities SET display_name = 'Tamper' WHERE id = 'ent_rekey';"
+                )
+                .is_err(),
+                "换密后重建的只读孪生连接仍必须物理拒绝写语句"
+            );
+        }
+        assert!(db.has_readonly_twin());
         drop(db);
 
         assert!(matches!(

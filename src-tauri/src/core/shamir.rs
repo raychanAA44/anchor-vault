@@ -13,8 +13,11 @@ use zeroize::Zeroizing;
 use crate::core::crypto::{hex_encode, random_bytes};
 use crate::ipc::{IpcError, IpcErrorCode};
 
-pub const SHAMIR_VERSION: u8 = 1;
+pub const SHAMIR_VERSION_V1: u8 = 1;
+pub const SHAMIR_VERSION: u8 = 2;
 pub const SHAMIR_MAGIC: &[u8; 4] = b"AVSH";
+pub const SHAMIR_SLIP39_HMAC_TAG_LEN: usize = 4;
+const SHAMIR_SLIP39_HMAC_DOMAIN: &[u8] = b"av.v1.shamir.slip39.mac";
 pub const MIN_THRESHOLD: u8 = 2;
 pub const MAX_SHARES: u8 = 16;
 pub const MAX_SECRET_LEN: usize = 4096;
@@ -49,39 +52,94 @@ fn random_error(err: impl std::fmt::Display) -> IpcError {
     IpcError::storage(format!("安全随机数不可用: {err}"))
 }
 
-/// 有限域 GF(2^8) 乘法（不可约多项式 0x11B）。
+/// 有限域 GF(2^8) 乘法（不可约多项式 0x11B · 无分支位元掩码恒定时间实现，DB-26）。
+#[inline]
 pub fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0u8;
     for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let high = a & 0x80;
-        a <<= 1;
-        if high != 0 {
-            a ^= 0x1b;
-        }
+        let lsb_mask = 0u8.wrapping_sub(b & 1);
+        product ^= a & lsb_mask;
+        let hi_mask = 0u8.wrapping_sub(a >> 7);
+        a = (a << 1) ^ (0x1b & hi_mask);
         b >>= 1;
     }
     product
 }
 
-/// 有限域 GF(2^8) 求逆（`a^254`）；0 无逆元。
+/// 有限域 GF(2^8) 求逆（`a^254` · 固定迭代链无秘密相关分支，DB-26）；0 无逆元。
+#[inline]
 pub fn gf_inv(a: u8) -> Option<u8> {
     if a == 0 {
         return None;
     }
+    // 254 = 0b1111_1110：固定 8 轮平方与第 1..7 轮乘积，分支仅依赖编译期常量索引。
     let mut result = 1u8;
     let mut base = a;
-    let mut exp = 254u16;
-    while exp > 0 {
-        if exp & 1 == 1 {
+    for bit in 0..8 {
+        if bit > 0 {
             result = gf_mul(result, base);
         }
         base = gf_mul(base, base);
-        exp >>= 1;
     }
     Some(result)
+}
+
+/// RFC 2104 HMAC-SHA256（复用本仓 SHA-256，零新增 crate；供 SLIP-0039 4B 重组摘要使用）。
+fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let hashed = crate::core::crypto::sha256(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = Zeroizing::new(Vec::with_capacity(64 + msg.len()));
+    for &b in key_block.iter() {
+        ipad.push(b ^ 0x36);
+    }
+    ipad.extend_from_slice(msg);
+    let inner = crate::core::crypto::sha256(&ipad);
+
+    let mut opad = Zeroizing::new(Vec::with_capacity(64 + 32));
+    for &b in key_block.iter() {
+        opad.push(b ^ 0x5c);
+    }
+    opad.extend_from_slice(&inner);
+    crate::core::crypto::sha256(&opad)
+}
+
+/// DB-26 · 对齐 SLIP-0039 计算 4 字节重组完整性摘要，绑定秘密本体与分片元数据。
+fn compute_slip39_hmac_tag(
+    secret: &[u8],
+    threshold: u8,
+    total: u8,
+    vault_prefix: &str,
+) -> [u8; SHAMIR_SLIP39_HMAC_TAG_LEN] {
+    let mut msg = Vec::with_capacity(
+        SHAMIR_SLIP39_HMAC_DOMAIN.len() + 3 + vault_prefix.len() + 4,
+    );
+    msg.extend_from_slice(SHAMIR_SLIP39_HMAC_DOMAIN);
+    msg.push(threshold);
+    msg.push(total);
+    msg.push(vault_prefix.len() as u8);
+    msg.extend_from_slice(vault_prefix.as_bytes());
+    msg.extend_from_slice(&(secret.len() as u32).to_be_bytes());
+    let mac = hmac_sha256_raw(secret, &msg);
+    let mut tag = [0u8; SHAMIR_SLIP39_HMAC_TAG_LEN];
+    tag.copy_from_slice(&mac[..SHAMIR_SLIP39_HMAC_TAG_LEN]);
+    tag
+}
+
+#[inline]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// IEEE 802.3 CRC-32（零依赖纯 Rust 实现，供 Shamir 分片与 PNG 块校验复用）。
@@ -141,6 +199,29 @@ fn validate_secret(secret: &[u8]) -> Result<(), IpcError> {
     Ok(())
 }
 
+fn validate_payload_for_version(payload: &[u8], version: u8) -> Result<(), IpcError> {
+    let (min_len, max_len) = match version {
+        SHAMIR_VERSION_V1 => (1usize, MAX_SECRET_LEN),
+        SHAMIR_VERSION => (
+            SHAMIR_SLIP39_HMAC_TAG_LEN + 1,
+            MAX_SECRET_LEN + SHAMIR_SLIP39_HMAC_TAG_LEN,
+        ),
+        _ => {
+            return Err(shamir_error(
+                "Shamir 分片版本不受支持",
+                "SHAMIR_VERSION_UNSUPPORTED",
+            ))
+        }
+    };
+    if payload.len() < min_len || payload.len() > max_len {
+        return Err(shamir_error(
+            format!("Shamir 分片载荷长度非法（需 {min_len}..={max_len} 字节）"),
+            "SHAMIR_INVALID_SECRET_LEN",
+        ));
+    }
+    Ok(())
+}
+
 fn build_share_header(
     version: u8,
     threshold: u8,
@@ -178,7 +259,7 @@ impl ShamirShare {
     ) -> Result<Self, IpcError> {
         validate_threshold_params(threshold, total)?;
         let prefix = validate_prefix(vault_prefix)?;
-        validate_secret(&payload)?;
+        validate_payload_for_version(&payload, SHAMIR_VERSION)?;
         if index == 0 || index > total {
             return Err(shamir_error(
                 "share_index 越界（需 1..=N）",
@@ -206,14 +287,14 @@ impl ShamirShare {
         })
     }
 
-    /// 复核分片元数据与 CRC32/SHA-256 校验和（防止内存载荷被篡改）。
+    /// 复核分片元数据与 CRC32/SHA-256 校验和（防止内存载荷被篡改；兼容 v1 与 v2/SLIP-0039）。
     pub fn verify_integrity(&self) -> Result<(), IpcError> {
-        if self.version != SHAMIR_VERSION {
+        if self.version != SHAMIR_VERSION && self.version != SHAMIR_VERSION_V1 {
             return Err(shamir_error("Shamir 分片版本不受支持", "SHAMIR_VERSION_UNSUPPORTED"));
         }
         validate_threshold_params(self.threshold, self.total)?;
         let prefix = validate_prefix(&self.vault_id_prefix)?;
-        validate_secret(&self.payload)?;
+        validate_payload_for_version(&self.payload, self.version)?;
         if self.index == 0 || self.index > self.total {
             return Err(shamir_error(
                 "share_index 越界（需 1..=N）",
@@ -229,7 +310,7 @@ impl ShamirShare {
             self.payload.len() as u32,
         );
         let (crc32, sha256) = compute_checksums(&header, &self.payload);
-        if crc32 != self.crc32 || sha256 != self.sha256 {
+        if crc32 != self.crc32 || !ct_eq_bytes(&sha256, &self.sha256) {
             return Err(shamir_error(
                 "Shamir 分片校验和不匹配（分片被篡改或损坏）",
                 "SHAMIR_CHECKSUM_MISMATCH",
@@ -240,6 +321,9 @@ impl ShamirShare {
 }
 
 /// 将秘密按 `threshold`-of-`total` 切分为 N 份自描述分片（2 <= M <= N <= 16）。
+///
+/// DB-26：采用无分支恒定时间 GF(256) 多项式切分，并在 v2 载荷前缀嵌入 SLIP-0039 4 字节
+/// HMAC-SHA256 重组完整性摘要（`tag(4B) || secret`），重组后强制恒定时间核验。
 pub fn split_secret(
     secret: &[u8],
     threshold: u8,
@@ -250,8 +334,15 @@ pub fn split_secret(
     validate_secret(secret)?;
     let prefix = validate_prefix(vault_id_prefix)?;
 
+    let slip39_tag = compute_slip39_hmac_tag(secret, threshold, total, &prefix);
+    let mut framed_secret = Zeroizing::new(Vec::with_capacity(
+        SHAMIR_SLIP39_HMAC_TAG_LEN + secret.len(),
+    ));
+    framed_secret.extend_from_slice(&slip39_tag);
+    framed_secret.extend_from_slice(secret);
+
     let coeffs_per_byte = usize::from(threshold - 1);
-    let pool_len = secret.len() * coeffs_per_byte;
+    let pool_len = framed_secret.len() * coeffs_per_byte;
     let mut coefficient_pool = Zeroizing::new(vec![0u8; pool_len]);
     let mut filled = 0usize;
     while filled < pool_len {
@@ -263,8 +354,8 @@ pub fn split_secret(
 
     let mut shares = Vec::with_capacity(usize::from(total));
     for index in 1..=total {
-        let mut payload = Zeroizing::new(vec![0u8; secret.len()]);
-        for (byte_idx, &secret_byte) in secret.iter().enumerate() {
+        let mut payload = Zeroizing::new(vec![0u8; framed_secret.len()]);
+        for (byte_idx, &secret_byte) in framed_secret.iter().enumerate() {
             let mut acc = secret_byte;
             let mut x_power = index;
             let row = byte_idx * coeffs_per_byte;
@@ -287,6 +378,9 @@ pub fn split_secret(
 }
 
 /// 使用至少 `threshold` 份分片经 LaGrange 插值（x=0）重组秘密。
+///
+/// DB-26：v2 分片重组后强制恒定时间核验 4 字节 SLIP-0039 HMAC 摘要，不匹配一律返回
+/// `SHAMIR_SHARE_INTEGRITY_FAILED`；同时向下兼容既有 v1 合法分片。
 pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>, IpcError> {
     let first = shares
         .first()
@@ -294,12 +388,13 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>, IpcE
     validate_threshold_params(first.threshold, first.total)?;
     for share in shares {
         share.verify_integrity()?;
-        if share.threshold != first.threshold
+        if share.version != first.version
+            || share.threshold != first.threshold
             || share.total != first.total
             || share.vault_id_prefix != first.vault_id_prefix
         {
             return Err(shamir_error(
-                "Shamir 分片元数据不一致（门限 / 总数 / vault_id_prefix 不匹配）",
+                "Shamir 分片元数据不一致（版本 / 门限 / 总数 / vault_id_prefix 不匹配）",
                 "SHAMIR_SHARE_METADATA_MISMATCH",
             ));
         }
@@ -334,7 +429,7 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>, IpcE
         ));
     }
 
-    let mut secret = Zeroizing::new(vec![0u8; secret_len]);
+    let mut recovered = Zeroizing::new(vec![0u8; secret_len]);
     for byte_idx in 0..secret_len {
         let mut acc = 0u8;
         for (i, current) in ordered.iter().enumerate() {
@@ -356,9 +451,33 @@ pub fn combine_shares(shares: &[ShamirShare]) -> Result<Zeroizing<Vec<u8>>, IpcE
             let weight = gf_mul(numerator, inv);
             acc ^= gf_mul(current.payload[byte_idx], weight);
         }
-        secret[byte_idx] = acc;
+        recovered[byte_idx] = acc;
     }
-    Ok(secret)
+
+    if first.version == SHAMIR_VERSION {
+        if recovered.len() <= SHAMIR_SLIP39_HMAC_TAG_LEN {
+            return Err(shamir_error(
+                "Shamir v2 重组载荷长度不足（缺少 SLIP-0039 4B HMAC 校验头）",
+                "SHAMIR_SHARE_INTEGRITY_FAILED",
+            ));
+        }
+        let (tag_bytes, secret_bytes) = recovered.split_at(SHAMIR_SLIP39_HMAC_TAG_LEN);
+        let expected_tag = compute_slip39_hmac_tag(
+            secret_bytes,
+            first.threshold,
+            first.total,
+            &first.vault_id_prefix,
+        );
+        if !ct_eq_bytes(tag_bytes, &expected_tag) {
+            return Err(shamir_error(
+                "Shamir 重组 SLIP-0039 4B HMAC 完整性校验失败（分片不匹配或已遭篡改）",
+                "SHAMIR_SHARE_INTEGRITY_FAILED",
+            ));
+        }
+        return Ok(Zeroizing::new(secret_bytes.to_vec()));
+    }
+
+    Ok(recovered)
 }
 
 /// 编码为自包含二进制分片（header || payload || CRC32 || SHA-256）。
@@ -389,7 +508,7 @@ pub fn decode_share(bytes: &[u8]) -> Result<ShamirShare, IpcError> {
         return Err(shamir_error("Shamir 分片魔数非法", "SHAMIR_BAD_MAGIC"));
     }
     let version = bytes[4];
-    if version != SHAMIR_VERSION {
+    if version != SHAMIR_VERSION && version != SHAMIR_VERSION_V1 {
         return Err(shamir_error(
             "Shamir 分片版本不受支持",
             "SHAMIR_VERSION_UNSUPPORTED",
@@ -417,7 +536,7 @@ pub fn decode_share(bytes: &[u8]) -> Result<ShamirShare, IpcError> {
             .try_into()
             .map_err(|_| shamir_error("Shamir 分片头损坏", "SHAMIR_SHARE_TRUNCATED"))?,
     ) as usize;
-    if payload_len == 0 || payload_len > MAX_SECRET_LEN {
+    if payload_len == 0 || payload_len > MAX_SECRET_LEN + SHAMIR_SLIP39_HMAC_TAG_LEN {
         return Err(shamir_error(
             "Shamir 分片载荷长度非法",
             "SHAMIR_INVALID_SECRET_LEN",
@@ -453,7 +572,24 @@ pub fn decode_share(bytes: &[u8]) -> Result<ShamirShare, IpcError> {
         ));
     }
     let payload = Zeroizing::new(bytes[header_end..payload_end].to_vec());
-    ShamirShare::from_payload(threshold, total, index, &prefix, payload)
+    validate_threshold_params(threshold, total)?;
+    validate_payload_for_version(&payload, version)?;
+    if index == 0 || index > total {
+        return Err(shamir_error(
+            "share_index 越界（需 1..=N）",
+            "SHAMIR_INVALID_SHARE_INDEX",
+        ));
+    }
+    Ok(ShamirShare {
+        version,
+        threshold,
+        total,
+        index,
+        vault_id_prefix: prefix,
+        payload,
+        crc32: crc_actual,
+        sha256: sha_actual,
+    })
 }
 
 /// 生成可离线打印/抄录的纯文本纸卡负载（含可读元数据 + 自包含分片 Base64）。
@@ -660,5 +796,35 @@ mod tests {
             .detail
             .unwrap_or_default()
             .contains("SHAMIR_PAPER_CARD_MISMATCH"));
+    }
+
+    #[test]
+    fn db26_branchless_gf_exhaustive_and_slip39_hmac_rejects_mismatched_shares() {
+        // 1. 恒定时间无分支 GF(256) 求逆全表验证（1..=255）：a * inv(a) == 1
+        assert_eq!(gf_inv(0), None);
+        for a in 1u8..=255 {
+            let inv = gf_inv(a).expect("non-zero element has inverse");
+            assert_eq!(gf_mul(a, inv), 1, "a={a}, inv={inv}");
+            assert_eq!(gf_mul(inv, a), 1, "commutativity a={a}");
+        }
+
+        // 2. SLIP-0039 4B HMAC：混合两套独立切分但同元数据的合法分片（单分片 CRC/SHA 皆合法），
+        // 重组后 4B HMAC 必须拦截并报 SHAMIR_SHARE_INTEGRITY_FAILED。
+        let secret_a = sample_secret();
+        let mut secret_b = sample_secret();
+        secret_b[0] ^= 0x01;
+        let shares_a = split_secret(&secret_a, 2, 3, "vault_db26_mix").unwrap();
+        let shares_b = split_secret(&secret_b, 2, 3, "vault_db26_mix").unwrap();
+        assert_eq!(shares_a[0].version, SHAMIR_VERSION);
+
+        let mixed = vec![shares_a[0].clone(), shares_b[1].clone()];
+        let err = combine_shares(&mixed).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+        assert!(
+            err.detail
+                .unwrap_or_default()
+                .contains("SHAMIR_SHARE_INTEGRITY_FAILED"),
+            "mixed shares from different secrets must fail SLIP-0039 4B HMAC"
+        );
     }
 }

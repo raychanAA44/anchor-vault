@@ -190,3 +190,92 @@ fn cxf_envelope_roundtrip_tamper_and_passphrase_rules() {
     assert!(decrypt_cxf_envelope(&encrypted, "").is_err());
     assert!(decrypt_cxf_envelope("not-json", "pass").is_err());
 }
+
+#[test]
+fn cxf_2026_03_09_errata_unknown_enum_and_webauthn_l3_prf_roundtrip() {
+    use crate::core::crypto::KEY_LEN;
+    use crate::core::passkey::crypto::{generate_key, pkcs8_b64u_from_der, PasskeyAlgorithm};
+    use crate::core::storage::cold::ColdStore;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use serde_json::json;
+
+    let base = std::env::temp_dir().join(format!(
+        "av_cxf_errata_{}_{}",
+        std::process::id(),
+        crate::mail::parser::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db_key = [0x42u8; KEY_LEN];
+    let cold_key = [0x43u8; KEY_LEN];
+    let mut db = SqlCipherDb::open(&base.join("vault.db"), &db_key).unwrap();
+    crate::core::storage::sqlcipher::apply_all(&mut db).unwrap();
+    let cold = ColdStore::new(base.join("cold"), cold_key).unwrap();
+
+    let generated = generate_key(PasskeyAlgorithm::Es256).unwrap();
+    let pkcs8_b64u = pkcs8_b64u_from_der(&generated.pkcs8_der);
+    let cxf_doc = json!({
+        "version": { "major": 1, "minor": 0 },
+        "exporterRpId": "example.com",
+        "exporterDisplayName": "ErrataTest",
+        "timestamp": 1766000000,
+        "accounts": [{
+            "id": "YWNjdDE",
+            "userName": "alice@example.com",
+            "email": "alice@example.com",
+            "collections": [],
+            "items": [{
+                "id": "aXRlbTE",
+                "title": "Example Passkey",
+                "credentials": [
+                    {
+                        "type": "passkey",
+                        "credentialId": "Y3JlZDE",
+                        "rpId": "example.com",
+                        "userHandle": "dXNlcg",
+                        "username": "alice@example.com",
+                        "key": pkcs8_b64u,
+                        "backupEligible": true,
+                        "backupState": false,
+                        "transports": [],
+                        "prf": { "enabled": true, "evalFirstB64u": "AAAA" }
+                    },
+                    {
+                        "type": "future-fido-extension-v2",
+                        "unknownEnum": "quantum-token-2027",
+                        "payload": { "x": 1 }
+                    }
+                ]
+            }]
+        }]
+    });
+
+    let imported = super::cxf::import_cxf(&db, &cold, &cxf_doc.to_string(), None, 1_766_000_000_000)
+        .expect("import with unknown credential type + WebAuthn L3 prf must succeed");
+    assert_eq!(imported.passkeys_imported, 1);
+
+    let exported =
+        super::cxf::export_cxf(&db, &cold, "errata-export-pass-2026", 1_766_000_001_000)
+            .expect("export");
+    let decrypted =
+        decrypt_cxf_envelope(&exported.encrypted_archive, "errata-export-pass-2026")
+            .expect("decrypt exported cxf");
+    let parsed: serde_json::Value = serde_json::from_str(decrypted.as_str()).unwrap();
+    let creds = parsed["accounts"][0]["items"][0]["credentials"]
+        .as_array()
+        .expect("credentials array");
+    let pk_cred = creds
+        .iter()
+        .find(|c| c.get("type").and_then(|v| v.as_str()) == Some("passkey"))
+        .expect("exported passkey");
+    // CXF 2026-03-09 勘误：选填 transports 为空时省略；WebAuthn L3 prf 无损透传。
+    assert!(pk_cred.get("transports").is_none());
+    assert_eq!(pk_cred["prf"]["enabled"], json!(true));
+    assert_eq!(pk_cred["prf"]["evalFirstB64u"], json!("AAAA"));
+    // 未知凭据类型/枚举前向无损保留。
+    assert!(creds
+        .iter()
+        .any(|c| c.get("type").and_then(|v| v.as_str()) == Some("future-fido-extension-v2")));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

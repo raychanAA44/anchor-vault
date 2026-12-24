@@ -487,9 +487,14 @@ pub struct McpHostManager {
     cred_rotation: CredRotationTracker,
     audit_log: Mutex<VecDeque<McpAuditEntryDto>>,
     auth_requested_hook: Mutex<Option<AuthRequestedHook>>,
-    /// SEP-2322 MRTR 澄清令牌 HMAC-SHA256 根密钥（进程内随机生成，绝不落盘/回显）。
-    mrtr_hmac_key: [u8; 32],
+    /// SEP-2322 MRTR 澄清令牌 HMAC-SHA256 根密钥（进程内随机生成，Zeroizing 自动清零，绝不落盘/回显）。
+    mrtr_hmac_key: Zeroizing<[u8; 32]>,
+    /// WO-GA2-T04 [P2-3]：MRTR 澄清令牌 5 分钟单次消费防重放表（state -> expires_at_ms，有界防 OOM）。
+    mrtr_consumed: Mutex<HashMap<String, i64>>,
 }
+
+const MRTR_REPLAY_TTL_MS: i64 = 5 * 60 * 1000;
+const MRTR_REPLAY_MAX_ENTRIES: usize = 2048;
 
 impl McpHostManager {
     pub fn new() -> Self {
@@ -507,6 +512,7 @@ impl McpHostManager {
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             auth_requested_hook: Mutex::new(None),
             mrtr_hmac_key: generate_mrtr_hmac_key(),
+            mrtr_consumed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1195,11 +1201,11 @@ impl McpHostManager {
         let boundary = self.client_session_boundary(client_id).unwrap_or_default();
         let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1));
         let message = mrtr_request_state_message(client_id, tool_name, &boundary, expires_at_ms);
-        let mac = hmac_sha256_hex(&self.mrtr_hmac_key, message.as_bytes());
+        let mac = hmac_sha256_hex(&self.mrtr_hmac_key[..], message.as_bytes());
         format!("mrtr1.{expires_at_ms}.{mac}")
     }
 
-    /// SEP-2322 MRTR · 校验澄清令牌：篡改 / 跨客户端 / 跨边界 / 超 TTL 一律拒收。
+    /// SEP-2322 MRTR · 校验澄清令牌：篡改 / 跨客户端 / 跨边界 / 超 TTL / 5 分钟内重放一律拒收。
     pub fn verify_mrtr_request_state(
         &self,
         client_id: &str,
@@ -1207,7 +1213,8 @@ impl McpHostManager {
         request_state: &str,
         now_ms: i64,
     ) -> Result<i64, IpcError> {
-        let mut parts = request_state.trim().split('.');
+        let token = request_state.trim();
+        let mut parts = token.split('.');
         let (Some(version), Some(expires_raw), Some(mac), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
@@ -1221,7 +1228,7 @@ impl McpHostManager {
         };
         let boundary = self.client_session_boundary(client_id).unwrap_or_default();
         let message = mrtr_request_state_message(client_id, tool_name, &boundary, expires_at_ms);
-        let expected = hmac_sha256_hex(&self.mrtr_hmac_key, message.as_bytes());
+        let expected = hmac_sha256_hex(&self.mrtr_hmac_key[..], message.as_bytes());
         if !constant_time_eq(mac.as_bytes(), expected.as_bytes()) {
             return Err(mrtr_request_state_invalid_error());
         }
@@ -1231,6 +1238,28 @@ impl McpHostManager {
                 message: "MRTR requestState 已过期，请重新发起工具调用".to_string(),
                 detail: Some("MCP_MRTR_REQUEST_STATE_EXPIRED".to_string()),
             });
+        }
+        // WO-GA2-T04 [P2-3]：5 分钟单次消费防重放，同一 requestState 第二次提交必拒。
+        if let Ok(mut consumed) = self.mrtr_consumed.lock() {
+            consumed.retain(|_, &mut exp| exp >= now_ms);
+            if consumed.contains_key(token) {
+                return Err(IpcError {
+                    code: IpcErrorCode::Conflict,
+                    message: "MRTR requestState 已消费，拒绝重放，请重新发起工具调用".to_string(),
+                    detail: Some("MCP_MRTR_REQUEST_STATE_REPLAYED".to_string()),
+                });
+            }
+            if consumed.len() >= MRTR_REPLAY_MAX_ENTRIES {
+                if let Some(oldest_key) = consumed
+                    .iter()
+                    .min_by_key(|(_, &exp)| exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    consumed.remove(&oldest_key);
+                }
+            }
+            let retain_until = expires_at_ms.max(now_ms.saturating_add(MRTR_REPLAY_TTL_MS));
+            consumed.insert(token.to_string(), retain_until);
         }
         Ok(expires_at_ms)
     }
@@ -2120,18 +2149,18 @@ fn mrtr_request_state_message(
     )
 }
 
-fn generate_mrtr_hmac_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    if getrandom::getrandom(&mut key).is_ok() {
+fn generate_mrtr_hmac_key() -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    if getrandom::getrandom(&mut key[..]).is_ok() {
         return key;
     }
     // 极端熵源故障下的进程内回退：仍混合 PID、时间与栈地址，避免固定密钥。
     let mut hasher = Sha256::new();
     hasher.update(std::process::id().to_le_bytes());
     hasher.update(crate::mail::parser::now_millis().to_le_bytes());
-    hasher.update((&key as *const [u8; 32] as usize).to_le_bytes());
+    hasher.update((key.as_ptr() as usize).to_le_bytes());
     let digest = hasher.finalize();
-    key.copy_from_slice(&digest[..32]);
+    key[..].copy_from_slice(&digest[..32]);
     key
 }
 
