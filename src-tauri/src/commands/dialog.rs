@@ -19,8 +19,21 @@ pub async fn vault_pick_file(request: PickFileRequest) -> Result<PickPathRespons
     .map_err(join_error)?
 }
 
+fn require_dialog_unlocked(state: &VaultRuntime, action: &str) -> Result<(), IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked(format!(
+            "金库已锁定，禁止执行 {action}"
+        )));
+    }
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub async fn vault_save_file(request: SaveFileRequest) -> Result<PickPathResponse, IpcError> {
+pub async fn vault_save_file(
+    state: State<'_, VaultRuntime>,
+    request: SaveFileRequest,
+) -> Result<PickPathResponse, IpcError> {
+    require_dialog_unlocked(state.inner(), "vault_save_file")?;
     tauri::async_runtime::spawn_blocking(move || {
         os_dialog::save_file(&request).map_err(IpcError::from)
     })
@@ -39,11 +52,33 @@ pub async fn vault_pick_folder(request: PickFolderRequest) -> Result<PickPathRes
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn vault_reveal_in_folder(
+    state: State<'_, VaultRuntime>,
     request: RevealInFolderRequest,
 ) -> Result<RevealInFolderResponse, IpcError> {
+    require_dialog_unlocked(state.inner(), "vault_reveal_in_folder")?;
     tauri::async_runtime::spawn_blocking(move || {
         os_dialog::reveal_in_folder(&request).map_err(IpcError::from)
     })
     .await
     .map_err(join_error)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_sensitive_actions_reject_when_vault_locked() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_dialog_guard_{}",
+            std::process::id()
+        ));
+        let rt = VaultRuntime::new_locked(&dir, true);
+        let err_reveal = require_dialog_unlocked(&rt, "vault_reveal_in_folder")
+            .expect_err("reveal_in_folder must fail when locked");
+        assert_eq!(err_reveal.code, IpcErrorCode::CryptoLocked);
+        let err_save = require_dialog_unlocked(&rt, "vault_save_file")
+            .expect_err("save_file must fail when locked");
+        assert_eq!(err_save.code, IpcErrorCode::CryptoLocked);
+    }
 }
