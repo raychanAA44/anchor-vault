@@ -1,7 +1,7 @@
 <script lang="ts">
   import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
   import { vaultStore } from "@shared/stores/vaultStore.svelte";
-  import { generateWifiQrSvg } from "@shared/vault/wifiQr";
+  import { generateQrSvg, generateWifiQrSvg } from "@shared/vault/wifiQr";
   import { formatMaskedValue } from "@shared/vault/masking";
   import { sharedClipboardLeaseState as clipboardLease } from "@anchor/shared-ui";
   import {
@@ -17,7 +17,9 @@
       null,
   );
 
-  const qrResult = $derived(cred ? generateWifiQrSvg(cred, 212) : null);
+  const qrResult = $derived(
+    cred ? generateQrSvg(generateWifiQrSvg(cred, 212).payload, 212, cred.label) : null,
+  );
 
   async function copyWifiPwd(): Promise<void> {
     if (!cred) return;
@@ -41,7 +43,18 @@
         style="border-color: var(--hairline-strong);"
         data-wifi-qr-svg-wrap
       >
-        {@html qrResult.svg}
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="212"
+          height="212"
+          viewBox="0 0 {qrResult.viewBoxSize} {qrResult.viewBoxSize}"
+          shape-rendering="crispEdges"
+          role="img"
+          aria-label={cred.label}
+        >
+          <rect width={qrResult.viewBoxSize} height={qrResult.viewBoxSize} fill="#FFFFFF" />
+          <path d={qrResult.pathD} fill="#141210" />
+        </svg>
       </div>
 
       <div class="w-full rounded-2xl border p-3.5 space-y-2" style="background-color: var(--surface-elevated); border-color: var(--hairline);">

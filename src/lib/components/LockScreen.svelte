@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, setSoundPreference, showToast } from "../stores/appState.svelte";
   import { t } from "../i18n";
   import {
     closeLauncherWindow,
@@ -45,7 +45,7 @@
 
   let password = $state("");
   let showRealInput = $state(false);
-  let muted = $state(false);
+  const muted = $derived(!appState.soundEnabled);
   let inputEl = $state<HTMLInputElement | null>(null);
   let biometricBtnEl = $state<HTMLButtonElement | null>(null);
   let biometricState = $state<BiometricStatusDto | null>(null);
@@ -131,8 +131,15 @@
 
   // 轻机械咔哒音效（纯离线 Web Audio 合成，静音或减弱动效时不发声）
   let audioCtx: AudioContext | null = null;
+  $effect(() => {
+    if (muted && audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      void ctx.close().catch(() => {});
+    }
+  });
   function playDetentSound(kind: "lock" | "release" | "error" | "unlock"): void {
-    if (muted || reducedMotion || typeof window === "undefined") return;
+    if (muted || !appState.soundEnabled || reducedMotion || typeof window === "undefined") return;
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return;
@@ -1144,7 +1151,7 @@
             type="button"
             class="corner-ico"
             class:on={muted}
-            onclick={() => { muted = !muted; focusHudInput(); }}
+            onclick={() => { setSoundPreference(!appState.soundEnabled); focusHudInput(); }}
             title={muted ? (zh ? "开启机械音效" : "Unmute audio") : (zh ? "静音" : "Mute audio")}
             aria-label={muted ? (zh ? "开启机械音效" : "Unmute audio") : (zh ? "静音" : "Mute audio")}
           >

@@ -58,6 +58,7 @@
   let sweepActive = $state(false);
   let sweepKey = $state(0);
   let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  let completeExitTimer: ReturnType<typeof setTimeout> | null = null;
   let primaryActionEl = $state<HTMLButtonElement | null>(null);
   let stepPaneEl = $state<HTMLElement | null>(null);
   let stepTitleEl = $state<HTMLElement | null>(null);
@@ -431,6 +432,10 @@
       clearTimeout(sweepTimer);
       sweepTimer = null;
     }
+    if (completeExitTimer) {
+      clearTimeout(completeExitTimer);
+      completeExitTimer = null;
+    }
     sweepActive = false;
     wipeSecrets();
   });
@@ -496,6 +501,7 @@
   }
 
   function handleComplete() {
+    if (completeExitTimer) return;
     setMaskingMode(chosenMaskMode);
     completeQuickSetup({
       profile_name: profileName.trim() || (zh ? "主档案" : "Primary"),
@@ -506,13 +512,21 @@
     });
     wipeSecrets();
     triggerEquilibriumSweep();
-    appState.coldStartOpen = false;
-    appState.page = "overview";
-    showToast(
-      zh
-        ? `冷启动快配完成 · 已就绪 ${selectedTileIds.length} 个常用平台`
-        : `Quick setup ready · ${selectedTileIds.length} platforms seeded`,
-    );
+    const finishExit = () => {
+      completeExitTimer = null;
+      appState.coldStartOpen = false;
+      appState.page = "overview";
+      showToast(
+        zh
+          ? `冷启动快配完成 · 已就绪 ${selectedTileIds.length} 个常用平台`
+          : `Quick setup ready · ${selectedTileIds.length} platforms seeded`,
+      );
+    };
+    if (isReducedMotionActive()) {
+      finishExit();
+    } else {
+      completeExitTimer = setTimeout(finishExit, 360);
+    }
   }
 
   function handleSkip() {

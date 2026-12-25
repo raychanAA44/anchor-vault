@@ -41,9 +41,8 @@
   import PlatformLaunchpad from "./register/PlatformLaunchpad.svelte";
   import ProgressiveAssemblyForm from "./register/ProgressiveAssemblyForm.svelte";
   import RegisterCartridgePreview from "./register/RegisterCartridgePreview.svelte";
+  import RegisterFormDraftSection from "./register/RegisterFormDraftSection.svelte";
   import { dispatchBehavior } from "../shared-ux/shared-ui";
-  import BrandLogo from "./shared/BrandLogo.svelte";
-  import VaultIcon from "./VaultIcon.svelte";
 
   const zh = $derived(appState.lang === "zh");
 
@@ -240,7 +239,6 @@
   ]);
   let noMailTipDismissed = $state(false);
   let emlImporting = $state(false);
-  let emlInputEl = $state<HTMLInputElement | null>(null);
 
   async function handleLoadLocalEml(ev: Event): Promise<void> {
     const input = ev.currentTarget as HTMLInputElement;
@@ -424,37 +422,13 @@
   />
 
   {#if vaultStore.mailChannels.length === 0 && !noMailTipDismissed && !passiveOtp}
-    <div class="reg-nomail-lane" data-reg-no-mail-lane="true" role="status">
-      <span class="reg-nomail-text">
-        {zh
-          ? "未配置邮箱也能直接排雷建档；收码时可随时拖入本地验证邮件"
-          : "Pre-check & save works without email; drop a local verification email anytime"}
-      </span>
-      <input
-        bind:this={emlInputEl}
-        type="file"
-        accept=".eml,message/rfc822"
-        class="reg-nomail-file"
-        onchange={(ev) => void handleLoadLocalEml(ev)}
-      />
-      <div class="reg-nomail-acts">
-        <button
-          type="button"
-          class="btn btn-xs btn-gold"
-          disabled={emlImporting}
-          onclick={() => emlInputEl?.click()}
-        >
-          {emlImporting ? (zh ? "解析中" : "Loading") : (zh ? "导入邮件" : "Load Mail")}
-        </button>
-        <button
-          type="button"
-          class="btn btn-xs"
-          onclick={() => { noMailTipDismissed = true; }}
-        >
-          {zh ? "稍后绑定" : "Later"}
-        </button>
-      </div>
-    </div>
+    <RegisterFormDraftSection
+      {zh}
+      mode="nomail"
+      {emlImporting}
+      onLoadLocalEml={(ev) => void handleLoadLocalEml(ev)}
+      onDismissNoMailTip={() => { noMailTipDismissed = true; }}
+    />
   {/if}
 
   <div class="reg-scroll">
@@ -486,73 +460,33 @@
         </div>
       </div>
 
-      {#if recentCreated.length > 0}
-        <aside class="reg-recent" aria-label={zh ? "本会话新入库" : "Recently Committed"}>
-          <div class="rr-head">{zh ? "本会话新入库" : "Just Committed"}</div>
-          <div class="rr-list">
-            {#each recentCreated as item (item.id)}
-              <div class="rr-item-wrap">
-                <button
-                  type="button"
-                  class="rr-row"
-                  onclick={() => {
-                    appState.focusVaultId = item.id;
-                    appState.page = "vault";
-                  }}
-                >
-                  <BrandLogo domain={item.domain} name={item.name} size="xs" />
-                  <span class="rr-name">{item.name}</span>
-                  <span class="rr-login f-mono">{item.login}</span>
-                </button>
-                {#if item.isPaid}
-                  <button
-                    type="button"
-                    class="btn btn-xs rr-bill-btn"
-                    title={zh ? "前往订阅账本记录费用" : "Record billing in ledger"}
-                    onclick={() => {
-                      appState.focusVaultId = item.id;
-                      setVaultSubView("ledger");
-                      appState.page = "vault";
-                    }}
-                  >
-                    {zh ? "记账" : "Billing"}
-                  </button>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        </aside>
-      {/if}
+      <RegisterFormDraftSection
+        {zh}
+        mode="recent"
+        {recentCreated}
+        onOpenAccount={(id) => {
+          appState.focusVaultId = id;
+          appState.page = "vault";
+        }}
+        onOpenBilling={(id) => {
+          appState.focusVaultId = id;
+          setVaultSubView("ledger");
+          appState.page = "vault";
+        }}
+      />
     </div>
   </div>
 
   <!-- 底沿 36px 零挤压被动 OTP 捕获条（单租约复制） -->
-  {#if passiveOtp}
-    <div class="reg-otp-dock" role="status" data-reg-passive-otp>
-      <div class="otp-dock-left">
-        <span class="otp-dot" aria-hidden="true"></span>
-        <span class="otp-dock-tag">{zh ? "被动 OTP 捕获" : "Passive OTP"}</span>
-        <BrandLogo domain={passiveOtp.sender} name={passiveOtp.sender} size="xs" />
-        <span class="otp-sender f-mono">{passiveOtp.sender}</span>
-        <span class="otp-hint f-mono">{appState.mask ? "••••••" : passiveOtp.hint}</span>
-        <span class="otp-ttl f-mono">{passiveOtp.ttlSec}s</span>
-      </div>
-      <button
-        type="button"
-        class="otp-copy-btn"
-        class:copied={otpCopied}
-        onclick={() => void copyPassiveOtp()}
-        data-reg-otp-copy
-      >
-        {#if otpCopied}
-          <span class="f-mono">✓ {clipboardLease.remainingSec}s</span>
-        {:else}
-          <VaultIcon name="copy" size={12} />
-          <span>{zh ? "隐私复制" : "Copy OTP"}</span>
-        {/if}
-      </button>
-    </div>
-  {/if}
+  <RegisterFormDraftSection
+    {zh}
+    mode="otp"
+    {passiveOtp}
+    masked={appState.mask}
+    {otpCopied}
+    clipboardRemainingSec={clipboardLease.remainingSec}
+    onCopyPassiveOtp={() => void copyPassiveOtp()}
+  />
 </div>
 
 <style>
@@ -595,158 +529,5 @@
     .reg-l2-split {
       grid-template-columns: minmax(0, 1fr);
     }
-  }
-  .reg-recent {
-    padding: 12px 16px;
-    border-radius: 10px;
-    border: none;
-    background: var(--bg-1);
-    box-shadow: var(--dark-ridge);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  :global([data-theme="light"]) .reg-recent {
-    box-shadow: 0 1px 2px rgba(26, 25, 23, 0.04);
-  }
-  .rr-head {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--t-3);
-  }
-  .rr-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .rr-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 10px;
-    border-radius: 7px;
-    border: 1px solid transparent;
-    background: var(--bg-in);
-    color: var(--t-1);
-    font-size: 11.5px;
-    cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease;
-  }
-  .rr-row:hover {
-    background: var(--hov);
-    border-color: var(--l-1);
-  }
-  .rr-login {
-    font-size: 10.5px;
-    color: var(--t-3);
-  }
-  .reg-otp-dock {
-    flex-shrink: 0;
-    height: 36px;
-    padding: 0 18px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    background: var(--bg-0);
-    border-top: 1px solid var(--l-1);
-  }
-  .otp-dock-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .otp-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--ok);
-    flex-shrink: 0;
-  }
-  .otp-dock-tag {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--gold);
-    white-space: nowrap;
-  }
-  .otp-sender {
-    font-size: 11.5px;
-    color: var(--t-2);
-  }
-  .otp-hint {
-    font-size: 12px;
-    color: var(--t-1);
-    letter-spacing: 0.06em;
-  }
-  .otp-ttl {
-    font-size: 11px;
-    color: var(--t-3);
-    font-variant-numeric: tabular-nums;
-  }
-  .otp-copy-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 10px;
-    border-radius: 7px;
-    border: 1px solid transparent;
-    background: var(--act);
-    color: var(--gold);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .otp-copy-btn.copied {
-    color: var(--ok);
-    background: color-mix(in srgb, var(--ok) 12%, transparent);
-  }
-  .reg-nomail-lane {
-    margin-bottom: 14px;
-    padding: 12px 14px;
-    border: 1px solid var(--l-1);
-    border-radius: 10px;
-    background: var(--bg-2);
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .reg-nomail-text {
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--t-2);
-    flex: 1 1 240px;
-  }
-  .reg-nomail-acts {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .reg-nomail-file {
-    display: none;
-  }
-  .rr-item-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .rr-bill-btn {
-    border: 1px solid var(--l-g);
-    background: var(--act);
-    color: var(--gold);
-    border-radius: 5px;
-    padding: 3px 8px;
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .rr-bill-btn:hover {
-    background: color-mix(in srgb, var(--gold) 16%, transparent);
   }
 </style>
