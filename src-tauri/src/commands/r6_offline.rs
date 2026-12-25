@@ -44,6 +44,10 @@ fn decode_b64(text: &str, label: &str) -> Result<Vec<u8>, IpcError> {
     })
 }
 
+/// 离线证件隐私工具箱输入载荷硬上限（防止超大 Base64 / Token 引发内存尖峰）。
+pub const MAX_PRIVACY_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PRIVACY_SD_JWT_BYTES: usize = 64 * 1024;
+
 fn require_unlocked(state: &VaultRuntime, action: &str) -> Result<(), IpcError> {
     if state.is_locked() {
         return Err(IpcError::crypto_locked(format!(
@@ -51,6 +55,40 @@ fn require_unlocked(state: &VaultRuntime, action: &str) -> Result<(), IpcError> 
         )));
     }
     Ok(())
+}
+
+fn require_privacy_toolbox_allowed(state: &VaultRuntime, action: &str) -> Result<(), IpcError> {
+    require_unlocked(state, action)?;
+    super::v6::assert_sensitive_action_allowed(state, action)?;
+    Ok(())
+}
+
+fn decode_b64_bounded(text: &str, label: &str, max_bytes: usize) -> Result<Vec<u8>, IpcError> {
+    let trimmed = text.trim();
+    let max_b64_chars = (max_bytes / 3 + 1) * 4 + 64;
+    if trimmed.len() > max_b64_chars {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!("字段 {label} 超过最大允许大小 ({max_bytes} 字节)"),
+            detail: Some(format!(
+                "PRIVACY_PAYLOAD_TOO_LARGE; field={label}; max_bytes={max_bytes}"
+            )),
+        });
+    }
+    let decoded = decode_b64(trimmed, label)?;
+    if decoded.len() > max_bytes {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!(
+                "字段 {label} 解码后超过最大允许大小 ({} > {max_bytes} 字节)",
+                decoded.len()
+            ),
+            detail: Some(format!(
+                "PRIVACY_PAYLOAD_TOO_LARGE; field={label}; max_bytes={max_bytes}"
+            )),
+        });
+    }
+    Ok(decoded)
 }
 
 fn to_core_role(role: ShareGroupRoleDto) -> share_group::ShareGroupRole {
@@ -525,14 +563,15 @@ pub fn vault_spend_guard_resolve(
 }
 
 // ---------------------------------------------------------------------------
-// 本地证件隐私工具箱
+// 本地证件隐私工具箱（解锁 + 全防窥硬门控 + 输入字节上限）
 // ---------------------------------------------------------------------------
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_privacy_strip_image_metadata(
+pub(crate) fn privacy_strip_image_metadata_inner(
+    state: &VaultRuntime,
     request: PrivacyStripImageMetadataRequest,
 ) -> Result<PrivacyStripImageMetadataResponse, IpcError> {
-    let input = decode_b64(&request.image_b64, "image_b64")?;
+    require_privacy_toolbox_allowed(state, "vault_privacy_strip_image_metadata")?;
+    let input = decode_b64_bounded(&request.image_b64, "image_b64", MAX_PRIVACY_IMAGE_BYTES)?;
     let original_byte_len = input.len() as u64;
     let outcome = privacy_toolbox::strip_image_metadata(&input)?;
     Ok(PrivacyStripImageMetadataResponse {
@@ -545,9 +584,18 @@ pub fn vault_privacy_strip_image_metadata(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_privacy_apply_watermark(
+pub fn vault_privacy_strip_image_metadata(
+    state: State<'_, VaultRuntime>,
+    request: PrivacyStripImageMetadataRequest,
+) -> Result<PrivacyStripImageMetadataResponse, IpcError> {
+    privacy_strip_image_metadata_inner(state.inner(), request)
+}
+
+pub(crate) fn privacy_apply_watermark_inner(
+    state: &VaultRuntime,
     request: PrivacyApplyWatermarkRequest,
 ) -> Result<PrivacyApplyWatermarkResponse, IpcError> {
+    require_privacy_toolbox_allowed(state, "vault_privacy_apply_watermark")?;
     match request.output_format {
         WatermarkOutputFormat::Svg => {
             let width = request
@@ -575,7 +623,7 @@ pub fn vault_privacy_apply_watermark(
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                 {
-                    let input = decode_b64(image_b64, "image_b64")?;
+                    let input = decode_b64_bounded(image_b64, "image_b64", MAX_PRIVACY_IMAGE_BYTES)?;
                     if !input.starts_with(b"BM") {
                         return Err(IpcError {
                             code: IpcErrorCode::ValidationFailed,
@@ -584,13 +632,12 @@ pub fn vault_privacy_apply_watermark(
                         });
                     }
                     let (width, height, mut rgba) = privacy_toolbox::decode_bmp_rgba(&input)?;
-                    let modified =
-                        privacy_toolbox::apply_diagonal_watermark_rgba(
-                            width,
-                            height,
-                            &mut rgba,
-                            &request.text,
-                        )?;
+                    let modified = privacy_toolbox::apply_diagonal_watermark_rgba(
+                        width,
+                        height,
+                        &mut rgba,
+                        &request.text,
+                    )?;
                     (width, height, rgba, modified)
                 } else {
                     let width = request
@@ -627,9 +674,30 @@ pub fn vault_privacy_apply_watermark(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_privacy_decode_sd_jwt(
+pub fn vault_privacy_apply_watermark(
+    state: State<'_, VaultRuntime>,
+    request: PrivacyApplyWatermarkRequest,
+) -> Result<PrivacyApplyWatermarkResponse, IpcError> {
+    privacy_apply_watermark_inner(state.inner(), request)
+}
+
+pub(crate) fn privacy_decode_sd_jwt_inner(
+    state: &VaultRuntime,
     request: PrivacyDecodeSdJwtRequest,
 ) -> Result<PrivacyDecodeSdJwtResponse, IpcError> {
+    require_privacy_toolbox_allowed(state, "vault_privacy_decode_sd_jwt")?;
+    if request.token.len() > MAX_PRIVACY_SD_JWT_BYTES {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: format!(
+                "SD-JWT 载荷超过最大允许大小 ({} > {MAX_PRIVACY_SD_JWT_BYTES} 字节)",
+                request.token.len()
+            ),
+            detail: Some(format!(
+                "PRIVACY_PAYLOAD_TOO_LARGE; field=token; max_bytes={MAX_PRIVACY_SD_JWT_BYTES}"
+            )),
+        });
+    }
     let decoded = privacy_toolbox::decode_sd_jwt_readonly(&request.token)?;
     Ok(PrivacyDecodeSdJwtResponse {
         issuer_header: decoded.issuer_header,
@@ -658,4 +726,159 @@ pub fn vault_privacy_decode_sd_jwt(
         sd_alg: decoded.sd_alg,
         signature_checked: decoded.signature_checked,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_privacy_decode_sd_jwt(
+    state: State<'_, VaultRuntime>,
+    request: PrivacyDecodeSdJwtRequest,
+) -> Result<PrivacyDecodeSdJwtResponse, IpcError> {
+    privacy_decode_sd_jwt_inner(state.inner(), request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::v6::{set_masking_mode_for_test, V6MaskingMode};
+    use crate::VaultKeys;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_runtime(tag: &str, unlocked: bool) -> (std::path::PathBuf, VaultRuntime) {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_r6_privacy_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let rt = if unlocked {
+            VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("dev keys"))
+                .expect("open_dev")
+        } else {
+            VaultRuntime::new_locked(&dir, true)
+        };
+        (dir, rt)
+    }
+
+    #[test]
+    fn privacy_toolbox_commands_enforce_lock_full_mask_and_size_caps() {
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+        // 1) 锁屏态三条命令全部硬拒 CryptoLocked
+        let (locked_dir, locked_rt) = temp_runtime("locked", false);
+        let err1 = privacy_strip_image_metadata_inner(
+            &locked_rt,
+            PrivacyStripImageMetadataRequest {
+                image_b64: BASE64_STD.encode(b"fake"),
+            },
+        )
+        .expect_err("strip must fail when locked");
+        assert_eq!(err1.code, IpcErrorCode::CryptoLocked);
+
+        let err2 = privacy_apply_watermark_inner(
+            &locked_rt,
+            PrivacyApplyWatermarkRequest {
+                text: "KYC ONLY".to_string(),
+                output_format: WatermarkOutputFormat::Svg,
+                image_b64: None,
+                width: Some(120),
+                height: Some(80),
+            },
+        )
+        .expect_err("watermark must fail when locked");
+        assert_eq!(err2.code, IpcErrorCode::CryptoLocked);
+
+        let err3 = privacy_decode_sd_jwt_inner(
+            &locked_rt,
+            PrivacyDecodeSdJwtRequest {
+                token: "a.b.c".to_string(),
+            },
+        )
+        .expect_err("sd_jwt must fail when locked");
+        assert_eq!(err3.code, IpcErrorCode::CryptoLocked);
+        let _ = std::fs::remove_dir_all(&locked_dir);
+
+        // 2) 全防窥态三条命令全部硬拒 PRIVACY_MASK_BLOCKED
+        let (dir, rt) = temp_runtime("unlocked", true);
+        set_masking_mode_for_test(V6MaskingMode::Full);
+        let fm1 = privacy_strip_image_metadata_inner(
+            &rt,
+            PrivacyStripImageMetadataRequest {
+                image_b64: BASE64_STD.encode(b"fake"),
+            },
+        )
+        .expect_err("strip blocked in full mask");
+        assert_eq!(fm1.code, IpcErrorCode::ValidationFailed);
+        assert!(fm1.detail.as_deref().unwrap_or("").contains("PRIVACY_MASK_BLOCKED"));
+
+        let fm2 = privacy_apply_watermark_inner(
+            &rt,
+            PrivacyApplyWatermarkRequest {
+                text: "KYC ONLY".to_string(),
+                output_format: WatermarkOutputFormat::Svg,
+                image_b64: None,
+                width: Some(120),
+                height: Some(80),
+            },
+        )
+        .expect_err("watermark blocked in full mask");
+        assert_eq!(fm2.code, IpcErrorCode::ValidationFailed);
+        assert!(fm2.detail.as_deref().unwrap_or("").contains("PRIVACY_MASK_BLOCKED"));
+
+        let fm3 = privacy_decode_sd_jwt_inner(
+            &rt,
+            PrivacyDecodeSdJwtRequest {
+                token: "a.b.c".to_string(),
+            },
+        )
+        .expect_err("sd_jwt blocked in full mask");
+        assert_eq!(fm3.code, IpcErrorCode::ValidationFailed);
+        assert!(fm3.detail.as_deref().unwrap_or("").contains("PRIVACY_MASK_BLOCKED"));
+
+        // 3) 解锁 + Balanced：超限载荷被硬拒，合法 SVG 水印通过
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+        let huge_token = "a".repeat(MAX_PRIVACY_SD_JWT_BYTES + 1);
+        let big_jwt = privacy_decode_sd_jwt_inner(
+            &rt,
+            PrivacyDecodeSdJwtRequest { token: huge_token },
+        )
+        .expect_err("oversized sd-jwt rejected");
+        assert_eq!(big_jwt.code, IpcErrorCode::ValidationFailed);
+        assert!(big_jwt
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("PRIVACY_PAYLOAD_TOO_LARGE"));
+
+        let huge_b64 = "A".repeat(((MAX_PRIVACY_IMAGE_BYTES / 3 + 1) * 4) + 128);
+        let big_img = privacy_strip_image_metadata_inner(
+            &rt,
+            PrivacyStripImageMetadataRequest {
+                image_b64: huge_b64,
+            },
+        )
+        .expect_err("oversized image rejected");
+        assert_eq!(big_img.code, IpcErrorCode::ValidationFailed);
+        assert!(big_img
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("PRIVACY_PAYLOAD_TOO_LARGE"));
+
+        let ok_svg = privacy_apply_watermark_inner(
+            &rt,
+            PrivacyApplyWatermarkRequest {
+                text: "KYC ONLY".to_string(),
+                output_format: WatermarkOutputFormat::Svg,
+                image_b64: None,
+                width: Some(120),
+                height: Some(80),
+            },
+        )
+        .expect("svg watermark succeeds when unlocked and balanced");
+        assert!(ok_svg.svg.as_deref().unwrap_or("").contains("<svg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

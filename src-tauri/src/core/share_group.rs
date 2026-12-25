@@ -227,6 +227,26 @@ pub fn validate_envelope_header(envelope: &ShareGroupMemberEnvelope) -> Result<(
                 ));
             }
         }
+        KEM_ALG_XWING_MLKEM768_X25519 => {
+            let pk_bytes = BASE64_STD
+                .decode(envelope.recipient_pubkey_b64.trim().as_bytes())
+                .map_err(|_| {
+                    validation_error(
+                        "X-Wing recipient_pubkey_b64 Base64 解码失败",
+                        "SHARE_GROUP_XWING_PK_LEN_INVALID",
+                    )
+                })?;
+            let ct_bytes = match envelope.pqc_kem_ciphertext_b64.as_deref() {
+                Some(raw) => Some(BASE64_STD.decode(raw.trim().as_bytes()).map_err(|_| {
+                    validation_error(
+                        "X-Wing pqc_kem_ciphertext_b64 Base64 解码失败",
+                        "SHARE_GROUP_XWING_CT_LEN_INVALID",
+                    )
+                })?),
+                None => None,
+            };
+            validate_xwing_material(Some(&pk_bytes), ct_bytes.as_deref(), None)?;
+        }
         KEM_ALG_X25519_MLKEM768 => {}
         _ => {
             return Err(validation_error(
@@ -713,5 +733,57 @@ mod tests {
         let mut bad_version = encoded.to_vec();
         bad_version[0] = 9;
         assert!(ShareGroupKey::decode_storage(&bad_version).is_err());
+    }
+
+    #[test]
+    fn share_group_xwing_primary_slot_roundtrip_and_rejects_malformed_material() {
+        let salt = [0x29u8; 16];
+        let (key, _) = create_share_group("sg_xwing", &three_members(), &salt).unwrap();
+        let xwing_pk_b64 = BASE64_STD.encode([0x5au8; XWING_PK_LEN]);
+        let xwing_ct_b64 = BASE64_STD.encode([0xa5u8; XWING_CT_LEN]);
+
+        let envelope = key
+            .wrap_member_envelope(
+                "sg_xwing",
+                "m_owner",
+                ShareGroupRole::Owner,
+                &xwing_pk_b64,
+                &salt,
+                Some(KEM_ALG_XWING_MLKEM768_X25519),
+                Some(xwing_ct_b64.clone()),
+            )
+            .expect("wrap xwing envelope");
+        assert_eq!(envelope.kem_alg, KEM_ALG_XWING_MLKEM768_X25519);
+        assert_eq!(
+            envelope.pqc_kem_ciphertext_b64.as_deref(),
+            Some(xwing_ct_b64.as_str())
+        );
+
+        let json = serde_json::to_string(&envelope).unwrap();
+        let decoded: ShareGroupMemberEnvelope = serde_json::from_str(&json).unwrap();
+        validate_envelope_header(&decoded).expect("validate xwing header");
+        let opened = key
+            .unwrap_member_envelope(&decoded, &salt)
+            .expect("unwrap xwing envelope");
+        assert_eq!(&opened[..], &key.key[..]);
+
+        // 畸形长度（32 B）的 X-Wing 密文在头校验与解封阶段均必须 Fail-Closed 拒绝。
+        let mut bad_ct = decoded.clone();
+        bad_ct.pqc_kem_ciphertext_b64 = Some(BASE64_STD.encode([0x11u8; 32]));
+        let ct_err = validate_envelope_header(&bad_ct).expect_err("bad xwing ct must fail");
+        assert_eq!(
+            ct_err.detail.as_deref(),
+            Some("SHARE_GROUP_XWING_CT_LEN_INVALID")
+        );
+        assert!(key.unwrap_member_envelope(&bad_ct, &salt).is_err());
+
+        // 畸形长度（32 B）的 X-Wing 公钥亦必须被硬拒。
+        let mut bad_pk = decoded;
+        bad_pk.recipient_pubkey_b64 = BASE64_STD.encode([0x22u8; 32]);
+        let pk_err = validate_envelope_header(&bad_pk).expect_err("bad xwing pk must fail");
+        assert_eq!(
+            pk_err.detail.as_deref(),
+            Some("SHARE_GROUP_XWING_PK_LEN_INVALID")
+        );
     }
 }

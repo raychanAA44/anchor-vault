@@ -42,6 +42,27 @@ pub enum V6MaskingMode {
     Off,
 }
 
+const META_V6_MASKING_MODE: &str = "v6_masking_mode";
+
+impl V6MaskingMode {
+    pub(crate) fn as_meta_str(self) -> &'static str {
+        match self {
+            V6MaskingMode::Full => "full",
+            V6MaskingMode::Balanced => "balanced",
+            V6MaskingMode::Off => "off",
+        }
+    }
+
+    pub(crate) fn from_meta_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "full" => Some(V6MaskingMode::Full),
+            "balanced" => Some(V6MaskingMode::Balanced),
+            "off" => Some(V6MaskingMode::Off),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(not(test))]
 static MASKING_MODE: OnceLock<Mutex<V6MaskingMode>> = OnceLock::new();
 
@@ -1638,13 +1659,60 @@ pub(crate) fn set_masking_mode_inner(mode: V6MaskingMode) -> Result<V6MaskingMod
     })
 }
 
+/// 受运行时门控的防窥掩码切换：锁屏态严禁放宽（仅允许收紧至 `Full`），解锁态同步持久化至 `_meta`。
+pub(crate) fn set_masking_mode_guarded(
+    state: &VaultRuntime,
+    mode: V6MaskingMode,
+) -> Result<V6MaskingModeResponse, IpcError> {
+    if state.is_locked() && mode != V6MaskingMode::Full {
+        return Err(IpcError::crypto_locked(
+            "金库已锁定，禁止放宽防窥掩码模式",
+        ));
+    }
+    let res = set_masking_mode_inner(mode)?;
+    if !state.is_locked() {
+        state.with_session(|session| {
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    params![META_V6_MASKING_MODE, mode.as_meta_str()],
+                )
+                .map_err(|e| IpcError::storage(format!("持久化防窥掩码模式失败: {e}")))?;
+            Ok(())
+        })?;
+    }
+    Ok(res)
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_persisted_masking_mode(
+    state: &VaultRuntime,
+) -> Result<Option<V6MaskingMode>, IpcError> {
+    state.with_session(|session| {
+        let raw: Option<String> = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT value FROM _meta WHERE key = ?1;",
+                params![META_V6_MASKING_MODE],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| IpcError::storage(format!("读取防窥掩码模式失败: {e}")))?;
+        Ok(raw.as_deref().and_then(V6MaskingMode::from_meta_str))
+    })
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_set_masking_mode(
     app: AppHandle,
-    _state: State<'_, VaultRuntime>,
+    state: State<'_, VaultRuntime>,
     request: V6MaskingModeRequest,
 ) -> Result<V6MaskingModeResponse, IpcError> {
-    let res = set_masking_mode_inner(request.mode)?;
+    let res = set_masking_mode_guarded(state.inner(), request.mode)?;
     if res.mode == V6MaskingMode::Full {
         crate::core::quick_access::on_vault_locked_or_full_mask();
         crate::core::agentic_autofill::on_vault_locked_or_full_mask();
@@ -1830,4 +1898,56 @@ pub fn vault_update_lifecycle_prefs(
     request: V6LifecyclePrefsRequest,
 ) -> Result<V6LifecyclePrefsResponse, IpcError> {
     update_lifecycle_prefs_inner(state.inner(), request)
+}
+
+#[cfg(test)]
+mod masking_guard_tests {
+    use super::*;
+    use crate::VaultKeys;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn masking_mode_blocks_relaxation_when_locked_and_persists_to_meta() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_v6_mask_guard_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1) 锁屏态禁止放宽至 Balanced / Off，但允许收紧至 Full
+        let locked = VaultRuntime::new_locked(&dir, true);
+        set_masking_mode_for_test(V6MaskingMode::Full);
+        let err_off = set_masking_mode_guarded(&locked, V6MaskingMode::Off)
+            .expect_err("locked vault must reject Off");
+        assert_eq!(err_off.code, IpcErrorCode::CryptoLocked);
+        let err_bal = set_masking_mode_guarded(&locked, V6MaskingMode::Balanced)
+            .expect_err("locked vault must reject Balanced");
+        assert_eq!(err_bal.code, IpcErrorCode::CryptoLocked);
+        let ok_full = set_masking_mode_guarded(&locked, V6MaskingMode::Full)
+            .expect("locked vault allows tightening to Full");
+        assert_eq!(ok_full.mode, V6MaskingMode::Full);
+        assert!(ok_full.private_copy_blocked);
+
+        // 2) 解锁态可切换并持久化至 _meta（零 Schema 迁移）
+        let unlocked =
+            VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("dev keys"))
+                .expect("open_dev");
+        let res = set_masking_mode_guarded(&unlocked, V6MaskingMode::Off).expect("set Off");
+        assert_eq!(res.mode, V6MaskingMode::Off);
+        assert_eq!(
+            load_persisted_masking_mode(&unlocked).expect("load meta"),
+            Some(V6MaskingMode::Off)
+        );
+        set_masking_mode_guarded(&unlocked, V6MaskingMode::Balanced).expect("restore Balanced");
+        assert_eq!(
+            load_persisted_masking_mode(&unlocked).expect("load meta"),
+            Some(V6MaskingMode::Balanced)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

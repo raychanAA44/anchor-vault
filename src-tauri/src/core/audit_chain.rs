@@ -13,6 +13,11 @@ use crate::ipc::IpcError;
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// 同库 `_meta` 尾部锚点键：防御应用层对 `audit_chain_events` 末尾行截断或整表清空。
+/// 诚实安全边界：该锚点位于同一 SQLCipher 库内，不宣称对抗持有主密钥且同步改写 `_meta` 的离线攻击者。
+pub const META_AUDIT_CHAIN_TAIL_SEQ: &str = "audit_chain_tail_seq";
+pub const META_AUDIT_CHAIN_TAIL_HASH: &str = "audit_chain_tail_hash";
+
 /// 与 UX 指挥对齐的审计链完整性告警结构化契约。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditIntegrityAlertDto {
@@ -23,7 +28,7 @@ pub struct AuditIntegrityAlertDto {
     pub broken_at_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken_event_id: Option<String>,
-    /// `"hash_mismatch"` | `"prev_hash_gap"` | `"missing_genesis"` | `"verification_error"`
+    /// `"hash_mismatch"` | `"prev_hash_gap"` | `"missing_genesis"` | `"tail_truncated"` | `"verification_error"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,23 +214,54 @@ pub fn append_audit_event(
         &prev_hash,
     );
 
-    conn.execute(
-        "INSERT INTO audit_chain_events \
-         (seq, id, action_kind, actor, target_id, summary_json, prev_hash, entry_hash, occurred_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-        params![
-            seq as i64,
-            id,
-            action_kind,
-            actor,
-            target_id,
-            summary_json,
-            prev_hash,
-            entry_hash,
-            occurred_at,
-        ],
-    )
-    .map_err(|e| IpcError::storage(format!("写入防篡改审计链失败: {e}")))?;
+    // 使用可嵌套 SAVEPOINT 保证审计行与 `_meta` 尾锚原子提交，兼容外层已开启事务或单句调用。
+    conn.execute_batch("SAVEPOINT av_audit_chain_append;")
+        .map_err(|e| IpcError::storage(format!("开启审计链保存点失败: {e}")))?;
+
+    let write_res: Result<(), IpcError> = (|| {
+        conn.execute(
+            "INSERT INTO audit_chain_events \
+             (seq, id, action_kind, actor, target_id, summary_json, prev_hash, entry_hash, occurred_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+            params![
+                seq as i64,
+                id,
+                action_kind,
+                actor,
+                target_id,
+                summary_json,
+                prev_hash,
+                entry_hash,
+                occurred_at,
+            ],
+        )
+        .map_err(|e| IpcError::storage(format!("写入防篡改审计链失败: {e}")))?;
+
+        let seq_text = seq.to_string();
+        conn.execute(
+            "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![META_AUDIT_CHAIN_TAIL_SEQ, seq_text],
+        )
+        .map_err(|e| IpcError::storage(format!("写入审计链尾锚序号失败: {e}")))?;
+        conn.execute(
+            "INSERT INTO _meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![META_AUDIT_CHAIN_TAIL_HASH, entry_hash],
+        )
+        .map_err(|e| IpcError::storage(format!("写入审计链尾锚哈希失败: {e}")))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = conn.execute_batch(
+            "ROLLBACK TO SAVEPOINT av_audit_chain_append; RELEASE SAVEPOINT av_audit_chain_append;",
+        );
+        return Err(err);
+    }
+
+    conn.execute_batch("RELEASE SAVEPOINT av_audit_chain_append;")
+        .map_err(|e| IpcError::storage(format!("提交审计链保存点失败: {e}")))?;
 
     Ok(AuditChainEntryDto {
         seq,
@@ -272,11 +308,68 @@ where
     Ok((receipt, outcome))
 }
 
-/// 全量校验防篡改审计链完整性；每次开库自动触发，也可由界面按需复检。
+enum TailAnchorState {
+    Absent,
+    Valid(u64, String),
+    Corrupted(String),
+}
+
+fn read_tail_anchor_readonly(conn: &Connection) -> Result<TailAnchorState, IpcError> {
+    let has_meta: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_meta';",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| IpcError::storage(format!("探测 _meta 失败: {e}")))?;
+    if has_meta == 0 {
+        return Ok(TailAnchorState::Absent);
+    }
+
+    let raw_seq: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![META_AUDIT_CHAIN_TAIL_SEQ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取审计链尾锚序号失败: {e}")))?;
+    let raw_hash: Option<String> = conn
+        .query_row(
+            "SELECT value FROM _meta WHERE key = ?1;",
+            params![META_AUDIT_CHAIN_TAIL_HASH],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| IpcError::storage(format!("读取审计链尾锚哈希失败: {e}")))?;
+
+    match (raw_seq, raw_hash) {
+        (None, None) => Ok(TailAnchorState::Absent),
+        (Some(seq_str), Some(hash_str)) => {
+            let trimmed_hash = hash_str.trim().to_string();
+            match seq_str.trim().parse::<u64>() {
+                Ok(seq) if seq >= 1 && trimmed_hash.len() == 64 => {
+                    Ok(TailAnchorState::Valid(seq, trimmed_hash))
+                }
+                _ => Ok(TailAnchorState::Corrupted(
+                    "审计链 _meta 尾锚格式损坏，疑似被非法篡改".to_string(),
+                )),
+            }
+        }
+        _ => Ok(TailAnchorState::Corrupted(
+            "审计链 _meta 尾锚键不完整（序号或哈希缺失），疑似被非法篡改".to_string(),
+        )),
+    }
+}
+
+/// 全量校验防篡改审计链完整性（严格只读，绝不写 `_meta`）；每次开库自动触发，也可由界面按需复检。
+/// 对尚无 `_meta` 尾锚的历史旧库平滑兼容；一旦尾锚存在，则删除末尾行或整表清空必报 `tail_truncated`。
 pub fn verify_audit_chain(
     conn: &Connection,
     now_ms: i64,
 ) -> Result<AuditIntegrityAlertDto, IpcError> {
+    let tail_anchor = read_tail_anchor_readonly(conn)?;
+
     let mut stmt = conn
         .prepare(
             "SELECT seq, id, action_kind, actor, target_id, summary_json, prev_hash, entry_hash, occurred_at \
@@ -303,6 +396,7 @@ pub fn verify_audit_chain(
     let mut checked = 0u64;
     let mut expected_seq = 1u64;
     let mut expected_prev_hash = GENESIS_PREV_HASH.to_string();
+    let mut last_verified_event_id: Option<String> = None;
 
     let default_recommendations = audit_integrity_recommendations();
 
@@ -370,6 +464,53 @@ pub fn verify_audit_chain(
         checked += 1;
         expected_seq += 1;
         expected_prev_hash = entry.entry_hash;
+        last_verified_event_id = Some(entry.id);
+    }
+
+    match tail_anchor {
+        TailAnchorState::Corrupted(reason) => {
+            return Ok(AuditIntegrityAlertDto {
+                status: "broken".to_string(),
+                checked_count: checked,
+                broken_at_seq: if checked > 0 { Some(checked) } else { None },
+                broken_event_id: last_verified_event_id,
+                reason_code: Some("tail_truncated".to_string()),
+                human_reason: Some(reason),
+                recommended_actions: default_recommendations,
+                verified_at_ms: now_ms,
+            });
+        }
+        TailAnchorState::Valid(anchor_seq, anchor_hash) => {
+            if checked == 0 {
+                return Ok(AuditIntegrityAlertDto {
+                    status: "broken".to_string(),
+                    checked_count: 0,
+                    broken_at_seq: Some(anchor_seq),
+                    broken_event_id: None,
+                    reason_code: Some("tail_truncated".to_string()),
+                    human_reason: Some(format!(
+                        "审计链 _meta 尾锚记录至第 #{anchor_seq} 条，但审计表为空，疑似整表被人为清空"
+                    )),
+                    recommended_actions: default_recommendations,
+                    verified_at_ms: now_ms,
+                });
+            }
+            if checked != anchor_seq || expected_prev_hash != anchor_hash {
+                return Ok(AuditIntegrityAlertDto {
+                    status: "broken".to_string(),
+                    checked_count: checked,
+                    broken_at_seq: Some(anchor_seq),
+                    broken_event_id: last_verified_event_id,
+                    reason_code: Some("tail_truncated".to_string()),
+                    human_reason: Some(format!(
+                        "审计链尾节点（#{checked}）与 _meta 尾锚（#{anchor_seq}）不一致，疑似末尾审计记录被人为截断或替换"
+                    )),
+                    recommended_actions: default_recommendations,
+                    verified_at_ms: now_ms,
+                });
+            }
+        }
+        TailAnchorState::Absent => {}
     }
 
     Ok(AuditIntegrityAlertDto {
@@ -827,5 +968,91 @@ mod tests {
         assert!(alert.human_reason.is_some());
         assert_eq!(alert.recommended_actions.len(), 3);
         assert_eq!(alert.verified_at_ms, 777);
+    }
+
+    #[test]
+    fn adv14_audit_chain_detects_tail_deletion_via_meta_anchor() {
+        let t = TempDb::new("tail_delete");
+        for i in 1..=3 {
+            append_audit_event(
+                t.db.conn(),
+                "secret_reveal",
+                "user",
+                Some(&format!("ent_{i}")),
+                &serde_json::json!({ "step": i }),
+                i * 1000,
+            )
+            .expect("append");
+        }
+        let ok = verify_audit_chain(t.db.conn(), 4000).expect("verify ok");
+        assert_eq!(ok.status, "ok");
+        assert_eq!(ok.checked_count, 3);
+
+        // ????? 3 ?????????????? _meta ????? tail_truncated?
+        t.db.conn()
+            .execute("DELETE FROM audit_chain_events WHERE seq = 3;", [])
+            .expect("delete tail row");
+        let truncated = verify_audit_chain(t.db.conn(), 5000).expect("verify truncated");
+        assert_eq!(truncated.status, "broken");
+        assert_eq!(truncated.checked_count, 2);
+        assert_eq!(truncated.broken_at_seq, Some(3));
+        assert_eq!(truncated.reason_code.as_deref(), Some("tail_truncated"));
+        assert!(!truncated.recommended_actions.is_empty());
+    }
+
+    #[test]
+    fn adv14_audit_chain_detects_full_wipe_and_keeps_legacy_unanchored_readonly() {
+        let t = TempDb::new("full_wipe");
+        for i in 1..=2 {
+            append_audit_event(
+                t.db.conn(),
+                "secret_rotate",
+                "user",
+                Some(&format!("ent_{i}")),
+                &serde_json::json!({ "step": i }),
+                i * 1000,
+            )
+            .expect("append");
+        }
+
+        // 1) ?????????? verify_audit_chain ??? _meta??????
+        t.db.conn()
+            .execute(
+                "DELETE FROM _meta WHERE key IN (?1, ?2);",
+                params![META_AUDIT_CHAIN_TAIL_SEQ, META_AUDIT_CHAIN_TAIL_HASH],
+            )
+            .expect("clear meta anchor");
+        let legacy_ok = verify_audit_chain(t.db.conn(), 3000).expect("verify legacy");
+        assert_eq!(legacy_ok.status, "ok");
+        assert_eq!(legacy_ok.checked_count, 2);
+        let anchor_rows: i64 = t
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM _meta WHERE key IN (?1, ?2);",
+                params![META_AUDIT_CHAIN_TAIL_SEQ, META_AUDIT_CHAIN_TAIL_HASH],
+                |r| r.get(0),
+            )
+            .expect("count anchor rows");
+        assert_eq!(anchor_rows, 0, "verify_audit_chain ????????");
+
+        // 2) ?? append ???????????????? tail_truncated
+        append_audit_event(
+            t.db.conn(),
+            "secret_rotate",
+            "user",
+            Some("ent_3"),
+            &serde_json::json!({ "step": 3 }),
+            4000,
+        )
+        .expect("append 3");
+        t.db.conn()
+            .execute("DELETE FROM audit_chain_events;", [])
+            .expect("wipe table");
+        let wiped = verify_audit_chain(t.db.conn(), 5000).expect("verify wiped");
+        assert_eq!(wiped.status, "broken");
+        assert_eq!(wiped.checked_count, 0);
+        assert_eq!(wiped.broken_at_seq, Some(3));
+        assert_eq!(wiped.reason_code.as_deref(), Some("tail_truncated"));
     }
 }

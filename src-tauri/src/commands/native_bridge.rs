@@ -24,8 +24,12 @@ pub fn vault_browser_bridge_register(
     register_native_messaging_host(state.inner(), extension_ids, None)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_browser_bridge_open_extension_dir() -> Result<String, IpcError> {
+pub(crate) fn open_extension_dir_guarded(state: &VaultRuntime) -> Result<String, IpcError> {
+    if state.is_locked() {
+        return Err(IpcError::crypto_locked(
+            "金库已锁定，禁止打开浏览器扩展目录",
+        ));
+    }
     let dir = resolve_extension_dir();
     if !dir.exists() {
         return Err(IpcError::not_found(format!(
@@ -56,4 +60,29 @@ pub fn vault_browser_bridge_open_extension_dir() -> Result<String, IpcError> {
             .map_err(|e| IpcError::storage(format!("打开扩展目录失败: {e}")))?;
     }
     Ok(dir_str)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_browser_bridge_open_extension_dir(
+    state: State<'_, VaultRuntime>,
+) -> Result<String, IpcError> {
+    open_extension_dir_guarded(state.inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::IpcErrorCode;
+
+    #[test]
+    fn open_extension_dir_rejects_when_vault_locked() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_nb_dir_guard_{}",
+            std::process::id()
+        ));
+        let rt = VaultRuntime::new_locked(&dir, true);
+        let err = open_extension_dir_guarded(&rt)
+            .expect_err("open_extension_dir must fail when locked");
+        assert_eq!(err.code, IpcErrorCode::CryptoLocked);
+    }
 }
