@@ -1,3 +1,6 @@
+<!-- PROGRESS_REDIRECT_20261224 -->
+> **历史看板归档提示（2026-12-24 · `RD-20261224-02`）**：本文件正文为 2026-12-17（`v1.5 @ 89ad826`）历史阶段快照，仅作沿革留档。最新实时进度与 `master` 基线请一律查阅 **`AVOffice/state/CURRENT.md`**、**`D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\ops\CURRENT_STATE.md`** 与 **`80-研发/README.md`**（现已推进至 `Schema v12` / `234/234` IPC / `v2.5.0 GA` 五步止血收口期）。
+
 # PROGRESS · Anchor Vault (`mm`) 研发进度看板
 
 > **现行 SSOT（2026-12-17 对齐）**：`idea/00-AnchorVault现行真源/SPEC.md`（v7.0）、`ARCHITECTURE.md`（v2.0）、`M00–M06` 与《`AnchorVault_AI凭据平台研发总手册_v2.0.md`》；历史 SSOT 锚点 `00_master_outline.md`（v4.4）留存备查。

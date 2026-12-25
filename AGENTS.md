@@ -1,7 +1,7 @@
-# Anchor Vault (mm) · 开发宪法（v7.0 · Schema v12 · SSOT）
+# Anchor Vault (mm) · 开发宪法（v7.4 · Schema v12 · `RD-20261224-02` SSOT）
 
 > **致所有 Coding Agents**：编写、修改或审查任何代码之前，必须通读并无条件遵守本文件。
-> 唯一权威规格真源（SSOT）位于 `idea/00-AnchorVault现行真源/`，裁决优先级：`SPEC.md (v7.0)` $>$ `ARCHITECTURE.md (v2.0)` $>$ `M00 (v1.3)` / `M01 (v6.1)` / `M02 (v3.0)` / `M04 (v4.0)` / `M05 (v4.0)` / `M06 (v1.0)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.2+` / `M01 IPC v1.3.1` / `M03-M05 v1.0+`）。
+> 唯一权威规格真源（SSOT）位于 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\`（研发总簿 `80-研发/README.md`，现行 `RD-20261224-02`），裁决优先级：`SPEC.md (v7.4)` $>$ `ARCHITECTURE.md (v2.4)` $>$ `M00 (v1.3)` / `M01 (v6.2.4)` / `M02 (v3.4)` / `M04 (v4.4)` / `M05 (v4.2.3)` / `M06 (v1.1.3)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.6` / `M01 IPC v1.7` / `M03-M05 v1.4`）。
 
 ---
 
@@ -47,11 +47,11 @@
 
 ## 三、提交前倒置自检清单（Judge Gate）
 
-- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.2+`（`LATEST_SCHEMA_VERSION = 12`，`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）、`M01 IPC 契约 v1.3.1`（`234` 条 `vault_*`、零孤儿、10 项 `IpcErrorCode`、单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）及 `M03–M05 契约 v1.0+`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
-- [ ] **R6 收口水位**：Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。
+- [ ] **契约与范围锁**：数据结构与 `M02 实施契约 v1.6`（`LATEST_SCHEMA_VERSION = 12`，`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）、`M01 IPC 契约 v1.7`（`234` 条 `vault_*`、零孤儿、10 项 `IpcErrorCode`、单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）及 `M03–M05 契约 v1.4`（`11/11` `# ALLOW_V4_NET:`）100% 一致；冻结文件 `0 B` 改动。
+- [ ] **R6 收口水位**：Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 双门禁体量红线 **`28,355 B / 28,494 B (MAX_TARGET, 余 139 B) / 30,720 B`**（`verify.mjs` 0 violations）。
 - [ ] **安全与全生命周期**：正面 16 位明文卡号为 `0`；全站唯一 `clipboardLease`；`L1–L8` 与 `ADV-01`–`ADV-20` 对应门禁通过；全新安装数据目录默认落 `LocalAppData`（向下兼容 Roaming 存量库）。
-- [ ] **构建与静检**：`npm run check`（`0 errors and 0 warnings`）、`npm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。
-- [ ] **移动端 Wave R7 收口**：`npm run mobile:check` / `npm run mobile:build`（如宿主具备 Node 工具链）；Android 16KB 门禁 `pwsh -File scripts/verify-android-16kb.ps1`（3/3 `PT_LOAD` `Align >= 0x4000` + 9/9 导出符号）；iOS 桥接头 `clang -fsyntax-only -std=c99 -Wall -Wextra -Werror`（`EXIT=0`）、`AnchorNativeCrypto.swift` 9/9 符号绑定 + `av_mobile_free_buffer` 配对、零网络 / 零口令 KDF / 零 SQL 引擎、`Info.plist` / entitlements XML 合法；`# ALLOW_V4_NET:` 维持 `11/11`；Swift 编译与 iOS 真机行为标 `UNVERIFIED on Windows host (macOS + Xcode Required)`。
+- [ ] **构建与静检**：`pnpm run check`（`0 errors and 0 warnings`）、`pnpm run build`、`cargo check && cargo test --workspace` 全绿；静态扫描 `0` 红线命中；未在宿主机实测项诚实标 `UNVERIFIED / LOCAL ONLY`。
+- [ ] **移动端 Wave R7 收口**：`pnpm run mobile:check` / `pnpm run mobile:build`（如宿主具备 Node 工具链）；Android 16KB 门禁 `pwsh -File scripts/verify-android-16kb.ps1`（3/3 `PT_LOAD` `Align >= 0x4000` + 9/9 导出符号）；iOS 桥接头 `clang -fsyntax-only -std=c99 -Wall -Wextra -Werror`（`EXIT=0`）、`AnchorNativeCrypto.swift` 9/9 符号绑定 + `av_mobile_free_buffer` 配对、零网络 / 零口令 KDF / 零 SQL 引擎、`Info.plist` / entitlements XML 合法；`# ALLOW_V4_NET:` 维持 `11/11`；Swift 编译与 iOS 真机行为标 `UNVERIFIED on Windows host (macOS + Xcode Required)`。
 
 ---
 
