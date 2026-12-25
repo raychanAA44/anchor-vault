@@ -12,6 +12,7 @@
   import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     vaultStore,
+    privateCopy,
     updateEntityField,
     getAccountFieldHistory,
     type EditableAccountField,
@@ -196,15 +197,27 @@
     }
   }
 
-  function copyVal(leaseKey: string, val: string, label: string) {
+  async function copyVal(leaseKey: string, val: string, label: string) {
     if (fullMaskBlocked) {
       showPrivacyMaskBlockedToast("复制明文字段", "Copy plaintext field");
       statusMessage = zh ? "全防窥已拦截复制" : "Full mask blocked copy";
       return;
     }
     if (!val) return;
-    try { navigator.clipboard?.writeText(val); } catch {}
-    claimClipboardLease(leaseKey, 30_000, label);
+    try {
+      const res = await privateCopy({
+        text: val,
+        target_entity_id: account.id,
+        target_field: label,
+        action: "private_copy",
+        context: "vault",
+      });
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(leaseKey, (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000, label);
+      statusMessage = zh ? `已复制 ${label}` : `Copied ${label}`;
+    } catch {
+      statusMessage = zh ? "复制失败或已被防窥拦截" : "Copy blocked or failed";
+    }
   }
 </script>
 

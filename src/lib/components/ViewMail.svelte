@@ -796,9 +796,15 @@
       oauthExpiresAt = res.expires_at;
       oauthLoopbackListening = res.loopback_listening === true;
       try {
-        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          await navigator.clipboard.writeText(res.authorize_url);
-          claimClipboardLease("mail:oauth-url", 30_000, appState.lang === "zh" ? "邮箱 OAuth 授权 URL" : "Mail OAuth authorize URL");
+        const copyRes = await privateCopy({
+          text: res.authorize_url,
+          target_field: "oauth_authorize_url",
+          action: "private_copy",
+          context: "mail_hub",
+          ttl_secs: 30,
+        });
+        if (copyRes) {
+          claimClipboardLease("mail:oauth-url", (copyRes.ttl_secs > 0 ? copyRes.ttl_secs : 30) * 1000, appState.lang === "zh" ? "邮箱 OAuth 授权 URL" : "Mail OAuth authorize URL");
           oauthNotice = appState.lang === "zh" ? "授权 URL 已复制（30s 自动清空），请在隔离浏览器中打开" : "Authorize URL copied (30s auto-clear); open in an isolated browser";
         } else {
           oauthNotice = appState.lang === "zh" ? "请手动复制下方授权 URL" : "Copy the authorize URL below manually";

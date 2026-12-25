@@ -225,6 +225,7 @@
         ttl_secs: 30,
       });
       if (!res) {
+        // CLIPBOARD_NON_SENSITIVE_OK: preview fallback for zero-plaintext av_pointer reference
         await navigator.clipboard.writeText(item.av_pointer);
       }
       claimClipboardLease(`nhi:ptr:${item.id}`, 30_000, zh ? "机器凭据引用" : "NHI reference");

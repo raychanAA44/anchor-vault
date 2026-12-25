@@ -483,6 +483,7 @@
       return;
     }
     try {
+      // CLIPBOARD_NON_SENSITIVE_OK: zero-plaintext mcp.json client config template
       await navigator.clipboard.writeText(buildMcpClientConfigSnippet(clientId));
       clearClipboardLease();
       showToast(

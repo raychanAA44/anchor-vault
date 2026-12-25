@@ -15,10 +15,14 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use zeroize::ZeroizeOnDrop;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
+
 use crate::core::clipboard;
-use crate::core::crypto::{hex_encode, random_bytes};
+use crate::core::crypto::{self, hex_encode, random_bytes};
 use crate::core::entities::{
-    ChangeSource, EntityAttributes, PlatformAccountAttributes, RiskStatus, SecretKind, ServiceType,
+    ChangeSource, EntityAttributes, PlatformAccountAttributes, PlatformLoginMethod, RiskStatus,
+    SecretKind, SecretRef, ServiceType,
 };
 use crate::core::risk;
 use crate::password_pattern;
@@ -354,6 +358,208 @@ fn create_shell_entity(session: &VaultSession, display_name: &str) -> Result<Str
     Ok(entity.id)
 }
 
+// ---------------------------------------------------------------------------
+// WO-GA-S0-01 · S1 冷热分离落盘与 V6 实体列/投影路由辅助（严禁明文密料入热表/FTS5）
+// ---------------------------------------------------------------------------
+
+const ESSENTIAL_AEAD_PREFIX: &str = "avess1:";
+
+fn seal_v6_secret(
+    session: &VaultSession,
+    kind: SecretKind,
+    plaintext: &str,
+    hint: Option<String>,
+) -> Result<SecretRef, IpcError> {
+    let trimmed = plaintext.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::validation_failed("待封存密料不得为空"));
+    }
+    repo::seal_secret(
+        &session.cold,
+        &SealSecretRequest {
+            kind,
+            plaintext: trimmed.to_string(),
+            hint,
+        },
+    )
+    .map_err(IpcError::from)
+}
+
+fn encrypt_essential_secret(
+    session: &VaultSession,
+    essential_id: &str,
+    plaintext: &str,
+) -> Result<String, IpcError> {
+    let aad = format!("av.v6.essential.v1|{essential_id}");
+    let sealed = crypto::seal(
+        session.mail_key.as_bytes(),
+        aad.as_bytes(),
+        plaintext.as_bytes(),
+    )
+    .map_err(|e| IpcError::storage(format!("加密日用凭据失败: {e}")))?;
+    Ok(format!("{ESSENTIAL_AEAD_PREFIX}{}", BASE64_STD.encode(sealed)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn decrypt_essential_secret(
+    session: &VaultSession,
+    essential_id: &str,
+    encoded: &str,
+) -> Result<zeroize::Zeroizing<String>, IpcError> {
+    let payload = encoded
+        .strip_prefix(ESSENTIAL_AEAD_PREFIX)
+        .ok_or_else(|| IpcError::storage("日用凭据密文格式非法"))?;
+    let raw = BASE64_STD
+        .decode(payload.as_bytes())
+        .map_err(|_| IpcError::storage("日用凭据密文 Base64 损坏"))?;
+    let aad = format!("av.v6.essential.v1|{essential_id}");
+    let plain = crypto::open(session.mail_key.as_bytes(), aad.as_bytes(), &raw)
+        .map_err(|e| IpcError::storage(format!("解密日用凭据失败: {e}")))?;
+    let text = String::from_utf8(plain)
+        .map_err(|_| IpcError::storage("日用凭据明文 UTF-8 损坏"))?;
+    Ok(zeroize::Zeroizing::new(text))
+}
+
+fn map_service_domain_to_type(service_domain: Option<&str>) -> ServiceType {
+    match service_domain.unwrap_or("").trim() {
+        "infrastructure" => ServiceType::CloudServers,
+        "workspace" => ServiceType::AiCompute,
+        "finance" => ServiceType::FinancePayments,
+        "media" => ServiceType::Subscriptions,
+        "commerce" => ServiceType::Subscriptions,
+        _ => ServiceType::SocialCustom,
+    }
+}
+
+fn map_auth_method_to_login_method(auth_method: Option<&str>) -> Option<PlatformLoginMethod> {
+    match auth_method.map(str::trim).unwrap_or("") {
+        "password" => Some(PlatformLoginMethod::Password),
+        "passkey" => Some(PlatformLoginMethod::Passkey),
+        "sso" => Some(PlatformLoginMethod::Sso),
+        "phone_otp" | "email_otp" => Some(PlatformLoginMethod::Unknown),
+        "" => None,
+        _ => Some(PlatformLoginMethod::Unknown),
+    }
+}
+
+fn normalize_region_code_iso2(input: Option<&str>) -> Option<String> {
+    let trimmed = input?.trim();
+    if trimmed.len() == 2 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        Some(trimmed.to_uppercase())
+    } else {
+        None
+    }
+}
+
+fn upsert_v6_tag(tags: &mut Vec<String>, prefix: &str, value: Option<&str>) {
+    tags.retain(|t| !t.starts_with(prefix));
+    if let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) {
+        let max_val_chars = 64usize.saturating_sub(prefix.chars().count());
+        if max_val_chars > 0 {
+            let truncated: String = raw.chars().take(max_val_chars).collect();
+            tags.push(format!("{prefix}{truncated}"));
+        }
+    }
+}
+
+#[derive(Default)]
+struct EntityV6ColumnPatch<'a> {
+    profile_id: Option<&'a str>,
+    service_domain: Option<&'a str>,
+    service_subcategory: Option<&'a str>,
+    auth_method: Option<&'a str>,
+    auth_provider_account_id: Option<&'a str>,
+    original_login_id: Option<&'a str>,
+    account_region: Option<&'a str>,
+    kyc_identity_id: Option<&'a str>,
+    platform_uid: Option<&'a str>,
+    org_workspace_id: Option<&'a str>,
+    passkey_device: Option<&'a str>,
+    needs_credentials: Option<bool>,
+    lifecycle_status: Option<&'a str>,
+    platform_id: Option<&'a str>,
+    payment_method_id: Option<&'a str>,
+}
+
+fn apply_entity_v6_columns(
+    conn: &Connection,
+    entity_id: &str,
+    patch: &EntityV6ColumnPatch<'_>,
+) -> Result<(), IpcError> {
+    conn.execute(
+        "UPDATE entities SET             profile_id = COALESCE(?2, profile_id),             service_domain = COALESCE(?3, service_domain),             service_subcategory = COALESCE(?4, service_subcategory),             auth_method = COALESCE(?5, auth_method),             auth_provider_account_id = COALESCE(?6, auth_provider_account_id),             original_login_id = COALESCE(?7, original_login_id),             account_region = COALESCE(?8, account_region),             kyc_identity_id = COALESCE(?9, kyc_identity_id),             platform_uid = COALESCE(?10, platform_uid),             org_workspace_id = COALESCE(?11, org_workspace_id),             passkey_device = COALESCE(?12, passkey_device),             needs_credentials = COALESCE(?13, needs_credentials),             lifecycle_status = COALESCE(?14, lifecycle_status)          WHERE id = ?1;",
+        params![
+            entity_id,
+            patch.profile_id,
+            patch.service_domain,
+            patch.service_subcategory,
+            patch.auth_method,
+            patch.auth_provider_account_id,
+            patch.original_login_id,
+            patch.account_region,
+            patch.kyc_identity_id,
+            patch.platform_uid,
+            patch.org_workspace_id,
+            patch.passkey_device,
+            patch.needs_credentials.map(i64::from),
+            patch.lifecycle_status,
+        ],
+    )
+    .map_err(|e| IpcError::storage(format!("写入实体 V6 扩展列失败: {e}")))?;
+    if let Some(pid) = patch.platform_id.filter(|v| !v.trim().is_empty()) {
+        set_entity_ext(conn, entity_id, "platform_id", serde_json::json!(pid.trim()))?;
+    }
+    if let Some(pm) = patch.payment_method_id.filter(|v| !v.trim().is_empty()) {
+        set_entity_ext(
+            conn,
+            entity_id,
+            "payment_method_id",
+            serde_json::json!(pm.trim()),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_currency(raw: &str) -> Result<String, IpcError> {
+    let upper = raw.trim().to_uppercase();
+    match upper.as_str() {
+        "CNY" | "USD" | "JPY" | "EUR" | "HKD" => Ok(upper),
+        _ => Err(IpcError::validation_failed(format!(
+            "不支持的币种: {raw}（仅允许 CNY/USD/JPY/EUR/HKD）"
+        ))),
+    }
+}
+
+fn validate_essential_kind(raw: &str) -> Result<String, IpcError> {
+    let lower = raw.trim().to_lowercase();
+    match lower.as_str() {
+        "wifi" | "device" | "pin" | "router" => Ok(lower),
+        _ => Err(IpcError::validation_failed(format!(
+            "不支持的 essential kind: {raw}"
+        ))),
+    }
+}
+
+fn validate_subscription_cycle(raw: &str) -> Result<String, IpcError> {
+    let lower = raw.trim().to_lowercase();
+    match lower.as_str() {
+        "monthly" | "quarterly" | "yearly" | "one_time" => Ok(lower),
+        _ => Err(IpcError::validation_failed(format!(
+            "不支持的订阅周期: {raw}"
+        ))),
+    }
+}
+
+fn validate_subscription_status(raw: &str) -> Result<String, IpcError> {
+    let lower = raw.trim().to_lowercase();
+    match lower.as_str() {
+        "active" | "trial" | "paused" | "canceled" => Ok(lower),
+        _ => Err(IpcError::validation_failed(format!(
+            "不支持的订阅状态: {raw}"
+        ))),
+    }
+}
+
 /// 通用未实现能力的成功侧占位契约（实际路径一律 Err(not_implemented)）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V6CapabilityAck {
@@ -367,10 +573,13 @@ pub struct V6MutationAck {
     pub history_written: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct V6ListRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
 }
 
 // 真实列表响应：只含 id/ref/掩码与元数据，绝不含 password/cvv/totp_secret/backup_codes 明文。
@@ -396,6 +605,14 @@ pub struct V6EssentialItem {
     pub kind: String,
     pub label: String,
     pub pinned_home: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_security: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_secret: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,14 +672,54 @@ pub struct V6UpsertProfileRequest {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct V6UpsertEssentialRequest {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_home: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_security: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_hidden: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_value: Option<String>,
+}
+
+impl std::fmt::Debug for V6UpsertEssentialRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V6UpsertEssentialRequest")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("kind", &self.kind)
+            .field("ssid", &self.ssid)
+            .field("secret_value", &self.secret_value.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -474,27 +731,89 @@ pub struct V6QuickSetupRequest {
     pub secret_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct V6QuickAddAccountRequest {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_subcategory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_provider_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_login_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_value: Option<String>,
+    /// 经由 ColdStore 封存为 `.avcb` 冷块；严禁明文入热表或返回 DTO。
+    #[serde(default, alias = "totp_secret", skip_serializing_if = "Option::is_none")]
+    pub totp_seed_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_codes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key_single: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kyc_identity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_device: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_credentials: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_list_profiles(
-    _state: State<'_, VaultRuntime>,
-    _request: V6ListRequest,
+impl std::fmt::Debug for V6QuickAddAccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V6QuickAddAccountRequest")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("platform_id", &self.platform_id)
+            .field("domain", &self.domain)
+            .field("password_value", &self.password_value.as_ref().map(|_| "<redacted>"))
+            .field("totp_seed_input", &self.totp_seed_input.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+pub(crate) fn list_profiles_inner(
+    state: &VaultRuntime,
+    request: V6ListRequest,
 ) -> Result<V6ProfileListResponse, IpcError> {
-    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
-    _state.with_session(|session| {
+    let limit = request.limit.unwrap_or(200).min(1000) as i64;
+    state.with_session(|session| {
         let conn = session.db.conn();
         ensure_default_primary_profile(conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, is_default, default_currency, accent_color, updated_at \
-                 FROM profiles WHERE deleted_at IS NULL ORDER BY created_at LIMIT ?1;",
+                 FROM profiles WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at LIMIT ?1;",
             )
             .map_err(|e| IpcError::storage(format!("查询档案失败: {e}")))?;
         let rows = stmt
@@ -518,44 +837,121 @@ pub fn vault_list_profiles(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_upsert_profile(
-    _state: State<'_, VaultRuntime>,
-    _request: V6UpsertProfileRequest,
+pub fn vault_list_profiles(
+    state: State<'_, VaultRuntime>,
+    request: V6ListRequest,
+) -> Result<V6ProfileListResponse, IpcError> {
+    list_profiles_inner(state.inner(), request)
+}
+
+pub(crate) fn upsert_profile_inner(
+    state: &VaultRuntime,
+    request: V6UpsertProfileRequest,
 ) -> Result<V6MutationAck, IpcError> {
-    let name = _request.display_name.trim();
-    if name.is_empty() || name.chars().count() > 128 {
+    let name = request.display_name.trim();
+    if request.archived != Some(true) && (name.is_empty() || name.chars().count() > 128) {
         return Err(IpcError::validation_failed(
             "display_name 不得为空且不得超过 128 字符",
         ));
     }
-    _state.with_session(|session| {
+    let currency = match request.default_currency.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_currency(raw)?,
+        _ => "CNY".to_string(),
+    };
+    state.with_session(|session| {
         let conn = session.db.conn();
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM profiles WHERE name=?1 AND deleted_at IS NULL \
-                 ORDER BY created_at LIMIT 1;",
-                params![name],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| IpcError::storage(format!("查询档案幂等键失败: {e}")))?;
-        let id = match existing {
-            Some(id) => id,
-            None => new_id("prf")?,
+        ensure_default_primary_profile(conn)?;
+        let ts = now_ms().to_string();
+
+        if request.archived == Some(true) {
+            let target_id = if let Some(req_id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req_id.to_string()
+            } else {
+                conn.query_row(
+                    "SELECT id FROM profiles WHERE name=?1 AND deleted_at IS NULL ORDER BY created_at LIMIT 1;",
+                    params![name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("查询待归档档案失败: {e}")))?
+                .ok_or_else(|| IpcError::not_found(format!("档案不存在: {name}")))?
+            };
+            let active_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM profiles WHERE deleted_at IS NULL;",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| IpcError::storage(format!("统计活跃档案数失败: {e}")))?;
+            if active_count <= 1 {
+                return Err(IpcError::validation_failed("至少保留 1 个活跃默认档案，禁止归档最后一个档案"));
+            }
+            let changed = conn
+                .execute(
+                    "UPDATE profiles SET deleted_at=?2, is_default=0, updated_at=?2 WHERE id=?1 AND deleted_at IS NULL;",
+                    params![target_id, ts],
+                )
+                .map_err(|e| IpcError::storage(format!("归档档案失败: {e}")))?;
+            if changed == 0 {
+                return Err(IpcError::not_found(format!("档案不存在或已归档: {target_id}")));
+            }
+            ensure_default_primary_profile(conn)?;
+            return Ok(V6MutationAck {
+                entity_id: target_id,
+                history_written: false,
+            });
+        }
+
+        let id = if let Some(req_id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            req_id.to_string()
+        } else {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM profiles WHERE name=?1 AND deleted_at IS NULL \
+                     ORDER BY created_at LIMIT 1;",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("查询档案幂等键失败: {e}")))?;
+            match existing {
+                Some(id) => id,
+                None => new_id("prf")?,
+            }
         };
-        let ext = match _request.note.as_deref() {
+        let ext = match request.note.as_deref() {
             Some(note) => serde_json::json!({ "note": note }).to_string(),
             None => "{}".to_string(),
         };
-        let ts = now_ms().to_string();
+        let accent = request
+            .accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_default_int = i64::from(request.is_default.unwrap_or(false));
+        if request.is_default == Some(true) {
+            conn.execute("UPDATE profiles SET is_default=0 WHERE deleted_at IS NULL;", [])
+                .map_err(|e| IpcError::storage(format!("重置默认档案位失败: {e}")))?;
+        }
         conn.execute(
-            "INSERT INTO profiles (id, name, default_currency, ext_fields_json, created_at, updated_at) \
-             VALUES (?1, ?2, 'CNY', ?3, ?4, ?4) \
+            "INSERT INTO profiles (id, name, is_default, default_currency, accent_color, ext_fields_json, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) \
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, \
+             is_default=CASE WHEN ?8 THEN excluded.is_default ELSE profiles.is_default END, \
+             default_currency=excluded.default_currency, \
+             accent_color=COALESCE(excluded.accent_color, profiles.accent_color), \
              ext_fields_json=excluded.ext_fields_json, updated_at=excluded.updated_at, deleted_at=NULL;",
-            params![id, name, ext, ts],
+            params![id, name, is_default_int, currency, accent, ext, ts, request.is_default.is_some()],
         )
         .map_err(|e| IpcError::storage(format!("写入档案失败: {e}")))?;
+        if request.is_default == Some(true) {
+            conn.execute(
+                "UPDATE vault_settings SET active_profile_id=?1 WHERE id=1;",
+                params![id],
+            )
+            .map_err(|e| IpcError::storage(format!("更新活动档案失败: {e}")))?;
+        }
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
@@ -564,29 +960,47 @@ pub fn vault_upsert_profile(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_list_essentials(
-    _state: State<'_, VaultRuntime>,
-    _request: V6ListRequest,
+pub fn vault_upsert_profile(
+    state: State<'_, VaultRuntime>,
+    request: V6UpsertProfileRequest,
+) -> Result<V6MutationAck, IpcError> {
+    upsert_profile_inner(state.inner(), request)
+}
+
+pub(crate) fn list_essentials_inner(
+    state: &VaultRuntime,
+    request: V6ListRequest,
 ) -> Result<V6EssentialListResponse, IpcError> {
-    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
-    _state.with_session(|session| {
+    let limit = request.limit.unwrap_or(200).min(1000) as i64;
+    let scope_profile = request
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(str::to_string);
+    state.with_session(|session| {
         let conn = session.db.conn();
-        let active = active_profile_id(conn)?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, profile_id, kind, label, pinned_home FROM essentials \
+                "SELECT id, profile_id, kind, label, pinned_home, ssid, wifi_security, wifi_hidden, secret_value_enc \
+                 FROM essentials \
                  WHERE (?1 IS NULL OR profile_id=?1) \
                  ORDER BY pinned_home DESC, label LIMIT ?2;",
             )
             .map_err(|e| IpcError::storage(format!("查询 essentials 失败: {e}")))?;
         let rows = stmt
-            .query_map(params![active, limit], |row| {
+            .query_map(params![scope_profile, limit], |row| {
+                let enc: Option<String> = row.get(8)?;
                 Ok(V6EssentialItem {
                     id: row.get(0)?,
                     profile_id: row.get(1)?,
                     kind: row.get(2)?,
                     label: row.get(3)?,
                     pinned_home: row.get::<_, i64>(4)? != 0,
+                    ssid: row.get(5)?,
+                    wifi_security: row.get(6)?,
+                    wifi_hidden: Some(row.get::<_, i64>(7)? != 0),
+                    has_secret: Some(enc.as_deref().is_some_and(|v| !v.is_empty())),
                 })
             })
             .map_err(|e| IpcError::storage(format!("读取 essentials 行失败: {e}")))?;
@@ -601,37 +1015,112 @@ pub fn vault_list_essentials(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_upsert_essential(
-    _state: State<'_, VaultRuntime>,
-    _request: V6UpsertEssentialRequest,
+pub fn vault_list_essentials(
+    state: State<'_, VaultRuntime>,
+    request: V6ListRequest,
+) -> Result<V6EssentialListResponse, IpcError> {
+    list_essentials_inner(state.inner(), request)
+}
+
+pub(crate) fn upsert_essential_inner(
+    state: &VaultRuntime,
+    request: V6UpsertEssentialRequest,
 ) -> Result<V6MutationAck, IpcError> {
-    let label = _request.display_name.trim();
+    let label = request.display_name.trim();
     if label.is_empty() || label.chars().count() > 128 {
         return Err(IpcError::validation_failed(
             "display_name 不得为空且不得超过 128 字符",
         ));
     }
-    _state.with_session(|session| {
+    let kind = match request.kind.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_essential_kind(raw)?,
+        _ => "device".to_string(),
+    };
+    let pinned_home = i64::from(request.pinned_home.unwrap_or(false));
+    let wifi_hidden = i64::from(request.wifi_hidden.unwrap_or(false));
+    let ssid = request
+        .ssid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wifi_security = request
+        .wifi_security
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    state.with_session(|session| {
         let conn = session.db.conn();
-        let profile_id = ensure_profile(conn, "默认档案")?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM essentials WHERE profile_id=?1 AND label=?2 \
-                 ORDER BY rowid LIMIT 1;",
-                params![profile_id, label],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| IpcError::storage(format!("查询 essential 幂等键失败: {e}")))?;
-        let id = match existing {
-            Some(id) => id,
-            None => new_id("ess")?,
+        let requested_profile = request
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let profile_id = if let Some(pid) = requested_profile {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM profiles WHERE id=?1 AND deleted_at IS NULL);",
+                    params![pid],
+                    |row| row.get(0),
+                )
+                .map_err(|e| IpcError::storage(format!("校验 essential 档案失败: {e}")))?;
+            if exists != 0 {
+                pid.to_string()
+            } else {
+                ensure_profile(conn, "默认档案")?
+            }
+        } else {
+            ensure_profile(conn, "默认档案")?
         };
+
+        let id = if let Some(req_id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            req_id.to_string()
+        } else {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM essentials WHERE profile_id=?1 AND label=?2 \
+                     ORDER BY rowid LIMIT 1;",
+                    params![profile_id, label],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("查询 essential 幂等键失败: {e}")))?;
+            match existing {
+                Some(id) => id,
+                None => new_id("ess")?,
+            }
+        };
+
+        let secret_enc = match request.secret_value.as_deref().filter(|s| !s.is_empty()) {
+            Some(plain) => Some(encrypt_essential_secret(session, &id, plain)?),
+            None => None,
+        };
+
         conn.execute(
-            "INSERT INTO essentials (id, profile_id, kind, label, pinned_home, wifi_hidden) \
-             VALUES (?1, ?2, 'device', ?3, 0, 0) \
-             ON CONFLICT(id) DO UPDATE SET label=excluded.label;",
-            params![id, profile_id, label],
+            "INSERT INTO essentials (id, profile_id, kind, label, secret_value_enc, pinned_home, ssid, wifi_security, wifi_hidden) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(id) DO UPDATE SET \
+                profile_id=excluded.profile_id, \
+                kind=excluded.kind, \
+                label=excluded.label, \
+                secret_value_enc=COALESCE(excluded.secret_value_enc, essentials.secret_value_enc), \
+                pinned_home=excluded.pinned_home, \
+                ssid=COALESCE(excluded.ssid, essentials.ssid), \
+                wifi_security=COALESCE(excluded.wifi_security, essentials.wifi_security), \
+                wifi_hidden=excluded.wifi_hidden;",
+            params![
+                id,
+                profile_id,
+                kind,
+                label,
+                secret_enc,
+                pinned_home,
+                ssid,
+                wifi_security,
+                wifi_hidden,
+            ],
         )
         .map_err(|e| IpcError::storage(format!("写入 essential 失败: {e}")))?;
         Ok(V6MutationAck {
@@ -639,6 +1128,14 @@ pub fn vault_upsert_essential(
             history_written: false,
         })
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_essential(
+    state: State<'_, VaultRuntime>,
+    request: V6UpsertEssentialRequest,
+) -> Result<V6MutationAck, IpcError> {
+    upsert_essential_inner(state.inner(), request)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -707,20 +1204,185 @@ pub fn vault_complete_quick_setup(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_quick_add_account(
-    _state: State<'_, VaultRuntime>,
-    _request: V6QuickAddAccountRequest,
+pub(crate) fn quick_add_account_inner(
+    state: &VaultRuntime,
+    request: V6QuickAddAccountRequest,
 ) -> Result<V6MutationAck, IpcError> {
-    let display_name = _request.display_name.trim();
+    let display_name = request.display_name.trim();
     if display_name.is_empty() || display_name.chars().count() > 256 {
         return Err(IpcError::validation_failed(
             "display_name 不得为空且不得超过 256 字符",
         ));
     }
-    _state.with_session(|session| {
-        let id = create_shell_entity(session, display_name)?;
-        if let Some(reference) = _request.secret_ref.as_deref() {
+    state.with_session(|session| {
+        let conn = session.db.conn();
+        let profile_id = if let Some(pid) = request
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            pid.to_string()
+        } else {
+            ensure_default_primary_profile(conn)?
+        };
+
+        // S1 硬红线：所有高敏密料强制经 ColdStore 落 `.avcb` 冷块，热表 `attributes_json` 仅存 SecretRef
+        let password_ref = match request.password_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pwd) => Some(seal_v6_secret(session, SecretKind::Password, pwd, None)?),
+            None => None,
+        };
+        let totp_secret_ref = match request.totp_seed_input.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(seed) => Some(seal_v6_secret(session, SecretKind::TotpSecret, seed, None)?),
+            None => None,
+        };
+        let cleaned_backup_codes: Vec<String> = request
+            .backup_codes
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let backup_codes_ref = if cleaned_backup_codes.is_empty() {
+            None
+        } else {
+            let codes_json = serde_json::to_string(&cleaned_backup_codes)
+                .map_err(|e| IpcError::storage(format!("序列化备用码失败: {e}")))?;
+            Some(seal_v6_secret(
+                session,
+                SecretKind::BackupCodes,
+                &codes_json,
+                Some(format!("{} codes", cleaned_backup_codes.len())),
+            )?)
+        };
+
+        let mut tags: Vec<String> = request
+            .tags
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.trim().is_empty() && !t.starts_with("_v6:"))
+            .collect();
+        upsert_v6_tag(&mut tags, "_v6:p=", Some(&profile_id));
+        upsert_v6_tag(&mut tags, "_v6:pl=", request.platform_id.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:sd=", request.service_domain.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:ss=", request.service_subcategory.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:am=", request.auth_method.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:pm=", request.payment_method_id.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:lc=", Some("active"));
+        upsert_v6_tag(&mut tags, "_v6:ar=", request.account_region.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:kyc=", request.kyc_identity_id.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:uid=", request.platform_uid.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:org=", request.org_workspace_id.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:pkd=", request.passkey_device.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:sso=", request.auth_provider_account_id.as_deref());
+        upsert_v6_tag(&mut tags, "_v6:ol=", request.original_login_id.as_deref());
+        if !cleaned_backup_codes.is_empty() {
+            let cnt = cleaned_backup_codes.len().to_string();
+            upsert_v6_tag(&mut tags, "_v6:bc=", Some(&cnt));
+        }
+
+        let region_code = normalize_region_code_iso2(
+            request
+                .region_code
+                .as_deref()
+                .or(request.account_region.as_deref()),
+        );
+        let req_id = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let upsert = UpsertEntityRequest {
+            id: req_id,
+            display_name: display_name.to_string(),
+            region_code,
+            group_ids: Vec::new(),
+            status: Some(RiskStatus::Normal),
+            tags,
+            attributes: EntityAttributes::PlatformAccount(PlatformAccountAttributes {
+                platform_name: request
+                    .platform_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(display_name)
+                    .to_string(),
+                service_type: map_service_domain_to_type(request.service_domain.as_deref()),
+                login_url: request
+                    .domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                login_method: map_auth_method_to_login_method(request.auth_method.as_deref()),
+                primary_email_id: None,
+                handle: request
+                    .login_identifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                password_ref,
+                password_hint: None,
+                totp_secret_ref,
+                backup_codes_ref,
+                security_questions: Vec::new(),
+                registration_identity_id: None,
+                registration_address_snapshot: None,
+                registration_postal_code: None,
+                registration_ip_snapshot_id: None,
+                registered_at: None,
+                container_id: None,
+                status: None,
+                subscription: None,
+                session_state_ref: None,
+                cookie_ttl_summary: None,
+                notes: request
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            }),
+            change_source: Some(ChangeSource::ManualEdit),
+            note: request.note.clone(),
+        };
+
+        let created = repo::upsert_entity_with_pwd_hmac(
+            &session.db,
+            &session.cold,
+            &upsert,
+            &session.pwd_hmac,
+        )?;
+        let id = created.id;
+
+        apply_entity_v6_columns(
+            session.db.conn(),
+            &id,
+            &EntityV6ColumnPatch {
+                profile_id: Some(&profile_id),
+                service_domain: request.service_domain.as_deref(),
+                service_subcategory: request.service_subcategory.as_deref(),
+                auth_method: request.auth_method.as_deref(),
+                auth_provider_account_id: request.auth_provider_account_id.as_deref(),
+                original_login_id: request.original_login_id.as_deref(),
+                account_region: request.account_region.as_deref(),
+                kyc_identity_id: request.kyc_identity_id.as_deref(),
+                platform_uid: request.platform_uid.as_deref(),
+                org_workspace_id: request.org_workspace_id.as_deref(),
+                passkey_device: request.passkey_device.as_deref(),
+                needs_credentials: request.needs_credentials,
+                lifecycle_status: Some("active"),
+                platform_id: request.platform_id.as_deref(),
+                payment_method_id: request.payment_method_id.as_deref(),
+            },
+        )?;
+
+        if let Some(reference) = request.secret_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             set_entity_ext(
                 session.db.conn(),
                 &id,
@@ -728,6 +1390,18 @@ pub fn vault_quick_add_account(
                 serde_json::json!(reference),
             )?;
         }
+        if let Some(rk) = request
+            .recovery_key_single
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rk_ref = seal_v6_secret(session, SecretKind::PrivateKey, rk, None)?;
+            let rk_val = serde_json::to_value(&rk_ref)
+                .map_err(|e| IpcError::storage(format!("序列化恢复密钥 ref 失败: {e}")))?;
+            set_entity_ext(session.db.conn(), &id, "recovery_key_ref", rk_val)?;
+        }
+
         super::refresh_index(session)?;
         Ok(V6MutationAck {
             entity_id: id,
@@ -736,39 +1410,252 @@ pub fn vault_quick_add_account(
     })
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_quick_add_account(
+    state: State<'_, VaultRuntime>,
+    request: V6QuickAddAccountRequest,
+) -> Result<V6MutationAck, IpcError> {
+    quick_add_account_inner(state.inner(), request)
+}
+
 // ---------------------------------------------------------------------------
 // 8 / 10 / 11 字段更新：唯一公开的 field_history 压栈入口是
-// repo::upsert_entity_with_pwd_hmac（内部调 helpers::history_for_entity_update +
-// insert_history_row；两者为 pub(super)，commands 层不可直调）。
+// repo::upsert_entity_with_pwd_hmac（高敏字段先经 ColdStore 封存为冷块再更新 ref）。
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct V6UpdateEntityFieldRequest {
     pub entity_id: String,
-    /// 白名单：display_name / region_code。其余字段无公开写入口。
     pub field_path: String,
     pub new_value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_update_entity_field(
-    state: State<'_, VaultRuntime>,
+impl std::fmt::Debug for V6UpdateEntityFieldRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V6UpdateEntityFieldRequest")
+            .field("entity_id", &self.entity_id)
+            .field("field_path", &self.field_path)
+            .field("new_value", &"<redacted>")
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+pub(crate) fn update_entity_field_inner(
+    state: &VaultRuntime,
     request: V6UpdateEntityFieldRequest,
 ) -> Result<V6MutationAck, IpcError> {
     state.with_session(|session| {
         let mut entity = repo::get_entity(&session.db, &request.entity_id)?.entity;
+        let trimmed = request.new_value.trim();
+        let mut v6_patch = EntityV6ColumnPatch::default();
+        let mut need_explicit_history = false;
+        let mut sync_sub_payment: Option<String> = None;
+
         match request.field_path.as_str() {
-            "display_name" => entity.display_name = request.new_value.clone(),
-            "region_code" => entity.region_code = Some(request.new_value.clone()),
+            "display_name" => {
+                if trimmed.is_empty() || trimmed.chars().count() > 256 {
+                    return Err(IpcError::validation_failed(
+                        "display_name 不得为空且不得超过 256 字符",
+                    ));
+                }
+                entity.display_name = trimmed.to_string();
+            }
+            "region_code" | "account_region" => {
+                if let Some(iso) = normalize_region_code_iso2(Some(trimmed)) {
+                    entity.region_code = Some(iso);
+                } else if request.field_path == "region_code" && !trimmed.is_empty() {
+                    return Err(IpcError::validation_failed("region_code 必须为 2 位国家/地区码"));
+                }
+                v6_patch.account_region = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:ar=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "login_identifier" => {
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.handle = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                } else {
+                    return Err(IpcError::validation_failed("该实体类型不支持 login_identifier"));
+                }
+            }
+            "password_value" => {
+                // S1：明文主密码强制经 ColdStore 落 `.avcb` 冷块，attributes_json 仅存 SecretRef
+                let new_ref = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(seal_v6_secret(session, SecretKind::Password, trimmed, None)?)
+                };
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.password_ref = new_ref;
+                } else {
+                    return Err(IpcError::validation_failed("该实体类型不支持 password_value"));
+                }
+            }
+            "totp_secret" | "totp_seed_input" => {
+                let new_ref = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(seal_v6_secret(session, SecretKind::TotpSecret, trimmed, None)?)
+                };
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.totp_secret_ref = new_ref;
+                } else {
+                    return Err(IpcError::validation_failed("该实体类型不支持 TOTP 密钥"));
+                }
+            }
+            "backup_codes" => {
+                let codes: Vec<String> = if trimmed.starts_with('[') {
+                    serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
+                } else {
+                    trimmed
+                        .split(|c| c == '\n' || c == '\r' || c == ',' || c == ';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                };
+                let new_ref = if codes.is_empty() {
+                    None
+                } else {
+                    let json = serde_json::to_string(&codes)
+                        .map_err(|e| IpcError::storage(format!("序列化备用码失败: {e}")))?;
+                    Some(seal_v6_secret(
+                        session,
+                        SecretKind::BackupCodes,
+                        &json,
+                        Some(format!("{} codes", codes.len())),
+                    )?)
+                };
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.backup_codes_ref = new_ref;
+                    let cnt = codes.len().to_string();
+                    upsert_v6_tag(
+                        &mut entity.tags,
+                        "_v6:bc=",
+                        if codes.is_empty() { None } else { Some(&cnt) },
+                    );
+                } else {
+                    return Err(IpcError::validation_failed("该实体类型不支持 backup_codes"));
+                }
+            }
+            "domain" => {
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.login_url = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                } else {
+                    return Err(IpcError::validation_failed("该实体类型不支持 domain"));
+                }
+            }
+            "platform_id" => {
+                v6_patch.platform_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:pl=", Some(trimmed));
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    if !trimmed.is_empty() {
+                        acct.platform_name = trimmed.to_string();
+                    }
+                }
+                need_explicit_history = true;
+            }
+            "auth_method" => {
+                v6_patch.auth_method = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:am=", Some(trimmed));
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.login_method = map_auth_method_to_login_method(Some(trimmed));
+                }
+                need_explicit_history = true;
+            }
+            "profile_id" => {
+                if trimmed.is_empty() {
+                    return Err(IpcError::validation_failed("profile_id 不得为空"));
+                }
+                v6_patch.profile_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:p=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "payment_method_id" => {
+                v6_patch.payment_method_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:pm=", Some(trimmed));
+                sync_sub_payment = Some(trimmed.to_string());
+                need_explicit_history = true;
+            }
+            "original_login_id" => {
+                v6_patch.original_login_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:ol=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "kyc_identity_id" => {
+                v6_patch.kyc_identity_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:kyc=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "platform_uid" => {
+                v6_patch.platform_uid = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:uid=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "org_workspace_id" => {
+                v6_patch.org_workspace_id = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:org=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "passkey_device" => {
+                v6_patch.passkey_device = Some(trimmed);
+                upsert_v6_tag(&mut entity.tags, "_v6:pkd=", Some(trimmed));
+                need_explicit_history = true;
+            }
+            "note" => {
+                if let EntityAttributes::PlatformAccount(ref mut acct) = entity.attributes {
+                    acct.notes = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+                } else {
+                    need_explicit_history = true;
+                }
+            }
+            "status" => {
+                let parsed_status = match trimmed {
+                    "normal" | "active" => RiskStatus::Normal,
+                    "expiring" | "cooldown" => RiskStatus::Expiring,
+                    "appealing" => RiskStatus::Appealing,
+                    "banned" => RiskStatus::Banned,
+                    "risk_hold" => RiskStatus::RiskHold,
+                    "archived" | "deleted_upstream" | "migrated" => RiskStatus::Archived,
+                    _ => {
+                        return Err(IpcError::validation_failed(format!(
+                            "非法 status 值: {trimmed}"
+                        )));
+                    }
+                };
+                entity.status = parsed_status;
+                let lc = match trimmed {
+                    "normal" | "active" => "active",
+                    "expiring" | "cooldown" | "risk_hold" => "cooldown",
+                    "appealing" => "appealing",
+                    "banned" => "banned",
+                    "migrated" => "migrated",
+                    "deleted_upstream" => "deleted_upstream",
+                    _ => "archived",
+                };
+                v6_patch.lifecycle_status = Some(lc);
+                upsert_v6_tag(&mut entity.tags, "_v6:lc=", Some(lc));
+            }
             other => {
                 return Err(IpcError::validation_failed(format!(
-                    "field_path={other} 不在白名单；仅 display_name/region_code 可定向更新并压栈 history"
+                    "field_path={other} 不在受控白名单内"
                 )));
             }
         }
+
+        let before_hist_count: i64 = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM field_history WHERE entity_id = ?1;",
+                params![entity.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
         let upsert = UpsertEntityRequest {
             id: Some(entity.id.clone()),
             display_name: entity.display_name.clone(),
@@ -786,12 +1673,67 @@ pub fn vault_update_entity_field(
             &upsert,
             &session.pwd_hmac,
         )?;
+        apply_entity_v6_columns(session.db.conn(), &updated.id, &v6_patch)?;
+        if let Some(pm_id) = sync_sub_payment {
+            let pm_opt = if pm_id.is_empty() { None } else { Some(pm_id) };
+            let _ = session.db.conn().execute(
+                "UPDATE subscriptions SET payment_method_id = ?2 WHERE account_id = ?1;",
+                params![updated.id, pm_opt],
+            );
+        }
+
+        let after_hist_count: i64 = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM field_history WHERE entity_id = ?1;",
+                params![updated.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut history_written = after_hist_count > before_hist_count;
+        if !history_written && need_explicit_history {
+            let history_id = new_id("fh")?;
+            let safe_masked = Some(if trimmed.is_empty() {
+                "(empty)".to_string()
+            } else {
+                trimmed.chars().take(64).collect::<String>()
+            });
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO field_history (id, entity_id, field_path, old_value_masked, \
+                     new_value_masked, old_value_ref_json, new_value_ref_json, change_source, actor, \
+                     changed_at, note) VALUES (?1, ?2, ?3, NULL, ?4, NULL, NULL, 'manual_edit', 'human', ?5, ?6);",
+                    params![
+                        history_id,
+                        updated.id,
+                        request.field_path,
+                        safe_masked,
+                        now_ms(),
+                        request.note,
+                    ],
+                )
+                .map_err(|e| IpcError::storage(format!("写入 V6 字段历史失败: {e}")))?;
+            history_written = true;
+        }
+
         super::refresh_index(session)?;
         Ok(V6MutationAck {
             entity_id: updated.id,
-            history_written: true,
+            history_written,
         })
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_update_entity_field(
+    state: State<'_, VaultRuntime>,
+    request: V6UpdateEntityFieldRequest,
+) -> Result<V6MutationAck, IpcError> {
+    update_entity_field_inner(state.inner(), request)
 }
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -954,6 +1896,30 @@ pub struct V6UpsertSubscriptionRequest {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method_id: Option<String>,
+    #[serde(default, alias = "billing_cycle", skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, alias = "next_billing_at", skip_serializing_if = "Option::is_none")]
+    pub next_renewal_at: Option<String>,
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_renew: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mail_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1045,15 +2011,19 @@ pub fn vault_toggle_backup_code_used(
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn vault_list_subscriptions(
-    _state: State<'_, VaultRuntime>,
-    _request: V6ListRequest,
+pub(crate) fn list_subscriptions_inner(
+    state: &VaultRuntime,
+    request: V6ListRequest,
 ) -> Result<V6SubscriptionListResponse, IpcError> {
-    let limit = _request.limit.unwrap_or(200).min(1000) as i64;
-    _state.with_session(|session| {
+    let limit = request.limit.unwrap_or(200).min(1000) as i64;
+    let scope_profile = request
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(str::to_string);
+    state.with_session(|session| {
         let conn = session.db.conn();
-        let active = active_profile_id(conn)?;
         let mut stmt = conn
             .prepare(
                 "SELECT s.id, s.account_id, s.payment_method_id, s.cycle, s.amount_minor, \
@@ -1064,7 +2034,7 @@ pub fn vault_list_subscriptions(
             )
             .map_err(|e| IpcError::storage(format!("查询订阅失败: {e}")))?;
         let rows = stmt
-            .query_map(params![active, limit], |row| {
+            .query_map(params![scope_profile, limit], |row| {
                 Ok(V6SubscriptionItem {
                     id: row.get(0)?,
                     account_id: row.get(1)?,
@@ -1090,50 +2060,159 @@ pub fn vault_list_subscriptions(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_upsert_subscription(
-    _state: State<'_, VaultRuntime>,
-    _request: V6UpsertSubscriptionRequest,
+pub fn vault_list_subscriptions(
+    state: State<'_, VaultRuntime>,
+    request: V6ListRequest,
+) -> Result<V6SubscriptionListResponse, IpcError> {
+    list_subscriptions_inner(state.inner(), request)
+}
+
+pub(crate) fn upsert_subscription_inner(
+    state: &VaultRuntime,
+    request: V6UpsertSubscriptionRequest,
 ) -> Result<V6MutationAck, IpcError> {
-    let display_name = _request.display_name.trim();
+    let display_name = request.display_name.trim();
     if display_name.is_empty() || display_name.chars().count() > 256 {
         return Err(IpcError::validation_failed(
             "display_name 不得为空且不得超过 256 字符",
         ));
     }
-    _state.with_session(|session| {
+    let cycle = match request.cycle.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_subscription_cycle(raw)?,
+        _ => "monthly".to_string(),
+    };
+    let amount_minor = request.amount_minor.unwrap_or(0);
+    if amount_minor < 0 {
+        return Err(IpcError::validation_failed("订阅金额 amount_minor 不得为负"));
+    }
+    let currency = match request.currency.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_currency(raw)?,
+        _ => "CNY".to_string(),
+    };
+    let status = match request.status.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => validate_subscription_status(raw)?,
+        _ => "active".to_string(),
+    };
+    let auto_renew = i64::from(request.auto_renew.unwrap_or(true));
+    let next_renewal_at = request
+        .next_renewal_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let source_mail_id = request
+        .source_mail_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    state.with_session(|session| {
         let conn = session.db.conn();
-        let existing_entity: Option<String> = conn
-            .query_row(
-                "SELECT id FROM entities WHERE display_name=?1 ORDER BY created_at LIMIT 1;",
-                params![display_name],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| IpcError::storage(format!("查询订阅账号失败: {e}")))?;
-        let account_id = match existing_entity {
-            Some(id) => id,
-            None => create_shell_entity(session, display_name)?,
+        let account_id = if let Some(req_acc) = request
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entities WHERE id=?1);",
+                    params![req_acc],
+                    |row| row.get(0),
+                )
+                .map_err(|e| IpcError::storage(format!("校验订阅账号失败: {e}")))?;
+            if exists != 0 {
+                req_acc.to_string()
+            } else {
+                create_shell_entity(session, display_name)?
+            }
+        } else {
+            let existing_entity: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM entities WHERE display_name=?1 ORDER BY created_at LIMIT 1;",
+                    params![display_name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("查询订阅账号失败: {e}")))?;
+            match existing_entity {
+                Some(id) => id,
+                None => create_shell_entity(session, display_name)?,
+            }
         };
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT id FROM subscriptions WHERE account_id=?1 ORDER BY rowid LIMIT 1;",
-                params![account_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| IpcError::storage(format!("查询订阅幂等键失败: {e}")))?;
-        let id = match existing {
-            Some(id) => id,
-            None => new_id("sub")?,
+
+        let raw_pm = request
+            .payment_method_id
+            .as_deref()
+            .or(request.card_ref.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // payment_method_id 有 FK 指向 entities(id)；仅当目标实体存在时写入 FK 列，否则写入 ext_fields 兼容引用。
+        let fk_payment_method_id: Option<String> = match raw_pm {
+            Some(pm) => {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM entities WHERE id=?1);",
+                        params![pm],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists != 0 {
+                    Some(pm.to_string())
+                } else {
+                    None
+                }
+            }
+            None => None,
         };
+
+        let id = if let Some(req_id) = request.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            req_id.to_string()
+        } else {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM subscriptions WHERE account_id=?1 ORDER BY rowid LIMIT 1;",
+                    params![account_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("查询订阅幂等键失败: {e}")))?;
+            match existing {
+                Some(id) => id,
+                None => new_id("sub")?,
+            }
+        };
+
         conn.execute(
-            "INSERT INTO subscriptions (id, account_id, cycle, amount_minor, currency, \
-             auto_renew, status) VALUES (?1, ?2, 'monthly', 0, 'CNY', 1, 'active') \
-             ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id;",
-            params![id, account_id],
+            "INSERT INTO subscriptions (id, account_id, payment_method_id, cycle, amount_minor, currency, \
+             next_renewal_at, auto_renew, status, source_mail_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             ON CONFLICT(id) DO UPDATE SET \
+                account_id=excluded.account_id, \
+                payment_method_id=COALESCE(excluded.payment_method_id, subscriptions.payment_method_id), \
+                cycle=excluded.cycle, \
+                amount_minor=excluded.amount_minor, \
+                currency=excluded.currency, \
+                next_renewal_at=COALESCE(excluded.next_renewal_at, subscriptions.next_renewal_at), \
+                auto_renew=excluded.auto_renew, \
+                status=excluded.status, \
+                source_mail_id=COALESCE(excluded.source_mail_id, subscriptions.source_mail_id);",
+            params![
+                id,
+                account_id,
+                fk_payment_method_id,
+                cycle,
+                amount_minor,
+                currency,
+                next_renewal_at,
+                auto_renew,
+                status,
+                source_mail_id,
+            ],
         )
         .map_err(|e| IpcError::storage(format!("写入订阅失败: {e}")))?;
-        if let Some(reference) = _request.card_ref.as_deref() {
+        if let Some(reference) = raw_pm {
             set_entity_ext(
                 conn,
                 &account_id,
@@ -1141,11 +2220,22 @@ pub fn vault_upsert_subscription(
                 serde_json::json!(reference),
             )?;
         }
+        if let Some(note) = request.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            set_entity_ext(conn, &account_id, "subscription_note", serde_json::json!(note))?;
+        }
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
         })
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_upsert_subscription(
+    state: State<'_, VaultRuntime>,
+    request: V6UpsertSubscriptionRequest,
+) -> Result<V6MutationAck, IpcError> {
+    upsert_subscription_inner(state.inner(), request)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1947,6 +3037,247 @@ mod masking_guard_tests {
             load_persisted_masking_mode(&unlocked).expect("load meta"),
             Some(V6MaskingMode::Balanced)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ga_s0_01_v6_commands_full_roundtrip_coldstore_and_zero_fts_plaintext() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_ga_s0_01_v6_rt_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let pwd_plain = "S0_SuperSecret#2026!XyZ";
+        let pwd_plain_v2 = "S0_RotatedSecret#2027!AbC";
+        let totp_plain = "JBSWY3DPEHPK3PXP";
+        let wifi_plain = "OfficeWifi#9981";
+
+        let (account_id, essential_id, sub_id, profile2_id) = {
+            let rt = VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("keys"))
+                .expect("open_dev 1");
+
+            let prof2 = upsert_profile_inner(
+                &rt,
+                V6UpsertProfileRequest {
+                    display_name: "跨境业务".to_string(),
+                    note: Some("US LLC".to_string()),
+                    id: None,
+                    default_currency: Some("USD".to_string()),
+                    accent_color: Some("#4F8AC9".to_string()),
+                    is_default: Some(false),
+                    archived: None,
+                },
+            )
+            .expect("upsert profile 2");
+
+            let acc_ack = quick_add_account_inner(
+                &rt,
+                V6QuickAddAccountRequest {
+                    display_name: "OpenAI Prod".to_string(),
+                    secret_ref: None,
+                    id: None,
+                    profile_id: Some(prof2.entity_id.clone()),
+                    platform_id: Some("openai".to_string()),
+                    domain: Some("platform.openai.com".to_string()),
+                    service_domain: Some("workspace".to_string()),
+                    service_subcategory: Some("ai_models".to_string()),
+                    auth_method: Some("password".to_string()),
+                    auth_provider_account_id: None,
+                    login_identifier: Some("ops@example.org".to_string()),
+                    original_login_id: Some("founder@example.org".to_string()),
+                    password_value: Some(pwd_plain.to_string()),
+                    totp_seed_input: Some(totp_plain.to_string()),
+                    backup_codes: Some(vec!["AAAA-1111".to_string(), "BBBB-2222".to_string()]),
+                    recovery_key_single: None,
+                    payment_method_id: None,
+                    region_code: Some("US".to_string()),
+                    account_region: Some("US".to_string()),
+                    kyc_identity_id: Some("id_main".to_string()),
+                    platform_uid: Some("org-991".to_string()),
+                    org_workspace_id: Some("ws-prod".to_string()),
+                    passkey_device: None,
+                    needs_credentials: Some(false),
+                    tags: Some(vec!["prod".to_string()]),
+                    note: Some("Primary API billing".to_string()),
+                },
+            )
+            .expect("quick_add_account");
+
+            // 定向修改登录名与主密码，断言 history_written == true
+            let upd_login = update_entity_field_inner(
+                &rt,
+                V6UpdateEntityFieldRequest {
+                    entity_id: acc_ack.entity_id.clone(),
+                    field_path: "login_identifier".to_string(),
+                    new_value: "billing@example.org".to_string(),
+                    note: Some("rotate login".to_string()),
+                },
+            )
+            .expect("update login");
+            assert!(upd_login.history_written);
+
+            let upd_pwd = update_entity_field_inner(
+                &rt,
+                V6UpdateEntityFieldRequest {
+                    entity_id: acc_ack.entity_id.clone(),
+                    field_path: "password_value".to_string(),
+                    new_value: pwd_plain_v2.to_string(),
+                    note: Some("rotate pwd".to_string()),
+                },
+            )
+            .expect("update password");
+            assert!(upd_pwd.history_written);
+
+            let ess_ack = upsert_essential_inner(
+                &rt,
+                V6UpsertEssentialRequest {
+                    display_name: "Studio Wi-Fi".to_string(),
+                    note: None,
+                    id: None,
+                    profile_id: Some(prof2.entity_id.clone()),
+                    kind: Some("wifi".to_string()),
+                    pinned_home: Some(true),
+                    ssid: Some("AnchorStudio5G".to_string()),
+                    wifi_security: Some("WPA".to_string()),
+                    wifi_hidden: Some(true),
+                    secret_value: Some(wifi_plain.to_string()),
+                },
+            )
+            .expect("upsert essential");
+
+            let sub_ack = upsert_subscription_inner(
+                &rt,
+                V6UpsertSubscriptionRequest {
+                    display_name: "OpenAI Prod".to_string(),
+                    card_ref: None,
+                    id: None,
+                    account_id: Some(acc_ack.entity_id.clone()),
+                    payment_method_id: None,
+                    cycle: Some("yearly".to_string()),
+                    amount_minor: Some(24000),
+                    currency: Some("USD".to_string()),
+                    next_renewal_at: Some("2027-12-01T00:00:00Z".to_string()),
+                    auto_renew: Some(true),
+                    status: Some("active".to_string()),
+                    source_mail_id: None,
+                    note: Some("Annual seat".to_string()),
+                },
+            )
+            .expect("upsert subscription");
+
+            rt.lock();
+            (acc_ack.entity_id, ess_ack.entity_id, sub_ack.entity_id, prof2.entity_id)
+        };
+
+        // 重新解锁回读：验证 100% 持久化 + S1 冷热分离 + FTS5 零明文
+        let rt2 = VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("keys2"))
+            .expect("open_dev 2");
+
+        rt2.with_session(|session| {
+            let detail = repo::get_entity(&session.db, &account_id)?;
+            assert_eq!(detail.entity.display_name, "OpenAI Prod");
+            assert_eq!(detail.entity.region_code.as_deref(), Some("US"));
+            match &detail.entity.attributes {
+                EntityAttributes::PlatformAccount(acct) => {
+                    assert_eq!(acct.handle.as_deref(), Some("billing@example.org"));
+                    assert_eq!(acct.login_url.as_deref(), Some("platform.openai.com"));
+                    assert_eq!(acct.notes.as_deref(), Some("Primary API billing"));
+                    let pwd_ref = acct.password_ref.as_ref().expect("password cold ref");
+                    let totp_ref = acct.totp_secret_ref.as_ref().expect("totp cold ref");
+                    let bc_ref = acct.backup_codes_ref.as_ref().expect("backup_codes cold ref");
+                    let pwd_bytes = session.cold.get(&pwd_ref.cold_blob_id).expect("read cold pwd");
+                    assert_eq!(String::from_utf8(pwd_bytes).unwrap(), pwd_plain_v2);
+                    let totp_bytes = session.cold.get(&totp_ref.cold_blob_id).expect("read cold totp");
+                    assert_eq!(String::from_utf8(totp_bytes).unwrap(), totp_plain);
+                    let bc_bytes = session.cold.get(&bc_ref.cold_blob_id).expect("read cold bc");
+                    assert!(String::from_utf8(bc_bytes).unwrap().contains("AAAA-1111"));
+                }
+                other => panic!("expected PlatformAccount, got {other:?}"),
+            }
+
+            // 断言热表 attributes_json 与 FTS5 索引零密料明文
+            let raw_attrs: String = session
+                .db
+                .conn()
+                .query_row(
+                    "SELECT attributes_json FROM entities WHERE id = ?1;",
+                    params![account_id],
+                    |r| r.get(0),
+                )
+                .expect("read attributes_json");
+            for secret in [pwd_plain, pwd_plain_v2, totp_plain, "AAAA-1111", wifi_plain] {
+                assert!(
+                    !raw_attrs.contains(secret),
+                    "attributes_json 严禁包含明文密料: {secret}"
+                );
+                let fts_hits: i64 = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM entities_fts WHERE entities_fts MATCH ?1;",
+                        params![format!("\"{secret}\"")],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                assert_eq!(fts_hits, 0, "entities_fts 严禁索引明文密料: {secret}");
+            }
+
+            // 验证 essentials 加密密文可无损解密且表内无明文
+            let raw_ess_enc: String = session
+                .db
+                .conn()
+                .query_row(
+                    "SELECT secret_value_enc FROM essentials WHERE id = ?1;",
+                    params![essential_id],
+                    |r| r.get(0),
+                )
+                .expect("read secret_value_enc");
+            assert!(raw_ess_enc.starts_with(ESSENTIAL_AEAD_PREFIX));
+            assert!(!raw_ess_enc.contains(wifi_plain));
+            let dec_wifi = decrypt_essential_secret(session, &essential_id, &raw_ess_enc)
+                .expect("decrypt essential");
+            assert_eq!(dec_wifi.as_str(), wifi_plain);
+            Ok(())
+        })
+        .expect("verify session");
+
+        let ess_list = list_essentials_inner(&rt2, V6ListRequest::default()).expect("list ess");
+        let ess = ess_list.essentials.iter().find(|e| e.id == essential_id).expect("ess persisted");
+        assert_eq!(ess.kind, "wifi");
+        assert_eq!(ess.ssid.as_deref(), Some("AnchorStudio5G"));
+        assert_eq!(ess.wifi_security.as_deref(), Some("WPA"));
+        assert_eq!(ess.wifi_hidden, Some(true));
+        assert_eq!(ess.pinned_home, true);
+        assert_eq!(ess.has_secret, Some(true));
+
+        let sub_list = list_subscriptions_inner(&rt2, V6ListRequest::default()).expect("list sub");
+        let sub = sub_list.subscriptions.iter().find(|s| s.id == sub_id).expect("sub persisted");
+        assert_eq!(sub.cycle, "yearly");
+        assert_eq!(sub.amount_minor, 24000);
+        assert_eq!(sub.currency, "USD");
+        assert_eq!(sub.status, "active");
+
+        // 归档第 2 个档案真落盘，并确保至少保留 1 个默认档案
+        upsert_profile_inner(
+            &rt2,
+            V6UpsertProfileRequest {
+                display_name: "跨境业务".to_string(),
+                note: None,
+                id: Some(profile2_id.clone()),
+                default_currency: None,
+                accent_color: None,
+                is_default: None,
+                archived: Some(true),
+            },
+        )
+        .expect("archive profile 2");
+        let profs = list_profiles_inner(&rt2, V6ListRequest::default()).expect("list profiles");
+        assert!(!profs.profiles.iter().any(|p| p.id == profile2_id));
+        assert!(profs.profiles.iter().any(|p| p.is_default));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

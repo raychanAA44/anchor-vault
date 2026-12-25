@@ -8,7 +8,7 @@
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
   import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
-  import { getScopedLedgerReport, vaultStore } from "../../stores/vaultStore.svelte";
+  import { getScopedLedgerReport, hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     getExchangeRates,
   } from "../../vault/billingLedger";
@@ -168,6 +168,12 @@
   }
 
   function cardDisplayName(id: string): string {
+    const real = vaultStore.hydratedCards.find((c) => c.id === id);
+    if (real) return `${real.bank_name} •••• ${real.last4}`;
+    if (hasTauriRuntime()) {
+      const ent = vaultStore.entities.find((e) => e.id === id);
+      return ent ? ent.display_name : id;
+    }
     return CARD_NAMES[id] ?? id;
   }
 </script>

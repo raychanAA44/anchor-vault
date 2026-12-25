@@ -1,17 +1,11 @@
-<!-- Anchor Vault v4.4 · 底部 IDE 控制台（S5）
-     规格书 CH-01 §1.2 & CH-04 §4.2：
-     - 可拖拽高度 120px ~ 60vh，默认 196px，双击复位
-     - 三标签严格分层：数字助手（动态推理）/ 本地工具（0 LLM）/ 外部协议（MCP 审批）
-     - 数字助手显式 7 态 FSM + 发丝步骤流 + 成品视口 + 24px 透明脱敏气闸
-     - 数字助手走 vault_run_console_command（真实 diff 注入 / ⌘Z 撤销）；本地工具 0 LLM
-     - OTP 全链路零明文：仅消费 getActiveMailOtp 的 masked_code / sender / TTL
--->
+<!-- Anchor Vault · IDE 控制台 -->
 <script lang="ts">
   import { onMount, onDestroy, tick, untrack } from "svelte";
-  import { appState, showToast, type Page } from "../stores/appState.svelte";
+  import { appState, showToast, showPrivacyMaskBlockedToast, type Page } from "../stores/appState.svelte";
   import {
     hasTauriRuntime,
     vaultStore,
+    privateCopy,
     listStagingProposals,
     resolveStagingProposal,
     extractMutationReceipt,
@@ -519,16 +513,25 @@
     cmdOtp = null;
   }
 
-  function copyArtifact() {
+  async function copyArtifact() {
     if (!artifact) return;
+    if (appState.mask || appState.maskingMode === "full") {
+      showPrivacyMaskBlockedToast("复制控制台产物", "Copy console artifact");
+      return;
+    }
     const text = [
       `${artifact.action.toUpperCase()} · ${artifact.degradeTier}`,
       artifact.summary,
       ...artifact.diffs.map((d) => `${d.slot_key}: ${d.old_value || "(empty)"} -> ${d.new_value}`),
     ].join("\n");
-    navigator.clipboard?.writeText(text).catch(() => {});
-    claimClipboardLease("console:artifact", 30_000);
-    showToast(t("copied"));
+    try {
+      const res = await privateCopy({ text, target_field: "console_artifact", action: "private_copy", context: "console" });
+      if (!res) return;
+      claimClipboardLease("console:artifact", (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000);
+      showToast(t("copied"));
+    } catch {
+      showToast(appState.lang === "zh" ? "复制失败或被防窥拦截" : "Copy blocked");
+    }
   }
 
   const traceSummary = $derived(

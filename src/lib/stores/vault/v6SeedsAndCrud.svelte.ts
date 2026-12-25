@@ -219,8 +219,16 @@ export function upsertProfile(profile: ProfileMeta): ProfileMeta {
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void upsertProfileV6({
+      id: profile.id,
       display_name: profile.name,
+      default_currency: profile.default_currency,
+      accent_color: profile.accent_color,
+      is_default: profile.is_default,
       note: typeof profile.ext_fields?.note === "string" ? profile.ext_fields.note : undefined,
+    }).then((ack) => {
+      if (epoch === sessionEpoch && ack?.entity_id && ack.entity_id !== profile.id) {
+        vaultStore.profiles = vaultStore.profiles.map((p) => (p.id === profile.id ? { ...p, id: ack.entity_id } : p));
+      }
     }).catch((err) => {
       reportV6WriteFailure(err, () => {
         if (epoch === sessionEpoch) vaultStore.profiles = prevProfiles;
@@ -231,14 +239,32 @@ export function upsertProfile(profile: ProfileMeta): ProfileMeta {
 }
 export function deleteProfile(profileId: string): boolean {
   if (vaultStore.profiles.length <= 1) return false;
+  const prevProfiles = [...vaultStore.profiles];
+  const prevActive = vaultStore.activeProfileId;
+  const target = vaultStore.profiles.find((p) => p.id === profileId);
+  if (!target) return false;
   const next = vaultStore.profiles.filter((p) => p.id !== profileId);
-  if (next.length === vaultStore.profiles.length) return false;
   if (!next.some((p) => p.is_default) && next[0]) {
     next[0] = { ...next[0], is_default: true };
   }
   vaultStore.profiles = next;
   if (vaultStore.activeProfileId === profileId && next[0]) {
     vaultStore.activeProfileId = next[0].id;
+  }
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void upsertProfileV6({
+      id: profileId,
+      display_name: target.name,
+      archived: true,
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) {
+          vaultStore.profiles = prevProfiles;
+          vaultStore.activeProfileId = prevActive;
+        }
+      });
+    });
   }
   return true;
 }
@@ -254,8 +280,20 @@ export function upsertEssential(cred: EssentialCredential): EssentialCredential 
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void upsertEssentialV6({
+      id: stamped.id,
+      profile_id: stamped.profile_id,
+      kind: stamped.kind,
       display_name: stamped.label,
+      pinned_home: stamped.pinned_home,
+      ssid: stamped.ssid,
+      wifi_security: stamped.wifi_security,
+      wifi_hidden: stamped.hidden,
+      secret_value: stamped.secret_value || undefined,
       note: typeof stamped.ext_fields?.note === "string" ? stamped.ext_fields.note : undefined,
+    }).then((ack) => {
+      if (epoch === sessionEpoch && ack?.entity_id && ack.entity_id !== stamped.id) {
+        vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? { ...e, id: ack.entity_id } : e));
+      }
     }).catch((err) => {
       reportV6WriteFailure(err, () => {
         if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;
@@ -289,8 +327,21 @@ export function upsertSubscription(sub: SubscriptionBilling): SubscriptionBillin
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void upsertSubscriptionV6({
+      id: sub.id,
+      account_id: sub.account_id,
       display_name: sub.label || sub.platform_id || sub.account_id,
+      payment_method_id: sub.payment_method_id,
       card_ref: sub.payment_method_id,
+      cycle: sub.cycle,
+      amount_minor: sub.amount_minor,
+      currency: sub.currency,
+      next_renewal_at: sub.next_renewal_at,
+      auto_renew: sub.auto_renew,
+      status: sub.status,
+    }).then((ack) => {
+      if (epoch === sessionEpoch && ack?.entity_id && ack.entity_id !== sub.id) {
+        vaultStore.subscriptions = vaultStore.subscriptions.map((s) => (s.id === sub.id ? { ...s, id: ack.entity_id } : s));
+      }
     }).catch((err) => {
       reportV6WriteFailure(err, () => {
         if (epoch === sessionEpoch) vaultStore.subscriptions = prevSubs;
@@ -632,8 +683,8 @@ export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRec
     auth_method: input.auth_method,
     auth_provider_account_id: input.auth_method === "sso" ? input.auth_provider_account_id : undefined,
     login_identifier: input.login_identifier?.trim() || undefined,
-    password_value: pwd,
-    password_hmac: pwd ? `hmac_${pwd}` : undefined,
+    password_value: hasTauriRuntime() ? undefined : pwd,
+    password_hmac: pwd ? (hasTauriRuntime() ? `sealed:${id}` : `preview_${id}`) : undefined,
     original_login_id: input.original_login_id?.trim() || undefined,
     lifecycle_status: "active",
     backup_codes: input.backup_codes,
@@ -655,36 +706,71 @@ export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRec
   const prevSubs = [...vaultStore.subscriptions];
   vaultStore.quickAccounts = [rec, ...vaultStore.quickAccounts];
 
-  if (input.billing && input.billing.amount_minor > 0) {
-    upsertSubscription({
-      id: `sub_${id}`,
-      account_id: id,
-      payment_method_id: input.payment_method_id,
-      platform_id: rec.platform_id,
-      service_domain: rec.service_domain,
-      service_subcategory: rec.service_subcategory,
-      label: rec.display_name,
-      cycle: input.billing.cycle,
-      amount_minor: input.billing.amount_minor,
-      currency: input.billing.currency,
-      next_renewal_at: isoDaysFromNow(input.billing.cycle === "yearly" ? 365 : 30),
-      auto_renew: input.billing.auto_renew ?? true,
-      status: "active",
-    });
-  }
+  const pendingBilling =
+    input.billing && input.billing.amount_minor > 0
+      ? {
+          id: `sub_${id}`,
+          account_id: id,
+          payment_method_id: input.payment_method_id,
+          platform_id: rec.platform_id,
+          service_domain: rec.service_domain,
+          service_subcategory: rec.service_subcategory,
+          label: rec.display_name,
+          cycle: input.billing.cycle,
+          amount_minor: input.billing.amount_minor,
+          currency: input.billing.currency,
+          next_renewal_at: isoDaysFromNow(input.billing.cycle === "yearly" ? 365 : 30),
+          auto_renew: input.billing.auto_renew ?? true,
+          status: "active" as const,
+        }
+      : null;
 
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void quickAddAccountV6({
       display_name: rec.display_name,
-    }).catch((err) => {
-      reportV6WriteFailure(err, () => {
-        if (epoch === sessionEpoch) {
-          vaultStore.quickAccounts = prevAccounts;
-          vaultStore.subscriptions = prevSubs;
+      profile_id: rec.profile_id,
+      platform_id: rec.platform_id,
+      domain: rec.domain || undefined,
+      service_domain: rec.service_domain,
+      service_subcategory: rec.service_subcategory,
+      auth_method: rec.auth_method,
+      auth_provider_account_id: rec.auth_provider_account_id,
+      login_identifier: rec.login_identifier,
+      original_login_id: rec.original_login_id,
+      password_value: pwd,
+      backup_codes: rec.backup_codes?.map((c) => c.code),
+      recovery_key_single: rec.recovery_key_single,
+      payment_method_id: rec.payment_method_id,
+      account_region: rec.account_region,
+      kyc_identity_id: rec.kyc_identity_id,
+      platform_uid: rec.platform_uid,
+      org_workspace_id: rec.org_workspace_id,
+      passkey_device: rec.passkey_device,
+      needs_credentials: rec.needs_credentials,
+    })
+      .then((ack) => {
+        if (epoch !== sessionEpoch) return;
+        const realId = ack?.entity_id || id;
+        if (realId !== id) {
+          vaultStore.quickAccounts = vaultStore.quickAccounts.map((a) =>
+            a.id === id ? { ...a, id: realId, password_hmac: pwd ? `sealed:${realId}` : a.password_hmac } : a,
+          );
         }
+        if (pendingBilling) {
+          upsertSubscription({ ...pendingBilling, id: `sub_${realId}`, account_id: realId });
+        }
+      })
+      .catch((err) => {
+        reportV6WriteFailure(err, () => {
+          if (epoch === sessionEpoch) {
+            vaultStore.quickAccounts = prevAccounts;
+            vaultStore.subscriptions = prevSubs;
+          }
+        });
       });
-    });
+  } else if (pendingBilling) {
+    upsertSubscription(pendingBilling);
   }
   return rec;
 }
@@ -764,10 +850,12 @@ export function computeVaultSecurityAudit(
           display_name: c.display_name,
           status: c.status === "archived" || c.status === "banned" ? "expired" : c.status,
         }))
-      : [
-          { id: "card_1", display_name: "Mercury Visa •••• 4821", exp_year: 2028, exp_month: 8, status: "active" },
-          { id: "card_2", display_name: "Brex MC •••• 9104", exp_year: 2025, exp_month: 8, status: "expired" },
-        ];
+      : hasTauriRuntime()
+        ? []
+        : [
+            { id: "card_1", display_name: "Mercury Visa •••• 4821", exp_year: 2028, exp_month: 8, status: "active" },
+            { id: "card_2", display_name: "Brex MC •••• 9104", exp_year: 2025, exp_month: 8, status: "expired" },
+          ];
 
   return runSecurityAudit({
     accounts: scopedAccounts.map((a) => ({
@@ -903,10 +991,50 @@ export function rebindQuickAccount(
   }
 
   const histIds = new Set(histEntries.map((h) => h.id));
-  const undo = () => {
+  const rollbackLocal = () => {
     vaultStore.quickAccounts = vaultStore.quickAccounts.map((a) => (a.id === accountId ? prev : a));
     vaultStore.quickFieldHistory = vaultStore.quickFieldHistory.filter((h) => !histIds.has(h.id));
     vaultStore.subscriptions = prevSubs;
+  };
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    const ops: Promise<unknown>[] = [];
+    if (target.profileId && target.profileId !== prev.profile_id) {
+      ops.push(
+        updateEntityFieldV6({
+          entity_id: accountId,
+          field_path: "profile_id",
+          new_value: target.profileId,
+        }),
+      );
+    }
+    if (target.paymentMethodId && target.paymentMethodId !== prev.payment_method_id) {
+      ops.push(
+        updateEntityFieldV6({
+          entity_id: accountId,
+          field_path: "payment_method_id",
+          new_value: target.paymentMethodId,
+        }),
+      );
+    }
+    if (ops.length > 0) {
+      void Promise.all(ops).catch((err) => {
+        reportV6WriteFailure(err, () => {
+          if (epoch === sessionEpoch) rollbackLocal();
+        });
+      });
+    }
+  }
+  const undo = () => {
+    rollbackLocal();
+    if (hasTauriRuntime()) {
+      if (target.profileId && target.profileId !== prev.profile_id) {
+        void updateEntityFieldV6({ entity_id: accountId, field_path: "profile_id", new_value: prev.profile_id }).catch(() => {});
+      }
+      if (target.paymentMethodId && target.paymentMethodId !== prev.payment_method_id) {
+        void updateEntityFieldV6({ entity_id: accountId, field_path: "payment_method_id", new_value: prev.payment_method_id ?? "" }).catch(() => {});
+      }
+    }
   };
 
   return {
@@ -962,9 +1090,23 @@ export function addBackupCodes(accountId: string, rawText: string): number {
     .filter((code) => !existingSet.has(code))
     .map((code) => ({ code, used: false }));
   if (added.length === 0) return 0;
+  const prevAccounts = [...vaultStore.quickAccounts];
+  const merged = [...existing, ...added];
   const updated = [...vaultStore.quickAccounts];
-  updated[idx] = { ...acc, backup_codes: [...existing, ...added] };
+  updated[idx] = { ...acc, backup_codes: merged };
   vaultStore.quickAccounts = updated;
+  if (hasTauriRuntime()) {
+    const epoch = sessionEpoch;
+    void updateEntityFieldV6({
+      entity_id: accountId,
+      field_path: "backup_codes",
+      new_value: JSON.stringify(merged.map((c) => c.code)),
+    }).catch((err) => {
+      reportV6WriteFailure(err, () => {
+        if (epoch === sessionEpoch) vaultStore.quickAccounts = prevAccounts;
+      });
+    });
+  }
   return added.length;
 }
 export function setLifecycleStatus(
@@ -1089,12 +1231,14 @@ export function updateEntityField(
   if (field === "note") {
     const oldNote = vaultStore.recoveryNotes[accountId] ?? "";
     if (oldNote === nextValue) return false;
+    const prevNotes = { ...vaultStore.recoveryNotes };
+    const prevHist = [...vaultStore.quickFieldHistory];
     vaultStore.recoveryNotes = { ...vaultStore.recoveryNotes, [accountId]: nextValue };
     vaultStore.quickFieldHistory = [
       {
         id: `qfh_${Date.now().toString(36)}_note`,
         account_id: accountId,
-        field_label: "运维备注",
+        field_label: "备注",
         old_value: oldNote,
         new_value: nextValue,
         changed_at: new Date().toISOString(),
@@ -1102,6 +1246,21 @@ export function updateEntityField(
       },
       ...vaultStore.quickFieldHistory,
     ];
+    if (hasTauriRuntime()) {
+      const epoch = sessionEpoch;
+      void updateEntityFieldV6({
+        entity_id: accountId,
+        field_path: "note",
+        new_value: nextValue,
+      }).catch((err) => {
+        reportV6WriteFailure(err, () => {
+          if (epoch === sessionEpoch) {
+            vaultStore.recoveryNotes = prevNotes;
+            vaultStore.quickFieldHistory = prevHist;
+          }
+        });
+      });
+    }
     return true;
   }
 
@@ -1138,11 +1297,11 @@ export function updateEntityField(
     },
     ...vaultStore.quickFieldHistory,
   ];
-  if (hasTauriRuntime() && (field === "display_name" || field === "account_region")) {
+  if (hasTauriRuntime() && field !== "recovery_key_single") {
     const epoch = sessionEpoch;
     void updateEntityFieldV6({
       entity_id: accountId,
-      field_path: field === "account_region" ? "region_code" : "display_name",
+      field_path: field,
       new_value: nextValue,
     }).catch((err) => {
       reportV6WriteFailure(err, () => {

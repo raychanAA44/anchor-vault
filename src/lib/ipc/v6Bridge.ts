@@ -62,6 +62,78 @@ export interface V6EssentialItem {
   kind: string;
   label: string;
   pinned_home: boolean;
+  ssid?: string | null;
+  wifi_security?: string | null;
+  wifi_hidden?: boolean | null;
+  has_secret?: boolean | null;
+}
+
+export interface V6UpsertProfilePayload {
+  display_name: string;
+  note?: string;
+  id?: string;
+  default_currency?: string;
+  accent_color?: string;
+  is_default?: boolean;
+  archived?: boolean;
+}
+
+export interface V6UpsertEssentialPayload {
+  display_name: string;
+  note?: string;
+  id?: string;
+  profile_id?: string;
+  kind?: string;
+  pinned_home?: boolean;
+  ssid?: string;
+  wifi_security?: string;
+  wifi_hidden?: boolean;
+  secret_value?: string;
+}
+
+export interface V6QuickAddAccountPayload {
+  display_name: string;
+  secret_ref?: string;
+  id?: string;
+  profile_id?: string;
+  platform_id?: string;
+  domain?: string;
+  service_domain?: string;
+  service_subcategory?: string;
+  auth_method?: string;
+  auth_provider_account_id?: string;
+  login_identifier?: string;
+  original_login_id?: string;
+  password_value?: string;
+  totp_seed_input?: string;
+  backup_codes?: string[];
+  recovery_key_single?: string;
+  payment_method_id?: string;
+  region_code?: string;
+  account_region?: string;
+  kyc_identity_id?: string;
+  platform_uid?: string;
+  org_workspace_id?: string;
+  passkey_device?: string;
+  needs_credentials?: boolean;
+  tags?: string[];
+  note?: string;
+}
+
+export interface V6UpsertSubscriptionPayload {
+  display_name: string;
+  card_ref?: string;
+  id?: string;
+  account_id?: string;
+  payment_method_id?: string;
+  cycle?: string;
+  amount_minor?: number;
+  currency?: string;
+  next_renewal_at?: string;
+  auto_renew?: boolean;
+  status?: string;
+  source_mail_id?: string;
+  note?: string;
 }
 
 export interface V6EssentialListResponse {
@@ -398,6 +470,11 @@ export function mapV6EssentialItem(item: V6EssentialItem): EssentialCredential {
   const kind = (validKinds as string[]).includes(item.kind)
     ? (item.kind as EssentialCredentialKind)
     : "device";
+  const validWifiSec = ["WPA", "WEP", "nopass"] as const;
+  const wifiSecurity =
+    item.wifi_security && (validWifiSec as readonly string[]).includes(item.wifi_security)
+      ? (item.wifi_security as EssentialCredential["wifi_security"])
+      : undefined;
   return {
     id: item.id,
     profile_id: item.profile_id,
@@ -405,6 +482,9 @@ export function mapV6EssentialItem(item: V6EssentialItem): EssentialCredential {
     label: item.label,
     secret_value: "",
     pinned_home: item.pinned_home,
+    ssid: item.ssid ?? undefined,
+    wifi_security: wifiSecurity,
+    hidden: item.wifi_hidden ?? undefined,
     updated_at: new Date().toISOString(),
   };
 }
@@ -494,25 +574,19 @@ export function v6ListProfiles(limit = 200): Promise<V6ProfileListResponse> {
 }
 
 /** 2. vault_upsert_profile */
-export function v6UpsertProfile(request: {
-  display_name: string;
-  note?: string;
-}): Promise<V6MutationAck> {
+export function v6UpsertProfile(request: V6UpsertProfilePayload): Promise<V6MutationAck> {
   return invokeV6Command<V6MutationAck>("vault_upsert_profile", { request });
 }
 
 /** 3. vault_list_essentials */
-export function v6ListEssentials(limit = 200): Promise<V6EssentialListResponse> {
+export function v6ListEssentials(limit = 200, profileId?: string): Promise<V6EssentialListResponse> {
   return invokeV6Command<V6EssentialListResponse>("vault_list_essentials", {
-    request: { limit },
+    request: { limit, ...(profileId ? { profile_id: profileId } : {}) },
   });
 }
 
 /** 4. vault_upsert_essential */
-export function v6UpsertEssential(request: {
-  display_name: string;
-  note?: string;
-}): Promise<V6MutationAck> {
+export function v6UpsertEssential(request: V6UpsertEssentialPayload): Promise<V6MutationAck> {
   return invokeV6Command<V6MutationAck>("vault_upsert_essential", { request });
 }
 
@@ -532,10 +606,7 @@ export function v6CompleteQuickSetup(request: {
 }
 
 /** 7. vault_quick_add_account */
-export function v6QuickAddAccount(request: {
-  display_name: string;
-  secret_ref?: string;
-}): Promise<V6MutationAck> {
+export function v6QuickAddAccount(request: V6QuickAddAccountPayload): Promise<V6MutationAck> {
   return invokeV6Command<V6MutationAck>("vault_quick_add_account", { request });
 }
 
@@ -576,17 +647,14 @@ export function v6SetLifecycleStatus(request: {
 }
 
 /** 12. vault_list_subscriptions */
-export function v6ListSubscriptions(limit = 200): Promise<V6SubscriptionListResponse> {
+export function v6ListSubscriptions(limit = 200, profileId?: string): Promise<V6SubscriptionListResponse> {
   return invokeV6Command<V6SubscriptionListResponse>("vault_list_subscriptions", {
-    request: { limit },
+    request: { limit, ...(profileId ? { profile_id: profileId } : {}) },
   });
 }
 
 /** 13. vault_upsert_subscription */
-export function v6UpsertSubscription(request: {
-  display_name: string;
-  card_ref?: string;
-}): Promise<V6MutationAck> {
+export function v6UpsertSubscription(request: V6UpsertSubscriptionPayload): Promise<V6MutationAck> {
   return invokeV6Command<V6MutationAck>("vault_upsert_subscription", { request });
 }
 
@@ -697,13 +765,13 @@ function hasTauriBridgeRuntime(): boolean {
 }
 
 // 预览态降级 + 真实 Tauri 直连的纯 IPC 便捷封装（不持有 Svelte $state）
-export async function upsertProfileV6(request: { display_name: string; note?: string }): Promise<V6MutationAck> {
-  if (!hasTauriBridgeRuntime()) return { entity_id: `prf_preview_${Date.now().toString(36)}`, history_written: false };
+export async function upsertProfileV6(request: V6UpsertProfilePayload): Promise<V6MutationAck> {
+  if (!hasTauriBridgeRuntime()) return { entity_id: request.id || `prf_preview_${Date.now().toString(36)}`, history_written: false };
   return v6UpsertProfile(request);
 }
 
-export async function upsertEssentialV6(request: { display_name: string; note?: string }): Promise<V6MutationAck> {
-  if (!hasTauriBridgeRuntime()) return { entity_id: `ess_preview_${Date.now().toString(36)}`, history_written: false };
+export async function upsertEssentialV6(request: V6UpsertEssentialPayload): Promise<V6MutationAck> {
+  if (!hasTauriBridgeRuntime()) return { entity_id: request.id || `ess_preview_${Date.now().toString(36)}`, history_written: false };
   return v6UpsertEssential(request);
 }
 
@@ -717,8 +785,8 @@ export async function completeQuickSetupV6(request: { display_name: string; secr
   return v6CompleteQuickSetup(request);
 }
 
-export async function quickAddAccountV6(request: { display_name: string; secret_ref?: string }): Promise<V6MutationAck> {
-  if (!hasTauriBridgeRuntime()) return { entity_id: `acc_preview_${Date.now().toString(36)}`, history_written: false };
+export async function quickAddAccountV6(request: V6QuickAddAccountPayload): Promise<V6MutationAck> {
+  if (!hasTauriBridgeRuntime()) return { entity_id: request.id || `acc_preview_${Date.now().toString(36)}`, history_written: false };
   return v6QuickAddAccount(request);
 }
 
@@ -742,8 +810,8 @@ export async function setLifecycleStatusV6(request: { entity_id: string; status:
   return v6SetLifecycleStatus(request);
 }
 
-export async function upsertSubscriptionV6(request: { display_name: string; card_ref?: string }): Promise<V6MutationAck> {
-  if (!hasTauriBridgeRuntime()) return { entity_id: `sub_preview_${Date.now().toString(36)}`, history_written: false };
+export async function upsertSubscriptionV6(request: V6UpsertSubscriptionPayload): Promise<V6MutationAck> {
+  if (!hasTauriBridgeRuntime()) return { entity_id: request.id || `sub_preview_${Date.now().toString(36)}`, history_written: false };
   return v6UpsertSubscription(request);
 }
 
