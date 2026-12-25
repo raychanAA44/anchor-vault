@@ -1,9 +1,9 @@
-# M01 实施契约 · 桌面端 Tauri IPC、统一错误码与窗口/剪贴板/全生命周期状态机（v1.3 · 现行生效 · Wave R6 收口定稿 · Schema v12）
+# M01 实施契约 · 桌面端 Tauri IPC、统一错误码与窗口/剪贴板/全生命周期状态机（v1.3 · 现行生效 · v1.5 实装定稿 · 对齐 `89ad826`）
 
 > **文档层级**：第三层 · 模块施工技术参照（实施契约层 · 编号 `2 / 3`）
-> **归属模块与波次**：`[[M01_桌面端视觉与UX交互规范]] (v6.1)` · **Wave R1 现行生效** · **v1.5 实装定稿 + Wave R6 收口：234 条 `vault_*` IPC（含 `vault_http_acl_upsert/list/delete`）与全部实装事件见 §3.12 / §四 / §八**
+> **归属模块与波次**：`[[M01_桌面端视觉与UX交互规范]] (v6.1)` · **Wave R1 现行生效** · **v1.5（Wave R5）实装定稿 + R6-01A 收敛：212 条 `vault_*` IPC 与全部实装事件见 §3.12 / §四 / §八**
 > **消费对象**：`commander`、`ux-lead`、`dev-worker`、`ux-worker`、`judge`（前后端调用签名、顶层错误码与仲裁状态机的唯一施工准绳）。
-> **实证扶正说明（v1.3 基线）**：本契约命名与枚举已反向对齐云端 `v0.7 R5.3b` 真实前端/后端基线（`vault_*` 命令族、`IpcErrorCode`、`vault://` 事件）；严禁为迁就早期绿地命名而反向重写存量 `vault_*` 接口。v1.5 实装定稿口径（2026-12-17 · HEAD `89ad826`）：`tauri::generate_handler!` 实测 **`214`** 条 `vault_*`（非 `vault_` 前缀 `0` 条）；WO-R6-01A 移除 2 条孤儿 NHI IPC 后为 `212` 条；**现行收口水位（WO-R6-03A · Schema v12）为 `234` 条**（234/234 全部 `vault_*`、零孤儿；单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁），完整增量见 §八。
+> **实证扶正说明（v1.3 基线）**：本契约命名与枚举已反向对齐云端 `v0.7 R5.3b` 真实前端/后端基线（`vault_*` 命令族、`IpcErrorCode`、`vault://` 事件）；严禁为迁就早期绿地命名而反向重写存量 `vault_*` 接口。v1.5 实装定稿口径（2026-12-17 · HEAD `89ad826`）：`tauri::generate_handler!` 实测 **`214`** 条 `vault_*`（非 `vault_` 前缀 `0` 条）；WO-R6-01A 移除 2 条孤儿 NHI IPC 后现行 **`212`** 条（见 §8.2 废弃注记），完整增量见 §八。
 
 ---
 
@@ -121,9 +121,9 @@ export interface BootState {
 
 ---
 
-## 三、现行 `vault_*` 命令族基线（共 234 个命令 · Wave R6 收口定稿 · Schema v12，按域分组，最终签名以 `src-tauri/src/ipc.rs` / `src/lib/generated/ipcTypes.ts` 实测为准）
+## 三、现行 `vault_*` 命令族基线（共 212 个命令 · v1.5 实装定稿实测 + R6-01A 收敛，按域分组，最终签名以 `src/lib/types.ts` 与 `src-tauri/` 实测为准）
 
-> **实证扶正基线**：本节取代早期「36 个绿地命令」草案。3.1–3.10 为早期 102 条存量命名基线（R6.6 封板时点）；严禁合流时反向重写这些存量接口。经 R1–R4、v1.0 闸口、Wave R5 增量与 Wave R6 收口演进，截至 `89ad826` 实测 `214` 条；WO-R6-01A 移除 2 条孤儿 NHI IPC 后 `212` 条；Wave R6 依次新增 22 条（R6-02A Passkey/CXF 6 条 + R6-02C 离线高 ROI 13 条 + R6-03A `http_acl_rules` 持久化 3 条），**现行 `234` 条**（3.11 硬约束、v1.5 增量 35 条与 Wave R6 收口增量见 §3.12 / §八；单源 TS `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）。
+> **实证扶正基线**：本节取代早期「36 个绿地命令」草案。3.1–3.10 为早期 102 条存量命名基线（R6.6 封板时点）；严禁合流时反向重写这些存量接口。经 R1–R4、v1.0 闸口与 Wave R5 增量演进，截至 `89ad826` 实测 `214` 条；WO-R6-01A 移除 2 条孤儿 NHI IPC 后现行 `212` 条（3.11 硬约束与 v1.5 增量 35 条见 §3.12 / §八）。所有 `invoke` 统一返回 `CommandResult<T>`。
 
 ### 3.1 ① 锁屏/信封/密钥轮换与快照
 `vault_probe_envelope`、`vault_forge_master_key`、`vault_unlock`、`vault_unlock_with_recovery`、`vault_lock`、`vault_rotate_passphrase`、`vault_rotate_master_key`、`vault_create_snapshot`、`vault_list_snapshots`、`vault_rollback_snapshot` 等。
@@ -164,14 +164,9 @@ export interface BootState {
 * 参数结构与返回类型以 `src/lib/types.ts` 为唯一准绳；本节仅登记命令域与命名，不重新发明签名。
 * 顶层错误一律使用 `IpcErrorCode`；细分语义经 `IpcError.detail` 透传，严禁新增顶层 code 破坏前后端对账。
 
-### 3.12 v1.5（Wave R5）与 Wave R6 收口实装增量命令族（现存 55 条：R5 33 条 + R6 22 条）
+### 3.12 v1.5（Wave R5）实装增量命令族（35 条 · 现存 33 条已注册且唯一）
 
-> 以下原 35 条 R5 增量中现存 33 条为 `commands_ch02::vault_*`，已在 `src-tauri/src/lib.rs` 的 `tauri::generate_handler!` 实装注册（R6-01A 移除 2 条孤儿 NHI IPC），与存量共同构成 `212` 条。
-> **Wave R6 收口增量（22 条，现行合计 `234` 条 `vault_*`，234/234 零孤儿）**：
-> * **R6-02A 原生 Passkey / FIDO CXF v1.0（6 条）**：`vault_passkey_create`、`vault_passkey_list`、`vault_passkey_sign_assertion`、`vault_passkey_delete`、`vault_cxf_export`、`vault_cxf_import`；
-> * **R6-02C 离线高 ROI（13 条）**：`vault_shamir_split`、`vault_shamir_recover`、`vault_travel_set_group_safe`、`vault_travel_activate`、`vault_share_group_create`、`vault_share_group_rotate_key`、`vault_spend_guard_get_limits`、`vault_spend_guard_set_limits`、`vault_spend_guard_submit`、`vault_spend_guard_resolve`、`vault_privacy_strip_image_metadata`、`vault_privacy_apply_watermark`、`vault_privacy_decode_sd_jwt`；
-> * **R6-03A `http_acl_rules` 持久化（3 条）**：`vault_http_acl_upsert`、`vault_http_acl_list`、`vault_http_acl_delete`（详见 §8.6）。
-> 签名以 `src-tauri/src/ipc.rs` / `src/lib/generated/ipcTypes.ts` 为准；TS 单源由 `scripts/gen-ipc-types.ps1` 重生成，`cargo test --test ipc_typegen_drift --offline` 校验 `EXPECTED_COMMAND_COUNT = 234`。
+> 以下原 35 条中现存 33 条为 `commands_ch02::vault_*`，已在 `src-tauri/src/lib.rs` 的 `tauri::generate_handler!` 实装注册（R6-01A 移除 2 条孤儿 NHI IPC）；与存量共同构成 `212` 条（`212/212` 全部 `vault_*`，非 `vault_` 前缀 `0`）。签名以 `src/lib/types.ts` / `src-tauri/src/ipc.rs` 为准。
 
 * **R5-1 信任底座 / 离线急救卡 / 云目录同步 / MCP 边界（7 条，R6-01A 移除 2 条孤儿 NHI IPC）**：`vault_audit_chain_status`、`vault_audit_chain_list`、`vault_export_emergency_kit_pdf`、`vault_confirm_emergency_kit_verified`、`vault_emergency_kit_status`、`vault_sync_dir_status`、`vault_mcp_bind_client_boundary`；
 * **R5-2 Quick Access / 浏览器伴生桥接 / Agentic Autofill（12 条）**：`vault_quick_access_state`、`vault_quick_access_show`、`vault_quick_access_hide`、`vault_quick_access_search`、`vault_quick_access_copy`、`vault_quick_access_totp_preview`、`vault_quick_access_set_hotkey`、`vault_browser_bridge_status`、`vault_browser_bridge_register`、`vault_browser_bridge_open_extension_dir`、`vault_agentic_autofill_list`、`vault_agentic_autofill_resolve`；
@@ -270,19 +265,18 @@ export interface BootState {
 
 ## 八、v1.5（Wave R5）实装定稿增量（2026-12-17 · HEAD `89ad826`）
 
-> **状态**：Wave R5 前后端全部合龙封板（`adab542` → `89ad826`）且 Wave R6 收口已落地（Passkey/CXF、离线高 ROI、`http_acl_rules` 持久化与 163 条 Coding Shield 规则）；**现行 `234` 条 `vault_*` IPC（234/234，零孤儿）**，顶层 `IpcErrorCode` 仍冻结为原 10 项，`CommandResult<T>` 信封不变。Wave R7 能力不在本契约实装范围。
+> **状态**：Wave R5 前后端全部合龙封板（`adab542` → `89ad826`），状态为「已合龙出包，待 Judge 干净 Win11 一次性终验后合并 `master`」。以下命令与事件全部已实装，不属预留；顶层 `IpcErrorCode` 仍冻结为原 10 项，`CommandResult<T>` 信封不变。Wave R6/R7 能力不在本契约实装范围（仅于 `M02` / `M03` 保留冻结预留）。
 
 ### 8.1 `vault_*` 实装命令总数与统计口径（逐项核验）
 - **统计口径**：读取 `src-tauri/src/lib.rs` 的 `tauri::generate_handler![...]` 全量注册项（`src-tauri/src/lib.rs:953-1168`，每项 `commands_ch02::vault_*`；`commands_ch02.rs` 为 `pub use crate::commands::*;` 薄门面）。
-- **实测结果（WO-R6-03A 收口 · 现行）**：注册项 **`234`** 条，去重后 **`234`** 条；**全部为 `vault_*` 前缀（234/234）**，**非 `vault_` 前缀命令 0 条**；TS 单源 `src/lib/generated/ipcTypes.ts` 与 `ipc_typegen_drift`（`EXPECTED_COMMAND_COUNT = 234`）逐字节一致。历史基线：`89ad826` 为 `214` 条、WO-R6-01A 收敛为 `212` 条、§七记录的 `157` 为 `0f6bc84` 历史基线，均不再作为当前口径。
+- **实测结果**：注册项 **`212`** 条，去重后 **`212`** 条；**全部为 `vault_*` 前缀（212/212）**，**非 `vault_` 前缀命令 0 条**。§七记录的 `157` 为 `0f6bc84` 历史基线，不再作为当前口径。
 - **Wave R5 增量**：`35` 条（R5-1 9 / R5-2 12 / R5-3 9 / R5-4 5）；R5 未删除任何既有注册项；WO-R6-01A 移除 R5-1 2 条孤儿 NHI IPC 后现存 `33` 条。§3.12 已逐条列名。
-- **Wave R6 增量**：`22` 条（R6-02A Passkey/CXF `6` 条 + R6-02C 离线高 ROI `13` 条 + R6-03A HTTP ACL 持久化 `3` 条），`212 + 22 = 234`（零孤儿）。
 - **其余非 R5 增量（23 条，`0f6bc84` 之后、Wave R5 之前的 R4 后期与 v1.0 闸口实装）**：`vault_ai_delete_provider`、`vault_ai_list_providers`、`vault_ai_list_sessions`、`vault_ai_list_traces`、`vault_ai_test_provider`、`vault_ai_upsert_provider`、`vault_biometric_status`、`vault_disable_biometric`、`vault_enroll_biometric`、`vault_import_day1_diagnosis`、`vault_mcp_diagnose`、`vault_mcp_list_leases`、`vault_mcp_revoke_all_leases`、`vault_mcp_revoke_lease`、`vault_policy_apply_diff`、`vault_policy_export_pack`、`vault_policy_get`、`vault_policy_import_pack`、`vault_policy_list`、`vault_policy_list_impacted`、`vault_policy_set_user_override`、`vault_sidecar_health`、`vault_verify_reauth`。
 
 ### 8.2 R5-1 信任底座 IPC（`adab542` / `751ac23` / `899efa5`）
 - `vault_audit_chain_status` / `vault_audit_chain_list`：返回哈希链自检状态与最近 N 条审计记录（仅非敏摘要）；开库自动校验全链，异常通过 `vault://audit-integrity-alert` 推送。
 - **废弃（R6-01A）**：`vault_machine_identity_upsert` / `vault_machine_identity_list` 已从 `commands/security.rs` 与 `tauri::generate_handler!` 移除（前端 `src/` 0 调用，统一改用 `vault_nhi_*` 族）。
-- **口径更新（R6-01A / R6-03A）**：`tauri::generate_handler!` 注册命令数由 `214` 精准收敛为 `212`（`212/212` 全部 `vault_*`，非 `vault_` 前缀 `0`）；Wave R6 收口后现行 **`234`** 条（`234/234` 全部 `vault_*`，零孤儿）。
+- **口径更新（R6-01A）**：`tauri::generate_handler!` 注册命令数由 `214` 精准收敛为 `212`（`212/212` 全部 `vault_*`，非 `vault_` 前缀 `0`）。
 - `vault_export_emergency_kit_pdf`、`vault_confirm_emergency_kit_verified`、`vault_emergency_kit_status`：纯 Rust 内存渲染的离线单页矢量 PDF 急救卡（A4/Letter、内建 ISO/IEC 18004 QR 编码器 V1–V15、24 词编号网格）；强制锁屏阻断 + `full` 防窥阻断 + 二次人类再验（`vault_verify_reauth`）+ 无系统临时明文文件，导出写入审计链并推送 `vault://emergency-kit-progress`。
 - `vault_sync_dir_status`：零网络只读探测本地云盘目录同步通道（`CloudDirSyncStatusDto`：`health_state` 为 `idle`/`dir_offline`/`permission_denied`/`partial_fragments_waiting`/`tampered_fragment_skipped`，含 `pending_conflict_count`/`skipped_partial_count`/`quarantined_peer_count`/`human_notice`）；配合云盘目录同步抗半写残片与受控云重解析点白名单。
 - `vault_mcp_bind_client_boundary`：请求 `BindMcpClientBoundaryRequest { client_id, bound_profile_id, bound_project_scope }` → 返回 `McpSessionBoundary` 并持久化白名单快照；金库锁定时拒绝。
@@ -304,14 +298,62 @@ export interface BootState {
 - `vault_nhi_rotate_secret`：原地加密替换密料（`av://` 指针保持不变、零配置改动无感切换）、更新观测/到期并收紧声明范围、追加防篡改审计链并自动消除对应告警，返回 `RotateNhiSecretResultDto`（含新指纹前缀、`zero_config_change_count`、`audit_seq`/`audit_entry_hash`、`resolved_risk_flags`）。
 - **MCP `2026-07-28` 安全治理**：协议版本常量 `MCP_PROTOCOL_VERSION = "2026-07-28"`；`initialize` 响应携带 `securityGovernance { spec: "2026-07-28", tokenPassthroughForbidden: true, sessionIsolation: "per_client_per_handle" }`；禁止上游令牌透传（拒绝受禁键与 `Authorization: Bearer ...`，返回 `forbidden` + detail `MCP_TOKEN_PASSTHROUGH_FORBIDDEN`）；工具声明 `annotations` 四维（`readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`）；`coding_shield/resolve_env` 专用解析且 Coding Shield 专用客户端仅允许 `initialize` / `ping` / `coding_shield/resolve_env`；每客户端每句柄会话隔离与 `McpSessionBoundary` 强绑。
 - **生物识别状态口径（v1.0 闸口实装，v1.5 复用）**：`BiometricStatus = 'available_enrolled' | 'available_not_enrolled' | 'hardware_unavailable' | 'disabled_no_dpapi'`（`BiometricStatusDto`）；`vault_enroll_biometric` / `vault_disable_biometric` / `vault_biometric_status` / `vault_verify_reauth` 已实装，Windows Hello 经 `UserConsentVerifier` + CNG/TPM KSP；无硬件宿主机仅诚实降级，不再一律 `not_implemented`（§七第 3 点已为历史基线）。
+---
 
-### 8.6 Wave R6 收口增量（`234` 条 `vault_*` · Schema v12 · WO-R6-02A/02C/03A）
+## 九、v2.5.0-rc1 实装扶正（234 IPC）与 v3.0 域级收敛 / 传输性能优化契约（v1.4 增量）
 
-- **Passkey / FIDO CXF（6 条）**：`vault_passkey_create`、`vault_passkey_list`、`vault_passkey_sign_assertion`、`vault_passkey_delete`、`vault_cxf_export`、`vault_cxf_import`；Passkey 私钥严格封装落 `.avcb`（`blob_kind = 6`，零入 FTS5），`0011_passkeys_and_http_acl.sql` 已实装封板。
-- **离线高 ROI（13 条）**：`vault_shamir_split` / `vault_shamir_recover`、`vault_travel_set_group_safe` / `vault_travel_activate`、`vault_share_group_create` / `vault_share_group_rotate_key`、`vault_spend_guard_get_limits` / `vault_spend_guard_set_limits` / `vault_spend_guard_submit` / `vault_spend_guard_resolve`、`vault_privacy_strip_image_metadata` / `vault_privacy_apply_watermark` / `vault_privacy_decode_sd_jwt`；`0012_share_travel_spend_guard.sql` 已实装封板（`LATEST_SCHEMA_VERSION = 12`）。
-- **HTTP ACL 持久化（3 条 · WO-R6-03A）**：
-  - `vault_http_acl_upsert(UpsertHttpAclRuleRequest) -> HttpAclRuleDto`：需解锁态且非全防窥（`PRIVACY_MASK_BLOCKED`）；强校验 `client_id`、方法白名单（`GET/HEAD/POST/PUT/PATCH/DELETE` 大写去重，空列表回退 `GET/HEAD`）与路径前缀（`/` 开头且防 `..`/`%2e`/`%2f`/`\`/控制字符），按 `id` 更新或 `(client_id, entity_id)` 唯一收敛；写入 `http_acl_rules` 并同事务追加 `audit_chain_events(action_kind = "http_acl_upsert")`，零明文凭据。
-  - `vault_http_acl_list(Option<ListHttpAclRulesQuery>) -> Vec<HttpAclRuleDto>`：需解锁态；支持按 `client_id` / `entity_id` 过滤列出持久化规则。
-  - `vault_http_acl_delete(DeleteHttpAclRuleRequest) -> DeleteHttpAclRuleResponse`：需解锁态且非全防窥；同事务严格「先写 `audit_chain_events(action_kind = "http_acl_delete")`、后删 `http_acl_rules` 行」，响应带 `audit_seq` / `audit_entry_hash`。
-  - **DB 映射与查表优先级**：`approval_mode` 严格映射 `each ↔ EachWrite`、`auto_readonly ↔ ReadOnlyAuto`（强制只读，写方法即使列入白名单也绝不自动放行）、`session ↔ EachAll`（任意方法均需本次显式审批；非法值写入拒绝、读取回退 `EachWrite`）。`VaultRuntimeMcpProvider::resolve_http_acl_policy(client_id, entity_id)` 按 **精确 `(client_id, entity_id)` > 精确 `(client_id, None)` > 通配 `("*", entity_id)` > 通配 `("*", None)`** 查表，命中即组装 `HttpProxyAclPolicy` 并强制绑定实体域名白名单；未命中回退 `extract_http_acl_policy(&attributes)`（既有 Mock/兼容路径 100% 保绿）。
-- **安全与性能基线**：`exec.http` 三维 ACL（域名 + 方法 + 路径前缀 + 写审批）接入 `http_acl_rules` 持久化（`ADV-20`）；Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`# ALLOW_V4_NET:` 仍精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。
+> **实证扶正口径（对齐 `master @ aa43f40` / `v2.5.0-rc1`）**：`src-tauri/src/lib.rs` 实测已注册 **`234/234`** 条 `vault_*` 命令（0 孤儿、非 `vault_` 前缀 0），由单源 `src/lib/generated/ipcTypes.ts` + `gen-ipc-types.ps1 -Check` + `ipc_typegen_drift` 双门禁守护。顶层 `IpcErrorCode` 仍严格冻结为 10 项（新增细分子语义一律走 `IpcError.detail`）。
+
+### 9.1 大二进制传输与流式通道硬规范（防 WebView2 内存膨胀）
+1. **二进制零 JSON 序列化红线**：
+   - 凡传输 `> 64 KiB` 二进制载荷（纯 Rust 急救卡 PDF 预览、离线 HTML 胶囊、本地证件去 EXIF/水印图预览、`.avbackup` 流），**绝对禁止**通过普通 JSON `invoke` 返回 `Vec<u8>` 或 Base64 巨型字符串；
+   - 统一改用 **`tauri::ipc::Response`** 返回原始字节缓冲区，或落盘受控临时路径后仅回传脱敏元数据回执。
+2. **`Channel` vs `Event` 正交分流**：
+   - **指令级流式进度（迁移至 `tauri::ipc::Channel<T>`）**：急救卡 PDF 生成进度、DLP 大目录巡检进度、云目录/WebDAV 增量同步进度、批量导入进度；
+   - **全域安全状态广播（保留 `vault://*` Event）**：`vault://locked`、`vault://unlocked`、`vault://privacy-mask-changed`、`vault://clipboard-lease-changed`、`vault://audit-integrity-alert`、`vault://agentic-autofill-requested`、`vault://mcp-auth-requested`、`vault://ui-prefs-changed`。
+
+### 9.2 全仓锁外 I/O 泛型原语（`run_offlock_io`）
+- `VaultRuntime::with_session` 临界区内**严禁**执行任何网络、磁盘大文件或子进程阻塞 I/O；
+- 所有涉及 I/O 的异步命令（`vault_sync_*`、`vault_sync_mail_channel`、`vault_ai_test_provider`、`vault_coding_shield_scan_dlp`、`vault_export_emergency_kit_pdf`、`vault_import_commit`）强制复用统一三段式原语：
+  `short_lock(capture_snapshot + session_epoch)` → `spawn_blocking(offlock_io)` → `relock(verify_session_epoch_unchanged -> commit)`。
+
+### 9.3 P1 域级 IPC 收敛与 `tauri-specta` v2 演进留口（234 → ~126）
+- **先试点再全量（避免技术扣死）**：先选取单一独立域（建议 `coding_shield` 或 `passkey`）执行 `tauri-specta v2` Micro-POC，实测 Windows 11 下编译耗时增量与事件/Channel 生成质量通过后再全仓替换 `gen-ipc-types.ps1` 与 6 份手写 `*Bridge.ts`；
+- **CQRS / 领域聚合模式**：高频复合页（Overview / Vault / MailHub）优先提供单次聚合 `Query` 快照以消除 N+1 跨进程往返；同域大量 `*_status` / `*_set_enabled` / `*_run` 样板命令收敛为带 `#[serde(tag = "op")]` 的领域分发入口；
+- **向后兼容窗口**：收敛期间旧扁平 `vault_*` 命令保留至少 1 个次版本的薄转发别名，避免前端与自动化测试出现破坏性断层。
+
+### 9.4 19 项 Wave R6 能力前端消费路径归位契约（守死 4 主导航红线）
+| Wave R6 能力簇 | 原挂载位（5 步摩擦） | 目标情境归位（2 步直达 · 接入 `⌘K`） |
+| :--- | :--- | :--- |
+| Passkey 查看与管理 | `SettingsPanel` | **资产 · 目录**（Passkey 徽章、筛选芯片与详情卡） |
+| FIDO CXF 双向迁移 | `SettingsPanel` | 既有 **2 步导入/导出精灵**（与 1P/Bitwarden/CSV 统一） |
+| Travel Mode 过境开关 | `SettingsPanel` | **顶栏防窥盾牌 Popover / 锁屏快捷菜单**（强制二次鉴权） |
+| Shamir M-of-N 分片/重组 | `SettingsPanel` | 统一 **主权恢复中枢**（与 24 词 / 急救卡 PDF / 离线胶囊并列） |
+| 家庭 `ShareGroupKey` | `SettingsPanel` | **资产 · 分组检查器（Group Inspector）→ 共享分页** |
+| Spend Guard 限额与审批 | `SettingsPanel` | **资产 · 账本（限额卡）** + 即时 `NoticeBar` 审批 |
+| HTTP ACL / Coding Shield / `.avignore` | `SettingsPanel` | 底部 **`⌘J` IdeConsole「外部协议/开发护盾」分页** |
+| 本地证件 EXIF/水印/SD-JWT | `SettingsPanel` | **资产 · 个人档案/证件卡片动作抽屉** |
+
+> 迁移完成后，`SettingsPanel.svelte` 严格收敛回 `≤ 4` 项纯系统偏好（生物识别、关闭行为、闲置锁屏、主题语言），`vaultStore.svelte.ts` 拆薄为 4 枚领域 Runes Store 并统一注册至唯一 `lockBus` 保证锁屏 100% 内存擦除。
+
+---
+<!-- IC_M01_V15_DELTA -->
+### 9.5 v2.5.1 实装校核与可行性降阶校准（v1.5 增量 · `master @ 87121ef` · `RD-20261223-01`）
+- **零 IPC 漂移实证**：`WO-P0-03`（`8dcc741`）严格按 Option A 零 IPC 漂移合流，桌面端命令精确守恒 **`234/234` `vault_*`**；`src/lib/generated/ipcTypes.ts` 实测 **`97,234 B / 3,893 行`**，`gen-ipc-types.ps1 -Check` 与 `ipc_typegen_drift` 双门禁持续 PASS。
+- **`tauri-specta v2` 降阶稳健化（避 40 天死线风险）**：鉴于现有零依赖 `scripts/gen_ipc_types.py` 已稳定守门 234 命令，而 `tauri-specta v2` 仍处 RC 阶段且迁移期间保留 1 周期旧别名将短期推高宏展开编译时间，裁定：① 优先在现有生成器上补齐 `vault://*` 事件强类型导出，并推进 `> 64 KiB` 二进制改走 `tauri::ipc::Response`；② `tauri-specta v2` 延至 **`v2.6` 稳态窗口**先对单一域（`passkey` 或 `coding_shield`）执行 Micro-POC 实测 Win11 编译耗时增量后再裁决全仓替换。
+- **19 项 R6 能力归位与 `NoticeBar` 延展**：9.4 所列 19 项能力自 `SettingsPanel` 情境归位排入 `v2.6` 第一顺位；`NoticeBar.svelte` 后续补齐 `--inject-env` 未命中租约时的一键签发 15m/1h 会话租约弹窗闭环。
+
+---
+<!-- IC_M01_V16_DELTA -->
+### 9.6 v2.5.2 单真源水合、7 处剪贴板门禁与 `v2.6` 性能定标（v1.6 增量 · `master @ f762cf1` · `RD-20261224-01`）
+- **`234/234` 精确守恒下的 V6 写接口向后兼容扩展**：`WO-GA-S0-01` 严禁增删或重命名任何 `#[tauri::command]`；仅允许向现有 `V6*Request` 结构体以 `#[serde(default)]` 追加可选字段，并经 `scripts/gen-ipc-types.ps1 -Check` 维持 `ipc_typegen_drift` 全绿。
+- **桌面端单真源水合与零假数据铁律**：Tauri 生产态（`hasTauriRuntime() === true`）下，`coreState.svelte.ts:bootstrap()` 必须由 SQLCipher `entities` 与 v6 列表完整水合账号/支付卡/证件/联系投影；`ViewOverview`、`ViewVault`、`ViewGraph`、`VaultLedgerView` 严禁渲染硬编码种子卡/护照（`CARDS_SEED`/`DEFAULT_CARDS`/`CARD_META`/`CARD_NAMES`/`Alex Chen`/`P89421042`）、假 FNV-1a TOTP（`deriveAccountTotp`）或硬编码回退密码 `"Pass#2026!9a"`。
+- **全仓 7 处 `navigator.clipboard` 权威收口门禁**：`ViewVault.svelte`、`VaultInlineEditor.svelte`、`IdeConsole.svelte`、`ViewMail.svelte` 的复制路径一律切走 `vaultStore.privateCopy`（Rust `vault_private_copy`，受防窥硬阻断、OS 剪贴板历史排除与审计管辖）；仅 `McpHostPanel.svelte`（无明文模板）、`NhiLedgerWorkspace.svelte`（`av://` 引用降级）与 `coreState.svelte.ts`（非 Tauri 预览态降级）3 处非敏/预览路径保留并强制标注 `// CLIPBOARD_NON_SENSITIVE_OK`。
+- **`v2.6` 性能与交互契约挂账**：`CommandPalette` 由 21× 扇出收敛为单次摘要 IPC；`OverlayCoordinator` 增设非模态 `freezeBackground: false` 语义；离线证件 JPG/PNG 浮水印与重型命令（`vault_travel_activate` / 急救卡 PDF）迁移至 `tauri::ipc::Response` 与 `spawn_blocking`；`gen_ipc_types.py` 补齐 13+ 项 `vault://*` 事件强类型。
+
+---
+<!-- IC_M01_V17_DELTA -->
+### 9.7 v2.5.3 锁屏/防窥全量 IPC 门控、真 `0 {@html` 与 `gen_ipc_types` 边界（v1.7 增量 · `master == origin/master @ 7e03dc6` · `RD-20261224-02`）
+- **锁屏与全防窥 IPC 补洞（`WO-GA-S0-00` · 零 IPC 漂移）**：`r6_offline.rs` 三条 `vault_privacy_*` 命令注入 `State<'_, VaultRuntime>`（Tauri State 参数对前端载荷及 `scripts/gen_ipc_types.py` 透明，精确守恒 `234/234`），强制 `require_unlocked()` + `assert_sensitive_action_allowed()` + 输入上限（图片 `<= 16 MiB`、SD-JWT `<= 64 KiB`）；`vault_set_masking_mode` 锁屏禁放宽；`vault_reveal_in_folder` 与 `vault_browser_bridge_open_extension_dir` 补 `require_unlocked()`（保留 `vault_pick_file`/`vault_pick_folder` 供冷启动恢复向导选路径）。
+- **双端真 `0 {@html` 与 `setSecurityStatus` 锁屏一致化（`WO-GA-S0-01` / `S0-02`）**：不放宽 `0 {@html` 门禁，`ViewOverview.svelte:538` 与 `WifiQrSheet.svelte:44` 直接消费 `wifiQr.ts` 既有 `pathD` / `viewBoxSize` 切原生 `<svg>`；`appState.svelte.ts:setSecurityStatus()` 锁屏分支补全清理剪贴板租约、MCP/NHI 瞬态、导航与 `doResetStore()`；同步修 `App.svelte` 乱码及工单路径 `src/lib/ipc/v6Bridge.ts`。
+- **`gen_ipc_types.py` 覆盖范围说明**：核实当前 `scripts/gen_ipc_types.py` 仅解析 `ipc.rs`、`entities.rs` 与 `lib.rs` 命令名，未自动解析 `commands/v6.rs` 26 条 V6 DTO；`WO-GA-S0-01` 扩展 `V6*Request` 时须手工对齐 `src/lib/ipc/v6Bridge.ts` 并由 `DB-28` 黑盒测试守护，将 V6 DTO + 事件强类型纳入 `gen_ipc_types.py` 排入 `v2.6`。

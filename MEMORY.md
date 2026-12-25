@@ -1,3 +1,6 @@
+<!-- MEMORY_REDIRECT_20261224 -->
+> **历史环境记忆归档提示（2026-12-24 · `RD-20261224-02`）**：本文件正文为 2026-12-01（`v4.4` 五视图时期）历史记录，已由现行宪法取代。当前唯一权威入口为 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md)、[SECURITY.md](SECURITY.md) 与 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md`（`v7.4`）。
+
 # MEMORY.md · Anchor Vault (`mm`) 工作区环境记忆
 
 ## 一、工作区与分支结构（2026-12-01 更新）

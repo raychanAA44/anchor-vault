@@ -1,8 +1,8 @@
-# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.0 · src/AGENTS.md）
+# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.4 · `RD-20261224-02` · src/AGENTS.md）
 
-> 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `idea/00-AnchorVault现行真源/SPEC.md (v7.0)`、`M00 · 双端交互物理与感知基线.md (v1.3)`、`M01_桌面端视觉与UX交互规范.md (v6.1)` 与 `M06 (v1.0)`。
+> 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md (v7.4)`、`M00 · 双端交互物理与感知基线.md (v1.3)`、`M01_桌面端视觉与UX交互规范.md (v6.2.4)` 与 `M06 (v1.1.3)`。
 >
-> 后端现行水位（WO-R6-03A 收口）：`LATEST_SCHEMA_VERSION = 12`（`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）；实装 `vault_*` IPC **234 条**（234/234 零孤儿，单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）；Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 体积红线 **`25,888 B / 30,720 B`**。
+> 后端现行水位（WO-R6-03A 收口）：`LATEST_SCHEMA_VERSION = 12`（`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）；实装 `vault_*` IPC **234 条**（234/234 零孤儿，单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）；Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 双门禁体量红线 **`28,355 B / 28,494 B (MAX_TARGET, 余 139 B) / 30,720 B`**；双端前端严格守恒真 **`0 {@html`**（Wi-Fi QR 走 `wifiQr.ts` `pathD` 原生 `<svg>`）。
 
 ---
 
