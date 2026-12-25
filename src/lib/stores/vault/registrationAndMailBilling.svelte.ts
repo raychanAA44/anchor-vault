@@ -1,11 +1,11 @@
 /** Anchor Vault · 注册防撞车/模板/落库、邮箱账单原子同步与 V6 IPC 列表桥接。 */
-import { hasTauriRuntime, reportV6WriteFailure, sessionEpoch, vaultStore, invokeCommand, doResetStore } from "./coreState.svelte";
+import { hasTauriRuntime, reportV6WriteFailure, sessionEpoch, vaultStore, bootstrap, invokeCommand, doResetStore } from "./coreState.svelte";
 import { createPreviewMailMessages } from "./mailActions.svelte";
 import { upsertSubscription, upsertRegistrationTemplate } from "./v6SeedsAndCrud.svelte";
 import { getPlatformSpec, resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
 import { registerNativeClipboardClearHandler } from "../clipboardLease.svelte";
 import { appState, registerMaskingModeSyncHandler, setMaskingMode, setSecurityStatus } from "../appState.svelte";
-import { clearClipboardNowV6, mapV6EssentialItem, mapV6ProfileItem, mapV6SubscriptionItem, mapV6TemplateItem, registerV6CryptoLockedHook, syncMailBillingAndCreateAccountV6, toRustV6MaskingMode, v6ListEssentials, v6ListProfiles, v6ListRegistrationTemplates, v6ListSubscriptions, v6RunSecurityAudit, v6SetCustomFxRates, v6SetMaskingMode, v6UpdateLifecyclePrefs, deriveMailBillingMetadataFromMessage } from "../../ipc/v6Bridge";
+import { quickAddAccountV6, clearClipboardNowV6, mapV6EssentialItem, mapV6ProfileItem, mapV6SubscriptionItem, mapV6TemplateItem, registerV6CryptoLockedHook, syncMailBillingAndCreateAccountV6, toRustV6MaskingMode, v6ListEssentials, v6ListProfiles, v6ListRegistrationTemplates, v6ListSubscriptions, v6RunSecurityAudit, v6SetCustomFxRates, v6SetMaskingMode, v6UpdateLifecyclePrefs, deriveMailBillingMetadataFromMessage } from "../../ipc/v6Bridge";
 import type { AccountLifecycleStatus, CurrencyCode, ServiceDomain, ServiceSubcategory, PhoneLineType, RegisterFieldKey, RegistrationTemplate, QuickAddAccountRecord, SubscriptionBilling, MailMessage, VaultSecurityStatus, ImportRollbackBatchResponse } from "../../types";
 import type { MailBillingMetadata, V6CapabilityAck, V6EssentialListResponse, V6LifecyclePrefsRequest, V6LifecyclePrefsResponse, V6MaskingModeResponse, V6ProfileListResponse, V6RustMaskingMode, V6SubscriptionListResponse, V6TemplateListResponse } from "../../ipc/v6Bridge";
 export interface RegistrationDraftInput {
@@ -57,11 +57,20 @@ export interface RegistrationCollisionItem {
   sourceEntityId?: string;
   sourceLifecycle?: AccountLifecycleStatus;
 }
-const CARD_PROFILE_MAP: Record<string, { profileId: string; label: string; expired?: boolean; platformId?: string }> = {
+const PREVIEW_CARD_PROFILE_MAP: Record<string, { profileId: string; label: string; expired?: boolean; platformId?: string }> = {
   card_1: { profileId: "prof_main", label: "Mercury Visa •••• 4821", platformId: "mercury" },
   card_2: { profileId: "prof_main", label: "Brex Corporate MC •••• 9104", expired: true },
   card_3: { profileId: "prof_biz", label: "Wise Business •••• 3309" },
 };
+
+function resolveCardMeta(cardId: string): { profileId: string; label: string; expired?: boolean } | undefined {
+  const real = vaultStore.hydratedCards.find((c) => c.id === cardId);
+  if (real) {
+    return { profileId: real.profile_id, label: `${real.bank_name} •••• ${real.last4}`, expired: real.expired };
+  }
+  if (hasTauriRuntime()) return undefined;
+  return PREVIEW_CARD_PROFILE_MAP[cardId];
+}
 export function checkRegistrationCollisions(
   draft: RegistrationDraftInput,
 ): RegistrationCollisionItem[] {
@@ -98,7 +107,7 @@ export function checkRegistrationCollisions(
   }
 
   if (draft.paymentMethodId) {
-    const card = CARD_PROFILE_MAP[draft.paymentMethodId];
+    const card = resolveCardMeta(draft.paymentMethodId);
     if (card?.expired) {
       issues.push({
         id: `col_exp_${draft.paymentMethodId}`,
@@ -232,11 +241,11 @@ export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAdd
     auth_provider_account_id: draft.authMethod === "sso" ? draft.authProviderAccountId : undefined,
     login_identifier: draft.loginIdentifier.trim(),
     original_login_id: draft.originalLoginId?.trim() || undefined,
-    password_value: draft.authMethod === "password" ? draft.passwordValue : undefined,
-    password_hmac: draft.authMethod === "password" ? `hmac_${id}` : undefined,
+    password_value: hasTauriRuntime() ? undefined : (draft.authMethod === "password" ? draft.passwordValue : undefined),
+    password_hmac: draft.authMethod === "password" && draft.passwordValue ? (hasTauriRuntime() ? `sealed:${id}` : `preview_${id}`) : undefined,
     lifecycle_status: "active",
     payment_method_id: draft.paymentMethodId || undefined,
-    linked_payment_profile_id: draft.paymentMethodId ? CARD_PROFILE_MAP[draft.paymentMethodId]?.profileId : undefined,
+    linked_payment_profile_id: draft.paymentMethodId ? resolveCardMeta(draft.paymentMethodId)?.profileId : undefined,
     backup_codes: backupCodes.length > 0 ? backupCodes : undefined,
     account_region: draft.accountRegion?.trim() || undefined,
     kyc_identity_id: draft.kycIdentityId?.trim() || undefined,
@@ -249,6 +258,7 @@ export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAdd
     created_at: now,
   };
 
+  const prevAccounts = [...vaultStore.quickAccounts];
   vaultStore.quickAccounts = [record, ...vaultStore.quickAccounts];
   if (draft.note?.trim()) {
     vaultStore.recoveryNotes = { ...vaultStore.recoveryNotes, [id]: draft.note.trim() };
@@ -257,22 +267,63 @@ export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAdd
     vaultStore.paymentPins = { ...vaultStore.paymentPins, [id]: draft.paymentPin.trim() };
   }
 
-  if (draft.billingAmountMinor && draft.billingAmountMinor > 0) {
-    upsertSubscription({
-      id: `sub_${id}`,
-      account_id: id,
+  const pendingSub =
+    draft.billingAmountMinor && draft.billingAmountMinor > 0
+      ? {
+          id: `sub_${id}`,
+          account_id: id,
+          platform_id: record.platform_id,
+          service_domain: record.service_domain,
+          service_subcategory: record.service_subcategory,
+          label: record.display_name,
+          cycle: draft.billingCycle ?? "monthly",
+          amount_minor: draft.billingAmountMinor,
+          currency: draft.billingCurrency ?? "USD",
+          payment_method_id: draft.paymentMethodId || (hasTauriRuntime() ? undefined : "card_1"),
+          next_renewal_at: draft.nextRenewalAt ? `${draft.nextRenewalAt}T00:00:00.000Z` : new Date(Date.now() + 30 * 86400_000).toISOString(),
+          auto_renew: true,
+          status: "active" as const,
+        }
+      : null;
+
+  if (hasTauriRuntime()) {
+    void quickAddAccountV6({
+      display_name: record.display_name,
+      profile_id: record.profile_id,
       platform_id: record.platform_id,
+      domain: record.domain || undefined,
       service_domain: record.service_domain,
       service_subcategory: record.service_subcategory,
-      label: record.display_name,
-      cycle: draft.billingCycle ?? "monthly",
-      amount_minor: draft.billingAmountMinor,
-      currency: draft.billingCurrency ?? "USD",
-      payment_method_id: draft.paymentMethodId || "card_1",
-      next_renewal_at: draft.nextRenewalAt ? `${draft.nextRenewalAt}T00:00:00.000Z` : new Date(Date.now() + 30 * 86400_000).toISOString(),
-      auto_renew: true,
-      status: "active",
-    });
+      auth_method: record.auth_method,
+      auth_provider_account_id: record.auth_provider_account_id,
+      login_identifier: record.login_identifier,
+      original_login_id: record.original_login_id,
+      password_value: draft.authMethod === "password" ? draft.passwordValue?.trim() || undefined : undefined,
+      backup_codes: backupCodes.length > 0 ? backupCodes.map((c) => c.code) : undefined,
+      recovery_key_single: record.recovery_key_single,
+      payment_method_id: record.payment_method_id,
+      account_region: record.account_region,
+      kyc_identity_id: record.kyc_identity_id,
+      platform_uid: record.platform_uid,
+      org_workspace_id: record.org_workspace_id,
+      passkey_device: record.passkey_device,
+      note: draft.note?.trim() || undefined,
+    })
+      .then((ack) => {
+        const realId = ack?.entity_id || id;
+        if (realId !== id) {
+          vaultStore.quickAccounts = vaultStore.quickAccounts.map((a) => (a.id === id ? { ...a, id: realId } : a));
+        }
+        if (pendingSub) {
+          upsertSubscription({ ...pendingSub, id: `sub_${realId}`, account_id: realId });
+        }
+        void bootstrap().catch(() => {});
+      })
+      .catch(() => {
+        vaultStore.quickAccounts = prevAccounts;
+      });
+  } else if (pendingSub) {
+    upsertSubscription(pendingSub);
   }
 
   return record;

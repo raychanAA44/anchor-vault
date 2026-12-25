@@ -4,10 +4,12 @@
      - 右栏：物理翻转卡严格守界 + FocusCardDeck/ServicePassCard 多态通行卡 + CompactTagCluster + VaultInlineEditor + 融合订阅账单 + 历史/找回/归档
 -->
 <script lang="ts">
-  import { appState, openQuickAdd, openSshWorkshop } from "../stores/appState.svelte";
+  import { appState, openQuickAdd, openSshWorkshop, showPrivacyMaskBlockedToast } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
+    hasTauriRuntime,
     vaultStore,
+    privateCopy,
     setVaultSubView,
     rebindQuickAccount,
     setLifecycleStatus,
@@ -113,7 +115,7 @@
       searchQuery = "";
       selectedAccountId = matchedAcc.id;
     } else {
-      const matchedCard = CARDS_SEED.find((c) => c.id === targetId);
+      const matchedCard = scopedCards.find((c) => c.id === targetId);
       if (matchedCard) {
         if (appState.activeProfileId !== "all" && matchedCard.profileId !== appState.activeProfileId) {
           appState.activeProfileId = "all";
@@ -121,7 +123,7 @@
         activeBucket = { kind: "base", id: "cards" };
         selectedBaseItemId = matchedCard.id;
       } else {
-        const matchedContact = CONTACTS_SEED.find((s) => s.id === targetId);
+        const matchedContact = scopedContacts.find((s) => s.id === targetId);
         if (matchedContact) {
           if (appState.activeProfileId !== "all" && matchedContact.profileId !== appState.activeProfileId) {
             appState.activeProfileId = "all";
@@ -185,11 +187,48 @@
     ...getArchivedOrTrashedAccounts(appState.activeProfileId, "trash"),
   ]);
 
+  const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
+
   const scopedCards = $derived(
-    CARDS_SEED.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
+    hasTauriRuntime()
+      ? vaultStore.hydratedCards
+          .filter((c) => appState.activeProfileId === "all" || c.profile_id === appState.activeProfileId)
+          .map((c) => ({
+            id: c.id,
+            profileId: c.profile_id,
+            bank: c.bank_name,
+            last4: c.last4,
+            expiry: c.expiry,
+            cvv: c.has_cvv ? "•••" : "—",
+            holder: c.holder,
+            physicalState: c.physical_state,
+          }))
+      : CARDS_SEED.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
   );
   const scopedContacts = $derived(
-    CONTACTS_SEED.filter((s) => appState.activeProfileId === "all" || s.profileId === appState.activeProfileId),
+    hasTauriRuntime()
+      ? vaultStore.hydratedContacts
+          .filter((s) => s.kind === "phone" && (appState.activeProfileId === "all" || s.profile_id === appState.activeProfileId))
+          .map((s) => ({
+            id: s.id,
+            profileId: s.profile_id,
+            carrier: s.carrier || s.label,
+            number: s.raw_value,
+            iccid: "—",
+            puk: "—",
+            regionCode: s.region_code || "US",
+            countryCode: s.country_code || "",
+          }))
+      : CONTACTS_SEED.filter((s) => appState.activeProfileId === "all" || s.profileId === appState.activeProfileId).map((s) => ({
+          ...s,
+          regionCode: s.id === "sim_1" ? "CN" : "US",
+          countryCode: s.id === "sim_1" ? "+86" : "+1",
+        })),
+  );
+  const scopedIdentities = $derived(
+    vaultStore.hydratedIdentities.filter(
+      (i) => appState.activeProfileId === "all" || i.profile_id === appState.activeProfileId,
+    ),
   );
   const scopedEssentials = $derived(
     vaultStore.essentials.filter((e) => appState.activeProfileId === "all" || e.profile_id === appState.activeProfileId),
@@ -218,7 +257,7 @@
   }
 
   function cardLast4(cardId?: string): string {
-    return CARDS_SEED.find((c) => c.id === cardId)?.last4 ?? "";
+    return scopedCards.find((c) => c.id === cardId)?.last4 ?? "";
   }
 
   function profileNameById(profileId: string): string {
@@ -475,11 +514,26 @@
     );
   }
 
-  function copyField(key: string, val: string, label: string) {
+  async function copyField(key: string, val: string, label: string, entityId?: string) {
+    if (fullMaskBlocked) {
+      showPrivacyMaskBlockedToast("复制明文字段", "Copy plaintext field");
+      return;
+    }
     if (!val) return;
-    try { navigator.clipboard?.writeText(val); } catch {}
-    claimClipboardLease(key, 30_000);
-    showToast(zh ? `已复制 ${label}（30s 自动清空）` : `Copied ${label} (30s lease)`);
+    try {
+      const res = await privateCopy({
+        text: val,
+        target_entity_id: entityId,
+        target_field: label,
+        action: "private_copy",
+        context: "vault",
+      });
+      if (!res) throw new Error("copy_failed");
+      claimClipboardLease(key, (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000, label);
+      showToast(zh ? `已复制 ${label}（${res.ttl_secs || 30}s 自动清空）` : `Copied ${label} (${res.ttl_secs || 30}s lease)`);
+    } catch {
+      showToast(zh ? "复制被拦截或失败，未写入剪贴板" : "Copy blocked or failed");
+    }
   }
 
   function openSamePlatformAdd(acc: QuickAddAccountRecord) {
@@ -831,20 +885,43 @@
               </div>
             {/if}
           {:else if activeBucket.id === "profiles"}
-            <div class="vv-card-box">
-              <IdentityFlipCard
-                entityId="vault:id:main"
-                displayName="Alex Chen"
-                englishName="ALEX CHEN"
-                regionCode="US"
-                docType={zh ? "护照" : "PASSPORT"}
-                docLast4="1042"
-                docNumber="P89421042"
-                dob="1992-05-14"
-                expiryDate="2031-08-20"
-                onCopyField={(f) => copyField(`vault:id:${f}`, "P89421042", f)}
-              />
-            </div>
+            {@const ident = scopedIdentities[0]}
+            {#if ident}
+              <div class="vv-card-box">
+                <IdentityFlipCard
+                  entityId={`vault:id:${ident.id}`}
+                  displayName={ident.display_name}
+                  englishName={ident.english_name}
+                  regionCode={ident.region_code}
+                  docType={ident.doc_type}
+                  docLast4={ident.doc_last4}
+                  docNumber={`••••${ident.doc_last4}`}
+                  dob={ident.dob}
+                  expiryDate={ident.expiry_date}
+                  onCopyField={(f) => copyField(`vault:id:${ident.id}:${f}`, ident.doc_last4, f, ident.id)}
+                />
+              </div>
+            {:else if !hasTauriRuntime()}
+              <div class="vv-card-box">
+                <IdentityFlipCard
+                  entityId="vault:id:preview"
+                  displayName={zh ? "示例档案（预览）" : "Preview Profile"}
+                  englishName="PREVIEW HOLDER"
+                  regionCode="US"
+                  docType={zh ? "护照" : "PASSPORT"}
+                  docLast4="0000"
+                  docNumber="PREVIEW-0000"
+                  dob="1990-01-01"
+                  expiryDate="2031-01-01"
+                  onCopyField={(f) => copyField(`vault:id:preview:${f}`, "PREVIEW-0000", f)}
+                />
+              </div>
+            {:else}
+              <div class="vv-ess-card">
+                <h3>{zh ? "尚未录入实名证件档案" : "No identity records yet"}</h3>
+                <p class="vv-muted">{zh ? "通过顶部「+ 速录」或导入向导录入真实加密身份档案。" : "Use + Quick Add or Import Wizard to store encrypted identity records."}</p>
+              </div>
+            {/if}
           {:else if activeBucket.id === "contacts"}
             {@const sim = scopedContacts.find((s) => s.id === selectedBaseItemId) ?? scopedContacts[0]}
             {#if sim}
@@ -852,8 +929,8 @@
                 <SimFlipCard
                   entityId={`vault:${sim.id}`}
                   carrier={sim.carrier}
-                  regionCode={sim.id === "sim_1" ? "CN" : "US"}
-                  countryCode={sim.id === "sim_1" ? "+86" : "+1"}
+                  regionCode={sim.regionCode}
+                  countryCode={sim.countryCode}
                   maskedNumber={formatMaskedValue(sim.number, "phone", appState.maskingMode)}
                   rawNumber={sim.number}
                   lineBadge="eSIM"

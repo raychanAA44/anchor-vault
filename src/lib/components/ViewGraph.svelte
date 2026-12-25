@@ -6,6 +6,7 @@
 <script lang="ts">
   import { appState } from "../stores/appState.svelte";
   import {
+    hasTauriRuntime,
     vaultStore,
     getScopedLedgerReport,
   } from "../stores/vaultStore.svelte";
@@ -97,7 +98,15 @@
         a.lifecycle_status !== "deleted_upstream" &&
         (scope === "all" || a.profile_id === scope),
     );
-    const cards = CARD_META.filter((c) => scope === "all" || c.profileId === scope);
+    const cardSource = hasTauriRuntime()
+      ? vaultStore.hydratedCards.map((c) => ({
+          id: c.id,
+          profileId: c.profile_id,
+          label: `${c.bank_name} •••• ${c.last4}`,
+          expired: c.expired,
+        }))
+      : CARD_META;
+    const cards = cardSource.filter((c) => scope === "all" || c.profileId === scope);
 
     const nodes: TopoNode[] = [];
     const edges: TopoEdge[] = [];

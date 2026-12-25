@@ -8,6 +8,8 @@ import { createSeedProfiles, createSeedEssentials, createSeedSubscriptions, crea
 import type { QuickFieldHistoryRecord } from "./v6SeedsAndCrud.svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { normalizeEntityType } from "../../i18n";
+import { mapLegacyCategoryToDomain } from "../../registry/categoryTaxonomy";
+import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
 import { clearClipboardLease } from "../clipboardLease.svelte";
 import { appState, setMaskingMode, setPendingCount, setSecurityStatus, showToast } from "../appState.svelte";
 import { resetNavigationStore } from "../navigationStore.svelte";
@@ -876,6 +878,7 @@ class VaultStoreState {
       notePreviewEmpty();
       if (request.text) {
         try {
+          // CLIPBOARD_NON_SENSITIVE_OK: non-tauri browser preview fallback only (production Tauri routes via vault_private_copy)
           await navigator.clipboard?.writeText(request.text);
         } catch {
           /* 预览态剪贴板不可用时静默 */
@@ -1196,16 +1199,50 @@ class VaultStoreState {
     });
   }
 
-  // === R6.1 v6.0 Foundation State & CRUD ===
-  profiles: ProfileMeta[] = $state(createSeedProfiles());
-  activeProfileId: string = $state("prof_main");
-  essentials: EssentialCredential[] = $state(createSeedEssentials());
-  subscriptions: SubscriptionBilling[] = $state(createSeedSubscriptions());
-  registrationTemplates: RegistrationTemplate[] = $state(createSeedRegistrationTemplates());
-  quickAccounts: QuickAddAccountRecord[] = $state(createSeedQuickAccounts());
+  // === R6.1 v6.0 Foundation State & CRUD（Tauri 生产态默认零假数据，仅浏览器预览态装载种子） ===
+  profiles: ProfileMeta[] = $state(hasTauriRuntime() ? [] : createSeedProfiles());
+  activeProfileId: string = $state(hasTauriRuntime() ? "all" : "prof_main");
+  essentials: EssentialCredential[] = $state(hasTauriRuntime() ? [] : createSeedEssentials());
+  subscriptions: SubscriptionBilling[] = $state(hasTauriRuntime() ? [] : createSeedSubscriptions());
+  registrationTemplates: RegistrationTemplate[] = $state(hasTauriRuntime() ? [] : createSeedRegistrationTemplates());
+  quickAccounts: QuickAddAccountRecord[] = $state(hasTauriRuntime() ? [] : createSeedQuickAccounts());
+  hydratedCards: {
+    id: string;
+    profile_id: string;
+    bank_name: string;
+    last4: string;
+    expiry: string;
+    holder: string;
+    network: "VISA" | "MC" | "AMEX" | "UNIONPAY" | "CARD";
+    physical_state: "normal" | "expired";
+    expired: boolean;
+    has_cvv: boolean;
+  }[] = $state([]);
+  hydratedIdentities: {
+    id: string;
+    profile_id: string;
+    display_name: string;
+    english_name: string;
+    region_code: string;
+    doc_type: string;
+    doc_last4: string;
+    dob: string;
+    expiry_date: string;
+  }[] = $state([]);
+  hydratedContacts: {
+    id: string;
+    profile_id: string;
+    kind: "email" | "phone";
+    label: string;
+    raw_value: string;
+    carrier?: string;
+    country_code?: string;
+    region_code?: string;
+    line_type?: PhoneLineType;
+  }[] = $state([]);
   vaultSubView: "directory" | "ledger" | "graph" = $state("directory");
-  quickFieldHistory: QuickFieldHistoryRecord[] = $state(createSeedQuickFieldHistory());
-  recoveryNotes: Record<string, string> = $state(createSeedRecoveryNotes());
+  quickFieldHistory: QuickFieldHistoryRecord[] = $state(hasTauriRuntime() ? [] : createSeedQuickFieldHistory());
+  recoveryNotes: Record<string, string> = $state(hasTauriRuntime() ? {} : createSeedRecoveryNotes());
   paymentPins: Record<string, string> = $state({});
   syncedMailIds: string[] = $state([]);
   customFxRates: Record<string, string> = $state({});
@@ -1218,24 +1255,28 @@ class VaultStoreState {
     number_masked: string;
     carrier: string;
     phone_line_type: PhoneLineType;
-  }[] = $state([
-    {
-      id: "phone_sim_main",
-      profile_id: "prof_main",
-      label: "主实体 SIM · +86 138••••8000",
-      number_masked: "+86 138••••8000",
-      carrier: "China Mobile",
-      phone_line_type: "physical_sim",
-    },
-    {
-      id: "phone_voip_gv",
-      profile_id: "prof_biz",
-      label: "Google Voice · +1 415••••6021",
-      number_masked: "+1 415••••6021",
-      carrier: "Google Voice",
-      phone_line_type: "voip",
-    },
-  ]);
+  }[] = $state(
+    hasTauriRuntime()
+      ? []
+      : [
+          {
+            id: "phone_sim_main",
+            profile_id: "prof_main",
+            label: "主实体 SIM · +86 138••••8000",
+            number_masked: "+86 138••••8000",
+            carrier: "China Mobile",
+            phone_line_type: "physical_sim",
+          },
+          {
+            id: "phone_voip_gv",
+            profile_id: "prof_biz",
+            label: "Google Voice · +1 415••••6021",
+            number_masked: "+1 415••••6021",
+            carrier: "Google Voice",
+            phone_line_type: "voip",
+          },
+        ],
+  );
 }
 export const vaultStore = new VaultStoreState();
 /** 桌面端真实 IPC；预览模式由各调用方显式短路，本函数绝不回退 Mock。 */
@@ -1388,7 +1429,9 @@ export async function bootstrap(): Promise<void> {
     ] = await Promise.all([
       invokeCommand<VaultSecurityStatus>("vault_security_status"),
       invokeCommand<OverviewSnapshot>("vault_get_overview_snapshot"),
-      invokeCommand<Page<EntitySummary>>("vault_list_entities", { query: {} }),
+      invokeCommand<Page<EntitySummary>>("vault_list_entities", {
+        query: { include_archived: true, page: { limit: 200 } },
+      }),
       invokeCommand<Group[]>("vault_list_groups"),
       invokeCommand<Page<StagingProposal>>("vault_list_staging_proposals", {
         query: { status: "pending", page: { limit: 50 } },
@@ -1421,6 +1464,169 @@ export async function bootstrap(): Promise<void> {
     vaultStore.essentials = (v6EssentialsRes.essentials ?? []).map(mapV6EssentialItem);
     vaultStore.subscriptions = (v6SubscriptionsRes.subscriptions ?? []).map(mapV6SubscriptionItem);
     vaultStore.registrationTemplates = (v6TemplatesRes.templates ?? []).map(mapV6TemplateItem);
+
+    // WO-GA-S0-01 · 单真源水合：由 SQLCipher entities 真实派生 quickAccounts / cards / identities / contacts
+    const details = await Promise.all(
+      vaultStore.entities.map((summary) =>
+        invokeCommand<EntityDetail>("vault_get_entity", { entity_id: summary.id }).catch(() => null),
+      ),
+    );
+    if (epoch !== sessionEpoch) return;
+    const defaultProfileId = defaultProf?.id ?? "prof_main";
+    const hydratedAccounts: QuickAddAccountRecord[] = [];
+    const nextCards: typeof vaultStore.hydratedCards = [];
+    const nextIdentities: typeof vaultStore.hydratedIdentities = [];
+    const nextContacts: typeof vaultStore.hydratedContacts = [];
+    const nextPhones: typeof vaultStore.seedPhones = [];
+    const nextNotes: Record<string, string> = {};
+
+    const readV6Tag = (tags: string[] | undefined, prefix: string): string | undefined => {
+      if (!tags) return undefined;
+      const found = tags.find((t) => t.startsWith(prefix));
+      return found ? found.slice(prefix.length) : undefined;
+    };
+
+    for (const detail of details) {
+      if (!detail?.entity) continue;
+      const ent = detail.entity;
+      const entType = normalizeEntityType(ent.entity_type);
+      const tags = ent.tags ?? [];
+      const profId = readV6Tag(tags, "_v6:p=") || defaultProfileId;
+      const attrsRaw = ent.attributes as unknown as Record<string, unknown> | undefined;
+      const attrs = (attrsRaw && typeof attrsRaw === "object" ? attrsRaw : {}) as Record<string, unknown>;
+
+      if (entType === "platform_account" || entType === "cloud_account" || entType === "ssh_key") {
+        const platformRaw = readV6Tag(tags, "_v6:pl=") || (typeof attrs.platform_name === "string" ? attrs.platform_name : "") || ent.display_name;
+        const spec = resolvePlatformByDomainOrName(platformRaw);
+        const domainVal = typeof attrs.login_url === "string" ? attrs.login_url : (spec?.domains[0] ?? "");
+        const bridged = mapLegacyCategoryToDomain(entType, platformRaw);
+        const sdom = (readV6Tag(tags, "_v6:sd=") as QuickAddAccountRecord["service_domain"] | undefined) ?? spec?.domain ?? bridged.service_domain;
+        const ssub = (readV6Tag(tags, "_v6:ss=") as QuickAddAccountRecord["service_subcategory"] | undefined) ?? spec?.subcategory ?? bridged.service_subcategory;
+        const authRaw = readV6Tag(tags, "_v6:am=") || (typeof attrs.login_method === "string" ? attrs.login_method : "password");
+        const validAuth = ["password", "passkey", "sso", "phone_otp", "email_otp"] as const;
+        const authMethod: QuickAddAccountRecord["auth_method"] = (validAuth as readonly string[]).includes(authRaw)
+          ? (authRaw as QuickAddAccountRecord["auth_method"])
+          : "password";
+        const lcRaw = readV6Tag(tags, "_v6:lc=") || (ent.status === "archived" ? "archived" : ent.status === "banned" ? "banned" : ent.status === "appealing" ? "appealing" : ent.status === "expiring" || ent.status === "risk_hold" ? "cooldown" : "active");
+        const validLc = ["active", "cooldown", "appealing", "banned", "archived", "migrated", "deleted_upstream"] as const;
+        const lifecycleStatus: QuickAddAccountRecord["lifecycle_status"] = (validLc as readonly string[]).includes(lcRaw)
+          ? (lcRaw as QuickAddAccountRecord["lifecycle_status"])
+          : "active";
+        const hasPasswordRef = Boolean(attrs.password_ref);
+        const hasTotpRef = Boolean(attrs.totp_secret_ref);
+        const bcCount = Number(readV6Tag(tags, "_v6:bc=") || 0);
+        const updatedIso = ent.updated_at ? new Date(ent.updated_at).toISOString() : new Date().toISOString();
+        const createdIso = ent.created_at ? new Date(ent.created_at).toISOString() : updatedIso;
+        if (typeof attrs.notes === "string" && attrs.notes.trim()) {
+          nextNotes[ent.id] = attrs.notes.trim();
+        }
+        hydratedAccounts.push({
+          id: ent.id,
+          profile_id: profId,
+          platform_id: spec?.id ?? platformRaw.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+          display_name: ent.display_name,
+          domain: domainVal,
+          service_domain: sdom,
+          service_subcategory: ssub,
+          auth_method: authMethod,
+          auth_provider_account_id: readV6Tag(tags, "_v6:sso="),
+          login_identifier: typeof attrs.handle === "string" ? attrs.handle : undefined,
+          password_value: undefined,
+          password_hmac: hasPasswordRef ? `sealed:${ent.id}` : undefined,
+          original_login_id: readV6Tag(tags, "_v6:ol="),
+          lifecycle_status: lifecycleStatus,
+          backup_codes: bcCount > 0 ? Array.from({ length: bcCount }, (_, idx) => ({ code: `••••-${idx + 1}`, used: false })) : undefined,
+          payment_method_id: readV6Tag(tags, "_v6:pm="),
+          linked_payment_profile_id: profId,
+          totp_code: hasTotpRef ? "••• •••" : undefined,
+          account_region: readV6Tag(tags, "_v6:ar=") ?? ent.region_code ?? undefined,
+          kyc_identity_id: readV6Tag(tags, "_v6:kyc="),
+          platform_uid: readV6Tag(tags, "_v6:uid="),
+          org_workspace_id: readV6Tag(tags, "_v6:org="),
+          passkey_device: readV6Tag(tags, "_v6:pkd="),
+          last_used_at: updatedIso,
+          use_count: 1,
+          created_at: createdIso,
+        });
+      } else if (entType === "card") {
+        const last4 = typeof attrs.last4 === "string" ? attrs.last4 : "0000";
+        const expMonth = typeof attrs.expiry_month === "number" ? String(attrs.expiry_month).padStart(2, "0") : "";
+        const expYear = typeof attrs.expiry_year === "number" ? String(attrs.expiry_year).slice(-2) : "";
+        const brandRaw = String(attrs.brand ?? "").toLowerCase();
+        const network: "VISA" | "MC" | "AMEX" | "UNIONPAY" | "CARD" =
+          brandRaw.includes("visa") ? "VISA" : brandRaw.includes("master") ? "MC" : brandRaw.includes("amex") ? "AMEX" : brandRaw.includes("union") ? "UNIONPAY" : "CARD";
+        const expired = ent.status === "archived" || ent.status === "banned" || String(attrs.status ?? "") === "expired";
+        nextCards.push({
+          id: ent.id,
+          profile_id: profId,
+          bank_name: typeof attrs.label === "string" && attrs.label.trim() ? attrs.label : ent.display_name,
+          last4,
+          expiry: expMonth && expYear ? `${expMonth}/${expYear}` : "—",
+          holder: ent.display_name.toUpperCase(),
+          network,
+          physical_state: expired ? "expired" : "normal",
+          expired,
+          has_cvv: Boolean(attrs.cvv_ref),
+        });
+      } else if (entType === "identity") {
+        const first = typeof attrs.first_name === "string" ? attrs.first_name : "";
+        const last = typeof attrs.last_name === "string" ? attrs.last_name : "";
+        const docs = Array.isArray(attrs.documents) ? (attrs.documents as Record<string, unknown>[]) : [];
+        const doc0 = docs[0] ?? {};
+        nextIdentities.push({
+          id: ent.id,
+          profile_id: profId,
+          display_name: typeof attrs.chinese_name === "string" && attrs.chinese_name.trim() ? attrs.chinese_name : ent.display_name,
+          english_name: `${first} ${last}`.trim().toUpperCase() || ent.display_name.toUpperCase(),
+          region_code: ent.region_code ?? (typeof attrs.nationality === "string" ? attrs.nationality : "US"),
+          doc_type: typeof doc0.doc_type === "string" ? doc0.doc_type : "ID",
+          doc_last4: typeof doc0.number_last4 === "string" ? doc0.number_last4 : "••••",
+          dob: typeof attrs.date_of_birth === "string" ? attrs.date_of_birth : "—",
+          expiry_date: typeof doc0.expires_at === "string" ? doc0.expires_at : "—",
+        });
+      } else if (entType === "phone") {
+        const formatted = typeof attrs.number_formatted === "string" && attrs.number_formatted.trim()
+          ? attrs.number_formatted
+          : `${typeof attrs.country_code === "string" ? attrs.country_code : ""} ${typeof attrs.number_digits === "string" ? attrs.number_digits : ""}`.trim();
+        const carrier = typeof attrs.carrier === "string" && attrs.carrier.trim() ? attrs.carrier : ent.display_name;
+        const ltRaw = String(attrs.line_type ?? "physical_sim");
+        const lineType: PhoneLineType = ltRaw === "voip" || ltRaw === "esim" ? (ltRaw as PhoneLineType) : "physical_sim";
+        nextContacts.push({
+          id: ent.id,
+          profile_id: profId,
+          kind: "phone",
+          label: ent.display_name,
+          raw_value: formatted || ent.display_name,
+          carrier,
+          country_code: typeof attrs.country_code === "string" ? attrs.country_code : "",
+          region_code: ent.region_code ?? "US",
+          line_type: lineType,
+        });
+        nextPhones.push({
+          id: ent.id,
+          profile_id: profId,
+          label: `${ent.display_name}${formatted ? ` · ${formatted}` : ""}`,
+          number_masked: formatted || ent.display_name,
+          carrier,
+          phone_line_type: lineType,
+        });
+      } else if (entType === "email") {
+        const addr = typeof attrs.address === "string" ? attrs.address : ent.display_name;
+        nextContacts.push({
+          id: ent.id,
+          profile_id: profId,
+          kind: "email",
+          label: ent.display_name,
+          raw_value: addr,
+        });
+      }
+    }
+    vaultStore.quickAccounts = hydratedAccounts;
+    vaultStore.hydratedCards = nextCards;
+    vaultStore.hydratedIdentities = nextIdentities;
+    vaultStore.hydratedContacts = nextContacts;
+    vaultStore.seedPhones = nextPhones;
+    vaultStore.recoveryNotes = nextNotes;
     vaultStore.v6MaskingPrivateCopyBlocked = v6MaskRes.private_copy_blocked;
     vaultStore.v6MaskingRevealBlocked = v6MaskRes.reveal_blocked;
     setMaskingMode(fromRustV6MaskingMode(v6MaskRes.mode), { skipIpc: true });
@@ -1518,6 +1724,10 @@ export function doResetStore(): void {
   vaultStore.subscriptions = [];
   vaultStore.registrationTemplates = [];
   vaultStore.quickAccounts = [];
+  vaultStore.hydratedCards = [];
+  vaultStore.hydratedIdentities = [];
+  vaultStore.hydratedContacts = [];
+  vaultStore.seedPhones = [];
   vaultStore.quickFieldHistory = [];
   vaultStore.recoveryNotes = {};
   vaultStore.paymentPins = {};

@@ -330,7 +330,15 @@ function setEmergencyKitStatus(status: EmergencyKitStatusDto | null) {
   appState.emergencyKitStatus = status;
 }
 
-/** 同步保险库安全态（含 locked 镜像，锁屏分支同步清理浮层暂存） */
+let lockStateCleanupHandler: (() => void) | null = null;
+let runningLockStateCleanup = false;
+
+/** 注册锁屏态全量内存清理回调（解耦循环引用，确保 setSecurityStatus(locked=true) 同步清零 5 路敏感态）。 */
+function registerLockStateCleanupHandler(fn: (() => void) | null) {
+  lockStateCleanupHandler = fn;
+}
+
+/** 同步保险库安全态（含 locked 镜像，锁屏分支同步清理浮层与 5 路敏感暂存） */
 function setSecurityStatus(s: VaultSecurityStatus | null) {
   appState.securityStatus = s;
   if (s) {
@@ -352,6 +360,14 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
       appState.auditIntegrityAlert = null;
       appState.auditAlertMinimized = false;
       appState.emergencyKitStatus = null;
+      if (lockStateCleanupHandler && !runningLockStateCleanup) {
+        runningLockStateCleanup = true;
+        try {
+          lockStateCleanupHandler();
+        } finally {
+          runningLockStateCleanup = false;
+        }
+      }
     }
   }
 }
@@ -359,6 +375,7 @@ function setSecurityStatus(s: VaultSecurityStatus | null) {
 export {
   appState,
   registerVaultLockHandler,
+  registerLockStateCleanupHandler,
   requestVaultLock,
   setTheme,
   setSoundPreference,

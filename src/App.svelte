@@ -44,6 +44,7 @@
     closeSshWorkshop,
     closeSyncChannelDrawer,
     registerVaultLockHandler,
+    registerLockStateCleanupHandler,
     setAuditIntegrityAlert,
     setEmergencyKitStatus,
     setMaskingMode,
@@ -296,7 +297,7 @@
   /** 锁定请求在途标记：防连按 ⌘L / Ctrl+L 重复派发 vault_lock。 */
   let lockInFlight = false;
 
-  /** 统一锁定总线执行器：Tauri 内必须以后端落锁确认为准；失���绝不吞异常，也绝不用假锁屏盖住错误。 */
+  /** 统一锁定总线执行器：Tauri 内必须以后端落锁确认为准；失败绝不吞异常，也绝不用假锁屏盖住错误。 */
   async function triggerManualLock(morphWindow = true): Promise<boolean> {
     if (lockInFlight) return false;
     lockInFlight = true;
@@ -361,6 +362,12 @@
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
     applyPhysicsCssVars(document.documentElement, "desktop");
     registerVaultLockHandler(async () => { await triggerManualLock(true); });
+    registerLockStateCleanupHandler(() => {
+      clearClipboardLease();
+      clearMcpTransientState();
+      clearNhiTransientState();
+      vaultStore.reset();
+    });
     const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
       if (hidden) {
         clearClipboardLease();
@@ -385,6 +392,7 @@
     }
     const cleanupAll = () => {
       registerVaultLockHandler(null);
+      registerLockStateCleanupHandler(null);
       unsubVisBlur();
       unsubCloseReq();
       disposeLifecycleGuard();

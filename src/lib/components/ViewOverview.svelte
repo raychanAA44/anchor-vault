@@ -16,14 +16,16 @@
     clipboardLease,
   } from "../stores/clipboardLease.svelte";
   import {
+    hasTauriRuntime,
     computeVaultSecurityAudit,
     getScopedEssentials,
     getScopedQuickAccounts,
     privateCopy,
     vaultStore,
   } from "../stores/vaultStore.svelte";
+  import { copyQuickAccessItem } from "../ipc/r5QuickBridge";
   import { formatMaskedValue } from "../vault/masking";
-  import { generateWifiQrSvg } from "../vault/wifiQr";
+  import { generateQrSvg, generateWifiQrSvg } from "../vault/wifiQr";
   import { getServiceDomainLabel } from "../registry/categoryTaxonomy";
   import type { EssentialCredential, QuickAddAccountRecord } from "../types";
   import ProfileAssetStrip, {
@@ -47,12 +49,10 @@
 
   const zh = $derived(appState.lang === "zh");
   let totpRemainSec = $state(30 - (Math.floor(Date.now() / 1000) % 30));
-  let totpStep = $state(Math.floor(Date.now() / 30000));
   $effect(() => {
     const id = setInterval(() => {
       const nowSec = Math.floor(Date.now() / 1000);
       totpRemainSec = 30 - (nowSec % 30);
-      totpStep = Math.floor(nowSec / 30);
     }, 1000);
     return () => clearInterval(id);
   });
@@ -66,22 +66,12 @@
     ) {
       return false;
     }
-    return Boolean(acc.password_value);
+    return Boolean(acc.password_value || acc.password_hmac);
   }
 
   function hasTotpCredential(acc: QuickAddAccountRecord): boolean {
-    return acc.auth_method !== "phone_otp" && acc.auth_method !== "email_otp";
-  }
-
-  function deriveAccountTotp(acc: QuickAddAccountRecord, step: number): string {
-    const seed = `${acc.id}:${acc.platform_id}:${step}`;
-    let h = 2166136261;
-    for (let i = 0; i < seed.length; i += 1) {
-      h ^= seed.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    const code = String(Math.abs(h) % 1_000_000).padStart(6, "0");
-    return `${code.slice(0, 3)} ${code.slice(3)}`;
+    if (acc.auth_method === "phone_otp" || acc.auth_method === "email_otp") return false;
+    return Boolean(acc.totp_code);
   }
 
   let activeTab = $state<"recent" | "essentials">("recent");
@@ -161,11 +151,35 @@
   ];
 
   const scopedCards = $derived<StripCardItem[]>(
-    DEFAULT_CARDS.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
+    hasTauriRuntime()
+      ? vaultStore.hydratedCards
+          .filter((c) => appState.activeProfileId === "all" || c.profile_id === appState.activeProfileId)
+          .map((c) => ({
+            id: c.id,
+            bankName: c.bank_name,
+            tail4: c.last4,
+            exp: c.expiry,
+            cvv: c.has_cvv ? "•••" : "—",
+            zip: "—",
+            holder: c.holder,
+            network: c.network,
+            material: "obsidian",
+            physicalState: c.physical_state,
+          }))
+      : DEFAULT_CARDS.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
   );
 
   const scopedContacts = $derived<StripContactItem[]>(
-    DEFAULT_CONTACTS.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
+    hasTauriRuntime()
+      ? vaultStore.hydratedContacts
+          .filter((c) => appState.activeProfileId === "all" || c.profile_id === appState.activeProfileId)
+          .map((c) => ({
+            id: c.id,
+            kind: c.kind,
+            label: c.label,
+            rawValue: c.raw_value,
+          }))
+      : DEFAULT_CONTACTS.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
   );
 
   const allScopedAccounts = $derived(getScopedQuickAccounts(appState.activeProfileId));
@@ -188,7 +202,7 @@
     activeWifiQrId ? scopedEssentials.find((e) => e.id === activeWifiQrId && e.kind === "wifi") ?? null : null,
   );
   const activeWifiQr = $derived(
-    activeWifiCred ? generateWifiQrSvg(activeWifiCred, 152) : null,
+    activeWifiCred ? generateQrSvg(generateWifiQrSvg(activeWifiCred, 152).payload, 152, activeWifiCred.label) : null,
   );
 
   const auditReport = $derived(
@@ -226,12 +240,6 @@
       showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
       return;
     }
-    const raw =
-      field === "password"
-        ? (acc.password_value ?? "Pass#2026!9a")
-        : field === "totp"
-          ? deriveAccountTotp(acc, totpStep)
-          : (acc.login_identifier ?? acc.display_name);
     const label =
       field === "password"
         ? (zh ? "密码" : "Password")
@@ -240,6 +248,24 @@
           : (zh ? "账号" : "Login");
     const leaseKey = `acc:${acc.id}:${field}`;
     try {
+      if (hasTauriRuntime() && (field === "totp" || (field === "password" && !acc.password_value))) {
+        const res = await copyQuickAccessItem(acc.id, field);
+        if (!res.ok) throw new Error("copy_failed");
+        const ttlMs = (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000;
+        claimClipboardLease(leaseKey, ttlMs, `${acc.display_name} ${label}`);
+        showToast(`${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · ${res.ttl_secs || 30}s`);
+        return;
+      }
+      const raw =
+        field === "password"
+          ? acc.password_value
+          : field === "totp"
+            ? acc.totp_code
+            : (acc.login_identifier ?? acc.display_name);
+      if (!raw) {
+        showToast(zh ? "该条目尚未配置此凭据" : "Credential not configured");
+        return;
+      }
       const res = await privateCopy(
         { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
         `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
@@ -432,7 +458,7 @@
                 <span class="ov-totp-inline" data-slot="totp-code" title={hasTotpCredential(acc) ? (zh ? "稳态 2FA 动态码" : "Steady 2FA code") : (zh ? "无独立 2FA（验证码登录）" : "No standalone 2FA")}>
                   {#if hasTotpCredential(acc)}
                     <CountdownNumber
-                      value={fullMaskBlocked ? "••• •••" : deriveAccountTotp(acc, totpStep)}
+                      value={fullMaskBlocked ? "••• •••" : (acc.totp_code ?? "••• •••")}
                       remainingSec={totpRemainSec}
                       periodSec={30}
                       theme={appState.theme}
@@ -535,7 +561,18 @@
               </button>
             </div>
             <div class="ov-qr-frame">
-              {@html activeWifiQr.svg}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="152"
+                height="152"
+                viewBox="0 0 {activeWifiQr.viewBoxSize} {activeWifiQr.viewBoxSize}"
+                shape-rendering="crispEdges"
+                role="img"
+                aria-label={activeWifiCred.label}
+              >
+                <rect width={activeWifiQr.viewBoxSize} height={activeWifiQr.viewBoxSize} fill="#FFFFFF" />
+                <path d={activeWifiQr.pathD} fill="#141210" />
+              </svg>
             </div>
             <div class="ov-qr-foot">
               <span class="ov-qr-meta f-mono">{zh ? "本地离线矢量生成 · 0 外链" : "Offline local SVG · 0 external calls"}</span>
