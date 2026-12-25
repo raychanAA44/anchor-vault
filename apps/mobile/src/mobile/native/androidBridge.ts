@@ -4,6 +4,7 @@
  * 真机端由 Tauri 2.0 Android Plugin (Kotlin) 承接；
  * 容器/浏览器预览态严格走 LOCAL / DEVICE ONLY 仿真并写入可审计 DOM 遥测属性。
  */
+import { invoke } from "@tauri-apps/api/core";
 import { appState } from "@shared/stores/appState.svelte";
 import {
   advanceMobileAuditClockDays,
@@ -148,8 +149,19 @@ export function syncPhysicsAuditTelemetry(): void {
   setTelemetry("data-physics-budget-violations", String(getMotionBudgetViolationCount()));
 }
 
+let cachedAndroidVpnStatus: SystemVpnStatus = {
+  active: false,
+  transport: "none",
+  source: "android_connectivity_manager",
+};
+
 export function setFlagSecure(enabled: boolean): void {
   setTelemetry("data-android-flag-secure", enabled ? "enabled" : "disabled");
+  if (isTauriAndroidRuntime()) {
+    void invoke(KOTLIN_PLUGIN_METHODS.FLAG_SECURE, { enabled }).catch(() => {
+      setTelemetry("data-android-flag-secure", "plugin_unavailable");
+    });
+  }
 }
 
 /** Android 16 Progress-Style 倒计时通知接力（真机走 Notification.ProgressStyle，预览态写遥测） */
@@ -158,18 +170,50 @@ export function updateCountdownNotification(
   remainingSec: number,
   label: string,
 ): void {
+  const safeSec = Math.max(0, Math.round(remainingSec));
   setTelemetry(
     "data-android-progress-notif",
-    active ? `active:${Math.max(0, Math.round(remainingSec))}s:${label}` : "cleared",
+    active ? `active:${safeSec}s:${label}` : "cleared",
   );
+  if (isTauriAndroidRuntime()) {
+    void invoke(KOTLIN_PLUGIN_METHODS.PROGRESS_NOTIFICATION, {
+      active,
+      remainingSec: safeSec,
+      label,
+    }).catch(() => {
+      setTelemetry("data-android-progress-notif", "plugin_unavailable");
+    });
+  }
 }
 
-/** 系统 VPN 状态探测（真机走 ConnectivityManager.TRANSPORT_VPN，预览态由开关仿真） */
+/** 系统 VPN 状态探测（真机异步查 ConnectivityManager.TRANSPORT_VPN，失败回退 inactive；预览态由开关仿真） */
 export function getSystemVpnStatus(simulatedActive = false): SystemVpnStatus {
+  if (isTauriAndroidRuntime()) {
+    void invoke<Partial<SystemVpnStatus>>(KOTLIN_PLUGIN_METHODS.SYSTEM_VPN_STATUS, {})
+      .then((res) => {
+        const active = Boolean(res?.active);
+        cachedAndroidVpnStatus = {
+          active,
+          transport: active ? "tun_vpn" : "none",
+          source: "android_connectivity_manager",
+        };
+        setTelemetry("data-android-system-vpn", active ? "active" : "inactive");
+      })
+      .catch(() => {
+        cachedAndroidVpnStatus = {
+          active: false,
+          transport: "none",
+          source: "android_connectivity_manager",
+        };
+        setTelemetry("data-android-system-vpn", "plugin_unavailable");
+      });
+    setTelemetry("data-android-system-vpn", cachedAndroidVpnStatus.active ? "active" : "inactive");
+    return cachedAndroidVpnStatus;
+  }
   const status: SystemVpnStatus = {
     active: simulatedActive,
     transport: simulatedActive ? "tun_vpn" : "none",
-    source: isTauriAndroidRuntime() ? "android_connectivity_manager" : "local_preview_sim",
+    source: "local_preview_sim",
   };
   setTelemetry("data-android-system-vpn", status.active ? "active" : "inactive");
   return status;
@@ -188,25 +232,50 @@ export async function copySensitiveToClipboard(
     blockedCopyNotifier?.("防窥盾已锁定复制，请先解除防窥");
     return false;
   }
+  if (!plainValue) {
+    return false;
+  }
+
+  const ttlSeconds = Math.max(1, Math.round(durationMs / 1000));
+  if (isTauriAndroidRuntime()) {
+    try {
+      const res = await invoke<{ ok?: boolean }>(KOTLIN_PLUGIN_METHODS.SENSITIVE_CLIPBOARD_WRITE, {
+        text: plainValue,
+        label: leaseId,
+        ttlSeconds,
+      });
+      if (res?.ok !== true) {
+        triggerHaptic("error");
+        setTelemetry("data-android-sensitive-copy", "plugin_rejected");
+        return false;
+      }
+    } catch {
+      // 严禁在真机 Android 态降级写入未标记 EXTRA_IS_SENSITIVE 的 Web 剪贴板（Fail-Closed）
+      triggerHaptic("error");
+      setTelemetry("data-android-sensitive-copy", "plugin_unavailable");
+      return false;
+    }
+  } else {
+    try {
+      if (typeof navigator !== "undefined") {
+        // CLIPBOARD_NON_SENSITIVE_OK: non-tauri browser preview fallback only (Android runtime uses EXTRA_IS_SENSITIVE plugin)
+        await navigator.clipboard?.writeText?.(plainValue);
+      }
+    } catch {
+      // Headless / 沙箱环境降级静默处理，仍维持唯一租约仲裁
+    }
+  }
 
   sensitiveCopySeq += 1;
   setTelemetry("data-android-sensitive-copy", `true:${sensitiveCopySeq}`);
   setTelemetry("data-android-clipboard-lease", leaseId);
-  updateCountdownNotification(true, Math.round(durationMs / 1000), leaseId);
+  updateCountdownNotification(true, ttlSeconds, leaseId);
 
   if (!options?.skipLeaseClaim) {
     triggerHaptic("click");
     sharedClipboardLease.claim(leaseId, durationMs, `已隐私复制 ${leaseId}`);
   }
   syncPhysicsAuditTelemetry();
-
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(plainValue);
-    }
-  } catch {
-    // Headless / 沙箱环境降级静默处理，仍维持唯一租约仲裁
-  }
   return true;
 }
 
@@ -215,15 +284,41 @@ export function wipeSensitiveClipboard(reason = "锁屏或防窥已清空剪贴�
   setTelemetry("data-android-clipboard-lease", "wiped");
   updateCountdownNotification(false, 0, "");
   syncPhysicsAuditTelemetry();
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText("").catch(() => {});
+  if (isTauriAndroidRuntime()) {
+    void invoke(KOTLIN_PLUGIN_METHODS.SENSITIVE_CLIPBOARD_WIPE, { reason }).catch(() => {
+      setTelemetry("data-android-clipboard-lease", "wipe_plugin_unavailable");
+    });
+    return;
+  }
+  if (typeof navigator !== "undefined") {
+    // CLIPBOARD_NON_SENSITIVE_OK: non-tauri browser preview wipe fallback only
+    navigator.clipboard?.writeText?.("").catch(() => {});
   }
 }
 
 export async function requestBiometricUnlock(): Promise<BiometricResult> {
   triggerHaptic("click");
   if (isTauriAndroidRuntime()) {
-    return { ok: true, mode: "android_biometric_prompt" };
+    try {
+      const res = await invoke<Partial<BiometricResult>>(KOTLIN_PLUGIN_METHODS.BIOMETRIC_AUTH, {});
+      if (res?.ok === true) {
+        setTelemetry("data-android-biometric", "android_prompt_ok");
+        return { ok: true, mode: "android_biometric_prompt" };
+      }
+      const reason = typeof res?.reason === "string" && res.reason.trim()
+        ? res.reason.trim()
+        : "biometric_rejected";
+      setTelemetry("data-android-biometric", `rejected:${reason}`);
+      return { ok: false, mode: "android_biometric_prompt", reason };
+    } catch {
+      // P0 Fail-Closed：无原生插件或调用异常一律拒绝解锁，严禁短路返 ok: true
+      setTelemetry("data-android-biometric", "plugin_unavailable");
+      return {
+        ok: false,
+        mode: "android_biometric_prompt",
+        reason: "plugin_unavailable",
+      };
+    }
   }
   setTelemetry("data-android-biometric", "preview_sim_ok");
   return { ok: true, mode: "local_preview_sim" };
@@ -243,5 +338,10 @@ export function syncAutofillLightweightIndex(entries: AutofillIndexEntry[]): Aut
     entries,
   };
   setTelemetry("data-android-autofill-sync", `count=${entries.length};maxMb=10`);
+  if (isTauriAndroidRuntime()) {
+    void invoke(KOTLIN_PLUGIN_METHODS.AUTOFILL_INDEX_SYNC, { entries }).catch(() => {
+      setTelemetry("data-android-autofill-sync", "plugin_unavailable");
+    });
+  }
   return payload;
 }

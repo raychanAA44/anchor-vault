@@ -36,6 +36,7 @@ class AnchorAutofillService : AutofillService() {
         const val EXTRA_ENTITY_ID = "local.anchorvault.mobile.extra.ENTITY_ID"
         const val EXTRA_DOMAIN = "local.anchorvault.mobile.extra.DOMAIN"
         const val EXTRA_AUTOFILL_IDS = "local.anchorvault.mobile.extra.AUTOFILL_IDS"
+        const val EXTRA_AUTOFILL_KINDS = "local.anchorvault.mobile.extra.AUTOFILL_KINDS"
     }
 
     private data class Candidate(
@@ -51,6 +52,7 @@ class AnchorAutofillService : AutofillService() {
     ) {
         val candidates = LinkedHashMap<String, Candidate>()
         val autofillIds = ArrayList<AutofillId>()
+        val autofillKinds = ArrayList<String>()
         var key: ByteArray? = null
         var blob: ByteArray? = null
         try {
@@ -66,7 +68,7 @@ class AnchorAutofillService : AutofillService() {
                 roots = treeRoots,
             )
             val targetDomain = evaluation.targetDomain
-            if (!evaluation.allowed || targetDomain == null || evaluation.eligibleIds.isEmpty()) {
+            if (!evaluation.allowed || targetDomain == null || evaluation.eligibleFields.isEmpty()) {
                 Log.i(
                     TAG,
                     "FILL_POLICY allowed=false reason=${evaluation.rejectReason} ids=${evaluation.eligibleIds.size} samePkg=${structure.activityComponent?.packageName == applicationContext.packageName}",
@@ -74,7 +76,10 @@ class AnchorAutofillService : AutofillService() {
                 callback.onSuccess(null)
                 return
             }
-            autofillIds.addAll(evaluation.eligibleIds)
+            for (field in evaluation.eligibleFields) {
+                autofillIds.add(field.id)
+                autofillKinds.add(field.kind.name)
+            }
             val store = AnchorStrongBoxKeystore(applicationContext)
             val vaultId = store.loadVaultId()
             val loadedKey = store.loadAutofillIndexKey()
@@ -103,7 +108,7 @@ class AnchorAutofillService : AutofillService() {
         val response = FillResponse.Builder()
         var requestCode = 0
         for (candidate in candidates.values) {
-            response.addDataset(buildReadOnlyDataset(candidate, requestCode, autofillIds))
+            response.addDataset(buildReadOnlyDataset(candidate, requestCode, autofillIds, autofillKinds))
             requestCode++
         }
         callback.onSuccess(response.build())
@@ -187,6 +192,7 @@ class AnchorAutofillService : AutofillService() {
         candidate: Candidate,
         requestCode: Int,
         autofillIds: ArrayList<AutofillId>,
+        autofillKinds: ArrayList<String>,
     ): Dataset {
         val context: Context = applicationContext
         val presentation = RemoteViews(context.packageName, android.R.layout.simple_list_item_2)
@@ -197,6 +203,7 @@ class AnchorAutofillService : AutofillService() {
             .putExtra(EXTRA_ENTITY_ID, candidate.entityId)
             .putExtra(EXTRA_DOMAIN, candidate.domain)
             .putParcelableArrayListExtra(EXTRA_AUTOFILL_IDS, autofillIds)
+            .putStringArrayListExtra(EXTRA_AUTOFILL_KINDS, autofillKinds)
         val pendingIntent = PendingIntent.getActivity(
             context,
             requestCode,

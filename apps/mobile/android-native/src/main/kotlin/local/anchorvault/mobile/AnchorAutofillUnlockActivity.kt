@@ -38,7 +38,7 @@ class AnchorAutofillUnlockActivity : Activity() {
 
     private var pendingEntityId: String? = null
     private var pendingDomain: String? = null
-    private var pendingAutofillIds: ArrayList<AutofillId>? = null
+    private var pendingTargets: List<AnchorAutofillFillPlanner.FieldTarget<AutofillId>>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Must be the very first statement: block screenshots, screen recording and recents thumbnails.
@@ -61,19 +61,21 @@ class AnchorAutofillUnlockActivity : Activity() {
         val domain = launchIntent.getStringExtra(AnchorAutofillService.EXTRA_DOMAIN)
             ?.trim()?.lowercase(Locale.US)
         val autofillIds = readAutofillIds(launchIntent)
-        if (entityId.isNullOrEmpty() || domain.isNullOrEmpty() || autofillIds.isNullOrEmpty()) {
+        val autofillKinds = launchIntent.getStringArrayListExtra(AnchorAutofillService.EXTRA_AUTOFILL_KINDS)
+        if (entityId.isNullOrEmpty() || domain.isNullOrEmpty() ||
+            entityId.length > MAX_ENTITY_ID_CHARS || domain.length > MAX_DOMAIN_CHARS
+        ) {
             cancelAndFinish()
             return
         }
-        if (entityId.length > MAX_ENTITY_ID_CHARS || domain.length > MAX_DOMAIN_CHARS ||
-            autofillIds.size > MAX_AUTOFILL_IDS
-        ) {
+        val targets = AnchorAutofillFillPlanner.zipTargets(autofillIds, autofillKinds)
+        if (targets == null || targets.size > MAX_AUTOFILL_IDS) {
             cancelAndFinish()
             return
         }
         pendingEntityId = entityId
         pendingDomain = domain
-        pendingAutofillIds = autofillIds
+        pendingTargets = targets
         startStrongBiometricPrompt()
     }
 
@@ -120,8 +122,8 @@ class AnchorAutofillUnlockActivity : Activity() {
     private fun deliverSingleDataset() {
         val entityId = pendingEntityId
         val domain = pendingDomain
-        val autofillIds = pendingAutofillIds
-        if (entityId == null || domain == null || autofillIds == null || autofillIds.isEmpty()) {
+        val targets = pendingTargets
+        if (entityId == null || domain == null || targets.isNullOrEmpty()) {
             cancelAndFinish()
             return
         }
@@ -148,7 +150,12 @@ class AnchorAutofillUnlockActivity : Activity() {
                 cancelAndFinish()
                 return
             }
-            val dataset = buildSingleDataset(autofillIds, username, password)
+            val assignments = AnchorAutofillFillPlanner.planAssignments(targets, username, password)
+            if (assignments.isEmpty()) {
+                cancelAndFinish()
+                return
+            }
+            val dataset = buildSingleDataset(assignments)
             val result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
             setResult(RESULT_OK, result)
             clearPendingState()
@@ -178,9 +185,7 @@ class AnchorAutofillUnlockActivity : Activity() {
     }
 
     private fun buildSingleDataset(
-        autofillIds: ArrayList<AutofillId>,
-        username: String,
-        password: String,
+        assignments: List<AnchorAutofillFillPlanner.FillAssignment<AutofillId>>,
     ): Dataset {
         val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_2)
         presentation.setTextViewText(android.R.id.text1, "Anchor Vault")
@@ -190,16 +195,8 @@ class AnchorAutofillUnlockActivity : Activity() {
             .setMenuPresentation(presentation)
             .build()
         val builder = Dataset.Builder(presentations)
-        if (autofillIds.size >= 2) {
-            if (username.isNotEmpty()) {
-                builder.setField(autofillIds[0], fieldForText(username))
-            }
-            if (password.isNotEmpty()) {
-                builder.setField(autofillIds[1], fieldForText(password))
-            }
-        } else {
-            val value = if (password.isNotEmpty()) password else username
-            builder.setField(autofillIds[0], fieldForText(value))
+        for (assignment in assignments) {
+            builder.setField(assignment.id, fieldForText(assignment.value))
         }
         return builder.build()
     }
@@ -216,6 +213,6 @@ class AnchorAutofillUnlockActivity : Activity() {
     private fun clearPendingState() {
         pendingEntityId = null
         pendingDomain = null
-        pendingAutofillIds = null
+        pendingTargets = null
     }
 }

@@ -303,6 +303,7 @@
   }
 </script>
 
+<div class="nb-stack-host" data-notice-stack-host="true">
 {#if auditAlert}
   <div
     class="notice-bar audit-alert-bar"
@@ -580,14 +581,28 @@
     </div>
   {/if}
 {/if}
+</div>
 
 <AgenticAutofillBanner
   stacked={Boolean(auditAlertVisible || appState.notice || (activeMcpAuth && activeMcpSecs > 0))}
 />
 
 <style>
+  .nb-stack-host {
+    position: fixed;
+    top: var(--h-topbar);
+    left: 0;
+    right: 0;
+    z-index: var(--z-notice);
+    display: flex;
+    flex-direction: column;
+    pointer-events: none;
+  }
+  .nb-stack-host > * {
+    pointer-events: auto;
+  }
   .notice-bar {
-    position: fixed; top: var(--h-topbar); left: 0; right: 0; z-index: var(--z-notice);
+    position: relative; width: 100%; box-sizing: border-box;
     height: 38px; display: flex; align-items: center; gap: 10px;
     padding: 0 18px;
     background: var(--bg-1); border-bottom: 1px solid var(--err);
@@ -637,7 +652,7 @@
   .nb-btn:hover { border-color: var(--l-g); color: var(--gold); background: var(--act); }
   .nb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .nb-btn-gold { border-color: var(--l-g); color: var(--gold); }
-  .notice-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .notice-bar.stacked { top: auto; }
   .audit-alert-bar {
     border-bottom-color: var(--err);
     background: var(--bg-1);
@@ -658,7 +673,7 @@
     line-height: 1.5;
   }
   .mcp-auth-bar { border-bottom-color: var(--gold); box-shadow: inset 0 -1px 0 rgba(216, 166, 72, 0.22); }
-  .mcp-auth-bar.stacked { top: calc(var(--h-topbar) + 38px); }
+  .mcp-auth-bar.stacked { top: auto; }
   .nb-icon.mcp { color: var(--gold); }
   .nb-ttl { color: var(--gold); font-size: 11px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
   .nb-mask { color: var(--warn); font-size: 10.5px; flex-shrink: 0; }
@@ -669,11 +684,9 @@
   }
   .nb-close:hover { color: var(--t-1); }
   .nb-raw-panel {
-    position: fixed;
-    top: calc(var(--h-topbar) + 38px);
-    left: 0;
-    right: 0;
-    z-index: var(--z-notice);
+    position: relative;
+    width: 100%;
+    box-sizing: border-box;
     padding: 8px 18px 10px;
     background: var(--bg-2);
     border-bottom: 1px solid var(--l-g);
@@ -682,7 +695,7 @@
     gap: 6px;
   }
   .nb-raw-panel.stacked {
-    top: calc(var(--h-topbar) + 76px);
+    top: auto;
   }
   .nb-raw-head {
     display: flex;

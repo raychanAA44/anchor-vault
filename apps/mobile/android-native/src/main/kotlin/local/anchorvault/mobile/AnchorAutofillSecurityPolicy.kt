@@ -55,10 +55,16 @@ object AnchorAutofillSecurityPolicy {
         val children: List<AutofillTreeNode<T>> = emptyList(),
     )
 
+    data class EligibleField<T>(
+        val id: T,
+        val kind: AutofillFieldKind,
+    )
+
     data class AutofillEvaluation<T>(
         val allowed: Boolean,
         val targetDomain: String? = null,
         val eligibleIds: List<T> = emptyList(),
+        val eligibleFields: List<EligibleField<T>> = emptyList(),
         val rejectReason: RejectReason? = null,
     )
 
@@ -141,7 +147,8 @@ object AnchorAutofillSecurityPolicy {
             if (effectiveScheme != null && effectiveScheme != "https") {
                 hasInsecureScheme = true
             }
-            if (isSamePackageHarness && effectiveDomain != null && effectiveScheme != "https") {
+            // Fail-closed across all hosts (trusted browsers & harness): a webDomain without https scheme is insecure.
+            if (effectiveDomain != null && effectiveScheme != "https") {
                 hasInsecureScheme = true
             }
 
@@ -197,10 +204,7 @@ object AnchorAutofillSecurityPolicy {
             if (field.domain != primaryDomain) {
                 continue
             }
-            if (field.scheme != null && field.scheme != "https") {
-                return reject(RejectReason.INSECURE_SCHEME)
-            }
-            if (isSamePackageHarness && field.scheme != "https") {
+            if (field.scheme != "https") {
                 return reject(RejectReason.INSECURE_SCHEME)
             }
             when (field.kind) {
@@ -210,20 +214,32 @@ object AnchorAutofillSecurityPolicy {
             }
         }
 
-        val ordered = ArrayList<T>(MAX_AUTOFILL_IDS)
-        for (id in usernameIds + otherIds + passwordIds) {
-            if (ordered.size >= MAX_AUTOFILL_IDS) {
-                break
+        val orderedIds = ArrayList<T>(MAX_AUTOFILL_IDS)
+        val orderedFields = ArrayList<EligibleField<T>>(MAX_AUTOFILL_IDS)
+        val seenIds = LinkedHashSet<T>()
+        fun appendBucket(ids: Set<T>, kind: AutofillFieldKind) {
+            for (id in ids) {
+                if (orderedIds.size >= MAX_AUTOFILL_IDS) {
+                    return
+                }
+                if (seenIds.add(id)) {
+                    orderedIds.add(id)
+                    orderedFields.add(EligibleField(id = id, kind = kind))
+                }
             }
-            ordered.add(id)
         }
-        if (ordered.isEmpty()) {
+        appendBucket(usernameIds, AutofillFieldKind.USERNAME)
+        appendBucket(otherIds, AutofillFieldKind.OTHER)
+        appendBucket(passwordIds, AutofillFieldKind.PASSWORD)
+
+        if (orderedIds.isEmpty()) {
             return reject(RejectReason.NO_ELIGIBLE_FIELDS)
         }
         return AutofillEvaluation(
             allowed = true,
             targetDomain = primaryDomain,
-            eligibleIds = ordered,
+            eligibleIds = orderedIds,
+            eligibleFields = orderedFields,
             rejectReason = null,
         )
     }

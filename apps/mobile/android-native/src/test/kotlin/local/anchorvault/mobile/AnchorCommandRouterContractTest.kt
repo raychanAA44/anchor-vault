@@ -768,6 +768,92 @@ private fun testAutofillAdv21SecurityPolicy() {
     pass("ADV-21 AnchorAutofillSecurityPolicy matrix (6 scenarios)")
 }
 
+private fun testAutofillN1TwoStepPlannerAndNullSchemeFailClosed() {
+    val servicePkg = "local.anchorvault.mobile.harness"
+    val chromePkg = "com.android.chrome"
+
+    // 1. Trusted browser with webScheme == null -> fail-closed INSECURE_SCHEME (never assume https)
+    val nullSchemeChrome = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            id = "u1",
+            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+            webDomain = "accounts.example.com",
+            webScheme = null,
+            isFocused = true,
+        ),
+    )
+    val resNullScheme = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, nullSchemeChrome)
+    check(
+        !resNullScheme.allowed && resNullScheme.rejectReason == AnchorAutofillSecurityPolicy.RejectReason.INSECURE_SCHEME,
+        "trusted browser with null webScheme must reject fail-closed: $resNullScheme",
+    )
+
+    // 2. Two-step login step 1 (single USERNAME field): MUST fill username ONLY, NEVER password
+    val step1Tree = listOf(
+        AnchorAutofillSecurityPolicy.AutofillTreeNode(
+            id = "email_step1",
+            fieldKind = AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME,
+            webDomain = "accounts.example.com",
+            webScheme = "https",
+            isFocused = true,
+        ),
+    )
+    val resStep1 = AnchorAutofillSecurityPolicy.evaluate(servicePkg, chromePkg, step1Tree)
+    check(resStep1.allowed && resStep1.eligibleFields.size == 1, "step1 evaluation must pass: $resStep1")
+    check(resStep1.eligibleFields[0].kind == AnchorAutofillSecurityPolicy.AutofillFieldKind.USERNAME, "step1 kind must be USERNAME")
+
+    val step1Targets = AnchorAutofillFillPlanner.zipTargets(
+        resStep1.eligibleFields.map { it.id },
+        resStep1.eligibleFields.map { it.kind.name },
+    )
+    check(step1Targets != null && step1Targets.size == 1, "zipTargets step1 must succeed")
+    val step1Plan = AnchorAutofillFillPlanner.planAssignments(step1Targets!!, "alice@example.com", "SuperSecret!99")
+    check(
+        step1Plan.size == 1 &&
+            step1Plan[0].id == "email_step1" &&
+            step1Plan[0].value == "alice@example.com",
+        "two-step username page must NEVER leak password: $step1Plan",
+    )
+
+    // 2b. Single USERNAME field when username is blank & password is non-empty -> empty plan (fail-closed)
+    val blankUserPlan = AnchorAutofillFillPlanner.planAssignments(step1Targets, "", "SuperSecret!99")
+    check(blankUserPlan.isEmpty(), "blank username on USERNAME field must NOT fall back to password: $blankUserPlan")
+
+    // 3. Two-step login step 2 (single PASSWORD field): fills password ONLY
+    val step2Targets = AnchorAutofillFillPlanner.zipTargets(listOf("pwd_step2"), listOf("PASSWORD"))!!
+    val step2Plan = AnchorAutofillFillPlanner.planAssignments(step2Targets, "alice@example.com", "SuperSecret!99")
+    check(
+        step2Plan.size == 1 &&
+            step2Plan[0].id == "pwd_step2" &&
+            step2Plan[0].value == "SuperSecret!99",
+        "step2 password page must fill password: $step2Plan",
+    )
+
+    // 4. Reversed order [PASSWORD, USERNAME] + OTHER field: matches strictly by kind, skips OTHER
+    val mixedTargets = AnchorAutofillFillPlanner.zipTargets(
+        listOf("f_pwd", "f_other", "f_user"),
+        listOf("PASSWORD", "OTHER", "USERNAME"),
+    )!!
+    val mixedPlan = AnchorAutofillFillPlanner.planAssignments(mixedTargets, "alice@example.com", "SuperSecret!99")
+    check(
+        mixedPlan.size == 2 &&
+            mixedPlan.any { it.id == "f_pwd" && it.value == "SuperSecret!99" } &&
+            mixedPlan.any { it.id == "f_user" && it.value == "alice@example.com" } &&
+            mixedPlan.none { it.id == "f_other" },
+        "semantic kind matching must ignore position and skip OTHER: $mixedPlan",
+    )
+
+    // 5. zipTargets fail-closed on missing / mismatched / unknown / oversized kinds
+    check(AnchorAutofillFillPlanner.zipTargets(listOf("a"), null) == null, "null kinds must fail closed")
+    check(AnchorAutofillFillPlanner.zipTargets(listOf("a", "b"), listOf("USERNAME")) == null, "size mismatch must fail closed")
+    check(AnchorAutofillFillPlanner.zipTargets(listOf("a"), listOf("BOGUS")) == null, "unknown kind must fail closed")
+    val tooManyIds = (1..33).map { "id_$it" }
+    val tooManyKinds = (1..33).map { "USERNAME" }
+    check(AnchorAutofillFillPlanner.zipTargets(tooManyIds, tooManyKinds) == null, ">32 targets must fail closed")
+
+    pass("N1 AnchorAutofillFillPlanner two-step & null webScheme fail-closed")
+}
+
 fun main() {
     testBiometric()
     testFlagSecure()
@@ -780,5 +866,6 @@ fun main() {
     testDecodeSdJwt()
     testAllCommandsAndFailClosed()
     testAutofillAdv21SecurityPolicy()
+    testAutofillN1TwoStepPlannerAndNullSchemeFailClosed()
     println("ALL_ROUTER_CONTRACT_TESTS_PASSED cases=$passedCases")
 }
