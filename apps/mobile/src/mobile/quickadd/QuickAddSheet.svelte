@@ -134,8 +134,12 @@
         vaultStore.profiles.find((p) => p.is_default)?.id ||
         vaultStore.profiles[0]?.id ||
         "prof_main";
+      // 严守同档案作用域：仅匹配当前 targetProfileId 下已有 Wi-Fi，避免跨档案定位空命中
       const existing = vaultStore.essentials.find(
-        (e) => e.kind === "wifi" && (e.ssid === ssid || e.label === ssid),
+        (e) =>
+          e.kind === "wifi" &&
+          e.profile_id === targetProfileId &&
+          (e.ssid === ssid || e.label === ssid),
       );
       const saved =
         existing ??
@@ -161,8 +165,8 @@
       triggerHaptic("click");
       showMobileToast(
         existing
-          ? `已定位已有 Wi-Fi「${ssid}」于日用凭据`
-          : `已登记 Wi-Fi「${ssid}」并直达日用凭据（密码请安全补录）`,
+          ? `已定位当前档案 Wi-Fi「${ssid}」于日用凭据`
+          : `已在当前会话登记 Wi-Fi「${ssid}」并直达日用凭据（密码请安全补录）`,
         "success",
       );
       return;
