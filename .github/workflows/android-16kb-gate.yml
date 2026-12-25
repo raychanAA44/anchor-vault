@@ -127,7 +127,7 @@ jobs:
           ls -lh target/aarch64-linux-android/release/libanchor_mobile_ffi.a \
                  target/x86_64-linux-android/release/libanchor_mobile_ffi.a
 
-      - name: Assemble :demo-harness Debug & Release APKs + unit tests
+      - name: Assemble :demo-harness Debug & Release APKs + unit tests + JVM N1/ADV-21 contract matrix
         env:
           ANCHOR_MOBILE_FFI_TARGET_DIR: ${{ github.workspace }}/target
         run: |
@@ -136,6 +136,13 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :testDebugUnitTest :demo-harness:assembleDebug :demo-harness:assembleRelease \
             --no-daemon --console=plain
+          GRADLE_CACHE="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+          KOTLIN_STDLIB="$(find "$GRADLE_CACHE/org.jetbrains.kotlin/kotlin-stdlib" -name 'kotlin-stdlib-*.jar' ! -name '*sources*' ! -name '*javadoc*' ! -name '*jdk7*' ! -name '*jdk8*' | sort -V | tail -n 1)"
+          ORG_JSON="$(find "$GRADLE_CACHE/org.json/json" -name 'json-*.jar' ! -name '*sources*' ! -name '*javadoc*' | sort -V | tail -n 1)"
+          CP="build/tmp/kotlin-classes/debugUnitTest:build/tmp/kotlin-classes/debug:$KOTLIN_STDLIB:$ORG_JSON"
+          JVM_OUT="$(java -cp "$CP" local.anchorvault.mobile.AnchorCommandRouterContractTestKt)"
+          echo "$JVM_OUT"
+          echo "$JVM_OUT" | grep -q 'ALL_ROUTER_CONTRACT_TESTS_PASSED cases=12'
 
       - name: Enforce 5-permission, zipalign -P 16, apksigner, stripped 16KB ELF & 8-JNI gates
         run: |
