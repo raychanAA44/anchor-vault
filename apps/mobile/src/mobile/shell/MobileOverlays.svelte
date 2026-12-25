@@ -167,15 +167,19 @@
     const rec = parsed as Record<string, unknown>;
     const kind = String(rec.kind ?? "").toLowerCase();
     if (kind === "otpauth" || kind === "totp") {
+      // 严禁把 HOTP 误标为 TOTP（AnchorAndroidPlugin.kt 返回 type = "totp" | "hotp"）
+      const otpType = String(rec.type ?? "totp").toLowerCase();
+      if (otpType !== "totp") return null;
       const issuer = String(rec.issuer ?? "").trim();
       const accountLabel = String(rec.account ?? rec.label ?? "").trim();
       const matched = resolvePlatformByDomainOrName(issuer || accountLabel);
+      const rawSecret = typeof rec.secret === "string" ? rec.secret.trim() : "";
       return {
         kind: "totp",
         issuer: issuer || matched?.display_name || "2FA",
         accountLabel,
         platformId: matched?.id,
-        hasSecret: Boolean(rec.hasSecret ?? rec.secretPresent ?? true),
+        hasSecret: Boolean(rec.hasSecret ?? rec.secretPresent ?? rawSecret.length > 0),
         scannedAtMs: Date.now(),
       };
     }
@@ -183,13 +187,15 @@
       const ssid = String(rec.ssid ?? "").trim();
       if (!ssid) return null;
       const security = String(rec.security ?? rec.authType ?? "WPA").trim() || "WPA";
+      // 对齐 Kotlin parseWifi 返回的可选 password 字段，仅取存在性布尔值，绝不将明文写入全局状态
+      const rawPwd = typeof rec.password === "string" ? rec.password : "";
       return {
         kind: "wifi",
         issuer: ssid,
         accountLabel: security,
         wifiSsid: ssid,
         wifiSecurity: security,
-        hasSecret: Boolean(rec.hasPassword ?? rec.hasSecret ?? false),
+        hasSecret: Boolean(rec.hasPassword ?? rec.hasSecret ?? rawPwd.length > 0),
         scannedAtMs: Date.now(),
       };
     }
@@ -213,8 +219,14 @@
   async function acceptQrRaw(raw: string): Promise<boolean> {
     const trimmed = raw.trim();
     if (!trimmed) {
-      qrScanError = "请先粘贴 otpauth:// 或 WIFI: 二维码内容";
+      qrScanError = "请先粘贴 otpauth://totp/ 或 WIFI: 二维码内容";
       triggerHaptic("error");
+      return false;
+    }
+    if (/^otpauth:\/\/hotp\//i.test(trimmed)) {
+      qrScanError = "暂不支持 HOTP 二维码，目前仅支持 TOTP (otpauth://totp/) 与 WIFI: 码";
+      triggerHaptic("error");
+      showMobileToast("暂不支持 HOTP 二维码", "warn", 2200);
       return false;
     }
     qrScanBusy = true;
@@ -581,7 +593,7 @@
 <DetentSheet
   open={topSheet === "qr_scanner"}
   title="扫 2FA / Wi-Fi 二维码"
-  subtitle="真机调用系统相机 · 离线预览可粘贴或演练"
+  subtitle="离线解析 TOTP / Wi-Fi 载荷 · 实景相机取景待主壳接入"
   initialDetent={65}
   onClose={() => {
     qrManualPayload = "";
@@ -592,7 +604,7 @@
 >
   <div class="space-y-3 py-2">
     <p class="text-[13px]" style="color: var(--ink-secondary);">
-      真机运行时打开系统相机扫码；浏览器预览无相机时，请粘贴码内容或一键演练。识别成功后先关闭本页，再进入速录晶片回填，密钥不落盘展示。
+      粘贴 otpauth://totp/ 或 WIFI: 载荷即可通过原生/本地解析器生成结果晶片（实景 CameraX 取景待主壳接入）；识别后先关闭本页再进入速录确认，密钥不入全局状态。
     </p>
     <button
       type="button"
@@ -602,7 +614,7 @@
       disabled={qrScanBusy}
       data-qr-native-scan
     >
-      {qrScanBusy ? "正在打开真机相机…" : "打开真机相机扫码"}
+      {qrScanBusy ? "正在调用原生解析…" : "调用原生解析器（需先粘贴载荷）"}
     </button>
 
     <input

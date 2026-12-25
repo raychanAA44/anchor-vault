@@ -56,7 +56,7 @@ export interface CloseGuardPromptState {
 }
 
 export interface LifecycleHandlers {
-  onLockAndErase: (morphWindow: boolean) => Promise<void> | void;
+  onLockAndErase: (morphWindow: boolean) => Promise<boolean | void> | boolean | void;
   onPromptCloseConfirm: (dirtyLabels: string[]) => void;
   onTouchActivity?: () => void;
 }
@@ -126,7 +126,7 @@ export async function handleVisibilityOrBlurChange(
 export async function handleBeforeWindowClose(
   handlers: LifecycleHandlers,
   options?: { forceDiscard?: boolean },
-): Promise<"prompted" | "tray" | "quit"> {
+): Promise<"prompted" | "tray" | "quit" | "lock_failed"> {
   const forceDiscard = Boolean(options?.forceDiscard);
   if (!forceDiscard && !appState.locked) {
     const dirty = getActiveDirtyGuards();
@@ -142,14 +142,23 @@ export async function handleBeforeWindowClose(
 
   if (appState.closeAction === "tray") {
     if (appState.lockOnMinimize && !appState.locked) {
-      await handlers.onLockAndErase(false);
+      const lockedOk = await handlers.onLockAndErase(false);
+      // 后端未确认落锁时绝不假锁屏或隐藏常驻窗口，让用户看到失败告警
+      if (lockedOk === false || !appState.locked) {
+        return "lock_failed";
+      }
     }
     await hideWindowToTray();
     return "tray";
   }
 
-  // closeAction === "lock_quit"：强制落锁擦除内存并彻底销毁窗口
-  await handlers.onLockAndErase(false);
+  // closeAction === "lock_quit"：强制落锁擦除内存并彻底销毁窗口（落锁未确认则中止销毁）
+  if (!appState.locked) {
+    const lockedOk = await handlers.onLockAndErase(false);
+    if (lockedOk === false || !appState.locked) {
+      return "lock_failed";
+    }
+  }
   await destroyWindow();
   return "quit";
 }

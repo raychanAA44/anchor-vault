@@ -267,11 +267,9 @@
   }
 
   const lifecycleHandlers = {
-    onLockAndErase: async (morphWindow: boolean) => {
-      if (hasTauriRuntime()) {
-        await lockVault().catch(() => null);
-      }
-      handleVaultLocked(morphWindow);
+    onLockAndErase: async (morphWindow: boolean): Promise<boolean> => {
+      // 严守唯一锁定总线：关窗托盘与落锁退出均走 triggerManualLock() 等待后端确认，绝不吞错假锁
+      return triggerManualLock(morphWindow);
     },
     onPromptCloseConfirm: (dirtyLabels: string[]) => {
       closeGuardPrompt = { open: true, dirtyLabels };
@@ -298,22 +296,22 @@
   /** 锁定请求在途标记：防连按 ⌘L / Ctrl+L 重复派发 vault_lock。 */
   let lockInFlight = false;
 
-  /** 手动锁定：Tauri 内必须以后端落锁确认为准；失败绝不吞异常，也绝不用假锁屏盖住错误。 */
-  async function triggerManualLock(): Promise<void> {
-    if (lockInFlight) return;
+  /** 统一锁定总线执行器：Tauri 内必须以后端落锁确认为准；失���绝不吞异常，也绝不用假锁屏盖住错误。 */
+  async function triggerManualLock(morphWindow = true): Promise<boolean> {
+    if (lockInFlight) return false;
     lockInFlight = true;
     try {
       if (!hasTauriRuntime()) {
         // 纯浏览器预览：无后端可调，沿用前端落锁擦除 + 既有提示键。
-        handleVaultLocked();
-        return;
+        handleVaultLocked(morphWindow);
+        return true;
       }
       let failure = "";
       try {
         const res = await lockVault();
         if (res?.locked === true) {
-          handleVaultLocked();
-          return;
+          handleVaultLocked(morphWindow);
+          return true;
         }
         failure = res
           ? (appState.lang === "zh" ? "金库未能确认锁定，请重试" : "Vault did not confirm lock, please retry")
@@ -332,6 +330,7 @@
         retry: true,
       });
       showToast(`${appState.lang === "zh" ? "锁定失败" : "Lock failed"} · ${reason}`);
+      return false;
     } finally {
       lockInFlight = false;
     }
@@ -361,7 +360,7 @@
   onMount(() => {
     isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
     applyPhysicsCssVars(document.documentElement, "desktop");
-    registerVaultLockHandler(triggerManualLock);
+    registerVaultLockHandler(async () => { await triggerManualLock(true); });
     const unsubVisBlur = subscribeVisibilityBlur((hidden) => {
       if (hidden) {
         clearClipboardLease();
