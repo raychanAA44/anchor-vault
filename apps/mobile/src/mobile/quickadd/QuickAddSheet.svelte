@@ -4,8 +4,8 @@
   import QrResultChip from "@mobile/primitives/QrResultChip.svelte";
   import { listAllPlatforms, getPlatformSpec } from "@shared/registry/platformRegistry";
   import { AUTH_PARADIGM_META, resolvePlatformPolicyDefaults } from "@shared/registry/platformPolicies";
-  import { vaultStore, quickAddAccount } from "@shared/stores/vaultStore.svelte";
-  import type { AccountAuthMethod } from "@shared/types";
+  import { vaultStore, quickAddAccount, upsertEssential } from "@shared/stores/vaultStore.svelte";
+  import type { AccountAuthMethod, WifiSecurityType } from "@shared/types";
   import { mobileAssetsStore } from "@mobile/stores/mobileAssetsStore.svelte";
   import {
     mobileState,
@@ -120,11 +120,52 @@
       triggerHaptic("click");
       showMobileToast("已回填扫码平台与账号", "success");
     } else {
+      const ssid = (scan.wifiSsid || scan.issuer || "Wi-Fi").trim();
+      const rawSec = (scan.wifiSecurity || "WPA").toUpperCase();
+      const sec: WifiSecurityType =
+        rawSec === "WEP"
+          ? "WEP"
+          : rawSec === "NOPASS" || rawSec === "OPEN" || rawSec === "NONE"
+            ? "nopass"
+            : "WPA";
+      const targetProfileId =
+        chosenProfileId ||
+        mobileState.activeProfileId ||
+        vaultStore.profiles.find((p) => p.is_default)?.id ||
+        vaultStore.profiles[0]?.id ||
+        "prof_main";
+      const existing = vaultStore.essentials.find(
+        (e) => e.kind === "wifi" && (e.ssid === ssid || e.label === ssid),
+      );
+      const saved =
+        existing ??
+        upsertEssential({
+          id: `ess_wifi_qr_${Date.now()}`,
+          profile_id: targetProfileId,
+          kind: "wifi",
+          label: ssid,
+          ssid,
+          wifi_security: sec,
+          // 严守零明文滞留红线：扫码摘要不含原始密码，空串占位由用户在日用凭据区安全补录
+          secret_value: "",
+          pinned_home: false,
+          updated_at: new Date().toISOString(),
+          ext_fields: { note: "扫码导入 Wi-Fi 摘要（安全红线：密码未随摘要滞留，请于本机安全补录）" },
+        });
+      clearPendingQrScan();
+      closeTopSheet();
+      mobileState.activeTab = "vault";
+      mobileState.vaultSubTab = "directory";
+      mobileState.vaultBaseSection = "essentials";
+      mobileState.selectedWifiId = saved.id;
       triggerHaptic("click");
       showMobileToast(
-        `已识别 Wi-Fi「${scan.wifiSsid || scan.issuer}」，密码不落盘，请到 Wi-Fi 区保存`,
+        existing
+          ? `已定位已有 Wi-Fi「${ssid}」于日用凭据`
+          : `已登记 Wi-Fi「${ssid}」并直达日用凭据（密码请安全补录）`,
         "success",
       );
+      return;
     }
     clearPendingQrScan();
   }

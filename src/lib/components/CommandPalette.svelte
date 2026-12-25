@@ -6,9 +6,9 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { appState, showToast } from "../stores/appState.svelte";
+  import { appState, requestVaultLock, showToast } from "../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
-  import { hasTauriRuntime, lockVault, reset as resetVaultStore, privateCopy, setVaultSubView } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, privateCopy, setVaultSubView } from "../stores/vaultStore.svelte";
   import {
     openDocumentPrivacyDrawer,
     openDrawer,
@@ -231,12 +231,8 @@
     {
       id: "ac-lock", group: "action", label: t("k_lock"), hint: modCombo("L"),
       action: () => {
-        if (hasTauriRuntime()) {
-          void lockVault().catch(() => {});
-        }
-        resetVaultStore();
-        appState.locked = true;
-        showToast(t("lock_locked_toast"));
+        // 严守唯一全局锁定总线：由 App.svelte triggerManualLock() 统一 await 后端锁并执行全链清零，杜绝假锁屏
+        void requestVaultLock();
       },
     },
   ]);

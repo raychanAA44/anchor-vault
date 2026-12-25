@@ -162,14 +162,41 @@
     return null;
   }
 
-  function acceptQrRaw(raw: string): boolean {
-    const scan = parseQrPayload(raw);
-    if (!scan) {
-      qrScanError = "未识别该码内容，仅支持 otpauth:// 2FA 与 WIFI: 码";
-      triggerHaptic("error");
-      showMobileToast("未识别的二维码内容", "warn", 2200);
-      return false;
+  function mapNativeParsedQr(parsed: unknown): PendingQrScanResult | null {
+    if (!parsed || typeof parsed !== "object") return null;
+    const rec = parsed as Record<string, unknown>;
+    const kind = String(rec.kind ?? "").toLowerCase();
+    if (kind === "otpauth" || kind === "totp") {
+      const issuer = String(rec.issuer ?? "").trim();
+      const accountLabel = String(rec.account ?? rec.label ?? "").trim();
+      const matched = resolvePlatformByDomainOrName(issuer || accountLabel);
+      return {
+        kind: "totp",
+        issuer: issuer || matched?.display_name || "2FA",
+        accountLabel,
+        platformId: matched?.id,
+        hasSecret: Boolean(rec.hasSecret ?? rec.secretPresent ?? true),
+        scannedAtMs: Date.now(),
+      };
     }
+    if (kind === "wifi") {
+      const ssid = String(rec.ssid ?? "").trim();
+      if (!ssid) return null;
+      const security = String(rec.security ?? rec.authType ?? "WPA").trim() || "WPA";
+      return {
+        kind: "wifi",
+        issuer: ssid,
+        accountLabel: security,
+        wifiSsid: ssid,
+        wifiSecurity: security,
+        hasSecret: Boolean(rec.hasPassword ?? rec.hasSecret ?? false),
+        scannedAtMs: Date.now(),
+      };
+    }
+    return null;
+  }
+
+  function finishQrAccept(scan: PendingQrScanResult): boolean {
     qrScanError = "";
     qrManualPayload = "";
     closeTopSheet();
@@ -177,48 +204,63 @@
     openSheet("quick_add");
     triggerHaptic("click");
     showMobileToast(
-      scan.kind === "totp" ? "已识别 2FA 令牌，进入速录回填" : "已识别 Wi-Fi 凭据，进入速录",
+      scan.kind === "totp" ? "已识别 2FA 令牌，进入速录回填" : "已识别 Wi-Fi 摘要，进入晶片确认",
       "success",
     );
     return true;
   }
 
-  async function invokeNativeScan(): Promise<void> {
+  async function acceptQrRaw(raw: string): Promise<boolean> {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      qrScanError = "请先粘贴 otpauth:// 或 WIFI: 二维码内容";
+      triggerHaptic("error");
+      return false;
+    }
     qrScanBusy = true;
     qrScanError = "";
     try {
-      if (!isTauriAndroidRuntime()) {
-        qrScanError = "当前为离线预览，无法打开真机相机；请粘贴码内容或点演练";
-        triggerHaptic("error");
-        showMobileToast("无真机相机：请手动粘贴或演练扫码", "warn", 2200);
-        return;
+      let scan: PendingQrScanResult | null = null;
+      // 对齐 Kotlin AnchorAndroidCommandRouter.openQrScanner(rawPayload) 契约：真机传 rawPayload 走原生解析
+      if (isTauriAndroidRuntime()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const nativeRes = await invoke<unknown>(KOTLIN_PLUGIN_METHODS.CAMERAX_SCAN, {
+          rawPayload: trimmed,
+        });
+        scan = mapNativeParsedQr(nativeRes) ?? parseQrPayload(trimmed);
+      } else {
+        scan = parseQrPayload(trimmed);
       }
-      const { invoke } = await import("@tauri-apps/api/core");
-      const raw = await invoke<unknown>(KOTLIN_PLUGIN_METHODS.CAMERAX_SCAN);
-      const text =
-        typeof raw === "string"
-          ? raw
-          : raw && typeof raw === "object"
-            ? String(
-                (raw as Record<string, unknown>).raw ??
-                  (raw as Record<string, unknown>).text ??
-                  (raw as Record<string, unknown>).payload ??
-                  "",
-              )
-            : "";
-      if (!text) {
-        qrScanError = "真机相机未返回码内容，请重试或手动粘贴";
+      if (!scan) {
+        qrScanError = "未识别该码内容，仅支持 otpauth:// 2FA 与 WIFI: 码";
         triggerHaptic("error");
-        return;
+        showMobileToast("未识别的二维码内容", "warn", 2200);
+        return false;
       }
-      acceptQrRaw(text);
+      return finishQrAccept(scan);
     } catch {
-      qrScanError = "真机相机调用失败，请重试或手动粘贴码内容";
+      const fallback = parseQrPayload(trimmed);
+      if (fallback) return finishQrAccept(fallback);
+      qrScanError = "原生二维码解析失败，请核对 otpauth:// 或 WIFI: 格式";
       triggerHaptic("error");
-      showMobileToast("真机相机未返回结果", "warn", 2200);
+      showMobileToast("二维码解析失败", "warn", 2200);
+      return false;
     } finally {
       qrScanBusy = false;
     }
+  }
+
+  async function invokeNativeScan(): Promise<void> {
+    if (qrManualPayload.trim()) {
+      await acceptQrRaw(qrManualPayload);
+      return;
+    }
+    // 对齐后端契约：openQrScanner 需传入 rawPayload，严禁无参盲调；CameraX 实景取景器待主壳挂载后接入
+    qrScanError = isTauriAndroidRuntime()
+      ? "原生解析器需传入扫码内容：请粘贴 otpauth:// 或 WIFI: 载荷后再点解析（实景相机取景待主壳接入）"
+      : "当前为离线预览，无法打开真机相机；请粘贴码内容或点下方演练";
+    triggerHaptic("error");
+    showMobileToast("请粘贴二维码内容或点演练", "warn", 2200);
   }
 
   function startColdStartDrill(): void {
@@ -575,7 +617,7 @@
       type="button"
       class="touch-target w-full rounded-2xl border font-semibold text-[13.5px] m3-press"
       style="background-color: var(--surface-elevated); border-color: var(--accent); color: var(--accent);"
-      onclick={() => acceptQrRaw(qrManualPayload)}
+      onclick={() => void acceptQrRaw(qrManualPayload)}
       data-qr-manual-parse
     >
       解析并进入速录回填
@@ -586,7 +628,7 @@
         type="button"
         class="touch-target rounded-2xl border text-[13px] font-semibold m3-press"
         style="background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
-        onclick={() => acceptQrRaw(DRILL_TOTP)}
+        onclick={() => void acceptQrRaw(DRILL_TOTP)}
         data-qr-drill-totp
       >
         演练 2FA 码
@@ -595,7 +637,7 @@
         type="button"
         class="touch-target rounded-2xl border text-[13px] font-semibold m3-press"
         style="background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
-        onclick={() => acceptQrRaw(DRILL_WIFI)}
+        onclick={() => void acceptQrRaw(DRILL_WIFI)}
         data-qr-drill-wifi
       >
         演练 Wi-Fi 码

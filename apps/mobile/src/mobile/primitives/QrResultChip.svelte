@@ -70,7 +70,7 @@
       onclick={onApply}
       data-qr-apply
     >
-      一键填充
+      {isWifi ? "存入并直达 Wi-Fi 区" : "一键填充"}
     </button>
     <button
       type="button"
