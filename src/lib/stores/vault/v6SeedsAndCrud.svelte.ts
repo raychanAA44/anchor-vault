@@ -268,29 +268,39 @@ export function deleteProfile(profileId: string): boolean {
   }
   return true;
 }
-export function upsertEssential(cred: EssentialCredential): EssentialCredential {
-  const prevEssentials = [...vaultStore.essentials];
-  const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
+function applyEssentialToStore(stamped: EssentialCredential): void {
   const idx = vaultStore.essentials.findIndex((e) => e.id === stamped.id);
   if (idx >= 0) {
     vaultStore.essentials = vaultStore.essentials.map((e, i) => (i === idx ? stamped : e));
   } else {
     vaultStore.essentials = [stamped, ...vaultStore.essentials];
   }
+}
+function essentialV6Payload(stamped: EssentialCredential) {
+  const noteParts = [
+    typeof stamped.ext_fields?.note === "string" ? stamped.ext_fields.note : "",
+    typeof stamped.ext_fields?.location === "string" ? stamped.ext_fields.location : "",
+  ].filter((s) => s.trim().length > 0);
+  return {
+    id: stamped.id,
+    profile_id: stamped.profile_id,
+    kind: stamped.kind,
+    display_name: stamped.label,
+    pinned_home: stamped.pinned_home,
+    ssid: stamped.ssid,
+    wifi_security: stamped.wifi_security,
+    wifi_hidden: stamped.hidden,
+    secret_value: stamped.secret_value || undefined,
+    note: noteParts.length > 0 ? noteParts.join(" · ") : undefined,
+  };
+}
+export function upsertEssential(cred: EssentialCredential): EssentialCredential {
+  const prevEssentials = [...vaultStore.essentials];
+  const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
+  applyEssentialToStore(stamped);
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
-    void upsertEssentialV6({
-      id: stamped.id,
-      profile_id: stamped.profile_id,
-      kind: stamped.kind,
-      display_name: stamped.label,
-      pinned_home: stamped.pinned_home,
-      ssid: stamped.ssid,
-      wifi_security: stamped.wifi_security,
-      wifi_hidden: stamped.hidden,
-      secret_value: stamped.secret_value || undefined,
-      note: typeof stamped.ext_fields?.note === "string" ? stamped.ext_fields.note : undefined,
-    }).then((ack) => {
+    void upsertEssentialV6(essentialV6Payload(stamped)).then((ack) => {
       if (epoch === sessionEpoch && ack?.entity_id && ack.entity_id !== stamped.id) {
         vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? { ...e, id: ack.entity_id } : e));
       }
@@ -301,6 +311,29 @@ export function upsertEssential(cred: EssentialCredential): EssentialCredential 
     });
   }
   return stamped;
+}
+/** 等待 SQLCipher 真实持久化回执；失败时回滚并返回 null（供表单显式等待与报错）。 */
+export async function upsertEssentialAsync(cred: EssentialCredential): Promise<EssentialCredential | null> {
+  const prevEssentials = [...vaultStore.essentials];
+  const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
+  applyEssentialToStore(stamped);
+  if (!hasTauriRuntime()) return stamped;
+  const epoch = sessionEpoch;
+  try {
+    const ack = await upsertEssentialV6(essentialV6Payload(stamped));
+    if (epoch !== sessionEpoch) return null;
+    if (ack?.entity_id && ack.entity_id !== stamped.id) {
+      const persisted: EssentialCredential = { ...stamped, id: ack.entity_id };
+      vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? persisted : e));
+      return persisted;
+    }
+    return stamped;
+  } catch (err) {
+    reportV6WriteFailure(err, () => {
+      if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;
+    });
+    return null;
+  }
 }
 export function deleteEssential(id: string): boolean {
   const prevEssentials = [...vaultStore.essentials];

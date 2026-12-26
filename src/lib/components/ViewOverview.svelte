@@ -34,6 +34,7 @@
     type StripContactItem,
   } from "./overview/ProfileAssetStrip.svelte";
   import StarterChecklist from "./overview/StarterChecklist.svelte";
+  import EssentialCreatePopover from "./overview/EssentialCreatePopover.svelte";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
   import VaultIcon from "./VaultIcon.svelte";
@@ -78,13 +79,23 @@
   let activeTab = $state<"recent" | "essentials">("recent");
   let selectedFilterId = $state<string | null>(null);
   let activeWifiQrId = $state<string | null>(null);
+  let essentialPopoverOpen = $state(false);
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
 
   $effect(() => {
     if (fullMaskBlocked && activeWifiQrId !== null) {
       activeWifiQrId = null;
     }
+    if (fullMaskBlocked && essentialPopoverOpen) {
+      essentialPopoverOpen = false;
+    }
   });
+
+  const essentialTargetProfileId = $derived(
+    appState.activeProfileId !== "all"
+      ? appState.activeProfileId
+      : (vaultStore.profiles.find((p) => p.is_default)?.id ?? vaultStore.profiles[0]?.id ?? "prof_main"),
+  );
 
   const tabItems = $derived([
     { key: "recent", label: zh ? "最近常用" : "Recent" },
@@ -193,10 +204,10 @@
   async function copyAccountSecret(
     acc: QuickAddAccountRecord,
     field: "password" | "login" | "totp",
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (fullMaskBlocked && field !== "login") {
       showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
-      return;
+      return false;
     }
     const label =
       field === "password"
@@ -208,11 +219,11 @@
     try {
       if (hasTauriRuntime() && (field === "totp" || (field === "password" && !acc.password_value))) {
         const res = await copyQuickAccessItem(acc.id, field);
-        if (!res.ok) throw new Error("copy_failed");
-        const ttlMs = (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000;
-        claimClipboardLease(leaseKey, ttlMs, `${acc.display_name} ${label}`);
-        showToast(`${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · ${res.ttl_secs || 30}s`);
-        return;
+        if (!res?.ok) throw new Error("copy_failed");
+        const ttlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+        claimClipboardLease(leaseKey, ttlSecs * 1000, `${acc.display_name} ${label}`);
+        showToast(`${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · ${ttlSecs}s`);
+        return true;
       }
       const raw =
         field === "password"
@@ -222,34 +233,40 @@
             : (acc.login_identifier ?? acc.display_name);
       if (!raw) {
         showToast(zh ? "该条目尚未配置此凭据" : "Credential not configured");
-        return;
+        return false;
       }
       const res = await privateCopy(
         { text: raw, target_entity_id: acc.id, target_field: field, action: "private_copy", context: "overview" },
-        `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label} · 30s`,
+        `${zh ? "已复制" : "Copied"} · ${acc.display_name} ${label}`,
       );
-      if (!res) throw new Error("copy_failed");
-      claimClipboardLease(leaseKey, 30_000, `${acc.display_name} ${label}`);
+      if (!res?.copied) throw new Error("copy_failed");
+      const ttlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+      claimClipboardLease(leaseKey, ttlSecs * 1000, `${acc.display_name} ${label}`);
+      return true;
     } catch {
       showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+      return false;
     }
   }
 
-  async function copyEssentialSecret(cred: EssentialCredential): Promise<void> {
+  async function copyEssentialSecret(cred: EssentialCredential): Promise<boolean> {
     if (fullMaskBlocked) {
       showPrivacyMaskBlockedToast("复制明文", "Copy plaintext");
-      return;
+      return false;
     }
     const leaseKey = `ess:${cred.id}`;
     try {
       const res = await privateCopy(
         { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
-        `${zh ? "已复制" : "Copied"} · ${cred.label} · 30s`,
+        `${zh ? "已复制" : "Copied"} · ${cred.label}`,
       );
-      if (!res) throw new Error("copy_failed");
-      claimClipboardLease(leaseKey, 30_000, cred.label);
+      if (!res?.copied) throw new Error("copy_failed");
+      const ttlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+      claimClipboardLease(leaseKey, ttlSecs * 1000, cred.label);
+      return true;
     } catch {
       showToast(zh ? "复制失败，未写入剪贴板" : "Copy failed");
+      return false;
     }
   }
 
@@ -318,6 +335,18 @@
               : `${scopedEssentials.length}`}
           />
         </span>
+        {#if activeTab === "essentials"}
+          <button
+            type="button"
+            class="ov-link-btn ov-add-essential-btn"
+            data-testid="add-essential-btn"
+            aria-label={zh ? "新建日用凭据" : "Add essential credential"}
+            onclick={() => { essentialPopoverOpen = true; }}
+          >
+            <VaultIcon name="plus" size={12} />
+            <span>{zh ? "新建日用凭据" : "Add Essential"}</span>
+          </button>
+        {/if}
         <button
           type="button"
           class="ov-link-btn"
@@ -406,7 +435,7 @@
                       theme={appState.theme}
                       density="compact"
                       privacyLocked={fullMaskBlocked}
-                      onCopy={() => { copyAccountSecret(acc, "password"); return true; }}
+                      onCopy={() => copyAccountSecret(acc, "password")}
                     />
                   </span>
                 {:else}
@@ -435,7 +464,7 @@
                       theme={appState.theme}
                       density="compact"
                       privacyLocked={fullMaskBlocked}
-                      onCopy={() => { copyAccountSecret(acc, "totp"); return true; }}
+                      onCopy={() => copyAccountSecret(acc, "totp")}
                     />
                   </span>
                 {:else}
@@ -450,6 +479,20 @@
       <!-- 日用凭据：Wi-Fi（含纯离线 SVG 二维码） + 门禁 PIN（强制全掩码） -->
       <div class="ov-ess-layout">
         <div class="ov-ess-grid">
+          {#if scopedEssentials.length === 0}
+            <div class="ov-empty ov-ess-empty">
+              <span>{zh ? "暂无日用凭据（Wi-Fi / 门禁 PIN / 路由器 / 设备口令）" : "No essentials yet (Wi-Fi / PIN / Router / Device)"}</span>
+              <button
+                type="button"
+                class="ov-empty-btn"
+                aria-label={zh ? "新建日用凭据" : "Add essential credential"}
+                onclick={() => { essentialPopoverOpen = true; }}
+              >
+                <VaultIcon name="plus" size={12} />
+                <span>{zh ? "新建日用凭据" : "Add Essential"}</span>
+              </button>
+            </div>
+          {/if}
           {#each scopedEssentials as cred (cred.id)}
             {@const isCopied = clipboardLease.activeId === `ess:${cred.id}`}
             {@const maskKind = cred.kind === "pin" ? "pin" : "password"}
@@ -540,6 +583,17 @@
       </div>
     {/if}
   </section>
+
+  {#if activeTab === "essentials"}
+    <EssentialCreatePopover
+      open={essentialPopoverOpen}
+      profileId={essentialTargetProfileId}
+      onClose={() => { essentialPopoverOpen = false; }}
+      onCreated={() => {
+        activeWifiQrId = null;
+      }}
+    />
+  {/if}
 
   <!-- L3 底沿：单行安全体检信号条（同步五态处置摘要） -->
   <footer class="ov-audit-bar" data-level={overviewAuditLevel} data-overview-audit-bar="true" data-overview-needs-action={auditSummary.needsActionCount}>
@@ -802,6 +856,14 @@
     gap: 10px;
     color: var(--t-3);
     font-size: 13px;
+  }
+  .ov-add-essential-btn {
+    border-color: var(--gold);
+    color: var(--gold);
+    background: var(--act);
+  }
+  .ov-ess-empty {
+    grid-column: 1 / -1;
   }
   .ov-empty-btn {
     display: inline-flex;

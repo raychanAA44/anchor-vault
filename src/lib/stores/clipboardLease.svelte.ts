@@ -50,6 +50,18 @@ export async function clearNativeClipboardNow(): Promise<void> {
   }
 }
 
+/** 将 sharedClipboardLease 的唯一快照同步写入桌面端镜像状态，杜绝双状态失步。 */
+function syncClipboardLeaseMirror(): void {
+  const snap = sharedClipboardLease.getSnapshot();
+  clipboardLease.activeId = snap.activeId;
+  clipboardLease.lastRevokedId = snap.lastRevokedId;
+  clipboardLease.lastWipedId = snap.lastWipedId;
+  clipboardLease.seq = snap.seq;
+  clipboardLease.remainingSec = snap.remainingSec;
+  clipboardLease.durationMs = snap.durationMs;
+  clipboardLease.liveAnnouncement = snap.liveAnnouncement;
+}
+
 sharedClipboardLease.subscribe((snap) => {
   const transitionedToCleared = _prevActiveId !== null && snap.activeId === null;
   _prevActiveId = snap.activeId;
@@ -76,24 +88,23 @@ export function claimClipboardLease(
   label = "",
 ): number {
   sharedClipboardLease.claim(id, durationMs, label);
+  syncClipboardLeaseMirror();
   return clipboardLease.seq;
 }
 
 /**
  * 释放或安全清空剪贴板租约：
  * - 传入 id：仅当该 id 为当前持有者时释放（经 subscribe 过渡触发原生擦除）
- * - 省略 id（锁屏 / 防窥 / 退场）：立即触发 wipeAll() 并确保调用原生剪贴板擦除
+ * - 省略 id（锁屏 / 防窥 / 退场）：立即触发 wipeAll()；仅在确有活跃租约时由
+ *   subscribe 过渡触发一次原生擦除，避免 cleared:true 事件回环。
  */
 export function clearClipboardLease(id?: string): void {
   if (id !== undefined) {
     sharedClipboardLease.release(id);
   } else {
-    const hadActive = clipboardLease.activeId !== null;
     sharedClipboardLease.wipeAll();
-    if (!hadActive && _nativeClipboardClearHandler) {
-      void _nativeClipboardClearHandler();
-    }
   }
+  syncClipboardLeaseMirror();
 }
 
 export { sharedClipboardLease, sharedClipboardLeaseState };

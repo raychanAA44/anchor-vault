@@ -21,10 +21,10 @@ use crate::commands_ch02::{current_masking_mode, V6MaskingMode};
 use crate::core::native_messaging::{
     encode_native_frame, read_native_frame, run_bridge_host_loop, write_native_frame,
     NativeMaskingMode, NativeMessagingVaultProvider, NativeResponse, MAX_NATIVE_FRAME_BYTES,
-    NATIVE_PROTOCOL_VERSION,
+    NATIVE_BRIDGE_UNAUTHENTICATED_DETAIL, NATIVE_PROTOCOL_VERSION,
 };
 use crate::core::storage::envelope::now_millis;
-use crate::ipc::IpcError;
+use crate::ipc::{IpcError, IpcErrorCode};
 use crate::runtime::VaultRuntime;
 
 pub const DEFAULT_NATIVE_BRIDGE_PIPE: &str = r"\\.\pipe\anchor-vault-native";
@@ -1161,7 +1161,15 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
         let peer_ok = peer_guard::verify_named_pipe_peer(&pipe).is_ok();
         next_pipe = win_pipe::PipeHandle::create_server(&endpoint).ok();
         if !peer_ok {
-            drop(pipe);
+            // ADV-17 / G-05：未通过进程链白名单的对端也要在关闭前收到明确拒连帧，
+            // 避免客户端只看到 0 字节 / ERROR_BROKEN_PIPE 而无法区分鉴权拒绝语义。
+            let _ = thread::Builder::new()
+                .name("anchor-native-reject".to_string())
+                .spawn(move || {
+                    let mut reader = &pipe;
+                    let mut writer = &pipe;
+                    serve_rejected_peer(&mut reader, &mut writer);
+                });
             continue;
         }
         let app_clone = app.clone();
@@ -1201,6 +1209,29 @@ fn run_bridge_server_loop(endpoint: String, app: tauri::AppHandle) {
                 let _ = run_bridge_host_loop(&mut reader, &mut writer, &provider);
             });
     }
+}
+
+/// 对未鉴权 / 非白名单对端：最多读取 1 帧请求后写回明确拒连帧，绝不触碰 provider 或密料。
+fn serve_rejected_peer<R: Read, W: Write>(reader: &mut R, writer: &mut W) {
+    let received = read_stdio_frame_raw(reader);
+    if !matches!(received, Ok(None)) {
+        let rejection = unauthenticated_rejection_frame();
+        let _ = writer.write_all(&rejection);
+        let _ = writer.flush();
+    }
+}
+
+/// 未鉴权 / 非白名单对端的标准拒连响应帧：`forbidden` + `NATIVE_BRIDGE_UNAUTHENTICATED`，零密料。
+fn unauthenticated_rejection_frame() -> Vec<u8> {
+    let response = NativeResponse::err(
+        None,
+        IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: "本地桥接连接未通过进程链白名单或配对认证，已拒绝敏感指令".to_string(),
+            detail: Some(NATIVE_BRIDGE_UNAUTHENTICATED_DETAIL.to_string()),
+        },
+    );
+    encode_native_frame(&response).unwrap_or_else(|_| Vec::new())
 }
 
 fn offline_fallback_response(req_val: &serde_json::Value) -> NativeResponse {
@@ -2419,5 +2450,41 @@ mod tests {
         assert_eq!(ops["r3"]["ok"], true);
         assert_eq!(ops["r3"]["nonce"].as_str().map(str::len), Some(64));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g05_rejection_frame_is_forbidden_unauthenticated_with_zero_secret_leak() {
+        let frame = unauthenticated_rejection_frame();
+        assert!(!frame.is_empty());
+        let mut cursor = Cursor::new(frame);
+        let value = read_native_frame(&mut cursor).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"]["code"], "forbidden");
+        assert_eq!(value["error"]["detail"], "NATIVE_BRIDGE_UNAUTHENTICATED");
+        assert!(value.get("items").is_none());
+        assert!(value.get("fill").is_none());
+        assert!(value.get("autofill").is_none());
+    }
+
+    #[test]
+    fn g05_rejected_peer_receives_explicit_forbidden_frame_after_request() {
+        let request = encode_native_frame(&serde_json::json!({
+            "op": "query_domain",
+            "version": 1,
+            "domain": "app.example.com"
+        }))
+        .unwrap();
+        let mut reader = Cursor::new(request);
+        let mut out: Vec<u8> = Vec::new();
+        serve_rejected_peer(&mut reader, &mut out);
+        assert!(!out.is_empty(), "拒连响应不得为 0 字节");
+        let mut cur = Cursor::new(out);
+        let value = read_native_frame(&mut cur).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"]["code"], "forbidden");
+        assert_eq!(value["error"]["detail"], "NATIVE_BRIDGE_UNAUTHENTICATED");
+        assert!(value.get("items").is_none());
+        assert!(value.get("fill").is_none());
+        assert!(value.get("autofill").is_none());
     }
 }

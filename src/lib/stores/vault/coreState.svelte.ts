@@ -883,7 +883,7 @@ class VaultStoreState {
         } catch {
           /* 预览态剪贴板不可用时静默 */
         }
-        if (toastLabel) showToast(toastLabel);
+        if (toastLabel) showToast(`${toastLabel} · 30s`);
         return { copied: true, sha256: "", ttl_secs: 0 };
       }
       return null;

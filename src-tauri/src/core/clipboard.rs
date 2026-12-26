@@ -283,7 +283,7 @@ impl ClipboardBackend for NativeClipboard {
     }
 
     fn clear(&self) -> Result<(), ClipboardError> {
-        win32::with_clipboard(win32::empty_clipboard)
+        win32::empty_clipboard()
     }
 
     fn sequence_number(&self) -> Option<u32> {
@@ -410,6 +410,7 @@ mod win32 {
             instance: Hinstance,
             param: *mut c_void,
         ) -> Hwnd;
+        fn PostMessageW(hwnd: Hwnd, msg: Uint, wparam: Wparam, lparam: Lparam) -> Bool;
         fn DefWindowProcW(hwnd: Hwnd, msg: Uint, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: Uint, max: Uint) -> Bool;
         fn TranslateMessage(msg: *const Msg) -> Bool;
@@ -426,69 +427,168 @@ mod win32 {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
     }
 
-    static CLIPBOARD_OWNER: OnceLock<usize> = OnceLock::new();
+    const WM_APP_WAKE: Uint = 0x8000 + 1;
+    const OWNER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// 持久化 message-only 隐藏窗口线程；返回合法非空 HWND 作为剪贴板所有者。
-    fn owner_window() -> Hwnd {
-        let raw = *CLIPBOARD_OWNER.get_or_init(|| {
-            let (sender, receiver) = mpsc::channel::<usize>();
-            let spawned = std::thread::Builder::new()
-                .name("anchor-vault-clipboard-hwnd".to_string())
-                .spawn(move || unsafe {
-                    let instance = GetModuleHandleW(std::ptr::null());
-                    let class_name = wide(&format!(
-                        "AnchorVaultClipboardWindow-{}",
-                        std::process::id()
-                    ));
-                    let class = WndClassW {
-                        style: 0,
-                        lpfn_wnd_proc: Some(window_proc),
-                        cb_cls_extra: 0,
-                        cb_wnd_extra: 0,
-                        h_instance: instance,
-                        h_icon: std::ptr::null_mut(),
-                        h_cursor: std::ptr::null_mut(),
-                        hbr_background: std::ptr::null_mut(),
-                        lpsz_menu_name: std::ptr::null(),
-                        lpsz_class_name: class_name.as_ptr(),
-                    };
-                    if RegisterClassW(&class) == 0 {
-                        let _ = sender.send(0);
-                        return;
+    /// 统一路由至 owner_window 所属 STA 线程的剪贴板请求。
+    ///
+    /// Win32 剪贴板 API（`OpenClipboard(hwnd)` / `EmptyClipboard` / `SetClipboardData`）
+    /// 必须在创建该 `HWND` 的同一线程内执行；跨线程调用会导致剪贴板归属/线程队列
+    /// 异常（表现为 SetClipboardData 返回非空但 CF_UNICODETEXT 不可读）。因此全部读写清
+    /// 操作通过本通道串行投递并在所有者线程内原子完成。
+    enum ClipboardRequest {
+        Write {
+            text: Zeroizing<String>,
+            reply: mpsc::Sender<Result<(), ClipboardError>>,
+        },
+        Read {
+            reply: mpsc::Sender<Result<Option<Zeroizing<String>>, ClipboardError>>,
+        },
+        Clear {
+            reply: mpsc::Sender<Result<(), ClipboardError>>,
+        },
+        ClearIfMatching {
+            expected_sha256: String,
+            expected_seq: Option<u32>,
+            reply: mpsc::Sender<Result<bool, ClipboardError>>,
+        },
+    }
+
+    struct ClipboardOwnerHandle {
+        hwnd: usize,
+        sender: mpsc::Sender<ClipboardRequest>,
+    }
+
+    static CLIPBOARD_OWNER: OnceLock<Option<ClipboardOwnerHandle>> = OnceLock::new();
+
+    fn owner_handle() -> Option<&'static ClipboardOwnerHandle> {
+        CLIPBOARD_OWNER.get_or_init(spawn_owner_thread).as_ref()
+    }
+
+    /// 持久化 message-only 隐藏窗口 STA 线程：独占 HWND 并串行执行全部剪贴板操作。
+    fn spawn_owner_thread() -> Option<ClipboardOwnerHandle> {
+        let (request_tx, request_rx) = mpsc::channel::<ClipboardRequest>();
+        let (hwnd_tx, hwnd_rx) = mpsc::channel::<usize>();
+        let spawned = std::thread::Builder::new()
+            .name("anchor-vault-clipboard-sta".to_string())
+            .spawn(move || unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class_name = wide(&format!(
+                    "AnchorVaultClipboardWindow-{}",
+                    std::process::id()
+                ));
+                let class = WndClassW {
+                    style: 0,
+                    lpfn_wnd_proc: Some(window_proc),
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: instance,
+                    h_icon: std::ptr::null_mut(),
+                    h_cursor: std::ptr::null_mut(),
+                    hbr_background: std::ptr::null_mut(),
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                };
+                if RegisterClassW(&class) == 0 {
+                    let _ = hwnd_tx.send(0);
+                    return;
+                }
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null_mut(),
+                );
+                if hwnd.is_null() {
+                    let _ = hwnd_tx.send(0);
+                    return;
+                }
+                if hwnd_tx.send(hwnd as usize).is_err() {
+                    return;
+                }
+                loop {
+                    loop {
+                        match request_rx.try_recv() {
+                            Ok(request) => handle_owner_request(hwnd, request),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
                     }
-                    let hwnd = CreateWindowExW(
-                        0,
-                        class_name.as_ptr(),
-                        class_name.as_ptr(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        HWND_MESSAGE,
-                        std::ptr::null_mut(),
-                        instance,
-                        std::ptr::null_mut(),
-                    );
-                    if hwnd.is_null() {
-                        let _ = sender.send(0);
-                        return;
-                    }
-                    let _ = sender.send(hwnd as usize);
                     let mut message: Msg = std::mem::zeroed();
-                    while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                        let _ = TranslateMessage(&message);
-                        let _ = DispatchMessageW(&message);
+                    let ret = GetMessageW(&mut message, std::ptr::null_mut(), 0, 0);
+                    if ret <= 0 {
+                        return;
                     }
-                });
-            if spawned.is_err() {
-                return 0;
+                    let _ = TranslateMessage(&message);
+                    let _ = DispatchMessageW(&message);
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        let hwnd_raw = hwnd_rx.recv_timeout(OWNER_REQUEST_TIMEOUT).ok()?;
+        if hwnd_raw == 0 {
+            return None;
+        }
+        Some(ClipboardOwnerHandle {
+            hwnd: hwnd_raw,
+            sender: request_tx,
+        })
+    }
+
+    fn handle_owner_request(hwnd: Hwnd, request: ClipboardRequest) {
+        match request {
+            ClipboardRequest::Write { text, reply } => {
+                let result = write_private_text_locked(hwnd, &text);
+                let _ = reply.send(result);
             }
-            receiver
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap_or(0)
-        });
-        raw as Hwnd
+            ClipboardRequest::Read { reply } => {
+                let result = with_clipboard(hwnd, read_unicode_text_raw);
+                let _ = reply.send(result);
+            }
+            ClipboardRequest::Clear { reply } => {
+                let result = with_clipboard(hwnd, empty_clipboard_raw);
+                let _ = reply.send(result);
+            }
+            ClipboardRequest::ClearIfMatching {
+                expected_sha256,
+                expected_seq,
+                reply,
+            } => {
+                let result = clear_if_matching_locked(hwnd, &expected_sha256, expected_seq);
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn post_owner_request<T>(
+        build: impl FnOnce(mpsc::Sender<Result<T, ClipboardError>>) -> ClipboardRequest,
+    ) -> Result<T, ClipboardError> {
+        let Some(owner) = owner_handle() else {
+            return Err(ClipboardError::Unavailable(
+                "无法创建剪贴板所有者窗口".to_string(),
+            ));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel::<Result<T, ClipboardError>>();
+        owner
+            .sender
+            .send(build(reply_tx))
+            .map_err(|_| ClipboardError::Unavailable("剪贴板所有者线程不可用".to_string()))?;
+        // SAFETY: 唤醒所有者线程消息泵处理请求队列；失败仅意味着线程即将退出。
+        unsafe {
+            let _ = PostMessageW(owner.hwnd as Hwnd, WM_APP_WAKE, 0, 0);
+        }
+        reply_rx
+            .recv_timeout(OWNER_REQUEST_TIMEOUT)
+            .map_err(|_| ClipboardError::Unavailable("剪贴板操作超时".to_string()))?
     }
 
     unsafe extern "system" fn window_proc(
@@ -500,10 +600,11 @@ mod win32 {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    pub(super) fn with_clipboard<T>(
+    /// 仅允许在持有 owner_window 的 STA 线程内调用。
+    fn with_clipboard<T>(
+        owner: Hwnd,
         operation: impl FnOnce() -> Result<T, ClipboardError>,
     ) -> Result<T, ClipboardError> {
-        let owner = owner_window();
         if owner.is_null() {
             return Err(ClipboardError::Unavailable(
                 "无法创建剪贴板所有者窗口".to_string(),
@@ -512,7 +613,7 @@ mod win32 {
         let mut last_error =
             ClipboardError::Unavailable("剪贴板被其他进程占用".to_string());
         for _ in 0..10 {
-            // SAFETY: owner 是持久化 message-only 窗口，不是 NULL。
+            // SAFETY: owner 是同一线程创建的持久化 message-only 窗口，不是 NULL。
             if unsafe { OpenClipboard(owner) } != 0 {
                 let result = operation();
                 // SAFETY: 与成功的 `OpenClipboard` 成对调用。
@@ -529,7 +630,8 @@ mod win32 {
         Err(last_error)
     }
 
-    pub(super) fn empty_clipboard() -> Result<(), ClipboardError> {
+    /// 在持有剪贴板锁的前提下原子清空（仅限 owner_window 线程）。
+    fn empty_clipboard_raw() -> Result<(), ClipboardError> {
         // SAFETY: 调用方已通过 `with_clipboard` 持有剪贴板锁。
         if unsafe { EmptyClipboard() } == 0 {
             return Err(ClipboardError::Io("EmptyClipboard 失败".to_string()));
@@ -537,19 +639,53 @@ mod win32 {
         Ok(())
     }
 
+    pub(super) fn empty_clipboard() -> Result<(), ClipboardError> {
+        post_owner_request(|reply| ClipboardRequest::Clear { reply })
+    }
+
     pub(super) fn sequence_number() -> u32 {
         // SAFETY: `GetClipboardSequenceNumber` 无前置条件。
         unsafe { GetClipboardSequenceNumber() }
     }
 
+    pub(super) fn unicode_text_available() -> bool {
+        // SAFETY: 无前置条件。
+        unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+    }
+
     pub(super) fn write_private_text(text: &str) -> Result<(), ClipboardError> {
+        let owned: Zeroizing<String> = Zeroizing::new(text.to_string());
+        post_owner_request(|reply| ClipboardRequest::Write { text: owned, reply })
+    }
+
+    /// 全部准备工作与写入 / EmptyClipboard / CloseClipboard 均在 owner_window 线程原子完成。
+    fn write_private_text_locked(owner: Hwnd, text: &str) -> Result<(), ClipboardError> {
         // 先完成注册、UTF-16 缓冲与全部 HGLOBAL 预分配，确认全部就绪后才
         // 打开剪贴板并 EmptyClipboard，绝不在分配失败时先毁掉原剪贴板。
         let prepared = PreparedClipboard::new(text)?;
-        with_clipboard(move || prepared.commit())
+        let expected_sha256 = crypto::sha256_hex(text.as_bytes());
+        with_clipboard(owner, move || prepared.commit())?;
+        // CloseClipboard 后确定性自检：格式必须可读且回读摘要与明文一致。
+        if !unicode_text_available() {
+            return Err(ClipboardError::Io(
+                "剪贴板写入自检失败：CF_UNICODETEXT 不可用".to_string(),
+            ));
+        }
+        let readback = with_clipboard(owner, read_unicode_text_raw)?;
+        match readback {
+            Some(current) if crypto::sha256_hex(current.as_bytes()) == expected_sha256 => Ok(()),
+            _ => Err(ClipboardError::Io(
+                "剪贴板写入自检失败：回读明文摘要不一致".to_string(),
+            )),
+        }
     }
 
     pub(super) fn read_unicode_text() -> Result<Option<Zeroizing<String>>, ClipboardError> {
+        post_owner_request(|reply| ClipboardRequest::Read { reply })
+    }
+
+    /// 在持有剪贴板锁的前提下读取文本（仅限 owner_window 线程）。
+    fn read_unicode_text_raw() -> Result<Option<Zeroizing<String>>, ClipboardError> {
         // SAFETY: 调用方已持有剪贴板锁。
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
             return Ok(None);
@@ -589,21 +725,34 @@ mod win32 {
         expected_sha256: &str,
         expected_seq: Option<u32>,
     ) -> Result<bool, ClipboardError> {
-        // 单次 OpenClipboard 内完成序列号比对、文本 SHA-256 校验与清空。
-        with_clipboard(|| {
+        let expected_sha256 = expected_sha256.to_string();
+        post_owner_request(|reply| ClipboardRequest::ClearIfMatching {
+            expected_sha256,
+            expected_seq,
+            reply,
+        })
+    }
+
+    /// 单次 OpenClipboard 内完成序列号比对、文本 SHA-256 校验与清空（owner_window 线程）。
+    fn clear_if_matching_locked(
+        owner: Hwnd,
+        expected_sha256: &str,
+        expected_seq: Option<u32>,
+    ) -> Result<bool, ClipboardError> {
+        with_clipboard(owner, || {
             if let Some(expected) = expected_seq {
                 // SAFETY: 无前置条件。
                 if unsafe { GetClipboardSequenceNumber() } != expected {
                     return Ok(false);
                 }
             }
-            let Some(current) = read_unicode_text()? else {
+            let Some(current) = read_unicode_text_raw()? else {
                 return Ok(false);
             };
             if crypto::sha256_hex(current.as_bytes()) != expected_sha256 {
                 return Ok(false);
             }
-            empty_clipboard()?;
+            empty_clipboard_raw()?;
             Ok(true)
         })
     }
@@ -642,7 +791,24 @@ mod win32 {
         }
 
         fn commit(mut self) -> Result<(), ClipboardError> {
-            empty_clipboard()?;
+            empty_clipboard_raw()?;
+            // 规范顺序：先写入主载荷 CF_UNICODETEXT，再附加三项隐私排除格式。
+            if !self.text.is_null() {
+                let current = self.text;
+                // SAFETY: 调用方持有剪贴板锁；成功后所有权移交系统。
+                let stored = unsafe { SetClipboardData(CF_UNICODETEXT, current) };
+                if stored.is_null() {
+                    // SAFETY: 移交失败，句柄仍归本函数所有。
+                    unsafe {
+                        let _ = GlobalFree(current);
+                    }
+                    self.text = std::ptr::null_mut();
+                    return Err(ClipboardError::Io(
+                        "SetClipboardData(CF_UNICODETEXT) 失败".to_string(),
+                    ));
+                }
+                self.text = std::ptr::null_mut();
+            }
             for (format, handle) in self.dwords.iter_mut() {
                 if handle.is_null() {
                     continue;
@@ -661,21 +827,6 @@ mod win32 {
                     )));
                 }
                 *handle = std::ptr::null_mut();
-            }
-            if !self.text.is_null() {
-                let current = self.text;
-                // SAFETY: 同上。
-                let stored = unsafe { SetClipboardData(CF_UNICODETEXT, current) };
-                if stored.is_null() {
-                    unsafe {
-                        let _ = GlobalFree(current);
-                    }
-                    self.text = std::ptr::null_mut();
-                    return Err(ClipboardError::Io(
-                        "SetClipboardData(CF_UNICODETEXT) 失败".to_string(),
-                    ));
-                }
-                self.text = std::ptr::null_mut();
             }
             Ok(())
         }
@@ -1032,5 +1183,40 @@ mod tests {
         assert_eq!(clipboard.text(), None);
         assert_eq!(clipboard.clear_count(), 1);
         assert_eq!(current_owned_generation(), None);
+    }
+
+    #[test]
+    fn clear_without_owned_state_is_noop_and_keeps_user_clipboard() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let clipboard = MockClipboard::new();
+        clipboard.set_user_text("user-owned-text");
+        assert!(!clear_if_owned_with_backend(&clipboard, &[]));
+        assert_eq!(clipboard.text().as_deref(), Some("user-owned-text"));
+        assert_eq!(clipboard.clear_count(), 0);
+        assert_eq!(current_owned_generation(), None);
+    }
+
+    /// 真实 Win32 剪贴板端到端烟测（默认忽略，绝不污染宿主机；需显式 `--ignored` 执行）。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "触碰宿主机真实剪贴板：请以 cargo test -- --ignored win32_real_clipboard_roundtrip_smoke 显式运行"]
+    fn win32_real_clipboard_roundtrip_smoke() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let text = format!("anchor-vault-smoke-{}", std::process::id());
+        let sha256 = copy_private(&text, 30).expect("write private clipboard");
+        assert_eq!(sha256, crypto::sha256_hex(text.as_bytes()));
+        assert!(
+            win32::unicode_text_available(),
+            "写入后 CF_UNICODETEXT 必须可读"
+        );
+        let readback = win32::read_unicode_text()
+            .expect("read clipboard")
+            .expect("unicode text present");
+        assert_eq!(readback.as_str(), text);
+        assert!(clear_if_owned(), "绑定所有者后必须能原子清空");
+        assert_eq!(
+            win32::read_unicode_text().expect("read after clear"),
+            None
+        );
     }
 }
