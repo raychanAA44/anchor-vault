@@ -38,8 +38,9 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
     let pwd_v2 = "DB28_NextPass#4471!Qq";
     let totp_seed = "MZXW6YTBOI523456";
     let backup_json = r#"["DB28-CODE-1111","DB28-CODE-2222"]"#;
+    let wifi_pass = "DB28_WifiPass#5566!Ww";
 
-    let (pwd_v2_blob_id, totp_blob_id, bc_blob_id) = {
+    let (pwd_v2_blob_id, totp_blob_id, bc_blob_id, wifi_blob_id) = {
         let keys = VaultKeys::load_or_create_dev(&dir).expect("load_or_create_dev");
         let rt = VaultRuntimeForTest::open_dev(&dir, keys).expect("open_dev session 1");
 
@@ -69,6 +70,10 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                     .cold
                     .put(backup_json.as_bytes(), Some("application/octet-stream"))
                     .expect("seal backup codes");
+                let wifi_blob = session
+                    .cold
+                    .put(wifi_pass.as_bytes(), Some("text/plain"))
+                    .expect("seal wifi password");
 
                 // 3) 写入默认档案、平台账号（热表仅存 SecretRef）、日用 Wi-Fi 凭据与年度 USD 订阅
                 let attrs_v1 = json!({
@@ -155,7 +160,7 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                      INSERT INTO essentials
                        (id, profile_id, kind, label, secret_value_enc, pinned_home, ssid, wifi_security, wifi_hidden)
                      VALUES
-                       ('ess_db28_wifi', 'prf_db28', 'wifi', 'Lab Wi-Fi', 'avess1:sealed', 1, 'Lab5G', 'WPA', 1);
+                       ('ess_db28_wifi', 'prf_db28', 'wifi', 'Lab Wi-Fi', '{wifi_enc}', 1, 'Lab5G', 'WPA', 1);
 
                      INSERT INTO subscriptions
                        (id, account_id, payment_method_id, cycle, amount_minor, currency, next_renewal_at, auto_renew, status)
@@ -168,6 +173,7 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                     tags = sql_quote(&tags_json),
                     old_ref = sql_quote(&old_pwd_ref_json),
                     new_ref = sql_quote(&new_pwd_ref_json),
+                    wifi_enc = format!("cold:{}", wifi_blob.blob_id),
                 );
                 session.db.execute_batch(&setup_sql).expect("seed db28 tx");
 
@@ -180,7 +186,12 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                     .expect("count field_history");
                 assert_eq!(hist_cnt, 2, "定向改登录名与密码必须写入 2 条 field_history");
 
-                Ok((pwd_blob_v2.blob_id, totp_blob.blob_id, bc_blob.blob_id))
+                Ok((
+                    pwd_blob_v2.blob_id,
+                    totp_blob.blob_id,
+                    bc_blob.blob_id,
+                    wifi_blob.blob_id,
+                ))
             })
             .expect("session 1 writes");
 
@@ -213,9 +224,11 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
         let dec_pwd = String::from_utf8(session.cold.get(&pwd_v2_blob_id).expect("cold pwd")).unwrap();
         let dec_totp = String::from_utf8(session.cold.get(&totp_blob_id).expect("cold totp")).unwrap();
         let dec_bc = String::from_utf8(session.cold.get(&bc_blob_id).expect("cold bc")).unwrap();
+        let dec_wifi = String::from_utf8(session.cold.get(&wifi_blob_id).expect("cold wifi")).unwrap();
         assert_eq!(dec_pwd, pwd_v2);
         assert_eq!(dec_totp, totp_seed);
         assert_eq!(dec_bc, backup_json);
+        assert_eq!(dec_wifi, wifi_pass);
 
         // 磁盘加密冷块物理文件验证（兼容 cold/ 与分片子目录，同时校验冷块磁盘内容不含明文）
         let cold_dir = dir.join("cold");
@@ -238,7 +251,7 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
         );
         for fpath in &cold_files {
             let bytes = fs::read(fpath).expect("read cold file");
-            for secret in [pwd_v1, pwd_v2, totp_seed, "DB28-CODE-1111"] {
+            for secret in [pwd_v1, pwd_v2, totp_seed, "DB28-CODE-1111", wifi_pass] {
                 assert!(
                     !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
                     "冷块磁盘密文严禁出现明文: {secret}"
@@ -254,7 +267,7 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                 sql_quote(entity_id)
             ))
             .expect("query attributes_json");
-        for secret in [pwd_v1, pwd_v2, totp_seed, "DB28-CODE-1111"] {
+        for secret in [pwd_v1, pwd_v2, totp_seed, "DB28-CODE-1111", wifi_pass] {
             assert!(!raw_attrs.contains(secret), "attributes_json 泄露明文: {secret}");
             let fts_hits = session
                 .db
@@ -274,6 +287,21 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
                 .expect("query essential"),
             "wifi|Lab5G|1"
         );
+        let raw_ess_enc = session
+            .db
+            .query_text("SELECT secret_value_enc FROM essentials WHERE id = 'ess_db28_wifi';")
+            .expect("query essential secret_value_enc");
+        assert_eq!(raw_ess_enc, format!("cold:{wifi_blob_id}"));
+        assert!(!raw_ess_enc.contains(wifi_pass));
+        let restored_wifi = session
+            .cold
+            .get(&wifi_blob_id)
+            .expect("reopen 后 ColdStore::get 必须完整还原 Wi-Fi 密码冷块");
+        assert_eq!(
+            String::from_utf8(restored_wifi).expect("wifi utf8"),
+            wifi_pass,
+            "重启解锁后 Wi-Fi 冷块明文必须逐字节一致"
+        );
         assert_eq!(
             session
                 .db
@@ -288,6 +316,10 @@ fn db28_full_roundtrip_persistence_coldstore_separation_and_fts_zero_plaintext()
         assert!(live_roots.contains(&pwd_v2_blob_id), "GC 根集必须覆盖 password_ref");
         assert!(live_roots.contains(&totp_blob_id), "GC 根集必须覆盖 totp_secret_ref");
         assert!(live_roots.contains(&bc_blob_id), "GC 根集必须覆盖 backup_codes_ref");
+        assert!(
+            live_roots.contains(&wifi_blob_id),
+            "GC 根集必须覆盖 essentials.secret_value_enc 冷块指针"
+        );
         Ok(())
     })
     .expect("session 2 verify");

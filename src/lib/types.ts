@@ -3264,6 +3264,8 @@ export interface EssentialCredential {
   wifi_security?: WifiSecurityType;
   hidden?: boolean;
   ext_fields?: ExtFieldsMap;
+  has_secret?: boolean;
+  secret_cold_blob_id?: string;
 }
 
 export type BillingCycle = "monthly" | "quarterly" | "yearly" | "one_time";

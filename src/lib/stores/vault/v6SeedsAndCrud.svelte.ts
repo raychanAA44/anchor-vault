@@ -294,6 +294,24 @@ function essentialV6Payload(stamped: EssentialCredential) {
     note: noteParts.length > 0 ? noteParts.join(" · ") : undefined,
   };
 }
+function applyEssentialAck(
+  stamped: EssentialCredential,
+  ack: { entity_id?: string; cold_blob_id?: string } | null | undefined,
+): EssentialCredential {
+  const coldBlobId = ack?.cold_blob_id ?? stamped.secret_cold_blob_id;
+  return {
+    ...stamped,
+    id: ack?.entity_id || stamped.id,
+    ...(coldBlobId
+      ? {
+          secret_cold_blob_id: coldBlobId,
+          has_secret: true,
+          // Tauri 生产态：明文已封入冷块，前端 JS 堆立即清零（G-08 零残留）
+          secret_value: "",
+        }
+      : {}),
+  };
+}
 export function upsertEssential(cred: EssentialCredential): EssentialCredential {
   const prevEssentials = [...vaultStore.essentials];
   const stamped: EssentialCredential = { ...cred, updated_at: cred.updated_at || new Date().toISOString() };
@@ -301,9 +319,9 @@ export function upsertEssential(cred: EssentialCredential): EssentialCredential 
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void upsertEssentialV6(essentialV6Payload(stamped)).then((ack) => {
-      if (epoch === sessionEpoch && ack?.entity_id && ack.entity_id !== stamped.id) {
-        vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? { ...e, id: ack.entity_id } : e));
-      }
+      if (epoch !== sessionEpoch) return;
+      const persisted = applyEssentialAck(stamped, ack);
+      vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? persisted : e));
     }).catch((err) => {
       reportV6WriteFailure(err, () => {
         if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;
@@ -322,12 +340,9 @@ export async function upsertEssentialAsync(cred: EssentialCredential): Promise<E
   try {
     const ack = await upsertEssentialV6(essentialV6Payload(stamped));
     if (epoch !== sessionEpoch) return null;
-    if (ack?.entity_id && ack.entity_id !== stamped.id) {
-      const persisted: EssentialCredential = { ...stamped, id: ack.entity_id };
-      vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? persisted : e));
-      return persisted;
-    }
-    return stamped;
+    const persisted = applyEssentialAck(stamped, ack);
+    vaultStore.essentials = vaultStore.essentials.map((e) => (e.id === stamped.id ? persisted : e));
+    return persisted;
   } catch (err) {
     reportV6WriteFailure(err, () => {
       if (epoch === sessionEpoch) vaultStore.essentials = prevEssentials;

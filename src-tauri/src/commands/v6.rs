@@ -363,6 +363,16 @@ fn create_shell_entity(session: &VaultSession, display_name: &str) -> Result<Str
 // ---------------------------------------------------------------------------
 
 const ESSENTIAL_AEAD_PREFIX: &str = "avess1:";
+const ESSENTIAL_COLD_PREFIX: &str = "cold:";
+
+fn essential_cold_blob_id_from_enc(encoded: &str) -> Option<&str> {
+    let blob_id = encoded.strip_prefix(ESSENTIAL_COLD_PREFIX)?;
+    if crate::core::sync::is_lower_hex_64(blob_id) {
+        Some(blob_id)
+    } else {
+        None
+    }
+}
 
 fn seal_v6_secret(
     session: &VaultSession,
@@ -385,6 +395,7 @@ fn seal_v6_secret(
     .map_err(IpcError::from)
 }
 
+#[allow(dead_code)]
 fn encrypt_essential_secret(
     session: &VaultSession,
     essential_id: &str,
@@ -571,6 +582,8 @@ pub struct V6CapabilityAck {
 pub struct V6MutationAck {
     pub entity_id: String,
     pub history_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_blob_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -613,6 +626,8 @@ pub struct V6EssentialItem {
     pub wifi_hidden: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_secret: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_cold_blob_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,6 +914,7 @@ pub(crate) fn upsert_profile_inner(
             return Ok(V6MutationAck {
                 entity_id: target_id,
                 history_written: false,
+                cold_blob_id: None,
             });
         }
 
@@ -955,6 +971,7 @@ pub(crate) fn upsert_profile_inner(
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id: None,
         })
     })
 }
@@ -991,6 +1008,10 @@ pub(crate) fn list_essentials_inner(
         let rows = stmt
             .query_map(params![scope_profile, limit], |row| {
                 let enc: Option<String> = row.get(8)?;
+                let secret_cold_blob_id = enc
+                    .as_deref()
+                    .and_then(essential_cold_blob_id_from_enc)
+                    .map(str::to_string);
                 Ok(V6EssentialItem {
                     id: row.get(0)?,
                     profile_id: row.get(1)?,
@@ -1001,6 +1022,7 @@ pub(crate) fn list_essentials_inner(
                     wifi_security: row.get(6)?,
                     wifi_hidden: Some(row.get::<_, i64>(7)? != 0),
                     has_secret: Some(enc.as_deref().is_some_and(|v| !v.is_empty())),
+                    secret_cold_blob_id,
                 })
             })
             .map_err(|e| IpcError::storage(format!("读取 essentials 行失败: {e}")))?;
@@ -1093,10 +1115,20 @@ pub(crate) fn upsert_essential_inner(
             }
         };
 
-        let secret_enc = match request.secret_value.as_deref().filter(|s| !s.is_empty()) {
-            Some(plain) => Some(encrypt_essential_secret(session, &id, plain)?),
-            None => None,
-        };
+        let (secret_enc, mut cold_blob_id) =
+            match request.secret_value.as_deref().filter(|s| !s.is_empty()) {
+                Some(plain) => {
+                    let blob = session
+                        .cold
+                        .put(plain.as_bytes(), Some("text/plain"))
+                        .map_err(|e| IpcError::storage(format!("封存日用凭据冷块失败: {e}")))?;
+                    (
+                        Some(format!("{ESSENTIAL_COLD_PREFIX}{}", blob.blob_id)),
+                        Some(blob.blob_id),
+                    )
+                }
+                None => (None, None),
+            };
 
         conn.execute(
             "INSERT INTO essentials (id, profile_id, kind, label, secret_value_enc, pinned_home, ssid, wifi_security, wifi_hidden) \
@@ -1123,9 +1155,25 @@ pub(crate) fn upsert_essential_inner(
             ],
         )
         .map_err(|e| IpcError::storage(format!("写入 essential 失败: {e}")))?;
+        if cold_blob_id.is_none() {
+            let existing_enc = conn
+                .query_row(
+                    "SELECT secret_value_enc FROM essentials WHERE id=?1;",
+                    params![id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| IpcError::storage(format!("读取 essential 冷块指针失败: {e}")))?
+                .flatten();
+            cold_blob_id = existing_enc
+                .as_deref()
+                .and_then(essential_cold_blob_id_from_enc)
+                .map(str::to_string);
+        }
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id,
         })
     })
 }
@@ -1406,6 +1454,7 @@ pub(crate) fn quick_add_account_inner(
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id: None,
         })
     })
 }
@@ -1724,6 +1773,7 @@ pub(crate) fn update_entity_field_inner(
         Ok(V6MutationAck {
             entity_id: updated.id,
             history_written,
+            cold_blob_id: None,
         })
     })
 }
@@ -1834,6 +1884,7 @@ pub fn vault_update_recovery_key_single(
         Ok(V6MutationAck {
             entity_id: _request.entity_id.clone(),
             history_written: true,
+            cold_blob_id: None,
         })
     })
 }
@@ -1875,6 +1926,7 @@ pub fn vault_set_lifecycle_status(
         Ok(V6MutationAck {
             entity_id: updated.id,
             history_written: true,
+            cold_blob_id: None,
         })
     })
 }
@@ -2226,6 +2278,7 @@ pub(crate) fn upsert_subscription_inner(
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id: None,
         })
     })
 }
@@ -2521,6 +2574,7 @@ pub fn vault_save_registration_template(
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id: None,
         })
     })
 }
@@ -2592,6 +2646,7 @@ pub fn vault_upsert_custom_registry_item(
         Ok(V6MutationAck {
             entity_id: id,
             history_written: false,
+            cold_blob_id: None,
         })
     })
 }
@@ -3056,7 +3111,7 @@ mod masking_guard_tests {
         let totp_plain = "JBSWY3DPEHPK3PXP";
         let wifi_plain = "OfficeWifi#9981";
 
-        let (account_id, essential_id, sub_id, profile2_id) = {
+        let (account_id, essential_id, sub_id, profile2_id, ess_cold_blob_id) = {
             let rt = VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("keys"))
                 .expect("open_dev 1");
 
@@ -3169,8 +3224,18 @@ mod masking_guard_tests {
             )
             .expect("upsert subscription");
 
+            let ess_cold_blob_id = ess_ack
+                .cold_blob_id
+                .clone()
+                .expect("upsert essential 必须回传 cold_blob_id");
             rt.lock();
-            (acc_ack.entity_id, ess_ack.entity_id, sub_ack.entity_id, prof2.entity_id)
+            (
+                acc_ack.entity_id,
+                ess_ack.entity_id,
+                sub_ack.entity_id,
+                prof2.entity_id,
+                ess_cold_blob_id,
+            )
         };
 
         // 重新解锁回读：验证 100% 持久化 + S1 冷热分离 + FTS5 零明文
@@ -3226,7 +3291,7 @@ mod masking_guard_tests {
                 assert_eq!(fts_hits, 0, "entities_fts 严禁索引明文密料: {secret}");
             }
 
-            // 验证 essentials 加密密文可无损解密且表内无明文
+            // 验证 essentials 密料走 ColdStore 冷块（cold:<64-hex>），热表零明文
             let raw_ess_enc: String = session
                 .db
                 .conn()
@@ -3236,11 +3301,16 @@ mod masking_guard_tests {
                     |r| r.get(0),
                 )
                 .expect("read secret_value_enc");
-            assert!(raw_ess_enc.starts_with(ESSENTIAL_AEAD_PREFIX));
+            assert_eq!(
+                raw_ess_enc,
+                format!("{ESSENTIAL_COLD_PREFIX}{ess_cold_blob_id}")
+            );
             assert!(!raw_ess_enc.contains(wifi_plain));
-            let dec_wifi = decrypt_essential_secret(session, &essential_id, &raw_ess_enc)
-                .expect("decrypt essential");
-            assert_eq!(dec_wifi.as_str(), wifi_plain);
+            let ess_cold_bytes = session
+                .cold
+                .get(&ess_cold_blob_id)
+                .expect("read essential cold blob");
+            assert_eq!(String::from_utf8(ess_cold_bytes).unwrap(), wifi_plain);
             Ok(())
         })
         .expect("verify session");
@@ -3253,6 +3323,15 @@ mod masking_guard_tests {
         assert_eq!(ess.wifi_hidden, Some(true));
         assert_eq!(ess.pinned_home, true);
         assert_eq!(ess.has_secret, Some(true));
+        assert_eq!(
+            ess.secret_cold_blob_id.as_deref(),
+            Some(ess_cold_blob_id.as_str())
+        );
+        let ess_list_json = serde_json::to_string(&ess_list).expect("serialize essentials list");
+        assert!(
+            !ess_list_json.contains(wifi_plain),
+            "essentials 列表响应严禁包含明文密料"
+        );
 
         let sub_list = list_subscriptions_inner(&rt2, V6ListRequest::default()).expect("list sub");
         let sub = sub_list.subscriptions.iter().find(|s| s.id == sub_id).expect("sub persisted");
@@ -3278,6 +3357,169 @@ mod masking_guard_tests {
         let profs = list_profiles_inner(&rt2, V6ListRequest::default()).expect("list profiles");
         assert!(!profs.profiles.iter().any(|p| p.id == profile2_id));
         assert!(profs.profiles.iter().any(|p| p.is_default));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ga_s0_06_essentials_cold_blob_copy_reveal_and_mask_guard() {
+        use crate::commands::{execute_private_copy, reveal_secret_command_inner};
+        use crate::core::entities::{UsageAction, UsageContext, UsageKind};
+        use crate::ipc::{PrivateCopyRequest, RevealSecretRequest};
+
+        struct MaskGuard;
+        impl Drop for MaskGuard {
+            fn drop(&mut self) {
+                set_masking_mode_for_test(V6MaskingMode::Balanced);
+            }
+        }
+        let _guard = MaskGuard;
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_ga_s0_06_ess_cold_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let wifi_plain = "GaS006_Wifi#2026!Qq";
+        let rt = VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("keys"))
+            .expect("open_dev");
+
+        let ack = upsert_essential_inner(
+            &rt,
+            V6UpsertEssentialRequest {
+                display_name: "GA S0-06 Wi-Fi".to_string(),
+                note: None,
+                id: None,
+                profile_id: None,
+                kind: Some("wifi".to_string()),
+                pinned_home: Some(true),
+                ssid: Some("AnchorGA06".to_string()),
+                wifi_security: Some("WPA".to_string()),
+                wifi_hidden: Some(false),
+                secret_value: Some(wifi_plain.to_string()),
+            },
+        )
+        .expect("upsert essential");
+        let blob_id = ack
+            .cold_blob_id
+            .clone()
+            .expect("upsert essential 必须回传 cold_blob_id");
+        assert_eq!(blob_id.len(), 64);
+
+        let list = list_essentials_inner(&rt, V6ListRequest::default()).expect("list essentials");
+        let item = list
+            .essentials
+            .iter()
+            .find(|e| e.id == ack.entity_id)
+            .expect("essential listed");
+        assert_eq!(item.has_secret, Some(true));
+        assert_eq!(item.secret_cold_blob_id.as_deref(), Some(blob_id.as_str()));
+        let list_json = serde_json::to_string(&list).expect("serialize list");
+        assert!(!list_json.contains(wifi_plain), "列表响应严禁回传明文");
+
+        rt.with_session(|session| {
+            let raw: String = session
+                .db
+                .conn()
+                .query_row(
+                    "SELECT secret_value_enc FROM essentials WHERE id = ?1;",
+                    params![ack.entity_id],
+                    |r| r.get(0),
+                )
+                .expect("read secret_value_enc");
+            assert_eq!(raw, format!("{ESSENTIAL_COLD_PREFIX}{blob_id}"));
+            assert!(!raw.contains(wifi_plain));
+            Ok(())
+        })
+        .expect("inspect essentials enc");
+
+        let copy_req = |blob: &str| PrivateCopyRequest {
+            text: None,
+            cold_blob_id: Some(blob.to_string()),
+            target_entity_id: None,
+            target_field: Some("wifi".to_string()),
+            action: Some(UsageAction::PrivateCopy),
+            kind: Some(UsageKind::PrivateCopy),
+            context: Some(UsageContext::Overview),
+            ttl_secs: Some(30),
+        };
+
+        // 私拷通道：target_entity_id=None，避免 ess_* 触发 usage_events 外键失败
+        let mut copied: Option<String> = None;
+        let copy_res = execute_private_copy(&rt, copy_req(&blob_id), 59, |text, ttl| {
+            assert_eq!(ttl, 30);
+            copied = Some(text.to_string());
+            Ok(crypto::sha256_hex(text.as_bytes()))
+        })
+        .expect("private copy from cold blob");
+        assert!(copy_res.copied);
+        assert!(copy_res.usage_event_id.is_none());
+        assert_eq!(copied.as_deref(), Some(wifi_plain));
+
+        // 明揭通道：target_entity_id=None
+        let revealed = reveal_secret_command_inner(
+            &rt,
+            RevealSecretRequest {
+                cold_blob_id: blob_id.clone(),
+                target_entity_id: None,
+                target_field: Some("wifi".to_string()),
+            },
+        )
+        .expect("reveal from cold blob");
+        assert_eq!(revealed.plaintext, wifi_plain);
+
+        // 全防窥态双通道硬拒
+        set_masking_mode_for_test(V6MaskingMode::Full);
+        let copy_blocked = execute_private_copy(&rt, copy_req(&blob_id), 59, |_, _| {
+            panic!("full mask must not touch clipboard")
+        })
+        .expect_err("full mask blocks private_copy");
+        assert_eq!(copy_blocked.code, IpcErrorCode::ValidationFailed);
+        assert!(copy_blocked
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("PRIVACY_MASK_BLOCKED"));
+
+        let reveal_blocked = reveal_secret_command_inner(
+            &rt,
+            RevealSecretRequest {
+                cold_blob_id: blob_id.clone(),
+                target_entity_id: None,
+                target_field: Some("wifi".to_string()),
+            },
+        )
+        .expect_err("full mask blocks reveal_secret");
+        assert_eq!(reveal_blocked.code, IpcErrorCode::ValidationFailed);
+        assert!(reveal_blocked
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("PRIVACY_MASK_BLOCKED"));
+
+        // 锁屏态双通道硬拒（先恢复掩码避免误判）
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+        rt.lock();
+        let copy_locked = execute_private_copy(&rt, copy_req(&blob_id), 59, |_, _| {
+            panic!("locked vault must not touch clipboard")
+        })
+        .expect_err("locked vault blocks private_copy");
+        assert_eq!(copy_locked.code, IpcErrorCode::CryptoLocked);
+
+        let reveal_locked = reveal_secret_command_inner(
+            &rt,
+            RevealSecretRequest {
+                cold_blob_id: blob_id,
+                target_entity_id: None,
+                target_field: Some("wifi".to_string()),
+            },
+        )
+        .expect_err("locked vault blocks reveal_secret");
+        assert_eq!(reveal_locked.code, IpcErrorCode::CryptoLocked);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
