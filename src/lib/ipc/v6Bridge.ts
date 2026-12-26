@@ -41,6 +41,7 @@ export interface V6CapabilityAck {
 export interface V6MutationAck {
   entity_id: string;
   history_written: boolean;
+  cold_blob_id?: string;
 }
 
 export interface V6ProfileItem {
@@ -66,6 +67,7 @@ export interface V6EssentialItem {
   wifi_security?: string | null;
   wifi_hidden?: boolean | null;
   has_secret?: boolean | null;
+  secret_cold_blob_id?: string;
 }
 
 export interface V6UpsertProfilePayload {
@@ -486,6 +488,8 @@ export function mapV6EssentialItem(item: V6EssentialItem): EssentialCredential {
     wifi_security: wifiSecurity,
     hidden: item.wifi_hidden ?? undefined,
     updated_at: new Date().toISOString(),
+    has_secret: Boolean(item.has_secret || item.secret_cold_blob_id),
+    secret_cold_blob_id: item.secret_cold_blob_id ?? undefined,
   };
 }
 

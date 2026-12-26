@@ -350,6 +350,27 @@ pub fn collect_live_cold_blob_ids(db: &SqlCipherDb) -> Result<HashSet<String>, S
     }
 
     // 同步设备 Ed25519 私钥冷块指针存于 `_meta`，必须纳入 GC 根集保护。
+    // 日用凭据冷块指针存于 `essentials.secret_value_enc`（`cold:<64-hex>`），
+    // 必须纳入 GC 根集保护；历史 `avess1:` AEAD 密文安全跳过不报错。
+    if table_exists(db, "essentials")? {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT secret_value_enc FROM essentials WHERE secret_value_enc IS NOT NULL;")
+            .map_err(|err| format!("查询 essentials.secret_value_enc 失败: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("遍历 essentials.secret_value_enc 失败: {err}"))?;
+        for row in rows {
+            let raw = row.map_err(|err| format!("读取 essentials.secret_value_enc 失败: {err}"))?;
+            if let Some(blob_id) = raw.strip_prefix("cold:") {
+                let trimmed = blob_id.trim();
+                if !trimmed.is_empty() {
+                    roots.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+
     if table_exists(db, "_meta")? {
         let sync_key_blob: Option<String> = db
             .conn()
@@ -588,4 +609,64 @@ pub fn insert_and_prune_snapshots(
         pruned_ids.push(item.id);
     }
     Ok((pruned_ids, retained))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+
+    fn temp_db(tag: &str) -> (std::path::PathBuf, SqlCipherDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-snap-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[31u8; 32]).unwrap();
+        db.initialize().unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn collect_live_cold_blob_ids_includes_essentials_cold_pointers() {
+        let (dir, db) = temp_db("essentials-roots");
+        let wifi_blob = "a".repeat(64);
+        db.execute_batch(&format!(
+            "INSERT INTO profiles (id, name, is_default, default_currency, accent_color, ext_fields_json, created_at, updated_at) \
+             VALUES ('prf_snap', '主档案', 1, 'CNY', NULL, '{{}}', '1780000000000', '1780000000000');\
+             INSERT INTO essentials (id, profile_id, kind, label, secret_value_enc, pinned_home, ssid, wifi_security, wifi_hidden) \
+             VALUES ('ess_cold', 'prf_snap', 'wifi', 'Cold Wi-Fi', 'cold:{wifi_blob}', 1, 'Snap5G', 'WPA', 0),\
+                    ('ess_legacy', 'prf_snap', 'wifi', 'Legacy Wi-Fi', 'avess1:legacy-ciphertext', 0, 'Legacy5G', 'WPA', 0),\
+                    ('ess_null', 'prf_snap', 'pin', 'No Secret', NULL, 0, NULL, NULL, 0);"
+        ))
+        .unwrap();
+
+        let roots = collect_live_cold_blob_ids(&db).expect("collect roots");
+        assert!(
+            roots.contains(&wifi_blob),
+            "essentials 冷块指针必须进入 GC 根集"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_live_cold_blob_ids_tolerates_legacy_essentials_aead_rows() {
+        let (dir, db) = temp_db("essentials-legacy");
+        db.execute_batch(
+            "INSERT INTO profiles (id, name, is_default, default_currency, accent_color, ext_fields_json, created_at, updated_at) \
+             VALUES ('prf_snap', '主档案', 1, 'CNY', NULL, '{}', '1780000000000', '1780000000000');\
+             INSERT INTO essentials (id, profile_id, kind, label, secret_value_enc, pinned_home, ssid, wifi_security, wifi_hidden) \
+             VALUES ('ess_legacy', 'prf_snap', 'wifi', 'Legacy Wi-Fi', 'avess1:sealed-legacy', 0, 'Legacy5G', 'WPA', 0);",
+        )
+        .unwrap();
+
+        let roots = collect_live_cold_blob_ids(&db)
+            .expect("历史 AEAD 行不得触发 Fail-Closed 报错");
+        assert!(!roots.iter().any(|id| id == "sealed-legacy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

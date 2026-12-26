@@ -22,6 +22,7 @@
     getScopedEssentials,
     getScopedQuickAccounts,
     privateCopy,
+    revealSecret,
     vaultStore,
   } from "../stores/vaultStore.svelte";
   import { copyQuickAccessItem } from "../ipc/r5QuickBridge";
@@ -79,13 +80,23 @@
   let activeTab = $state<"recent" | "essentials">("recent");
   let selectedFilterId = $state<string | null>(null);
   let activeWifiQrId = $state<string | null>(null);
+  let activeWifiQr = $state<{ viewBoxSize: number; pathD: string } | null>(null);
+  let wifiQrReqSeq = 0;
   let essentialPopoverOpen = $state(false);
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
 
+  function clearWifiQr(): void {
+    wifiQrReqSeq += 1;
+    activeWifiQrId = null;
+    activeWifiQr = null;
+  }
+
   $effect(() => {
-    if (fullMaskBlocked && activeWifiQrId !== null) {
-      activeWifiQrId = null;
-    }
+    void activeTab;
+    void appState.activeProfileId;
+    void appState.locked;
+    void fullMaskBlocked;
+    clearWifiQr();
     if (fullMaskBlocked && essentialPopoverOpen) {
       essentialPopoverOpen = false;
     }
@@ -170,9 +181,75 @@
   const activeWifiCred = $derived(
     activeWifiQrId ? scopedEssentials.find((e) => e.id === activeWifiQrId && e.kind === "wifi") ?? null : null,
   );
-  const activeWifiQr = $derived(
-    activeWifiCred ? generateQrSvg(generateWifiQrSvg(activeWifiCred, 152).payload, 152, activeWifiCred.label) : null,
-  );
+
+  function buildWifiQrState(
+    cred: EssentialCredential,
+    secretValue: string,
+  ): { viewBoxSize: number; pathD: string } {
+    const qr = generateQrSvg(
+      generateWifiQrSvg({ ...cred, secret_value: secretValue }, 152).payload,
+      152,
+      cred.label,
+    );
+    return { viewBoxSize: qr.viewBoxSize, pathD: qr.pathD };
+  }
+
+  async function toggleWifiQr(cred: EssentialCredential): Promise<void> {
+    if (fullMaskBlocked || appState.locked) return;
+    if (activeWifiQrId === cred.id) {
+      clearWifiQr();
+      return;
+    }
+    wifiQrReqSeq += 1;
+    const reqSeq = wifiQrReqSeq;
+    activeWifiQr = null;
+    activeWifiQrId = cred.id;
+
+    if (cred.wifi_security === "nopass") {
+      activeWifiQr = buildWifiQrState(cred, "");
+      return;
+    }
+    if (!hasTauriRuntime()) {
+      if (!cred.secret_value) {
+        clearWifiQr();
+        showToast(zh ? "该 Wi-Fi 凭据缺少密码，无法生成二维码" : "Wi-Fi password missing; QR not generated");
+        return;
+      }
+      activeWifiQr = buildWifiQrState(cred, cred.secret_value);
+      return;
+    }
+    const coldBlobId = cred.secret_cold_blob_id;
+    if (coldBlobId) {
+      try {
+        const res = await revealSecret({
+          cold_blob_id: coldBlobId,
+          target_field: "wifi",
+        });
+        if (reqSeq !== wifiQrReqSeq || fullMaskBlocked || appState.locked) return;
+        const plain = res?.plaintext ?? "";
+        if (!plain) {
+          clearWifiQr();
+          showToast(zh ? "无法读取 Wi-Fi 密码，二维码未生成" : "Failed to read Wi-Fi password; QR not generated");
+          return;
+        }
+        // 仅保留渲染所需 pathD，明文密码不落入任何 $state
+        activeWifiQr = buildWifiQrState(cred, plain);
+      } catch {
+        if (reqSeq !== wifiQrReqSeq) return;
+        clearWifiQr();
+        showToast(zh ? "无法读取 Wi-Fi 密码，二维码未生成" : "Failed to read Wi-Fi password; QR not generated");
+      }
+      return;
+    }
+    if (cred.secret_value) {
+      activeWifiQr = buildWifiQrState(cred, cred.secret_value);
+      return;
+    }
+    clearWifiQr();
+    showToast(
+      zh ? "该 Wi-Fi 凭据缺少冷块指针，无法生成二维码" : "Wi-Fi cold blob pointer missing; QR not generated",
+    );
+  }
 
   const auditReport = $derived(
     computeVaultSecurityAudit(appState.activeProfileId, appState.lang),
@@ -256,9 +333,25 @@
     }
     const leaseKey = `ess:${cred.id}`;
     try {
+      const toastLabel = `${zh ? "已复制" : "Copied"} · ${cred.label}`;
+      const coldBlobId = cred.secret_cold_blob_id;
+      if (hasTauriRuntime() && coldBlobId) {
+        const res = await privateCopy(
+          { cold_blob_id: coldBlobId, target_field: cred.kind, action: "private_copy", context: "overview" },
+          toastLabel,
+        );
+        if (!res?.copied) throw new Error("copy_failed");
+        const ttlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+        claimClipboardLease(leaseKey, ttlSecs * 1000, cred.label);
+        return true;
+      }
+      if (!cred.secret_value) {
+        showToast(zh ? "该凭据缺少可复制的密料" : "No secret available to copy");
+        return false;
+      }
       const res = await privateCopy(
-        { text: cred.secret_value, target_entity_id: cred.id, target_field: cred.kind, action: "private_copy", context: "overview" },
-        `${zh ? "已复制" : "Copied"} · ${cred.label}`,
+        { text: cred.secret_value, target_field: cred.kind, action: "private_copy", context: "overview" },
+        toastLabel,
       );
       if (!res?.copied) throw new Error("copy_failed");
       const ttlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
@@ -510,7 +603,13 @@
               </div>
 
               <div class="ov-ess-secret f-mono">
-                {formatMaskedValue(cred.secret_value, maskKind, appState.maskingMode)}
+                {#if cred.secret_value}
+                  {formatMaskedValue(cred.secret_value, maskKind, appState.maskingMode)}
+                {:else if cred.has_secret || cred.secret_cold_blob_id}
+                  {cred.kind === "pin" ? "••••••" : "••••••••"}
+                {:else}
+                  {formatMaskedValue("", maskKind, appState.maskingMode)}
+                {/if}
               </div>
 
               <div class="ov-ess-foot">
@@ -534,7 +633,7 @@
                     disabled={fullMaskBlocked}
                     title={zh ? "显示纯本地离线 Wi-Fi 二维码" : "Show offline Wi-Fi QR"}
                     aria-label={zh ? `显示 ${cred.label} 二维码` : `Show ${cred.label} QR`}
-                    onclick={() => { if (fullMaskBlocked) return; activeWifiQrId = activeWifiQrId === cred.id ? null : cred.id; }}
+                    onclick={() => { void toggleWifiQr(cred); }}
                   >
                     <VaultIcon name="sparkles" size={12} />
                     <span class="f-mono">QR</span>
@@ -556,7 +655,7 @@
                 type="button"
                 class="ov-qr-close"
                 aria-label={zh ? "关闭二维码" : "Close QR"}
-                onclick={() => { activeWifiQrId = null; }}
+                onclick={() => { clearWifiQr(); }}
               >
                 <VaultIcon name="close" size={13} />
               </button>
@@ -590,7 +689,7 @@
       profileId={essentialTargetProfileId}
       onClose={() => { essentialPopoverOpen = false; }}
       onCreated={() => {
-        activeWifiQrId = null;
+        clearWifiQr();
       }}
     />
   {/if}
