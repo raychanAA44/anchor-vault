@@ -484,6 +484,7 @@ pub fn vault_lock(
     app: tauri::AppHandle,
     state: State<'_, VaultRuntime>,
 ) -> Result<LockVaultResult, IpcError> {
+    let was_unlocked = !state.is_locked();
     let result = state.lock();
     crate::core::quick_access::on_vault_locked_or_full_mask();
     crate::core::agentic_autofill::on_vault_locked_or_full_mask();
@@ -499,6 +500,9 @@ pub fn vault_lock(
             "ttl_secs": 0,
         }),
     );
+    if was_unlocked {
+        crate::schedule_locked_webview_recycle(app);
+    }
     Ok(result)
 }
 

@@ -34,6 +34,7 @@
     pointer-events: none;
     position: absolute;
     inset: 0;
+    z-index: 10;
     overflow: hidden;
     border-radius: inherit;
     --av-eq-beam-color: rgba(202, 168, 98, 0.3);

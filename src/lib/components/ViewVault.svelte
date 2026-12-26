@@ -7,6 +7,7 @@
   import { appState, openQuickAdd, openSshWorkshop, showPrivacyMaskBlockedToast } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
+    createPreviewVaultCards,
     hasTauriRuntime,
     vaultStore,
     privateCopy,
@@ -66,7 +67,7 @@
   let filterCardId = $state<string | null>(null);
   let searchQuery = $state("");
   let selectedAccountId = $state<string>("acc_gh");
-  let selectedBaseItemId = $state<string>("card_1");
+  let selectedBaseItemId = $state<string>(hasTauriRuntime() ? "" : "card_1");
   let archiveExpanded = $state(false);
   let recoveryOpen = $state(false);
   let historyOpen = $state(false);
@@ -90,11 +91,7 @@
     }, 5200);
   }
 
-  const CARDS_SEED = [
-    { id: "card_1", profileId: "prof_main", bank: "Mercury Visa", last4: "4821", expiry: "09/28", cvv: "842", holder: "ALEX CHEN", physicalState: "normal" as const },
-    { id: "card_2", profileId: "prof_main", bank: "Brex Corporate MC", last4: "9104", expiry: "04/26", cvv: "319", holder: "ALEX CHEN", physicalState: "expired" as const },
-    { id: "card_3", profileId: "prof_biz", bank: "Wise Business", last4: "3309", expiry: "11/29", cvv: "507", holder: "US CORE LLC", physicalState: "normal" as const },
-  ];
+
 
   const CONTACTS_SEED = [
     { id: "sim_1", profileId: "prof_main", carrier: "中国移动", number: "+86 138 0013 8000", iccid: "898600D2192340018821", puk: "48291034" },
@@ -203,7 +200,7 @@
             holder: c.holder,
             physicalState: c.physical_state,
           }))
-      : CARDS_SEED.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
+      : createPreviewVaultCards().filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
   );
   const scopedContacts = $derived(
     hasTauriRuntime()

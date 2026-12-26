@@ -4,6 +4,9 @@
   import { appState, showToast } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
+    createPreviewCardOptions,
+    createPreviewIdentityOptions,
+    hasTauriRuntime,
     vaultStore,
     privateCopy,
     type RegistrationCollisionItem,
@@ -80,17 +83,29 @@
     | "original_login"
     | "note";
 
-  const CARD_OPTIONS = [
-    { id: "card_1", label: "Mercury Visa •••• 4821", profileId: "prof_main", expired: false },
-    { id: "card_2", label: "Brex Corporate MC •••• 9104（已过期）", profileId: "prof_main", expired: true },
-    { id: "card_3", label: "Wise Business •••• 3309（独立业务）", profileId: "prof_biz", expired: false },
-  ];
+  const cardOptions = $derived(
+    hasTauriRuntime()
+      ? vaultStore.hydratedCards.map((c) => ({
+          id: c.id,
+          label: `${c.bank_name} •••• ${c.last4}${c.expired ? (zh ? "（已过期）" : " (Expired)") : ""}`,
+          profileId: c.profile_id,
+          expired: c.expired,
+        }))
+      : createPreviewCardOptions().map((c) => ({
+          ...c,
+          label: c.expired ? `${c.label}${zh ? "（已过期）" : " (Expired)"}` : c.label,
+        })),
+  );
 
-  const IDENTITY_OPTIONS = [
-    { id: "id_cn_main", labelZh: "居民身份证 · 主档案", labelEn: "National ID · Primary" },
-    { id: "id_passport_main", labelZh: "护照 · 跨境实名", labelEn: "Passport · Global KYC" },
-    { id: "id_us_llc", labelZh: "美国公司 EIN · 独立业务", labelEn: "US LLC EIN · Business" },
-  ];
+  const identityOptions = $derived(
+    hasTauriRuntime()
+      ? vaultStore.hydratedIdentities.map((id) => ({
+          id: id.id,
+          labelZh: `${id.display_name} · ${id.doc_type}`,
+          labelEn: `${id.english_name || id.display_name} · ${id.doc_type}`,
+        }))
+      : createPreviewIdentityOptions(),
+  );
 
   const REGION_PRESETS = ["US", "JP", "CN", "HK", "SG", "UK"];
   const PASSKEY_PRESETS = ["MacBook Touch ID", "iCloud Keychain", "YubiKey 5C"];
@@ -672,7 +687,7 @@
           data-reg-kyc-select
         >
           <option value="">{zh ? "暂未关联" : "Not linked"}</option>
-          {#each IDENTITY_OPTIONS as idOpt (idOpt.id)}
+          {#each identityOptions as idOpt (idOpt.id)}
             <option value={idOpt.id}>{zh ? idOpt.labelZh : idOpt.labelEn}</option>
           {/each}
         </select>
@@ -724,7 +739,7 @@
           data-reg-card-select
         >
           <option value="">{zh ? "暂不绑定" : "None"}</option>
-          {#each CARD_OPTIONS as c (c.id)}
+          {#each cardOptions as c (c.id)}
             <option value={c.id}>{c.label}</option>
           {/each}
         </select>
@@ -928,8 +943,8 @@
       if (!manualExtras.includes("kyc_identity_id")) {
         manualExtras = [...manualExtras, "kyc_identity_id"];
       }
-      if (!draft.kycIdentityId) {
-        onUpdateDraft({ kycIdentityId: "id_cn_main" });
+      if (!draft.kycIdentityId && identityOptions[0]) {
+        onUpdateDraft({ kycIdentityId: identityOptions[0].id });
       }
     }}
   />

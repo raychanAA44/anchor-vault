@@ -3,6 +3,10 @@
 
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL_ALLOC: anchor_vault_lib::ZeroizingAllocator =
+    anchor_vault_lib::ZeroizingAllocator;
+
 fn is_native_messaging_invocation(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--native-messaging-host" || arg.starts_with("chrome-extension://"))

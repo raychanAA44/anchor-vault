@@ -741,10 +741,10 @@ mod win32 {
         Ok(handle)
     }
 
-    fn wide(value: &str) -> Vec<u16> {
+    fn wide(value: &str) -> Zeroizing<Vec<u16>> {
         let mut out: Vec<u16> = value.encode_utf16().collect();
         out.push(0);
-        out
+        Zeroizing::new(out)
     }
 }
 

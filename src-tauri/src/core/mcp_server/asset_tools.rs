@@ -74,12 +74,16 @@ fn stage_queue_mutex() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[cfg(test)]
-pub(crate) fn clear_stage_idempotency_cache_for_test() {
+pub(crate) fn clear_stage_idempotency_cache() {
     let mut guard = stage_idempotency_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     guard.clear();
+}
+
+#[cfg(test)]
+pub(crate) fn clear_stage_idempotency_cache_for_test() {
+    clear_stage_idempotency_cache();
 }
 
 fn strip_sensitive_keys(node: &mut Value) {

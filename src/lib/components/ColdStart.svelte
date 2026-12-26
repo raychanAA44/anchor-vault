@@ -642,8 +642,11 @@
 
 {#if appState.coldStartOpen}
   <div class="cs-backdrop" role="dialog" aria-modal="true" aria-label={zh ? "冷启动快配向导" : "Quick setup wizard"}>
-    <div class="cs-shell">
-      <EquilibriumSweep active={sweepActive} triggerKey={sweepKey} theme={appState.theme} />
+    <div
+      class="cs-shell"
+      data-cs-reduced-motion={isReducedMotionActive() ? "true" : "false"}
+      data-cs-sweep-active={sweepActive ? "true" : "false"}
+    >
       <div class="cs-sr" role="status" aria-live="polite" data-cs-step-live="true">{stepLiveMessage}</div>
       <!-- 顶部导航条 -->
       <header class="cs-head">
@@ -1139,6 +1142,7 @@
           {/if}
         </div>
       </footer>
+      <EquilibriumSweep active={sweepActive} triggerKey={sweepKey} theme={appState.theme} />
     </div>
   </div>
 {/if}

@@ -45,6 +45,8 @@ impl VaultRuntime {
         // 防止后台工作线程与 lock() 发生 AB-BA 死锁，并确保手动锁屏、自动锁屏、托盘退出 100% 等价停服。
         crate::core::ssh_agent::stop_global_ssh_agent();
         crate::core::mcp_server::stop_global_mcp_server();
+        crate::core::mcp_server::asset_tools::clear_stage_idempotency_cache();
+        crate::core::native_bridge::on_vault_locked();
         crate::core::net_probe::global_net_probe_manager().stop();
         crate::core::inward_search::global_inward_search_manager().stop();
         for bridge in to_reap {

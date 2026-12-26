@@ -231,7 +231,7 @@ export function commitQuickRegistration(draft: RegistrationDraftInput): QuickAdd
 
   const record: QuickAddAccountRecord = {
     id,
-    profile_id: draft.profileId || "prof_main",
+    profile_id: draft.profileId || vaultStore.profiles.find((p) => p.is_default)?.id || vaultStore.profiles[0]?.id || (hasTauriRuntime() ? "" : "prof_main"),
     platform_id: draft.platformId || "custom",
     display_name: draft.platformName.trim() || draft.domain || "New Account",
     domain: draft.domain.trim(),
@@ -519,7 +519,7 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
     const accId = `acc_mail_${meta.platformId}`;
     existingAcc = {
       id: accId,
-      profile_id: vaultStore.activeProfileId !== "all" ? vaultStore.activeProfileId : "prof_main",
+      profile_id: vaultStore.activeProfileId !== "all" ? vaultStore.activeProfileId : (vaultStore.profiles.find((p) => p.is_default)?.id ?? vaultStore.profiles[0]?.id ?? (hasTauriRuntime() ? "" : "prof_main")),
       platform_id: meta.platformId,
       display_name: meta.platformName,
       domain: meta.domain,

@@ -8,6 +8,9 @@
   import { appState } from "../../stores/appState.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
+    createPreviewCardOptions,
+    hasTauriRuntime,
+    vaultStore,
     getAccountSubscription,
     upsertSubscription,
   } from "../../stores/vaultStore.svelte";
@@ -33,7 +36,7 @@
   let currency = $state<CurrencyCode>("USD");
   let amountText = $state("20.00");
   let amountError = $state<string | null>(null);
-  let paymentMethodId = $state("card_1");
+  let paymentMethodId = $state("");
   let nextRenewalDate = $state("2026-12-30");
   let autoRenew = $state(true);
 
@@ -45,11 +48,14 @@
     ),
   );
 
-  const CARDS = [
-    { id: "card_1", label: "Mercury Visa •••• 4821" },
-    { id: "card_2", label: "Brex Corporate MC •••• 9104" },
-    { id: "card_3", label: "Wise Business •••• 3309" },
-  ];
+  const cardOptions = $derived(
+    hasTauriRuntime()
+      ? vaultStore.hydratedCards.map((c) => ({
+          id: c.id,
+          label: `${c.bank_name} •••• ${c.last4}${c.expired ? (zh ? "（已过期）" : " (Expired)") : ""}`,
+        }))
+      : createPreviewCardOptions().map((c) => ({ id: c.id, label: c.label })),
+  );
 
   $effect(() => {
     void account.id;
@@ -71,14 +77,14 @@
       cycle = existing.cycle;
       currency = existing.currency;
       amountText = (existing.amount_minor / 100).toFixed(currency === "JPY" ? 0 : 2);
-      paymentMethodId = existing.payment_method_id ?? "card_1";
+      paymentMethodId = existing.payment_method_id ?? (cardOptions[0]?.id ?? "");
       nextRenewalDate = (existing.next_renewal_at ?? "2026-12-30").slice(0, 10);
       autoRenew = existing.auto_renew;
     } else {
       cycle = "monthly";
       currency = "USD";
       amountText = "20.00";
-      paymentMethodId = account.payment_method_id ?? "card_1";
+      paymentMethodId = account.payment_method_id ?? (cardOptions[0]?.id ?? "");
       nextRenewalDate = "2027-01-05";
       autoRenew = true;
     }
@@ -125,7 +131,8 @@
   }
 
   function cardLabel(id?: string): string {
-    return CARDS.find((c) => c.id === id)?.label ?? (zh ? "未指定扣款卡" : "No card");
+    if (!id) return zh ? "未指定扣款卡" : "No card";
+    return cardOptions.find((c) => c.id === id)?.label ?? id;
   }
 </script>
 
@@ -182,7 +189,8 @@
         <label class="be-field span-2">
           <span>{zh ? "绑定扣款卡" : "Payment Card"}</span>
           <select bind:value={paymentMethodId}>
-            {#each CARDS as c (c.id)}
+            <option value="">{zh ? "未指定扣款卡" : "No card"}</option>
+            {#each cardOptions as c (c.id)}
               <option value={c.id}>{c.label}</option>
             {/each}
           </select>

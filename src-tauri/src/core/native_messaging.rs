@@ -98,6 +98,9 @@ pub(crate) fn on_vault_locked_sessions() {
             }
         });
     }
+    if let Ok(mut probes) = page_probe_store().lock() {
+        probes.clear();
+    }
 }
 
 /// 每条连接 / stdio 会话独立的认证状态：默认未认证（Fail-Closed）。

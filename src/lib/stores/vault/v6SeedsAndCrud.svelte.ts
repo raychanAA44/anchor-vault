@@ -1335,3 +1335,57 @@ export function updateRecoveryKeySingle(accountId: string, nextKey: string): boo
   }
   return ok;
 }
+
+/** 纯浏览器预览态卡片选项（仅 `!hasTauriRuntime()` 使用；Tauri 桌面生产态 100% 消费 `vaultStore.hydratedCards`）。 */
+export function createPreviewCardOptions(): Array<{ id: string; label: string; profileId: string; expired: boolean }> {
+  return [
+    { id: "card_1", label: "Mercury Visa •••• 4821", profileId: "prof_main", expired: false },
+    { id: "card_2", label: "Brex Corporate MC •••• 9104", profileId: "prof_main", expired: true },
+    { id: "card_3", label: "Wise Business •••• 3309", profileId: "prof_biz", expired: false },
+  ];
+}
+
+export function createPreviewIdentityOptions(): Array<{ id: string; labelZh: string; labelEn: string }> {
+  return [
+    { id: "id_cn_main", labelZh: "居民身份证 · 主档案", labelEn: "National ID · Primary" },
+    { id: "id_passport_main", labelZh: "护照 · 跨境实名", labelEn: "Passport · Global KYC" },
+    { id: "id_us_llc", labelZh: "美国公司 EIN · 独立业务", labelEn: "US LLC EIN · Business" },
+  ];
+}
+
+export function createPreviewVaultCards(): Array<{
+  id: string;
+  profileId: string;
+  bank: string;
+  last4: string;
+  expiry: string;
+  cvv: string;
+  holder: string;
+  physicalState: "normal" | "expired";
+}> {
+  return [
+    { id: "card_1", profileId: "prof_main", bank: "Mercury Visa", last4: "4821", expiry: "09/28", cvv: "842", holder: "ALEX CHEN", physicalState: "normal" },
+    { id: "card_2", profileId: "prof_main", bank: "Brex Corporate MC", last4: "9104", expiry: "04/26", cvv: "319", holder: "ALEX CHEN", physicalState: "expired" },
+    { id: "card_3", profileId: "prof_biz", bank: "Wise Business", last4: "3309", expiry: "11/29", cvv: "507", holder: "US CORE LLC", physicalState: "normal" },
+  ];
+}
+
+export function createPreviewOverviewStripCards(): Array<{
+  id: string;
+  profileId: string;
+  bankName: string;
+  tail4: string;
+  exp: string;
+  cvv: string;
+  zip: string;
+  holder: string;
+  network: "VISA" | "MC" | "AMEX" | "UNIONPAY" | "CARD";
+  material: "obsidian" | "champagne" | "sapphire";
+  physicalState: "normal" | "expired";
+}> {
+  return [
+    { id: "card_1", profileId: "prof_main", bankName: "Mercury Visa", tail4: "4821", exp: "08/28", cvv: "739", zip: "94107", holder: "ALEX CHEN", network: "VISA", material: "obsidian", physicalState: "normal" },
+    { id: "card_2", profileId: "prof_main", bankName: "Brex Corporate MC", tail4: "9104", exp: "08/25", cvv: "412", zip: "10013", holder: "ALEX CHEN", network: "MC", material: "champagne", physicalState: "expired" },
+    { id: "card_3", profileId: "prof_biz", bankName: "Wise Business Visa", tail4: "3309", exp: "11/27", cvv: "865", zip: "94105", holder: "US CORE OPS", network: "VISA", material: "sapphire", physicalState: "normal" },
+  ];
+}

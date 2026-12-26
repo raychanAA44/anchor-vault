@@ -9,6 +9,7 @@
 mod commands;
 mod commands_ch02;
 mod core;
+pub use crate::core::zeroize_alloc::ZeroizingAllocator;
 pub use core::coding_shield::evaluate_coding_guard_event;
 pub use core::mcp_server::blind_exec::{
     apply_cleanroom_env, configure_isolated_process_group, scrub_secret_four_encodings,
@@ -970,10 +971,182 @@ use tauri::{Emitter, Listener, Manager};
 use crate::core::storage::envelope;
 use crate::runtime::VaultRuntime;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static WEBVIEW_RECYCLE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static RECYCLE_DESTROYING_MAIN: AtomicBool = AtomicBool::new(false);
+static SHOW_REQUESTED_DURING_RECYCLE: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+static WEBVIEW_SESSIONS_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CURRENT_WEBVIEW_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+fn build_session_dir_path(root: &std::path::Path, seq: u64) -> PathBuf {
+    root.join(format!("s_{}_{}", std::process::id(), seq))
+}
+
+fn init_webview_sessions_root(local_dir: &std::path::Path) -> PathBuf {
+    let sessions_root = local_dir.join("wv_sessions");
+    let _ = std::fs::create_dir_all(&sessions_root);
+    let first_dir = build_session_dir_path(&sessions_root, 0);
+    let _ = std::fs::create_dir_all(&first_dir);
+    let _ = WEBVIEW_SESSIONS_ROOT.set(sessions_root.clone());
+    let _ = CURRENT_WEBVIEW_DIR.set(Mutex::new(first_dir.clone()));
+
+    // 异步清理历史上遗留的旧会话目录及默认 EBWebView 缓存，避免磁盘堆积与历史明文残留。
+    let keep_name = first_dir.file_name().map(|n| n.to_os_string());
+    let legacy_eb = local_dir.join("EBWebView");
+    std::thread::spawn(move || {
+        if let Ok(entries) = std::fs::read_dir(&sessions_root) {
+            for entry in entries.flatten() {
+                if keep_name.as_deref() == Some(entry.file_name().as_os_str()) {
+                    continue;
+                }
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        if legacy_eb.exists() {
+            let _ = std::fs::remove_dir_all(legacy_eb);
+        }
+    });
+    first_dir
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn current_webview_session_dir() -> Option<PathBuf> {
+    CURRENT_WEBVIEW_DIR
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|p| p.clone()))
+}
+
+fn create_main_webview_window(
+    app: &tauri::AppHandle,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] session_dir: &std::path::Path,
+    visible: bool,
+) -> tauri::Result<tauri::WebviewWindow> {
+    #[allow(unused_mut)]
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Anchor Vault")
+    .inner_size(680.0, 420.0)
+    .center()
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .visible(visible);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.data_directory(session_dir.to_path_buf());
+    }
+    builder.build()
+}
+
+/// WO-GA-S0-04 / G-08：锁屏后异步销毁旧 WebView2 窗口以强制终止旧 `msedgewebview2.exe`
+/// 进程树（彻底释放 V8/Blink/Mojo 堆内明文），随后以全新隔离 `data_directory` 重建干净锁屏主窗。
+pub(crate) fn schedule_locked_webview_recycle(app: tauri::AppHandle) {
+    if WEBVIEW_RECYCLE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        // 先让出短暂时间片，让 `lifecycleGuard` 的 `destroyWindow()` / `hideWindowToTray()` 优先落定。
+        std::thread::sleep(Duration::from_millis(120));
+
+        let Some(root) = WEBVIEW_SESSIONS_ROOT.get().cloned() else {
+            SHOW_REQUESTED_DURING_RECYCLE.store(false, Ordering::SeqCst);
+            RECYCLE_DESTROYING_MAIN.store(false, Ordering::SeqCst);
+            WEBVIEW_RECYCLE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return;
+        };
+        let next_seq = WEBVIEW_SESSION_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let next_dir = build_session_dir_path(&root, next_seq);
+        let _ = std::fs::create_dir_all(&next_dir);
+        let old_dir = CURRENT_WEBVIEW_DIR.get().and_then(|lock| {
+            lock.lock()
+                .ok()
+                .map(|mut guard| std::mem::replace(&mut *guard, next_dir.clone()))
+        });
+
+        let (tx_destroy, rx_destroy) = std::sync::mpsc::channel::<Option<bool>>();
+        let app_destroy = app.clone();
+        let dispatch_destroy = app.run_on_main_thread(move || {
+            if let Some(qa_win) =
+                app_destroy.get_webview_window(crate::core::quick_access::QUICK_ACCESS_WINDOW_LABEL)
+            {
+                let _ = qa_win.destroy();
+            }
+            let Some(main_win) = app_destroy.get_webview_window("main") else {
+                // 若主窗已被前端主动销毁（如 closeAction == "lock_quit"），中止重建并放行退出。
+                let _ = tx_destroy.send(None);
+                return;
+            };
+            let was_minimized = main_win.is_minimized().unwrap_or(false);
+            let should_show = main_win.is_visible().unwrap_or(true) && !was_minimized;
+            RECYCLE_DESTROYING_MAIN.store(true, Ordering::SeqCst);
+            let _ = main_win.destroy();
+            let _ = tx_destroy.send(Some(should_show));
+        });
+        let destroy_outcome = if dispatch_destroy.is_ok() {
+            rx_destroy.recv_timeout(Duration::from_secs(3)).unwrap_or(Some(false))
+        } else {
+            Some(false)
+        };
+
+        let Some(should_show) = destroy_outcome else {
+            SHOW_REQUESTED_DURING_RECYCLE.store(false, Ordering::SeqCst);
+            RECYCLE_DESTROYING_MAIN.store(false, Ordering::SeqCst);
+            WEBVIEW_RECYCLE_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        // 等待旧 ICoreWebView2Controller / Environment 析构并释放旧 msedgewebview2.exe 进程树。
+        std::thread::sleep(Duration::from_millis(350));
+
+        let (tx_create, rx_create) = std::sync::mpsc::channel::<()>();
+        let app_create = app.clone();
+        let next_dir_create = next_dir.clone();
+        let _ = app.run_on_main_thread(move || {
+            if app_create.get_webview_window("main").is_none() {
+                let show_now = should_show || SHOW_REQUESTED_DURING_RECYCLE.swap(false, Ordering::SeqCst);
+                if let Ok(win) = create_main_webview_window(&app_create, &next_dir_create, show_now)
+                {
+                    if show_now {
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+            let _ = tx_create.send(());
+        });
+        let _ = rx_create.recv_timeout(Duration::from_secs(5));
+        SHOW_REQUESTED_DURING_RECYCLE.store(false, Ordering::SeqCst);
+        RECYCLE_DESTROYING_MAIN.store(false, Ordering::SeqCst);
+        WEBVIEW_RECYCLE_IN_PROGRESS.store(false, Ordering::SeqCst);
+
+        // 旧进程退出并释放文件句柄后，彻底抹除旧会话目录。
+        if let Some(dir) = old_dir {
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(500));
+                if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
 /// 统一真锁入口：锁会话（同步停服 SSH Agent / MCP / NetProbe / InwardSearch 并清剪贴板）并向前端广播 `vault://locked` 与剪贴板租约清空事件。
 fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
     // 无条件推进 session_epoch 并广播：即使当前已是 Locked，也必须在系统休眠 /
     // WTS_SESSION_LOCK 时阻断任何仍在 spawn_blocking 中的迟到解锁会话。
+    let was_unlocked = !runtime.is_locked();
     let result = runtime.lock();
     crate::core::quick_access::on_vault_locked_or_full_mask();
     crate::core::agentic_autofill::on_vault_locked_or_full_mask();
@@ -989,6 +1162,9 @@ fn lock_and_emit(app: &tauri::AppHandle, runtime: &VaultRuntime) {
             "ttl_secs": 0,
         }),
     );
+    if was_unlocked {
+        schedule_locked_webview_recycle(app.clone());
+    }
 }
 
 /// 唤起并聚焦主窗口；若处于系统最小化或隐藏至托盘态则恢复显示，并通知前端同步锁屏形态。
@@ -999,6 +1175,8 @@ fn show_main_window(app: &tauri::AppHandle) {
         }
         let _ = window.show();
         let _ = window.set_focus();
+    } else if WEBVIEW_RECYCLE_IN_PROGRESS.load(Ordering::SeqCst) {
+        SHOW_REQUESTED_DURING_RECYCLE.store(true, Ordering::SeqCst);
     }
     let _ = app.emit("vault://tray-restore", ());
 }
@@ -1293,12 +1471,14 @@ pub fn run() {
             {
                 roaming_dir
             } else {
-                local_dir
+                local_dir.clone()
             };
             let runtime = VaultRuntime::new_locked(&data_dir, cfg!(debug_assertions));
             app.manage(runtime);
 
             let handle = app.handle().clone();
+            let initial_wv_dir = init_webview_sessions_root(&local_dir);
+            create_main_webview_window(&handle, &initial_wv_dir, true)?;
             spawn_idle_watcher(handle.clone());
             #[cfg(windows)]
             spawn_windows_session_watcher(handle.clone());
@@ -1553,8 +1733,16 @@ pub fn run() {
             commands_ch02::vault_http_acl_list,
             commands_ch02::vault_http_acl_delete,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Anchor Vault");
+        .build(tauri::generate_context!())
+        .expect("error while building Anchor Vault")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // 仅在回收线程亲自销毁旧主窗并重建锁屏窗的短窗口期拦截退出，避免误挡 lock_quit。
+                if code.is_none() && RECYCLE_DESTROYING_MAIN.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 /// 伴生浏览器扩展 Native Messaging 宿主模式入口（`--native-messaging-host`）。
