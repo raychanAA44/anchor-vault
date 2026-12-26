@@ -16,6 +16,7 @@
     clipboardLease,
   } from "../stores/clipboardLease.svelte";
   import {
+    createPreviewOverviewStripCards,
     hasTauriRuntime,
     computeVaultSecurityAudit,
     getScopedEssentials,
@@ -101,49 +102,6 @@
   );
   const profileAccent = $derived(activeProfile?.accent_color ?? "#D4B476");
 
-  // 档案作用域下的物理支付卡列表（优先真实实体，预览空态回退示例卡集）
-  const DEFAULT_CARDS: (StripCardItem & { profileId: string })[] = [
-    {
-      id: "card_1",
-      profileId: "prof_main",
-      bankName: "Mercury Visa",
-      tail4: "4821",
-      exp: "08/28",
-      cvv: "739",
-      zip: "94107",
-      holder: "ALEX CHEN",
-      network: "VISA",
-      material: "obsidian",
-      physicalState: "normal",
-    },
-    {
-      id: "card_2",
-      profileId: "prof_main",
-      bankName: "Brex Corporate MC",
-      tail4: "9104",
-      exp: "08/25",
-      cvv: "412",
-      zip: "10013",
-      holder: "ALEX CHEN",
-      network: "MC",
-      material: "champagne",
-      physicalState: "expired",
-    },
-    {
-      id: "card_3",
-      profileId: "prof_biz",
-      bankName: "Wise Business Visa",
-      tail4: "3309",
-      exp: "11/27",
-      cvv: "865",
-      zip: "94105",
-      holder: "US CORE OPS",
-      network: "VISA",
-      material: "sapphire",
-      physicalState: "normal",
-    },
-  ];
-
   const DEFAULT_CONTACTS: (StripContactItem & { profileId: string })[] = [
     { id: "ct_email_main", profileId: "prof_main", kind: "email", label: "Gmail 主邮箱", rawValue: "alex.chen@gmail.com" },
     { id: "ct_phone_main", profileId: "prof_main", kind: "phone", label: "主用手机", rawValue: "+86 13800138000" },
@@ -166,7 +124,7 @@
             material: "obsidian",
             physicalState: c.physical_state,
           }))
-      : DEFAULT_CARDS.filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
+      : createPreviewOverviewStripCards().filter((c) => appState.activeProfileId === "all" || c.profileId === appState.activeProfileId),
   );
 
   const scopedContacts = $derived<StripContactItem[]>(

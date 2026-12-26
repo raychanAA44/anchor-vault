@@ -10,7 +10,9 @@
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { registerEscHandler } from "../stores/navigationStore.svelte";
   import { registerDirtyGuard } from "../lifecycle/lifecycleGuard";
-  import { quickAddAccount, vaultStore } from "../stores/vaultStore.svelte";
+  import {
+    createPreviewCardOptions,
+    hasTauriRuntime, quickAddAccount, vaultStore } from "../stores/vaultStore.svelte";
   import {
     SERVICE_DOMAINS,
     getServiceDomainLabel,
@@ -65,7 +67,7 @@
   let customName = $state("");
   let customDomain = $state<ServiceDomain>("workspace");
   let customSub = $state<ServiceSubcategory>("productivity");
-  let targetProfileId = $state("prof_main");
+  let targetProfileId = $state("");
   let authMethod = $state<AccountAuthMethod>("password");
   let loginIdentifier = $state("");
   let passwordValue = $state("");
@@ -171,7 +173,7 @@
     const ctx = appState.quickAddContext;
     targetProfileId =
       ctx.prefillProfileId ||
-      (appState.activeProfileId !== "all" ? appState.activeProfileId : defaultProfile?.id ?? "prof_main");
+      (appState.activeProfileId !== "all" ? appState.activeProfileId : defaultProfile?.id ?? vaultStore.profiles[0]?.id ?? (hasTauriRuntime() ? "" : "prof_main"));
     domainFilter = "all";
     query = "";
     extraExpanded = false;
@@ -584,8 +586,9 @@
                     <span>{zh ? "绑定支付卡" : "Payment Card"}</span>
                     <select class="qa-input" bind:value={paymentMethodId}>
                       <option value="">{zh ? "暂不绑定" : "None"}</option>
-                      <option value="card_1">Mercury Visa •••• 4821</option>
-                      <option value="card_2">Brex MC •••• 9104</option>
+                      {#each (hasTauriRuntime() ? vaultStore.hydratedCards.map((c) => ({ id: c.id, label: `${c.bank_name} •••• ${c.last4}` })) : createPreviewCardOptions().slice(0, 2)) as cardOpt (cardOpt.id)}
+                        <option value={cardOpt.id}>{cardOpt.label}</option>
+                      {/each}
                     </select>
                   </label>
                   <label class="qa-field">

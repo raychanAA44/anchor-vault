@@ -249,7 +249,8 @@ pub fn ensure_quick_access_window(app: &tauri::AppHandle) -> Result<tauri::Webvi
     if let Some(existing) = app.get_webview_window(QUICK_ACCESS_WINDOW_LABEL) {
         return Ok(existing);
     }
-    WebviewWindowBuilder::new(
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(
         app,
         QUICK_ACCESS_WINDOW_LABEL,
         WebviewUrl::App("index.html?mode=quick-access".into()),
@@ -262,8 +263,14 @@ pub fn ensure_quick_access_window(app: &tauri::AppHandle) -> Result<tauri::Webvi
     .always_on_top(true)
     .skip_taskbar(true)
     .visible(false)
-    .center()
-    .build()
+    .center();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(session_dir) = crate::current_webview_session_dir() {
+            builder = builder.data_directory(session_dir);
+        }
+    }
+    builder.build()
     .map_err(|err| IpcError::storage(format!("创建悬浮快取窗口失败：{err}")))
 }
 

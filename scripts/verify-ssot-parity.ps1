@@ -84,6 +84,7 @@ try {
     $badMarkers = [System.Collections.Generic.List[string]]::new()
     $opsNoteMarker = [string]::new([char[]]@(0x8FD0, 0x7EF4, 0x5907, 0x6CE8))
     $bannedDesktop = @('Pass#2026!9a', 'deriveAccountTotp', 'hmac_${', $opsNoteMarker)
+    $bannedComponentCards = @('Mercury Visa', 'Brex Corporate MC', 'Brex MC', 'Wise Business', 'Wise Biz')
 
     foreach ($rootDir in $frontRoots) {
         $isDesktop = ($rootDir -eq $frontRoots[0])
@@ -111,6 +112,13 @@ try {
                     foreach ($bm in $bannedDesktop) {
                         if ($line.Contains($bm)) {
                             $badMarkers.Add("${rel}:${ln} ($bm)")
+                        }
+                    }
+                    if ($rel.StartsWith('src/lib/components/')) {
+                        foreach ($bc in $bannedComponentCards) {
+                            if ($line.Contains($bc)) {
+                                $badMarkers.Add("${rel}:${ln} (fake-card:$bc)")
+                            }
                         }
                     }
                 }

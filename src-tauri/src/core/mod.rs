@@ -48,6 +48,7 @@ pub mod storage;
 pub mod sync;
 pub mod totp;
 pub mod travel_mode;
+pub mod zeroize_alloc;
 
 #[cfg(test)]
 mod contract_tests;

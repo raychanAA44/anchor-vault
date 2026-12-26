@@ -8,7 +8,8 @@
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
   import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
-  import { getScopedLedgerReport, hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
+  import {
+    createPreviewCardOptions, getScopedLedgerReport, hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     getExchangeRates,
   } from "../../vault/billingLedger";
@@ -39,11 +40,19 @@
     social: "#6E79C4",
   };
 
-  const CARD_NAMES: Record<string, string> = {
-    card_1: "Mercury Visa •••• 4821",
-    card_2: "Brex Corporate MC •••• 9104",
-    card_3: "Wise Business Visa •••• 3309",
-  };
+  const cardNameMap = $derived.by(() => {
+    const map: Record<string, string> = {};
+    if (hasTauriRuntime()) {
+      for (const c of vaultStore.hydratedCards) {
+        map[c.id] = `${c.bank_name} •••• ${c.last4}`;
+      }
+    } else {
+      for (const c of createPreviewCardOptions()) {
+        map[c.id] = c.label;
+      }
+    }
+    return map;
+  });
 
   const ledger = $derived(getScopedLedgerReport(appState.activeProfileId, targetCurrency));
   const rates = $derived(getExchangeRates());
@@ -174,7 +183,7 @@
       const ent = vaultStore.entities.find((e) => e.id === id);
       return ent ? ent.display_name : id;
     }
-    return CARD_NAMES[id] ?? id;
+    return cardNameMap[id] ?? id;
   }
 </script>
 

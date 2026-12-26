@@ -6,6 +6,7 @@
 <script lang="ts">
   import { appState } from "../stores/appState.svelte";
   import {
+    createPreviewCardOptions,
     hasTauriRuntime,
     vaultStore,
     getScopedLedgerReport,
@@ -73,11 +74,7 @@
     severity?: "expired" | "conflict";
   }
 
-  const CARD_META: Array<{ id: string; profileId: string; label: string; expired?: boolean }> = [
-    { id: "card_1", profileId: "prof_main", label: "Mercury •••• 4821" },
-    { id: "card_2", profileId: "prof_main", label: "Brex MC •••• 9104", expired: true },
-    { id: "card_3", profileId: "prof_biz", label: "Wise Biz •••• 3309" },
-  ];
+
 
   const ledger = $derived(getScopedLedgerReport(appState.activeProfileId, "CNY"));
 
@@ -105,7 +102,7 @@
           label: `${c.bank_name} •••• ${c.last4}`,
           expired: c.expired,
         }))
-      : CARD_META;
+      : createPreviewCardOptions();
     const cards = cardSource.filter((c) => scope === "all" || c.profileId === scope);
 
     const nodes: TopoNode[] = [];
@@ -208,7 +205,7 @@
         const isRisk =
           reusedIds.has(a.id) ||
           a.lifecycle_status === "appealing" ||
-          a.payment_method_id === "card_2" ||
+          (a.payment_method_id ? cardSource.some((c) => c.id === a.payment_method_id && c.expired) : false) ||
           (a.auth_provider_account_id ? reusedIds.has(a.auth_provider_account_id) : false);
         nodes.push({
           id: a.id,

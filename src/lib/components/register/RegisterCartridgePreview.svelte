@@ -8,10 +8,13 @@
   import { ArtifactSurface } from "../../shared-ux/shared-ui";
   import { appState } from "../../stores/appState.svelte";
   import {
+    createPreviewCardOptions,
+    hasTauriRuntime,
     vaultStore,
     type RegistrationCollisionItem,
     type RegistrationDraftInput,
   } from "../../stores/vaultStore.svelte";
+  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import { formatMaskedValue } from "../../vault/masking";
   import type { PlatformSpec } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
@@ -38,11 +41,19 @@
   const zh = $derived(appState.lang === "zh");
   const isFullMask = $derived(appState.maskingMode === "full" || appState.mask);
 
-  const CARD_LABELS: Record<string, { label: string; expired?: boolean }> = {
-    card_1: { label: "Mercury Visa •••• 4821" },
-    card_2: { label: "Brex MC •••• 9104", expired: true },
-    card_3: { label: "Wise Biz •••• 3309" },
-  };
+  const cardLookup = $derived.by(() => {
+    const map: Record<string, { label: string; expired?: boolean }> = {};
+    if (hasTauriRuntime()) {
+      for (const c of vaultStore.hydratedCards) {
+        map[c.id] = { label: `${c.bank_name} •••• ${c.last4}`, expired: c.expired };
+      }
+    } else {
+      for (const c of createPreviewCardOptions()) {
+        map[c.id] = { label: c.label, expired: c.expired };
+      }
+    }
+    return map;
+  });
 
   const activeProfile = $derived(
     vaultStore.profiles.find((p) => p.id === draft.profileId) ?? null,
@@ -58,7 +69,7 @@
       : null,
   );
   const selectedCard = $derived(
-    draft.paymentMethodId ? CARD_LABELS[draft.paymentMethodId] ?? { label: draft.paymentMethodId } : null,
+    draft.paymentMethodId ? cardLookup[draft.paymentMethodId] ?? { label: draft.paymentMethodId } : null,
   );
 
   const blockingIssues = $derived(collisions.filter((c) => c.level === "block"));
@@ -85,17 +96,19 @@
 
   const billingSummary = $derived.by(() => {
     if (!draft.billingAmountMinor || draft.billingAmountMinor <= 0) return null;
-    const sym = draft.billingCurrency === "CNY" ? "¥" : draft.billingCurrency === "EUR" ? "€" : "$";
-    const amt = (draft.billingAmountMinor / 100).toFixed(2);
+    const formatted = formatDisambiguatedCurrency(
+      draft.billingAmountMinor,
+      draft.billingCurrency ?? "CNY",
+    );
     const cyc =
       draft.billingCycle === "yearly"
         ? (zh ? "/年" : "/yr")
         : draft.billingCycle === "quarterly"
           ? (zh ? "/季" : "/qtr")
           : draft.billingCycle === "one_time"
-            ? (zh ? "买断" : "once")
+            ? (zh ? " 买断" : " once")
             : (zh ? "/月" : "/mo");
-    return `${sym}${amt}${cyc}`;
+    return `${formatted}${cyc}`;
   });
 
   const phoneLineLabel = $derived.by(() => {

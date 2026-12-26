@@ -11,6 +11,8 @@
     clipboardLease,
   } from "../../stores/clipboardLease.svelte";
   import {
+    createPreviewIdentityOptions,
+    hasTauriRuntime,
     addBackupCodes,
     getAccountFieldHistory,
     privateCopy,
@@ -228,10 +230,18 @@
 
   const kycLabel = $derived.by(() => {
     const id = liveAccount?.kyc_identity_id;
-    if (id === "id_cn_main") return zh ? "居民身份证 · 主档案" : "National ID · Primary";
-    if (id === "id_passport_main") return zh ? "护照 · 跨境实名" : "Passport · Global KYC";
-    if (id === "id_us_llc") return zh ? "美国公司 EIN · 独立业务" : "US LLC EIN · Business";
-    return id || (zh ? "未关联实名档案" : "Not linked");
+    if (!id) return zh ? "未关联实名档案" : "Not linked";
+    const real = vaultStore.hydratedIdentities.find((x) => x.id === id);
+    if (real) {
+      return zh
+        ? `${real.display_name} · ${real.doc_type}`
+        : `${real.english_name || real.display_name} · ${real.doc_type}`;
+    }
+    if (!hasTauriRuntime()) {
+      const preview = createPreviewIdentityOptions().find((x) => x.id === id);
+      if (preview) return zh ? preview.labelZh : preview.labelEn;
+    }
+    return id;
   });
 
   const steamRValid = $derived(

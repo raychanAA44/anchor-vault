@@ -111,6 +111,19 @@ impl std::fmt::Debug for SqlCipherDb {
     }
 }
 
+impl Drop for SqlCipherDb {
+    fn drop(&mut self) {
+        // WO-GA-S0-04 / G-08：关闭连接前先通知 SQLCipher/SQLite 释放并清零页缓存。
+        let twin = self.readonly_twin.get_mut().take();
+        if let Some(twin_conn) = twin {
+            let _ = twin_conn.execute_batch("PRAGMA shrink_memory;");
+            drop(twin_conn);
+        }
+        let _ = self.source.get_mut().take();
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+}
+
 impl SqlCipherDb {
     pub fn open(path: &Path, key: &[u8]) -> Result<Self, DbError> {
         if key.len() != KEY_LEN {
