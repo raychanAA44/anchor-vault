@@ -36,6 +36,7 @@
   import RuntimeNodeFlipCard from "./cards/RuntimeNodeFlipCard.svelte";
   import FocusCardDeck from "./vault/FocusCardDeck.svelte";
   import CompactTagCluster, { type ClusterTag } from "./vault/CompactTagCluster.svelte";
+  import VaultKeyboardList from "./vault/VaultKeyboardList.svelte";
   import VaultInlineEditor from "./vault/VaultInlineEditor.svelte";
   import BillingEditorSection from "./vault/BillingEditorSection.svelte";
   import VaultLedgerView from "./vault/VaultLedgerView.svelte";
@@ -244,13 +245,6 @@
     if (bucket.kind !== "domain") return [];
     return getSubcategoriesForDomain(bucket.id);
   });
-
-  function cycleSuffix(cycle?: string): string {
-    if (cycle === "yearly") return zh ? "/年" : "/yr";
-    if (cycle === "quarterly") return zh ? "/季" : "/qtr";
-    if (cycle === "one_time") return zh ? "/买断" : "/once";
-    return zh ? "/月" : "/mo";
-  }
 
   function cardLast4(cardId?: string): string {
     return scopedCards.find((c) => c.id === cardId)?.last4 ?? "";
@@ -547,6 +541,11 @@
     openQuickAdd({ prefillPlatformId: acc.platform_id, prefillProfileId: acc.profile_id });
   }
 
+  function selectAccount(accountId: string) {
+    selectedAccountId = accountId;
+    historyOpen = false;
+  }
+
   function handleFilterCardFromLedger(cardId: string) {
     setVaultSubView("directory");
     activeBucket = { kind: "all_services" };
@@ -824,49 +823,18 @@
                 </button>
               {/each}
             {/if}
-          {:else if visibleAccounts.length === 0}
-            <div class="vv-empty">{zh ? "当前条件下暂无账号" : "No matching accounts"}</div>
           {:else}
-            {#each visibleAccounts as acc (acc.id)}
-              {@const sub = getAccountSubscription(acc.id)}
-              <div
-                class="vv-row"
-                class:selected={selectedAccount?.id === acc.id}
-                data-account-row={acc.id}
-                draggable="true"
-                role="button"
-                tabindex="0"
-                ondragstart={() => { draggingAccountId = acc.id; }}
-                ondragend={() => { draggingAccountId = null; hoverDropTarget = null; }}
-                onclick={() => { selectedAccountId = acc.id; historyOpen = false; }}
-                onkeydown={(e) => { if (e.key === "Enter") { selectedAccountId = acc.id; historyOpen = false; } }}
-              >
-                <BrandLogo platformId={acc.platform_id} domain={acc.domain} name={acc.display_name} size="sm" />
-                <div class="vv-row-info">
-                  <span class="vv-row-name">{acc.display_name}</span>
-                  <span class="vv-row-sub f-mono">
-                    {acc.login_identifier
-                      ? formatMaskedValue(acc.login_identifier, acc.login_identifier.includes("@") ? "email" : "phone", appState.maskingMode)
-                      : acc.domain}
-                  </span>
-                </div>
-                <div class="vv-row-right">
-                  {#if sub && (sub.status === "active" || sub.status === "trial")}
-                    <span class="vv-row-amt f-mono" data-row-cycle={sub.cycle}>{formatMinorCurrency(sub.amount_minor, sub.currency)}{cycleSuffix(sub.cycle)}</span>
-                  {:else if acc.auth_method === "sso"}
-                    <span class="vv-row-sso f-mono">SSO</span>
-                  {/if}
-                  <button
-                    type="button"
-                    class="vv-row-add"
-                    title={zh ? `新增 ${acc.display_name} 同平台账号` : `Add another ${acc.display_name}`}
-                    onclick={(e) => { e.stopPropagation(); openSamePlatformAdd(acc); }}
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-            {/each}
+            <VaultKeyboardList
+              accounts={visibleAccounts}
+              selectedId={selectedAccount?.id ?? selectedAccountId}
+              profiles={vaultStore.profiles}
+              cards={scopedCards}
+              getSubscription={getAccountSubscription}
+              onSelect={selectAccount}
+              onAddSamePlatform={openSamePlatformAdd}
+              onDragStart={(id) => { draggingAccountId = id; }}
+              onDragEnd={() => { draggingAccountId = null; hoverDropTarget = null; }}
+            />
           {/if}
         </div>
       </section>
@@ -1353,110 +1321,7 @@
     font-weight: 500;
   }
 
-  .vv-list {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-  .vv-empty {
-    padding: 24px 12px;
-    text-align: center;
-    font-size: 12px;
-    color: var(--t-3);
-  }
-
-  .vv-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 11px;
-    border-radius: var(--r-surface, 10px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--t-1);
-    cursor: pointer;
-    text-align: left;
-    transition: border-color 140ms ease, background-color 140ms ease;
-  }
-  .vv-row:hover {
-    background: var(--hov);
-  }
-  .vv-row.selected {
-    border-color: var(--l-g);
-    background: var(--bg-3);
-  }
-  :global([data-theme="light"]) .vv-row.selected {
-    background: #FAF7F0;
-    border-color: rgba(145, 103, 18, 0.28);
-    box-shadow: 0 1px 4px rgba(26, 25, 23, 0.04);
-  }
-  .vv-row-info {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .vv-row-name {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--t-1);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .vv-row-sub {
-    font-size: 11px;
-    color: var(--t-3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .vv-row-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .vv-row-amt {
-    font-size: 11px;
-    color: var(--t-2);
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-  }
-  .vv-row-sso {
-    font-size: 11px;
-    font-weight: 500;
-    padding: 1px 6px;
-    border-radius: var(--r-micro, 5px);
-    color: var(--steel);
-    background: var(--steel-bg);
-    border: none;
-  }
-  .vv-row-add {
-    width: 22px;
-    height: 22px;
-    border-radius: var(--r-micro, 5px);
-    border: 1px solid transparent;
-    background: var(--bg-2);
-    color: var(--t-3);
-    font-size: 13px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    opacity: 0;
-    transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
-  }
-  .vv-row:hover .vv-row-add,
-  .vv-row:focus-within .vv-row-add,
-  .vv-row.selected .vv-row-add {
-    opacity: 1;
-  }
-  .vv-row-add:hover {
-    border-color: var(--l-g);
-    color: var(--gold);
-  }
+  .vv-list { display: flex; flex-direction: column; gap: 3px; flex: 1; min-height: 0; }
 
   /* Right detail pane */
   .vv-right {

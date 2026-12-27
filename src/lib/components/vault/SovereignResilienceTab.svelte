@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
-  import { hasTauriRuntime, privateCopy } from "../../stores/vaultStore.svelte";
+  import { hasTauriRuntime, privateCopy, vaultStore } from "../../stores/vaultStore.svelte";
   import { claimClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
   import { extractR6ErrorMessage, R6_PREVIEW_HINT, shamirRecover, shamirSplit, shareGroupCreate, shareGroupRotateKey } from "../../ipc/r6Bridge";
   import { PHYSICS_TIMING_MS } from "../../shared-ux/shared-tokens/physics";
@@ -39,6 +39,22 @@
   let holdRafId = 0;
   let holdFired = false;
   let runSeq = 0;
+  const groups = $derived(vaultStore.groups ?? []);
+  const groupShareNames = $derived(Array.from(new Set(groups.map((g) => g.name.trim()).filter(Boolean))));
+  const memberCandidates = $derived.by(() => {
+    const ids = new Set<string>();
+    for (const m of members) {
+      const id = m.memberId.trim();
+      if (id) ids.add(id);
+    }
+    for (const env of shareResult?.envelopes ?? []) {
+      if (env.member_id) ids.add(env.member_id);
+    }
+    return Array.from(ids);
+  });
+  function groupNameById(id: string): string {
+    return groups.find((g) => g.id === id)?.name ?? (zh ? "手动分组" : "Manual group");
+  }
   const shamirValid = $derived(threshold >= 2 && totalShares >= threshold && totalShares <= 16);
   const rotateBlocked = $derived(fullMask || appState.locked || busy || !shareResult);
   function cancelHold(): void {
@@ -137,7 +153,7 @@
   }
   async function doShareCreate(): Promise<void> {
     if (busy || fullMask || appState.locked) return;
-    if (!shareGroupId.trim()) { err = zh ? "请输入共享组标识" : "Enter share group id"; return; }
+    if (!shareGroupId.trim()) { err = zh ? "请选择或输入共享组标识" : "Choose or enter share group id"; return; }
     const list = validMembers();
     if (list.length === 0) { err = zh ? "请填写至少一名成员标识与公钥" : "Enter at least one member with public key"; return; }
     if (!shareSalt.trim()) shareSalt = randomSaltB64();
@@ -158,7 +174,7 @@
   async function doShareRotate(): Promise<void> {
     if (busy || fullMask || appState.locked || !shareResult) return;
     const removed = removedMemberId.trim();
-    if (!removed) { err = zh ? "请输入待移出的成员标识" : "Enter member to remove"; return; }
+    if (!removed) { err = zh ? "请选择或输入待移出的成员标识" : "Choose or enter member to remove"; return; }
     const remaining = validMembers().filter((m) => m.member_id !== removed);
     if (remaining.length === 0) { err = zh ? "移除后至少保留一名成员" : "Keep at least one member after removal"; return; }
     if (!shareSalt.trim()) shareSalt = randomSaltB64();
@@ -296,9 +312,34 @@
         <span class="sr-title">{zh ? "家庭共享子库与前向保密轮换" : "Family share group & forward-secret rotation"}</span>
         {#if shareResult}<span class="sr-tag f-mono">{zh ? "纪元" : "Epoch"} {shareResult.key_epoch}</span>{/if}
       </div>
+      {#if groups.length === 0}
+        <div class="sr-hint f-mono">{zh ? "尚未检测到本地分组；可在下方「高级手动输入」填写共享组标识与绑定分组。" : "No local groups detected; use Advanced manual input below for share group id and bound group."}</div>
+      {/if}
       <div class="sr-row">
-        <input class="sr-input f-mono sr-grow" bind:value={shareGroupId} placeholder={zh ? "共享组标识" : "Share group id"} autocomplete="off" spellcheck={false} aria-label={zh ? "共享组标识" : "Share group id"} />
-        <input class="sr-input f-mono sr-grow" bind:value={shareGroupTarget} placeholder={zh ? "绑定分组（可选）" : "Bound group (optional)"} autocomplete="off" spellcheck={false} aria-label={zh ? "绑定分组" : "Bound group"} />
+        <label class="sr-field sr-grow">
+          <span>{zh ? "共享组标识（现存分组名）" : "Share group id (existing group name)"}</span>
+          <select class="sr-input" bind:value={shareGroupId} aria-label={zh ? "共享组标识" : "Share group id"}>
+            <option value="">{zh ? "选择共享组标识…" : "Choose share group id…"}</option>
+            {#each groupShareNames as name (name)}
+              <option value={name}>{name}</option>
+            {/each}
+            {#if shareGroupId && !groupShareNames.includes(shareGroupId)}
+              <option value={shareGroupId}>{shareGroupId}</option>
+            {/if}
+          </select>
+        </label>
+        <label class="sr-field sr-grow">
+          <span>{zh ? "绑定分组（可选）" : "Bound group (optional)"}</span>
+          <select class="sr-input" bind:value={shareGroupTarget} aria-label={zh ? "绑定分组" : "Bound group"}>
+            <option value="">{zh ? "不绑定分组" : "Unbound group"}</option>
+            {#each groups as g (g.id)}
+              <option value={g.id}>{g.name}</option>
+            {/each}
+            {#if shareGroupTarget && !groups.some((g) => g.id === shareGroupTarget)}
+              <option value={shareGroupTarget}>{groupNameById(shareGroupTarget)}</option>
+            {/if}
+          </select>
+        </label>
       </div>
       {#each members as member, i (i)}
         <div class="sr-member">
@@ -314,6 +355,23 @@
         <button type="button" class="btn btn-xs" onclick={addMember}>{zh ? "添加成员" : "Add member"}</button>
         <button type="button" class="btn btn-xs btn-gold" disabled={busy || isPreview} onclick={() => void doShareCreate()}>{zh ? "创建共享子库" : "Create share group"}</button>
       </div>
+      <details class="sr-adv">
+        <summary>{zh ? "高级手动输入" : "Advanced manual input"}</summary>
+        <div class="sr-adv-body">
+          <label class="sr-field">
+            <span>{zh ? "共享组标识（手动）" : "Share group id (manual)"}</span>
+            <input class="sr-input f-mono" bind:value={shareGroupId} placeholder={zh ? "共享组标识" : "Share group id"} autocomplete="off" spellcheck={false} />
+          </label>
+          <label class="sr-field">
+            <span>{zh ? "绑定分组 ID（手动）" : "Bound group id (manual)"}</span>
+            <input class="sr-input f-mono" bind:value={shareGroupTarget} placeholder={zh ? "绑定分组 ID（可选）" : "Bound group id (optional)"} autocomplete="off" spellcheck={false} />
+          </label>
+          <label class="sr-field">
+            <span>{zh ? "待移出成员标识（手动）" : "Member to remove (manual)"}</span>
+            <input class="sr-input f-mono" bind:value={removedMemberId} placeholder={zh ? "成员标识" : "Member id"} autocomplete="off" spellcheck={false} />
+          </label>
+        </div>
+      </details>
       {#if shareResult}
         <div class="sr-result">
           <div class="sr-meta f-mono">{zh ? `共享组 ${shareResult.share_group_id} · 密钥纪元 ${shareResult.key_epoch} · ${shareResult.kem_alg} · 冷块 ${shareResult.key_cold_blob_id}` : `Group ${shareResult.share_group_id} · epoch ${shareResult.key_epoch} · ${shareResult.kem_alg} · cold blob ${shareResult.key_cold_blob_id}`}</div>
@@ -324,10 +382,26 @@
               <pre class="sr-pre f-mono">{env.wrapped_key_b64}</pre>
             </div>
           {/each}
-          <label class="sr-field">
-            <span>{zh ? "移出成员标识（前向保密）" : "Member to remove (forward secrecy)"}</span>
-            <input class="sr-input f-mono" bind:value={removedMemberId} placeholder={zh ? "输入待移出成员标识" : "Member id to remove"} autocomplete="off" spellcheck={false} />
-          </label>
+          {#if memberCandidates.length > 0}
+            <div class="sr-field">
+              <span>{zh ? "待移出成员（点击选择 · 前向保密）" : "Member to remove (click to select · forward secrecy)"}</span>
+              <div class="sr-actions" role="group" aria-label={zh ? "选择待移出成员" : "Choose member to remove"}>
+                {#each memberCandidates as candidate (candidate)}
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    class:is-on={removedMemberId === candidate}
+                    aria-pressed={removedMemberId === candidate}
+                    onclick={() => { removedMemberId = candidate; }}
+                  >
+                    {candidate}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {:else}
+            <div class="sr-hint">{zh ? "当前没有可移出的成员；请先录入成员或创建共享组。" : "No members available; add members or create a group first."}</div>
+          {/if}
           <button
             type="button"
             class="sr-hold"
@@ -391,4 +465,6 @@
   .sr-hold-fill { position: absolute; inset: 0; background: var(--gold); opacity: 0.28; transform-origin: left center; pointer-events: none; }
   .sr-hold-label { position: relative; display: flex; align-items: center; justify-content: center; min-height: 48px; padding: 10px 12px; font-size: 12px; font-weight: 600; color: var(--gold); font-family: var(--font-sans); pointer-events: none; } .sr-hold:disabled .sr-hold-label { color: var(--t-4); }
   .sr-blocked { display: flex; align-items: flex-start; gap: 7px; border-radius: 8px; background: var(--act); color: var(--t-1); padding: 10px 11px; font-size: 12px; line-height: 1.5; }
+  .sr-adv { border: 1px solid var(--l-1); border-radius: 8px; background: var(--bg-in); padding: 6px 8px; } .sr-adv summary { font-size: 11px; color: var(--t-3); cursor: pointer; user-select: none; }
+  .sr-adv-body { display: flex; flex-direction: column; gap: 6px; padding-top: 7px; } .sr-adv-body .sr-input { width: 100%; }
 </style>
