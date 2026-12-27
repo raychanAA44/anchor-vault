@@ -100,6 +100,8 @@ export interface EntitySummary {
   group_ids?: string[];
   risk_weight_max: number;
   updated_at: number;
+  has_totp: boolean;
+  primary_ref?: string;
 }
 
 export interface RiskSummary {

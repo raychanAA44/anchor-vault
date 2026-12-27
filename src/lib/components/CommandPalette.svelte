@@ -18,7 +18,8 @@
     requestLedgerSpendGuardFocus,
     requestRecoverySovereignFocus,
   } from "../stores/navigationStore.svelte";
-  import type { EntityDetail, EntitySummary, Page, SecretRef } from "../types";
+  import type { EntityDetail, Page, SecretRef } from "../types";
+  import type { EntitySummary } from "../generated/ipcTypes";
   import { entityStatusLabel, entityTypeLabel, normalizeEntityType, t, type CanonicalEntityType } from "../i18n";
   import { isMac, modCombo } from "../platform";
 
@@ -26,8 +27,6 @@
     mainRef?: SecretRef;
     mainField?: string;
     cvvRef?: SecretRef;
-    hasTotp: boolean;
-    plainCopyText?: string;
   }
 
   interface Item {
@@ -39,6 +38,9 @@
     keywords?: string;
     assetId?: string;
     entityType?: CanonicalEntityType;
+    /** 来自 vault_list_entities 非敏摘要，单次 IPC 直接消费。 */
+    hasTotp?: boolean;
+    primaryRef?: string;
     action: () => void;
   }
 
@@ -53,8 +55,11 @@
   let searching = $state(false);
   let searchError = $state<string | null>(null);
   let searchSeq = 0;
-  // 资产元数据缓存：仅存 SecretRef 指针与 TOTP 存在位，绝不存明文。
+  // 资产元数据缓存：仅存按需拉取的 SecretRef 指针，绝不存明文。
   let metaCache = $state<Record<string, AssetMeta>>({});
+  // Raycast 式原位二级动作栏：Tab / Ctrl+Enter 展开，Esc 退回列表不关面板。
+  let actionOpen = $state(false);
+  let actionIndex = $state(0);
 
   const navItems = $derived<Item[]>([
     { id: "nav-ov", group: "nav", label: t("nav_ov"), hint: modCombo("1"), action: () => { appState.page = "overview"; } },
@@ -64,9 +69,21 @@
     { id: "nav-gr", group: "nav", label: t("nav_gr"), hint: modCombo("5"), action: () => { appState.page = "graph"; } },
   ]);
 
+  function isPrivacyBlocked(): boolean {
+    return appState.mask || appState.maskingMode === "full";
+  }
+
   function toAssetItem(e: EntitySummary): Item {
     const normType = normalizeEntityType(e.entity_type);
-    const meta = [entityTypeLabel(normType), e.region_code ?? "—", entityStatusLabel(e.status)].join(" · ");
+    const primaryRef = e.primary_ref?.trim() || undefined;
+    const meta = [
+      entityTypeLabel(normType),
+      isPrivacyBlocked() ? null : primaryRef,
+      e.region_code ?? "—",
+      entityStatusLabel(e.status),
+    ]
+      .filter(Boolean)
+      .join(" · ");
     return {
       id: `as-${e.id}`,
       group: "asset",
@@ -74,6 +91,8 @@
       hint: meta,
       assetId: e.id,
       entityType: normType,
+      hasTotp: Boolean(e.has_totp),
+      primaryRef,
       action: () => {
         appState.focusVaultId = e.id;
         appState.page = "vault";
@@ -137,43 +156,6 @@
     return undefined;
   }
 
-  function pickPlainCopyText(detail: EntityDetail, normType: CanonicalEntityType): string | undefined {
-    const attrs = (detail?.entity?.attributes ?? {}) as unknown as Record<string, unknown>;
-    if (normType === "email") {
-      const addr = attrs["email_address"] ?? attrs["address"];
-      return typeof addr === "string" && addr.trim() ? addr.trim() : detail?.entity?.display_name;
-    }
-    if (normType === "proxy_node") {
-      const host = typeof attrs["host"] === "string" ? attrs["host"] : "";
-      const port = typeof attrs["port"] === "number" ? `:${attrs["port"]}` : "";
-      const exitIp = typeof attrs["exit_ip"] === "string" ? attrs["exit_ip"] : "";
-      return exitIp || (host ? `${host}${port}` : detail?.entity?.display_name);
-    }
-    return undefined;
-  }
-
-  // 异步非阻塞拉取命中项 EntityDetail 元数据（seq 守卫 + 锁屏守卫），仅存指针。
-  async function prefetchAssetMeta(assetId: string, normType: CanonicalEntityType, seq: number): Promise<void> {
-    if (appState.locked || !hasTauriRuntime()) return;
-    if (metaCache[assetId]) return;
-    try {
-      const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: assetId });
-      if (seq !== searchSeq || appState.locked) return;
-      const { ref, field } = pickMainRef(detail);
-      const totp = pickTotpRef(detail);
-      const cvv = pickCvvRef(detail);
-      metaCache[assetId] = {
-        mainRef: ref,
-        mainField: field,
-        cvvRef: cvv,
-        hasTotp: Boolean(totp?.cold_blob_id),
-        plainCopyText: pickPlainCopyText(detail, normType),
-      };
-    } catch {
-      // 元数据不可用时不阻断检索，仅私拷按钮诚实提示。
-    }
-  }
-
   /** 直查 vault_list_entities（不写入 vaultStore.entities 主列表，零副作用）。 */
   async function searchEntities(text: string) {
     const q = text.trim();
@@ -197,9 +179,8 @@
       if (seq !== searchSeq) return;
       entityItems = (page.items ?? []).map(toAssetItem);
       entityTotal = page.total ?? entityItems.length;
-      for (const it of entityItems) {
-        if (it.assetId) void prefetchAssetMeta(it.assetId, it.entityType ?? "platform_account", seq);
-      }
+      actionOpen = false;
+      actionIndex = 0;
     } catch (raw) {
       if (seq !== searchSeq) return;
       entityItems = [];
@@ -309,6 +290,8 @@
     appState.paletteOpen = false;
     query = "";
     selected = 0;
+    actionOpen = false;
+    actionIndex = 0;
     searchSeq += 1; // 作废在途检索响应，避免关闭后回填
     entityItems = [];
     metaCache = {};
@@ -327,8 +310,64 @@
     return null;
   }
 
+  interface SecondaryAction {
+    id: "copy_password" | "copy_totp" | "open_detail" | "open_recovery" | "copy_pointer";
+    label: string;
+    run: () => void | Promise<void>;
+  }
+
+  function assetActionsFor(item: Item): SecondaryAction[] {
+    const zh = appState.lang === "zh";
+    const actions: SecondaryAction[] = [
+      {
+        id: "copy_password",
+        label: zh ? "隐私复制密码" : "Masked copy password",
+        run: () => void copyAssetSecret(item),
+      },
+    ];
+    if (item.hasTotp) {
+      actions.push({
+        id: "copy_totp",
+        label: zh ? "隐私复制 2FA" : "Masked copy 2FA",
+        run: () => void copyAssetTotp(item),
+      });
+    }
+    actions.push(
+      {
+        id: "open_detail",
+        label: zh ? "跳转到资产库详情" : "Open asset detail",
+        run: () => {
+          if (!item.assetId) return;
+          appState.focusVaultId = item.assetId;
+          appState.page = "vault";
+          close();
+        },
+      },
+      {
+        id: "open_recovery",
+        label: zh ? "打开找回指南" : "Open recovery guide",
+        run: () => {
+          if (!item.assetId) return;
+          appState.focusVaultId = item.assetId;
+          appState.page = "vault";
+          requestRecoverySovereignFocus();
+          close();
+        },
+      },
+      {
+        id: "copy_pointer",
+        label: zh ? "复制 av:// 安全引用指针" : "Copy av:// safe pointer",
+        run: () => void copyAvPointer(item),
+      },
+    );
+    return actions;
+  }
+
+  const activeAssetItem = $derived(highlightedAsset());
+  const secondaryActions = $derived(activeAssetItem ? assetActionsFor(activeAssetItem) : []);
+
   async function copyAssetSecret(item: Item): Promise<void> {
-    if (appState.mask) {
+    if (isPrivacyBlocked()) {
       showToast(t("mask_blocked"));
       return;
     }
@@ -339,8 +378,7 @@
         const detail = await invoke<EntityDetail>("vault_get_entity", { entity_id: item.assetId });
         if (appState.locked) return;
         const { ref, field } = pickMainRef(detail);
-        const totp = pickTotpRef(detail);
-        meta = { mainRef: ref, mainField: field, hasTotp: Boolean(totp?.cold_blob_id) };
+        meta = { mainRef: ref, mainField: field };
         metaCache[item.assetId] = meta;
       } catch {
         meta = undefined;
@@ -371,7 +409,7 @@
   }
 
   async function copyAssetTotp(item: Item): Promise<void> {
-    if (appState.mask) {
+    if (isPrivacyBlocked()) {
       showToast(t("mask_blocked"));
       return;
     }
@@ -403,7 +441,7 @@
   }
 
   async function copyCardCvv(item: Item): Promise<void> {
-    if (appState.mask) {
+    if (isPrivacyBlocked()) {
       showToast(t("mask_blocked"));
       return;
     }
@@ -438,17 +476,43 @@
   }
 
   async function copyPlainField(item: Item, label: string): Promise<void> {
-    if (appState.mask || appState.maskingMode === "full") {
+    if (isPrivacyBlocked()) {
       showToast(t("mask_blocked"));
       return;
     }
     if (!item.assetId) return;
-    const text = metaCache[item.assetId]?.plainCopyText || item.label;
+    const text = item.primaryRef || item.label;
     const res = await privateCopy(
       { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
       label,
     );
     if (res) close();
+  }
+
+  async function copyAvPointer(item: Item): Promise<void> {
+    if (isPrivacyBlocked()) {
+      showToast(t("mask_blocked"));
+      return;
+    }
+    if (!item.assetId) return;
+    const field = item.entityType === "card" ? "secret" : "password";
+    const pointer = `av://entity/${item.assetId}/${field}`;
+    try {
+      const res = await privateCopy(
+        {
+          text: pointer,
+          target_entity_id: item.assetId,
+          target_field: "av_pointer",
+          action: "private_copy",
+          context: "vault",
+        },
+        appState.lang === "zh" ? "已复制安全引用指针" : "Safe pointer copied",
+      );
+      if (res) close();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   function inspectProxyHealth(item: Item): void {
@@ -466,6 +530,48 @@
 
   function onInputKey(e: KeyboardEvent) {
     if (isImeComposing(e)) return;
+    if (actionOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        actionIndex = secondaryActions.length ? (actionIndex + 1) % secondaryActions.length : 0;
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        actionIndex = secondaryActions.length
+          ? (actionIndex - 1 + secondaryActions.length) % secondaryActions.length
+          : 0;
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const action = secondaryActions[actionIndex];
+        if (action) void action.run();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        actionOpen = false;
+        actionIndex = 0;
+      } else if (e.key === "Tab" || ((e.ctrlKey || e.metaKey) && e.key === "Enter")) {
+        e.preventDefault();
+        actionOpen = false;
+        actionIndex = 0;
+      }
+      return;
+    }
+    if (e.key === "Tab") {
+      const item = highlightedAsset();
+      if (item) {
+        e.preventDefault();
+        actionOpen = true;
+        actionIndex = 0;
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      const item = highlightedAsset();
+      if (item) {
+        e.preventDefault();
+        actionOpen = true;
+        actionIndex = 0;
+      }
+      return;
+    }
     if (e.key === "ArrowDown") {
       e.preventDefault();
       selected = results.length ? (selected + 1) % results.length : 0;
@@ -517,6 +623,8 @@
       searchError = null;
       searching = false;
       selected = 0;
+      actionOpen = false;
+      actionIndex = 0;
       searchSeq += 1;
       appState.paletteOpen = false;
     }
@@ -532,6 +640,8 @@
 
   function onQuery() {
     selected = 0;
+    actionOpen = false;
+    actionIndex = 0;
   }
 
   function indexOfItem(id: string): number {
@@ -576,15 +686,15 @@
           {#each group.items as item (item.id)}
             {@const idx = indexOfItem(item.id)}
             {#if item.group === "asset" && item.assetId}
-              {@const meta = metaCache[item.assetId]}
               {@const et = item.entityType ?? "platform_account"}
               <div
                 class="cp-item-row"
                 class:on={idx === selected}
+                class:actions-open={actionOpen && activeAssetItem?.id === item.id}
                 role="option"
                 tabindex="-1"
                 aria-selected={idx === selected}
-                onpointerenter={() => { selected = idx; }}
+                onpointerenter={() => { selected = idx; if (actionOpen) { actionOpen = false; actionIndex = 0; } }}
               >
                 <button
                   class="cp-item cp-main"
@@ -629,7 +739,7 @@
                       aria-label={t("palette_copy_pwd")}
                       onclick={(e) => { e.stopPropagation(); void copyAssetSecret(item); }}
                     >{t("palette_copy_pwd")}</button>
-                    {#if meta?.hasTotp}
+                    {#if item.hasTotp}
                       <button
                         class="cp-side-btn"
                         title="TOTP"
@@ -647,7 +757,7 @@
                 role="option"
                 aria-selected={idx === selected}
                 onclick={() => run(item)}
-                onpointerenter={() => { selected = idx; }}
+                onpointerenter={() => { selected = idx; if (actionOpen) { actionOpen = false; actionIndex = 0; } }}
               >
                 <span class="cp-label">{item.label}</span>
                 <span class="cp-hint f-mono">{item.hint}</span>
@@ -658,7 +768,42 @@
       {/if}
     </div>
 
-    <footer class="cp-foot f-mono">{t("palette_hint")}</footer>
+    {#if actionOpen && activeAssetItem && secondaryActions.length > 0}
+      <div
+        class="cp-actions"
+        role="menu"
+        aria-label={appState.lang === "zh" ? "资产快捷动作" : "Asset actions"}
+      >
+        <div class="cp-actions-title f-mono">
+          {activeAssetItem.label} · {appState.lang === "zh" ? "快捷动作" : "Actions"}
+        </div>
+        {#each secondaryActions as action, idx (action.id)}
+          <button
+            type="button"
+            class="cp-action"
+            class:on={idx === actionIndex}
+            role="menuitem"
+            onpointerenter={() => { actionIndex = idx; }}
+            onclick={(e) => { e.stopPropagation(); void action.run(); }}
+          >
+            <span class="cp-action-label">{action.label}</span>
+            {#if idx === actionIndex}
+              <span class="cp-action-key f-mono">ENTER</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <footer class="cp-foot f-mono">
+      {#if actionOpen}
+        {appState.lang === "zh"
+          ? "↑↓ 选择动作 · Enter 执行 · Esc 返回列表"
+          : "↑↓ select action · Enter run · Esc back"}
+      {:else}
+        {t("palette_hint")}
+      {/if}
+    </footer>
   </div>
 {/if}
 
@@ -720,6 +865,48 @@
   .cp-hint { font-size: 11.5px; color: var(--t-3); flex-shrink: 0; line-height: 1.45; }
   .cp-empty { padding: 22px 14px; font-size: 11.5px; color: var(--t-3); }
   .cp-empty-meta { margin-left: 8px; font-size: 11.5px; color: var(--t-3); letter-spacing: 0.04em; line-height: 1.45; }
+  .cp-item-row.actions-open { border-left-color: var(--gold); background: var(--act); }
+  .cp-actions {
+    border-top: 1px solid var(--l-1);
+    background: var(--bg-0);
+    padding: 6px 8px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .cp-actions-title {
+    padding: 2px 6px 4px;
+    font-size: 11px;
+    color: var(--t-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cp-action {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 30px;
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-left: 2px solid transparent;
+    background: transparent;
+    color: var(--t-2);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .cp-action:hover, .cp-action.on {
+    background: var(--act);
+    border-left-color: var(--gold);
+    color: var(--t-1);
+  }
+  .cp-action-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cp-action-key { font-size: 11px; color: var(--gold); flex-shrink: 0; }
   .cp-foot {
     padding: 6px 14px; border-top: 1px solid var(--l-1); background: var(--bg-0);
     font-size: 11.5px; color: var(--t-3); line-height: 1.45;

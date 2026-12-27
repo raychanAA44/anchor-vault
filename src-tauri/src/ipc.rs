@@ -223,6 +223,12 @@ pub struct EntitySummary {
     pub group_ids: Vec<String>,
     pub risk_weight_max: f64,
     pub updated_at: i64,
+    /// 仅表示是否存在非空 TOTP 冷块引用，绝不携带 secret / code 明文。
+    #[serde(default)]
+    pub has_totp: bool,
+    /// 非敏主登录标识 / 网址域 / 末 4 位摘要，全量脱敏安全。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
