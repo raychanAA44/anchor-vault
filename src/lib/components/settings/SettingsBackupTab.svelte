@@ -1,23 +1,42 @@
-<!-- Anchor Vault · 设置抽屉备份页签（拆自 SettingsPanel，状态由父组件绑定持有） -->
+<!-- Anchor Vault · 设置抽屉备份页签（拆自 SettingsPanel，非跨页签状态本地持有） -->
 <script lang="ts">
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { closeDrawer, navigationStore, openTravelShield, requestRecoverySovereignFocus } from "../../stores/navigationStore.svelte";
   import { createSnapshot, exportAvBackup, exportOfflineCapsule, pickFile, saveFile, revealInFolder, hasTauriRuntime, listSnapshots, restoreAvBackup, rollbackSnapshot, vaultStore } from "../../stores/vaultStore.svelte";
   import type { ExportOfflineCapsuleResponse, ExportAvBackupResponse, RollbackSnapshotResponse } from "../../types";
   import { t } from "../../i18n";
   import DiagnosticExportPanel from "./DiagnosticExportPanel.svelte";
   import SettingsR6PasskeyCxfSection from "./SettingsR6PasskeyCxfSection.svelte";
-  import SettingsR6ResilienceSection from "./SettingsR6ResilienceSection.svelte";
   interface Props {
-    snapBusy: boolean; snapError: string | null; snapOk: string | null; rollbackTargetId: string | null;
-    rollbackPass: string; rollbackConfirm: boolean; rollbackBusy: boolean; rollbackResult: RollbackSnapshotResponse | null;
-    avExpPath: string; avExpPass: string; avExpIncludeCold: boolean; avExpBusy: boolean; avExpError: string | null;
-    avExpResult: ExportAvBackupResponse | null; avResPath: string; avResMode: "passphrase" | "recovery_phrase";
-    avResPass: string; avResPhrase: string; avResConfirm: boolean; avResBusy: boolean; avResError: string | null;
-    avResDevice: string | null; avResCount: number | null; capMaster: string; capPhrase: string; capPath: string;
-    capTotp: boolean; capBusy: boolean; capPreviewBusy: boolean; capError: string | null; capResult: ExportOfflineCapsuleResponse | null;
-    paPath: string; pulseSection: string | null;
+    avExpPath: string; avResPath: string; capPath: string; paPath: string; pulseSection: string | null;
   }
-  let { snapBusy = $bindable(), snapError = $bindable(), snapOk = $bindable(), rollbackTargetId = $bindable(), rollbackPass = $bindable(), rollbackConfirm = $bindable(), rollbackBusy = $bindable(), rollbackResult = $bindable(), avExpPath = $bindable(), avExpPass = $bindable(), avExpIncludeCold = $bindable(), avExpBusy = $bindable(), avExpError = $bindable(), avExpResult = $bindable(), avResPath = $bindable(), avResMode = $bindable(), avResPass = $bindable(), avResPhrase = $bindable(), avResConfirm = $bindable(), avResBusy = $bindable(), avResError = $bindable(), avResDevice = $bindable(), avResCount = $bindable(), capMaster = $bindable(), capPhrase = $bindable(), capPath = $bindable(), capTotp = $bindable(), capBusy = $bindable(), capPreviewBusy = $bindable(), capError = $bindable(), capResult = $bindable(), paPath = $bindable(), pulseSection }: Props = $props();
+  let { avExpPath = $bindable(), avResPath = $bindable(), capPath = $bindable(), paPath = $bindable(), pulseSection }: Props = $props();
+  // 备份 / 快照 / 胶囊本地状态（原父壳下沉）
+  let snapBusy = $state(false), snapError = $state<string | null>(null), snapOk = $state<string | null>(null);
+  let rollbackTargetId = $state<string | null>(null), rollbackPass = $state(""), rollbackConfirm = $state(false);
+  let rollbackBusy = $state(false), rollbackResult = $state<RollbackSnapshotResponse | null>(null);
+  let avExpPass = $state(""), avExpIncludeCold = $state(true), avExpBusy = $state(false);
+  let avExpError = $state<string | null>(null), avExpResult = $state<ExportAvBackupResponse | null>(null);
+  let avResMode = $state<"passphrase" | "recovery_phrase">("passphrase"), avResPass = $state(""), avResPhrase = $state("");
+  let avResConfirm = $state(false), avResBusy = $state(false), avResError = $state<string | null>(null);
+  let avResDevice = $state<string | null>(null), avResCount = $state<number | null>(null);
+  let capMaster = $state(""), capPhrase = $state(""), capTotp = $state(false);
+  let capBusy = $state(false), capPreviewBusy = $state(false), capError = $state<string | null>(null);
+  let capResult = $state<ExportOfflineCapsuleResponse | null>(null);
+  // 锁屏或关闭抽屉时立即清零敏感口令输入，防止明文残留。
+  $effect(() => {
+    if (appState.locked || navigationStore.activeDrawer !== "settings") {
+      rollbackPass = "";
+      avExpPass = "";
+      avResPass = "";
+      avResPhrase = "";
+      capMaster = "";
+      capPhrase = "";
+      rollbackTargetId = null;
+      rollbackConfirm = false;
+      avResConfirm = false;
+    }
+  });
   // ── 3B · 原生路径选择（全部走 vault 原生对话框 IPC，取消不报错） ──
   async function browseSaveAvBackup(target: "export" | "restore" | "capsule" | "portable"): Promise<void> {
     if (!hasTauriRuntime()) {
@@ -439,7 +458,10 @@
       </section>
       <DiagnosticExportPanel />
       <SettingsR6PasskeyCxfSection />
-      <SettingsR6ResilienceSection />
+      <div class="st-r6-guide">
+        <button type="button" class="st-guide-line" onclick={() => { appState.page = "vault"; requestRecoverySovereignFocus(); }}>{appState.lang === "zh" ? "Shamir M-of-N / 家庭共享子库 → 找回抽屉 · 主权容灾分页" : "Shamir M-of-N / family share → Recovery drawer · sovereign tab"}</button>
+        <button type="button" class="st-guide-line" onclick={() => { closeDrawer(false); openTravelShield(); }}>{appState.lang === "zh" ? "Travel Mode 过境物理瘦身 → 顶栏过境盾牌" : "Travel Mode physical slimming → top bar Travel Shield"}</button>
+      </div>
 <style>
 
   .st-path-row { display: flex; gap: 6px; align-items: stretch; }
@@ -447,6 +469,9 @@
   .st-path-row .btn { height: 32px; padding: 0 11px; border-radius: 7px; flex-shrink: 0; }
   .st-section { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--l-1); }
   .st-section:last-child { border-bottom: none; padding-bottom: 0; }
+  .st-r6-guide { display: flex; flex-direction: column; gap: 4px; }
+  .st-guide-line { border: 1px solid var(--l-1); border-radius: 7px; background: transparent; color: var(--t-2); font-size: 11.5px; line-height: 1.45; padding: 6px 10px; text-align: left; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease; }
+  .st-guide-line:hover { background: var(--hov); border-color: var(--gold); }
   .st-sec-title { font-size: 13.5px; font-weight: 600; font-family: var(--font-serif); color: var(--t-1); letter-spacing: 0.01em; margin-bottom: 2px; }
   .st-row { display: flex; align-items: center; justify-content: space-between; min-height: 32px; gap: 8px; }
   .st-label { font-size: 12.5px; color: var(--t-2); line-height: 1.45; }

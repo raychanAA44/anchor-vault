@@ -12,11 +12,10 @@
   import BrowserBridgeCard from "./settings/BrowserBridgeCard.svelte";
   import { appState, requestVaultLock } from "../stores/appState.svelte";
   import { navigationStore, closeDrawer, registerEscHandler, returnToOrigin } from "../stores/navigationStore.svelte";
-  import { vaultStore } from "../stores/vaultStore.svelte";
   import { t } from "../i18n";
   import type { AuditIntegrityAlertDto, EmergencyKitPaperSize, ExportEmergencyKitPdfResponse } from "../ipc/r5TrustBridge";
   import type { BiometricStatusDto } from "../ipc/v6Bridge";
-  import type { CheckPassphraseStrengthResponse, Entity, ExportAvBackupResponse, ExportOfflineCapsuleResponse, ExportPortableArchiveResponse, PortableArchiveFormat, RollbackSnapshotResponse, SyncDeltaExportResponse, SyncScanApplyResponse } from "../types";
+  import type { ExportPortableArchiveResponse, PortableArchiveFormat, SyncDeltaExportResponse, SyncScanApplyResponse } from "../types";
   let settingsDrawerEl = $state<HTMLElement | null>(null);
   $effect(() => {
     if (appState.settingsOpen) {
@@ -32,8 +31,6 @@
     }
   });
   function close() {
-    clearRotationInputs();
-    clearPhase3ASecrets();
     clearReprintSecrets();
     closeDrawer(true);
   }
@@ -61,8 +58,7 @@
     document.body.classList.toggle("masked", appState.mask);
   }
   function lockVault() {
-    clearRotationInputs();
-    clearPhase3ASecrets();
+    clearReprintSecrets();
     closeDrawer(false);
     void requestVaultLock();
   }
@@ -73,41 +69,13 @@
   function tabForSection(sec: string | null | undefined): SettingsTab | null {
     if (!sec) return null;
     if (sec === "05" || sec === "06" || sec === "07") return "network";
-    if (sec === "08" || sec === "09" || sec === "10" || sec === "sync" || sec === "r6-passkey-cxf" || sec === "r6-resilience") return "backup";
+    if (sec === "00" || sec === "08" || sec === "09" || sec === "10" || sec === "sync" || sec === "r6-passkey-cxf") return "backup";
     if (sec === "02" || sec === "security" || sec === "r6-spend-privacy") return "security";
     if (sec === "01" || sec === "04" || sec === "general") return "general";
     return null;
   }
-  let syncLoading = $state(false);
-  let syncError = $state<string | null>(null);
-  let syncDeviceName = $state("");
-  let syncSaving = $state(false);
-  let syncExportBusy = $state(false);
-  let syncScanBusy = $state(false);
-  let syncExportResult = $state<SyncDeltaExportResponse | null>(null);
-  let syncScanResult = $state<SyncScanApplyResponse | null>(null);
-  // 锁屏或关闭抽屉时立即擦除轮换与灾备输入框，防止口令残留。
-  $effect(() => {
-    if (appState.locked || navigationStore.activeDrawer !== "settings") {
-      clearRotationInputs();
-      clearPhase3ASecrets();
-      rollbackTargetId = null;
-      rollbackConfirm = false;
-      avResConfirm = false;
-      rotationOpen = false;
-      biometricPassphrase = "";
-      biometricError = null;
-      biometricReauthOpen = false;
-      if (appState.locked) {
-        biometricStatus = null;
-      }
-    }
-  });
+  // ── 跨页签协同句柄：安全/急救共享状态 + 备份/同步共享路径 ──
   let biometricStatus = $state<BiometricStatusDto | null>(null);
-  let biometricReauthOpen = $state(false);
-  let biometricPassphrase = $state("");
-  let biometricBusy = $state(false);
-  let biometricError = $state<string | null>(null);
   let auditStatus = $state<AuditIntegrityAlertDto | null>(null);
   let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
   let reprintOpen = $state(false);
@@ -122,10 +90,39 @@
     reprintError = null;
     reprintOpen = false;
   }
+  let avExpPath = $state("");
+  let avResPath = $state("");
+  let capPath = $state("");
+  let paPath = $state("");
+  // 同步与高级导出区段（非白名单子组件）所需状态：单状态包随抽屉卸载/锁屏清零
+  let syncUi = $state({
+    syncLoading: false,
+    syncError: null as string | null,
+    syncDeviceName: "",
+    syncSaving: false,
+    syncExportBusy: false,
+    syncScanBusy: false,
+    syncExportResult: null as SyncDeltaExportResponse | null,
+    syncScanResult: null as SyncScanApplyResponse | null,
+    gcBusy: false,
+    gcError: null as string | null,
+    paFormat: "json_bundle" as PortableArchiveFormat,
+    paPass: "",
+    paIncludeSecrets: false,
+    paIncludeArchived: false,
+    paBusy: false,
+    paError: null as string | null,
+    paResult: null as ExportPortableArchiveResponse | null,
+  });
+  // 锁屏或关闭抽屉时清理父壳持有的敏感输入与共享状态（子 Tab 各自清理本地敏感输入）。
   $effect(() => {
-    if (appState.locked) {
-      clearReprintSecrets();
-      auditStatus = null;
+    if (appState.locked || navigationStore.activeDrawer !== "settings") {
+      syncUi.paPass = "";
+      if (appState.locked) {
+        clearReprintSecrets();
+        biometricStatus = null;
+        auditStatus = null;
+      }
     }
   });
   // 外部跳转精确直达：先切 Tab 再 scroll，确保目标 DOM 已挂载。
@@ -153,105 +150,6 @@
       if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest" });
     });
   });
-  let savingPrefs = $state(false);
-  let rotationOpen = $state(false);
-  let rotCur = $state("");
-  let rotNew = $state("");
-  let rotConfirm = $state("");
-  let rotPreSnapshot = $state(true);
-  let rotBusy = $state(false);
-  let rotPreparing = $state(false);
-  let rotationError = $state<string | null>(null);
-  let rotationReport = $state<CheckPassphraseStrengthResponse | null>(null);
-  let rotAnswers = $state<string[]>(["", "", ""]);
-  let rotCooldownSecs = $state(0);
-  let rotLastPreSnapshotId = $state<string | null>(null);
-  function clearRotationInputs(): void {
-    rotCur = "";
-    rotNew = "";
-    rotConfirm = "";
-    rotAnswers = ["", "", ""];
-    rotPreSnapshot = true;
-    rotLastPreSnapshotId = null;
-    rotationError = null;
-    rotationReport = null;
-    rotCooldownSecs = 0;
-    if (vaultStore.rotationChallenge) vaultStore.rotationChallenge = null;
-  }
-  let snapBusy = $state(false);
-  let snapError = $state<string | null>(null);
-  let snapOk = $state<string | null>(null);
-  let rollbackTargetId = $state<string | null>(null);
-  let rollbackPass = $state("");
-  let rollbackConfirm = $state(false);
-  let rollbackBusy = $state(false);
-  let rollbackResult = $state<RollbackSnapshotResponse | null>(null);
-  let gcBusy = $state(false);
-  let gcError = $state<string | null>(null);
-  let avExpPath = $state("");
-  let avExpPass = $state("");
-  let avExpIncludeCold = $state(true);
-  let avExpBusy = $state(false);
-  let avExpError = $state<string | null>(null);
-  let avExpResult = $state<ExportAvBackupResponse | null>(null);
-  let avResPath = $state("");
-  let avResMode = $state<"passphrase" | "recovery_phrase">("passphrase");
-  let avResPass = $state("");
-  let avResPhrase = $state("");
-  let avResConfirm = $state(false);
-  let avResBusy = $state(false);
-  let avResError = $state<string | null>(null);
-  let avResDevice = $state<string | null>(null);
-  let avResCount = $state<number | null>(null);
-  let paPath = $state("");
-  let paFormat = $state<PortableArchiveFormat>("json_bundle");
-  let paPass = $state("");
-  let paIncludeSecrets = $state(false);
-  let paIncludeArchived = $state(false);
-  let paBusy = $state(false);
-  let paError = $state<string | null>(null);
-  let paResult = $state<ExportPortableArchiveResponse | null>(null);
-  let capMaster = $state("");
-  let capPhrase = $state("");
-  let capPath = $state("");
-  let capTotp = $state(false);
-  let capBusy = $state(false);
-  let capPreviewBusy = $state(false);
-  let capError = $state<string | null>(null);
-  let capResult = $state<ExportOfflineCapsuleResponse | null>(null);
-  function clearPhase3ASecrets(): void {
-    rollbackPass = "";
-    avExpPass = "";
-    avResPass = "";
-    avResPhrase = "";
-    paPass = "";
-    capMaster = "";
-    capPhrase = "";
-  }
-  let syncingCache = $state(false);
-  let lastCacheSync = $state<string | null>(null);
-  let proxyDetails = $state<Entity[]>([]);
-  let proxyLoading = $state(false);
-  let proxyTogglingId = $state<string | null>(null);
-  let patternsLoading = $state(false);
-  let patternsError = $state<string | null>(null);
-  let patternName = $state("");
-  let patternTemplate = $state("");
-  let minLengthText = $state("12");
-  let minClassesText = $state("3");
-  let patternIsDefault = $state(false);
-  let submittingPattern = $state(false);
-  let backfilling = $state(false);
-  let whitelistPath = $state("");
-  let whitelistLabel = $state("");
-  let whitelistBusy = $state(false);
-  let scanning = $state(false);
-  let stagingChecked = $state(false);
-  let stageSuccess = $state(false);
-  let shredBusyId = $state<string | null>(null);
-  let shredConfirmId = $state<string | null>(null);
-  let shredRefreshing = $state(false);
-  let checkedIds = $state<Record<string, boolean>>({});
 </script>
 
 {#if navigationStore.activeDrawer === "settings"}
@@ -301,7 +199,7 @@
       </section>
       {/if}
       {#if activeTab === "security"}
-      <SettingsSecurityTab bind:biometricStatus bind:biometricReauthOpen bind:biometricPassphrase bind:biometricBusy bind:biometricError bind:auditStatus bind:savingPrefs bind:rotationOpen bind:rotCur bind:rotNew bind:rotConfirm bind:rotPreSnapshot bind:rotBusy bind:rotPreparing bind:rotationError bind:rotationReport bind:rotAnswers bind:rotCooldownSecs bind:rotLastPreSnapshotId bind:activeTab lockVault={lockVault} />
+      <SettingsSecurityTab bind:biometricStatus bind:auditStatus bind:activeTab lockVault={lockVault} />
       <BrowserBridgeCard />
       {/if}
       {#if activeTab === "general"}
@@ -318,12 +216,12 @@
       </section>
       {/if}
       {#if activeTab === "network"}
-      <SettingsNetworkTab bind:syncingCache bind:lastCacheSync bind:proxyDetails bind:proxyLoading bind:proxyTogglingId bind:patternsLoading bind:patternsError bind:patternName bind:patternTemplate bind:minLengthText bind:minClassesText bind:patternIsDefault bind:submittingPattern bind:backfilling bind:whitelistPath bind:whitelistLabel bind:whitelistBusy bind:scanning bind:stagingChecked bind:stageSuccess bind:shredBusyId bind:shredConfirmId bind:shredRefreshing bind:checkedIds pulseSection={pulseSection} pulseProxyId={pulseProxyId} />
+      <SettingsNetworkTab pulseSection={pulseSection} pulseProxyId={pulseProxyId} />
       {/if}
       {#if activeTab === "backup"}
       <SettingsAuditEmergencySection bind:biometricStatus bind:auditStatus bind:kitPaperSize bind:reprintOpen bind:reprintWordsInput bind:reprintPassphrase bind:reprintBusy bind:reprintError bind:reprintReceipt />
-      <SettingsBackupTab bind:snapBusy bind:snapError bind:snapOk bind:rollbackTargetId bind:rollbackPass bind:rollbackConfirm bind:rollbackBusy bind:rollbackResult bind:avExpPath bind:avExpPass bind:avExpIncludeCold bind:avExpBusy bind:avExpError bind:avExpResult bind:avResPath bind:avResMode bind:avResPass bind:avResPhrase bind:avResConfirm bind:avResBusy bind:avResError bind:avResDevice bind:avResCount bind:capMaster bind:capPhrase bind:capPath bind:capTotp bind:capBusy bind:capPreviewBusy bind:capError bind:capResult bind:paPath pulseSection={pulseSection} />
-      <SettingsSyncSection bind:syncLoading bind:syncError bind:syncDeviceName bind:syncSaving bind:syncExportBusy bind:syncScanBusy bind:syncExportResult bind:syncScanResult bind:gcBusy bind:gcError bind:paPath bind:paFormat bind:paPass bind:paIncludeSecrets bind:paIncludeArchived bind:paBusy bind:paError bind:paResult bind:avExpPath bind:avResPath bind:capPath />
+      <SettingsBackupTab bind:avExpPath bind:avResPath bind:capPath bind:paPath pulseSection={pulseSection} />
+      <SettingsSyncSection bind:syncLoading={syncUi.syncLoading} bind:syncError={syncUi.syncError} bind:syncDeviceName={syncUi.syncDeviceName} bind:syncSaving={syncUi.syncSaving} bind:syncExportBusy={syncUi.syncExportBusy} bind:syncScanBusy={syncUi.syncScanBusy} bind:syncExportResult={syncUi.syncExportResult} bind:syncScanResult={syncUi.syncScanResult} bind:gcBusy={syncUi.gcBusy} bind:gcError={syncUi.gcError} bind:paPath bind:paFormat={syncUi.paFormat} bind:paPass={syncUi.paPass} bind:paIncludeSecrets={syncUi.paIncludeSecrets} bind:paIncludeArchived={syncUi.paIncludeArchived} bind:paBusy={syncUi.paBusy} bind:paError={syncUi.paError} bind:paResult={syncUi.paResult} bind:avExpPath bind:avResPath bind:capPath />
       {/if}
     </div>
   </div>

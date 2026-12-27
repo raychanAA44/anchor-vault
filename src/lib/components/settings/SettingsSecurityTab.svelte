@@ -15,14 +15,16 @@
   import SettingsR6SpendPrivacySection from "./SettingsR6SpendPrivacySection.svelte";
   type SettingsTab = "general" | "security" | "backup" | "network";
   interface Props {
-    biometricStatus: BiometricStatusDto | null; biometricReauthOpen: boolean; biometricPassphrase: string;
-    biometricBusy: boolean; biometricError: string | null; auditStatus: AuditIntegrityAlertDto | null;
-    savingPrefs: boolean; rotationOpen: boolean; rotCur: string; rotNew: string; rotConfirm: string;
-    rotPreSnapshot: boolean; rotBusy: boolean; rotPreparing: boolean; rotationError: string | null;
-    rotationReport: CheckPassphraseStrengthResponse | null; rotAnswers: string[]; rotCooldownSecs: number;
-    rotLastPreSnapshotId: string | null; activeTab: SettingsTab; lockVault: () => void;
+    biometricStatus: BiometricStatusDto | null; auditStatus: AuditIntegrityAlertDto | null;
+    activeTab: SettingsTab; lockVault: () => void;
   }
-  let { biometricStatus = $bindable(), biometricReauthOpen = $bindable(), biometricPassphrase = $bindable(), biometricBusy = $bindable(), biometricError = $bindable(), auditStatus = $bindable(), savingPrefs = $bindable(), rotationOpen = $bindable(), rotCur = $bindable(), rotNew = $bindable(), rotConfirm = $bindable(), rotPreSnapshot = $bindable(), rotBusy = $bindable(), rotPreparing = $bindable(), rotationError = $bindable(), rotationReport = $bindable(), rotAnswers = $bindable(), rotCooldownSecs = $bindable(), rotLastPreSnapshotId = $bindable(), activeTab = $bindable(), lockVault }: Props = $props();
+  let { biometricStatus = $bindable(), auditStatus = $bindable(), activeTab = $bindable(), lockVault }: Props = $props();
+  // 生物识别 / 口令轮换本地状态（原父壳下沉）
+  let biometricReauthOpen = $state(false), biometricPassphrase = $state(""), biometricBusy = $state(false), biometricError = $state<string | null>(null);
+  let savingPrefs = $state(false), rotationOpen = $state(false), rotCur = $state(""), rotNew = $state(""), rotConfirm = $state("");
+  let rotPreSnapshot = $state(true), rotBusy = $state(false), rotPreparing = $state(false), rotationError = $state<string | null>(null);
+  let rotationReport = $state<CheckPassphraseStrengthResponse | null>(null), rotAnswers = $state<string[]>(["", "", ""]);
+  let rotCooldownSecs = $state(0), rotLastPreSnapshotId = $state<string | null>(null);
   async function copyRecoveryPhrase(phrase: string, leaseKey: string): Promise<void> {
     if (!phrase) return;
     try {
@@ -223,6 +225,27 @@
     } else if (!ch) {
       clearRotCooldown();
       rotCooldownSecs = 0;
+    }
+  });
+  // 锁屏或关闭抽屉时清零轮换与生物识别敏感输入，防止口令明文残留。
+  $effect(() => {
+    if (appState.locked || navigationStore.activeDrawer !== "settings") {
+      rotCur = "";
+      rotNew = "";
+      rotConfirm = "";
+      rotAnswers = ["", "", ""];
+      rotPreSnapshot = true;
+      rotLastPreSnapshotId = null;
+      rotationError = null;
+      rotationReport = null;
+      rotCooldownSecs = 0;
+      rotationOpen = false;
+      clearRotCooldown();
+      if (vaultStore.rotationChallenge) vaultStore.rotationChallenge = null;
+      biometricPassphrase = "";
+      biometricError = null;
+      biometricReauthOpen = false;
+      if (appState.locked) biometricStatus = null;
     }
   });
   const rotationMeets = $derived(

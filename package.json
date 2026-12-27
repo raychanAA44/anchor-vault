@@ -11,9 +11,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tanstack/svelte-table": "^8",
-    "@tauri-apps/api": "^2",
-    "bits-ui": "^1"
+    "@tauri-apps/api": "^2"
   },
   "type": "module",
   "name": "anchor-vault",
