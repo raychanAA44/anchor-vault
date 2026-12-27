@@ -368,6 +368,25 @@
     background: var(--bg-0);
     border-radius: var(--r-surface, 10px);
   }
+  /* WO-UX-U3-03 · 渐进增强：轻量进场（纯 opacity + transform，零模糊，旧内核静默瞬切） */
+  @media (prefers-reduced-motion: no-preference) {
+    .pas-drawer {
+      transition:
+        opacity var(--av-t2, 165ms) var(--ease-vault, cubic-bezier(0.22, 1, 0.36, 1)),
+        transform var(--av-t2, 165ms) var(--ease-vault, cubic-bezier(0.22, 1, 0.36, 1));
+    }
+    @starting-style {
+      .pas-drawer {
+        opacity: 0;
+        transform: translateY(-4px);
+      }
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pas-drawer {
+      transition: none;
+    }
+  }
   :global([data-theme="light"]) .pas-drawer {
     background: #f5f1e8;
     border-top-color: #d6ceb9;

@@ -127,6 +127,12 @@
   .m3-press:active {
     transform: none !important;
   }
+  details::details-content,
+  .pas-drawer,
+  .av-scroll-shadow-sticky {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 
 /* 17 点纯 CSS linear() 真弹簧：旧内核自动平滑回退 cubic-bezier */

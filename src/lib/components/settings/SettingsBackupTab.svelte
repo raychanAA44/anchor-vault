@@ -590,6 +590,24 @@
   .st-err { font-size: 11.5px; color: var(--err); line-height: 1.45; overflow-wrap: anywhere; }
 
   .st-details { border: none; border-radius: 8px; background: var(--bg-in); padding: 6px 10px; }
+  /* WO-UX-U3-03 · 渐进增强：仅支持 interpolate-size 的内核启用 details 折展呼吸，旧内核瞬开瞬闭 */
+  @supports (interpolate-size: allow-keywords) {
+    @media (prefers-reduced-motion: no-preference) {
+      .st-details::details-content {
+        block-size: 0;
+        opacity: 0;
+        overflow: clip;
+        transition:
+          block-size var(--av-t2, 165ms) var(--ease-vault),
+          opacity var(--av-t2, 165ms) var(--ease-vault),
+          content-visibility var(--av-t2, 165ms) allow-discrete;
+      }
+      .st-details[open]::details-content {
+        block-size: auto;
+        opacity: 1;
+      }
+    }
+  }
   .st-summary { font-size: 11.5px; color: var(--t-2); cursor: pointer; line-height: 1.45; padding: 2px 0; }
   .diff-pulse { box-shadow: inset 2px 0 0 var(--gold); background: var(--act); }
   .st-snap-line { display: flex; align-items: center; gap: 8px; min-height: 28px; }
