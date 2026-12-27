@@ -18,6 +18,7 @@
     type EditableAccountField,
   } from "../../stores/vaultStore.svelte";
   import { formatMaskedValue } from "../../vault/masking";
+  import { isImeComposing } from "../../attachments/uxGuards";
   import VaultIcon from "../VaultIcon.svelte";
   import type { QuickAddAccountRecord } from "../../types";
 
@@ -78,24 +79,13 @@
   // W2-04：进入/退出原地编辑时维护 OverlayCoordinator 栈帧（逐层 Esc 退栈）
   $effect(() => {
     if (editingField === null) return;
-    const stage = typeof document !== "undefined" ? document.getElementById("main-stage") : null;
-    const wasInert = Boolean(
-      stage &&
-        (stage.hasAttribute("inert") ||
-          ("inert" in stage && (stage as HTMLElement & { inert?: boolean }).inert === true)),
-    );
     const tok = sharedOverlayCoordinator.pushOverlay({
       id: "inline-editor",
       triggersStageRetreat: false,
       dismissibleByEsc: true,
+      freezeBackground: false,
       onRequestClose: () => cancelEdit("user"),
     });
-    // 原地编辑为非模态内联态：避免主舞台被全局 inert 冻结（不越界改共享协调器）
-    if (stage && !wasInert) {
-      if ("inert" in stage) (stage as HTMLElement & { inert: boolean }).inert = false;
-      stage.removeAttribute("inert");
-      stage.removeAttribute("aria-hidden");
-    }
     return () => {
       sharedOverlayCoordinator.popOverlay("inline-editor", tok);
     };
@@ -187,6 +177,7 @@
   }
 
   function onInputKeydown(e: KeyboardEvent, field: EditableAccountField, label: string) {
+    if (isImeComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       commitEdit(field, label);
@@ -571,7 +562,7 @@
 
   .vie-k {
     font-size: 12px;
-    color: var(--muted);
+    color: var(--t-3);
     flex-shrink: 0;
   }
   .vie-v-wrap {
@@ -623,7 +614,7 @@
     border-radius: var(--r-micro, 5px);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--muted);
+    color: var(--t-3);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -686,7 +677,7 @@
   }
   .vie-hist-empty {
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .vie-hist-list {
     display: flex;
@@ -709,14 +700,14 @@
     gap: 7px;
   }
   .vie-hist-field { color: var(--t-1); font-weight: 500; }
-  .vie-hist-date { color: var(--muted); font-size: 10.5px; }
+  .vie-hist-date { color: var(--t-3); font-size: 10.5px; }
   .vie-hist-vals {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
   }
-  .vie-hist-old { color: var(--muted); text-decoration: line-through; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vie-hist-old { color: var(--t-3); text-decoration: line-through; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .vie-hist-arr { color: var(--gold); }
   .vie-hist-new { color: var(--t-1); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

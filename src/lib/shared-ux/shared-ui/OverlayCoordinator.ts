@@ -12,6 +12,7 @@ export interface OverlayEntry {
   invokerEl: HTMLElement | null;
   dismissibleByEsc: boolean;
   triggersStageRetreat: boolean;
+  freezeBackground: boolean;
   onRequestClose?: () => void;
 }
 
@@ -83,6 +84,7 @@ export class OverlayCoordinatorCore {
     invokerEl?: HTMLElement | null;
     dismissibleByEsc?: boolean;
     triggersStageRetreat?: boolean;
+    freezeBackground?: boolean;
     onRequestClose?: () => void;
   }): number {
     this.stack = this.stack.filter((item) => item.id !== options.id);
@@ -101,6 +103,7 @@ export class OverlayCoordinatorCore {
       invokerEl: options.invokerEl ?? activeDocEl,
       dismissibleByEsc: options.dismissibleByEsc ?? true,
       triggersStageRetreat: options.triggersStageRetreat ?? true,
+      freezeBackground: options.freezeBackground ?? true,
       onRequestClose: options.onRequestClose,
     };
 
@@ -256,8 +259,8 @@ export class OverlayCoordinatorCore {
    * Only the active top overlay remains interactive.
    */
   private syncBackgroundInert(): void {
-    const hasOverlays = this.stack.length > 0;
-    applyInertState(this.backgroundEl, hasOverlays);
+    const shouldFreeze = this.stack.some((entry) => entry.freezeBackground !== false);
+    applyInertState(this.backgroundEl, shouldFreeze);
 
     for (let i = 0; i < this.stack.length; i += 1) {
       const isTop = i === this.stack.length - 1;

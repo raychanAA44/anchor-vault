@@ -180,7 +180,7 @@
 
   .fcd-rail-label {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     letter-spacing: 0.03em;
     font-variant-numeric: tabular-nums;
   }
@@ -249,7 +249,7 @@
   .fcd-mini-sub {
     font-size: 11px;
     line-height: 1.2;
-    color: var(--muted);
+    color: var(--t-3);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -306,7 +306,7 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid transparent;
     background: var(--bg-2);
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 15px;
     line-height: 1;
     cursor: pointer;

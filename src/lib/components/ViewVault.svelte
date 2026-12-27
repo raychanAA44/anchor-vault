@@ -4,7 +4,7 @@
      - 右栏：物理翻转卡严格守界 + FocusCardDeck/ServicePassCard 多态通行卡 + CompactTagCluster + VaultInlineEditor + 融合订阅账单 + 历史/找回/归档
 -->
 <script lang="ts">
-  import { appState, openQuickAdd, openSshWorkshop, showPrivacyMaskBlockedToast } from "../stores/appState.svelte";
+  import { appState, openQuickAdd, openSshWorkshop, showPrivacyMaskBlockedToast, showToast as showGlobalToast } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
     createPreviewVaultCards,
@@ -77,18 +77,15 @@
   // 动态拖拽改绑状态（常态下左栏不显示任何虚线占位框）
   let draggingAccountId = $state<string | null>(null);
   let hoverDropTarget = $state<string | null>(null);
-  let toastMsg = $state<string | null>(null);
-  let undoAction = $state<(() => void) | null>(null);
-  let toastTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function showToast(msg: string, undo?: () => void) {
-    toastMsg = msg;
-    undoAction = undo ?? null;
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      toastMsg = null;
-      undoAction = null;
-    }, 5200);
+  function notifyVault(msg: string, undo?: () => void) {
+    showGlobalToast(msg, undo ? 4200 : 2200);
+    if (undo) {
+      window.dispatchEvent(
+        new CustomEvent("vault://toast-action", {
+          detail: { toastText: msg, label: zh ? "撤销" : "Undo", onClick: undo },
+        }),
+      );
+    }
   }
 
 
@@ -494,7 +491,7 @@
       targetType === "profile" ? { profileId: targetId } : { paymentMethodId: targetId },
     );
     if (res) {
-      showToast(
+      notifyVault(
         zh ? `已改绑至「${label}」并记入历史` : `Rebound to "${label}"`,
         res.undo,
       );
@@ -504,7 +501,7 @@
   function handleArchiveToggle(acc: QuickAddAccountRecord) {
     const isArch = acc.lifecycle_status === "archived" || acc.lifecycle_status === "deleted_upstream";
     setLifecycleStatus(acc.id, isArch ? "active" : "archived");
-    showToast(
+    notifyVault(
       isArch
         ? (zh ? `已恢复「${acc.display_name}」至主目录` : `Restored ${acc.display_name}`)
         : (zh ? `已归档「${acc.display_name}」` : `Archived ${acc.display_name}`),
@@ -527,9 +524,9 @@
       });
       if (!res) throw new Error("copy_failed");
       claimClipboardLease(key, (res.ttl_secs > 0 ? res.ttl_secs : 30) * 1000, label);
-      showToast(zh ? `已复制 ${label}（${res.ttl_secs || 30}s 自动清空）` : `Copied ${label} (${res.ttl_secs || 30}s lease)`);
+      notifyVault(zh ? `已复制 ${label}（${res.ttl_secs || 30}s 自动清空）` : `Copied ${label} (${res.ttl_secs || 30}s lease)`);
     } catch {
-      showToast(zh ? "复制被拦截或失败，未写入剪贴板" : "Copy blocked or failed");
+      notifyVault(zh ? "复制被拦截或失败，未写入剪贴板" : "Copy blocked or failed");
     }
   }
 
@@ -1024,14 +1021,14 @@
             <VaultInlineEditor
               account={selectedAccount}
               bind:historyOpen
-              onSaved={(label) => showToast(zh ? `已保存「${label}」并写入历史` : `Saved ${label}`)}
+              onSaved={(label) => notifyVault(zh ? `已保存「${label}」并写入历史` : `Saved ${label}`)}
             />
 
             <!-- 融合式订阅账单（无全宽虚线框） -->
             <BillingEditorSection
               account={selectedAccount}
               bind:externalOpen={billingOpenTrigger}
-              onSaved={() => showToast(zh ? "订阅账单已同步至账本" : "Billing synced to ledger")}
+              onSaved={() => notifyVault(zh ? "订阅账单已同步至账本" : "Billing synced to ledger")}
             />
 
             <!-- R6.5c 关联资产穿透胶囊（无关联时静默隐藏） -->
@@ -1075,25 +1072,6 @@
     onSelectAccount={jumpToAccount}
   />
 
-  <!-- Toast + 撤销按钮 -->
-  {#if toastMsg}
-    <div class="vv-toast" role="status">
-      <span>{toastMsg}</span>
-      {#if undoAction}
-        <button
-          type="button"
-          class="vv-toast-undo"
-          onclick={() => {
-            undoAction?.();
-            toastMsg = null;
-            undoAction = null;
-          }}
-        >
-          {zh ? "撤销" : "Undo"}
-        </button>
-      {/if}
-    </div>
-  {/if}
 </div>
 
 <style>
@@ -1176,7 +1154,7 @@
   }
   .vv-nav-title {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     letter-spacing: 0.05em;
     padding: 0 9px 5px;
   }
@@ -1209,7 +1187,7 @@
   }
   .vv-cnt {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
   }
 
   /* Dynamic drag-only drop targets */
@@ -1269,7 +1247,7 @@
     border-radius: 7px;
     border: none;
     background: transparent;
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 11.5px;
     cursor: pointer;
   }
@@ -1294,7 +1272,7 @@
     border-radius: var(--r-control, 7px);
     background: var(--bg-in);
     border: 1px solid var(--l-1);
-    color: var(--muted);
+    color: var(--t-3);
   }
   :global([data-theme="light"]) .vv-search-bar {
     background: #EFEBE1;
@@ -1311,7 +1289,7 @@
   .vv-search-clear {
     border: none;
     background: transparent;
-    color: var(--muted);
+    color: var(--t-3);
     cursor: pointer;
     font-size: 14px;
     line-height: 1;
@@ -1346,7 +1324,7 @@
     border-radius: var(--r-micro, 5px);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 11.5px;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
@@ -1371,7 +1349,7 @@
     padding: 24px 12px;
     text-align: center;
     font-size: 12px;
-    color: var(--muted);
+    color: var(--t-3);
   }
 
   .vv-row {
@@ -1416,7 +1394,7 @@
   }
   .vv-row-sub {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1448,7 +1426,7 @@
     border-radius: var(--r-micro, 5px);
     border: 1px solid transparent;
     background: var(--bg-2);
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 13px;
     cursor: pointer;
     display: inline-flex;
@@ -1541,7 +1519,7 @@
   }
   .vv-related-lbl {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     letter-spacing: 0.03em;
   }
   .vv-related-pills {
@@ -1575,34 +1553,8 @@
   }
   .vv-rel-meta {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     flex-shrink: 0;
   }
 
-  .vv-toast {
-    position: fixed;
-    right: 16px;
-    bottom: 42px;
-    z-index: 220;
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 14px;
-    border-radius: 9px;
-    background: var(--bg-2);
-    border: 1px solid var(--gold);
-    color: var(--t-1);
-    font-size: 12px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
-  }
-  .vv-toast-undo {
-    border: none;
-    background: var(--gold);
-    color: var(--gold-ink);
-    padding: 3px 9px;
-    border-radius: 5px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-  }
 </style>

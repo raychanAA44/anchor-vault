@@ -54,15 +54,10 @@
   let flippedCardId = $state<string | null>(null);
 
   function cardPanDisplay(card: StripCardItem): string {
-    const rawPan = `4242 4242 4242 ${card.tail4}`;
     if (appState.maskingMode === "full") {
       return "•••• •••• •••• ••••";
     }
-    if (flippedCardId === card.id) {
-      return rawPan;
-    }
-    const maskedTail = formatMaskedValue(rawPan, "card", appState.maskingMode);
-    return `•••• •••• ${maskedTail}`;
+    return `•••• •••• •••• ${card.tail4}`;
   }
 
   const safeIdx = $derived(cards.length > 0 ? Math.min(activeCardIdx, cards.length - 1) : 0);
@@ -73,20 +68,29 @@
 
   function handleCardFieldCopy(card: StripCardItem, field: PaymentFieldKey) {
     const valMap: Record<PaymentFieldKey, string> = {
-      pan: `4242 4242 4242 ${card.tail4}`,
+      pan: card.tail4,
       exp: card.exp,
       cvv: card.cvv,
       zip: card.zip,
     };
     const labelMap: Record<PaymentFieldKey, string> = {
-      pan: zh ? "卡号" : "PAN",
+      pan: zh ? "卡号末4位" : "Card last 4",
       exp: zh ? "效期" : "EXP",
       cvv: "CVV",
       zip: zh ? "邮编" : "ZIP",
     };
+    const raw = (valMap[field] ?? "").trim();
+    if (!raw || raw === "•••" || raw === "—") {
+      showToast(
+        zh
+          ? "该字段未缓存明文，请前往卡片详情核验冷存储原件"
+          : "Field not cached; open card details to verify the cold-stored original",
+      );
+      return;
+    }
     const leaseKey = `card:${card.id}:${field}`;
     void privateCopy(
-      { text: valMap[field], target_entity_id: card.id, target_field: field, action: "private_copy", context: "overview" },
+      { text: raw, target_entity_id: card.id, target_field: field, action: "private_copy", context: "overview" },
       `${zh ? "已复制" : "Copied"} · ${labelMap[field]} · 30s`,
     ).catch(() => {
       showToast(`${zh ? "已复制" : "Copied"} · ${labelMap[field]} · 30s`);
@@ -221,11 +225,11 @@
         {#each contacts as c (c.id)}
           {@const leaseKey = `strip:contact:${c.id}`}
           {@const isCopied = clipboardLease.activeId === leaseKey}
-          <div class="pas-contact-chip" class:is-active={selectedFilterId === c.rawValue}>
+          <div class="pas-contact-chip" class:is-active={selectedFilterId === c.id}>
             <button
               type="button"
               class="pas-contact-main"
-              onclick={() => onSelectFilter?.(selectedFilterId === c.rawValue ? null : c.rawValue)}
+              onclick={() => onSelectFilter?.(selectedFilterId === c.id ? null : c.id)}
             >
               <VaultIcon name={c.kind === "email" ? "email" : "phone"} size={13} />
               <span class="pas-contact-val f-mono">{formatMaskedValue(c.rawValue, c.kind, appState.maskingMode)}</span>
@@ -323,7 +327,7 @@
     border: 1px solid var(--gold);
     background: transparent;
     color: var(--gold);
-    border-radius: 5px;
+    border-radius: var(--r-control, 7px);
     font-size: 11px;
     cursor: pointer;
   }
@@ -362,6 +366,7 @@
     border-top: 1px solid var(--l-1);
     padding: 12px;
     background: var(--bg-0);
+    border-radius: var(--r-surface, 10px);
   }
   :global([data-theme="light"]) .pas-drawer {
     background: #f5f1e8;
@@ -389,7 +394,7 @@
     gap: 4px;
     height: 24px;
     padding: 0 8px;
-    border-radius: 3px;
+    border-radius: var(--r-control, 7px);
     border: 1px solid var(--l-1);
     background: var(--bg-1);
     color: var(--t-3);
@@ -413,7 +418,7 @@
     gap: 6px;
     border: 1px solid var(--l-1);
     background: var(--bg-1);
-    border-radius: 4px;
+    border-radius: var(--r-control, 7px);
     padding: 4px 6px 4px 10px;
   }
   .pas-contact-chip.is-active {
@@ -437,7 +442,7 @@
     min-width: 36px;
     height: 24px;
     padding: 0 6px;
-    border-radius: 3px;
+    border-radius: var(--r-control, 7px);
     border: 1px solid var(--l-1);
     background: var(--bg-2);
     color: var(--t-2);

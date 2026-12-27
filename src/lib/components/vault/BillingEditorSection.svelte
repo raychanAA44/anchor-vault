@@ -295,7 +295,7 @@
   }
   .be-sum-meta {
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .be-edit-btn {
     display: inline-flex;
@@ -341,7 +341,7 @@
   .be-ghost {
     border: none;
     background: transparent;
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 11.5px;
     cursor: pointer;
   }
@@ -355,7 +355,7 @@
     flex-direction: column;
     gap: 4px;
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .be-field.span-2 { grid-column: span 2; }
   .be-err {

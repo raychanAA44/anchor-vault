@@ -651,7 +651,7 @@
     align-items: center;
     gap: 14px;
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .vg-leg-item {
     display: inline-flex;
@@ -675,7 +675,7 @@
     border-radius: var(--r-control, 7px);
     border: 1px solid var(--l-1);
     background: var(--bg-in);
-    color: var(--muted);
+    color: var(--t-3);
   }
   :global([data-theme="light"]) .vg-search {
     background: #EFEBE1;
@@ -879,7 +879,7 @@
   }
   .vg-node-sub {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -906,7 +906,7 @@
     box-shadow: 0 4px 16px rgba(26, 25, 23, 0.08);
   }
   .vg-fb-name { font-weight: 600; color: var(--t-1); }
-  .vg-fb-sep { color: var(--muted); opacity: 0.5; }
+  .vg-fb-sep { color: var(--t-3); opacity: 0.5; }
   .vg-fb-meta { color: var(--t-2); }
   .vg-fb-gold { color: var(--gold); font-weight: 600; }
   .vg-fb-sso { color: var(--steel); }

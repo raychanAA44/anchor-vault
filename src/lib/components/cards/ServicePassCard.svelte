@@ -339,7 +339,7 @@
   }
   .spc-sub {
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--t-3);
     display: flex;
     align-items: center;
     gap: 5px;
@@ -381,7 +381,7 @@
     color: var(--ok);
   }
   .spc-status.warn { color: var(--warn); }
-  .spc-status.muted { color: var(--muted); }
+  .spc-status.muted { color: var(--t-3); }
   .spc-dot {
     width: 6px;
     height: 6px;
@@ -437,7 +437,7 @@
   }
   .spc-pass-id {
     font-size: 11.5px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .spc-perf {
     width: 1px;
@@ -461,7 +461,7 @@
   .spc-stub-k {
     font-size: 11px;
     letter-spacing: 0.06em;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .spc-stub-price {
     font-size: 17px;
@@ -477,11 +477,11 @@
   }
   .spc-stub-date {
     font-size: 11px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .spc-stub-free {
     font-size: 12px;
-    color: var(--muted);
+    color: var(--t-3);
   }
   .spc-stub-add {
     margin-top: 3px;
@@ -537,7 +537,7 @@
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(255, 255, 255, 0.05);
-    color: var(--muted);
+    color: var(--t-3);
     font-size: 11px;
   }
   :global([data-theme="light"]) .spc-entry-k {

@@ -15,9 +15,9 @@
 
   /* 深渊墨金 (Dark) 底板 */
   --color-bg-0:  #0A0908;
-  --color-bg-1:  #141210;
-  --color-bg-2:  #161411;
-  --color-bg-3:  #1D1A16;
+  --color-bg-1:  #12100E;
+  --color-bg-2:  #181512;
+  --color-bg-3:  #201C18;
   --color-bg-in: #0F0E0C;
 
   /* 悬停 / 激活叠层 */
@@ -33,13 +33,13 @@
   --color-t1: #F2EEE5;
   --color-t2: #D2CCC0;
   --color-t3: #AEA79A;
-  --color-t4: #8E877B;
+  --color-t4: #948D80;
 
   /* 四阶语义色 */
   --color-gold:  #CAA862;
   --color-ivory: #DCD5C7;
   --color-err:   #E06B6B;
-  --color-warn:  #DDA03B;
+  --color-warn:  #F09847;
   --color-ok:    #52B784;
 
   /* 拟态卡包专属 */
@@ -112,6 +112,7 @@ html[data-theme="dark"] {
   --pocket-stitch: var(--color-pocket-stitch);
   --drawer-scrim: rgba(0, 0, 0, 0.55);
   --ease-vault: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring-spatial: cubic-bezier(0.22, 1, 0.36, 1);
   --z-drawer: 160;
   --z-modal:  180;
   --z-toast:  220;
@@ -124,9 +125,9 @@ html[data-theme="light"] {
 
   /* 2026 丝绒暖纸三阶色差（严禁冷白 #FFFFFF） */
   --bg-0:  #ECE7DC;
-  --bg-1:  #F6F2EA;
-  --bg-2:  #F6F2EA;
-  --bg-3:  #FAF7F0;
+  --bg-1:  #F4EFE6;
+  --bg-2:  #FBF8F3;
+  --bg-3:  #FDFBF7;
   --bg-in: #E3DDD1;
   --hov:   rgba(26, 25, 23, 0.055);
   --act:   rgba(115, 80, 14, 0.10);
@@ -137,15 +138,15 @@ html[data-theme="light"] {
   --l-g:   rgba(115, 80, 14, 0.48);
   --t-1:   #1A1917;
   --t-2:   #2C2A26;
-  --t-3:   #5A554C;
-  --t-4:   #5C574F;
+  --t-3:   #504B43;
+  --t-4:   #635D54;
 
   /* 报纸 × 安德森四阶语义隔离（芥末古铜管焦点 5.91–6.46:1，太平洋青管健康/复制，朱红 100% 独占风险冲突） */
   --gold:     #73500E;
   --gold-ink: #F5F1E8;
   --ivory:    #1A1917;
   --err:      #A8271E;
-  --warn:     #7E4F05;
+  --warn:     #904300;
   --ok:       #226260;
   --steel:    #26547C;
   --steel-bg: #E2EBF2;
@@ -166,6 +167,7 @@ html[data-theme="light"] {
   --pocket-stitch: rgba(26, 25, 23, 0.35);
   --drawer-scrim: rgba(26, 25, 23, 0.55);
   --ease-vault: cubic-bezier(0.22, 1, 0.36, 1);
+  --spring-spatial: cubic-bezier(0.22, 1, 0.36, 1);
   --z-drawer: 160;
   --z-modal:  180;
   --z-toast:  220;
@@ -219,6 +221,7 @@ html, body {
   height: 100vh; width: 100vw; overflow: hidden;
   background: var(--bg-0); color: var(--t-2);
   line-height: 1.5;
+  text-autospace: normal;
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
 }
 
@@ -734,5 +737,15 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
   .av-detent-drawer {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+/* 17 点纯 CSS linear() 真弹簧：旧内核自动平滑回退 cubic-bezier */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root,
+  html[data-theme="dark"],
+  html[data-theme="light"] {
+    --ease-vault: linear(0, 0.064, 0.1979, 0.3481, 0.4886, 0.6093, 0.7076, 0.7851, 0.8447, 0.8898, 0.9233, 0.948, 0.966, 0.9791, 0.9885, 0.9952, 1);
+    --spring-spatial: linear(0, 0.064, 0.1979, 0.3481, 0.4886, 0.6093, 0.7076, 0.7851, 0.8447, 0.8898, 0.9233, 0.948, 0.966, 0.9791, 0.9885, 0.9952, 1);
   }
 }

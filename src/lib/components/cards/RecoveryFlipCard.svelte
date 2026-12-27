@@ -11,7 +11,7 @@
   import { clipboardLease } from "../../stores/clipboardLease.svelte";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import { dispatchBehavior, sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
-  import { createTimerBag } from "../../motion/detent";
+  import { createTimerBag, DETENT_TIMING } from "../../motion/detent";
   import VaultIcon from "../VaultIcon.svelte";
   import FlipCardFrame, { type CardMaterial } from "./FlipCardFrame.svelte";
 
@@ -49,7 +49,7 @@
     onCopyPhrase?: (phrase: string, leaseKey: string) => void;
   } = $props();
 
-  const HOLD_MS = 650;
+  const HOLD_MS = DETENT_TIMING.holdRevealMs;
   const timers = createTimerBag();
   let flipped = $state(false);
   let holding = $state(false);
@@ -629,7 +629,7 @@
     font-weight: 600;
     cursor: pointer;
     user-select: none;
-    transition: opacity 140ms ease;
+    transition: opacity var(--av-t2, 165ms) ease;
   }
   .rc-hold-btn:hover:not(:disabled) {
     opacity: 0.92;
@@ -730,7 +730,7 @@
     background: rgba(242, 238, 229, 0.06);
     color: var(--fc-fg);
     cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition: background-color var(--av-t2, 165ms) ease, color var(--av-t2, 165ms) ease;
   }
   :global([data-theme="light"]) .rc-cp-btn {
     background: rgba(26, 25, 23, 0.06);
@@ -765,7 +765,7 @@
     font-variant-numeric: tabular-nums;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 140ms ease;
+    transition: background-color var(--av-t2, 165ms) ease;
   }
   .rc-seal-btn:hover {
     background: color-mix(in srgb, var(--gold) 22%, transparent);

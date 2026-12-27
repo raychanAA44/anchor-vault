@@ -5,13 +5,15 @@
  * 仅操作 transform 与 opacity 纯合成层，完整响应 prefers-reduced-motion。
  */
 
+import { PHYSICS_TIMING_MS } from "../shared-ux/shared-tokens/physics";
+
 export const DETENT_TIMING = {
-  fast: 140,
-  base: 200,
-  exit: 220,
-  pulseMs: 280,
-  holdRevealMs: 500,
-  autoRemaskMs: 5000,
+  fast: PHYSICS_TIMING_MS.T1,
+  base: PHYSICS_TIMING_MS.T2,
+  exit: PHYSICS_TIMING_MS.T2,
+  pulseMs: PHYSICS_TIMING_MS.T3Desktop,
+  holdRevealMs: PHYSICS_TIMING_MS.holdDesktop,
+  autoRemaskMs: PHYSICS_TIMING_MS.autoRemaskDefault,
   defaultCopyTtlSecs: 30,
 } as const;
 
