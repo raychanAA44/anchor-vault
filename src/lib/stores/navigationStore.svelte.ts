@@ -87,6 +87,7 @@ export const navigationStore = $state({
   importWizardInitialTab: "classic" as "classic" | "cxf",
   importWizardCxfDirection: "import" as "import" | "export",
   ledgerSpendGuardOpenSeq: 0 as number,
+  recoveryKitSovereignOpenSeq: 0 as number,
   settingsFocusProxyId: null as string | null,
   settingsFocusSection: null as string | null,
   entityHistoryEntityId: null as string | null,
@@ -218,6 +219,15 @@ export function requestLedgerSpendGuardFocus(): void {
     closeDrawer(false);
   }
   navigationStore.ledgerSpendGuardOpenSeq += 1;
+}
+
+/** 请求打开资产页找回抽屉并直达主权分片与家庭共享分页（同时收起互斥抽屉与过境盾牌）。 */
+export function requestRecoverySovereignFocus(): void {
+  navigationStore.travelShieldOpen = false;
+  if (navigationStore.activeDrawer !== "none") {
+    closeDrawer(false);
+  }
+  navigationStore.recoveryKitSovereignOpenSeq += 1;
 }
 
 /** 互斥打开离线证件隐私抽屉（EXIF 擦除 / 斜向水印 / 只读 SD-JWT），自动收起顶栏过境盾牌。 */
@@ -363,6 +373,7 @@ export function resetNavigationStore(): void {
   navigationStore.importWizardInitialTab = "classic";
   navigationStore.importWizardCxfDirection = "import";
   navigationStore.ledgerSpendGuardOpenSeq = 0;
+  navigationStore.recoveryKitSovereignOpenSeq = 0;
   navigationStore.settingsFocusProxyId = null;
   navigationStore.settingsFocusSection = null;
   navigationStore.entityHistoryEntityId = null;

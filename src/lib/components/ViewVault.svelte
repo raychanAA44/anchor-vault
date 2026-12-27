@@ -43,6 +43,8 @@
   import NhiLedgerWorkspace from "./vault/NhiLedgerWorkspace.svelte";
   import ViewGraph from "./ViewGraph.svelte";
   import { nhiState, refreshNhiLedger } from "../stores/nhiState.svelte";
+  import { navigationStore } from "../stores/navigationStore.svelte";
+  import { tick } from "svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
   const zh = $derived(appState.lang === "zh");
@@ -293,6 +295,17 @@
       visibleAccounts[0] ??
       null,
   );
+
+  // ⌘K 直达主权容灾分页：消费一次性请求并自动切至 sovereign 分页。
+  $effect(() => {
+    if (navigationStore.recoveryKitSovereignOpenSeq <= 0 || appState.locked) return;
+    navigationStore.recoveryKitSovereignOpenSeq = 0;
+    recoveryOpen = true;
+    void tick().then(() => tick()).then(() => {
+      const tab = document.querySelectorAll('[data-rk-drawer] .rk-tabs button[role="tab"]')[1];
+      if (tab instanceof HTMLButtonElement && !tab.classList.contains("is-active")) tab.click();
+    });
+  });
 
   // 同平台兄弟账号列表（驱动 FocusCardDeck）
   const siblingAccounts = $derived.by(() => {

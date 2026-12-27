@@ -7,15 +7,18 @@
   import type { Entity, PasswordPatternSummary, UpsertMailChannelRequest } from "../../types";
   import { t } from "../../i18n";
   interface Props {
-    syncingCache: boolean; lastCacheSync: string | null; proxyDetails: Entity[]; proxyLoading: boolean;
-    proxyTogglingId: string | null; patternsLoading: boolean; patternsError: string | null; patternName: string;
-    patternTemplate: string; minLengthText: string; minClassesText: string; patternIsDefault: boolean;
-    submittingPattern: boolean; backfilling: boolean; whitelistPath: string; whitelistLabel: string;
-    whitelistBusy: boolean; scanning: boolean; stagingChecked: boolean; stageSuccess: boolean;
-    shredBusyId: string | null; shredConfirmId: string | null; shredRefreshing: boolean; checkedIds: Record<string, boolean>;
     pulseSection: string | null; pulseProxyId: string | null;
   }
-  let { syncingCache = $bindable(), lastCacheSync = $bindable(), proxyDetails = $bindable(), proxyLoading = $bindable(), proxyTogglingId = $bindable(), patternsLoading = $bindable(), patternsError = $bindable(), patternName = $bindable(), patternTemplate = $bindable(), minLengthText = $bindable(), minClassesText = $bindable(), patternIsDefault = $bindable(), submittingPattern = $bindable(), backfilling = $bindable(), whitelistPath = $bindable(), whitelistLabel = $bindable(), whitelistBusy = $bindable(), scanning = $bindable(), stagingChecked = $bindable(), stageSuccess = $bindable(), shredBusyId = $bindable(), shredConfirmId = $bindable(), shredRefreshing = $bindable(), checkedIds = $bindable(), pulseSection, pulseProxyId }: Props = $props();
+  let { pulseSection, pulseProxyId }: Props = $props();
+  // 代理 / 模板 / 白名单扫描 / 粉碎本地状态（原父壳下沉）
+  let syncingCache = $state(false), lastCacheSync = $state<string | null>(null), proxyDetails = $state<Entity[]>([]);
+  let proxyLoading = $state(false), proxyTogglingId = $state<string | null>(null), patternsLoading = $state(false);
+  let patternsError = $state<string | null>(null), patternName = $state(""), patternTemplate = $state("");
+  let minLengthText = $state("12"), minClassesText = $state("3"), patternIsDefault = $state(false);
+  let submittingPattern = $state(false), backfilling = $state(false), whitelistPath = $state(""), whitelistLabel = $state("");
+  let whitelistBusy = $state(false), scanning = $state(false), stagingChecked = $state(false), stageSuccess = $state(false);
+  let shredBusyId = $state<string | null>(null), shredConfirmId = $state<string | null>(null), shredRefreshing = $state(false);
+  let checkedIds = $state<Record<string, boolean>>({});
   function shredReceiptInvalid(status: string, recoverableValid?: boolean): boolean {
     return status === "ready" && recoverableValid === false;
   }
