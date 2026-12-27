@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     mobileState,
     setActiveTab,
@@ -14,17 +15,67 @@
     { id: "mail", label: "收件" },
   ];
 
+  const fanActions: { id: string; label: string; accent: boolean; run: () => void }[] = [
+    { id: "scan-qr", label: "扫 2FA / Wi-Fi 码", accent: false, run: () => openSheet("qr_scanner") },
+    { id: "register", label: "辅助开新号", accent: false, run: () => openSheet("register_sheet") },
+    { id: "search", label: "全库秒搜", accent: false, run: () => openSheet("search") },
+    { id: "lock", label: "一键锁屏", accent: true, run: () => requestMobileLock() },
+  ];
+
   const activeIdx = $derived(Math.max(0, tabs.findIndex((t) => t.id === mobileState.activeTab)));
 
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let pointerStartY = 0;
+  let pressActive = false;
   let longPressOrSwipeFired = false;
+  let fanHoverId = $state<string | null>(null);
+
+  function isEdgeDeadZone(clientX: number): boolean {
+    return clientX < 24 || clientX > window.innerWidth - 24;
+  }
+
+  function hitTestFanAction(clientX: number, clientY: number): string | null {
+    if (isEdgeDeadZone(clientX)) return null;
+    const el = document.elementFromPoint(clientX, clientY);
+    const actionEl = el?.closest<HTMLElement>("[data-fan-action]");
+    return actionEl?.dataset.fanAction ?? null;
+  }
+
+  function updateFanHover(clientX: number, clientY: number): void {
+    if (!mobileState.actionFanOpen) {
+      fanHoverId = null;
+      return;
+    }
+    const next = hitTestFanAction(clientX, clientY);
+    if (next !== fanHoverId) {
+      fanHoverId = next;
+      if (next) triggerHaptic("tick");
+    }
+  }
+
+  function runFanAction(actionId: string): void {
+    const action = fanActions.find((a) => a.id === actionId);
+    if (!action) return;
+    mobileState.actionFanOpen = false;
+    fanHoverId = null;
+    action.run();
+  }
 
   function onPlusPointerDown(e: PointerEvent): void {
     longPressOrSwipeFired = false;
+    fanHoverId = null;
+    pressActive = false;
+    if (isEdgeDeadZone(e.clientX)) return;
+    pressActive = true;
     pointerStartY = e.clientY;
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      /* 合成事件容错 */
+    }
     if (holdTimer) clearTimeout(holdTimer);
     holdTimer = setTimeout(() => {
+      holdTimer = null;
       longPressOrSwipeFired = true;
       mobileState.actionFanOpen = true;
       triggerHaptic("heavy");
@@ -32,20 +83,42 @@
   }
 
   function onPlusPointerMove(e: PointerEvent): void {
+    if (!pressActive) return;
     if (!longPressOrSwipeFired && pointerStartY - e.clientY >= 24) {
       if (holdTimer) clearTimeout(holdTimer);
       holdTimer = null;
       longPressOrSwipeFired = true;
       mobileState.actionFanOpen = true;
       triggerHaptic("heavy");
+      fanHoverId = null;
+      return;
+    }
+    if (mobileState.actionFanOpen) {
+      updateFanHover(e.clientX, e.clientY);
     }
   }
 
-  function onPlusPointerUp(): void {
+  function finishPress(e: PointerEvent, allowTrigger: boolean): void {
     if (holdTimer) {
       clearTimeout(holdTimer);
       holdTimer = null;
     }
+    if (!pressActive) return;
+    pressActive = false;
+    const actionId = allowTrigger && mobileState.actionFanOpen ? hitTestFanAction(e.clientX, e.clientY) : null;
+    fanHoverId = null;
+    if (actionId) {
+      longPressOrSwipeFired = true;
+      runFanAction(actionId);
+    }
+  }
+
+  function onPlusPointerUp(e: PointerEvent): void {
+    finishPress(e, true);
+  }
+
+  function onPlusPointerCancel(e: PointerEvent): void {
+    finishPress(e, false);
   }
 
   function onPlusClick(): void {
@@ -66,6 +139,10 @@
     mobileState.actionFanOpen = !mobileState.actionFanOpen;
     triggerHaptic("heavy");
   }
+
+  onDestroy(() => {
+    if (holdTimer) clearTimeout(holdTimer);
+  });
 </script>
 
 <!-- 扇形菜单遮罩与 4 项快捷直达 -->
@@ -84,66 +161,41 @@
     role="menu"
     aria-label="快捷行动菜单"
   >
-    <button
-      type="button"
-      role="menuitem"
-      class="fan-item touch-target px-4 rounded-[var(--mr-well,14px)] text-[13px] font-semibold gap-2.5 m3-press"
-      style="background-color: var(--surface-elevated); color: var(--ink); box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow);"
-      onclick={() => openSheet("qr_scanner")}
-      data-fan-action="scan-qr"
-    >
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
-        <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
-        <rect x="7" y="7" width="4" height="4" />
-        <rect x="13" y="13" width="4" height="4" />
-      </svg>
-      <span>扫 2FA / Wi-Fi 码</span>
-    </button>
-
-    <button
-      type="button"
-      role="menuitem"
-      class="fan-item touch-target px-4 rounded-[var(--mr-well,14px)] text-[13px] font-semibold gap-2.5 m3-press"
-      style="background-color: var(--surface-elevated); color: var(--ink); box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow);"
-      onclick={() => openSheet("register_sheet")}
-      data-fan-action="register"
-    >
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
-        <path d="M12 20h9" />
-        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z" />
-      </svg>
-      <span>辅助开新号</span>
-    </button>
-
-    <button
-      type="button"
-      role="menuitem"
-      class="fan-item touch-target px-4 rounded-[var(--mr-well,14px)] text-[13px] font-semibold gap-2.5 m3-press"
-      style="background-color: var(--surface-elevated); color: var(--ink); box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow);"
-      onclick={() => openSheet("search")}
-      data-fan-action="search"
-    >
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
-        <circle cx="11" cy="11" r="7" />
-        <path d="m20 20-3.5-3.5" />
-      </svg>
-      <span>全库秒搜</span>
-    </button>
-
-    <button
-      type="button"
-      role="menuitem"
-      class="fan-item touch-target px-4 rounded-[var(--mr-well,14px)] text-[13px] font-semibold gap-2.5 m3-press"
-      style="background-color: var(--surface-elevated); color: var(--accent); box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow);"
-      onclick={() => requestMobileLock()}
-      data-fan-action="lock"
-    >
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
-        <rect x="4" y="11" width="16" height="10" rx="2.5" />
-        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
-      </svg>
-      <span>一键锁屏</span>
-    </button>
+    {#each fanActions as action, idx (action.id)}
+      <button
+        type="button"
+        role="menuitem"
+        class="fan-item touch-target px-4 rounded-[var(--mr-well,14px)] text-[13px] font-semibold gap-2.5 m3-press"
+        class:is-fan-hover={fanHoverId === action.id}
+        style="background-color: var(--surface-elevated); color: {action.accent ? 'var(--accent)' : 'var(--ink)'}; box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow); animation-delay: {idx * 22}ms;"
+        onclick={() => runFanAction(action.id)}
+        data-fan-action={action.id}
+      >
+        {#if action.id === "scan-qr"}
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+            <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
+            <rect x="7" y="7" width="4" height="4" />
+            <rect x="13" y="13" width="4" height="4" />
+          </svg>
+        {:else if action.id === "register"}
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z" />
+          </svg>
+        {:else if action.id === "search"}
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+        {:else}
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+            <rect x="4" y="11" width="16" height="10" rx="2.5" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+        {/if}
+        <span>{action.label}</span>
+      </button>
+    {/each}
   </div>
 {/if}
 
@@ -214,15 +266,30 @@
     onpointerdown={onPlusPointerDown}
     onpointermove={onPlusPointerMove}
     onpointerup={onPlusPointerUp}
-    onpointercancel={onPlusPointerUp}
+    onpointercancel={onPlusPointerCancel}
     onclick={onPlusClick}
     oncontextmenu={onPlusContextMenu}
     data-dock-plus-btn
     aria-label="3步无键盘速录（长按或上滑展开快捷菜单）"
     aria-expanded={mobileState.actionFanOpen}
   >
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+    <svg class="pointer-events-none" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
       <path d="M12 5v14M5 12h14" />
     </svg>
   </button>
 </div>
+
+<style>
+  .fan-item.is-fan-hover {
+    background-color: var(--accent-soft) !important;
+    color: var(--accent) !important;
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fan-item {
+      animation-delay: 0ms !important;
+    }
+  }
+</style>

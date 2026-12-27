@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SecretActionPill } from "@anchor/shared-ui";
+  import { PHYSICS_STAGE } from "@anchor/shared-tokens";
   import { formatMaskedValue } from "@shared/vault/masking";
   import { mobileState, showMobileToast } from "@mobile/stores/mobileState.svelte";
   import { getScopedCards } from "@mobile/stores/mobileAssetsStore.svelte";
@@ -12,6 +13,7 @@
   let flippedId = $state<string | null>(null);
   let hardReset = $state(false);
   let lastResetSeq = $state(0);
+  let overflowPickerOpen = $state(false);
 
   $effect(() => {
     if (!cards.some((c) => c.id === activeCardId) && cards[0]) {
@@ -25,6 +27,7 @@
     const curtained = mobileState.privacyCurtainActive;
     if (isFullShield || curtained || seq !== lastResetSeq) {
       lastResetSeq = seq;
+      overflowPickerOpen = false;
       if (flippedId !== null) {
         hardReset = true;
         flippedId = null;
@@ -37,18 +40,29 @@
     const active = cards.find((c) => c.id === activeCardId) ?? cards[0];
     return active ? [...rest, active] : rest;
   });
+  const maxVisibleCards = PHYSICS_STAGE.focusCardDeckMaxVisible;
+  const visibleCards = $derived(orderedCards.slice(-maxVisibleCards));
+  const overflowCount = $derived(Math.max(0, cards.length - maxVisibleCards));
+  const stackHeight = $derived(182 + Math.max(0, visibleCards.length - 1) * 44);
+  const fanHeight = $derived(stackHeight + (overflowCount > 0 ? 56 : 0));
 
   function formatFront(tail4: string): string {
     return isFullShield ? "•••• •••• •••• ••••" : `•••• •••• •••• ${tail4}`;
   }
 
   function onSelectCard(id: string): void {
+    overflowPickerOpen = false;
     if (id !== activeCardId) {
       activeCardId = id;
       hardReset = false;
       flippedId = null;
       triggerHaptic("tick");
     }
+  }
+
+  function onToggleOverflowPicker(): void {
+    overflowPickerOpen = !overflowPickerOpen;
+    triggerHaptic("tick");
   }
 
   function onToggleFlip(id: string): void {
@@ -84,22 +98,22 @@
 
     <div
       class="relative w-full"
-      style="height: {182 + (orderedCards.length - 1) * 44}px;"
+      style="height: {fanHeight}px;"
     >
-      {#each orderedCards as card, idx (card.id)}
-        {@const isFront = idx === orderedCards.length - 1}
+      {#each visibleCards as card, idx (card.id)}
+        {@const isFront = idx === visibleCards.length - 1}
         {@const isFlipped = flippedId === card.id && !isFullShield && !mobileState.privacyCurtainActive}
         {@const numLease = `wallet:${card.id}:num`}
         {@const cvvLease = `wallet:${card.id}:cvv`}
         {@const bgGrad = mobileState.theme === "dark" ? card.tintGradientDark : card.tintGradientLight}
-        {@const insetPx = isFront ? 0 : (orderedCards.length - 1 - idx) * 8}
+        {@const yOffset = idx * 44}
+        {@const scale = 1 - (visibleCards.length - 1 - idx) * 0.04}
 
         <div
-          class="absolute m3-spatial"
+          class="absolute inset-x-0 top-0 m3-spatial"
           style="
-            top: {idx * 44}px;
-            left: {insetPx}px;
-            right: {insetPx}px;
+            transform: translate3d(0, {yOffset}px, 0) scale({scale});
+            transform-origin: top center;
             z-index: {10 + idx};
           "
           data-wallet-card={card.id}
@@ -242,6 +256,60 @@
           {/if}
         </div>
       {/each}
+
+      {#if overflowCount > 0}
+        <button
+          type="button"
+          class="absolute inset-x-0 top-0 min-h-[48px] rounded-[var(--mr-well,14px)] px-3.5 py-2 flex items-center justify-between text-[12px] font-semibold mono m3-spatial m3-press"
+          style="
+            transform: translate3d(0, {stackHeight + 8}px, 0);
+            background-color: var(--surface-elevated);
+            color: var(--ink-secondary);
+            box-shadow: inset 0 1px 0 var(--specular-lip);
+          "
+          onclick={onToggleOverflowPicker}
+          aria-expanded={overflowPickerOpen}
+          aria-label={`展开其余 ${overflowCount} 张卡`}
+          data-wallet-overflow="true"
+        >
+          <span>其余 +{overflowCount}</span>
+          <span style="color: var(--accent);">共 {cards.length} 张卡</span>
+        </button>
+      {/if}
     </div>
+
+    {#if overflowPickerOpen && overflowCount > 0}
+      <div
+        class="rounded-[var(--mr-well,14px)] p-1.5 space-y-1"
+        style="background-color: var(--surface-well); box-shadow: inset 0 1px 0 var(--specular-lip);"
+        data-wallet-picker="true"
+        role="group"
+        aria-label="全部实体卡选择"
+      >
+        {#each cards as card (card.id)}
+          {@const selected = card.id === activeCardId}
+          <button
+            type="button"
+            class="w-full min-h-[48px] rounded-[var(--mr-control,12px)] px-3 py-2 flex items-center justify-between gap-2 text-left m3-effects m3-press"
+            style="
+              background-color: {selected ? 'var(--accent-soft)' : 'var(--surface-elevated)'};
+              color: {selected ? 'var(--accent)' : 'var(--ink)'};
+            "
+            onclick={() => onSelectCard(card.id)}
+            aria-pressed={selected}
+            data-wallet-picker-item={card.id}
+            aria-label={`切换到 ${card.bankName} 尾号 ${isFullShield ? '已隐藏' : card.tail4}`}
+          >
+            <span class="flex items-center gap-2 min-w-0">
+              <span class="h-2 w-2 rounded-full shrink-0" style="background-color: {card.accentHex};"></span>
+              <span class="text-[12.5px] font-semibold truncate">{card.bankName}</span>
+            </span>
+            <span class="text-[12px] mono font-semibold shrink-0" style="color: var(--ink-secondary);">
+              •••• {isFullShield ? "••••" : card.tail4}
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
   </section>
 {/if}
