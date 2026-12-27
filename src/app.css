@@ -749,3 +749,78 @@ body.masked .mask-target { filter: blur(5px); pointer-events: none; }
     --spring-spatial: linear(0, 0.064, 0.1979, 0.3481, 0.4886, 0.6093, 0.7076, 0.7851, 0.8447, 0.8898, 0.9233, 0.948, 0.966, 0.9791, 0.9885, 0.9952, 1);
   }
 }
+
+/* ============================================================
+   WO-UX-U3-03 · Baseline 渐进增强（零 JS · 五维降级收口）
+   ============================================================ */
+
+/* A. interpolate-size 零 JS 呼吸折展：仅支持的现代内核启用，旧内核静默瞬开瞬闭 */
+@supports (interpolate-size: allow-keywords) {
+  :root {
+    interpolate-size: allow-keywords;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    details::details-content {
+      block-size: 0;
+      opacity: 0;
+      overflow: clip;
+      transition:
+        block-size var(--av-t2, 165ms) var(--ease-vault),
+        opacity var(--av-t2, 165ms) var(--ease-vault),
+        content-visibility var(--av-t2, 165ms) allow-discrete;
+    }
+    details[open]::details-content {
+      block-size: auto;
+      opacity: 1;
+    }
+  }
+}
+
+/* B. scroll-state 吸顶滚动态微影：零 JS scroll 监听、零重排、零新增模糊 */
+@supports (container-type: scroll-state) {
+  .av-scroll-sticky-host {
+    container-type: scroll-state;
+    position: sticky;
+    top: 0;
+  }
+  .av-scroll-shadow-sticky {
+    box-shadow: 0 1px 0 0 transparent;
+    transition: box-shadow var(--av-t2, 165ms) var(--ease-vault);
+  }
+  @container scroll-state(stuck: top) {
+    .av-scroll-shadow-sticky {
+      box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.36);
+    }
+    html[data-theme="light"] .av-scroll-shadow-sticky {
+      box-shadow: 0 1px 0 0 rgba(26, 25, 23, 0.10);
+    }
+  }
+}
+
+/* C. prefers-contrast: more 高对比兜底（暖纸 / 墨金双主题，不回退冷白） */
+@media (prefers-contrast: more) {
+  :root,
+  html[data-theme="dark"] {
+    --l-1: rgba(242, 238, 229, 0.26);
+    --l-2: rgba(242, 238, 229, 0.40);
+    --t-3: #C9C2B6;
+    --t-4: #B5AEA0;
+  }
+  html[data-theme="light"] {
+    --l-1: rgba(26, 25, 23, 0.32);
+    --l-2: rgba(26, 25, 23, 0.48);
+    --t-3: #3E3932;
+    --t-4: #514B42;
+  }
+}
+
+/* 五维降级 · prefers-reduced-motion: reduce（瞬切，零折叠 / 零微影过渡） */
+@media (prefers-reduced-motion: reduce) {
+  details::details-content,
+  .av-scroll-shadow-sticky,
+  .av-scroll-sticky-host {
+    transition: none !important;
+    animation: none !important;
+  }
+}

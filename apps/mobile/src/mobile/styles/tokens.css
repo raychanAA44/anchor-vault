@@ -214,3 +214,68 @@ input:focus-visible {
   inset: 0;
   transform: rotateY(180deg);
 }
+
+/* ============================================================
+   WO-UX-U3-03 · Baseline 渐进增强（零 JS · 五维降级收口）
+   ============================================================ */
+
+/* A. interpolate-size 零 JS 呼吸折展：仅支持的 Android WebView / Chromium 内核启用 */
+@supports (interpolate-size: allow-keywords) {
+  :root {
+    interpolate-size: allow-keywords;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    details::details-content {
+      block-size: 0;
+      opacity: 0;
+      overflow: clip;
+      transition:
+        block-size var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+        opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+        content-visibility var(--av-t2, 165ms) allow-discrete;
+    }
+    details[open]::details-content {
+      block-size: auto;
+      opacity: 1;
+    }
+  }
+}
+
+/* B. scroll-state 吸顶滚动态微影：零 JS scroll 监听、零重排、零新增模糊 */
+@supports (container-type: scroll-state) {
+  .av-scroll-sticky-host {
+    container-type: scroll-state;
+    position: sticky;
+    top: 0;
+  }
+  .av-scroll-shadow-sticky {
+    box-shadow: 0 1px 0 0 transparent;
+    transition: box-shadow var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+  @container scroll-state(stuck: top) {
+    .av-scroll-shadow-sticky {
+      box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.36);
+    }
+    [data-theme="light"] .av-scroll-shadow-sticky {
+      box-shadow: 0 1px 0 0 rgba(26, 25, 23, 0.10);
+    }
+  }
+}
+
+/* C. prefers-contrast: more 高对比兜底（暖纸 / 墨金双主题，不回退冷白） */
+@media (prefers-contrast: more) {
+  :root,
+  [data-theme="dark"] {
+    --hairline: rgba(244, 241, 234, 0.24);
+    --hairline-strong: rgba(202, 168, 98, 0.62);
+    --ink-secondary: #d8d2c7;
+    --ink-muted: #b3ab9e;
+  }
+  [data-theme="light"] {
+    --hairline: rgba(26, 24, 21, 0.26);
+    --hairline-strong: rgba(115, 80, 14, 0.52);
+    --ink-secondary: #3a352e;
+    --ink-muted: #4f4940;
+  }
+}
