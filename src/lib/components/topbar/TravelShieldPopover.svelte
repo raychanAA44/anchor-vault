@@ -5,7 +5,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, togglePrivacyMask } from "../../stores/appState.svelte";
-  import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
+  import { hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     closeTravelShield,
     navigationStore,
@@ -38,6 +38,59 @@
   let groupResult = $state<TravelSetGroupSafeResponse | null>(null);
   let activateResult = $state<TravelActivateResponse | null>(null);
   let announceText = $state("");
+
+  const groups = $derived(vaultStore.groups ?? []);
+  const groupCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const g of groups) counts.set(g.id, 0);
+    for (const e of vaultStore.entities) {
+      for (const gid of e.group_ids ?? []) {
+        if (counts.has(gid)) counts.set(gid, (counts.get(gid) ?? 0) + 1);
+      }
+    }
+    return counts;
+  });
+  const snapshotAnchors = $derived.by(() =>
+    [...(vaultStore.snapshots ?? [])]
+      .filter((s) => /^[0-9a-fA-F]{64}$/.test((s.db_sha256 ?? "").trim()))
+      .sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0) || (b.generation ?? 0) - (a.generation ?? 0))
+      .map((s) => ({
+        id: s.id,
+        generation: s.generation,
+        kind: s.kind,
+        fileName: s.file_name,
+        createdAt: s.created_at,
+        anchor: s.db_sha256.trim().toLowerCase(),
+      })),
+  );
+  const anchorOptions = $derived.by(() => {
+    const seen = new Set<string>();
+    return snapshotAnchors.filter((s) => {
+      if (seen.has(s.anchor)) return false;
+      seen.add(s.anchor);
+      return true;
+    });
+  });
+
+  let wasShieldOpen = false;
+  $effect(() => {
+    if (shieldOpen && !wasShieldOpen) {
+      wasShieldOpen = true;
+      if (!backupAnchor && anchorOptions.length > 0) backupAnchor = anchorOptions[0].anchor;
+    } else if (!shieldOpen) {
+      wasShieldOpen = false;
+    }
+  });
+
+  function groupLabel(id: string): string {
+    const g = groups.find((item) => item.id === id);
+    return g?.name ?? (zh ? "未知分组" : "Unknown group");
+  }
+
+  function anchorLabel(s: { generation: number; kind: string; fileName: string; anchor: string }): string {
+    const short = `${s.anchor.slice(0, 8)}…${s.anchor.slice(-6)}`;
+    return `#${s.generation} · ${s.kind} · ${s.fileName} · ${short}`;
+  }
 
   // ---- 650ms 长按物理摩擦充能（rAF 驱动，拦 Enter，松开/失焦/切页归零） ----
   let holding = $state(false);
@@ -91,7 +144,7 @@
     if (busy || isPreview || holding || holdFired || appState.locked) return;
     event.preventDefault();
     if (!anchorValid) {
-      err = zh ? "请先填写 64 位十六进制备份锚点（SHA-256）" : "Enter the 64-char hex backup anchor (SHA-256) first";
+      err = zh ? "请先选择或粘贴 64 位十六进制备份锚点（SHA-256）" : "Choose or paste the 64-char hex backup anchor (SHA-256) first";
       announceText = err;
       return;
     }
@@ -141,7 +194,7 @@
   async function doSetGroupSafe(): Promise<void> {
     if (busy) return;
     if (!groupId.trim()) {
-      err = zh ? "请填写分组 ID" : "Enter a group id";
+      err = zh ? "请选择分组" : "Choose a group";
       return;
     }
     busy = true;
@@ -149,13 +202,14 @@
     ok = null;
     try {
       groupResult = await travelSetGroupSafe({ group_id: groupId.trim(), travel_safe: groupSafe });
+      const safeName = groupLabel(groupResult.group_id);
       ok = groupResult.travel_safe
         ? zh
-          ? `分组已标记为过境安全 · ${groupResult.group_id}`
-          : `Group marked travel-safe · ${groupResult.group_id}`
+          ? `分组已标记为过境安全 · ${safeName}`
+          : `Group marked travel-safe · ${safeName}`
         : zh
-          ? `分组已取消过境安全标记 · ${groupResult.group_id}`
-          : `Group travel-safe mark removed · ${groupResult.group_id}`;
+          ? `分组已取消过境安全标记 · ${safeName}`
+          : `Group travel-safe mark removed · ${safeName}`;
     } catch (raw) {
       err = extractR6ErrorMessage(raw, zh ? "标记安全分组失败" : "Failed to mark group safe");
     } finally {
@@ -294,16 +348,23 @@
             : "Mark only the groups you need to carry as safe, then hold to run travel slimming; unmarked data is physically purged."}
         </p>
 
-        <label class="tsp-field">
-          <span>{zh ? "分组 ID" : "Group id"}</span>
-          <input
-            class="tsp-input f-mono"
-            bind:value={groupId}
-            autocomplete="off"
-            spellcheck={false}
-            placeholder="group-id"
-          />
-        </label>
+        {#if groups.length > 0}
+          <label class="tsp-field">
+            <span>{zh ? "分组（名称 · 账号数）" : "Group (name · account count)"}</span>
+            <select class="tsp-input" bind:value={groupId} aria-label={zh ? "选择分组" : "Choose group"}>
+              <option value="">{zh ? "选择分组…" : "Choose a group…"}</option>
+              {#each groups as g (g.id)}
+                <option value={g.id}>
+                  {g.name} · {zh ? `${groupCounts.get(g.id) ?? 0} 个账号` : `${groupCounts.get(g.id) ?? 0} accounts`}
+                </option>
+              {/each}
+            </select>
+          </label>
+        {:else}
+          <div class="tsp-hint f-mono" role="status">
+            {zh ? "未检测到本地分组；请先在资产库创建分组，或展开下方「高级手动输入」填写分组标识。" : "No local groups detected; create one in Vault or expand Advanced manual input below."}
+          </div>
+        {/if}
         <div class="tsp-row">
           <select class="tsp-input f-mono tsp-grow" bind:value={groupSafe} aria-label={zh ? "是否过境安全" : "Travel safe"}>
             <option value={true}>{zh ? "标记为安全分组" : "Mark travel-safe"}</option>
@@ -315,32 +376,64 @@
             disabled={busy || isPreview || !groupId.trim()}
             onclick={() => void doSetGroupSafe()}
           >
-            {zh ? "设为安全" : "Set safe"}
+            {groupSafe ? (zh ? "设为安全" : "Set safe") : (zh ? "取消安全" : "Remove safe")}
           </button>
         </div>
         {#if groupResult}
           <div class="tsp-meta f-mono">
-            {groupResult.group_id} · {groupResult.travel_safe ? "travel_safe YES" : "travel_safe NO"} · {groupResult.updated_at}
+            {groupLabel(groupResult.group_id)} · {groupResult.travel_safe ? (zh ? "过境安全" : "travel safe") : (zh ? "未标记安全" : "unmarked")} · {groupResult.updated_at}
           </div>
         {/if}
 
-        <label class="tsp-field">
-          <span>{zh ? "备份锚点（64 位十六进制 SHA-256）" : "Backup anchor (64-char hex SHA-256)"}</span>
-          <input
-            class="tsp-input f-mono"
-            bind:value={backupAnchor}
-            autocomplete="off"
-            spellcheck={false}
-            maxlength="64"
-            placeholder={zh ? "粘贴备份锚点" : "Paste backup anchor"}
-            aria-invalid={!anchorValid && backupAnchor.length > 0}
-          />
-        </label>
+        {#if anchorOptions.length > 0}
+          <label class="tsp-field">
+            <span>{zh ? "备份锚点（最新本地加密快照）" : "Backup anchor (latest local snapshot)"}</span>
+            <select class="tsp-input f-mono" bind:value={backupAnchor} aria-label={zh ? "选择备份锚点" : "Choose backup anchor"}>
+              {#if !anchorValid}
+                <option value="">{zh ? "选择最新加密快照…" : "Choose latest encrypted snapshot…"}</option>
+              {/if}
+              {#each anchorOptions as opt (opt.id)}
+                <option value={opt.anchor}>{anchorLabel(opt)}</option>
+              {/each}
+            </select>
+          </label>
+        {:else}
+          <div class="tsp-hint f-mono" role="status">
+            {zh ? "未检测到本地加密快照：请先前往「设置 → 备份」创建快照并导出 .avbackup，再回来选用锚点。" : "No local encrypted snapshot found: create/export a backup in Settings → Backup first, then pick its anchor here."}
+          </div>
+        {/if}
         {#if backupAnchor.length > 0 && !anchorValid}
           <div class="tsp-err f-mono" role="alert">
             {zh ? `锚点格式无效 · ${backupAnchor.trim().length}/64 位十六进制` : `Invalid anchor · ${backupAnchor.trim().length}/64 hex chars`}
           </div>
         {/if}
+        <details class="tsp-adv" open={anchorOptions.length === 0}>
+          <summary>{zh ? "高级手动输入" : "Advanced manual input"}</summary>
+          <div class="tsp-adv-body">
+            <label class="tsp-field">
+              <span>{zh ? "手动分组标识（离线/跨机应急）" : "Manual group id (offline/emergency)"}</span>
+              <input
+                class="tsp-input f-mono"
+                bind:value={groupId}
+                autocomplete="off"
+                spellcheck={false}
+                placeholder="group-id"
+              />
+            </label>
+            <label class="tsp-field">
+              <span>{zh ? "手动备份锚点（64 位十六进制 SHA-256）" : "Manual backup anchor (64-char hex SHA-256)"}</span>
+              <input
+                class="tsp-input f-mono"
+                bind:value={backupAnchor}
+                autocomplete="off"
+                spellcheck={false}
+                maxlength="64"
+                placeholder={zh ? "粘贴备份锚点" : "Paste backup anchor"}
+                aria-invalid={!anchorValid && backupAnchor.length > 0}
+              />
+            </label>
+          </div>
+        </details>
 
         <button
           type="button"
@@ -607,6 +700,24 @@
     font-size: 11.5px;
     color: var(--t-1);
     text-align: right;
+  }
+  .tsp-adv {
+    border: 1px solid var(--l-1);
+    border-radius: 7px;
+    background: var(--bg-0);
+    padding: 5px 8px;
+  }
+  .tsp-adv summary {
+    font-size: 11px;
+    color: var(--t-3);
+    cursor: pointer;
+    user-select: none;
+  }
+  .tsp-adv-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 7px;
   }
   .tsp-sr-only {
     position: absolute;

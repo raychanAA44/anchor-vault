@@ -5,6 +5,7 @@
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
   import { clipboardLease } from "../../stores/clipboardLease.svelte";
+  import { openDocumentPrivacyDrawer } from "../../stores/navigationStore.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import FlipCardFrame, { type PhysicalCardState } from "./FlipCardFrame.svelte";
 
@@ -54,6 +55,7 @@
   } = $props();
 
   const zh = $derived(appState.lang === "zh");
+  const privacyBlocked = $derived(appState.maskingMode === "full" || appState.mask || appState.locked);
   let addrIdx = $state(0);
 
   const curAddr = $derived(addresses[addrIdx] ?? addresses[0] ?? null);
@@ -190,16 +192,41 @@
 
       <div class="id-back-foot f-mono">
         <span>{regionCode || "—"} · {docType}</span>
-        {#if hasColdScan && onOpenColdScan}
+        <div class="id-back-actions">
+          {#if hasColdScan && onOpenColdScan}
+            <button
+              type="button"
+              class="id-scan-btn"
+              onclick={(e) => { e.stopPropagation(); extendGrace(); onOpenColdScan?.(); }}
+            >
+              <VaultIcon name="lock" size={10} />
+              <span>{zh ? "原件冷块" : "Cold Scan"}</span>
+            </button>
+          {/if}
           <button
             type="button"
-            class="id-scan-btn"
-            onclick={(e) => { e.stopPropagation(); extendGrace(); onOpenColdScan?.(); }}
+            class="id-privacy-btn"
+            data-identity-privacy-btn="true"
+            disabled={privacyBlocked}
+            title={privacyBlocked
+              ? zh
+                ? "全防窥 / 锁屏态已禁用隐私工具"
+                : "Privacy tools disabled in full-mask / locked state"
+              : zh
+                ? "隐私工具：EXIF 擦除 / 防盗水印 / 只读 SD-JWT"
+                : "Privacy tools: EXIF strip / watermark / SD-JWT"}
+            aria-label={zh ? "隐私工具" : "Privacy tools"}
+            onclick={(e) => {
+              e.stopPropagation();
+              if (privacyBlocked) return;
+              extendGrace();
+              openDocumentPrivacyDrawer({ triggerEl: e.currentTarget as HTMLElement });
+            }}
           >
-            <VaultIcon name="lock" size={10} />
-            <span>{zh ? "原件冷块" : "Cold Scan"}</span>
+            <VaultIcon name="eye_off" size={10} />
+            <span>{zh ? "隐私工具" : "Privacy tools"}</span>
           </button>
-        {/if}
+        </div>
       </div>
     </div>
   {/snippet}
@@ -341,10 +368,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
     font-size: 9.5px;
     color: var(--fc-muted);
   }
-  .id-cp, .id-scan-btn {
+  .id-back-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .id-cp, .id-scan-btn, .id-privacy-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -359,9 +393,13 @@
     cursor: pointer;
     flex-shrink: 0;
   }
-  .id-cp:hover, .id-scan-btn:hover {
+  .id-cp:hover, .id-scan-btn:hover, .id-privacy-btn:hover:not(:disabled) {
     border-color: var(--fc-accent);
     color: var(--fc-accent);
+  }
+  .id-privacy-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
   .id-cp.is-copied {
     border-color: var(--ok);
