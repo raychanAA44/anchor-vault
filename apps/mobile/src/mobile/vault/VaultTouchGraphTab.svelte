@@ -48,6 +48,10 @@
     segments: [number, number, number, number][];
   }
 
+  const MIN_ZOOM = 0.75;
+  const MAX_ZOOM = 2.0;
+  const EDGE_DEAD_ZONE = 24;
+
   let activeFilter = $state<GraphFilter>("all");
   let focusedNodeId = $state<string | null>(null);
   let zoom = $state(1);
@@ -55,13 +59,21 @@
   let panY = $state(0);
   let dragging = $state(false);
   let dragStart = { x: 0, y: 0, px: 0, py: 0 };
+  let canvasEl = $state<HTMLDivElement | null>(null);
+  const activePointers = new Map<number, { x: number; y: number }>();
+  let pinchStart = { dist: 0, zoom: 1, midX: 0, midY: 0, panX: 0, panY: 0 };
 
   const scopeId = $derived(mobileState.activeProfileId ?? "all");
-  const scopedAccounts = $derived(
-    getScopedQuickAccounts(scopeId)
-      .filter((a) => a.lifecycle_status !== "archived" && a.lifecycle_status !== "deleted_upstream")
-      .slice(0, 6),
+  const allScopedAccounts = $derived(
+    getScopedQuickAccounts(scopeId).filter(
+      (a) => a.lifecycle_status !== "archived" && a.lifecycle_status !== "deleted_upstream",
+    ),
   );
+  let showAllAccounts = $state(false);
+  const scopedAccounts = $derived(
+    showAllAccounts ? allScopedAccounts : allScopedAccounts.slice(0, 6),
+  );
+  const overflowCount = $derived(Math.max(0, allScopedAccounts.length - 6));
   const scopedCards = $derived(getScopedCards(mobileState.activeProfileId));
 
   function compactLabel(text: string, maxChars = 18): string {
@@ -282,20 +294,98 @@
     return "var(--ink-muted)";
   }
 
+  function clampPan(x: number, y: number, z: number): { x: number; y: number } {
+    const limitX = 120 * z;
+    const limitY = 160 * z;
+    return {
+      x: Math.max(-limitX, Math.min(limitX, x)),
+      y: Math.max(-limitY, Math.min(limitY, y)),
+    };
+  }
+
+  function pointerMidpoint(): { x: number; y: number; dist: number } {
+    const pts = Array.from(activePointers.values());
+    if (pts.length < 2) return { x: 0, y: 0, dist: 0 };
+    const [a, b] = pts;
+    return {
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+      dist: Math.hypot(b.x - a.x, b.y - a.y),
+    };
+  }
+
+  function localPoint(clientX: number, clientY: number): { x: number; y: number } {
+    const rect = canvasEl?.getBoundingClientRect();
+    return {
+      x: rect ? clientX - rect.left : clientX,
+      y: rect ? clientY - rect.top : clientY,
+    };
+  }
+
   function onCanvasPointerDown(e: PointerEvent): void {
-    if (e.clientX < 24 || e.clientX > window.innerWidth - 24) return;
-    dragging = true;
-    dragStart = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+    if (e.clientX < EDGE_DEAD_ZONE || e.clientX > window.innerWidth - EDGE_DEAD_ZONE) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 1) {
+      dragging = true;
+      dragStart = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+      return;
+    }
+    if (activePointers.size === 2) {
+      dragging = false;
+      const mid = pointerMidpoint();
+      const local = localPoint(mid.x, mid.y);
+      pinchStart = {
+        dist: Math.max(1, mid.dist),
+        zoom,
+        midX: local.x,
+        midY: local.y,
+        panX,
+        panY,
+      };
+    }
   }
 
   function onCanvasPointerMove(e: PointerEvent): void {
+    if (!activePointers.has(e.pointerId)) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size >= 2) {
+      const mid = pointerMidpoint();
+      const local = localPoint(mid.x, mid.y);
+      const scale = mid.dist / Math.max(1, pinchStart.dist);
+      const nextZoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, Number((pinchStart.zoom * scale).toFixed(3))),
+      );
+      const ratio = nextZoom / pinchStart.zoom;
+      const nextPanX = local.x - ratio * (pinchStart.midX - pinchStart.panX);
+      const nextPanY = local.y - ratio * (pinchStart.midY - pinchStart.panY);
+      const clamped = clampPan(nextPanX, nextPanY, nextZoom);
+      zoom = nextZoom;
+      panX = Number(clamped.x.toFixed(2));
+      panY = Number(clamped.y.toFixed(2));
+      return;
+    }
     if (!dragging) return;
-    panX = Math.max(-120, Math.min(120, dragStart.px + (e.clientX - dragStart.x)));
-    panY = Math.max(-160, Math.min(160, dragStart.py + (e.clientY - dragStart.y)));
+    const clamped = clampPan(
+      dragStart.px + (e.clientX - dragStart.x),
+      dragStart.py + (e.clientY - dragStart.y),
+      zoom,
+    );
+    panX = Number(clamped.x.toFixed(2));
+    panY = Number(clamped.y.toFixed(2));
   }
 
-  function onCanvasPointerUp(): void {
-    dragging = false;
+  function onCanvasPointerUp(e: PointerEvent): void {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size === 1) {
+      const remaining = Array.from(activePointers.values())[0];
+      dragging = true;
+      dragStart = { x: remaining.x, y: remaining.y, px: panX, py: panY };
+      return;
+    }
+    if (activePointers.size === 0) {
+      dragging = false;
+    }
   }
 
   function selectNode(e: MouseEvent, id: string): void {
@@ -365,14 +455,14 @@
     style="background-color: var(--surface);"
     data-graph-toolbar="true"
   >
-    <span class="text-[12px] font-medium pl-2 whitespace-nowrap" style="color: var(--ink-secondary);">拖拽平移 · 点击聚焦</span>
+    <span class="text-[12px] font-medium pl-2 whitespace-nowrap" style="color: var(--ink-secondary);">拖拽平移 · 双指缩放 · 点击聚焦</span>
     <div class="inline-flex items-center gap-1">
       <button
         type="button"
         class="touch-target rounded-xl text-[16px] font-bold m3-press"
         style="color: var(--ink);"
         onclick={() => {
-          zoom = Math.max(0.75, Number((zoom - 0.15).toFixed(2)));
+          zoom = Math.max(MIN_ZOOM, Number((zoom - 0.15).toFixed(2)));
           triggerHaptic("tick");
         }}
         aria-label="缩小图谱"
@@ -387,7 +477,7 @@
         class="touch-target rounded-xl text-[16px] font-bold m3-press"
         style="color: var(--ink);"
         onclick={() => {
-          zoom = Math.min(1.5, Number((zoom + 0.15).toFixed(2)));
+          zoom = Math.min(MAX_ZOOM, Number((zoom + 0.15).toFixed(2)));
           triggerHaptic("tick");
         }}
         aria-label="放大图谱"
@@ -421,6 +511,7 @@
     "
     role="region"
     aria-label="单手触控资产关联图谱"
+    bind:this={canvasEl}
     onpointerdown={onCanvasPointerDown}
     onpointermove={onCanvasPointerMove}
     onpointerup={onCanvasPointerUp}
@@ -568,6 +659,25 @@
       </g>
     </svg>
   </div>
+
+  {#if overflowCount > 0}
+    <button
+      type="button"
+      class="w-full min-h-[48px] rounded-[var(--mr-control,12px)] text-[13px] font-semibold m3-press"
+      style="background-color: var(--surface-elevated); color: var(--accent);"
+      data-graph-overflow-toggle="true"
+      onclick={() => {
+        showAllAccounts = !showAllAccounts;
+        triggerHaptic("tick");
+      }}
+    >
+      {#if showAllAccounts}
+        收起多余关联账号
+      {:else}
+        +{overflowCount} 更多关联账号
+      {/if}
+    </button>
+  {/if}
 
   <!-- 4. 选中节点聚焦底栏卡片（悬浮于 LiquidDock 上方安全区 >= 8px，明确提示风险成因） -->
   {#if focusedNode}

@@ -17,6 +17,14 @@
   import VernierTabs from "./shared/VernierTabs.svelte";
   import type { QuickAddAccountRecord } from "../types";
   import { dispatchBehavior } from "../shared-ux/shared-ui";
+  import {
+    boundsOf,
+    computeLayeredLayout,
+    computeWellLayout,
+    GraphHitIndex,
+    type GraphGroup,
+    type GraphNode,
+  } from "../graph/graphModel";
 
   let {
     embedded = true,
@@ -28,23 +36,37 @@
 
   const zh = $derived(appState.lang === "zh");
   type FilterMode = "all" | "risk" | "implicit" | "conflict";
+  type GraphViewMode = "layered" | "wells";
   let filterMode = $state<FilterMode>("all");
+  let viewMode = $state<GraphViewMode>("layered");
   let searchQuery = $state("");
   let focusedNodeId = $state<string | null>(null);
   let pulseSeq = $state(0);
 
-  // 平移与缩放状态
+  // 平移与缩放状态（世界坐标 1120x560，transform-origin 对齐左上原点）
+  const WORLD_W = 1120;
+  const WORLD_H = 560;
+  const WORLD_MARGIN_TOP = 12;
+  const MIN_ZOOM = 0.62;
+  const MAX_ZOOM = 1.85;
   let panX = $state(0);
   let panY = $state(0);
   let zoom = $state(1);
   let draggingCanvas = $state(false);
   let dragOrigin = $state({ x: 0, y: 0, startPanX: 0, startPanY: 0 });
+  let stageEl = $state<HTMLElement | null>(null);
+  let hoveredNodeId = $state<string | null>(null);
 
   const filterItems = $derived([
     { key: "all", label: zh ? "全部脉络" : "All Links" },
     { key: "risk", label: zh ? "风险传导" : "Risk Chain" },
     { key: "implicit", label: zh ? "隐性关联" : "Implicit" },
     { key: "conflict", label: zh ? "跨组冲突" : "Conflicts" },
+  ]);
+
+  const viewItems = $derived([
+    { key: "layered", label: zh ? "分层" : "Layered" },
+    { key: "wells", label: zh ? "星阵" : "Wells" },
   ]);
 
   interface TopoNode {
@@ -259,7 +281,136 @@
     return { nodes, edges };
   });
 
-  const nodeMap = $derived(new Map(topology.nodes.map((n) => [n.id, n])));
+  // 真实档案聚类井：供 graphModel 星阵布局使用（确定性排序 + 网格井心）
+  const graphGroups: GraphGroup[] = $derived.by(() => {
+    const ids = [...new Set(topology.nodes.map((n) => n.profileId || "default"))].sort();
+    const cols = Math.max(1, Math.ceil(Math.sqrt(ids.length)));
+    const rows = Math.max(1, Math.ceil(ids.length / cols));
+    return ids.map((id, i) => {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      return {
+        id,
+        label: id,
+        cx: (col - (cols - 1) / 2) * 760,
+        cy: (row - (rows - 1) / 2) * 520,
+      };
+    });
+  });
+
+  const graphNodes: GraphNode[] = $derived.by(() =>
+    topology.nodes.map((n): GraphNode => ({
+      id: n.id,
+      label: n.label,
+      kind: n.kind === "profile" ? "identity" : n.kind === "card" ? "card" : "account",
+      risk: n.hasConflict ? "conflict" : n.expired || n.risk ? "taint" : "ok",
+      group: n.profileId || "default",
+      layer: (n.kind === "profile" ? 0 : n.kind === "card" ? 1 : n.x > 800 ? 3 : 2) as 0 | 1 | 2 | 3,
+      mass: 1,
+      detail: n.sub,
+      x: n.x,
+      y: n.y,
+      vx: 0,
+      vy: 0,
+    })),
+  );
+
+  // 星阵防叠压：确定性轴分离松弛，保证节点卡片零叠压且不出画
+  function relaxWellsOverlap(
+    points: { id: string; x: number; y: number }[],
+    padX: number,
+    padY: number,
+  ): void {
+    const minDx = 212;
+    const minDy = 68;
+    for (let pass = 0; pass < 40; pass++) {
+      let moved = false;
+      for (let i = 0; i < points.length; i++) {
+        for (let j = i + 1; j < points.length; j++) {
+          const a = points[i];
+          const b = points[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const overlapX = minDx - Math.abs(dx);
+          const overlapY = minDy - Math.abs(dy);
+          if (overlapX <= 0 || overlapY <= 0) continue;
+          if (overlapX / minDx <= overlapY / minDy) {
+            const dir = dx >= 0 ? 1 : -1;
+            const shift = overlapX / 2 + 0.5;
+            a.x -= dir * shift;
+            b.x += dir * shift;
+          } else {
+            const dir = dy >= 0 ? 1 : -1;
+            const shift = overlapY / 2 + 0.5;
+            a.y -= dir * shift;
+            b.y += dir * shift;
+          }
+          moved = true;
+        }
+      }
+      for (const p of points) {
+        p.x = Math.max(padX, Math.min(WORLD_W - padX, p.x));
+        p.y = Math.max(padY, Math.min(WORLD_H - padY, p.y));
+      }
+      if (!moved) break;
+    }
+  }
+
+  // 双视角布局：layered 保留 4 列确定性阅读秩序；wells 走分组星阵并自适应映射进画布视口
+  const layoutedNodes: TopoNode[] = $derived.by(() => {
+    const byId = new Map(graphNodes.map((g) => [g.id, g]));
+    if (viewMode === "layered") {
+      const positions = computeLayeredLayout(graphNodes);
+      const counts = new Map<number, number>();
+      for (const g of graphNodes) counts.set(g.layer, (counts.get(g.layer) ?? 0) + 1);
+      const colX: Record<number, number> = { 0: 105, 1: 345, 2: 630, 3: 910 };
+      return topology.nodes.map((n) => {
+        const g = byId.get(n.id);
+        const layer = g?.layer ?? 0;
+        const count = Math.max(1, counts.get(layer) ?? 1);
+        const posX = positions.get(n.id)?.x ?? 0;
+        const scale = count > 1 ? Math.min(0.42, 440 / ((count - 1) * 170)) : 0.42;
+        return { ...n, x: colX[layer] ?? 105, y: 280 + posX * scale };
+      });
+    }
+    const positions = computeWellLayout(graphNodes, graphGroups);
+    const wellNodes: GraphNode[] = graphNodes.map((g) => {
+      const p = positions.get(g.id) ?? { x: g.x, y: g.y };
+      return { ...g, x: p.x, y: p.y };
+    });
+    const b = boundsOf(wellNodes);
+    const padX = 112;
+    const padY = 36;
+    const spanX = b.maxX - b.minX;
+    const spanY = b.maxY - b.minY;
+    const availW = WORLD_W - padX * 2;
+    const availH = WORLD_H - padY * 2;
+    const points = wellNodes.map((g) => ({
+      id: g.id,
+      x: spanX > 0.001 ? padX + ((g.x - b.minX) / spanX) * availW : WORLD_W / 2,
+      y: spanY > 0.001 ? padY + ((g.y - b.minY) / spanY) * availH : WORLD_H / 2,
+    }));
+    relaxWellsOverlap(points, padX, padY);
+    const mapped = new Map(points.map((p) => [p.id, p]));
+    return topology.nodes.map((n) => {
+      const p = mapped.get(n.id);
+      return p ? { ...n, x: p.x, y: p.y } : n;
+    });
+  });
+
+  const nodeMap = $derived(new Map(layoutedNodes.map((n) => [n.id, n])));
+
+  const layoutedGraphNodes: GraphNode[] = $derived.by(() =>
+    graphNodes.map((g) => {
+      const n = nodeMap.get(g.id);
+      return n ? { ...g, x: n.x, y: n.y } : g;
+    }),
+  );
+
+  const hitIndex = new GraphHitIndex();
+  $effect(() => {
+    hitIndex.rebuild(layoutedGraphNodes);
+  });
 
   // 1-hop & 2-hop neighborhood for focused node
   const focusNeighbors = $derived.by(() => {
@@ -307,6 +458,39 @@
       riskKind,
       riskReason,
     };
+  });
+
+  // 非账号聚焦节点（卡片/档案/身份）的关联账号集合，供聚焦栏穿透跳转
+  const linkedAccountIds: string[] = $derived.by(() => {
+    if (!focusedNode || focusedNode.kind === "account") return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addAccount = (id: string) => {
+      if (seen.has(id)) return;
+      const node = nodeMap.get(id);
+      if (node?.kind === "account") {
+        seen.add(id);
+        out.push(id);
+      }
+    };
+    const firstHop = new Set<string>();
+    for (const e of topology.edges) {
+      if (e.source === focusedNode.id) {
+        firstHop.add(e.target);
+        addAccount(e.target);
+      }
+      if (e.target === focusedNode.id) {
+        firstHop.add(e.source);
+        addAccount(e.source);
+      }
+    }
+    if (out.length === 0) {
+      for (const e of topology.edges) {
+        if (firstHop.has(e.source)) addAccount(e.target);
+        if (firstHop.has(e.target)) addAccount(e.source);
+      }
+    }
+    return out;
   });
 
   function isEdgeVisible(e: TopoEdge): boolean {
@@ -370,7 +554,7 @@
 
     const minX = left.x + 120;
     const maxX = right.x - 120;
-    const middleNodes = topology.nodes.filter(
+    const middleNodes = layoutedNodes.filter(
       (n) => n.id !== e.source && n.id !== e.target && n.x > minX && n.x < maxX,
     );
 
@@ -397,24 +581,86 @@
     return `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ty}, ${tx} ${ty}`;
   }
 
+  function stageOffset(stage: HTMLElement): { ox: number; oy: number } {
+    const rect = stage.getBoundingClientRect();
+    return {
+      ox: Math.max(0, (rect.width - WORLD_W) / 2),
+      oy: WORLD_MARGIN_TOP,
+    };
+  }
+
+  function clientToWorld(clientX: number, clientY: number, stage: HTMLElement): { x: number; y: number } {
+    const rect = stage.getBoundingClientRect();
+    const { ox, oy } = stageOffset(stage);
+    const cx = clientX - rect.left - ox;
+    const cy = clientY - rect.top - oy;
+    return { x: (cx - panX) / zoom, y: (cy - panY) / zoom };
+  }
+
+  function zoomAt(nextZoom: number, clientX: number, clientY: number): void {
+    if (!stageEl) return;
+    const z0 = zoom;
+    const z1 = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(nextZoom.toFixed(2))));
+    if (z1 === z0) return;
+    const rect = stageEl.getBoundingClientRect();
+    const { ox, oy } = stageOffset(stageEl);
+    const cx = clientX - rect.left - ox;
+    const cy = clientY - rect.top - oy;
+    const ratio = z1 / z0;
+    panX = Number((cx - (cx - panX) * ratio).toFixed(2));
+    panY = Number((cy - (cy - panY) * ratio).toFixed(2));
+    zoom = z1;
+  }
+
+  function zoomAtCenter(nextZoom: number): void {
+    if (stageEl) {
+      const rect = stageEl.getBoundingClientRect();
+      zoomAt(nextZoom, rect.left + rect.width / 2, rect.top + rect.height / 2);
+    } else {
+      zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(nextZoom.toFixed(2))));
+    }
+  }
+
   function handleCanvasPointerDown(ev: PointerEvent) {
     const target = ev.target as HTMLElement;
     if (target.closest(".vg-node") || target.closest(".vg-controls") || target.closest(".vg-focus-bar")) return;
     draggingCanvas = true;
+    hoveredNodeId = null;
     dragOrigin = { x: ev.clientX, y: ev.clientY, startPanX: panX, startPanY: panY };
   }
 
   function handleCanvasPointerMove(ev: PointerEvent) {
-    if (!draggingCanvas) return;
-    panX = dragOrigin.startPanX + (ev.clientX - dragOrigin.x);
-    panY = dragOrigin.startPanY + (ev.clientY - dragOrigin.y);
+    if (draggingCanvas) {
+      panX = dragOrigin.startPanX + (ev.clientX - dragOrigin.x);
+      panY = dragOrigin.startPanY + (ev.clientY - dragOrigin.y);
+      return;
+    }
+    const stage = ev.currentTarget as HTMLElement | null;
+    if (!stage) return;
+    const target = ev.target as HTMLElement;
+    if (target.closest(".vg-node") || target.closest(".vg-controls") || target.closest(".vg-focus-bar")) {
+      hoveredNodeId = null;
+      return;
+    }
+    const w = clientToWorld(ev.clientX, ev.clientY, stage);
+    hoveredNodeId = hitIndex.hit(w.x, w.y, 44);
   }
 
   function handleCanvasPointerUp(ev: PointerEvent) {
-    if (draggingCanvas) {
-      const moved = Math.hypot(ev.clientX - dragOrigin.x, ev.clientY - dragOrigin.y);
-      draggingCanvas = false;
-      if (moved < 4) {
+    if (!draggingCanvas) return;
+    const moved = Math.hypot(ev.clientX - dragOrigin.x, ev.clientY - dragOrigin.y);
+    draggingCanvas = false;
+    if (moved < 4) {
+      const stage = ev.currentTarget as HTMLElement | null;
+      let hitId: string | null = null;
+      if (stage) {
+        const w = clientToWorld(ev.clientX, ev.clientY, stage);
+        hitId = hitIndex.hit(w.x, w.y, 46);
+      }
+      const hitNode = hitId ? nodeMap.get(hitId) ?? null : null;
+      if (hitNode) {
+        focusNode(hitNode);
+      } else {
         focusedNodeId = null;
       }
     }
@@ -423,7 +669,7 @@
   function handleWheel(ev: WheelEvent) {
     ev.preventDefault();
     const delta = ev.deltaY > 0 ? -0.08 : 0.08;
-    zoom = Math.min(1.45, Math.max(0.68, Number((zoom + delta).toFixed(2))));
+    zoomAt(zoom + delta, ev.clientX, ev.clientY);
   }
 
   function focusNode(n: TopoNode) {
@@ -435,8 +681,8 @@
     }
     focusedNodeId = n.id;
     pulseSeq += 1;
-    panX = Math.max(-180, Math.min(180, Math.round((560 - n.x) * 0.35)));
-    panY = Math.max(-110, Math.min(110, Math.round((280 - n.y) * 0.35)));
+    panX = Math.max(-180, Math.min(180, Math.round((WORLD_W / 2 - zoom * n.x) * 0.35)));
+    panY = Math.max(-110, Math.min(110, Math.round((WORLD_H / 2 - zoom * n.y) * 0.35)));
     dispatchBehavior("select", { gestureId: `graph:focus:${pulseSeq}`, target: n.id });
   }
 
@@ -450,11 +696,20 @@
 
 <section class="vg-root" class:embedded data-view-graph="true">
   <header class="vg-toolbar">
-    <VernierTabs
-      items={filterItems}
-      activeKey={filterMode}
-      onSelect={(id: string) => { filterMode = id as FilterMode; }}
-    />
+    <div class="vg-toolbar-left">
+      <VernierTabs
+        items={filterItems}
+        activeKey={filterMode}
+        onSelect={(id: string) => { filterMode = id as FilterMode; }}
+      />
+      <VernierTabs
+        items={viewItems}
+        activeKey={viewMode}
+        onSelect={(id: string) => { viewMode = id as GraphViewMode; }}
+        size="compact"
+        ariaLabel={zh ? "图谱布局视角" : "Graph layout view"}
+      />
+    </div>
 
     <div class="vg-legend" aria-label={zh ? "边线语义图例" : "Edge legend"}>
       <span class="vg-leg-item"><i class="vg-leg-line bind"></i>{zh ? "正常绑定" : "Binding"}</span>
@@ -480,10 +735,11 @@
     class:grabbing={draggingCanvas}
     role="application"
     aria-label={zh ? "资产关联拓扑画布" : "Asset relationship canvas"}
+    bind:this={stageEl}
     onpointerdown={handleCanvasPointerDown}
     onpointermove={handleCanvasPointerMove}
     onpointerup={handleCanvasPointerUp}
-    onpointerleave={() => { draggingCanvas = false; }}
+    onpointerleave={() => { draggingCanvas = false; hoveredNodeId = null; }}
     onwheel={handleWheel}
   >
     <div
@@ -533,7 +789,7 @@
         {/each}
       </svg>
 
-      {#each topology.nodes as n (n.id)}
+      {#each layoutedNodes as n (n.id)}
         {@const dimmed = isNodeDimmed(n)}
         {@const isFocus = focusedNodeId === n.id}
         <button
@@ -545,10 +801,12 @@
           class:is-risk={Boolean(n.risk)}
           class:is-conflict={Boolean(n.hasConflict)}
           class:is-focus={isFocus}
+          class:hovered={hoveredNodeId === n.id}
           class:dimmed={dimmed}
           data-node-id={n.id}
           data-node-kind={n.kind}
           data-node-dimmed={dimmed ? "true" : "false"}
+          data-node-hovered={hoveredNodeId === n.id ? "true" : "false"}
           style:left={`${n.x}px`}
           style:top={`${n.y}px`}
           onclick={() => focusNode(n)}
@@ -612,6 +870,26 @@
             {zh ? "查看详情" : "Inspect"}
           </button>
         {/if}
+        {#if focusedNode.kind !== "account" && linkedAccountIds.length > 0 && onJumpAccount}
+          <span class="vg-fb-sep">·</span>
+          <span class="vg-fb-meta f-mono">
+            {zh ? `${linkedAccountIds.length} 个关联账号` : `${linkedAccountIds.length} linked accounts`}
+          </span>
+          <button type="button" class="vg-fb-btn" onclick={() => onJumpAccount?.(linkedAccountIds[0])}>
+            {zh ? "查看关联账号" : "Open account"}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="vg-fb-btn"
+          class:is-active={filterMode === "risk"}
+          data-graph-risk-only="true"
+          onclick={() => { filterMode = filterMode === "risk" ? "all" : "risk"; }}
+        >
+          {filterMode === "risk"
+            ? (zh ? "显示全部" : "Show all")
+            : (zh ? "仅看关联风险" : "Risk only")}
+        </button>
         <button type="button" class="vg-fb-close" onclick={() => { focusedNodeId = null; }}>
           {zh ? "复原" : "Reset"}
         </button>
@@ -620,9 +898,9 @@
 
     <!-- 紧凑缩放复位控制条 -->
     <div class="vg-controls" aria-label={zh ? "画布缩放控制" : "Zoom controls"}>
-      <button type="button" onclick={() => { zoom = Math.min(1.45, Number((zoom + 0.12).toFixed(2))); }} aria-label="Zoom in">+</button>
+      <button type="button" onclick={() => zoomAtCenter(zoom + 0.12)} aria-label="Zoom in">+</button>
       <span class="f-mono">{Math.round(zoom * 100)}%</span>
-      <button type="button" onclick={() => { zoom = Math.max(0.68, Number((zoom - 0.12).toFixed(2))); }} aria-label="Zoom out">−</button>
+      <button type="button" onclick={() => zoomAtCenter(zoom - 0.12)} aria-label="Zoom out">−</button>
       <button type="button" class="vg-reset" onclick={resetView}>{zh ? "复位" : "Fit"}</button>
     </div>
   </div>
@@ -644,6 +922,11 @@
     gap: 12px;
     padding: 9px 20px;
     border-bottom: 1px solid var(--l-1);
+  }
+  .vg-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
 
   .vg-legend {
@@ -707,7 +990,7 @@
     width: 1120px;
     height: 560px;
     margin: 12px auto 0;
-    transform-origin: center center;
+    transform-origin: 0 0;
     transition: transform var(--av-t3, 260ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
   .vg-stage.grabbing .vg-world { transition: none; }
@@ -826,6 +1109,9 @@
     transform: translate(-50%, -50%) scale(1.03);
     z-index: 4;
   }
+  .vg-node.hovered {
+    border-color: var(--gold);
+  }
   .vg-node.is-risk {
     border-color: rgba(212, 91, 91, 0.44);
   }
@@ -923,6 +1209,9 @@
   .vg-fb-btn {
     background: var(--act);
     color: var(--gold);
+  }
+  .vg-fb-btn.is-active {
+    border-color: var(--gold);
   }
   .vg-fb-btn:hover, .vg-fb-close:hover {
     background: var(--hov);

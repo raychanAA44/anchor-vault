@@ -439,19 +439,33 @@ class QuadNode {
 
 export class GraphHitIndex {
   private root: QuadNode | null = null;
+  private coords = new Map<string, { x: number; y: number }>();
 
   rebuild(source: GraphNode[]): void {
+    this.coords.clear();
     if (source.length === 0) { this.root = null; return; }
     const b = boundsOf(source);
     const pad = 40;
     this.root = new QuadNode(b.minX - pad, b.minY - pad, b.maxX - b.minX + pad * 2, b.maxY - b.minY + pad * 2);
-    for (const n of source) this.root.insert({ x: n.x, y: n.y, id: n.id });
+    for (const n of source) {
+      this.coords.set(n.id, { x: n.x, y: n.y });
+      this.root.insert({ x: n.x, y: n.y, id: n.id });
+    }
   }
 
   hit(x: number, y: number, radius: number): string | null {
     if (!this.root) return null;
     const out: string[] = [];
     this.root.query(x, y, radius, out);
-    return out[0] ?? null;
+    if (out.length === 0) return null;
+    let best = out[0];
+    let bestDist = Infinity;
+    for (const id of out) {
+      const p = this.coords.get(id);
+      if (!p) continue;
+      const d = (p.x - x) ** 2 + (p.y - y) ** 2;
+      if (d < bestDist) { bestDist = d; best = id; }
+    }
+    return best;
   }
 }
