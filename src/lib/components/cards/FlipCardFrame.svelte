@@ -1,7 +1,7 @@
 <!-- Anchor Vault v0.8 · R5.4 通用物理 3D 翻转卡牌底盘（Lift-Flip-Settle）
      硬约束：
      1. 严禁 Hover-to-Flip：仅显式点击卡面（或获焦按 Space/Enter）触发翻面；
-     2. 纯合成层 3D 曲线（380ms cubic-bezier(0.22, 1, 0.36, 1)），仅限纯合成层 transform 与 opacity 过渡；
+     2. 纯合成层 3D 曲线（var(--av-t4, 360ms) cubic-bezier(0.22, 1, 0.36, 1)），仅限纯合成层 transform 与 opacity 过渡；
      3. 高 DPI 防发虚与点击隔离：背面不可见时 pointer-events: none + aria-hidden + inert；
      4. 安全时钟：翻至背面 5000ms 自动回翻（1.5px scaleX 消耗条），失焦/切后台/隐私遮蔽/切卡/卸载瞬间回正，全屏单实例翻面仲裁；
      5. 双主题差异化材质：深色哑光拉丝金属（≤±4° rAF 倾角 + 掠光），日间活字厚卡（≤±1.5° + 静态硬墨阴影位移）。
@@ -460,7 +460,7 @@
     position: absolute;
     inset: 0;
     transform-style: preserve-3d;
-    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--av-t2, 165ms) cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .fc-rotator {
@@ -469,7 +469,7 @@
     height: 100%;
     transform-style: preserve-3d;
     transform: rotateY(0deg) translateZ(0px) scale(1);
-    transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--av-t4, 360ms) cubic-bezier(0.22, 1, 0.36, 1);
   }
   .fc-rotator.is-flipped {
     transform: rotateY(180deg) translateZ(18px) scale(1.015);
@@ -537,7 +537,7 @@
       transparent 72%
     );
     transform: translate3d(-30%, -30%, 0);
-    transition: opacity 180ms ease;
+    transition: opacity var(--av-t2, 165ms) ease;
   }
   :global([data-theme="light"]) .fc-sheen {
     display: none;

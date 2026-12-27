@@ -43,6 +43,14 @@ export const PHYSICS_EASING = Object.freeze({
   sweep: "cubic-bezier(0.25, 0.1, 0.25, 1.0)",
 } as const);
 
+/** 17 点纯 CSS linear() 真弹簧曲线（桌面临界阻尼 / 移动微咬合） */
+export const PHYSICS_SPRING_LINEAR = Object.freeze({
+  desktop:
+    "linear(0, 0.064, 0.1979, 0.3481, 0.4886, 0.6093, 0.7076, 0.7851, 0.8447, 0.8898, 0.9233, 0.948, 0.966, 0.9791, 0.9885, 0.9952, 1)",
+  mobile:
+    "linear(0, 0.0693, 0.223, 0.4023, 0.5728, 0.7171, 0.8295, 0.9108, 0.9652, 0.9986, 1.0165, 1.024, 1.025, 1.0224, 1.0182, 1.0137, 1)",
+} as const);
+
 export const PHYSICS_STAGE = Object.freeze({
   desktopRetreatScale: 0.986,
   mobileRetreatScale: 0.94,
@@ -77,28 +85,28 @@ export const PHYSICS_OPTICS = Object.freeze({
   dark: Object.freeze({
     ridgeAlpha: 0.1,
     brandGlowAlpha: 0.08,
-    surfaceBg: "#161411",
-    surfaceElevated: "#1D1A16",
+    surfaceBg: "#181512",
+    surfaceElevated: "#201C18",
     canvasBg: "#0A0908",
     textPrimary: "#F2EEE5",
-    textSecondary: "#9E978B",
+    textSecondary: "#AEA79A",
     accentGold: "#CAA862",
     statusHealthy: "#52B784",
-    statusWarn: "#DDA03B",
+    statusWarn: "#F09847",
     statusDanger: "#E06B6B",
   }),
   /** Light theme ("报纸 × 安德森丝绒暖纸"): debossed hairline + <= 4.5% glow clamp */
   light: Object.freeze({
     debossAlpha: 0.14,
     brandGlowMaxAlpha: 0.045,
-    surfaceBg: "#F5F1E8",
-    surfaceElevated: "#FAF7F0",
+    surfaceBg: "#FBF8F3",
+    surfaceElevated: "#FDFBF7",
     canvasBg: "#ECE7DC",
     textPrimary: "#1A1917",
-    textSecondary: "#5A554B",
+    textSecondary: "#504B43",
     accentGold: "#73500E",
     statusHealthy: "#226260",
-    statusWarn: "#7E4F05",
+    statusWarn: "#904300",
     statusDanger: "#A8271E",
   }),
 } as const);
@@ -199,6 +207,10 @@ export function toPhysicsCssVars(platform: AnchorPlatform = "desktop"): Record<s
     "--av-ease-detent": PHYSICS_EASING.detent,
     "--av-ease-retreat": PHYSICS_EASING.retreat,
     "--av-ease-sweep": PHYSICS_EASING.sweep,
+    "--av-spring-desktop": PHYSICS_SPRING_LINEAR.desktop,
+    "--av-spring-mobile": PHYSICS_SPRING_LINEAR.mobile,
+    "--av-spring-spatial":
+      platform === "mobile" ? PHYSICS_SPRING_LINEAR.mobile : PHYSICS_SPRING_LINEAR.desktop,
     "--av-stage-retreat-scale": String(retreatScale),
     "--av-deck-max-visible": String(PHYSICS_STAGE.focusCardDeckMaxVisible),
     "--av-deck-min-peek": `${PHYSICS_STAGE.focusCardDeckMinPeekPx}px`,

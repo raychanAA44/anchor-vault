@@ -128,3 +128,14 @@
     transform: none !important;
   }
 }
+
+/* 17 点纯 CSS linear() 真弹簧：旧内核自动平滑回退 cubic-bezier */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --spring-spatial: linear(0, 0.0693, 0.223, 0.4023, 0.5728, 0.7171, 0.8295, 0.9108, 0.9652, 0.9986, 1.0165, 1.024, 1.025, 1.0224, 1.0182, 1.0137, 1);
+  }
+
+  .m3-spatial {
+    transition-timing-function: var(--spring-spatial);
+  }
+}

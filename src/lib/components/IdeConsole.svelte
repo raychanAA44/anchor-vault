@@ -1175,7 +1175,6 @@
     }
   });
 
-  // 数字助手打开即单次 Ollama 探活（已有结果 / 探活中不重复请求）。
   $effect(() => {
     if (appState.consoleOpen && appState.consoleTab === "cmd") void ensureOllamaProbe();
   });
@@ -1303,7 +1302,7 @@
               bind:value={cmdInput}
               placeholder={t("cmd_placeholder")}
               aria-label={t("cmd_aria")}
-              onkeydown={(e) => { if (e.key === "Enter" && cmdInput.trim()) execCmd(); }}
+              onkeydown={(e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && cmdInput.trim()) execCmd(); }}
             />
             <button class="prompt-run" onclick={() => execCmd()} disabled={!cmdInput.trim()} aria-label={t("cmd_run")}>
               {t("cmd_run")}
@@ -1482,7 +1481,7 @@
               bind:value={toolArg}
               placeholder={appState.lang === "zh" ? "参数 · /risk <实体> · /history <关键词>" : "Argument · /risk <entity> · /history <keyword>"}
               aria-label={appState.lang === "zh" ? "本地工具参数" : "Local tool argument"}
-              onkeydown={(e) => { if (e.key === "Enter") void runTool(activeTool); }}
+              onkeydown={(e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) void runTool(activeTool); }}
             />
           </div>
           {#each tools as tool (tool.id)}

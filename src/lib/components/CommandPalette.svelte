@@ -8,6 +8,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { appState, requestVaultLock, showToast } from "../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
+  import { isImeComposing } from "../attachments/uxGuards";
   import { hasTauriRuntime, privateCopy, setVaultSubView } from "../stores/vaultStore.svelte";
   import {
     openDocumentPrivacyDrawer,
@@ -463,6 +464,7 @@
   }
 
   function onInputKey(e: KeyboardEvent) {
+    if (isImeComposing(e)) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       selected = results.length ? (selected + 1) % results.length : 0;
@@ -669,10 +671,9 @@
     width: min(620px, calc(100vw - 80px)); max-height: 66vh;
     display: flex; flex-direction: column;
     background: var(--bg-1); border: 1px solid var(--l-g);
+    border-radius: var(--r-surface, 10px);
     box-shadow: 0 24px 80px rgba(0,0,0,0.5);
-    animation: cp-in 0.16s ease both;
   }
-  @keyframes cp-in { from { opacity: 0; transform: translateX(-50%) translateY(5px); } to { opacity: 1; transform: translateX(-50%); } }
 
   .cp-search {
     display: flex; align-items: center; gap: 9px; height: 42px;

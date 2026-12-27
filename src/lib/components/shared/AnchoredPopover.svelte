@@ -236,10 +236,10 @@
     z-index: 80;
     background: var(--bg-2);
     border: 1px solid var(--l-2);
-    border-radius: 3px;
+    border-radius: var(--r-surface, 10px);
     padding: 10px 12px;
     color: var(--t-1);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.2);
     transition: opacity var(--av-t2, 165ms) ease, transform var(--av-t2, 165ms) ease;
     animation: ap-detent-in 140ms var(--ease-detent, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
@@ -251,7 +251,7 @@
 
   :global(html[data-theme="light"]) .ap-panel {
     border: 1px solid var(--t-1);
-    box-shadow: 2px 3px 0 #1A1917;
+    box-shadow: 0 8px 22px rgba(26, 25, 23, 0.12), 0 1px 3px rgba(26, 25, 23, 0.08);
   }
 
   @keyframes ap-detent-in {

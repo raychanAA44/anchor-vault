@@ -28,8 +28,8 @@
   --sso-soft: rgba(114, 174, 224, 0.16);
   --ok: #5db882;
   --ok-soft: rgba(93, 184, 130, 0.15);
-  --warn: #dda346;
-  --warn-soft: rgba(221, 163, 70, 0.16);
+  --warn: #F09847;
+  --warn-soft: rgba(240, 152, 71, 0.16);
   --err: #f07163;
   --err-soft: rgba(224, 90, 71, 0.16);
 
@@ -67,8 +67,8 @@
   --sso-soft: rgba(36, 90, 135, 0.13);
   --ok: #1d6b41;
   --ok-soft: rgba(29, 107, 65, 0.13);
-  --warn: #8a5609;
-  --warn-soft: rgba(138, 86, 9, 0.13);
+  --warn: #904300;
+  --warn-soft: rgba(144, 67, 0, 0.13);
   --err: #a8271e;
   --err-soft: rgba(184, 55, 40, 0.13);
 
@@ -112,6 +112,7 @@ body {
   background-color: var(--bg);
   color: var(--ink);
   font-family: var(--font-sans);
+  text-autospace: normal;
   -webkit-font-smoothing: antialiased;
   touch-action: manipulation;
 }
