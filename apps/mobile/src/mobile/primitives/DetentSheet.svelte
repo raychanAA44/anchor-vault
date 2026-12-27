@@ -31,10 +31,68 @@
   let dialogEl = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let activeSessionToken = $state<number | null>(null);
+  let dragSamples: { y: number; t: number }[] = [];
 
   const overlayId = $derived(`sheet:${testId}`);
   // WO-UX-W1-01 · 拖拽跟手期临时停用过渡，松手回弹恢复 `m3-spatial` 既有弹簧曲线
   const isDragging = $derived(dragStartY !== null || dragDeltaY !== 0);
+
+  function sampleNow(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
+  function pushDragSample(samples: { y: number; t: number }[], y: number): void {
+    samples.push({ y, t: sampleNow() });
+    if (samples.length > 3) samples.shift();
+  }
+
+  function velocityFromSamples(samples: { y: number; t: number }[]): number {
+    if (samples.length < 2) return 0;
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    const dt = last.t - first.t;
+    if (dt <= 0) return 0;
+    return (last.y - first.y) / dt;
+  }
+
+  function lowerDetentOrClose(): void {
+    if (detent === 92) setDetent(65);
+    else if (detent === 65) setDetent(38);
+    else {
+      triggerHaptic("tick");
+      onClose();
+    }
+  }
+
+  function raiseDetent(): void {
+    if (detent === 38) setDetent(65);
+    else if (detent === 65) setDetent(92);
+  }
+
+  function settleDrag(dy: number, vy: number): void {
+    const projectedY = dy + vy * 140;
+
+    if (projectedY >= 140) {
+      triggerHaptic("tick");
+      onClose();
+      return;
+    }
+    if (vy > 0.55 && dy > 24) {
+      lowerDetentOrClose();
+      return;
+    }
+    if (projectedY >= 72) {
+      lowerDetentOrClose();
+      return;
+    }
+    if (vy < -0.55 && dy < -24) {
+      raiseDetent();
+      return;
+    }
+    if (projectedY <= -64) {
+      raiseDetent();
+    }
+  }
 
   // 接入全局 OverlayCoordinator：主舞台退避、下层 inert、Esc 退栈与关闭焦点还原
   $effect(() => {
@@ -42,6 +100,7 @@
       detent = initialDetent;
       dragStartY = null;
       dragDeltaY = 0;
+      dragSamples = [];
       const token = sharedOverlayCoordinator.pushOverlay({
         id: overlayId,
         containerEl: dialogEl,
@@ -73,10 +132,12 @@
     let startY = 0;
     let startScrollTop = 0;
     let lock: "none" | "pending" | "scroll" | "sheet" = "none";
+    let touchSamples: { y: number; t: number }[] = [];
 
     const resetTouch = (): void => {
       lock = "none";
       dragDeltaY = 0;
+      touchSamples = [];
     };
 
     const onTouchStart = (e: TouchEvent): void => {
@@ -93,6 +154,7 @@
       startX = t.clientX;
       startY = t.clientY;
       startScrollTop = el.scrollTop;
+      touchSamples = [{ y: t.clientY, t: sampleNow() }];
       lock = startScrollTop > 0 ? "scroll" : "pending";
     };
 
@@ -118,43 +180,53 @@
       }
       if (lock === "sheet") {
         if (e.cancelable) e.preventDefault();
+        pushDragSample(touchSamples, t.clientY);
         dragDeltaY = Math.max(0, Math.min(320, dy));
       }
     };
 
     const onTouchEnd = (): void => {
-      if (lock === "sheet") {
-        const dy = dragDeltaY;
-        resetTouch();
-        if (dy >= 140) {
-          triggerHaptic("tick");
-          onClose();
-        } else if (dy >= 72) {
-          if (detent === 92) setDetent(65);
-          else if (detent === 65) setDetent(38);
-          else onClose();
-        }
-      } else {
-        resetTouch();
-      }
+      const wasSheet = lock === "sheet";
+      const dy = dragDeltaY;
+      const vy = velocityFromSamples(touchSamples);
+      resetTouch();
+      if (wasSheet) settleDrag(dy, vy);
     };
 
     const onTouchCancel = (): void => {
       resetTouch();
     };
 
+    const onVisibilityChange = (): void => {
+      if (document.hidden) resetTouch();
+    };
+
     el.addEventListener("touchstart", onTouchStart, { passive: false });
     el.addEventListener("touchmove", onTouchMove, { passive: false });
     el.addEventListener("touchend", onTouchEnd, { passive: false });
     el.addEventListener("touchcancel", onTouchCancel, { passive: false });
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       el.removeEventListener("touchstart", onTouchStart);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("touchend", onTouchEnd);
       el.removeEventListener("touchcancel", onTouchCancel);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       resetTouch();
     };
+  });
+
+  $effect(() => {
+    if (!open) return;
+    const onVisibilityChange = (): void => {
+      if (!document.hidden) return;
+      dragStartY = null;
+      dragDeltaY = 0;
+      dragSamples = [];
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   });
 
   onDestroy(() => {
@@ -174,6 +246,7 @@
     if (e.clientX < 24 || e.clientX > window.innerWidth - 24) return;
     dragStartY = e.clientY;
     dragDeltaY = 0;
+    dragSamples = [{ y: e.clientY, t: sampleNow() }];
     try {
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     } catch {
@@ -183,29 +256,30 @@
 
   function onHandlePointerMove(e: PointerEvent): void {
     if (dragStartY === null) return;
-    dragDeltaY = Math.max(-180, Math.min(240, e.clientY - dragStartY));
+    pushDragSample(dragSamples, e.clientY);
+    const rawDy = e.clientY - dragStartY;
+    if (detent === 92 && rawDy < 0) {
+      const overshoot = rawDy;
+      dragDeltaY = -Math.min(36, Math.log1p(Math.abs(overshoot) / 14) * 14);
+      return;
+    }
+    dragDeltaY = Math.max(-180, Math.min(240, rawDy));
   }
 
   function onHandlePointerCancel(): void {
     dragStartY = null;
     dragDeltaY = 0;
+    dragSamples = [];
   }
 
   function onHandlePointerUp(): void {
     if (dragStartY === null) return;
     const dy = dragDeltaY;
+    const vy = velocityFromSamples(dragSamples);
     dragStartY = null;
     dragDeltaY = 0;
-    if (dy >= 140) {
-      onClose();
-    } else if (dy > 84) {
-      if (detent === 92) setDetent(65);
-      else if (detent === 65) setDetent(38);
-      else onClose();
-    } else if (dy < -64) {
-      if (detent === 38) setDetent(65);
-      else if (detent === 65) setDetent(92);
-    }
+    dragSamples = [];
+    settleDrag(dy, vy);
   }
 </script>
 
@@ -276,11 +350,11 @@
               data-sheet-detent-toggle
             >
               {#if detent === 92}
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+                <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
                   <path d="m7 10 5 5 5-5" />
                 </svg>
               {:else}
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+                <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
                   <path d="m7 14 5-5 5 5" />
                 </svg>
               {/if}
@@ -293,7 +367,7 @@
               aria-label="关闭"
               data-sheet-close
             >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+              <svg class="pointer-events-none" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
                 <path d="M18 6 6 18M6 6l12 12" />
               </svg>
             </button>
