@@ -133,6 +133,8 @@ pub fn query_edges(db: &SqlCipherDb, query: &EdgeQuery) -> RepoResult<EdgeNeighb
                 group_ids: entity.group_ids,
                 risk_weight_max: max_risk(&entity.risk_propagation),
                 updated_at: entity.updated_at,
+                has_totp: false,
+                primary_ref: None,
             });
         }
     }

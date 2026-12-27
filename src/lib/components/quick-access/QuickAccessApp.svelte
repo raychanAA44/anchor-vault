@@ -26,6 +26,7 @@
     type QuickAccessStateDto,
     type QuickAccessTotpPreviewDto,
   } from "../../ipc/r5QuickBridge";
+  import CountdownNumber from "../../shared-ux/shared-ui/primitives/CountdownNumber.svelte";
 
   let qaState = $state<QuickAccessStateDto | null>(null);
   let query = $state("");
@@ -38,6 +39,7 @@
   let errorText = $state("");
   let feedbackText = $state("");
   let totpPreview = $state<QuickAccessTotpPreviewDto | null>(null);
+  let totpRemaining = $state(0);
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let passphraseInputEl = $state<HTMLInputElement | null>(null);
@@ -45,6 +47,8 @@
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let totpTimer: ReturnType<typeof setInterval> | null = null;
+  let totpFetching = false;
+  let totpFetchSeq = 0;
 
   const unlisteners: UnlistenFn[] = [];
 
@@ -52,6 +56,23 @@
   const status = $derived(qaState?.status ?? "locked");
   const isFullMask = $derived(status === "full_mask");
   const selectedItem = $derived(items[selectedIndex] ?? null);
+
+  // 非侵入式 Auto-Type 能力检测槽：仅当后端真实暴露 Win32 键盘注入命令时才置 true；
+  // 本单不新增 Rust 注入命令，故不渲染任何灰色占位按钮。
+  function detectAutoTypeCapability(): boolean {
+    return false;
+  }
+  const autoTypeAvailable = detectAutoTypeCapability();
+
+  // 选中项始终滚入可视区，避免 8 条上限在小窗内被裁切。
+  $effect(() => {
+    void selectedIndex;
+    void items.length;
+    if (typeof document === "undefined") return;
+    void tick().then(() => {
+      document.querySelector(".qa-row.selected")?.scrollIntoView({ block: "nearest" });
+    });
+  });
 
   function clearTransientTimers(): void {
     if (debounceTimer) {
@@ -75,6 +96,9 @@
     selectedIndex = 0;
     passphrase = "";
     totpPreview = null;
+    totpRemaining = 0;
+    totpFetching = false;
+    totpFetchSeq += 1;
     feedbackText = "";
     errorText = "";
   }
@@ -89,19 +113,28 @@
   }
 
   async function refreshTotpForSelected(item: QuickAccessItemDto | null): Promise<void> {
+    const seq = ++totpFetchSeq;
     if (!item || !item.has_totp || status === "locked") {
       totpPreview = null;
+      totpRemaining = 0;
+      totpFetching = false;
       return;
     }
+    totpFetching = true;
     try {
       const preview = await getQuickAccessTotpPreview(item.entity_id);
+      if (seq !== totpFetchSeq) return;
       if (selectedItem?.entity_id === item.entity_id) {
         totpPreview = preview;
+        totpRemaining = Math.max(0, preview.remaining_secs);
       }
     } catch {
-      if (selectedItem?.entity_id === item.entity_id) {
+      if (seq === totpFetchSeq && selectedItem?.entity_id === item.entity_id) {
         totpPreview = null;
+        totpRemaining = 0;
       }
+    } finally {
+      if (seq === totpFetchSeq) totpFetching = false;
     }
   }
 
@@ -115,7 +148,7 @@
         wipeOnLock();
       } else if (st.status === "ready" || st.status === "full_mask" || st.status === "empty") {
         const q = preserveQuery ? query : "";
-        const res = await searchQuickAccess(q, 5);
+        const res = await searchQuickAccess(q, 8);
         items = res;
         selectedIndex = res.length > 0 ? Math.min(selectedIndex, res.length - 1) : 0;
         await refreshTotpForSelected(res[selectedIndex] ?? null);
@@ -143,7 +176,7 @@
     if (status === "locked") return;
     errorText = "";
     try {
-      const res = await searchQuickAccess(q, 5);
+      const res = await searchQuickAccess(q, 8);
       items = res;
       selectedIndex = 0;
       await refreshTotpForSelected(res[0] ?? null);
@@ -215,6 +248,11 @@
     } finally {
       unlockBusy = false;
     }
+  }
+
+  function handleAutoType(item: QuickAccessItemDto): void {
+    if (!autoTypeAvailable || !item.entity_id) return;
+    // 预留：后端接入真实 Win32 键盘注入命令后在此调用。
   }
 
   async function handleCopy(item: QuickAccessItemDto, kind: QuickAccessCopyKind): Promise<void> {
@@ -371,8 +409,18 @@
     }).then((fn) => unlisteners.push(fn)).catch(() => {});
 
     totpTimer = setInterval(() => {
+      if (status === "locked") return;
       const cur = selectedItem;
-      if (cur && cur.has_totp && status !== "locked") {
+      if (!cur || !cur.has_totp) {
+        totpRemaining = 0;
+        return;
+      }
+      if (totpRemaining > 1) {
+        totpRemaining -= 1;
+        return;
+      }
+      if (totpPreview && !totpFetching) {
+        totpRemaining = 0;
         void refreshTotpForSelected(cur);
       }
     }, 1000);
@@ -582,6 +630,17 @@
               >
                 {zh ? "引用" : "Ref"}
               </button>
+              {#if autoTypeAvailable}
+                <button
+                  type="button"
+                  class="qa-btn"
+                  disabled={copyBusy || isFullMask}
+                  title={isFullMask ? (zh ? "请先解除防窥" : "Unmask first") : (zh ? "自动键入" : "Auto-Type")}
+                  onclick={() => handleAutoType(item)}
+                >
+                  {zh ? "键入" : "Type"}
+                </button>
+              {/if}
             </div>
           </div>
         {/each}
@@ -597,8 +656,13 @@
     {:else if selectedItem?.has_totp && totpPreview && !isFullMask && status !== "locked"}
       <span class="qa-totp-bar f-mono">
         <span>{zh ? "动态码" : "2FA"}</span>
-        <strong>{totpPreview.masked_code}</strong>
-        <span class="qa-totp-sec">{totpPreview.remaining_secs}s</span>
+        <CountdownNumber
+          value={totpPreview.masked_code}
+          remainingSec={totpRemaining}
+          periodSec={totpPreview.period_secs || 30}
+          theme={appState.theme}
+          density="compact"
+        />
       </span>
     {:else}
       <span class="qa-hint f-mono">
@@ -762,6 +826,7 @@
 
   .qa-list {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 6px 8px;
     display: flex;
@@ -880,15 +945,6 @@
     align-items: center;
     gap: 8px;
     color: var(--t-2);
-  }
-  .qa-totp-bar strong {
-    color: var(--gold);
-    letter-spacing: 0.08em;
-    font-variant-numeric: tabular-nums;
-  }
-  .qa-totp-sec {
-    color: var(--t-3);
-    font-variant-numeric: tabular-nums;
   }
   .qa-hint { font-variant-numeric: tabular-nums; }
 </style>

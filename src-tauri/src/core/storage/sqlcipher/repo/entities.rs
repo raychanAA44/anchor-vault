@@ -47,13 +47,94 @@ pub fn list_entities(db: &SqlCipherDb, query: &EntityQuery) -> RepoResult<Page<E
     let where_sql = where_parts.join(" AND ");
     let count_sql = format!("SELECT COUNT(*) FROM entities WHERE {where_sql};");
     let list_sql = format!(
-        "SELECT id, entity_type, display_name, region_code, status, risk_json, updated_at \
+        "SELECT id, entity_type, display_name, region_code, status, risk_json, updated_at, attributes_json \
          FROM entities WHERE {where_sql} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?;"
     );
     let conn = db.conn();
     fetch_page(&conn, &count_sql, &list_sql, &filters, &query.page, |row| {
-        map_entity_summary(&conn, row)
+        let mut summary = map_entity_summary(&conn, row)?;
+        let attributes_json: String = row.get(7)?;
+        let (has_totp, primary_ref) = summary_meta_from_attributes_json(&attributes_json);
+        summary.has_totp = has_totp;
+        summary.primary_ref = primary_ref;
+        Ok(summary)
     })
+}
+
+fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn secret_ref_present(reference: Option<&SecretRef>) -> bool {
+    reference.is_some_and(|item| !item.cold_blob_id.trim().is_empty())
+}
+
+fn last4_digits(raw: &str) -> Option<String> {
+    let digits: Vec<char> = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    let tail: String = digits[digits.len() - 4..].iter().collect();
+    Some(format!("•••• {tail}"))
+}
+
+/// 仅抽取非敏摘要：TOTP 存在位 + 登录标识 / 网址域 / 末 4 位摘要，绝不返回冷块指针或密料。
+fn entity_summary_meta(attributes: &EntityAttributes) -> (bool, Option<String>) {
+    match attributes {
+        EntityAttributes::PlatformAccount(account) => (
+            secret_ref_present(account.totp_secret_ref.as_ref()),
+            trimmed_non_empty(account.handle.as_deref()).or_else(|| {
+                account
+                    .login_url
+                    .as_deref()
+                    .and_then(crate::core::native_messaging::normalize_domain)
+            }),
+        ),
+        EntityAttributes::Email(mailbox) => (
+            secret_ref_present(mailbox.totp_secret_ref.as_ref()),
+            trimmed_non_empty(Some(mailbox.address.as_str())),
+        ),
+        EntityAttributes::CloudAccount(account) => (
+            false,
+            trimmed_non_empty(account.account_id.as_deref()).or_else(|| {
+                crate::core::native_messaging::normalize_domain(&account.console_url)
+            }),
+        ),
+        EntityAttributes::Card(card) => (
+            false,
+            trimmed_non_empty(Some(card.last4.as_str())).map(|last4| format!("•••• {last4}")),
+        ),
+        EntityAttributes::Phone(phone) => (false, last4_digits(&phone.number_digits)),
+        EntityAttributes::ProxyNode(node) => (
+            false,
+            match (trimmed_non_empty(node.host.as_deref()), node.port) {
+                (Some(host), Some(port)) => Some(format!("{host}:{port}")),
+                (Some(host), None) => Some(host),
+                (None, _) => None,
+            },
+        ),
+        EntityAttributes::SshKey(key) => (
+            false,
+            trimmed_non_empty(Some(key.fingerprint.as_str()))
+                .or_else(|| trimmed_non_empty(key.comment.as_deref())),
+        ),
+        EntityAttributes::BrowserContainer(container) => (
+            false,
+            trimmed_non_empty(container.profile_hint.as_deref())
+                .or_else(|| trimmed_non_empty(Some(container.label.as_str()))),
+        ),
+        EntityAttributes::Identity(_) | EntityAttributes::Address(_) => (false, None),
+    }
+}
+
+fn summary_meta_from_attributes_json(raw: &str) -> (bool, Option<String>) {
+    match serde_json::from_str::<EntityAttributes>(raw) {
+        Ok(attributes) => entity_summary_meta(&attributes),
+        Err(_) => (false, None),
+    }
 }
 
 pub(super) fn escape_like(input: &str) -> String {
@@ -1344,4 +1425,167 @@ pub(super) fn apply_rollback(entity: &mut Entity, entry: &FieldHistoryEntry) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::core::storage::sqlcipher::SqlCipherDb;
+    use crate::ipc::{EntityQuery, EntitySummary, PageRequest};
+
+    struct TempDb {
+        dir: PathBuf,
+        db: SqlCipherDb,
+    }
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "anchor-vault-entities-meta-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[9u8; 32]).unwrap();
+            db.initialize().unwrap();
+            Self { dir, db }
+        }
+
+        fn insert(&self, id: &str, entity_type: &str, name: &str, attrs_json: &str) {
+            self.db
+                .conn()
+                .execute(
+                    "INSERT INTO entities (id, entity_type, display_name, region_code, status, \
+                     attributes_json, risk_json, tags_json, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'US', 'normal', ?4, '[]', '[]', 1760000000000, 1760000000000);",
+                    rusqlite::params![id, entity_type, name, attrs_json],
+                )
+                .unwrap();
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn list_all(db: &SqlCipherDb) -> Page<EntitySummary> {
+        list_entities(
+            db,
+            &EntityQuery {
+                entity_type: None,
+                group_id: None,
+                region_code: None,
+                status: None,
+                text: None,
+                include_archived: None,
+                only_archived: None,
+                page: PageRequest {
+                    limit: 50,
+                    cursor: None,
+                },
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn list_entities_populates_non_sensitive_summary_meta() {
+        let temp = TempDb::new("meta");
+        temp.insert(
+            "ent_platform",
+            "platform_account",
+            "Example Platform",
+            r#"{"kind":"platform_account","platform_name":"Example Platform","service_type":"social_custom","handle":"alice@example.com","login_url":"https://accounts.example.com/login","totp_secret_ref":{"kind":"totp_secret","cold_blob_id":"blob_totp_secret_123"}}"#,
+        );
+        temp.insert(
+            "ent_platform_domain",
+            "platform_account",
+            "Domain Platform",
+            r#"{"kind":"platform_account","platform_name":"Domain Platform","service_type":"cloud_servers","login_url":"https://cloud.example.net/login"}"#,
+        );
+        temp.insert(
+            "ent_email",
+            "email",
+            "Mailbox",
+            r#"{"kind":"email","address":"mailbox@example.com"}"#,
+        );
+        temp.insert(
+            "ent_card",
+            "card",
+            "Visa",
+            r#"{"kind":"card","brand":"visa","last4":"4242","billing_address_id":"ent_addr"}"#,
+        );
+        temp.insert(
+            "ent_phone",
+            "phone",
+            "Phone",
+            r#"{"kind":"phone","country_code":"+1","number_digits":"4155551234"}"#,
+        );
+
+        let page = list_all(&temp.db);
+        let by_id = |id: &str| page.items.iter().find(|item| item.id == id).unwrap();
+
+        let platform = by_id("ent_platform");
+        assert!(platform.has_totp);
+        assert_eq!(platform.primary_ref.as_deref(), Some("alice@example.com"));
+
+        let domain = by_id("ent_platform_domain");
+        assert!(!domain.has_totp);
+        assert_eq!(domain.primary_ref.as_deref(), Some("cloud.example.net"));
+
+        let email = by_id("ent_email");
+        assert!(!email.has_totp);
+        assert_eq!(email.primary_ref.as_deref(), Some("mailbox@example.com"));
+
+        let card = by_id("ent_card");
+        assert!(!card.has_totp);
+        assert_eq!(card.primary_ref.as_deref(), Some("•••• 4242"));
+
+        let phone = by_id("ent_phone");
+        assert!(!phone.has_totp);
+        assert_eq!(phone.primary_ref.as_deref(), Some("•••• 1234"));
+
+        let serialized = serde_json::to_string(&page).unwrap();
+        for forbidden in [
+            "blob_totp_secret_123",
+            "cold_blob_id",
+            "totp_secret_ref",
+            "password",
+            "4242 4242",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "EntitySummary 响应不得泄漏敏感密料/指针: {forbidden}"
+            );
+        }
+        assert!(serialized.contains("\"has_totp\":true"));
+    }
+
+    #[test]
+    fn entity_summary_legacy_json_defaults_new_meta_fields() {
+        let legacy = r#"{"id":"ent_legacy","entity_type":"platform_account","display_name":"Legacy","region_code":"US","status":"normal","group_ids":["grp_1"],"risk_weight_max":0.0,"updated_at":1760000000000}"#;
+        let parsed: EntitySummary = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.has_totp);
+        assert_eq!(parsed.primary_ref, None);
+
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(serialized.contains("\"has_totp\":false"));
+        assert!(!serialized.contains("primary_ref"));
+    }
+
+    #[test]
+    fn summary_meta_ignores_invalid_or_empty_totp_refs() {
+        let invalid = summary_meta_from_attributes_json("not-json");
+        assert_eq!(invalid, (false, None));
+
+        let empty_ref = r#"{"kind":"email","address":"empty@example.com","totp_secret_ref":{"kind":"totp_secret","cold_blob_id":"   "}}"#;
+        assert_eq!(summary_meta_from_attributes_json(empty_ref), (false, Some("empty@example.com".to_string())));
+    }
 }

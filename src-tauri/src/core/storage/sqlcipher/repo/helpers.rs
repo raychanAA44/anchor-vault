@@ -378,6 +378,8 @@ pub(super) fn map_entity_summary(conn: &Connection, row: &Row<'_>) -> rusqlite::
         group_ids: group_ids_for(conn, &id)?,
         risk_weight_max: max_risk(&propagation),
         updated_at: row.get(6)?,
+        has_totp: false,
+        primary_ref: None,
     })
 }
 

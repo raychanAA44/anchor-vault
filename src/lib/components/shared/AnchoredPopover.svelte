@@ -97,22 +97,78 @@
   const instanceId = Symbol("anchored-popover");
   const overlayId = `anchored-popover:${Math.random().toString(36).slice(2, 8)}`;
 
-  $effect(() => {
-    if (isOpen) {
-      const tok = sharedOverlayCoordinator.pushOverlay({
-        id: overlayId,
-        containerEl: panelEl,
-        triggersStageRetreat: false,
-        onRequestClose: closeCurrent,
-      });
-      return () => {
-        sharedOverlayCoordinator.popOverlay(overlayId, tok);
-      };
-    }
-  });
+  // Top-Layer Popover API + CSS Anchor Positioning 渐进增强；旧内核平滑回退到 JS 翻边计算。
+  const supportsAnchor =
+    typeof window !== "undefined" &&
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("anchor-name: --av") &&
+    typeof HTMLElement !== "undefined" &&
+    "showPopover" in HTMLElement.prototype;
+  const anchorName = `--av-ap-${Math.random().toString(36).slice(2, 8)}`;
+
   let rootEl: HTMLElement | null = null;
-  let panelEl = $state<HTMLElement | null>(null);
+  let fallbackPanelEl = $state<HTMLElement | null>(null);
+  let nativePanelEl = $state<HTMLElement | null>(null);
+  const activePanelEl = $derived(supportsAnchor ? nativePanelEl : fallbackPanelEl);
+  let nativeMounted = $state(false);
+  let nativeCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let resolvedPlacement = $state<Placement>("bottom-start");
+
+  function clearNativeCloseTimer(): void {
+    if (nativeCloseTimer) {
+      clearTimeout(nativeCloseTimer);
+      nativeCloseTimer = null;
+    }
+  }
+
+  // 原生 popover 打开：挂载面板后调用 showPopover() 跃升 Top-Layer。
+  $effect(() => {
+    if (!supportsAnchor || !isOpen) return;
+    clearNativeCloseTimer();
+    nativeMounted = true;
+    void tick().then(() => {
+      if (!isOpen || !nativePanelEl) return;
+      if (!nativePanelEl.matches(":popover-open")) {
+        try {
+          nativePanelEl.showPopover();
+        } catch {
+          // showPopover 失败时保持已挂载 DOM，不阻断内容渲染。
+        }
+      }
+    });
+  });
+
+  // 原生 popover 关闭：hidePopover() 触发 allow-discrete 退场，动画结束后卸载内容。
+  $effect(() => {
+    if (!supportsAnchor || isOpen || !nativeMounted) return;
+    if (nativePanelEl?.matches(":popover-open")) {
+      try {
+        nativePanelEl.hidePopover();
+      } catch {
+        // hidePopover 失败时仍按定时器卸载，保证不残留浮层。
+      }
+    }
+    clearNativeCloseTimer();
+    nativeCloseTimer = setTimeout(() => {
+      nativeMounted = false;
+      nativeCloseTimer = null;
+    }, 190);
+  });
+
+  $effect(() => {
+    const containerEl = activePanelEl;
+    if (!isOpen || !containerEl) return;
+    const tok = sharedOverlayCoordinator.pushOverlay({
+      id: overlayId,
+      containerEl,
+      triggersStageRetreat: false,
+      onRequestClose: closeCurrent,
+    });
+    return () => {
+      sharedOverlayCoordinator.popOverlay(overlayId, tok);
+    };
+  });
 
   const originMap: Record<Placement, string> = {
     "bottom-start": "top left",
@@ -123,9 +179,10 @@
 
   function resolveQuadrant() {
     resolvedPlacement = placement;
-    if (!rootEl || !panelEl || typeof window === "undefined") return;
+    if (supportsAnchor) return;
+    if (!rootEl || !fallbackPanelEl || typeof window === "undefined") return;
     const anchor = rootEl.getBoundingClientRect();
-    const panel = panelEl.getBoundingClientRect();
+    const panel = fallbackPanelEl.getBoundingClientRect();
     const pad = 12;
 
     let vertical: "top" | "bottom" = placement.startsWith("top") ? "top" : "bottom";
@@ -194,7 +251,15 @@
 
   onDestroy(() => {
     clearHoverTimer();
+    clearNativeCloseTimer();
     hoverOpen = false;
+    if (nativePanelEl?.matches(":popover-open")) {
+      try {
+        nativePanelEl.hidePopover();
+      } catch {
+        // ignore
+      }
+    }
     if (activePopoverId === instanceId) {
       activePopoverId = null;
       activePopoverClose = null;
@@ -206,14 +271,30 @@
 <span
   bind:this={rootEl}
   class="anchored-popover-root"
+  style={supportsAnchor ? `anchor-scope:${anchorName};` : undefined}
   onmouseenter={triggerMode === "hover" ? onHoverEnter : undefined}
   onmouseleave={triggerMode === "hover" ? onHoverLeave : undefined}
 >
-  {@render trigger()}
+  <span class="ap-anchor" style={supportsAnchor ? `anchor-name:${anchorName};` : undefined}>
+    {@render trigger()}
+  </span>
 
-  {#if isOpen}
+  {#if supportsAnchor}
+    {#if nativeMounted}
+      <div
+        bind:this={nativePanelEl}
+        popover="manual"
+        class="ap-panel ap-native ap-{resolvedPlacement}"
+        style={`width:${width}; position-anchor:${anchorName}; transform-origin:${originMap[resolvedPlacement]};`}
+        role="dialog"
+        aria-label={ariaLabel}
+      >
+        {@render content()}
+      </div>
+    {/if}
+  {:else if isOpen}
     <div
-      bind:this={panelEl}
+      bind:this={fallbackPanelEl}
       class="ap-panel ap-{resolvedPlacement}"
       style={`width:${width}; transform-origin:${originMap[resolvedPlacement]};`}
       role="dialog"
@@ -227,6 +308,11 @@
 <style>
   .anchored-popover-root {
     position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .ap-anchor {
     display: inline-flex;
     align-items: center;
   }
@@ -249,6 +335,40 @@
   .ap-top-start    { bottom: calc(100% + 6px); left: 0; }
   .ap-top-end      { bottom: calc(100% + 6px); right: 0; }
 
+  @supports (anchor-name: --av) {
+    .ap-panel.ap-native[popover] {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      overflow: visible;
+      animation: none;
+      opacity: 0;
+      transform: translate3d(0, -4px, 0) scale(0.98);
+      transition-property: opacity, transform, display, overlay;
+      transition-duration: var(--av-t2, 165ms);
+      transition-timing-function: ease;
+      transition-behavior: allow-discrete;
+      position-try-fallbacks: flip-block, flip-inline;
+    }
+
+    .ap-panel.ap-native[popover]:popover-open {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+
+    @starting-style {
+      .ap-panel.ap-native[popover]:popover-open {
+        opacity: 0;
+        transform: translate3d(0, -4px, 0) scale(0.98);
+      }
+    }
+
+    .ap-panel.ap-native.ap-bottom-start { top: calc(anchor(bottom) + 6px); left: anchor(left); }
+    .ap-panel.ap-native.ap-bottom-end   { top: calc(anchor(bottom) + 6px); right: anchor(right); }
+    .ap-panel.ap-native.ap-top-start    { bottom: calc(anchor(top) + 6px); left: anchor(left); }
+    .ap-panel.ap-native.ap-top-end      { bottom: calc(anchor(top) + 6px); right: anchor(right); }
+  }
+
   :global(html[data-theme="light"]) .ap-panel {
     border: 1px solid var(--t-1);
     box-shadow: 0 8px 22px rgba(26, 25, 23, 0.12), 0 1px 3px rgba(26, 25, 23, 0.08);
@@ -268,6 +388,7 @@
   @media (prefers-reduced-motion: reduce) {
     .ap-panel {
       animation: none !important;
+      transition: none !important;
     }
   }
 </style>
