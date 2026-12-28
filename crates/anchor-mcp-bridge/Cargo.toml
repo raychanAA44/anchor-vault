@@ -1,0 +1,15 @@
+[package]
+name = "anchor-mcp-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Anchor Vault isolated MCP bridge sidecar (stdio JSON-Lines, coding guard hook, inject-env)"
+
+[[bin]]
+name = "anchor-mcp-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anchor-shield-core = { path = "../anchor-shield-core" }
+serde_json = "1"
+sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }

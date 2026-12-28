@@ -135,6 +135,84 @@ fn adv19_child_echo_probe() {
     std::process::exit(0);
 }
 
+/// 解析工作区独立侧车 `anchor-mcp-bridge` 可执行文件路径；
+/// 缺失时以工作区根目录调用一次 `cargo build` 生成后再返回。
+fn resolve_anchor_mcp_bridge_bin() -> &'static std::path::Path {
+    static BRIDGE_BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BRIDGE_BIN.get_or_init(|| {
+        let exe_name = if cfg!(windows) {
+            "anchor-mcp-bridge.exe"
+        } else {
+            "anchor-mcp-bridge"
+        };
+        let test_exe = std::env::current_exe().expect("resolve current test exe path");
+        // 优先按 `deps/..` 约定定位 `<target_dir>/debug/`。
+        let conventional_debug_dir = test_exe
+            .parent()
+            .and_then(|deps| deps.parent())
+            .map(std::path::Path::to_path_buf);
+        if let Some(dir) = conventional_debug_dir.as_deref() {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        // 兼容新版 Cargo 将测试产物置于 `debug/build/<pkg>/<hash>/out/` 的布局。
+        let profile_debug_dir = test_exe
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| {
+                ancestor
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("debug"))
+                    && (ancestor.join("deps").is_dir() || ancestor.join("build").is_dir())
+            })
+            .map(std::path::Path::to_path_buf);
+        if let Some(dir) = profile_debug_dir.as_deref() {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let debug_dir = profile_debug_dir
+            .or(conventional_debug_dir)
+            .unwrap_or_else(|| test_exe.parent().expect("test exe dir").to_path_buf());
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("locate workspace root")
+            .to_path_buf();
+        let target_dir = debug_dir
+            .parent()
+            .expect("locate cargo target dir")
+            .to_path_buf();
+        let status = Command::new("cargo")
+            .current_dir(&workspace_root)
+            .args([
+                "build",
+                "--bin",
+                "anchor-mcp-bridge",
+                "-p",
+                "anchor-mcp-bridge",
+                "--target-dir",
+            ])
+            .arg(&target_dir)
+            .status()
+            .expect("invoke cargo build for anchor-mcp-bridge sidecar");
+        assert!(
+            status.success(),
+            "cargo build anchor-mcp-bridge sidecar failed: {status}"
+        );
+        let candidate = debug_dir.join(exe_name);
+        assert!(
+            candidate.is_file(),
+            "anchor-mcp-bridge binary missing after build: {}",
+            candidate.display()
+        );
+        candidate
+    })
+}
+
 fn run_full_e2e_once(bridge_bin: &std::path::Path) {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -208,13 +286,13 @@ fn run_adv19_guard_redteam(bridge_bin: &std::path::Path) {
 
 #[test]
 fn coding_shield_takeover_real_subprocess_inject_env_e2e() {
-    let bridge_bin = std::path::Path::new(env!("CARGO_BIN_EXE_anchor-mcp-bridge"));
+    let bridge_bin = resolve_anchor_mcp_bridge_bin();
     run_full_e2e_once(bridge_bin);
 }
 
 #[test]
 fn coding_shield_adv19_inject_env_redteam_and_guard() {
-    let bridge_bin = std::path::Path::new(env!("CARGO_BIN_EXE_anchor-mcp-bridge"));
+    let bridge_bin = resolve_anchor_mcp_bridge_bin();
     run_full_e2e_once(bridge_bin);
     run_adv19_guard_redteam(bridge_bin);
 }
@@ -245,7 +323,7 @@ fn run_coding_guard_cli(
 fn coding_shield_r6b_prompt_submit_avignore_and_rules_e2e() {
     use std::fs;
 
-    let bridge_bin = std::path::Path::new(env!("CARGO_BIN_EXE_anchor-mcp-bridge"));
+    let bridge_bin = resolve_anchor_mcp_bridge_bin();
 
     // 1. 百条规则库抽样：跨类别代表性真实密料全部在 prompt-submit 前阻断且零原文回显
     let stripe_prompt = format!(
