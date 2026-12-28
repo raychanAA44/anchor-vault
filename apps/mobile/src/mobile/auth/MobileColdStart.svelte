@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TrayMorphViewport from "@mobile/primitives/TrayMorphViewport.svelte";
   import { mobileState, showMobileToast } from "@mobile/stores/mobileState.svelte";
   import { copySensitiveToClipboard, triggerHaptic } from "@mobile/native/androidBridge";
 
@@ -13,6 +14,7 @@
   const CHECK_INDICES = [3, 11, 20]; // #04, #12, #21
 
   let step = $state<Step>(1);
+  let stepDir = $state<"forward" | "back">("forward");
   let masterPwd = $state("");
   let recoveryWords = $state<string[]>([]);
   let wordsWiped = $state(false);
@@ -30,6 +32,7 @@
     errorMsg = "";
     recoveryWords = [...DEMO_24_WORDS];
     wordsWiped = false;
+    stepDir = "forward";
     step = 1.5;
     triggerHaptic("click");
   }
@@ -66,6 +69,7 @@
     }
     errorMsg = "";
     wipeRecoveryWords();
+    stepDir = "forward";
     step = 2;
     triggerHaptic("heavy");
   }
@@ -128,6 +132,7 @@
     {/each}
   </div>
 
+  <TrayMorphViewport viewKey={step} direction={stepDir} testId="coldstart-step-morph">
   {#if step === 1}
     <div class="rounded-[var(--mr-card,20px)] p-4 space-y-4" style="background-color: var(--surface);">
       <p class="text-[13px]" style="color: var(--ink-secondary);">
@@ -252,7 +257,7 @@
         type="button"
         class="touch-target w-full rounded-2xl font-semibold text-[14px] m3-press"
         style="background-color: var(--accent); color: var(--accent-ink);"
-        onclick={() => (step = 3)}
+        onclick={() => { stepDir = "forward"; step = 3; }}
         data-cs-step2-next
       >
         继续
@@ -276,4 +281,5 @@
       </button>
     </div>
   {/if}
+  </TrayMorphViewport>
 </section>
