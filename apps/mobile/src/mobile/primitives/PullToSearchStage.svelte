@@ -49,7 +49,7 @@
 
   function onPointerDown(e: PointerEvent): void {
     if (activePointerId !== null) return;
-    if (e.pointerType === "mouse") return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     if (!e.isPrimary) return;
     if (typeof window === "undefined" || window.scrollY > 0) return;
     if (e.clientX < EDGE_DEADZONE || e.clientX > window.innerWidth - EDGE_DEADZONE) return;

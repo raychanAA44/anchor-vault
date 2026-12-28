@@ -91,7 +91,7 @@
 
 <style>
   .ch-header {
-    background-color: transparent;
+    background-color: var(--bg);
     border-bottom: 1px solid transparent;
     padding-top: calc(10px + var(--safe-top));
     padding-bottom: 10px;
@@ -105,7 +105,7 @@
     bottom: -1px;
     height: 1px;
     background-color: var(--hairline);
-    opacity: 0;
+    opacity: 1;
     pointer-events: none;
   }
 

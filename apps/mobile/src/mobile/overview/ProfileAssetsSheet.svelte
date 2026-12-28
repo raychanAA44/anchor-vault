@@ -9,6 +9,7 @@
   import {
     mobileState,
     closeTopSheet,
+    openSheet,
     showMobileToast,
     toggleMobileMaskMode,
   } from "@mobile/stores/mobileState.svelte";
@@ -54,7 +55,7 @@
       class="touch-target w-full justify-between gap-2 rounded-2xl border px-4 text-left m3-press"
       style="min-height: 56px; background-color: var(--surface-elevated); border-color: var(--hairline); color: var(--ink);"
       onclick={() => {
-        mobileState.r6CapabilitiesSheetOpen = true;
+        openSheet("r6_capabilities");
       }}
       data-r6-capabilities-entry
     >
@@ -66,7 +67,7 @@
     </button>
 
     <!-- 支付卡分区单真源收归 WalletCardFan：未翻面态背面 CVV/效期条件挂载，零常驻 DOM -->
-    <WalletCardFan />
+    <WalletCardFan inlineOverflowPicker={true} />
 
     <div class="space-y-2">
       <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">

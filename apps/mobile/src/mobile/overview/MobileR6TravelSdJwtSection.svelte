@@ -327,7 +327,7 @@
             style="border-color: var(--hairline); background-color: var(--surface);"
             data-r6-sdjwt-raw
           >
-            <summary class="min-h-[44px] flex items-center text-[12.5px] font-semibold cursor-pointer" style="color: var(--ink-secondary);">
+            <summary class="min-h-[48px] flex items-center text-[12.5px] font-semibold cursor-pointer" style="color: var(--ink-secondary);">
               原始 Header / Payload JSON
             </summary>
             <div class="space-y-2 pt-2">

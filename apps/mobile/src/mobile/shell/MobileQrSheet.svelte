@@ -287,7 +287,7 @@
     </div>
 
     <details class="rounded-2xl border px-3.5 py-2.5" style="border-color: var(--hairline); background-color: var(--surface-elevated);">
-      <summary class="min-h-[44px] flex items-center text-[12.5px] font-semibold cursor-pointer" style="color: var(--ink-secondary);">
+      <summary class="min-h-[48px] flex items-center text-[12.5px] font-semibold cursor-pointer" style="color: var(--ink-secondary);">
         演练样例
       </summary>
       <div class="grid grid-cols-2 gap-2 pt-2">

@@ -62,10 +62,6 @@
 </div>
 
 <style>
-  .tray-morph-frame {
-    will-change: height;
-  }
-
   .tray-morph-view {
     animation: trayMorphIn var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }

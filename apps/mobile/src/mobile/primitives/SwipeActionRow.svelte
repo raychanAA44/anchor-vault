@@ -43,6 +43,7 @@
   }
 
   function onPointerUp(e: PointerEvent): void {
+    if ((e.target as Element | null)?.closest?.("[data-swipe-actions]")) return;
     const moved = Math.hypot(e.clientX - pointerStartX, e.clientY - pointerStartY);
     if (pointerDownScrollLeft > 4 && moved < 8) {
       closeActions();
@@ -60,7 +61,7 @@
 
 <div
   class="swipe-row"
-  style="margin-left: -{bleed}px; margin-right: -{bleed}px;"
+  style="margin-left: -{bleed}px; margin-right: -{bleed}px; padding-left: {bleed}px; padding-right: {bleed}px; scroll-padding-inline: {bleed}px;"
   role="group"
   aria-label={ariaLabel}
   data-testid={testId}
@@ -88,8 +89,6 @@
     -ms-overflow-style: none;
     overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
-    padding-left: 24px;
-    padding-right: 24px;
   }
   .swipe-row::-webkit-scrollbar {
     display: none;

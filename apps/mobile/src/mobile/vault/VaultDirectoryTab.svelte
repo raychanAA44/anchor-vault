@@ -197,7 +197,7 @@
           {/each}
         </div>
       {:else if mobileState.vaultBaseSection === "payments"}
-        <WalletCardFan />
+        <WalletCardFan inlineOverflowPicker={true} />
       {:else if mobileState.vaultBaseSection === "contacts"}
         <div class="space-y-2">
           {#each scopedContacts as ct (ct.id)}

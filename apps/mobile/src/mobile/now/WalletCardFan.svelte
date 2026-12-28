@@ -2,15 +2,15 @@
   import { SecretActionPill } from "@anchor/shared-ui";
   import { PHYSICS_STAGE } from "@anchor/shared-tokens";
   import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
-  import { computeAsymptoticRubberBand } from "@mobile/utils/springHandoff";
   import { formatMaskedValue } from "@shared/vault/masking";
   import { mobileState, showMobileToast } from "@mobile/stores/mobileState.svelte";
   import { getScopedCards } from "@mobile/stores/mobileAssetsStore.svelte";
   import { copySensitiveToClipboard, triggerHaptic } from "@mobile/native/androidBridge";
 
+  let { inlineOverflowPicker = false }: { inlineOverflowPicker?: boolean } = $props();
+
   const EDGE_DEADZONE = 24;
   const BASE_PEEK = 44;
-  const MAX_PEEK = 62;
 
   const cards = $derived(getScopedCards(mobileState.activeProfileId));
   const isFullShield = $derived(mobileState.maskMode === "full");
@@ -24,11 +24,10 @@
   let pointerId: number | null = null;
   let startX = 0;
   let startY = 0;
-  let lastY = 0;
+  let lastX = 0;
   let lastT = 0;
-  let lastVelY = 0;
+  let lastVelX = 0;
   let dragging = $state(false);
-  let peek = $state(BASE_PEEK);
 
   $effect(() => {
     if (!cards.some((c) => c.id === activeCardId) && cards[0]) {
@@ -59,7 +58,7 @@
   const visibleCards = $derived(orderedCards.slice(-maxVisibleCards));
   const overflowCount = $derived(Math.max(0, cards.length - maxVisibleCards));
 
-  const stackHeight = $derived(182 + Math.max(0, visibleCards.length - 1) * peek);
+  const stackHeight = $derived(182 + Math.max(0, visibleCards.length - 1) * BASE_PEEK);
   const fanHeight = $derived(stackHeight + (overflowCount > 0 ? 56 : 0));
   const cardTransition = $derived(
     dragging
@@ -82,7 +81,7 @@
   }
 
   function openOverflowTray(): void {
-    overflowPickerOpen = true;
+    overflowPickerOpen = inlineOverflowPicker ? !overflowPickerOpen : true;
     triggerHaptic("tick");
   }
 
@@ -97,27 +96,42 @@
     triggerHaptic("tick");
   }
 
+  function rotatePrevCard(): void {
+    if (cards.length < 2) return;
+    const idx = cards.findIndex((c) => c.id === activeCardId);
+    const prev = cards[(idx - 1 + cards.length) % cards.length];
+    if (!prev) return;
+    activeCardId = prev.id;
+    hardReset = false;
+    flippedId = null;
+    triggerHaptic("tick");
+  }
+
   function onStackPointerDown(e: PointerEvent): void {
     if (pointerId !== null || !e.isPrimary) return;
-    if (e.pointerType === "mouse") return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     if (typeof window === "undefined") return;
     if (e.clientX < EDGE_DEADZONE || e.clientX > window.innerWidth - EDGE_DEADZONE) return;
     pointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
-    lastY = e.clientY;
+    lastX = e.clientX;
     lastT = performance.now();
-    lastVelY = 0;
+    lastVelX = 0;
     dragging = false;
-    peek = BASE_PEEK;
   }
 
   function onStackPointerMove(e: PointerEvent): void {
     if (pointerId === null || e.pointerId !== pointerId) return;
+    const now = performance.now();
+    const dt = now - lastT;
+    if (dt > 0) lastVelX = (e.clientX - lastX) / dt;
+    lastX = e.clientX;
+    lastT = now;
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
     if (!dragging) {
-      if (Math.abs(dy) <= 8 || Math.abs(dy) <= Math.abs(dx)) return;
+      if (Math.abs(dx) <= 8 || Math.abs(dx) <= Math.abs(dy)) return;
       dragging = true;
       try {
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -125,20 +139,13 @@
         /* 合成事件容错 */
       }
     }
-    const now = performance.now();
-    const dt = now - lastT;
-    if (dt > 0) lastVelY = (e.clientY - lastY) / dt;
-    lastY = e.clientY;
-    lastT = now;
-    const rb = computeAsymptoticRubberBand(dy, MAX_PEEK - BASE_PEEK, 0.9);
-    peek = Math.min(MAX_PEEK, Math.max(BASE_PEEK, BASE_PEEK + rb));
   }
 
   function finishStackGesture(e: PointerEvent, cancelled: boolean): void {
     if (pointerId === null || e.pointerId !== pointerId) return;
+    const dx = e.clientX - startX;
     const dy = e.clientY - startY;
-    const wasDragging = dragging;
-    const vel = lastVelY;
+    const vel = lastVelX;
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
     } catch {
@@ -146,9 +153,10 @@
     }
     pointerId = null;
     dragging = false;
-    peek = BASE_PEEK;
-    if (!cancelled && wasDragging && (dy <= -28 || vel <= -0.35)) {
-      rotateNextCard();
+    if (cancelled) return;
+    if (Math.abs(dx) > Math.abs(dy) && (Math.abs(dx) >= 28 || Math.abs(vel) >= 0.35)) {
+      if (dx < 0) rotateNextCard();
+      else rotatePrevCard();
     }
   }
 
@@ -178,15 +186,14 @@
         实体卡包（{cards.length}）
       </span>
       <span class="text-[12px]" style="color: var(--ink-muted);">
-        上下拨卡 · 点正面翻看
+        左右轻拂或点顶沿切卡 · 点正面翻看
       </span>
     </div>
 
     <div
       class="relative w-full"
       role="presentation"
-      style="height: {fanHeight}px; touch-action: none;"
-      data-gesture-exclusive="vertical"
+      style="height: {fanHeight}px; touch-action: pan-y;"
       data-wallet-stack
       onpointerdown={onStackPointerDown}
       onpointermove={onStackPointerMove}
@@ -199,7 +206,7 @@
         {@const numLease = `wallet:${card.id}:num`}
         {@const cvvLease = `wallet:${card.id}:cvv`}
         {@const bgGrad = mobileState.theme === "dark" ? card.tintGradientDark : card.tintGradientLight}
-        {@const yOffset = idx * peek}
+        {@const yOffset = idx * BASE_PEEK}
         {@const scale = 1 - (visibleCards.length - 1 - idx) * 0.04}
 
         <div
@@ -374,6 +381,35 @@
       {/if}
     </div>
 
+    {#if inlineOverflowPicker && overflowPickerOpen && overflowCount > 0}
+      <div class="space-y-1.5 pt-1" data-wallet-picker="inline" role="group" aria-label="全部实体卡选择">
+        {#each cards as card (card.id)}
+          {@const selected = card.id === activeCardId}
+          <button
+            type="button"
+            class="w-full min-h-[48px] rounded-[var(--mr-control,12px)] px-3 py-2 flex items-center justify-between gap-2 text-left m3-effects m3-press"
+            style="
+              background-color: {selected ? 'var(--accent-soft)' : 'var(--surface-elevated)'};
+              box-shadow: {selected ? 'inset 0 0 0 1px var(--accent)' : 'inset 0 1px 0 var(--specular-lip)'};
+            "
+            onclick={() => onSelectCard(card.id)}
+            aria-pressed={selected}
+            data-wallet-picker-item={card.id}
+            aria-label={`切换到 ${card.bankName} 尾号 ${isFullShield ? '已隐藏' : card.tail4}`}
+          >
+            <span class="flex items-center gap-2 min-w-0">
+              <span class="h-2 w-2 rounded-full shrink-0" style="background-color: {card.accentHex};"></span>
+              <span class="text-[12.5px] font-semibold truncate">{card.bankName}</span>
+            </span>
+            <span class="text-[12px] mono font-semibold shrink-0" style="color: var(--ink-secondary);">
+              •••• {isFullShield ? "••••" : card.tail4}
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if !inlineOverflowPicker}
     <DetentSheet
       open={overflowPickerOpen}
       mode="tray"
@@ -408,5 +444,6 @@
         {/each}
       </div>
     </DetentSheet>
+    {/if}
   </section>
 {/if}
