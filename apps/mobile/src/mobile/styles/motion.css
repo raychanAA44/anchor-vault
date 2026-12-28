@@ -60,19 +60,40 @@
   animation-fill-mode: forwards;
 }
 
-@keyframes sheetRise {
-  from {
-    opacity: 0;
-    transform: translateY(34px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+/* DetentSheet v2 物理底座：纯 GPU transform 驱动 + @starting-style 进场（零关键帧劫持） */
+[data-sheet-panel] {
+  transform: translate3d(
+    0,
+    calc(var(--detent-y, 0px) + var(--drag-y, 0px) - var(--kb-offset, 0px)),
+    0
+  );
+  transition:
+    transform var(--av-t3, 280ms) var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1)),
+    opacity var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+  will-change: transform;
 }
 
-.sheet-enter {
-  animation: sheetRise var(--av-t3, 280ms) var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1)) forwards;
+[data-sheet-panel].is-dragging {
+  transition: none;
+}
+
+/* 防露底裙摆：外框不加 overflow-hidden，底部 240px 同色裙摆承接低位档拖拽露底 */
+[data-sheet-panel]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 240px;
+  background: var(--surface);
+  pointer-events: none;
+}
+
+@starting-style {
+  [data-sheet-panel] {
+    transform: translate3d(0, 100%, 0);
+    opacity: 0;
+  }
 }
 
 @keyframes fanPop {
@@ -116,10 +137,10 @@
   .m3-effects,
   .m3-press,
   .viewport-stage,
-  .flip-inner {
+  .flip-inner,
+  [data-sheet-panel] {
     transition-duration: 0.01ms !important;
   }
-  .sheet-enter,
   .fan-item,
   .privacy-ripple-sweep {
     animation: none !important;

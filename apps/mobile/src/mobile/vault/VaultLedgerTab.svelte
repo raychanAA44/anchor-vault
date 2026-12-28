@@ -1,6 +1,8 @@
 <script lang="ts">
   import { OdometerNumber, StaticNumericTransition } from "@anchor/shared-ui";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
+  import ConnectedButtonGroup from "@mobile/primitives/ConnectedButtonGroup.svelte";
+  import SwipeActionRow from "@mobile/primitives/SwipeActionRow.svelte";
   import { getServiceDomainLabel } from "@shared/registry/categoryTaxonomy";
   import {
     vaultStore,
@@ -59,6 +61,7 @@
         count: d.subscription_count,
         monthlyMinor: d.monthly_minor,
         color: DOMAIN_COLORS[d.domain] || "#CAA862",
+        length: len,
         dashArray: `${len} ${CIRC}`,
         dashOffset: -offset,
       };
@@ -136,7 +139,6 @@
 
   function toggleLedgerView(view: "donut" | "stack"): void {
     ledgerView = view;
-    triggerHaptic("tick");
   }
 
   function toggleCardLink(cardId: string): void {
@@ -171,29 +173,17 @@
       </div>
     </div>
 
-    <!-- 5 币种连续凹槽分段滑槽 -->
-    <div
-      class="grid grid-cols-5 gap-1 rounded-[var(--mr-well,14px)] p-1"
-      style="background-color: var(--surface-well);"
-      data-ledger-currency-track
-    >
-      {#each CURRENCIES as cur (cur)}
-        <button
-          type="button"
-          class="min-h-[48px] rounded-[10px] text-[12px] font-semibold mono m3-press"
-          style="
-            background-color: {currency === cur ? 'var(--accent)' : 'transparent'};
-            color: {currency === cur ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
-          "
-          onclick={() => {
-            mobileState.ledgerCurrency = cur;
-            triggerHaptic("tick");
-          }}
-          data-currency-btn={cur}
-        >
-          {cur}
-        </button>
-      {/each}
+    <!-- 5 币种连续凹槽分段滑槽（ConnectedButtonGroup 零重排圆角形变） -->
+    <div data-ledger-currency-track>
+      <ConnectedButtonGroup
+        options={CURRENCIES.map((cur) => ({ id: cur, label: cur }))}
+        value={currency}
+        onChange={(id) => {
+          mobileState.ledgerCurrency = id as CurrencyCode;
+        }}
+        ariaLabel="账本币种切换"
+        testId="ledger-currency-group"
+      />
     </div>
   </section>
 
@@ -205,35 +195,19 @@
   >
     <div class="flex items-center justify-between gap-2">
       <span class="text-[13px] font-semibold">服务域支出分布（点击下钻）</span>
-      <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="账本视图切换">
-        <button
-          type="button"
-          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] border text-[12px] font-semibold m3-press"
-          style="
-            background-color: {ledgerView === 'donut' ? 'var(--accent)' : 'var(--surface-elevated)'};
-            color: {ledgerView === 'donut' ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
-            border-color: {ledgerView === 'donut' ? 'var(--accent)' : 'var(--hairline)'};
-          "
-          aria-pressed={ledgerView === "donut"}
-          onclick={() => toggleLedgerView("donut")}
-          data-ledger-view-btn="donut"
-        >
-          环图
-        </button>
-        <button
-          type="button"
-          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] border text-[12px] font-semibold m3-press"
-          style="
-            background-color: {ledgerView === 'stack' ? 'var(--accent)' : 'var(--surface-elevated)'};
-            color: {ledgerView === 'stack' ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
-            border-color: {ledgerView === 'stack' ? 'var(--accent)' : 'var(--hairline)'};
-          "
-          aria-pressed={ledgerView === "stack"}
-          onclick={() => toggleLedgerView("stack")}
-          data-ledger-view-btn="stack"
-        >
-          叠卡
-        </button>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <div class="w-[128px]" data-ledger-view-switch>
+          <ConnectedButtonGroup
+            options={[
+              { id: "donut", label: "环图" },
+              { id: "stack", label: "叠卡" },
+            ]}
+            value={ledgerView}
+            onChange={(id) => toggleLedgerView(id as "donut" | "stack")}
+            ariaLabel="账本视图切换"
+            testId="ledger-view-group"
+          />
+        </div>
         {#if selectedDomain}
           <button
             type="button"
@@ -254,6 +228,7 @@
         <g transform="rotate(-90 66 66)">
           {#each donutSegments as seg (seg.domain)}
             <circle
+              class="ledger-donut-seg"
               cx="66"
               cy="66"
               r="54"
@@ -263,7 +238,12 @@
               stroke-dasharray={seg.dashArray}
               stroke-dashoffset={seg.dashOffset}
               stroke-linecap="round"
-              style="opacity: {selectedDomain && selectedDomain !== seg.domain ? 0.3 : 1}; cursor: pointer;"
+              style="
+                opacity: {selectedDomain && selectedDomain !== seg.domain ? 0.3 : 1};
+                cursor: pointer;
+                --seg-from: {seg.dashOffset + seg.length};
+                --seg-to: {seg.dashOffset};
+              "
               role="button"
               tabindex="0"
               aria-label={`查看 ${seg.label} 付费明细`}
@@ -313,18 +293,21 @@
 
     {:else}
       <!-- 叠卡视图：封顶 4 张，每级露头 48px（64px 卡高 - 16px 叠压，>=40px 且触控达标），轻触走既有域下钻 -->
-      <div class="space-y-0" data-ledger-stack>
+      <div
+        class="relative"
+        style="height: {stackDomains.length > 0 ? 64 + (stackDomains.length - 1) * 48 : 0}px;"
+        data-ledger-stack
+      >
         {#if stackDomains.length === 0}
           <div class="text-[12.5px] py-2" style="color: var(--ink-muted);">暂无付费订阅支出</div>
         {:else}
           {#each stackDomains as seg, idx (seg.domain)}
             <button
               type="button"
-              class="ledger-stack-card w-full h-[64px] px-3.5 flex items-center justify-between gap-2 text-left rounded-[var(--mr-control,12px)] border m3-press"
+              class="ledger-stack-card absolute inset-x-0 top-0 w-full h-[64px] px-3.5 flex items-center justify-between gap-2 text-left rounded-[var(--mr-control,12px)] border m3-press"
               style="
-                position: relative;
                 z-index: {10 - idx};
-                margin-top: {idx === 0 ? '0px' : '-16px'};
+                transform: translate3d(0, {idx * 48}px, 0);
                 background-color: {selectedDomain === seg.domain ? 'var(--accent-soft)' : 'var(--surface-elevated)'};
                 border-color: {selectedDomain === seg.domain ? 'var(--accent)' : 'var(--hairline)'};
               "
@@ -396,13 +379,15 @@
         {@const mMinor = load?.monthly_minor ?? 0}
         {@const pct = Math.min(100, Math.round((mMinor / maxCardMonthly) * 100))}
         {@const isLinkedCard = selectedCardId === card.id}
-        <div
-          class="flex items-stretch gap-1 border-b last:border-b-0"
-          style="border-color: var(--hairline);"
-        >
+        <div class="border-b last:border-b-0" style="border-color: var(--hairline);">
+          <SwipeActionRow
+            bleed={16}
+            ariaLabel={`${card.bankName} 尾号 ${card.tail4} 快捷操作`}
+            testId={`ledger-card-swipe-${card.id}`}
+          >
           <button
             type="button"
-            class="ledger-linkable flex-1 min-w-0 min-h-[52px] py-3 px-2 text-left space-y-2 rounded-[var(--mr-control,12px)] border m3-press"
+            class="ledger-linkable w-full min-w-0 min-h-[52px] py-3 px-2 text-left space-y-2 rounded-[var(--mr-control,12px)] border m3-press"
             style="
               background-color: {isLinkedCard ? 'var(--accent-soft)' : 'transparent'};
               border-color: {isLinkedCard ? 'var(--accent)' : 'transparent'};
@@ -436,16 +421,19 @@
               </div>
             {/if}
           </button>
-          <button
-            type="button"
-            class="touch-target min-h-[48px] min-w-[48px] shrink-0 self-center px-2 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
-            style="color: var(--accent);"
-            aria-label={`穿透到 ${card.bankName} 目录`}
-            onclick={() => jumpToVaultByCard(card.id)}
-            data-ledger-card-jump={card.id}
-          >
-            目录 ›
-          </button>
+            {#snippet actions()}
+              <button
+                type="button"
+                class="touch-target min-h-[48px] min-w-[48px] shrink-0 self-center px-2 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+                style="background-color: var(--surface-elevated); color: var(--accent); border: 1px solid var(--hairline);"
+                aria-label={`穿透到 ${card.bankName} 目录`}
+                onclick={() => jumpToVaultByCard(card.id)}
+                data-ledger-card-jump={card.id}
+              >
+                目录 ›
+              </button>
+            {/snippet}
+          </SwipeActionRow>
         </div>
       {/each}
     </div>
@@ -529,6 +517,17 @@
       border-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
       transform var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
   }
+  .ledger-donut-seg {
+    animation: ledgerDonutDraw var(--av-t4, 360ms) var(--av-ease-sweep, cubic-bezier(0.25, 0.1, 0.25, 1)) both;
+  }
+  @keyframes ledgerDonutDraw {
+    from {
+      stroke-dashoffset: var(--seg-from);
+    }
+    to {
+      stroke-dashoffset: var(--seg-to);
+    }
+  }
   .ledger-sr-only {
     position: absolute;
     width: 1px;
@@ -544,6 +543,9 @@
     .ledger-linkable,
     .ledger-stack-card {
       transition: none;
+    }
+    .ledger-donut-seg {
+      animation: none !important;
     }
   }
 </style>

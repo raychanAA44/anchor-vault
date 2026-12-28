@@ -274,11 +274,11 @@
             {#if bridgeEquilibrium}
               <div class="relative overflow-hidden rounded-xl px-2.5 py-1.5 text-[12px] font-semibold" style="color: var(--ok);" data-mail-billing-synced-tag>
                 <EquilibriumSweep active={true} triggerKey={mailItem.message.id} theme={mobileState.theme} />
-                <span>✓ 已入库并记账 · 待审漏录已清零</span>
+                <span class="inline-flex items-center gap-1.5"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7" /></svg>已入库并记账 · 待审漏录已清零</span>
               </div>
             {:else}
-              <div class="text-[12px] font-semibold" style="color: var(--ok);" data-mail-billing-synced-tag>
-                ✓ 已入库并记账
+              <div class="text-[12px] font-semibold inline-flex items-center gap-1.5" style="color: var(--ok);" data-mail-billing-synced-tag>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7" /></svg>已入库并记账
               </div>
             {/if}
           {:else}

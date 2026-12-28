@@ -45,7 +45,51 @@
 
   let lockScreenRef = $state<{ handleBackKey: () => void } | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
-  let scrollY = $state(0);
+  let backSentinelActive = false;
+  let pendingSyntheticBack = 0;
+
+  function hasBackLayer(): boolean {
+    return (
+      mobileState.locked ||
+      overlayStackState.depth > 0 ||
+      mobileState.sheetStack.length > 0 ||
+      mobileState.actionFanOpen
+    );
+  }
+
+  function ensureBackSentinel(): void {
+    if (backSentinelActive) return;
+    if (typeof history === "undefined" || typeof history.pushState !== "function") return;
+    history.pushState({ avMobileBackSentinel: true }, "");
+    backSentinelActive = true;
+  }
+
+  function dropBackSentinel(): void {
+    if (!backSentinelActive) return;
+    backSentinelActive = false;
+    pendingSyntheticBack += 1;
+    history.back();
+  }
+
+  // 系统返回手势逐层退栈：锁屏态严格保持锁定，绝不绕过
+  function onPopState(): void {
+    if (pendingSyntheticBack > 0) {
+      pendingSyntheticBack -= 1;
+      return;
+    }
+    backSentinelActive = false;
+    if (mobileState.locked) {
+      lockScreenRef?.handleBackKey();
+      ensureBackSentinel();
+      return;
+    }
+    if (sharedOverlayCoordinator.popTopOverlay(true)) {
+      recordPredictiveBackIntercept("close_top_sheet");
+    } else if (closeTopSheet()) {
+      recordPredictiveBackIntercept("close_top_sheet");
+    }
+    if (hasBackLayer()) ensureBackSentinel();
+  }
 
   const isStageReceded = $derived(
     overlayStackState.stageRetreatActive ||
@@ -61,9 +105,15 @@
     sharedOverlayCoordinator.attachBackgroundStage(stageEl);
   });
 
-  function onScroll(): void {
-    scrollY = window.scrollY || document.documentElement.scrollTop || 0;
-  }
+  $effect(() => {
+    const active =
+      mobileState.locked ||
+      overlayStackState.depth > 0 ||
+      mobileState.sheetStack.length > 0 ||
+      mobileState.actionFanOpen;
+    if (active) ensureBackSentinel();
+    else dropBackSentinel();
+  });
 
   function onBlur(): void {
     triggerPrivacyCurtain();
@@ -113,25 +163,25 @@
         maskedHint: a.login_identifier || a.domain,
       })),
     );
-    window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("blur", onBlur);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("popstate", onPopState);
   });
 
   onDestroy(() => {
     sharedOverlayCoordinator.attachBackgroundStage(null);
-    window.removeEventListener("scroll", onScroll);
     window.removeEventListener("blur", onBlur);
     window.removeEventListener("focus", onFocus);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("popstate", onPopState);
   });
 </script>
 
 <div
-  class="min-h-dvh w-full max-w-[100vw] overflow-x-hidden relative"
+  class="min-h-dvh w-full max-w-[100vw] overflow-x-clip relative"
   style="background-color: var(--bg); color: var(--ink);"
 >
   <div class="sr-only" aria-live="polite" data-physics-live-region>
@@ -146,7 +196,7 @@
       data-receded={isStageReceded ? "true" : "false"}
       data-overlay-depth={overlayStackState.depth}
     >
-      <CollapsingHeader {scrollY} />
+      <CollapsingHeader />
 
       <main class="flex-1 w-full">
         {#if mobileState.activeTab === "now"}

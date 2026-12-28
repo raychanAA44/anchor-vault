@@ -1,5 +1,6 @@
 <script lang="ts">
   import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
+  import TrayMorphViewport from "@mobile/primitives/TrayMorphViewport.svelte";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
   import QrResultChip from "@mobile/primitives/QrResultChip.svelte";
   import { listAllPlatforms, getPlatformSpec } from "@shared/registry/platformRegistry";
@@ -20,6 +21,7 @@
   const HOT_IDS = ["claude", "github", "openai", "meituan", "cloudflare", "apple", "steam", "notion"];
 
   let step = $state<Step>(1);
+  let stepDir = $state<"forward" | "back">("forward");
   let searchQuery = $state("");
   let selectedPlatformId = $state("claude");
   let loginIdentifier = $state("ops@us-core.io");
@@ -40,6 +42,7 @@
   $effect(() => {
     if (isOpen) {
       step = 1;
+      stepDir = "back";
       searchQuery = "";
       chosenProfileId = mobileState.activeProfileId || vaultStore.profiles[0]?.id || "prof_main";
       loginIdentifier = mobileAssetsStore.contacts[0]?.value || "ops@us-core.io";
@@ -102,6 +105,7 @@
         passwordValue = needsPwd ? genStrongPassword(16) : "";
       }
     }
+    stepDir = "forward";
     step = 2;
     triggerHaptic("tick");
   }
@@ -116,6 +120,7 @@
       if (scan.accountLabel) {
         loginIdentifier = scan.accountLabel;
       }
+      stepDir = "forward";
       step = 2;
       triggerHaptic("click");
       showMobileToast("已回填扫码平台与账号", "success");
@@ -229,7 +234,7 @@
   open={isOpen}
   title="3 步无键盘速录"
   subtitle={`步骤 ${step} / 3 · 48 平台 2026 认证范式自动适配`}
-  initialDetent={92}
+  mode="tray"
   onClose={() => {
     clearPendingQrScan();
     closeTopSheet();
@@ -246,6 +251,7 @@
       {/each}
     </div>
 
+    <TrayMorphViewport viewKey={step} direction={stepDir} testId="quickadd-step-morph">
     {#if step === 1}
       <div class="space-y-3">
         <input
@@ -294,7 +300,7 @@
             type="button"
             class="touch-target px-3 rounded-xl text-[12px]"
             style="color: var(--ink-secondary);"
-            onclick={() => (step = 1)}
+            onclick={() => { stepDir = "back"; step = 1; }}
             data-qa-change-platform
           >
             更换
@@ -390,7 +396,7 @@
           type="button"
           class="touch-target w-full rounded-2xl font-semibold text-[14px] m3-press"
           style="background-color: var(--accent); color: var(--accent-ink);"
-          onclick={() => (step = 3)}
+          onclick={() => { stepDir = "forward"; step = 3; }}
           data-qa-next-step3
         >
           下一步：归属档案
@@ -433,7 +439,7 @@
             type="button"
             class="touch-target rounded-2xl border text-[13.5px] font-medium"
             style="border-color: var(--hairline); color: var(--ink-secondary);"
-            onclick={() => (step = 2)}
+            onclick={() => { stepDir = "back"; step = 2; }}
           >
             上一步
           </button>
@@ -449,6 +455,7 @@
         </div>
       </div>
     {/if}
+    </TrayMorphViewport>
   </div>
 </DetentSheet>
 
