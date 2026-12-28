@@ -43,11 +43,11 @@ $sidecars = @(
         Feature = $null
     },
     [pscustomobject]@{
-        Package = 'anchor-vault'
+        Package = 'anchor-mcp-bridge'
         Bin = 'anchor-mcp-bridge'
         Built = 'anchor-mcp-bridge.exe'
         RelativeDest = 'src-tauri/binaries/anchor-mcp-bridge-x86_64-pc-windows-msvc.exe'
-        Feature = 'sidecar-build'
+        Feature = $null
     }
 )
 

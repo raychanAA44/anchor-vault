@@ -599,7 +599,7 @@ fn compute_inject_env_binding_hashes(
         .exec_command
         .first()
         .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
-    let clean_program = anchor_vault_lib::validate_allowed_program(raw_program)
+    let clean_program = anchor_shield_core::validate_allowed_program(raw_program)
         .map_err(|err| format!("拒绝启动目标子进程 `{}`: {err}", raw_program.trim()))?;
     if config.exec_command.len() > 129 {
         return Err("argv 参数数量不得超过 128".to_string());
@@ -709,7 +709,7 @@ fn validate_inject_target_program(exec_command: &[String]) -> Result<String, Str
     let program = exec_command
         .first()
         .ok_or_else(|| "缺少待启动的目标子命令".to_string())?;
-    anchor_vault_lib::validate_allowed_program(program)
+    anchor_shield_core::validate_allowed_program(program)
         .map_err(|err| format!("拒绝启动目标子进程 `{}`: {err}", program.trim()))
 }
 
@@ -761,7 +761,7 @@ fn scrub_and_forward<W: Write>(writer: &mut W, chunk: &str, secrets: &[&str]) ->
     if chunk.is_empty() {
         return writer.flush().is_ok();
     }
-    let (scrubbed, _) = anchor_vault_lib::scrub_secret_four_encodings(chunk, secrets);
+    let (scrubbed, _) = anchor_shield_core::scrub_secret_four_encodings(chunk, secrets);
     if !scrubbed.is_empty() && writer.write_all(scrubbed.as_bytes()).is_err() {
         return false;
     }
@@ -777,11 +777,11 @@ fn is_safe_secret_cut(pending: &str, cut: usize, max_needle_len: usize, secrets:
     }
     let look_end = (cut + max_needle_len.max(1)).min(pending.len());
     let (head, head_count) =
-        anchor_vault_lib::scrub_secret_four_encodings(&pending[..cut], secrets);
+        anchor_shield_core::scrub_secret_four_encodings(&pending[..cut], secrets);
     let (tail, tail_count) =
-        anchor_vault_lib::scrub_secret_four_encodings(&pending[cut..look_end], secrets);
+        anchor_shield_core::scrub_secret_four_encodings(&pending[cut..look_end], secrets);
     let (window, window_count) =
-        anchor_vault_lib::scrub_secret_four_encodings(&pending[..look_end], secrets);
+        anchor_shield_core::scrub_secret_four_encodings(&pending[..look_end], secrets);
     window_count == head_count.saturating_add(tail_count) && window == format!("{head}{tail}")
 }
 
@@ -897,11 +897,11 @@ fn spawn_with_injected_env(
     if exec_command.len() > 1 {
         cmd.args(&exec_command[1..]);
     }
-    anchor_vault_lib::apply_cleanroom_env(&mut cmd);
+    anchor_shield_core::apply_cleanroom_env(&mut cmd);
     // 双保险：即使净室白名单未来变化，也显式移除桥接自身握手凭据，绝不透传给目标子进程。
     cmd.env_remove(ENV_HANDSHAKE_TOKEN)
         .env_remove(ENV_CLIENT_ID);
-    anchor_vault_lib::configure_isolated_process_group(&mut cmd);
+    anchor_shield_core::configure_isolated_process_group(&mut cmd);
 
     let mut secret_values: Vec<Zeroizing<String>> = Vec::with_capacity(resolved.len());
     for (env_key, env_val) in resolved {
@@ -935,7 +935,7 @@ fn spawn_with_injected_env(
         .map_err(|e| format!("启动目标子进程 `{program}` 失败: {e}"))?;
     drop(cmd);
 
-    let job = match anchor_vault_lib::JobHandle::new_kill_on_close() {
+    let job = match anchor_shield_core::JobHandle::new_kill_on_close() {
         Ok(job) => job,
         Err(err) => {
             let _ = child.kill();
@@ -1978,7 +1978,7 @@ fn main() -> ExitCode {
         let _ = io::stdin().read_to_string(&mut raw);
         // evaluate_coding_guard_event 支持 PreToolUse 与 UserPromptSubmit/prompt-submit 别名事件，
         // 并按事件 cwd（缺省为当前进程工作目录）自动加载 .avignore 误报排除清单。
-        let decision = anchor_vault_lib::evaluate_coding_guard_event(&raw);
+        let decision = anchor_shield_core::evaluate_coding_guard_event(&raw);
         if decision.blocked {
             if let Ok(json_str) = serde_json::to_string(&decision) {
                 eprintln!("{json_str}");
