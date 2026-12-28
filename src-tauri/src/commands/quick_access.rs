@@ -2,10 +2,11 @@
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::commands_ch02::{current_masking_mode, V6MaskingMode};
 use crate::core::quick_access::{
-    self, QuickAccessCopyKind, QuickAccessCopyResultDto, QuickAccessItemDto,
-    QuickAccessStateDto, QuickAccessTotpPreviewDto, EVENT_QUICK_ACCESS_STATE_CHANGED,
-    QUICK_ACCESS_WINDOW_LABEL,
+    self, QuickAccessAutoTypeMode, QuickAccessAutoTypeResultDto, QuickAccessCopyKind,
+    QuickAccessCopyResultDto, QuickAccessItemDto, QuickAccessStateDto,
+    QuickAccessTotpPreviewDto, EVENT_QUICK_ACCESS_STATE_CHANGED, QUICK_ACCESS_WINDOW_LABEL,
 };
 use crate::ipc::IpcError;
 use crate::runtime::VaultRuntime;
@@ -98,4 +99,42 @@ pub fn vault_quick_access_set_hotkey(
     let _ = quick_access::start_hotkey_listener(app.clone(), Some(canonical));
     let _ = app.emit(EVENT_QUICK_ACCESS_STATE_CHANGED, "hotkey_updated");
     Ok(quick_access::get_quick_access_state(state.inner()))
+}
+
+#[tauri::command]
+pub fn vault_quick_access_auto_type(
+    app: AppHandle,
+    state: State<'_, VaultRuntime>,
+    entity_id: String,
+    mode: QuickAccessAutoTypeMode,
+    submit_enter: Option<bool>,
+) -> Result<QuickAccessAutoTypeResultDto, IpcError> {
+    let runtime = state.inner();
+    if runtime.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，请先解锁"));
+    }
+    if current_masking_mode() == V6MaskingMode::Full {
+        return Err(IpcError::validation_failed(
+            "公共防窥模式已开启，已屏蔽自动键入，请先解除防窥",
+        ));
+    }
+    if quick_access::precheck_auto_type_target().is_ok() {
+        if let Some(win) = app.get_webview_window(QUICK_ACCESS_WINDOW_LABEL) {
+            let _ = win.hide();
+        }
+        quick_access::set_ephemeral_visible(false);
+    }
+    let res = quick_access::auto_type_quick_access_item(
+        runtime,
+        &entity_id,
+        mode,
+        submit_enter.unwrap_or(false),
+    )?;
+    let event = if res.ok {
+        "auto_typed"
+    } else {
+        "auto_type_blocked"
+    };
+    let _ = app.emit(EVENT_QUICK_ACCESS_STATE_CHANGED, event);
+    Ok(res)
 }

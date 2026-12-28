@@ -44,6 +44,8 @@ pub struct QuickAccessStateDto {
     pub hotkey_conflict: Option<String>,
     pub masking_mode: String,
     pub status_message: String,
+    #[serde(default)]
+    pub auto_type_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +91,40 @@ pub struct QuickAccessTotpPreviewDto {
     pub masked_code: String,
     pub remaining_secs: u64,
     pub period_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAccessAutoTypeMode {
+    Username,
+    Password,
+    UsernameTabPassword,
+    Totp,
+}
+
+impl QuickAccessAutoTypeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::UsernameTabPassword => "username_tab_password",
+            Self::Totp => "totp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickAccessAutoTypeResultDto {
+    pub ok: bool,
+    pub mode: QuickAccessAutoTypeMode,
+    pub code: String,
+    pub message: String,
+    pub injected_events: usize,
+}
+
+/// 单一真源告知前端：当前目标平台是否具备桌面自动键入能力（不靠 UA 猜测）。
+pub const fn auto_type_supported() -> bool {
+    cfg!(windows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +603,7 @@ pub fn get_quick_access_state(runtime: &VaultRuntime) -> QuickAccessStateDto {
             hotkey_conflict,
             masking_mode,
             status_message: "金库已锁定，请在浮窗内直接刷脸/指纹解锁或输入主口令".to_string(),
+            auto_type_available: auto_type_supported(),
         };
     }
 
@@ -578,6 +615,7 @@ pub fn get_quick_access_state(runtime: &VaultRuntime) -> QuickAccessStateDto {
             hotkey_conflict,
             masking_mode,
             status_message: "公共防窥中 · 已屏蔽明文与快捷复制".to_string(),
+            auto_type_available: auto_type_supported(),
         };
     }
 
@@ -604,6 +642,7 @@ pub fn get_quick_access_state(runtime: &VaultRuntime) -> QuickAccessStateDto {
             hotkey_conflict,
             masking_mode,
             status_message: "金库暂无可用账号凭据，请前往主窗口导入或新建".to_string(),
+            auto_type_available: auto_type_supported(),
         };
     }
 
@@ -614,6 +653,7 @@ pub fn get_quick_access_state(runtime: &VaultRuntime) -> QuickAccessStateDto {
         hotkey_conflict,
         masking_mode,
         status_message: "就绪".to_string(),
+        auto_type_available: auto_type_supported(),
     }
 }
 
@@ -949,6 +989,621 @@ pub fn copy_quick_access_item(
     })
 }
 
+#[derive(Debug)]
+pub enum AutoTypeSegment {
+    Text(Zeroizing<String>),
+    Tab,
+}
+
+struct AutoTypeOutcome {
+    ok: bool,
+    code: &'static str,
+    message: &'static str,
+    injected_events: usize,
+}
+
+/// 纯函数守卫：零 Win32 副作用，跨平台可测。
+pub fn decide_auto_type_target_guard(
+    has_target: bool,
+    target_is_self: bool,
+    target_matches_expected: bool,
+    self_elevated: bool,
+    target_elevated: bool,
+    target_access_denied: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    if !has_target {
+        return Err((
+            "auto_type_no_target",
+            "未捕获到上一个目标窗口，请先聚焦目标输入框再呼出快速面板",
+        ));
+    }
+    if target_is_self {
+        return Err((
+            "auto_type_self_window_blocked",
+            "已阻止向 Anchor Vault 自身窗口自动键入",
+        ));
+    }
+    if !target_matches_expected {
+        return Err((
+            "auto_type_target_changed",
+            "目标前台窗口已切换，已中止自动键入以防误填",
+        ));
+    }
+    if target_access_denied || (target_elevated && !self_elevated) {
+        return Err((
+            "auto_type_uipi_blocked",
+            "目标窗口为管理员提权进程，受 Windows UIPI 隔离保护，无法自动键入；请改用隐私复制",
+        ));
+    }
+    Ok(())
+}
+
+/// 将文本编码为 UTF-16 码元序列（完整保留代理对），自动剔除 `\0`、`\r`、`\n`。
+pub fn encode_text_to_unicode_steps(text: &str) -> Vec<u16> {
+    text.encode_utf16()
+        .filter(|unit| !matches!(*unit, 0x0000 | 0x000A | 0x000D))
+        .collect()
+}
+
+/// 从实体读取登录账号 / 密码（冷块）/ 实时 TOTP，缺字段时返回明确的 `NotFound`。
+pub fn resolve_auto_type_segments(
+    session: &crate::runtime::VaultSession,
+    entity_id: &str,
+    mode: QuickAccessAutoTypeMode,
+    now_secs: u64,
+) -> Result<Vec<AutoTypeSegment>, IpcError> {
+    let detail = repo::get_entity(&session.db, entity_id)?;
+    let entity = &detail.entity;
+
+    let read_username = || -> Result<Zeroizing<String>, IpcError> {
+        let raw = match &entity.attributes {
+            EntityAttributes::PlatformAccount(acct) => acct.handle.clone(),
+            EntityAttributes::CloudAccount(cloud) => cloud.account_id.clone(),
+            _ => None,
+        };
+        let Some(raw) = raw else {
+            return Err(IpcError::not_found("该条目未保存登录账号"));
+        };
+        if raw.trim().is_empty() {
+            return Err(IpcError::not_found("该条目未保存登录账号"));
+        }
+        Ok(Zeroizing::new(raw))
+    };
+    let read_password = || -> Result<Zeroizing<String>, IpcError> {
+        let secret_ref = match &entity.attributes {
+            EntityAttributes::PlatformAccount(acct) => acct.password_ref.as_ref(),
+            EntityAttributes::CloudAccount(cloud) => cloud.root_credential_ref.as_ref(),
+            _ => None,
+        }
+        .ok_or_else(|| IpcError::not_found("该条目未保存可自动键入的密码或密钥"))?;
+        let raw_bytes = Zeroizing::new(
+            session
+                .cold
+                .get(&secret_ref.cold_blob_id)
+                .map_err(IpcError::storage)?,
+        );
+        let secret = Zeroizing::new(
+            String::from_utf8(raw_bytes.to_vec())
+                .map_err(|_| IpcError::storage("密料冷块不是有效的 UTF-8 文本"))?,
+        );
+        if secret.is_empty() {
+            return Err(IpcError::not_found("该条目未保存可自动键入的密码或密钥"));
+        }
+        Ok(secret)
+    };
+    let read_totp = || -> Result<Zeroizing<String>, IpcError> {
+        let totp_ref = match &entity.attributes {
+            EntityAttributes::PlatformAccount(acct) => acct.totp_secret_ref.as_ref(),
+            _ => None,
+        }
+        .ok_or_else(|| IpcError::not_found("该条目未配置动态验证码（TOTP）"))?;
+        let raw_bytes = Zeroizing::new(
+            session
+                .cold
+                .get(&totp_ref.cold_blob_id)
+                .map_err(IpcError::storage)?,
+        );
+        let totp_secret = Zeroizing::new(
+            String::from_utf8(raw_bytes.to_vec())
+                .map_err(|_| IpcError::storage("TOTP 密钥冷块不是有效的 UTF-8 文本"))?,
+        );
+        totp::derive_totp_sha1_6(&totp_secret, now_secs)
+    };
+
+    match mode {
+        QuickAccessAutoTypeMode::Username => Ok(vec![AutoTypeSegment::Text(read_username()?)]),
+        QuickAccessAutoTypeMode::Password => Ok(vec![AutoTypeSegment::Text(read_password()?)]),
+        QuickAccessAutoTypeMode::Totp => Ok(vec![AutoTypeSegment::Text(read_totp()?)]),
+        QuickAccessAutoTypeMode::UsernameTabPassword => Ok(vec![
+            AutoTypeSegment::Text(read_username()?),
+            AutoTypeSegment::Tab,
+            AutoTypeSegment::Text(read_password()?),
+        ]),
+    }
+}
+
+/// 仅读取 `PREV_FOREGROUND_HWND` 并校验 `IsWindow`。
+#[cfg(windows)]
+pub fn peek_foreground_hwnd() -> isize {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    let raw = PREV_FOREGROUND_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return 0;
+    }
+    let hwnd = HWND(raw as *mut c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            raw
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn peek_foreground_hwnd() -> isize {
+    0
+}
+
+#[cfg(windows)]
+fn restore_foreground_hwnd_exact(target_hwnd: isize) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+        SetForegroundWindow,
+    };
+
+    if target_hwnd == 0 {
+        return false;
+    }
+    let target = HWND(target_hwnd as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(target)).as_bool() {
+            return false;
+        }
+        if GetForegroundWindow() == target {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        let target_tid = GetWindowThreadProcessId(target, None);
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            GetCurrentThreadId()
+        };
+        let attached = if target_tid != 0 && fg_tid != 0 && target_tid != fg_tid {
+            AttachThreadInput(fg_tid, target_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(fg_tid, target_tid, false);
+        }
+        GetForegroundWindow() == target
+    }
+}
+
+#[cfg(windows)]
+fn detect_process_elevation(pid: u32) -> (bool, bool) {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let process = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => handle,
+            Err(err) => return (false, err.code() == E_ACCESSDENIED),
+        };
+        let mut token = HANDLE::default();
+        if let Err(err) = OpenProcessToken(process, TOKEN_QUERY, &mut token) {
+            let _ = CloseHandle(process);
+            return (false, err.code() == E_ACCESSDENIED);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned_len = 0u32;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned_len,
+        );
+        let (elevated, access_denied) = match result {
+            Ok(()) => (elevation.TokenIsElevated != 0, false),
+            Err(err) => (false, err.code() == E_ACCESSDENIED),
+        };
+        let _ = CloseHandle(token);
+        let _ = CloseHandle(process);
+        (elevated, access_denied)
+    }
+}
+
+#[cfg(windows)]
+fn evaluate_auto_type_target() -> Result<isize, (&'static str, &'static str)> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let target_hwnd = peek_foreground_hwnd();
+    let mut target_pid = 0u32;
+    if target_hwnd != 0 {
+        let target = HWND(target_hwnd as *mut c_void);
+        unsafe {
+            GetWindowThreadProcessId(target, Some(&mut target_pid));
+        }
+    }
+    let has_target = target_hwnd != 0 && target_pid != 0;
+    let target_is_self = has_target && target_pid == std::process::id();
+    let (self_elevated, _) = detect_process_elevation(std::process::id());
+    let (target_elevated, target_access_denied) = if has_target && !target_is_self {
+        detect_process_elevation(target_pid)
+    } else {
+        (false, false)
+    };
+    decide_auto_type_target_guard(
+        has_target,
+        target_is_self,
+        true,
+        self_elevated,
+        target_elevated,
+        target_access_denied,
+    )?;
+    Ok(target_hwnd)
+}
+
+/// 无副作用预检：命令层据此决定是否隐藏 Quick Access 悬浮窗。
+pub fn precheck_auto_type_target() -> Result<(), (&'static str, &'static str)> {
+    #[cfg(windows)]
+    {
+        evaluate_auto_type_target().map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        Err((
+            "auto_type_unsupported_os",
+            "当前系统不支持桌面自动键入，请改用隐私复制",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn foreground_is_hwnd(target: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow().0 as isize == target }
+}
+
+#[cfg(windows)]
+fn build_unicode_key_inputs(units: &[u16]) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        VIRTUAL_KEY,
+    };
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for &unit in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    inputs
+}
+
+#[cfg(windows)]
+fn build_vkey_inputs(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+) -> [windows::Win32::UI::Input::KeyboardAndMouse::INPUT; 2] {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ]
+}
+
+#[cfg(windows)]
+fn wipe_key_inputs(inputs: &mut [windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) {
+    for input in inputs.iter_mut() {
+        input.Anonymous.ki.wScan = 0;
+    }
+}
+
+#[cfg(windows)]
+fn send_key_inputs(
+    inputs: &mut [windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+    injected_events: &mut usize,
+) -> (bool, &'static str, &'static str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    if inputs.is_empty() {
+        return (true, "ok", "");
+    }
+    let expected = inputs.len();
+    let sent = unsafe { SendInput(&*inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    *injected_events += sent;
+    if sent >= expected {
+        return (true, "ok", "");
+    }
+    let blocked = sent == 0 && std::io::Error::last_os_error().raw_os_error() == Some(5);
+    if blocked {
+        (
+            false,
+            "auto_type_uipi_blocked",
+            "目标窗口为管理员提权进程，受 Windows UIPI 隔离保护，无法自动键入；请改用隐私复制",
+        )
+    } else {
+        (
+            false,
+            "auto_type_partial",
+            "自动键入未完整送达，已中止剩余输入；请改用隐私复制",
+        )
+    }
+}
+
+#[cfg(windows)]
+fn perform_windows_auto_type(segments: &[AutoTypeSegment], submit_enter: bool) -> AutoTypeOutcome {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+
+    let target_hwnd = match evaluate_auto_type_target() {
+        Ok(hwnd) => hwnd,
+        Err((code, message)) => {
+            return AutoTypeOutcome {
+                ok: false,
+                code,
+                message,
+                injected_events: 0,
+            };
+        }
+    };
+    if !restore_foreground_hwnd_exact(target_hwnd) {
+        return AutoTypeOutcome {
+            ok: false,
+            code: "auto_type_target_changed",
+            message: "目标前台窗口已切换，已中止自动键入以防误填",
+            injected_events: 0,
+        };
+    }
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    let mut injected_events = 0usize;
+
+    for segment in segments {
+        if !foreground_is_hwnd(target_hwnd) {
+            return AutoTypeOutcome {
+                ok: false,
+                code: "auto_type_target_changed",
+                message: "目标前台窗口已切换，已中止自动键入以防误填",
+                injected_events,
+            };
+        }
+        match segment {
+            AutoTypeSegment::Text(text) => {
+                let raw: &str = (**text).as_str();
+                let mut units = Zeroizing::new(encode_text_to_unicode_steps(raw));
+                let mut inputs = build_unicode_key_inputs(&units);
+                let (ok, code, message) = send_key_inputs(&mut inputs, &mut injected_events);
+                wipe_key_inputs(&mut inputs);
+                for unit in units.iter_mut() {
+                    *unit = 0;
+                }
+                if !ok {
+                    return AutoTypeOutcome {
+                        ok: false,
+                        code,
+                        message,
+                        injected_events,
+                    };
+                }
+            }
+            AutoTypeSegment::Tab => {
+                let mut inputs = build_vkey_inputs(VK_TAB);
+                let (ok, code, message) = send_key_inputs(&mut inputs, &mut injected_events);
+                wipe_key_inputs(&mut inputs);
+                if !ok {
+                    return AutoTypeOutcome {
+                        ok: false,
+                        code,
+                        message,
+                        injected_events,
+                    };
+                }
+            }
+        }
+    }
+
+    if submit_enter {
+        if !foreground_is_hwnd(target_hwnd) {
+            return AutoTypeOutcome {
+                ok: false,
+                code: "auto_type_target_changed",
+                message: "目标前台窗口已切换，已中止自动键入以防误填",
+                injected_events,
+            };
+        }
+        let mut inputs = build_vkey_inputs(VK_RETURN);
+        let (ok, code, message) = send_key_inputs(&mut inputs, &mut injected_events);
+        wipe_key_inputs(&mut inputs);
+        if !ok {
+            return AutoTypeOutcome {
+                ok: false,
+                code,
+                message,
+                injected_events,
+            };
+        }
+    }
+
+    AutoTypeOutcome {
+        ok: true,
+        code: "ok",
+        message: "已向目标窗口自动键入",
+        injected_events,
+    }
+}
+
+pub fn auto_type_quick_access_item(
+    runtime: &VaultRuntime,
+    entity_id: &str,
+    mode: QuickAccessAutoTypeMode,
+    submit_enter: bool,
+) -> Result<QuickAccessAutoTypeResultDto, IpcError> {
+    if runtime.is_locked() {
+        return Err(IpcError::crypto_locked("金库已锁定，请先解锁"));
+    }
+    if current_masking_mode() == V6MaskingMode::Full {
+        return Err(IpcError::validation_failed(
+            "公共防窥模式已开启，已屏蔽自动键入，请先解除防窥",
+        ));
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let segments = runtime
+        .with_session(|session| resolve_auto_type_segments(session, entity_id, mode, now_secs))?;
+
+    #[cfg(windows)]
+    let outcome = {
+        if runtime.is_locked() {
+            return Err(IpcError::crypto_locked("金库已锁定，请先解锁"));
+        }
+        perform_windows_auto_type(&segments, submit_enter)
+    };
+    #[cfg(not(windows))]
+    let outcome = {
+        let _ = &segments;
+        let _ = submit_enter;
+        AutoTypeOutcome {
+            ok: false,
+            code: "auto_type_unsupported_os",
+            message: "当前系统不支持桌面自动键入，请改用隐私复制",
+            injected_events: 0,
+        }
+    };
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let _ = runtime.with_session(|session| {
+        let _ = audit_chain::append_audit_event(
+            session.db.conn(),
+            "quick_access_auto_type",
+            "user_quick_access",
+            Some(entity_id),
+            &serde_json::json!({
+                "entity_id": entity_id,
+                "mode": mode.as_str(),
+                "ok": outcome.ok,
+                "code": outcome.code,
+                "injected_events": outcome.injected_events,
+            }),
+            now_ms,
+        );
+        if outcome.ok {
+            let (target_field, kind, detail) = match mode {
+                QuickAccessAutoTypeMode::Totp => (
+                    "totp_secret",
+                    UsageKind::OtpCopy,
+                    "quick_access_auto_type_totp",
+                ),
+                QuickAccessAutoTypeMode::Username => (
+                    "username",
+                    UsageKind::PrivateCopy,
+                    "quick_access_auto_type_username",
+                ),
+                QuickAccessAutoTypeMode::Password => (
+                    "password",
+                    UsageKind::PrivateCopy,
+                    "quick_access_auto_type_password",
+                ),
+                QuickAccessAutoTypeMode::UsernameTabPassword => (
+                    "password",
+                    UsageKind::PrivateCopy,
+                    "quick_access_auto_type_login",
+                ),
+            };
+            let _ = repo::record_usage_event(
+                &session.db,
+                &RecordUsageEventRequest {
+                    action: Some(UsageAction::PrivateCopy),
+                    kind: Some(kind),
+                    target_entity_id: entity_id.to_string(),
+                    target_field: Some(target_field.to_string()),
+                    platform_id: None,
+                    group_id: None,
+                    context: UsageContext::Vault,
+                    occurred_at: None,
+                    session_id: None,
+                    detail: Some(detail.to_string()),
+                },
+            );
+        }
+        Ok(())
+    });
+    if outcome.ok {
+        PREV_FOREGROUND_HWND.store(0, Ordering::SeqCst);
+    }
+    Ok(QuickAccessAutoTypeResultDto {
+        ok: outcome.ok,
+        mode,
+        code: outcome.code.to_string(),
+        message: outcome.message.to_string(),
+        injected_events: outcome.injected_events,
+    })
+}
+
 pub fn totp_preview_status(
     runtime: &VaultRuntime,
     entity_id: &str,
@@ -988,6 +1643,7 @@ mod tests {
     };
     use crate::core::storage::keys::VaultKeys;
     use crate::ipc::UpsertEntityRequest;
+    use crate::VaultRuntimeForTest;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -1337,5 +1993,129 @@ mod tests {
             assert_eq!(live.load(Ordering::SeqCst), 0);
             assert!(active.lock().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn auto_type_target_guard_blocks_missing_self_drift_and_uipi() {
+        let (code, message) = decide_auto_type_target_guard(false, false, true, false, false, false)
+            .expect_err("missing target must be blocked");
+        assert_eq!(code, "auto_type_no_target");
+        assert!(!message.is_empty());
+
+        let (code, _) = decide_auto_type_target_guard(true, true, true, false, false, false)
+            .expect_err("self window must be blocked");
+        assert_eq!(code, "auto_type_self_window_blocked");
+
+        let (code, _) = decide_auto_type_target_guard(true, false, false, false, false, false)
+            .expect_err("drifted target must be blocked");
+        assert_eq!(code, "auto_type_target_changed");
+
+        let (code, _) = decide_auto_type_target_guard(true, false, true, false, true, false)
+            .expect_err("elevated target from non-elevated self must be UIPI blocked");
+        assert_eq!(code, "auto_type_uipi_blocked");
+
+        let (code, _) = decide_auto_type_target_guard(true, false, true, false, false, true)
+            .expect_err("access denied target must be UIPI blocked");
+        assert_eq!(code, "auto_type_uipi_blocked");
+
+        assert!(decide_auto_type_target_guard(true, false, true, false, false, false).is_ok());
+        assert!(decide_auto_type_target_guard(true, false, true, true, true, false).is_ok());
+    }
+
+    #[test]
+    fn auto_type_unicode_encoder_handles_cjk_surrogate_and_strips_newlines() {
+        let encoded = encode_text_to_unicode_steps("密a\n\r\0😀码");
+        assert_eq!(
+            encoded,
+            vec![0x5BC6_u16, 0x0061, 0xD83D, 0xDE00, 0x7801,]
+        );
+        assert!(!encoded.contains(&0x0000));
+        assert!(!encoded.contains(&0x000A));
+        assert!(!encoded.contains(&0x000D));
+        assert!(encode_text_to_unicode_steps("\r\n\0").is_empty());
+    }
+
+    #[test]
+    fn auto_type_rejects_when_locked_or_full_mask() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntimeForTest::open_dev(&dir.0, keys).unwrap();
+        let id = create_account(
+            &rt,
+            "GitHub Main",
+            "https://github.com/login",
+            "octocat@github.com",
+            "SuperSecretGH!99",
+            Some("JBSWY3DPEHPK3PXP"),
+        );
+
+        let _ = set_masking_mode_inner(V6MaskingMode::Full);
+        let err = auto_type_quick_access_item(&rt, &id, QuickAccessAutoTypeMode::Password, false)
+            .expect_err("full mask must block auto type");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
+        assert!(!err.message.contains("SuperSecretGH!99"));
+
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        rt.lock();
+        on_vault_locked_or_full_mask();
+        let err = auto_type_quick_access_item(&rt, &id, QuickAccessAutoTypeMode::Password, false)
+            .expect_err("locked vault must block auto type");
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::CryptoLocked);
+    }
+
+    #[test]
+    fn auto_type_non_empty_result_and_zero_plaintext_in_audit_payload() {
+        let _ = set_masking_mode_inner(V6MaskingMode::Balanced);
+        PREV_FOREGROUND_HWND.store(0, Ordering::SeqCst);
+        let dir = temp_vault_dir();
+        let keys = VaultKeys::load_or_create_dev(&dir.0).unwrap();
+        let rt = VaultRuntimeForTest::open_dev(&dir.0, keys).unwrap();
+        let secret_pw = "AutoTypeSecret!42";
+        let username = "alice@acme.io";
+        let id = create_account(
+            &rt,
+            "GitLab",
+            "https://gitlab.com/users/sign_in",
+            username,
+            secret_pw,
+            Some("JBSWY3DPEHPK3PXP"),
+        );
+        let res = auto_type_quick_access_item(
+            &rt,
+            &id,
+            QuickAccessAutoTypeMode::UsernameTabPassword,
+            false,
+        )
+        .expect("auto type must return a structured result");
+        assert_eq!(res.mode, QuickAccessAutoTypeMode::UsernameTabPassword);
+        assert!(!res.code.is_empty());
+        assert!(!res.message.is_empty());
+        assert!(!res.message.contains(secret_pw));
+        assert!(!res.message.contains(username));
+
+        let audit = rt
+            .with_session(|session| {
+                let mut stmt = session
+                    .db
+                    .conn()
+                    .prepare(
+                        "SELECT summary_json FROM audit_chain_events
+                         WHERE action_kind = 'quick_access_auto_type'
+                         ORDER BY seq DESC LIMIT 1;",
+                    )
+                    .map_err(|e| IpcError::storage(format!("prepare audit query failed: {e}")))?;
+                let summary: String = stmt
+                    .query_row([], |row| row.get(0))
+                    .map_err(|e| IpcError::storage(format!("query audit failed: {e}")))?;
+                Ok(summary)
+            })
+            .expect("auto type audit row must exist");
+        assert!(!audit.contains(secret_pw));
+        assert!(!audit.contains(username));
+        assert!(audit.contains("\"mode\":\"username_tab_password\""));
+        assert!(audit.contains("\"entity_id\""));
+        assert!(audit.contains("\"injected_events\""));
+        assert!(audit.contains("\"ok\":false"));
     }
 }

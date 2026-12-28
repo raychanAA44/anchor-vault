@@ -15,12 +15,15 @@
     v6SetMaskingMode,
   } from "../../ipc/v6Bridge";
   import {
+    autoTypeQuickAccessItem,
     copyQuickAccessItem,
     extractR5QuickErrorMessage,
     getQuickAccessState,
     getQuickAccessTotpPreview,
+    hasTauriBridgeRuntime,
     hideQuickAccess,
     searchQuickAccess,
+    type QuickAccessAutoTypeMode,
     type QuickAccessCopyKind,
     type QuickAccessItemDto,
     type QuickAccessStateDto,
@@ -36,6 +39,7 @@
   let passphrase = $state("");
   let unlockBusy = $state(false);
   let copyBusy = $state(false);
+  let autoTypeBusy = $state(false);
   let loading = $state(true);
   let errorText = $state("");
   let feedbackText = $state("");
@@ -58,12 +62,10 @@
   const isFullMask = $derived(status === "full_mask");
   const selectedItem = $derived(items[selectedIndex] ?? null);
 
-  // 非侵入式 Auto-Type 能力检测槽：仅当后端真实暴露 Win32 键盘注入命令时才置 true；
-  // 本单不新增 Rust 注入命令，故不渲染任何灰色占位按钮。
-  function detectAutoTypeCapability(): boolean {
-    return false;
-  }
-  const autoTypeAvailable = detectAutoTypeCapability();
+  // 能力单一真源：后端状态告知当前平台是否支持 Win32 自动键入，叠加上层 Tauri 运行时判断。
+  const autoTypeAvailable = $derived(
+    qaState?.auto_type_available === true && hasTauriBridgeRuntime(),
+  );
 
   // 选中项始终滚入可视区，避免 8 条上限在小窗内被裁切。
   $effect(() => {
@@ -251,9 +253,42 @@
     }
   }
 
-  function handleAutoType(item: QuickAccessItemDto): void {
-    if (!autoTypeAvailable || !item.entity_id) return;
-    // 预留：后端接入真实 Win32 键盘注入命令后在此调用。
+  async function handleAutoType(item: QuickAccessItemDto): Promise<void> {
+    if (!autoTypeAvailable || autoTypeBusy || !item.entity_id) return;
+    if (isFullMask) {
+      errorText = zh ? "公共防窥保护中，请先解除防窥" : "Unmask first to auto-type";
+      return;
+    }
+    autoTypeBusy = true;
+    errorText = "";
+    feedbackText = "";
+    try {
+      let mode: QuickAccessAutoTypeMode;
+      if (item.username_display && item.has_password) {
+        mode = "username_tab_password";
+      } else if (item.has_password) {
+        mode = "password";
+      } else if (item.has_totp) {
+        mode = "totp";
+      } else {
+        mode = "username";
+      }
+      const res = await autoTypeQuickAccessItem(item.entity_id, mode, false);
+      if (res.ok) {
+        feedbackText = zh
+          ? `已自动键入（${res.injected_events} 键）`
+          : `Auto-typed (${res.injected_events} keys)`;
+      } else {
+        errorText = res.message || (zh ? "自动键入被阻止" : "Auto-Type blocked");
+      }
+    } catch (err) {
+      errorText = extractR5QuickErrorMessage(
+        err,
+        zh ? "自动键入失败" : "Auto-Type failed",
+      );
+    } finally {
+      autoTypeBusy = false;
+    }
   }
 
   async function handleCopy(item: QuickAccessItemDto, kind: QuickAccessCopyKind): Promise<void> {
@@ -324,9 +359,17 @@
     }
     const current = selectedItem;
     if (!current) return;
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "t" && current.has_totp) {
-      ev.preventDefault();
-      void handleCopy(current, "totp");
+    if ((ev.ctrlKey || ev.metaKey) && !isImeComposing(ev) && ev.key.toLowerCase() === "t") {
+      if (autoTypeAvailable) {
+        ev.preventDefault();
+        void handleAutoType(current);
+        return;
+      }
+      if (current.has_totp) {
+        ev.preventDefault();
+        void handleCopy(current, "totp");
+        return;
+      }
       return;
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "r") {
@@ -616,7 +659,7 @@
                   type="button"
                   class="qa-btn"
                   disabled={copyBusy || isFullMask}
-                  title={isFullMask ? (zh ? "请先解除防窥" : "Unmask first") : (zh ? "复制动态验证码 (Ctrl+T)" : "Copy 2FA code (Ctrl+T)")}
+                  title={isFullMask ? (zh ? "请先解除防窥" : "Unmask first") : (zh ? "复制动态验证码" : "Copy 2FA code")}
                   onclick={() => void handleCopy(item, "totp")}
                 >
                   {zh ? "动态码" : "2FA"}
@@ -635,9 +678,9 @@
                 <button
                   type="button"
                   class="qa-btn"
-                  disabled={copyBusy || isFullMask}
-                  title={isFullMask ? (zh ? "请先解除防窥" : "Unmask first") : (zh ? "自动键入" : "Auto-Type")}
-                  onclick={() => handleAutoType(item)}
+                  disabled={copyBusy || autoTypeBusy || isFullMask}
+                  title={isFullMask ? (zh ? "请先解除防窥" : "Unmask first") : (zh ? "自动键入 (Ctrl+T)" : "Auto-Type (Ctrl+T)")}
+                  onclick={() => void handleAutoType(item)}
                 >
                   {zh ? "键入" : "Type"}
                 </button>
@@ -667,7 +710,7 @@
       </span>
     {:else}
       <span class="qa-hint f-mono">
-        {zh ? "Enter 密码 · Ctrl+T 动态码 · Esc 收起" : "Enter Pass · Ctrl+T 2FA · Esc Hide"}
+        {zh ? (autoTypeAvailable ? "Enter 密码 · Ctrl+T 自动键入 · Esc 收起" : "Enter 密码 · Ctrl+T 动态码 · Esc 收起") : (autoTypeAvailable ? "Enter Pass · Ctrl+T Auto-Type · Esc Hide" : "Enter Pass · Ctrl+T 2FA · Esc Hide")}
       </span>
     {/if}
   </footer>
