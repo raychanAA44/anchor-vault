@@ -45,17 +45,29 @@
     return "口令";
   }
 
+  const LONG_PRESS_SLOP_PX = 8;
   let pressTimer: ReturnType<typeof setTimeout> | null = null;
   let longPressed = false;
+  let startX = 0;
+  let startY = 0;
 
-  function onPointerDown(): void {
+  function onPointerDown(e: PointerEvent): void {
     longPressed = false;
+    startX = e.clientX;
+    startY = e.clientY;
     if (pressTimer) clearTimeout(pressTimer);
     pressTimer = setTimeout(() => {
       longPressed = true;
       triggerHaptic("click");
       openRebindSheet(account.id);
     }, 380);
+  }
+
+  function onPointerMove(e: PointerEvent): void {
+    if (!pressTimer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > LONG_PRESS_SLOP_PX) {
+      cancelPress();
+    }
   }
 
   function cancelPress(): void {
@@ -84,6 +96,7 @@
     box-shadow: {cardVariant === 'engineering' ? `inset 3px 0 0 ${brandHex}, inset 0 1px 0 var(--specular-lip), var(--card-shadow)` : 'inset 0 1px 0 var(--specular-lip), var(--card-shadow)'};
   "
   onpointerdown={onPointerDown}
+  onpointermove={onPointerMove}
   onpointerup={cancelPress}
   onpointercancel={cancelPress}
   onpointerleave={cancelPress}

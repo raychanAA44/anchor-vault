@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import {
     CountdownNumber,
     SecretActionPill,
@@ -9,22 +9,67 @@
   import { mobileState, showMobileToast } from "@mobile/stores/mobileState.svelte";
   import { copySensitiveToClipboard } from "@mobile/native/androidBridge";
 
+  const PERIOD_MS = 30_000;
   let remainingSec = $state(24);
   let otpCode = $state("649218");
+  let anchorMs = Date.now() - 6_000;
+  let periodIndex = 0;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let docVisible = true;
 
-  const tick = setInterval(() => {
-    if (remainingSec > 1) {
-      remainingSec -= 1;
-    } else {
-      remainingSec = 30;
-      const nextNum = 100000 + Math.floor(Math.random() * 899999);
-      otpCode = String(nextNum);
+  function nextOtp(): string {
+    return String(100000 + Math.floor(Math.random() * 899999));
+  }
+
+  function syncClock(): void {
+    const elapsed = Math.max(0, Date.now() - anchorMs);
+    const idx = Math.floor(elapsed / PERIOD_MS);
+    if (idx > periodIndex) {
+      periodIndex = idx;
+      otpCode = nextOtp();
     }
-  }, 1000);
+    remainingSec = Math.max(1, 30 - Math.floor((elapsed % PERIOD_MS) / 1000));
+  }
 
-  onDestroy(() => {
-    clearInterval(tick);
+  function stopTimer(): void {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function startTimer(): void {
+    if (timer !== null) return;
+    syncClock();
+    timer = setInterval(syncClock, 1000);
+  }
+
+  function updateTimerForVisibility(): void {
+    if (typeof document === "undefined") return;
+    docVisible = !document.hidden && document.visibilityState !== "hidden";
+    if (docVisible && !mobileState.privacyCurtainActive && !mobileState.locked) {
+      startTimer();
+    } else {
+      stopTimer();
+    }
+  }
+
+  onMount(() => {
+    document.addEventListener("visibilitychange", updateTimerForVisibility);
+    updateTimerForVisibility();
+    return () => {
+      document.removeEventListener("visibilitychange", updateTimerForVisibility);
+      stopTimer();
+    };
   });
+
+  $effect(() => {
+    void mobileState.privacyCurtainActive;
+    void mobileState.locked;
+    updateTimerForVisibility();
+  });
+
+  onDestroy(stopTimer);
 
   const leaseId = "now:live-otp:figma";
   const isCopied = $derived(

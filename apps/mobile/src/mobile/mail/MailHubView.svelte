@@ -7,9 +7,12 @@
     searchMailMessages,
     getUnmanagedMailSummary,
     getMailBillingMetadata,
+    markMailRead,
   } from "@shared/stores/vaultStore.svelte";
   import { resolvePlatformByDomainOrName } from "@shared/registry/platformRegistry";
   import { SecretActionPill, StaticNumericTransition, sharedClipboardLeaseState } from "@anchor/shared-ui";
+  import SwipeActionRow from "@mobile/primitives/SwipeActionRow.svelte";
+  import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
   import {
     mobileState,
     openMailReaderSheet,
@@ -110,6 +113,16 @@
       showMobileToast(`已复制验证码 ${item.otp_masked_hint}（30s 后自动清空）`, "success", 2200);
     }
     return ok;
+  }
+
+  async function markRowRead(item: MailMessageListItem): Promise<void> {
+    if (item.message.is_read) return;
+    const updated = await markMailRead({ message_id: item.message.id, is_read: true });
+    if (!updated) {
+      item.message.is_read = true;
+    }
+    triggerHaptic("tick");
+    showMobileToast("已标记为已读", "success", 1600);
   }
 
   function handleSyncTrigger(): void {
@@ -275,6 +288,12 @@
       {@const isSyncedBill = vaultStore.syncedMailIds.includes(item.message.id)}
       {@const otpLeaseId = `mail_otp:${item.message.id}`}
       {@const isOtpCopied = sharedClipboardLeaseState.activeId === otpLeaseId && sharedClipboardLeaseState.remainingSec > 0}
+      <SwipeActionRow
+        bleed={16}
+        privacyLocked={isFullShield}
+        ariaLabel={`${sender.name} 邮件快捷操作`}
+        testId={`mail-swipe-${item.message.id}`}
+      >
       <div
         class="rounded-[var(--mr-card,20px)] p-3.5 space-y-2.5"
         style="
@@ -328,10 +347,16 @@
               <span class="mono truncate">{sender.host}</span>
               {#if billingMeta}
                 <span
-                  class="mono font-semibold shrink-0 whitespace-nowrap tabular-nums"
+                  class="mono font-semibold shrink-0 whitespace-nowrap tabular-nums inline-flex items-center gap-1"
                   style="color: {isSyncedBill ? 'var(--ok)' : 'var(--accent)'};"
                 >
-                  {isSyncedBill ? "✓ 已记账 · " : ""}${(billingMeta.amountMinor / 100).toFixed(2)}/月
+                  {#if isSyncedBill}
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" shape-rendering="geometricPrecision">
+                      <path d="m5 12.5 4.2 4.2L19 7" />
+                    </svg>
+                    <span>已记账 ·</span>
+                  {/if}
+                  <span>{formatDisambiguatedCurrency(billingMeta.amountMinor, billingMeta.currency ?? "USD")}/月</span>
                 </span>
               {/if}
             </div>
@@ -371,6 +396,28 @@
           </div>
         {/if}
       </div>
+      {#snippet actions()}
+        <button
+          type="button"
+          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+          style="background-color: var(--accent); color: var(--accent-ink);"
+          onclick={() => openMailReaderSheet(item.message.id)}
+          data-mail-action-peek={item.message.id}
+        >
+          速览
+        </button>
+        <button
+          type="button"
+          class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+          style="background-color: var(--surface-elevated); color: var(--ink); border: 1px solid var(--hairline); opacity: {item.message.is_read ? 0.5 : 1};"
+          disabled={item.message.is_read}
+          onclick={() => markRowRead(item)}
+          data-mail-action-read={item.message.id}
+        >
+          已读
+        </button>
+      {/snippet}
+      </SwipeActionRow>
     {/each}
   </div>
 </div>

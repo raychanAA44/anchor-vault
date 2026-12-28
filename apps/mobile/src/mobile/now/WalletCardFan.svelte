@@ -1,10 +1,16 @@
 <script lang="ts">
   import { SecretActionPill } from "@anchor/shared-ui";
   import { PHYSICS_STAGE } from "@anchor/shared-tokens";
+  import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
+  import { computeAsymptoticRubberBand } from "@mobile/utils/springHandoff";
   import { formatMaskedValue } from "@shared/vault/masking";
   import { mobileState, showMobileToast } from "@mobile/stores/mobileState.svelte";
   import { getScopedCards } from "@mobile/stores/mobileAssetsStore.svelte";
   import { copySensitiveToClipboard, triggerHaptic } from "@mobile/native/androidBridge";
+
+  const EDGE_DEADZONE = 24;
+  const BASE_PEEK = 44;
+  const MAX_PEEK = 62;
 
   const cards = $derived(getScopedCards(mobileState.activeProfileId));
   const isFullShield = $derived(mobileState.maskMode === "full");
@@ -14,6 +20,15 @@
   let hardReset = $state(false);
   let lastResetSeq = $state(0);
   let overflowPickerOpen = $state(false);
+
+  let pointerId: number | null = null;
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let lastT = 0;
+  let lastVelY = 0;
+  let dragging = $state(false);
+  let peek = $state(BASE_PEEK);
 
   $effect(() => {
     if (!cards.some((c) => c.id === activeCardId) && cards[0]) {
@@ -43,8 +58,14 @@
   const maxVisibleCards = PHYSICS_STAGE.focusCardDeckMaxVisible;
   const visibleCards = $derived(orderedCards.slice(-maxVisibleCards));
   const overflowCount = $derived(Math.max(0, cards.length - maxVisibleCards));
-  const stackHeight = $derived(182 + Math.max(0, visibleCards.length - 1) * 44);
+
+  const stackHeight = $derived(182 + Math.max(0, visibleCards.length - 1) * peek);
   const fanHeight = $derived(stackHeight + (overflowCount > 0 ? 56 : 0));
+  const cardTransition = $derived(
+    dragging
+      ? "none"
+      : "transform var(--av-t3, 280ms) var(--av-ease-detent, cubic-bezier(0.18, 0.96, 0.28, 1))",
+  );
 
   function formatFront(tail4: string): string {
     return isFullShield ? "•••• •••• •••• ••••" : `•••• •••• •••• ${tail4}`;
@@ -60,15 +81,80 @@
     }
   }
 
-  function onToggleOverflowPicker(): void {
-    overflowPickerOpen = !overflowPickerOpen;
+  function openOverflowTray(): void {
+    overflowPickerOpen = true;
     triggerHaptic("tick");
+  }
+
+  function rotateNextCard(): void {
+    if (cards.length < 2) return;
+    const idx = cards.findIndex((c) => c.id === activeCardId);
+    const next = cards[(idx + 1) % cards.length];
+    if (!next) return;
+    activeCardId = next.id;
+    hardReset = false;
+    flippedId = null;
+    triggerHaptic("tick");
+  }
+
+  function onStackPointerDown(e: PointerEvent): void {
+    if (pointerId !== null || !e.isPrimary) return;
+    if (e.pointerType === "mouse") return;
+    if (typeof window === "undefined") return;
+    if (e.clientX < EDGE_DEADZONE || e.clientX > window.innerWidth - EDGE_DEADZONE) return;
+    pointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    lastY = e.clientY;
+    lastT = performance.now();
+    lastVelY = 0;
+    dragging = false;
+    peek = BASE_PEEK;
+  }
+
+  function onStackPointerMove(e: PointerEvent): void {
+    if (pointerId === null || e.pointerId !== pointerId) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!dragging) {
+      if (Math.abs(dy) <= 8 || Math.abs(dy) <= Math.abs(dx)) return;
+      dragging = true;
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {
+        /* 合成事件容错 */
+      }
+    }
+    const now = performance.now();
+    const dt = now - lastT;
+    if (dt > 0) lastVelY = (e.clientY - lastY) / dt;
+    lastY = e.clientY;
+    lastT = now;
+    const rb = computeAsymptoticRubberBand(dy, MAX_PEEK - BASE_PEEK, 0.9);
+    peek = Math.min(MAX_PEEK, Math.max(BASE_PEEK, BASE_PEEK + rb));
+  }
+
+  function finishStackGesture(e: PointerEvent, cancelled: boolean): void {
+    if (pointerId === null || e.pointerId !== pointerId) return;
+    const dy = e.clientY - startY;
+    const wasDragging = dragging;
+    const vel = lastVelY;
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+    } catch {
+      /* 合成事件容错 */
+    }
+    pointerId = null;
+    dragging = false;
+    peek = BASE_PEEK;
+    if (!cancelled && wasDragging && (dy <= -28 || vel <= -0.35)) {
+      rotateNextCard();
+    }
   }
 
   function onToggleFlip(id: string): void {
     if (isFullShield || mobileState.privacyCurtainActive) {
       triggerHaptic("error");
-      showMobileToast("防窥盾已锁定卡面，请先解除防窥后再翻面", "warn");
       return;
     }
     hardReset = false;
@@ -92,13 +178,20 @@
         实体卡包（{cards.length}）
       </span>
       <span class="text-[12px]" style="color: var(--ink-muted);">
-        点顶沿切卡 · 点正面翻看
+        上下拨卡 · 点正面翻看
       </span>
     </div>
 
     <div
       class="relative w-full"
-      style="height: {fanHeight}px;"
+      role="presentation"
+      style="height: {fanHeight}px; touch-action: none;"
+      data-gesture-exclusive="vertical"
+      data-wallet-stack
+      onpointerdown={onStackPointerDown}
+      onpointermove={onStackPointerMove}
+      onpointerup={(e) => finishStackGesture(e, false)}
+      onpointercancel={(e) => finishStackGesture(e, true)}
     >
       {#each visibleCards as card, idx (card.id)}
         {@const isFront = idx === visibleCards.length - 1}
@@ -106,7 +199,7 @@
         {@const numLease = `wallet:${card.id}:num`}
         {@const cvvLease = `wallet:${card.id}:cvv`}
         {@const bgGrad = mobileState.theme === "dark" ? card.tintGradientDark : card.tintGradientLight}
-        {@const yOffset = idx * 44}
+        {@const yOffset = idx * peek}
         {@const scale = 1 - (visibleCards.length - 1 - idx) * 0.04}
 
         <div
@@ -115,6 +208,7 @@
             transform: translate3d(0, {yOffset}px, 0) scale({scale});
             transform-origin: top center;
             z-index: {10 + idx};
+            transition: {cardTransition};
           "
           data-wallet-card={card.id}
           data-wallet-front={isFront ? "true" : "false"}
@@ -156,6 +250,7 @@
                     background: {bgGrad};
                     box-shadow: {card.status === 'expired' ? 'inset 0 0 0 1px var(--err), var(--card-shadow)' : 'inset 0 1px 0 var(--specular-lip), var(--card-shadow)'};
                   "
+                  inert={isFlipped}
                 >
                   <div class="flex items-center justify-between gap-2">
                     <div class="min-w-0">
@@ -212,6 +307,7 @@
                   class="flip-face flip-back rounded-[var(--mr-card,20px)] p-3.5 h-[182px] flex flex-col justify-between specular-card overflow-hidden"
                   style="background: {bgGrad}; box-shadow: inset 0 0 0 1px var(--accent), var(--card-shadow);"
                   data-card-back-face={card.id}
+                  inert={!isFlipped}
                 >
                   {#if isFlipped}
                     <div class="flex items-center justify-between">
@@ -267,7 +363,7 @@
             color: var(--ink-secondary);
             box-shadow: inset 0 1px 0 var(--specular-lip);
           "
-          onclick={onToggleOverflowPicker}
+          onclick={openOverflowTray}
           aria-expanded={overflowPickerOpen}
           aria-label={`展开其余 ${overflowCount} 张卡`}
           data-wallet-overflow="true"
@@ -278,14 +374,15 @@
       {/if}
     </div>
 
-    {#if overflowPickerOpen && overflowCount > 0}
-      <div
-        class="rounded-[var(--mr-well,14px)] p-1.5 space-y-1"
-        style="background-color: var(--surface-well); box-shadow: inset 0 1px 0 var(--specular-lip);"
-        data-wallet-picker="true"
-        role="group"
-        aria-label="全部实体卡选择"
-      >
+    <DetentSheet
+      open={overflowPickerOpen}
+      mode="tray"
+      title={`全部实体卡（${cards.length}）`}
+      subtitle={`当前聚焦 ${cards.find((c) => c.id === activeCardId)?.bankName ?? "实体卡"} · 共 ${cards.length} 张`}
+      onClose={() => { overflowPickerOpen = false; }}
+      testId="wallet-overflow-tray"
+    >
+      <div class="space-y-1.5" data-wallet-picker="true" role="group" aria-label="全部实体卡选择">
         {#each cards as card (card.id)}
           {@const selected = card.id === activeCardId}
           <button
@@ -293,7 +390,7 @@
             class="w-full min-h-[48px] rounded-[var(--mr-control,12px)] px-3 py-2 flex items-center justify-between gap-2 text-left m3-effects m3-press"
             style="
               background-color: {selected ? 'var(--accent-soft)' : 'var(--surface-elevated)'};
-              color: {selected ? 'var(--accent)' : 'var(--ink)'};
+              box-shadow: {selected ? 'inset 0 0 0 1px var(--accent)' : 'inset 0 1px 0 var(--specular-lip)'};
             "
             onclick={() => onSelectCard(card.id)}
             aria-pressed={selected}
@@ -310,6 +407,6 @@
           </button>
         {/each}
       </div>
-    {/if}
+    </DetentSheet>
   </section>
 {/if}

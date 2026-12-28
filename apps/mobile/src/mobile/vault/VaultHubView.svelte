@@ -75,12 +75,39 @@
     {/if}
   </div>
 
-  <!-- 三态正文 -->
-  {#if mobileState.vaultSubTab === "directory"}
-    <VaultDirectoryTab />
-  {:else if mobileState.vaultSubTab === "ledger"}
-    <VaultLedgerTab />
-  {:else}
-    <VaultTouchGraphTab />
-  {/if}
+  <!-- 三态正文：轻量 T2 纯 opacity/translateX 单向微过渡（严禁引入横滑翻页器） -->
+  {#key mobileState.vaultSubTab}
+    <div class="vault-subview" data-vault-subview={mobileState.vaultSubTab}>
+      {#if mobileState.vaultSubTab === "directory"}
+        <VaultDirectoryTab />
+      {:else if mobileState.vaultSubTab === "ledger"}
+        <VaultLedgerTab />
+      {:else}
+        <VaultTouchGraphTab />
+      {/if}
+    </div>
+  {/key}
 </div>
+
+<style>
+  .vault-subview {
+    animation: vaultSubviewEnter var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes vaultSubviewEnter {
+    from {
+      opacity: 0;
+      transform: translateX(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .vault-subview {
+      animation: none !important;
+    }
+  }
+</style>

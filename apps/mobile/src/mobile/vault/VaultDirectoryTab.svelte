@@ -19,10 +19,14 @@
   } from "@mobile/stores/mobileAssetsStore.svelte";
   import {
     mobileState,
+    openRebindSheet,
     openSheet,
     showMobileToast,
     type VaultBaseSection,
   } from "@mobile/stores/mobileState.svelte";
+  import DetentSheet from "@mobile/primitives/DetentSheet.svelte";
+  import PullToSearchStage from "@mobile/primitives/PullToSearchStage.svelte";
+  import SwipeActionRow from "@mobile/primitives/SwipeActionRow.svelte";
   import MobileServicePassCard from "@mobile/vault/MobileServicePassCard.svelte";
   import MobileFocusCardDeck from "@mobile/vault/MobileFocusCardDeck.svelte";
   import WalletCardFan from "@mobile/now/WalletCardFan.svelte";
@@ -106,9 +110,13 @@
     }));
   });
 
-  function toggleBaseSection(id: Exclude<VaultBaseSection, "none">): void {
-    mobileState.vaultBaseSection = mobileState.vaultBaseSection === id ? "none" : id;
+  function openBaseSheet(id: Exclude<VaultBaseSection, "none">): void {
+    mobileState.vaultBaseSection = id;
     triggerHaptic("tick");
+  }
+
+  function closeBaseSheet(): void {
+    mobileState.vaultBaseSection = "none";
   }
 
   function selectDomain(domain: ServiceDomain | null): void {
@@ -128,8 +136,19 @@
     const ok = await copySensitiveToClipboard(`dir:ct:${id}`, val, 30_000);
     if (ok) showMobileToast(`已隐私复制 ${label}（30s 自动清空）`, "success");
   }
+
+  async function quickCopyAccount(acc: QuickAddAccountRecord): Promise<boolean> {
+    const leaseId = `dir:acc:${acc.id}`;
+    const isPwdCopy = acc.auth_method === "password" && Boolean(acc.password_value);
+    const secretVal = isPwdCopy ? acc.password_value! : acc.login_identifier || acc.domain;
+    const label = isPwdCopy ? "密码" : acc.auth_method === "phone_otp" ? "手机号" : "登录账号";
+    const ok = await copySensitiveToClipboard(leaseId, secretVal, 30_000, { skipLeaseClaim: true });
+    if (ok) showMobileToast(`已隐私复制 ${acc.display_name} ${label}（30s 自动清空）`, "success");
+    return ok;
+  }
 </script>
 
+<PullToSearchStage onTriggerSearch={() => openSheet("search")}>
 <div class="space-y-4" data-testid="vault-directory-tab">
   <!-- 1. 4 项基础资料紧凑快览 -->
   <div class="grid grid-cols-4 gap-1.5" data-vault-base-row>
@@ -142,7 +161,7 @@
           background-color: {active ? 'var(--accent-soft)' : 'var(--surface)'};
           color: {active ? 'var(--accent)' : 'var(--ink)'};
         "
-        onclick={() => toggleBaseSection(base.id)}
+        onclick={() => openBaseSheet(base.id)}
         data-base-cat-btn={base.id}
       >
         <span class="text-[12px] font-semibold truncate max-w-full">{base.label_zh}</span>
@@ -153,23 +172,16 @@
     {/each}
   </div>
 
-  <!-- 若展开某一基础资料，呈现专属原生载体流 -->
-  {#if mobileState.vaultBaseSection !== "none"}
-    <div class="space-y-2.5 rounded-[var(--mr-card,20px)] p-3.5" style="background-color: var(--surface);" data-vault-base-panel={mobileState.vaultBaseSection}>
-      <div class="flex items-center justify-between">
-        <span class="text-[12.5px] font-semibold" style="color: var(--accent);">
-          {BASE_ASSET_CATEGORIES.find((b) => b.id === mobileState.vaultBaseSection)?.label_zh}
-        </span>
-        <button
-          type="button"
-          class="touch-target px-2.5 text-[12px]"
-          style="color: var(--ink-muted);"
-          onclick={() => (mobileState.vaultBaseSection = "none")}
-        >
-          收起
-        </button>
-      </div>
-
+  <!-- 4 项基础资料轻量托盘：点击唤起对应内容，不再页内撑开巨块推飞主列表 -->
+  <DetentSheet
+    open={mobileState.vaultBaseSection !== "none"}
+    mode="tray"
+    title={BASE_ASSET_CATEGORIES.find((b) => b.id === mobileState.vaultBaseSection)?.label_zh ?? "基础资料"}
+    subtitle="基础资料 · 本地只读快览"
+    onClose={closeBaseSheet}
+    testId="vault-base-tray"
+  >
+    <div class="space-y-2.5" data-vault-base-panel={mobileState.vaultBaseSection}>
       {#if mobileState.vaultBaseSection === "profiles"}
         <div class="space-y-2">
           {#each vaultStore.profiles as prof (prof.id)}
@@ -220,6 +232,7 @@
               style="background-color: var(--surface-elevated);"
               onclick={() => {
                 if (ess.kind === "wifi") {
+                  closeBaseSheet();
                   mobileState.selectedWifiId = ess.id;
                   openSheet("wifi_qr");
                 }
@@ -237,7 +250,7 @@
         </div>
       {/if}
     </div>
-  {/if}
+  </DetentSheet>
 
   <!-- 2. 内置库内即搜条 -->
   <div class="relative">
@@ -347,7 +360,35 @@
         {#if grp.accounts.length >= 2}
           <MobileFocusCardDeck platformId={grp.platformId} accounts={grp.accounts} />
         {:else}
-          <MobileServicePassCard account={grp.accounts[0]} />
+          {@const acc = grp.accounts[0]}
+          <SwipeActionRow
+            bleed={16}
+            privacyLocked={isFullShield}
+            ariaLabel={`${acc.display_name} 快捷操作`}
+            testId={`dir-account-swipe-${acc.id}`}
+          >
+            <MobileServicePassCard account={acc} />
+            {#snippet actions()}
+              <button
+                type="button"
+                class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+                style="background-color: var(--surface-elevated); color: var(--ink); border: 1px solid var(--hairline);"
+                onclick={() => openRebindSheet(acc.id)}
+                data-dir-action-rebind={acc.id}
+              >
+                改绑
+              </button>
+              <button
+                type="button"
+                class="touch-target min-h-[48px] min-w-[48px] px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+                style="background-color: var(--accent); color: var(--accent-ink);"
+                onclick={() => quickCopyAccount(acc)}
+                data-dir-action-copy={acc.id}
+              >
+                直拷
+              </button>
+            {/snippet}
+          </SwipeActionRow>
         {/if}
       {/each}
     {/if}
@@ -376,6 +417,7 @@
     </div>
   {/if}
 </div>
+</PullToSearchStage>
 
 <style>
   .no-scrollbar {

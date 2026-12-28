@@ -45,7 +45,6 @@
 
   let lockScreenRef = $state<{ handleBackKey: () => void } | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
-  let scrollY = $state(0);
 
   const isStageReceded = $derived(
     overlayStackState.stageRetreatActive ||
@@ -60,10 +59,6 @@
   $effect(() => {
     sharedOverlayCoordinator.attachBackgroundStage(stageEl);
   });
-
-  function onScroll(): void {
-    scrollY = window.scrollY || document.documentElement.scrollTop || 0;
-  }
 
   function onBlur(): void {
     triggerPrivacyCurtain();
@@ -113,7 +108,6 @@
         maskedHint: a.login_identifier || a.domain,
       })),
     );
-    window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("blur", onBlur);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -122,7 +116,6 @@
 
   onDestroy(() => {
     sharedOverlayCoordinator.attachBackgroundStage(null);
-    window.removeEventListener("scroll", onScroll);
     window.removeEventListener("blur", onBlur);
     window.removeEventListener("focus", onFocus);
     document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -131,7 +124,7 @@
 </script>
 
 <div
-  class="min-h-dvh w-full max-w-[100vw] overflow-x-hidden relative"
+  class="min-h-dvh w-full max-w-[100vw] overflow-x-clip relative"
   style="background-color: var(--bg); color: var(--ink);"
 >
   <div class="sr-only" aria-live="polite" data-physics-live-region>
@@ -146,7 +139,7 @@
       data-receded={isStageReceded ? "true" : "false"}
       data-overlay-depth={overlayStackState.depth}
     >
-      <CollapsingHeader {scrollY} />
+      <CollapsingHeader />
 
       <main class="flex-1 w-full">
         {#if mobileState.activeTab === "now"}

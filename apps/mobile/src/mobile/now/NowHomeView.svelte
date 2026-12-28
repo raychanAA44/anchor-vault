@@ -1,6 +1,8 @@
 <script lang="ts">
   import { SecretActionPill, sharedClipboardLeaseState } from "@anchor/shared-ui";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
+  import PullToSearchStage from "@mobile/primitives/PullToSearchStage.svelte";
+  import InsetGroupedList from "@mobile/primitives/InsetGroupedList.svelte";
   import LiveEventCapsule from "@mobile/now/LiveEventCapsule.svelte";
   import WalletCardFan from "@mobile/now/WalletCardFan.svelte";
   import { getPlatformSpec } from "@shared/registry/platformRegistry";
@@ -83,6 +85,7 @@
   }
 </script>
 
+<PullToSearchStage onTriggerSearch={() => openSheet("search")}>
 <div class="px-4 pt-2 pb-[114px] space-y-5" data-testid="now-home-view">
   <LiveEventCapsule />
 
@@ -181,12 +184,12 @@
   <!-- 实体卡包紧随高频卡下方，自然露头 -->
   <WalletCardFan />
 
-  <section class="grid grid-cols-1 gap-2.5">
+  <InsetGroupedList testId="now-inset-grouped-list">
     {#if primaryWifi}
       <button
         type="button"
-        class="w-full rounded-[var(--mr-card,20px)] p-3.5 min-h-[68px] flex items-center justify-between gap-3 text-left specular-card m3-press"
-        style="background-color: var(--surface);"
+        class="w-full px-4 py-3 min-h-[68px] flex items-center justify-between gap-3 text-left m3-press"
+        style="background-color: transparent;"
         onclick={openWifiQr}
         data-open-wifi-btn
       >
@@ -221,8 +224,8 @@
 
     <button
       type="button"
-      class="w-full rounded-[var(--mr-card,20px)] px-4 py-3 min-h-[56px] flex items-center justify-between gap-3 text-left specular-card m3-press"
-      style="background-color: {alertCount === 0 ? 'var(--ok-soft)' : 'var(--surface)'};"
+      class="w-full px-4 py-3 min-h-[56px] flex items-center justify-between gap-3 text-left m3-press"
+      style="background-color: {alertCount === 0 ? 'var(--ok-soft)' : 'transparent'};"
       onclick={() => openSheet("security_signal")}
       data-open-security-btn
       data-now-audit-needs-action={String(alertCount)}
@@ -245,5 +248,6 @@
         <path d="m9 18 6-6-6-6" />
       </svg>
     </button>
-  </section>
+  </InsetGroupedList>
 </div>
+</PullToSearchStage>
