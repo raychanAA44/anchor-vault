@@ -1495,7 +1495,7 @@
     align-items: center;
     gap: 12px;
     padding: 12px 14px;
-    border: 1.5px dashed var(--l-2);
+    border: 1px solid var(--l-2);
     border-radius: 5px;
     background: var(--bg-2);
     color: var(--t-2);

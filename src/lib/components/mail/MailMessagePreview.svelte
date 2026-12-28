@@ -4,6 +4,7 @@
   import VaultIcon from "../VaultIcon.svelte";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import AnchoredPopover from "../shared/AnchoredPopover.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import MailAssetBridge from "./MailAssetBridge.svelte";
   import { StaticNumericTransition } from "../../shared-ux/shared-ui";
   import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
@@ -535,7 +536,7 @@
               <span class="mono ttl">{ttl}s</span>
               <button class="cp gold cp-ico cp-lease" class:is-copied={sigOtpCopied} onclick={() => void copySignalOtp()} title={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"} aria-label={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"}>
                 {#if sigOtpCopied}
-                  <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                  <span class="f-mono lease-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
                   {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
                 {:else}
                   <VaultIcon name="copy" size={12} />
@@ -596,12 +597,17 @@
                 <span class="warn-t">{appState.lang === "zh" ? "无受信出口代理" : "No trusted proxy"}</span>
                 <button class="cp" onclick={() => goConfigureProxy(remoteProxyPick || proxyEntities[0]?.id || "")}>{appState.lang === "zh" ? "配置代理" : "Config"}</button>
               {:else}
-                <select class="f-in" bind:value={remoteProxyPick} aria-label="proxy">
-                  <option value="">—</option>
-                  {#each trustedProxyOptions as p (p.id)}
-                    <option value={p.id}>{p.display_name}</option>
-                  {/each}
-                </select>
+                <AnchoredSelect
+                  class="f-in"
+                  size="sm"
+                  value={remoteProxyPick}
+                  onchange={(v) => { remoteProxyPick = v; }}
+                  options={[
+                    { value: "", label: "—" },
+                    ...trustedProxyOptions.map((p) => ({ value: p.id, label: p.display_name })),
+                  ]}
+                  ariaLabel="proxy"
+                />
                 <button class="cp gold btn-ico-txt" disabled={remoteLoading || !remoteProxyPick} onclick={() => void loadRemoteImages()}>
                   <VaultIcon name="image" size={12} />
                   <span>{appState.lang === "zh" ? "加载远图" : "Images"}</span>
@@ -753,13 +759,8 @@
   .acc-row .tag { border: none; background: transparent; color: var(--t-3); padding: 0; font-size: 11px; }
   .acc-name { color: var(--t-1); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
   .remote-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 32px; padding: 6px 10px; border-bottom: 1px solid var(--l-1); }
-  .remote-bar .f-in { height: 26px; min-width: 140px; }
-  .f-in {
-    width: 100%; height: 30px; background: var(--bg-in); border: 1px solid transparent;
-    color: var(--t-1); border-radius: 7px; padding: 2px 9px; font-size: 12px; outline: none;
-  }
-  select.f-in { height: 30px; }
-  .f-in:focus { border-color: var(--gold); }
+  .remote-bar :global(.as-root) { width: auto; min-width: 140px; }
+  .remote-bar :global(.as-trigger) { height: 26px; }
   .btn-ico-txt { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .cp-ico { min-width: 26px; padding: 0 6px; justify-content: center; color: var(--t-2); border-radius: 6px; }
   .cp-ico:hover { color: var(--t-1); }

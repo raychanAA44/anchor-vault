@@ -23,6 +23,7 @@
   import BrandLogo from "../shared/BrandLogo.svelte";
   import PaymentCardInput from "../shared/PaymentCardInput.svelte";
   import AnchoredPopover from "../shared/AnchoredPopover.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import CollisionGateBar from "./CollisionGateBar.svelte";
 
@@ -440,17 +441,15 @@
     <div class="asm-meta-acts">
       <label class="asm-prof-wrap">
         <VaultIcon name="identity" size={12} />
-        <select
+        <AnchoredSelect
           class="asm-select"
+          size="sm"
           value={draft.profileId}
-          onchange={(e) => onUpdateDraft({ profileId: (e.currentTarget as HTMLSelectElement).value })}
-          aria-label={zh ? "归属档案" : "Profile"}
-          data-reg-profile-select
-        >
-          {#each vaultStore.profiles as prof (prof.id)}
-            <option value={prof.id}>{prof.name}</option>
-          {/each}
-        </select>
+          onchange={(v) => onUpdateDraft({ profileId: v })}
+          options={vaultStore.profiles.map((prof) => ({ value: prof.id, label: prof.name }))}
+          ariaLabel={zh ? "归属档案" : "Profile"}
+          data-reg-profile-select=""
+        />
       </label>
 
       <AnchoredPopover
@@ -611,18 +610,18 @@
             ? (zh ? "验证手机号（须实体 SIM）" : "Phone (Physical SIM)")
             : (zh ? "绑定手机号" : "Phone")}
         </label>
-        <select
+        <AnchoredSelect
           id="reg-phone-select"
           class="f-in"
           value={draft.phoneEntityId ?? ""}
-          onchange={(e) => handlePhoneChange((e.currentTarget as HTMLSelectElement).value)}
-          data-reg-phone-select
-        >
-          <option value="">{zh ? "选择手机号…" : "Pick phone…"}</option>
-          {#each vaultStore.seedPhones as ph (ph.id)}
-            <option value={ph.id}>{ph.label} [{phoneLineBadge(ph.phone_line_type)}]</option>
-          {/each}
-        </select>
+          onchange={(v) => handlePhoneChange(v)}
+          options={[
+            { value: "", label: zh ? "选择手机号…" : "Pick phone…" },
+            ...vaultStore.seedPhones.map((ph) => ({ value: ph.id, label: `${ph.label} [${phoneLineBadge(ph.phone_line_type)}]` })),
+          ]}
+          ariaLabel={policy?.constraints?.non_voip_phone ? (zh ? "验证手机号（须实体 SIM）" : "Phone (Physical SIM)") : (zh ? "绑定手机号" : "Phone")}
+          data-reg-phone-select=""
+        />
       </div>
     {/if}
 
@@ -679,18 +678,18 @@
     {#if showKycField}
       <div class="f-col" data-reg-field="kyc_identity_id">
         <label class="f-lbl" for="reg-kyc-select">{zh ? "实名身份档案" : "KYC Identity"}</label>
-        <select
+        <AnchoredSelect
           id="reg-kyc-select"
           class="f-in"
           value={draft.kycIdentityId ?? ""}
-          onchange={(e) => onUpdateDraft({ kycIdentityId: (e.currentTarget as HTMLSelectElement).value || undefined })}
-          data-reg-kyc-select
-        >
-          <option value="">{zh ? "暂未关联" : "Not linked"}</option>
-          {#each identityOptions as idOpt (idOpt.id)}
-            <option value={idOpt.id}>{zh ? idOpt.labelZh : idOpt.labelEn}</option>
-          {/each}
-        </select>
+          onchange={(v) => onUpdateDraft({ kycIdentityId: v || undefined })}
+          options={[
+            { value: "", label: zh ? "暂未关联" : "Not linked" },
+            ...identityOptions.map((idOpt) => ({ value: idOpt.id, label: zh ? idOpt.labelZh : idOpt.labelEn })),
+          ]}
+          ariaLabel={zh ? "实名身份档案" : "KYC Identity"}
+          data-reg-kyc-select=""
+        />
       </div>
     {/if}
 
@@ -731,18 +730,18 @@
     {#if showCardField}
       <div class="f-col" data-reg-field="card">
         <label class="f-lbl" for="reg-card-select">{zh ? "绑定扣款卡" : "Payment Card"}</label>
-        <select
+        <AnchoredSelect
           id="reg-card-select"
           class="f-in"
           value={draft.paymentMethodId ?? ""}
-          onchange={(e) => onUpdateDraft({ paymentMethodId: (e.currentTarget as HTMLSelectElement).value || undefined })}
-          data-reg-card-select
-        >
-          <option value="">{zh ? "暂不绑定" : "None"}</option>
-          {#each cardOptions as c (c.id)}
-            <option value={c.id}>{c.label}</option>
-          {/each}
-        </select>
+          onchange={(v) => onUpdateDraft({ paymentMethodId: v || undefined })}
+          options={[
+            { value: "", label: zh ? "暂不绑定" : "None" },
+            ...cardOptions.map((c) => ({ value: c.id, label: c.label })),
+          ]}
+          ariaLabel={zh ? "绑定扣款卡" : "Payment Card"}
+          data-reg-card-select=""
+        />
         <div class="quick-pill-row" role="group" aria-label={zh ? "支付卡录入方式" : "Payment card entry"}>
           <button
             type="button"
@@ -781,26 +780,30 @@
       <div class="f-col" data-reg-field="billing">
         <span class="f-lbl">{zh ? "订阅记账" : "Subscription"}</span>
         <div class="bill-inline">
-          <select
+          <AnchoredSelect
             class="f-in"
             value={draft.billingCycle ?? "monthly"}
-            onchange={(e) => onUpdateDraft({ billingCycle: (e.currentTarget as HTMLSelectElement).value as RegistrationDraftInput["billingCycle"] })}
-          >
-            <option value="monthly">{zh ? "月付" : "Monthly"}</option>
-            <option value="quarterly">{zh ? "季付" : "Quarterly"}</option>
-            <option value="yearly">{zh ? "年付" : "Yearly"}</option>
-            <option value="one_time">{zh ? "买断" : "One-time"}</option>
-          </select>
-          <select
+            onchange={(v) => onUpdateDraft({ billingCycle: v as RegistrationDraftInput["billingCycle"] })}
+            options={[
+              { value: "monthly", label: zh ? "月付" : "Monthly" },
+              { value: "quarterly", label: zh ? "季付" : "Quarterly" },
+              { value: "yearly", label: zh ? "年付" : "Yearly" },
+              { value: "one_time", label: zh ? "买断" : "One-time" },
+            ]}
+            ariaLabel={zh ? "计费周期" : "Billing cycle"}
+          />
+          <AnchoredSelect
             class="f-in"
             value={draft.billingCurrency ?? "USD"}
-            onchange={(e) => onUpdateDraft({ billingCurrency: (e.currentTarget as HTMLSelectElement).value as CurrencyCode })}
-          >
-            <option value="USD">USD</option>
-            <option value="CNY">CNY</option>
-            <option value="EUR">EUR</option>
-            <option value="JPY">JPY</option>
-          </select>
+            onchange={(v) => onUpdateDraft({ billingCurrency: v as CurrencyCode })}
+            options={[
+              { value: "USD", label: "USD" },
+              { value: "CNY", label: "CNY" },
+              { value: "EUR", label: "EUR" },
+              { value: "JPY", label: "JPY" },
+            ]}
+            ariaLabel={zh ? "计费币种" : "Billing currency"}
+          />
           <input
             type="number"
             min="0"
@@ -1092,13 +1095,14 @@
   .asm-prof-wrap:focus-within {
     border-color: var(--gold);
   }
-  .asm-select {
-    border: 0;
-    background-color: transparent;
-    color: var(--t-1);
-    font-size: 11.5px;
-    padding: 0 18px 0 2px;
-    outline: none;
+  .asm-prof-wrap :global(.as-root) {
+    width: auto;
+  }
+  .asm-prof-wrap :global(.as-trigger) {
+    height: 24px;
+    padding: 0 2px;
+    border-color: transparent;
+    background: transparent;
   }
   .asm-link-pill {
     display: inline-flex;

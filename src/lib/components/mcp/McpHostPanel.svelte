@@ -35,6 +35,7 @@
     type McpPendingAuthDto,
   } from "../../ipc/mcpBridge";
   import AgentIdentityCard from "../nhi/AgentIdentityCard.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
@@ -953,16 +954,19 @@
         bind:value={newClientName}
         disabled={busyWhitelist || fullMaskBlocked}
       />
-      <select
+      <AnchoredSelect
         class="mhp-select f-mono"
-        aria-label={zh ? "客户端权限 Profile" : "Client privilege profile"}
-        bind:value={newClientProfile}
+        size="sm"
+        value={newClientProfile}
+        onchange={(v) => { newClientProfile = v as McpClientProfile; }}
+        options={[
+          { value: "readonly_audit", label: zh ? "只读审计" : "Readonly Audit" },
+          { value: "dev_blind_exec", label: zh ? "开发盲执行" : "Dev Blind Exec" },
+          { value: "admin_curator", label: zh ? "策展管理" : "Admin Curator" },
+        ]}
+        ariaLabel={zh ? "客户端权限 Profile" : "Client privilege profile"}
         disabled={busyWhitelist || fullMaskBlocked}
-      >
-        <option value="readonly_audit">{zh ? "只读审计" : "Readonly Audit"}</option>
-        <option value="dev_blind_exec">{zh ? "开发盲执行" : "Dev Blind Exec"}</option>
-        <option value="admin_curator">{zh ? "策展管理" : "Admin Curator"}</option>
-      </select>
+      />
       <button
         type="button"
         class="btn btn-xs btn-gold"
@@ -989,7 +993,7 @@
               onclick={() => { void copyHandshakeToken(); }}
             >
               {#if clipboardLease.activeId === "mcp:handshake-token" && clipboardLease.remainingSec > 0}
-                <span class="f-mono" style="font-variant-numeric: tabular-nums;">✓ {clipboardLease.remainingSec}s</span>
+                <span class="f-mono" style="font-variant-numeric: tabular-nums;"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 {zh ? "复制" : "Copy"}
               {/if}
@@ -1040,12 +1044,17 @@
               </span>
               {#if scopeEditClientId === c.client_id}
                 <div class="mhp-scope-edit">
-                  <select class="mhp-scope-select" bind:value={scopeProfileId}>
-                    <option value="">{zh ? "当前档案（默认）" : "Active profile"}</option>
-                    {#each vaultStore.profiles as prof (prof.id)}
-                      <option value={prof.id}>{prof.name}</option>
-                    {/each}
-                  </select>
+                  <AnchoredSelect
+                    class="mhp-scope-select"
+                    size="sm"
+                    value={scopeProfileId}
+                    onchange={(v) => { scopeProfileId = v; }}
+                    options={[
+                      { value: "", label: zh ? "当前档案（默认）" : "Active profile" },
+                      ...vaultStore.profiles.map((prof) => ({ value: prof.id, label: prof.name })),
+                    ]}
+                    ariaLabel={zh ? "项目范围档案" : "Scope profile"}
+                  />
                   <input
                     type="text"
                     class="mhp-scope-input f-mono"
@@ -1399,8 +1408,13 @@
     grid-template-columns: 1fr 1fr auto auto;
     gap: 6px;
   }
-  .mhp-input,
-  .mhp-select {
+  .mhp-add-row :global(.as-root) {
+    width: auto;
+  }
+  .mhp-add-row :global(.as-trigger) {
+    height: 26px;
+  }
+  .mhp-input {
     min-width: 0;
     padding: 4px 7px;
     border: 1px solid var(--l-2);
@@ -1664,7 +1678,12 @@
     gap: 6px;
     flex-wrap: wrap;
   }
-  .mhp-scope-select,
+  .mhp-scope-edit :global(.as-root) {
+    width: auto;
+  }
+  .mhp-scope-edit :global(.as-trigger) {
+    height: 26px;
+  }
   .mhp-scope-input {
     height: 26px;
     padding: 0 7px;

@@ -129,7 +129,7 @@
       data-reg-otp-copy
     >
       {#if otpCopied}
-        <span class="f-mono">✓ {clipboardRemainingSec}s</span>
+        <span class="f-mono"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardRemainingSec}s</span>
       {:else}
         <VaultIcon name="copy" size={12} />
         <span>{zh ? "隐私复制" : "Copy OTP"}</span>

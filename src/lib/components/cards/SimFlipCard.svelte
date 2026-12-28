@@ -119,7 +119,7 @@
             onclick={(e) => { e.stopPropagation(); doCopy(iccid || eid, "iccid", iccid ? "ICCID" : "EID", extendGrace); }}
           >
             {#if isCopied("iccid")}
-              <span class="sim-tick">✓ {clipboardLease.remainingSec}s</span>
+              <span class="sim-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
             {:else}
               <VaultIcon name="copy" size={11} />
             {/if}
@@ -141,7 +141,7 @@
               onclick={(e) => { e.stopPropagation(); doCopy(pin, "pin", "PIN", extendGrace); }}
             >
               {#if isCopied("pin")}
-                <span class="sim-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="sim-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -161,7 +161,7 @@
               onclick={(e) => { e.stopPropagation(); doCopy(puk, "puk", "PUK", extendGrace); }}
             >
               {#if isCopied("puk")}
-                <span class="sim-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="sim-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -182,7 +182,7 @@
             onclick={(e) => { e.stopPropagation(); doCopy(rawNumber, "num", zh ? "号码" : "Number", extendGrace); }}
           >
             {#if isCopied("num")}
-              <span class="sim-tick">✓ {clipboardLease.remainingSec}s</span>
+              <span class="sim-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
             {:else}
               <VaultIcon name="copy" size={11} />
             {/if}

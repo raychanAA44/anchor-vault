@@ -124,7 +124,7 @@
             onclick={(e) => { e.stopPropagation(); doCopy(docNumber || docLast4, "doc", zh ? "证件号" : "Doc No.", extendGrace); }}
           >
             {#if isCopied("doc")}
-              <span class="id-tick">✓ {clipboardLease.remainingSec}s</span>
+              <span class="id-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
             {:else}
               <VaultIcon name="copy" size={11} />
             {/if}
@@ -165,7 +165,7 @@
               onclick={(e) => { e.stopPropagation(); doCopy(curAddr.line, `addr:${curAddr.id}`, zh ? "地址" : "Address", extendGrace); }}
             >
               {#if isCopied(`addr:${curAddr.id}`)}
-                <span class="id-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="id-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -180,7 +180,7 @@
                 onclick={(e) => { e.stopPropagation(); doCopy(curAddr.postalCode, `zip:${curAddr.id}`, zh ? "邮编" : "ZIP", extendGrace); }}
               >
                 {#if isCopied(`zip:${curAddr.id}`)}
-                  <span class="id-tick">✓ {clipboardLease.remainingSec}s</span>
+                  <span class="id-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
                 {:else}
                   {curAddr.postalCode}
                 {/if}
