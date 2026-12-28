@@ -7,6 +7,8 @@
     "mobile:dev": "vite --config apps/mobile/vite.config.ts",
     "mobile:build": "vite build --config apps/mobile/vite.config.ts",
     "mobile:check": "svelte-check --tsconfig ./apps/mobile/tsconfig.json",
+    "ux:check:desktop": "node scripts/verify-desktop-ux.mjs",
+    "ux:check:mobile": "node apps/mobile/scripts/verify-mobile-ux.mjs",
     "sidecar:sync": "pwsh -File scripts/sync-sidecars.ps1",
     "tauri": "tauri"
   },

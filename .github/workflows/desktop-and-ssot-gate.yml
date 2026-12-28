@@ -45,6 +45,11 @@ jobs:
       - name: Run SSOT parity & security redline gate
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-ssot-parity.ps1
 
+      - name: Desktop & Mobile static UX redline gates
+        run: |
+          node scripts/verify-desktop-ux.mjs
+          node apps/mobile/scripts/verify-mobile-ux.mjs
+
       - name: Desktop & Mobile svelte-check (0 errors / 0 warnings)
         run: |
           pnpm run check
