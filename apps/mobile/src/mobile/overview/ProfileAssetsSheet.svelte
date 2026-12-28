@@ -70,7 +70,7 @@
     <WalletCardFan inlineOverflowPicker={true} />
 
     <div class="space-y-2">
-      <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">
+      <div class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
         通讯方式（{contacts.length}）
       </div>
       {#each contacts as item (item.id)}

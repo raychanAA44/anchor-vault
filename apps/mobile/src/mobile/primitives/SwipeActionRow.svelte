@@ -74,7 +74,9 @@
   <div class="swipe-main" data-swipe-main onclickcapture={onMainClickCapture}>
     {@render children()}
   </div>
-  <div class="swipe-actions" data-swipe-actions inert={privacyLocked}>
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="swipe-actions" data-swipe-actions inert={privacyLocked} onclick={() => closeActions()}>
     {@render actions()}
   </div>
 </div>

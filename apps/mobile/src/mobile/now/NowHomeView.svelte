@@ -86,13 +86,13 @@
 </script>
 
 <PullToSearchStage onTriggerSearch={() => openSheet("search")}>
-<div class="px-4 pt-2 pb-[114px] space-y-5" data-testid="now-home-view">
+<div class="mobile-page-pad pt-2 space-y-5" data-testid="now-home-view">
   <LiveEventCapsule />
 
   <!-- 首屏核心刚需：高频通行卡 2×2 Bento 前置，412×915 首屏完整可见于 LiquidDock 之上 -->
   <section class="space-y-2.5" data-testid="now-bento-grid">
     <div class="flex items-center justify-between px-0.5">
-      <span class="text-[12px] font-semibold tracking-wider uppercase" style="color: var(--ink-muted);">
+      <span class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
         高频通行卡（{scopedAccounts.length}）
       </span>
       <button
@@ -116,7 +116,7 @@
         <div
           role="button"
           tabindex="0"
-          class="rounded-[var(--mr-card,20px)] p-3.5 flex flex-col justify-between gap-3 text-left specular-card relative overflow-hidden cursor-pointer"
+          class="rounded-[var(--mr-card,24px)] p-3.5 flex flex-col justify-between gap-3 text-left specular-card relative overflow-hidden cursor-pointer"
           style="
             background-color: var(--surface);
             box-shadow: {isCopied ? 'inset 0 0 0 1px var(--accent), var(--card-shadow)' : 'inset 0 1px 0 var(--specular-lip), var(--card-shadow)'};
@@ -198,7 +198,7 @@
             class="h-11 w-11 rounded-2xl flex items-center justify-center shrink-0"
             style="background-color: var(--accent-soft); color: var(--accent);"
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />
               <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
               <circle cx="12" cy="20" r="1" fill="currentColor" />
@@ -209,7 +209,7 @@
               离网 Wi-Fi 码 · {primaryWifi.label}
             </div>
             <div class="text-[12px] mono truncate" style="color: var(--ink-muted);">
-              {formatMaskedValue(primaryWifi.ssid || primaryWifi.label, "generic", mobileState.maskMode)} · 零外网 SVG 扫码直连
+              {formatMaskedValue(primaryWifi.ssid || primaryWifi.label, "generic", mobileState.maskMode)} · 离线扫码直连
             </div>
           </div>
         </div>
@@ -244,7 +244,7 @@
           </div>
         </div>
       </div>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--ink-muted);" shape-rendering="geometricPrecision">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color: var(--ink-muted);" shape-rendering="geometricPrecision">
         <path d="m9 18 6-6-6-6" />
       </svg>
     </button>

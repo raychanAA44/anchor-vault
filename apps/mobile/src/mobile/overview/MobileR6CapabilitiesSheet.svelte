@@ -25,16 +25,16 @@
 
   const R6_ENTRIES: { id: R6SectionId; title: string; sub: string }[] = [
     { id: "passkey", title: "通行密钥", sub: "依赖方 · 算法 · 签名计数（只读）" },
-    { id: "shamir", title: "离线分片", sub: "Shamir 门限分片与纸卡复原" },
+    { id: "shamir", title: "离线分片", sub: "纸卡分片容灾与门限复原" },
     { id: "travel", title: "行程模式", sub: "仅保留安全组 · 激活即物理清除" },
-    { id: "sdjwt", title: "凭证披露查看", sub: "只读 SD-JWT · 离线拆段 · 无外联" },
+    { id: "sdjwt", title: "凭证披露查看", sub: "离线凭证披露查验 · 无外联" },
   ];
 
   const R6_VIEW_META: Record<R6SectionId, { title: string; subtitle: string }> = {
     passkey: { title: "通行密钥", subtitle: "依赖方 · 算法 · 签名计数（只读）" },
-    shamir: { title: "离线分片", subtitle: "Shamir 门限分片与纸卡复原" },
+    shamir: { title: "离线分片", subtitle: "纸卡分片容灾与门限复原" },
     travel: { title: "行程模式", subtitle: "仅保留安全组 · 激活即物理清除" },
-    sdjwt: { title: "凭证披露查看", subtitle: "只读 SD-JWT · 离线拆段 · 无外联" },
+    sdjwt: { title: "凭证披露查看", subtitle: "离线凭证披露查验 · 无外联" },
   };
 
   const isOpen = $derived(mobileState.sheetStack.at(-1) === "r6_capabilities");
@@ -188,6 +188,7 @@
   mode="tray"
   headerLeading={activeView === "overview" ? undefined : backToOverviewLeading}
   onClose={closeSheet}
+  onRequestBack={() => { if (activeView !== "overview") { backToOverview(); return true; } return false; }}
   testId="mobile-r6-capabilities-sheet"
 >
   <div class="space-y-3 pb-5" data-r6-capabilities>
@@ -320,7 +321,7 @@
       {/if}
     </TrayMorphViewport>
 
-    <p class="text-[11.5px] leading-relaxed px-1" style="color: var(--ink-muted);">
+    <p class="text-[12px] leading-relaxed px-1" style="color: var(--ink-muted);">
       退回总览、关闭面板或锁屏将立即清空全部输入与解析结果。
     </p>
   </div>

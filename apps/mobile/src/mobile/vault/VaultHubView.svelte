@@ -23,7 +23,7 @@
   const ledgerSummary = $derived(getScopedLedgerReport(scopeId, mobileState.ledgerCurrency));
 </script>
 
-<div class="px-4 pt-1 pb-[114px] space-y-4" data-testid="vault-hub-view">
+<div class="mobile-page-pad pt-1 space-y-4" data-testid="vault-hub-view">
   <!-- 顶部流体磁吸三态切条 + 实时月支出胶囊（账本态隐藏防同屏重复） -->
   <div class="flex items-center gap-2">
     <div

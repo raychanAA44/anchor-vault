@@ -96,7 +96,7 @@
 >
   <div class="flex items-center justify-between mb-4">
     <div>
-      <div class="text-[12px] uppercase tracking-wider font-semibold" style="color: var(--accent);">
+      <div class="text-[12px] tracking-wider font-semibold" style="color: var(--accent);">
         30 秒主权冷启 · 步骤 {step === 1.5 ? "1.5 / 3" : `${step} / 3`}
       </div>
       <h1 class="text-[18px] font-semibold mt-0.5">
@@ -134,7 +134,7 @@
 
   <TrayMorphViewport viewKey={step} direction={stepDir} testId="coldstart-step-morph">
   {#if step === 1}
-    <div class="rounded-[var(--mr-card,20px)] p-4 space-y-4" style="background-color: var(--surface);">
+    <div class="rounded-[var(--mr-card,24px)] p-4 space-y-4" style="background-color: var(--surface);">
       <p class="text-[13px]" style="color: var(--ink-secondary);">
         设置本地主口令后，系统将离线铸造主密钥并生成唯一 24 词急救短语（零云端留存）。
       </p>
@@ -165,7 +165,7 @@
     </div>
 
   {:else if step === 1.5}
-    <div class="rounded-[var(--mr-card,20px)] p-4 space-y-3.5" style="background-color: var(--surface);">
+    <div class="rounded-[var(--mr-card,24px)] p-4 space-y-3.5" style="background-color: var(--surface);">
       <div class="flex items-center justify-between gap-2">
         <p class="text-[12px]" style="color: var(--ink-secondary);">
           请离线抄写以下 24 词，完成后内存即时清零。
@@ -239,7 +239,7 @@
     </div>
 
   {:else if step === 2}
-    <div class="rounded-[var(--mr-card,20px)] p-4 space-y-4" style="background-color: var(--surface);">
+    <div class="rounded-[var(--mr-card,24px)] p-4 space-y-4" style="background-color: var(--surface);">
       <div class="rounded-[var(--mr-control,12px)] px-3 py-2 text-[12px]" style="background-color: var(--ok-soft); color: var(--ok);">
         24 词恢复短语已验证并从内存彻底清零。
       </div>
@@ -265,7 +265,7 @@
     </div>
 
   {:else}
-    <div class="rounded-[var(--mr-card,20px)] p-5 space-y-4 text-center" style="background-color: var(--surface);">
+    <div class="rounded-[var(--mr-card,24px)] p-5 space-y-4 text-center" style="background-color: var(--surface);">
       <div class="text-[16px] font-semibold">主权金库配置完成</div>
       <p class="text-[13px]" style="color: var(--ink-secondary);">
         已启用 Android 后台纯色防窥幕布、敏感剪贴板 30s 唯一租约与 48 平台 2026 政策库。

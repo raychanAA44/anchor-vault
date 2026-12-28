@@ -24,7 +24,7 @@
 </script>
 
 <header
-  class="ch-header sticky top-0 z-30 w-full px-4 flex items-center justify-between gap-2 m3-effects"
+  class="ch-header sticky top-0 z-30 w-full flex items-center justify-between gap-2 m3-effects"
   data-testid="collapsing-header"
 >
   <!-- 左侧：随滚动平滑收小的大字号主标题（零 JS scroll 监听，CSS scroll() 时间线驱动） -->
@@ -77,7 +77,7 @@
       data-mask-mode={mobileState.maskMode}
       aria-label={mobileState.maskMode === "full" ? "关闭全防窥盾牌" : "开启一键防窥盾牌"}
     >
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
         <path d="M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3Z" />
         {#if mobileState.maskMode === "full"}
           <path d="m9 12 2 2 4-4" />
@@ -95,6 +95,8 @@
     border-bottom: 1px solid transparent;
     padding-top: calc(10px + var(--safe-top));
     padding-bottom: 10px;
+    padding-left: calc(16px + var(--safe-left));
+    padding-right: calc(16px + var(--safe-right));
   }
 
   .ch-header::after {

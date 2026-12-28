@@ -151,7 +151,7 @@
   <!-- 行程模式（Travel Mode） -->
   <div class="space-y-3" data-r6-section="travel">
     <div class="space-y-2">
-      <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">
+      <div class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
         分组安全标记概览（{travelGroups.length}）
       </div>
       {#if travelGroups.length === 0}
@@ -162,7 +162,7 @@
         {#each travelGroups as group (group.id)}
           <div class="flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5" style="min-height: 52px; border-color: var(--hairline); background-color: var(--surface);">
             <span class="text-[13px] font-medium truncate">{group.name}</span>
-            <span class="rounded-lg px-2 py-0.5 text-[11.5px] font-semibold shrink-0" style="background-color: var(--accent-soft); color: var(--accent);">
+            <span class="rounded-lg px-2 py-0.5 text-[12px] font-semibold shrink-0" style="background-color: var(--accent-soft); color: var(--accent);">
               标记待原生确认
             </span>
           </div>
@@ -256,19 +256,19 @@
           <EquilibriumSweep active={true} triggerKey={sdSweepKey} theme={mobileState.theme} />
         {/if}
         <div class="flex flex-wrap gap-1.5">
-          <span class="rounded-lg px-2 py-1 text-[11.5px] font-semibold" style="background-color: var(--warn-soft); color: var(--warn);">
+          <span class="rounded-lg px-2 py-1 text-[12px] font-semibold" style="background-color: var(--warn-soft); color: var(--warn);">
             签名未核验
           </span>
           {#if sdResult.hashVerifiedByRust}
-            <span class="rounded-lg px-2 py-1 text-[11.5px] font-semibold" style="background-color: var(--ok-soft); color: var(--ok);">
+            <span class="rounded-lg px-2 py-1 text-[12px] font-semibold" style="background-color: var(--ok-soft); color: var(--ok);">
               Rust 哈希核验
             </span>
           {:else}
-            <span class="rounded-lg px-2 py-1 text-[11.5px] font-semibold" style="background-color: var(--accent-soft); color: var(--accent);">
+            <span class="rounded-lg px-2 py-1 text-[12px] font-semibold" style="background-color: var(--accent-soft); color: var(--accent);">
               仅本地预览解析
             </span>
           {/if}
-          <span class="rounded-lg px-2 py-1 text-[11.5px] font-semibold mono" style="background-color: var(--surface); color: var(--ink-muted);">
+          <span class="rounded-lg px-2 py-1 text-[12px] font-semibold mono" style="background-color: var(--surface); color: var(--ink-muted);">
             摘要算法 {sdResult.sd_alg}
           </span>
         </div>
@@ -290,7 +290,7 @@
               <span class="text-[12px] font-semibold" style="color: var(--ink-secondary);">
                 披露声明（{sdResult.disclosures.length}）
               </span>
-              <span class="text-[11.5px] mono" style="color: var(--ink-muted);">
+              <span class="text-[12px] mono" style="color: var(--ink-muted);">
                 已匹配 {sdResult.matched_disclosure_count} · 未匹配 {sdResult.unmatched_disclosure_count}
               </span>
             </div>
@@ -304,14 +304,14 @@
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-[13px] font-semibold truncate">{disc.claim_name ?? "未命名声明"}</span>
                   <span
-                    class="rounded-lg px-2 py-0.5 text-[11.5px] font-semibold shrink-0"
+                    class="rounded-lg px-2 py-0.5 text-[12px] font-semibold shrink-0"
                     style="background-color: {disc.matched ? 'var(--ok-soft)' : 'var(--warn-soft)'}; color: {disc.matched ? 'var(--ok)' : 'var(--warn)'};"
                   >
                     {disc.matched ? (sdResult.hashVerifiedByRust ? "哈希已匹配" : "本地摘要一致") : "摘要未匹配"}
                   </span>
                 </div>
                 <div class="text-[12.5px] mono break-all" style="color: var(--ink-secondary);">{claimValueLabel(disc.claim_value)}</div>
-                <div class="text-[11px] mono break-all" style="color: var(--ink-muted);">摘要 {disc.digest_b64u.slice(0, 24)}…</div>
+                <div class="text-[12px] mono break-all" style="color: var(--ink-muted);">摘要 {disc.digest_b64u.slice(0, 24)}…</div>
               </div>
             {/each}
             {#if sdResult.unmatched_digests.length > 0}
@@ -333,11 +333,11 @@
             <div class="space-y-2 pt-2">
               <div class="space-y-1.5">
                 <div class="text-[12px] font-semibold" style="color: var(--ink-secondary);">头部声明</div>
-                <pre class="rounded-xl border px-3.5 py-3 text-[11.5px] mono leading-relaxed whitespace-pre-wrap break-all" style="border-color: var(--hairline); background-color: var(--surface-elevated); color: var(--ink-secondary);">{formatJson(sdResult.issuer_header)}</pre>
+                <pre class="rounded-xl border px-3.5 py-3 text-[12px] mono leading-relaxed whitespace-pre-wrap break-all" style="border-color: var(--hairline); background-color: var(--surface-elevated); color: var(--ink-secondary);">{formatJson(sdResult.issuer_header)}</pre>
               </div>
               <div class="space-y-1.5">
                 <div class="text-[12px] font-semibold" style="color: var(--ink-secondary);">载荷声明</div>
-                <pre class="rounded-xl border px-3.5 py-3 text-[11.5px] mono leading-relaxed whitespace-pre-wrap break-all" style="border-color: var(--hairline); background-color: var(--surface-elevated); color: var(--ink-secondary);">{formatJson(sdResult.issuer_payload)}</pre>
+                <pre class="rounded-xl border px-3.5 py-3 text-[12px] mono leading-relaxed whitespace-pre-wrap break-all" style="border-color: var(--hairline); background-color: var(--surface-elevated); color: var(--ink-secondary);">{formatJson(sdResult.issuer_payload)}</pre>
               </div>
             </div>
           </details>

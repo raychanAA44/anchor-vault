@@ -63,7 +63,7 @@
   <div class="space-y-4 pb-6">
     <!-- 安全与主权备份（与 PC 端设置→备份与同步心智对齐） -->
     <div class="space-y-2">
-      <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">安全与主权备份</div>
+      <div class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">安全与主权备份</div>
       <SovereignMnemonicCard
         bind:this={sovereignCardRef}
         sheetId="sheet:settings-sheet"
@@ -74,7 +74,7 @@
 
     <!-- 双主题切换 -->
     <div class="space-y-2">
-      <div class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">主题外观</div>
+      <div class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">主题外观</div>
       <div class="grid grid-cols-2 gap-2">
         <button
           type="button"

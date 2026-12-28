@@ -8,6 +8,7 @@
     type MobileTab,
   } from "@mobile/stores/mobileState.svelte";
   import { triggerHaptic } from "@mobile/native/androidBridge";
+  import { sharedOverlayCoordinator } from "@anchor/shared-ui";
 
   const tabs: { id: MobileTab; label: string }[] = [
     { id: "now", label: "此刻" },
@@ -29,6 +30,9 @@
   let pressActive = false;
   let longPressOrSwipeFired = false;
   let fanHoverId = $state<string | null>(null);
+  let fanEl = $state<HTMLElement | null>(null);
+  let plusBtnEl = $state<HTMLButtonElement | null>(null);
+  let fanOverlayToken = $state<number | null>(null);
 
   function isEdgeDeadZone(clientX: number): boolean {
     return clientX < 24 || clientX > window.innerWidth - 24;
@@ -140,8 +144,34 @@
     triggerHaptic("heavy");
   }
 
+  // 扇形菜单接入全局 OverlayCoordinator：背景 inert、焦点陷阱与 Esc 退栈
+  $effect(() => {
+    if (mobileState.actionFanOpen && fanEl) {
+      const token = sharedOverlayCoordinator.pushOverlay({
+        id: "dock:action-fan",
+        containerEl: fanEl,
+        invokerEl: plusBtnEl,
+        dismissibleByEsc: true,
+        triggersStageRetreat: true,
+        onRequestClose: () => {
+          mobileState.actionFanOpen = false;
+        },
+      });
+      fanOverlayToken = token;
+      return () => {
+        sharedOverlayCoordinator.popOverlay("dock:action-fan", token);
+        if (fanOverlayToken === token) fanOverlayToken = null;
+      };
+    }
+    return undefined;
+  });
+
   onDestroy(() => {
     if (holdTimer) clearTimeout(holdTimer);
+    if (fanOverlayToken !== null) {
+      sharedOverlayCoordinator.popOverlay("dock:action-fan", fanOverlayToken);
+      fanOverlayToken = null;
+    }
   });
 </script>
 
@@ -157,6 +187,7 @@
   <div
     class="fixed right-4 z-40 flex flex-col items-end gap-2.5"
     style="bottom: calc(86px + var(--safe-bottom));"
+    bind:this={fanEl}
     data-action-fan
     role="menu"
     aria-label="快捷行动菜单"
@@ -172,23 +203,23 @@
         data-fan-action={action.id}
       >
         {#if action.id === "scan-qr"}
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
             <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2" />
             <rect x="7" y="7" width="4" height="4" />
             <rect x="13" y="13" width="4" height="4" />
           </svg>
         {:else if action.id === "register"}
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z" />
           </svg>
         {:else if action.id === "search"}
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
             <circle cx="11" cy="11" r="7" />
             <path d="m20 20-3.5-3.5" />
           </svg>
         {:else}
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
             <rect x="4" y="11" width="16" height="10" rx="2.5" />
             <path d="M8 11V7a4 4 0 0 1 8 0v4" />
           </svg>
@@ -201,8 +232,8 @@
 
 <!-- 悬浮 3+1 液态磨砂底坞（规范唯一允许的第一处精准磨砂位） -->
 <div
-  class="fixed left-4 right-4 z-40 flex items-center justify-between gap-3 pointer-events-none"
-  style="bottom: calc(14px + var(--safe-bottom));"
+  class="fixed z-40 flex items-center justify-between gap-3 pointer-events-none"
+  style="left: calc(16px + var(--safe-left)); right: calc(16px + var(--safe-right)); bottom: calc(14px + var(--safe-bottom));"
   data-testid="liquid-dock"
 >
   <!-- 左侧：3 个高频主核液态磨砂药丸（此刻 | 卡包 | 收件） -->
@@ -233,17 +264,17 @@
         data-nav-tab={tab.id}
       >
         {#if tab.id === "now"}
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2.1" : "1.75"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2" : "1.8"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
             <circle cx="12" cy="12" r="9" />
             <path d="M12 7v5l3 2" />
           </svg>
         {:else if tab.id === "vault"}
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2.1" : "1.75"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2" : "1.8"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
             <rect x="3" y="5" width="18" height="14" rx="3" />
             <path d="M3 10h18" />
           </svg>
         {:else}
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2.1" : "1.75"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={active ? "2" : "1.8"} stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
             <rect x="3" y="5" width="18" height="14" rx="2.5" />
             <path d="m4 7 8 6 8-6" />
           </svg>
@@ -269,11 +300,12 @@
     onpointercancel={onPlusPointerCancel}
     onclick={onPlusClick}
     oncontextmenu={onPlusContextMenu}
+    bind:this={plusBtnEl}
     data-dock-plus-btn
     aria-label="3步无键盘速录（长按或上滑展开快捷菜单）"
     aria-expanded={mobileState.actionFanOpen}
   >
-    <svg class="pointer-events-none" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+    <svg class="pointer-events-none" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
       <path d="M12 5v14M5 12h14" />
     </svg>
   </button>

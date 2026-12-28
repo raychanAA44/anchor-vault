@@ -16,7 +16,7 @@
 
 <section class="space-y-1.5" data-testid={testId} data-inset-grouped-list>
   {#if title}
-    <div class="px-4 text-[12px] font-semibold tracking-wider uppercase" style="color: var(--ink-muted);">
+    <div class="px-4 text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
       {title}
     </div>
   {/if}

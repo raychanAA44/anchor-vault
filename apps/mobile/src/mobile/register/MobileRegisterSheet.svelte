@@ -268,6 +268,7 @@ onClose={() => {
 mobileState.registerOtpDockActive = false;
 closeTopSheet();
 }}
+onRequestBack={() => { if (step > 1) { stepDir = "back"; step = (step - 1) as 1 | 2 | 3; return true; } return false; }}
 testId="register-sheet"
 >
 <div class="space-y-3 pb-4" data-register-workbench data-register-step={step}>
@@ -345,7 +346,7 @@ data-reg-passive-otp-bar
 </div>
 </div>
 </div>
-<div class="w-[126px] shrink-0 flex justify-end" data-reg-passive-otp-copy>
+<div class="min-w-[96px] max-w-[116px] shrink-0 flex justify-end" data-reg-passive-otp-copy>
 <SecretActionPill
 leaseId={`reg_otp:${matchedActiveOtp.message.id}`}
 label="复制码"

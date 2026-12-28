@@ -134,6 +134,7 @@ let unicodeCheckCount = 0;
 let selectCount = 0;
 let overflowXHiddenCount = 0;
 let touch44Count = 0;
+let sub12FontCount = 0;
 for (const file of srcFiles) {
   const raw = fs.readFileSync(file, "utf8");
   const stripped = stripComments(raw, path.extname(file));
@@ -147,11 +148,15 @@ for (const file of srcFiles) {
   if (/min-h-\[44px\]|h-\[44px\]|min-w-\[44px\]|min-height\s*:\s*44px/.test(stripped)) {
     touch44Count += 1;
   }
+  const sub12Utility = stripped.match(/text-\[(?:[0-9]|1[01])(?:\.\d+)?px\]/g) ?? [];
+  const sub12Css = stripped.match(/font-size\s*:\s*(?:[0-9]|1[01])(?:\.\d+)?px/gi) ?? [];
+  sub12FontCount += sub12Utility.length + sub12Css.length;
 }
 check(unicodeCheckCount === 0, `apps/mobile/src: 发现 ${unicodeCheckCount} 处 Unicode \u2713`);
 check(selectCount === 0, `apps/mobile/src: 发现 ${selectCount} 处 select 下拉框`);
 check(overflowXHiddenCount === 0, `apps/mobile/src: 发现 ${overflowXHiddenCount} 处 overflow-x 禁用隐藏`);
 check(touch44Count === 0, `apps/mobile/src: 发现 ${touch44Count} 处 44px 触控热区（须 >= 48px）`);
+check(sub12FontCount === 0, `apps/mobile/src: 发现 ${sub12FontCount} 处 < 12px 微小字号`);
 
 const sizeLimits = [
   ["src/mobile/register/MobileRegisterSheet.svelte", 14000],

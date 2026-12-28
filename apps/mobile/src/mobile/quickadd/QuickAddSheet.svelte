@@ -239,6 +239,7 @@
     clearPendingQrScan();
     closeTopSheet();
   }}
+  onRequestBack={() => { if (step > 1) { stepDir = "back"; step = (step - 1) as Step; return true; } return false; }}
   testId="quick-add-sheet"
 >
   <div class="space-y-4 pb-4" data-quickadd-step={step} data-quickadd-platform={currentSpec?.id}>

@@ -273,9 +273,9 @@
         <div class="rounded-xl border p-3.5 space-y-2" style="border-color: var(--hairline); background-color: var(--surface);" data-r6-paper-card={share.share_index}>
           <div class="flex items-center justify-between gap-2">
             <span class="text-[12.5px] font-semibold">第 {share.share_index} 份 · 门限 {share.threshold} / {share.total_shares}</span>
-            <span class="text-[11px] mono truncate" style="color: var(--ink-muted);">校验 {share.sha256_hex.slice(0, 12)}…</span>
+            <span class="text-[12px] mono truncate" style="color: var(--ink-muted);">校验 {share.sha256_hex.slice(0, 12)}…</span>
           </div>
-          <pre class="text-[11.5px] mono leading-relaxed whitespace-pre-wrap break-all" style="color: var(--ink-secondary);">{share.paper_card}</pre>
+          <pre class="text-[12px] mono leading-relaxed whitespace-pre-wrap break-all" style="color: var(--ink-secondary);">{share.paper_card}</pre>
           <button
             type="button"
             class="touch-target w-full rounded-xl border text-[12.5px] font-semibold m3-press"
