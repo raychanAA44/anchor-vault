@@ -551,7 +551,7 @@
                   aria-label={appState.lang === "zh" ? "隐私复制验证码" : "Copy OTP"}
                 >
                   {#if rowOtpCopied}
-                    <span class="f-mono lease-tick">✓ {clipboardLease.remainingSec}s</span>
+                    <span class="f-mono lease-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
                     {#key clipboardLease.seq}<span class="ov-copy-bar" aria-hidden="true"></span>{/key}
                   {:else}
                     <VaultIcon name="copy" size={12} />

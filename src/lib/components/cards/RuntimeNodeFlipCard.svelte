@@ -139,7 +139,7 @@
               onclick={(e) => triggerCopy(e, "endpoint", endpointRaw, zh ? "端点" : "Endpoint", extendGrace)}
             >
               {#if isCopied("endpoint")}
-                <span class="rn-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="rn-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -160,7 +160,7 @@
               onclick={(e) => triggerCopy(e, "fingerprint", fingerprintValue, fingerprintLabel, extendGrace)}
             >
               {#if isCopied("fingerprint")}
-                <span class="rn-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="rn-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -181,7 +181,7 @@
               onclick={(e) => triggerCopy(e, "secret", "", secretLabel, extendGrace)}
             >
               {#if isCopied("secret")}
-                <span class="rn-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="rn-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}

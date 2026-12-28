@@ -1006,7 +1006,8 @@
   .nhi-honest-empty {
     padding: 8px 10px;
     border-radius: 7px;
-    border: 1px dashed var(--l-2);
+    border: 1px solid var(--l-2);
+    background: var(--bg-2);
     color: var(--t-3);
     font-size: 11.5px;
     line-height: 1.5;

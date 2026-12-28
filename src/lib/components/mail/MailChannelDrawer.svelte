@@ -2,6 +2,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
   import VaultIcon from "../VaultIcon.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import {
     hasTauriRuntime,
@@ -60,6 +61,20 @@
   const channels: MailChannelView[] = $derived(vaultStore.mailChannels ?? []);
   const emailEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "email"));
   const proxyEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "proxy_node"));
+  const mailboxSelectOptions = $derived([
+    { value: "", label: "—" },
+    ...emailEntities.map((em) => ({ value: em.id, label: em.display_name })),
+    ...channels.map((c) => ({ value: c.channel.mailbox_entity_id, label: c.mailbox_address })),
+  ]);
+  const proxySelectOptions = $derived([
+    { value: "", label: `— ${t("mail_proxy_missing")} —` },
+    ...proxyEntities.map((p) => ({ value: p.id, label: p.display_name })),
+  ]);
+  const cacheDaysOptions = $derived([
+    { value: "30", label: appState.lang === "zh" ? "30 天" : "30d" },
+    { value: "90", label: appState.lang === "zh" ? "90 天" : "90d" },
+    { value: "0", label: appState.lang === "zh" ? "仅元数据" : "Meta" },
+  ]);
   const proxyEgressById: Record<string, boolean> = $derived(
     (() => {
       const m: Record<string, boolean> = {};
@@ -567,15 +582,13 @@
         </div>
         <div class="drawer-body">
           <div class="f-lbl">{appState.lang === "zh" ? "邮箱档案" : "Mailbox"}</div>
-          <select class="f-in" bind:value={drawerMailbox} aria-label="mailbox">
-            <option value="">—</option>
-            {#each emailEntities as em (em.id)}
-              <option value={em.id}>{em.display_name}</option>
-            {/each}
-            {#each channels as c (c.channel.id)}
-              <option value={c.channel.mailbox_entity_id}>{c.mailbox_address}</option>
-            {/each}
-          </select>
+          <AnchoredSelect
+            class="f-in"
+            value={drawerMailbox}
+            onchange={(v) => { drawerMailbox = v; }}
+            options={mailboxSelectOptions}
+            ariaLabel="mailbox"
+          />
           <div class="f-lbl">{appState.lang === "zh" ? "通道协议" : "Protocol"}</div>
           <div class="proto-grid-3x2">
             <button class="proto-card" class:on={drawerProto === "imap_readonly"} onclick={() => { drawerProto = "imap_readonly"; }}>
@@ -606,23 +619,26 @@
           {#if drawerProto === "gmail_oauth2" || drawerProto === "outlook_oauth2"}
             {@const drawerProxyEgress = egressBlockedForProxy(drawerProxy.trim() || undefined)}
             <div class="f-lbl">{t("mail_proxy")} · {drawerProxy.trim() ? (appState.lang === "zh" ? "受信出口" : "Trusted egress") : (appState.lang === "zh" ? "未设受信出口" : "No trusted egress")}</div>
-            <select class="f-in" bind:value={drawerProxy} aria-label="proxy">
-              <option value="">— {t("mail_proxy_missing")} —</option>
-              {#each proxyEntities as p (p.id)}
-                <option value={p.id}>{p.display_name}</option>
-              {/each}
-            </select>
+            <AnchoredSelect
+              class="f-in"
+              value={drawerProxy}
+              onchange={(v) => { drawerProxy = v; }}
+              options={proxySelectOptions}
+              ariaLabel="proxy"
+            />
             {#if !drawerProxy.trim()}
               <div class="warn-t">{t("mail_proxy_required")}</div>
             {/if}
             <div class="f-row">
               <div><div class="f-lbl">{appState.lang === "zh" ? "目录" : "Folder"}</div><input class="f-in" bind:value={drawerFolder} placeholder="INBOX" /></div>
               <div><div class="f-lbl">{appState.lang === "zh" ? "缓存窗口" : "Cache"}</div>
-                <select class="f-in" bind:value={drawerCacheDays}>
-                  <option value={30}>{appState.lang === "zh" ? "30 天" : "30d"}</option>
-                  <option value={90}>{appState.lang === "zh" ? "90 天" : "90d"}</option>
-                  <option value={0}>{appState.lang === "zh" ? "仅元数据" : "Meta"}</option>
-                </select>
+                <AnchoredSelect
+                  class="f-in"
+                  value={String(drawerCacheDays)}
+                  onchange={(v) => { drawerCacheDays = Number(v) as 0 | 30 | 90; }}
+                  options={cacheDaysOptions}
+                  ariaLabel={appState.lang === "zh" ? "缓存窗口" : "Cache"}
+                />
               </div>
             </div>
             <details class="oauth-adv">
@@ -682,12 +698,13 @@
           {:else if drawerProto === "cloudflare_worker"}
             {@const cfEgress = egressBlockedForProxy(drawerProxy.trim() || undefined)}
             <div class="f-lbl">{t("mail_proxy")} · {drawerProxy.trim() ? (appState.lang === "zh" ? "受信出口" : "Trusted egress") : (appState.lang === "zh" ? "未设受信出口" : "No trusted egress")}</div>
-            <select class="f-in" bind:value={drawerProxy} aria-label="proxy">
-              <option value="">— {t("mail_proxy_missing")} —</option>
-              {#each proxyEntities as p (p.id)}
-                <option value={p.id}>{p.display_name}</option>
-              {/each}
-            </select>
+            <AnchoredSelect
+              class="f-in"
+              value={drawerProxy}
+              onchange={(v) => { drawerProxy = v; }}
+              options={proxySelectOptions}
+              ariaLabel="proxy"
+            />
             {#if !drawerProxy.trim()}
               <div class="warn-t">{t("mail_proxy_required")}</div>
             {:else if cfEgress !== true}
@@ -707,11 +724,13 @@
             <div class="f-row">
               <div><div class="f-lbl">{appState.lang === "zh" ? "目录" : "Folder"}</div><input class="f-in" bind:value={drawerFolder} placeholder="INBOX" /></div>
               <div><div class="f-lbl">{appState.lang === "zh" ? "缓存窗口" : "Cache"}</div>
-                <select class="f-in" bind:value={drawerCacheDays}>
-                  <option value={30}>{appState.lang === "zh" ? "30 天" : "30d"}</option>
-                  <option value={90}>{appState.lang === "zh" ? "90 天" : "90d"}</option>
-                  <option value={0}>{appState.lang === "zh" ? "仅元数据" : "Meta"}</option>
-                </select>
+                <AnchoredSelect
+                  class="f-in"
+                  value={String(drawerCacheDays)}
+                  onchange={(v) => { drawerCacheDays = Number(v) as 0 | 30 | 90; }}
+                  options={cacheDaysOptions}
+                  ariaLabel={appState.lang === "zh" ? "缓存窗口" : "Cache"}
+                />
               </div>
             </div>
           {:else if drawerProto !== "eml_import"}
@@ -724,12 +743,13 @@
             <div class="f-lbl">{appState.lang === "zh" ? "应用专用密码（本地加密保存）" : "App password (encrypted locally)"}</div>
             <input class="f-in" type="password" bind:value={drawerSecret} autocomplete="new-password" />
             <div class="f-lbl">{t("mail_proxy")}</div>
-            <select class="f-in" bind:value={drawerProxy}>
-              <option value="">— {t("mail_proxy_missing")} —</option>
-              {#each proxyEntities as p (p.id)}
-                <option value={p.id}>{p.display_name}</option>
-              {/each}
-            </select>
+            <AnchoredSelect
+              class="f-in"
+              value={drawerProxy}
+              onchange={(v) => { drawerProxy = v; }}
+              options={proxySelectOptions}
+              ariaLabel="proxy"
+            />
             {#if drawerProto === "imap_readonly" && !drawerProxy.trim()}
               <div class="warn-t">{t("mail_proxy_required")}</div>
             {/if}
@@ -788,7 +808,6 @@
     width: 100%; height: 30px; background: var(--bg-in); border: 1px solid transparent;
     color: var(--t-1); border-radius: 7px; padding: 2px 9px; font-size: 12px; outline: none;
   }
-  select.f-in { height: 30px; }
   input[type="file"].f-in { height: auto; padding: 5px; }
   .f-in:focus { border-color: var(--gold); }
   .f-row { display: grid; grid-template-columns: 1fr 90px; gap: 8px; }

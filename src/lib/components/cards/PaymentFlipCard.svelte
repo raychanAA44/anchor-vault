@@ -152,7 +152,7 @@
               onclick={(e) => { e.stopPropagation(); triggerCopy("pan", zh ? "卡号" : "PAN", extendGrace); }}
             >
               {#if isCopied("pan")}
-                <span class="pc-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="pc-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -173,7 +173,7 @@
               onclick={(e) => { e.stopPropagation(); triggerCopy("cvv", "CVV", extendGrace); }}
             >
               {#if isCopied("cvv")}
-                <span class="pc-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="pc-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -194,7 +194,7 @@
               onclick={(e) => { e.stopPropagation(); triggerCopy("zip", zh ? "邮编" : "ZIP", extendGrace); }}
             >
               {#if isCopied("zip")}
-                <span class="pc-tick">✓ {clipboardLease.remainingSec}s</span>
+                <span class="pc-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
               {:else}
                 <VaultIcon name="copy" size={11} />
               {/if}
@@ -215,7 +215,7 @@
             onclick={(e) => { e.stopPropagation(); triggerCopy("exp", zh ? "效期" : "EXP", extendGrace); }}
           >
             {#if isCopied("exp")}
-              <span class="pc-tick">✓ {clipboardLease.remainingSec}s</span>
+              <span class="pc-tick"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardLease.remainingSec}s</span>
             {:else}
               <VaultIcon name="copy" size={11} />
             {/if}
@@ -289,7 +289,7 @@
     max-width: 55%;
   }
 
-  /* 背面排版：独立行 + 定宽复制槽（48px），触发 ✓ 30s 时 0px 位移零截断 */
+  /* 背面排版：独立行 + 定宽复制槽（48px），触发成功态 30s 时 0px 位移零截断 */
   .pc-stripe {
     height: 14px;
     margin: -2px -14px 3px;

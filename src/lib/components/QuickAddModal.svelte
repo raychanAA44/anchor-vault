@@ -24,6 +24,7 @@
   import { generatePasswordForPlatform, validatePasswordForPlatform } from "../register/password";
   import { formatMaskedValue } from "../vault/masking";
   import BrandLogo from "./shared/BrandLogo.svelte";
+  import AnchoredSelect from "./shared/AnchoredSelect.svelte";
   import PaymentCardInput from "./shared/PaymentCardInput.svelte";
   import VaultIcon from "./VaultIcon.svelte";
   import type {
@@ -423,11 +424,14 @@
             {#if vaultStore.profiles.length > 1 || samePlatformCount >= 1}
               <label class="qa-prof-bind">
                 <span class="qa-prof-k">{zh ? "档案" : "Profile"}</span>
-                <select class="qa-select" bind:value={targetProfileId} aria-label={zh ? "归属档案" : "Target profile"}>
-                  {#each vaultStore.profiles as prof (prof.id)}
-                    <option value={prof.id}>{prof.name}</option>
-                  {/each}
-                </select>
+                <AnchoredSelect
+                  class="qa-select"
+                  size="sm"
+                  value={targetProfileId}
+                  onchange={(v) => { targetProfileId = v; }}
+                  options={vaultStore.profiles.map((prof) => ({ value: prof.id, label: prof.name }))}
+                  ariaLabel={zh ? "归属档案" : "Target profile"}
+                />
               </label>
             {/if}
           </div>
@@ -447,19 +451,23 @@
             <div class="qa-row-2">
               <label class="qa-field">
                 <span>{zh ? "一级域" : "Domain"}</span>
-                <select class="qa-input" bind:value={customDomain}>
-                  {#each SERVICE_DOMAINS as d (d.id)}
-                    <option value={d.id}>{zh ? d.label_zh : d.label_en}</option>
-                  {/each}
-                </select>
+                <AnchoredSelect
+                  class="qa-input"
+                  value={customDomain}
+                  onchange={(v) => { customDomain = v as ServiceDomain; }}
+                  options={SERVICE_DOMAINS.map((d) => ({ value: d.id, label: zh ? d.label_zh : d.label_en }))}
+                  ariaLabel={zh ? "一级域" : "Domain"}
+                />
               </label>
               <label class="qa-field">
                 <span>{zh ? "二级子类" : "Subcategory"}</span>
-                <select class="qa-input" bind:value={customSub}>
-                  {#each activeSubOptions as s (s.id)}
-                    <option value={s.id}>{zh ? s.label_zh : s.label_en}</option>
-                  {/each}
-                </select>
+                <AnchoredSelect
+                  class="qa-input"
+                  value={customSub}
+                  onchange={(v) => { customSub = v as ServiceSubcategory; }}
+                  options={activeSubOptions.map((s) => ({ value: s.id, label: zh ? s.label_zh : s.label_en }))}
+                  ariaLabel={zh ? "二级子类" : "Subcategory"}
+                />
               </label>
             </div>
           {/if}
@@ -584,12 +592,16 @@
                 <div class="qa-row-2">
                   <label class="qa-field">
                     <span>{zh ? "绑定支付卡" : "Payment Card"}</span>
-                    <select class="qa-input" bind:value={paymentMethodId}>
-                      <option value="">{zh ? "暂不绑定" : "None"}</option>
-                      {#each (hasTauriRuntime() ? vaultStore.hydratedCards.map((c) => ({ id: c.id, label: `${c.bank_name} •••• ${c.last4}` })) : createPreviewCardOptions().slice(0, 2)) as cardOpt (cardOpt.id)}
-                        <option value={cardOpt.id}>{cardOpt.label}</option>
-                      {/each}
-                    </select>
+                    <AnchoredSelect
+                      class="qa-input"
+                      value={paymentMethodId}
+                      onchange={(v) => { paymentMethodId = v; }}
+                      options={[
+                        { value: "", label: zh ? "暂不绑定" : "None" },
+                        ...(hasTauriRuntime() ? vaultStore.hydratedCards.map((c) => ({ id: c.id, label: `${c.bank_name} •••• ${c.last4}` })) : createPreviewCardOptions().slice(0, 2)).map((cardOpt) => ({ value: cardOpt.id, label: cardOpt.label })),
+                      ]}
+                      ariaLabel={zh ? "绑定支付卡" : "Payment Card"}
+                    />
                   </label>
                   <label class="qa-field">
                     <span>{zh ? "原始登录名（找回用）" : "Original Login ID"}</span>
@@ -638,18 +650,32 @@
                   </label>
                   {#if billingEnabled}
                     <div class="qa-bill-inputs">
-                      <select class="qa-input-sm" bind:value={billingCycle}>
-                        <option value="monthly">{zh ? "月付" : "Monthly"}</option>
-                        <option value="yearly">{zh ? "年付" : "Yearly"}</option>
-                        <option value="quarterly">{zh ? "季付" : "Quarterly"}</option>
-                      </select>
-                      <select class="qa-input-sm f-mono" bind:value={billingCurrency}>
-                        <option value="CNY">CNY</option>
-                        <option value="USD">USD</option>
-                        <option value="JPY">JPY</option>
-                        <option value="EUR">EUR</option>
-                        <option value="HKD">HKD</option>
-                      </select>
+                      <AnchoredSelect
+                        class="qa-input-sm"
+                        size="sm"
+                        value={billingCycle}
+                        onchange={(v) => { billingCycle = v as BillingCycle; }}
+                        options={[
+                          { value: "monthly", label: zh ? "月付" : "Monthly" },
+                          { value: "yearly", label: zh ? "年付" : "Yearly" },
+                          { value: "quarterly", label: zh ? "季付" : "Quarterly" },
+                        ]}
+                        ariaLabel={zh ? "计费周期" : "Billing cycle"}
+                      />
+                      <AnchoredSelect
+                        class="qa-input-sm f-mono"
+                        size="sm"
+                        value={billingCurrency}
+                        onchange={(v) => { billingCurrency = v as CurrencyCode; }}
+                        options={[
+                          { value: "CNY", label: "CNY" },
+                          { value: "USD", label: "USD" },
+                          { value: "JPY", label: "JPY" },
+                          { value: "EUR", label: "EUR" },
+                          { value: "HKD", label: "HKD" },
+                        ]}
+                        ariaLabel={zh ? "计费币种" : "Billing currency"}
+                      />
                       <input class="qa-input-sm f-mono" type="number" min="0" step="0.01" bind:value={billingAmountMajor} />
                     </div>
                   {/if}
@@ -882,7 +908,7 @@
     align-items: center;
     gap: 12px;
     padding: 14px;
-    border: 1px dashed var(--l-g);
+    border: 1px solid var(--l-g);
     border-radius: 10px;
     background: var(--bg-in);
   }
@@ -922,16 +948,9 @@
     font-size: 0.78rem;
     color: var(--t-3);
   }
-  .qa-select {
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 7px;
-    border: 1px solid transparent;
-    background: var(--bg-3);
-    color: var(--t-1);
-    font-size: 0.8rem;
+  .qa-prof-bind :global(.as-root) {
+    width: auto;
   }
-
   .qa-auth-chips {
     display: inline-flex;
     gap: 2px;
@@ -1125,6 +1144,10 @@
   .qa-bill-inputs {
     display: flex;
     gap: 6px;
+  }
+  .qa-bill-inputs :global(.as-root) {
+    width: 82px;
+    flex: 0 0 82px;
   }
   .qa-input-sm {
     height: 28px;
