@@ -45,7 +45,6 @@
   import ViewGraph from "./ViewGraph.svelte";
   import { nhiState, refreshNhiLedger } from "../stores/nhiState.svelte";
   import { navigationStore } from "../stores/navigationStore.svelte";
-  import { tick } from "svelte";
   import type { QuickAddAccountRecord, ServiceDomain } from "../types";
 
   const zh = $derived(appState.lang === "zh");
@@ -73,6 +72,7 @@
   let selectedBaseItemId = $state<string>(hasTauriRuntime() ? "" : "card_1");
   let archiveExpanded = $state(false);
   let recoveryOpen = $state(false);
+  let recoveryInitialTab = $state<"account" | "sovereign">("account");
   let historyOpen = $state(false);
   let billingOpenTrigger = $state(false);
   let baseCardFlipped = $state(false);
@@ -290,15 +290,12 @@
       null,
   );
 
-  // ⌘K 直达主权容灾分页：消费一次性请求并自动切至 sovereign 分页。
+  // ⌘K 直达主权容灾分页：消费一次性请求并显式透传 initialTab 至抽屉。
   $effect(() => {
     if (navigationStore.recoveryKitSovereignOpenSeq <= 0 || appState.locked) return;
     navigationStore.recoveryKitSovereignOpenSeq = 0;
+    recoveryInitialTab = "sovereign";
     recoveryOpen = true;
-    void tick().then(() => tick()).then(() => {
-      const tab = document.querySelectorAll('[data-rk-drawer] .rk-tabs button[role="tab"]')[1];
-      if (tab instanceof HTMLButtonElement && !tab.classList.contains("is-active")) tab.click();
-    });
   });
 
   // 同平台兄弟账号列表（驱动 FocusCardDeck）
@@ -947,7 +944,7 @@
                   type="button"
                   class="vv-act-btn gold"
                   data-open-recovery="true"
-                  onclick={() => { recoveryOpen = true; }}
+                  onclick={() => { recoveryInitialTab = "account"; recoveryOpen = true; }}
                 >
                   <VaultIcon name="shield" size={12} />
                   <span>{zh ? "找回与支持" : "Recovery"}</span>
@@ -1049,6 +1046,7 @@
   <RecoveryKitDrawer
     open={recoveryOpen}
     account={selectedAccount}
+    initialTab={recoveryInitialTab}
     onClose={() => { recoveryOpen = false; }}
     onSelectAccount={jumpToAccount}
   />

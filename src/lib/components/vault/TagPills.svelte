@@ -3,6 +3,7 @@
 -->
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
+  import { isImeComposing } from "../../attachments/uxGuards";
   import VaultIcon from "../VaultIcon.svelte";
 
   let {
@@ -52,6 +53,7 @@
   }
 
   function onKeydown(e: KeyboardEvent): void {
+    if (isImeComposing(e)) return;
     if (e.key === "Enter" || e.key === "," || e.key === "，") {
       e.preventDefault();
       addTag(draft);

@@ -12,6 +12,7 @@
   } from "../windowMode";
   import { isMac } from "../platform";
   import { getBiometricStatusV6, type BiometricStatusDto } from "../ipc/v6Bridge";
+  import { isImeComposing } from "../attachments/uxGuards";
   import VaultIcon from "./VaultIcon.svelte";
   import {
     bootstrap,
@@ -941,7 +942,7 @@
               aria-label={t("lock_placeholder")}
               oninput={(e) => handlePassInput(e.currentTarget.value)}
               onkeydown={(e) => {
-                if (e.key === "Enter") { e.preventDefault(); void unlock(); }
+                if (e.key === "Enter") { if (isImeComposing(e)) return; e.preventDefault(); void unlock(); }
                 else if (e.key === "Escape") { e.preventDefault(); handleHudEscape(); }
               }}
             />
@@ -1061,7 +1062,7 @@
                 type="password"
                 bind:value={confirmNewPass}
                 placeholder={zh ? "确认新口令" : "Confirm new passphrase"}
-                onkeydown={(e) => { if (e.key === "Enter") void unlockByRecovery(); }}
+                onkeydown={(e) => { if (e.key === "Enter" && !isImeComposing(e)) void unlockByRecovery(); }}
               />
             </div>
             {#if errorMsg}

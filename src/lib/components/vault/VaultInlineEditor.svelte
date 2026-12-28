@@ -233,7 +233,7 @@
           role="button"
           tabindex="0"
           ondblclick={() => startEdit("display_name", account.display_name)}
-          onkeydown={(e) => e.key === "Enter" && startEdit("display_name", account.display_name)}
+          onkeydown={(e) => !isImeComposing(e) && e.key === "Enter" && startEdit("display_name", account.display_name)}
         >
           {account.display_name}
         </span>
@@ -272,7 +272,7 @@
           role="button"
           tabindex="0"
           ondblclick={() => startEdit("login_identifier", account.login_identifier ?? "")}
-          onkeydown={(e) => e.key === "Enter" && startEdit("login_identifier", account.login_identifier ?? "")}
+          onkeydown={(e) => !isImeComposing(e) && e.key === "Enter" && startEdit("login_identifier", account.login_identifier ?? "")}
         >
           {account.login_identifier
             ? formatMaskedValue(
@@ -334,7 +334,7 @@
             role="button"
             tabindex="0"
             ondblclick={() => startEdit("password_value", account.password_value ?? "")}
-            onkeydown={(e) => e.key === "Enter" && startEdit("password_value", account.password_value ?? "")}
+            onkeydown={(e) => !isImeComposing(e) && e.key === "Enter" && startEdit("password_value", account.password_value ?? "")}
           >
             {account.password_value
               ? formatMaskedValue(account.password_value, "password", appState.maskingMode)
@@ -393,7 +393,7 @@
           role="button"
           tabindex="0"
           ondblclick={() => startEdit("original_login_id", account.original_login_id ?? "")}
-          onkeydown={(e) => e.key === "Enter" && startEdit("original_login_id", account.original_login_id ?? "")}
+          onkeydown={(e) => !isImeComposing(e) && e.key === "Enter" && startEdit("original_login_id", account.original_login_id ?? "")}
         >
           {account.original_login_id || "—"}
         </span>
@@ -433,7 +433,7 @@
           role="button"
           tabindex="0"
           ondblclick={() => startEdit("note", noteValue)}
-          onkeydown={(e) => e.key === "Enter" && startEdit("note", noteValue)}
+          onkeydown={(e) => !isImeComposing(e) && e.key === "Enter" && startEdit("note", noteValue)}
         >
           {noteValue || (zh ? "点击补充备注" : "Click to add note")}
         </span>

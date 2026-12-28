@@ -27,6 +27,7 @@
     type QuickAccessTotpPreviewDto,
   } from "../../ipc/r5QuickBridge";
   import CountdownNumber from "../../shared-ux/shared-ui/primitives/CountdownNumber.svelte";
+  import { isImeComposing } from "../../attachments/uxGuards";
 
   let qaState = $state<QuickAccessStateDto | null>(null);
   let query = $state("");
@@ -333,7 +334,7 @@
       void handleCopy(current, "av_pointer");
       return;
     }
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+    if (ev.key === "Enter" && !isImeComposing(ev) && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
       if (isFullMask) {
         void handleCopy(current, "av_pointer");

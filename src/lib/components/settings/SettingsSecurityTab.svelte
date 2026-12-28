@@ -10,6 +10,7 @@
   import { checkPassphraseStrength, getEnvelopeInfo, getSecurityPrefs, privateCopy, hasTauriRuntime, listSnapshots, prepareRotationChallenge, refreshSecurityStatus, rotateMasterKey, updateLifecyclePrefsV6, updateSecurityPrefs, vaultStore } from "../../stores/vaultStore.svelte";
   import type { CheckPassphraseStrengthResponse, SecurityPrefs, VaultRotateMasterKeyResponse } from "../../types";
   import { t } from "../../i18n";
+  import { isImeComposing } from "../../attachments/uxGuards";
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import RecoveryFlipCard, { type RecoveryReauthRequest, type RecoveryReauthResult } from "../cards/RecoveryFlipCard.svelte";
   import SettingsR6SpendPrivacySection from "./SettingsR6SpendPrivacySection.svelte";
@@ -608,7 +609,7 @@
                 bind:value={biometricPassphrase}
                 autocomplete="current-password"
                 placeholder={appState.lang === "zh" ? "输入当前主口令" : "Current master passphrase"}
-                onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void confirmBiometricEnroll(); } }}
+                onkeydown={(e) => { if (e.key === "Enter" && !isImeComposing(e)) { e.preventDefault(); void confirmBiometricEnroll(); } }}
               />
             </label>
             {#if biometricError}
