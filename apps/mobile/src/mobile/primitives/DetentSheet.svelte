@@ -19,6 +19,7 @@
     subtitle = "",
     initialDetent = 65 as Detent,
     onClose,
+    onRequestBack,
     onSessionChange,
     testId = "detent-sheet",
     mode = "detent",
@@ -30,6 +31,7 @@
     subtitle?: string;
     initialDetent?: Detent;
     onClose: () => void;
+    onRequestBack?: () => boolean;
     onSessionChange?: (token: number | null) => void;
     testId?: string;
     mode?: "detent" | "tray";
@@ -252,21 +254,32 @@
       dragSamples = [];
       activePointerId = null;
       cancelSettling();
-      const token = sharedOverlayCoordinator.pushOverlay({
-        id: overlayId,
-        containerEl: dialogEl,
-        invokerEl: document.activeElement instanceof HTMLElement ? document.activeElement : null,
-        dismissibleByEsc: true,
-        triggersStageRetreat: true,
-        onRequestClose: () => {
-          onClose();
-        },
-      });
-      activeSessionToken = token;
-      onSessionChange?.(token);
+      const invokerEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const registerOverlaySession = (): number => {
+        const token = sharedOverlayCoordinator.pushOverlay({
+          id: overlayId,
+          containerEl: dialogEl,
+          invokerEl,
+          dismissibleByEsc: true,
+          triggersStageRetreat: true,
+          onRequestClose: () => {
+            if (onRequestBack?.()) {
+              registerOverlaySession();
+              return;
+            }
+            onClose();
+          },
+        });
+        activeSessionToken = token;
+        onSessionChange?.(token);
+        return token;
+      };
+      registerOverlaySession();
       return () => {
-        sharedOverlayCoordinator.popOverlay(overlayId, token);
-        if (activeSessionToken === token) {
+        const token = activeSessionToken;
+        if (token !== null) {
+          sharedOverlayCoordinator.popOverlay(overlayId, token);
           activeSessionToken = null;
           onSessionChange?.(null);
         }
@@ -555,11 +568,11 @@
                   data-sheet-detent-toggle
                 >
                   {#if detent === 92}
-                    <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+                    <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
                       <path d="m7 10 5 5 5-5" />
                     </svg>
                   {:else}
-                    <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+                    <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
                       <path d="m7 14 5-5 5 5" />
                     </svg>
                   {/if}
@@ -573,7 +586,7 @@
                 aria-label="关闭"
                 data-sheet-close
               >
-                <svg class="pointer-events-none" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+                <svg class="pointer-events-none" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
               </button>

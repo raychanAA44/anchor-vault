@@ -150,12 +150,12 @@
 <div class="space-y-4" data-testid="vault-ledger-tab" data-ledger-currency={currency}>
   <!-- 1. 多币种 KPI 主卡 -->
   <section
-    class="rounded-[var(--mr-card,20px)] p-4 space-y-3.5 specular-card"
+    class="rounded-[var(--mr-card,24px)] p-4 space-y-3.5 specular-card"
     style="background-color: var(--surface);"
     data-ledger-kpi
   >
     <div class="flex items-center justify-between gap-2">
-      <span class="text-[12px] font-semibold uppercase tracking-wider" style="color: var(--ink-muted);">
+      <span class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
         月均经常性支出
       </span>
       <span class="text-[12px] font-semibold mono" style="color: var(--accent);">
@@ -189,7 +189,7 @@
 
   <!-- 2. 6 大服务域支出环图 + 精确付费下钻 -->
   <section
-    class="rounded-[var(--mr-card,20px)] p-4 space-y-3.5 specular-card"
+    class="rounded-[var(--mr-card,24px)] p-4 space-y-3.5 specular-card"
     style="background-color: var(--surface);"
     data-ledger-donut-card
   >
@@ -363,7 +363,7 @@
 
   <!-- 3. 单卡月度扣款负荷（与 mobileAssetsStore 严格同源） -->
   <section
-    class="rounded-[var(--mr-card,20px)] p-4 space-y-2.5 specular-card"
+    class="rounded-[var(--mr-card,24px)] p-4 space-y-2.5 specular-card"
     style="background-color: var(--surface);"
     data-ledger-card-loads
   >
@@ -441,7 +441,7 @@
 
   <!-- 4. 未来 30 天续费时间轴 -->
   <section
-    class="rounded-[var(--mr-card,20px)] p-4 space-y-2.5 specular-card"
+    class="rounded-[var(--mr-card,24px)] p-4 space-y-2.5 specular-card"
     style="background-color: var(--surface);"
     data-ledger-upcoming
   >

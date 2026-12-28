@@ -90,7 +90,7 @@
 <div
   role="button"
   tabindex="0"
-  class="rounded-[var(--mr-card,20px)] {compact ? 'px-3.5 py-2.5' : 'p-3.5'} flex items-center justify-between gap-2.5 text-left specular-card relative overflow-hidden m3-press cursor-pointer"
+  class="rounded-[var(--mr-card,24px)] {compact ? 'px-3.5 py-2.5' : 'p-3.5'} flex items-center justify-between gap-2.5 text-left specular-card relative overflow-hidden m3-press cursor-pointer"
   style="
     background-color: var(--surface);
     box-shadow: {cardVariant === 'engineering' ? `inset 3px 0 0 ${brandHex}, inset 0 1px 0 var(--specular-lip), var(--card-shadow)` : 'inset 0 1px 0 var(--specular-lip), var(--card-shadow)'};
@@ -165,7 +165,7 @@
       }}
       data-pass-rebind-btn={account.id}
     >
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" shape-rendering="geometricPrecision">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" shape-rendering="geometricPrecision">
         <circle cx="12" cy="6" r="1.4" fill="currentColor" />
         <circle cx="12" cy="12" r="1.4" fill="currentColor" />
         <circle cx="12" cy="18" r="1.4" fill="currentColor" />

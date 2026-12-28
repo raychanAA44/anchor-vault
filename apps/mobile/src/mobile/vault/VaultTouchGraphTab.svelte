@@ -506,7 +506,7 @@
   <!-- 3. 100% 零遮挡矢量交互画布 -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    class="relative rounded-[var(--mr-card,20px)] overflow-hidden select-none touch-none"
+    class="relative rounded-[var(--mr-card,24px)] overflow-hidden select-none touch-none"
     style="
       background-color: var(--surface);
       height: {Math.max(460, graphData.svgH + 16)}px;
@@ -550,7 +550,7 @@
       >
         −
       </button>
-      <span class="text-[11.5px] font-semibold mono min-w-[38px] text-center" style="color: var(--ink);">
+      <span class="text-[12px] font-semibold mono min-w-[38px] text-center" style="color: var(--ink);">
         {Math.round(zoom * 100)}%
       </span>
       <button

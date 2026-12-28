@@ -121,7 +121,7 @@
 </script>
 
 <div
-  class="rounded-[var(--mr-card,20px)] px-3 pt-2.5 pb-3 space-y-1.5"
+  class="rounded-[var(--mr-card,24px)] px-3 pt-2.5 pb-3 space-y-1.5"
   style="
     background-color: var(--surface-elevated);
   "
@@ -203,7 +203,7 @@
         cy={ax.pt.y}
         r={ax.activeCount > 0 ? "4.5" : "3.5"}
         fill={dotColor}
-        stroke={isLight ? "#F5F1E8" : "#141417"}
+        stroke="var(--surface)"
         stroke-width="1.5"
         data-radar-axis={ax.rule}
         data-radar-integrity={ax.integrity.toFixed(2)}
@@ -226,7 +226,7 @@
       cx={CX}
       cy={CY}
       r="24"
-      fill={isLight ? "#F5F1E8" : "#111114"}
+      fill="var(--surface)"
       stroke={accentColor}
       stroke-width="1.6"
     />
@@ -246,7 +246,7 @@
       x={CX}
       y={CY + 15}
       text-anchor="middle"
-      fill={isLight ? "#4A443C" : "#B0ABA2"}
+      fill="var(--ink-secondary)"
       font-size="12"
       font-weight="600"
     >

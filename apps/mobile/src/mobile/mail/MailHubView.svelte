@@ -137,10 +137,10 @@
   }
 </script>
 
-<div class="px-4 pt-2 pb-28 space-y-3" data-testid="mail-hub-view">
+<div class="mobile-page-pad pt-2 space-y-3" data-testid="mail-hub-view">
   <!-- 1. 移动端隔离邮箱通道条（仅 OAuth / IMAP / Cloudflare Routing，0 Proton Bridge） -->
   <section
-    class="rounded-[var(--mr-card,20px)] p-3.5 space-y-2.5"
+    class="rounded-[var(--mr-card,24px)] p-3.5 space-y-2.5"
     style="background-color: var(--surface);"
     data-mail-channel-bar
   >
@@ -183,9 +183,9 @@
             <div class="text-[12px] font-semibold mono">{ch.mailbox_address}</div>
             <div class="text-[12px]" style="color: {hasProxy ? 'var(--ink-muted)' : 'var(--warn)'};">
               {#if hasProxy}
-                IMAP · {ch.proxy_name}
+                独立代理 · {ch.proxy_name}
               {:else}
-                IMAP · 无代理
+                直连通道 · 无独立代理
               {/if}
             </div>
           </div>
@@ -213,7 +213,7 @@
   <!-- 2. 系统 VPN 代理隔离警示条（仅在系统 VPN 活跃且存在代理绑定邮箱时显现） -->
   {#if mobileState.systemVpnActive && hasProxyBoundChannel}
     <section
-      class="rounded-[var(--mr-card,20px)] px-3.5 py-3 flex items-center justify-between gap-2.5"
+      class="rounded-[var(--mr-card,24px)] px-3.5 py-3 flex items-center justify-between gap-2.5"
       style="background-color: var(--warn-soft);"
       data-mail-vpn-warning
     >
@@ -272,7 +272,7 @@
   <div class="space-y-2.5" data-mail-list>
     {#if filteredMessages.length === 0}
       <div
-        class="rounded-[var(--mr-card,20px)] p-6 text-center text-[13px]"
+        class="rounded-[var(--mr-card,24px)] p-6 text-center text-[13px]"
         style="background-color: var(--surface); color: var(--ink-muted);"
       >
         当前筛选下暂无邮件记录
@@ -295,7 +295,7 @@
         testId={`mail-swipe-${item.message.id}`}
       >
       <div
-        class="rounded-[var(--mr-card,20px)] p-3.5 space-y-2.5"
+        class="rounded-[var(--mr-card,24px)] p-3.5 space-y-2.5"
         style="
           background-color: var(--surface);
         "
@@ -375,7 +375,7 @@
               </span>
             </div>
             <div
-              class="w-[132px] shrink-0 flex justify-end whitespace-nowrap"
+              class="min-w-[96px] max-w-[116px] shrink-0 flex justify-end whitespace-nowrap"
               role="presentation"
               onclick={(e) => e.stopPropagation()}
               onkeydown={(e) => e.stopPropagation()}

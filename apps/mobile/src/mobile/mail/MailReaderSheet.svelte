@@ -219,7 +219,7 @@
       <!-- 2. 单租约 OTP 直拷卡 -->
       {#if mailItem.otp_active && mailItem.otp_masked_hint}
         <div
-          class="rounded-[var(--mr-card,20px)] p-3.5 flex items-center justify-between gap-3"
+          class="rounded-[var(--mr-card,24px)] p-3.5 flex items-center justify-between gap-3"
           style="background-color: var(--surface-well, var(--bg));"
           data-reader-otp-card
         >
@@ -229,7 +229,7 @@
               {isFullShield ? "••• •••" : mailItem.otp_masked_hint}
             </div>
           </div>
-          <div class="w-[126px] shrink-0 flex justify-end" data-reader-copy-otp>
+          <div class="min-w-[96px] max-w-[116px] shrink-0 flex justify-end" data-reader-copy-otp>
             <SecretActionPill
               leaseId={readerOtpLeaseId}
               label="复制验证码"
@@ -248,7 +248,7 @@
       <!-- 3. MailAssetBridge 桥接卡（账单原子入库记账 / 未纳管双钮） -->
       {#if billingMeta}
         <div
-          class="rounded-[var(--mr-card,20px)] p-3.5 space-y-2.5"
+          class="rounded-[var(--mr-card,24px)] p-3.5 space-y-2.5"
           style="
             background-color: {isBillingSynced ? 'var(--ok-soft)' : 'var(--surface-elevated)'};
           "
@@ -295,7 +295,7 @@
         </div>
       {:else if isUnmanaged}
         <div
-          class="rounded-[var(--mr-card,20px)] p-3.5 space-y-2.5"
+          class="rounded-[var(--mr-card,24px)] p-3.5 space-y-2.5"
           style="background-color: var(--surface-elevated);"
           data-mail-unmanaged-bridge
         >
@@ -361,7 +361,7 @@
 
       <!-- 5. 净化正文阅读与远图/源码二级确认 -->
       <div
-        class="rounded-[var(--mr-card,20px)] p-4 space-y-3"
+        class="rounded-[var(--mr-card,24px)] p-4 space-y-3"
         style="background-color: var(--surface-elevated);"
       >
         <div class="text-[13px] leading-relaxed whitespace-pre-wrap" style="color: var(--ink);">

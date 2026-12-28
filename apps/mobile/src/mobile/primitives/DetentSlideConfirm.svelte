@@ -140,11 +140,11 @@
       class="absolute left-0.5 top-0.5 h-12 w-12 rounded-full flex items-center justify-center {dragging ? '' : 'm3-spatial'}"
       style="
         background-color: var(--err);
-        color: #ffffff;
+        color: var(--accent-ink);
         transform: translateX({trackEl ? progress * Math.max(0, trackEl.clientWidth - 52) : 0}px);
       "
     >
-      <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
+      <svg class="pointer-events-none" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">
         <path d="M5 12h14M13 5l7 7-7 7" />
       </svg>
     </div>

@@ -36,7 +36,7 @@
 </script>
 
 <div
-  class="qr-chip rounded-[var(--mr-card,20px)] border px-3.5 py-3 space-y-2.5"
+  class="qr-chip rounded-[var(--mr-card,24px)] border px-3.5 py-3 space-y-2.5"
   style="background-color: var(--surface-elevated); border-color: var(--hairline);"
   data-testid="qr-result-chip"
   data-qr-kind={scan.kind}
@@ -44,13 +44,13 @@
 >
   <div class="flex items-center justify-between gap-2">
     <span
-      class="inline-flex items-center min-h-[28px] px-2 rounded-full text-[11px] font-bold"
+      class="inline-flex items-center min-h-[28px] px-2 rounded-full text-[12px] font-bold"
       style="background-color: var(--accent-soft); color: var(--accent); border: 1px solid var(--hairline);"
       data-qr-kind-badge
     >
       {kindLabel}
     </span>
-    <span class="text-[11px] mono" style="color: var(--ink-muted);">{securityHint}</span>
+    <span class="text-[12px] mono" style="color: var(--ink-muted);">{securityHint}</span>
   </div>
 
   <div class="min-w-0">

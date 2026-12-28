@@ -182,6 +182,7 @@ subtitle={subView === "overview" ? "只读防误触直拷态 · 轻点字段即�
 mode="tray"
 headerLeading={subView !== "overview" ? headerLeading : undefined}
 onClose={handleSheetClose}
+onRequestBack={() => { if (subView !== "overview") { resetToOverview(); return true; } return false; }}
 testId="account-detail-sheet"
 >
 {#if account}
@@ -274,7 +275,7 @@ testId="account-detail-sheet"
 </div>
 {/if}
 {:else if subView === "edit"}
-<div class="space-y-3 rounded-[var(--mr-card,20px)] p-3.5 d-card" data-detail-edit-form>
+<div class="space-y-3 rounded-[var(--mr-card,24px)] p-3.5 d-card" data-detail-edit-form>
 <div class="space-y-1">
 <label class="d-label" for="ed-name">账号称呼</label>
 <input id="ed-name" type="text" bind:value={draftName} class="d-input text-[13.5px]" data-detail-input-name />
@@ -290,7 +291,7 @@ testId="account-detail-sheet"
 <button type="button" class="touch-target w-full rounded-xl text-[13.5px] font-semibold m3-press d-accent" onclick={saveInlineEdits} data-detail-save-btn>保存修改并写入历史</button>
 </div>
 {:else if subView === "sub_edit"}
-<div class="space-y-3 rounded-[var(--mr-card,20px)] p-3.5 d-card" data-detail-sub-form>
+<div class="space-y-3 rounded-[var(--mr-card,24px)] p-3.5 d-card" data-detail-sub-form>
 <div class="space-y-1.5">
 <label class="d-label" for="ed-sub-amount">订阅金额（元）</label>
 <input id="ed-sub-amount" type="number" step="0.01" bind:value={subAmountYuan} class="d-input text-[13px] mono" data-detail-sub-amount />

@@ -182,7 +182,7 @@
 {#if cards.length > 0}
   <section class="space-y-2" data-testid="wallet-card-fan" data-wallet-count={cards.length}>
     <div class="flex items-center justify-between px-0.5">
-      <span class="text-[12px] font-semibold tracking-wider uppercase" style="color: var(--ink-muted);">
+      <span class="text-[12px] font-semibold tracking-wider" style="color: var(--ink-muted);">
         实体卡包（{cards.length}）
       </span>
       <span class="text-[12px]" style="color: var(--ink-muted);">
@@ -252,7 +252,7 @@
               <div class="flip-inner {isFlipped ? 'is-flipped' : ''} {hardReset ? 'is-hard-reset' : ''}">
                 <!-- 正面 -->
                 <div
-                  class="flip-face rounded-[var(--mr-card,20px)] p-4 h-[182px] flex flex-col justify-between specular-card"
+                  class="flip-face rounded-[var(--mr-card,24px)] p-4 h-[182px] flex flex-col justify-between specular-card"
                   style="
                     background: {bgGrad};
                     box-shadow: {card.status === 'expired' ? 'inset 0 0 0 1px var(--err), var(--card-shadow)' : 'inset 0 1px 0 var(--specular-lip), var(--card-shadow)'};
@@ -311,7 +311,7 @@
 
                 <!-- 背面：严格条件挂载，未翻开/防窥/幕布态 DOM 严禁暗藏 CVV 与有效期明文 -->
                 <div
-                  class="flip-face flip-back rounded-[var(--mr-card,20px)] p-3.5 h-[182px] flex flex-col justify-between specular-card overflow-hidden"
+                  class="flip-face flip-back rounded-[var(--mr-card,24px)] p-3.5 h-[182px] flex flex-col justify-between specular-card overflow-hidden"
                   style="background: {bgGrad}; box-shadow: inset 0 0 0 1px var(--accent), var(--card-shadow);"
                   data-card-back-face={card.id}
                   inert={!isFlipped}
