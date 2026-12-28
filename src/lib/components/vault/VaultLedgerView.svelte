@@ -7,6 +7,7 @@
 -->
 <script lang="ts">
   import { appState } from "../../stores/appState.svelte";
+  import { isImeComposing } from "../../attachments/uxGuards";
   import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import {
     createPreviewCardOptions, getScopedLedgerReport, hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
@@ -312,7 +313,7 @@
                 onmouseleave={() => { hoverDomain = null; }}
                 onfocus={() => { hoverDomain = seg.domain; }}
                 onblur={() => { hoverDomain = null; }}
-                onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleDomain(seg.domain); } }}
+                onkeydown={(e) => { if (!isImeComposing(e) && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleDomain(seg.domain); } }}
               />
             {/each}
             <text x="110" y="103" text-anchor="middle" class="vl-center-k">{zh ? "月均总计" : "Monthly"}</text>

@@ -32,6 +32,7 @@
   import type { Snippet } from "svelte";
   import { appState } from "../../stores/appState.svelte";
   import { createTimerBag, prefersReducedMotion } from "../../motion/detent";
+  import { isImeComposing } from "../../attachments/uxGuards";
   import VaultIcon from "../VaultIcon.svelte";
 
   export type CardMaterial = "obsidian" | "titanium" | "champagne" | "sapphire" | "garnet" | "jade";
@@ -181,7 +182,7 @@
   function handleKeydown(e: KeyboardEvent) {
     const target = e.target as HTMLElement | null;
     if (target && target !== stageEl && target.closest("button, a, input, [data-no-flip]")) return;
-    if (e.key === "Enter" || e.key === " ") {
+    if (!isImeComposing(e) && (e.key === "Enter" || e.key === " ")) {
       e.preventDefault();
       if (disabled) {
         onDrawClick?.();

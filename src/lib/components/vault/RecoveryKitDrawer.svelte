@@ -34,11 +34,13 @@
   let {
     open = false,
     account = null,
+    initialTab = "account",
     onClose,
     onSelectAccount,
   }: {
     open?: boolean;
     account?: QuickAddAccountRecord | null;
+    initialTab?: "account" | "sovereign";
     onClose: () => void;
     onSelectAccount?: (accountId: string) => void;
   } = $props();
@@ -85,7 +87,11 @@
   ]);
 
   $effect(() => {
-    if (!open || appState.locked || appState.privacyCurtainActive) recoveryTab = "account";
+    if (!open || appState.locked || appState.privacyCurtainActive) {
+      recoveryTab = "account";
+      return;
+    }
+    recoveryTab = initialTab;
   });
 
   $effect(() => {
