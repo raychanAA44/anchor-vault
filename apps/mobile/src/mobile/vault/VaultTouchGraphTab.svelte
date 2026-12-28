@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import ConnectedButtonGroup from "@mobile/primitives/ConnectedButtonGroup.svelte";
   import { getScopedQuickAccounts } from "@shared/stores/vaultStore.svelte";
   import { getPlatformSpec } from "@shared/registry/platformRegistry";
   import { getScopedCards } from "@mobile/stores/mobileAssetsStore.svelte";
@@ -62,6 +64,54 @@
   let canvasEl = $state<HTMLDivElement | null>(null);
   const activePointers = new Map<number, { x: number; y: number }>();
   let pinchStart = { dist: 0, zoom: 1, midX: 0, midY: 0, panX: 0, panY: 0 };
+
+  // 惯性平移：3 帧离手速度估算 + rAF 指数摩擦衰减（μ = 0.92）
+  const INERTIA_FRICTION = 0.92;
+  const INERTIA_MIN_SPEED = 0.05;
+  let inertiaRaf: number | null = null;
+  let dragSamples: { x: number; y: number; t: number }[] = [];
+
+  function nowMs(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function stopInertia(): void {
+    if (inertiaRaf !== null) {
+      cancelAnimationFrame(inertiaRaf);
+      inertiaRaf = null;
+    }
+  }
+
+  function startInertia(vx: number, vy: number): void {
+    stopInertia();
+    if (prefersReducedMotion()) return;
+    if (Math.hypot(vx, vy) < INERTIA_MIN_SPEED) return;
+    let lastTs = nowMs();
+    const step = (ts: number): void => {
+      const dt = Math.max(1, Math.min(48, ts - lastTs));
+      lastTs = ts;
+      const decay = Math.pow(INERTIA_FRICTION, dt / 16.67);
+      vx *= decay;
+      vy *= decay;
+      const clamped = clampPan(panX + vx * dt, panY + vy * dt, zoom);
+      panX = Number(clamped.x.toFixed(2));
+      panY = Number(clamped.y.toFixed(2));
+      if (Math.hypot(vx, vy) < INERTIA_MIN_SPEED * 0.4) {
+        inertiaRaf = null;
+        return;
+      }
+      inertiaRaf = requestAnimationFrame(step);
+    };
+    inertiaRaf = requestAnimationFrame(step);
+  }
 
   const scopeId = $derived(mobileState.activeProfileId ?? "all");
   const allScopedAccounts = $derived(
@@ -247,6 +297,24 @@
     graphData.nodes.find((n) => n.id === focusedNodeId) ?? null,
   );
 
+  // 聚焦底栏显隐同步写入全局状态，供 MobileToast 动态避让 86px 底栏
+  $effect(() => {
+    mobileState.graphFocusBarActive = Boolean(focusedNode);
+  });
+
+  $effect(() => {
+    const onVisibility = (): void => {
+      if (document.hidden) stopInertia();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  });
+
+  onDestroy(() => {
+    stopInertia();
+    mobileState.graphFocusBarActive = false;
+  });
+
   const relatedNodeIds = $derived.by(() => {
     if (!focusedNodeId) return null;
     const set = new Set<string>([focusedNodeId]);
@@ -324,14 +392,17 @@
 
   function onCanvasPointerDown(e: PointerEvent): void {
     if (e.clientX < EDGE_DEAD_ZONE || e.clientX > window.innerWidth - EDGE_DEAD_ZONE) return;
+    stopInertia();
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (activePointers.size === 1) {
       dragging = true;
       dragStart = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+      dragSamples = [{ x: e.clientX, y: e.clientY, t: nowMs() }];
       return;
     }
     if (activePointers.size === 2) {
       dragging = false;
+      dragSamples = [];
       const mid = pointerMidpoint();
       const local = localPoint(mid.x, mid.y);
       pinchStart = {
@@ -373,6 +444,8 @@
     );
     panX = Number(clamped.x.toFixed(2));
     panY = Number(clamped.y.toFixed(2));
+    dragSamples.push({ x: e.clientX, y: e.clientY, t: nowMs() });
+    if (dragSamples.length > 3) dragSamples.shift();
   }
 
   function onCanvasPointerUp(e: PointerEvent): void {
@@ -381,10 +454,20 @@
       const remaining = Array.from(activePointers.values())[0];
       dragging = true;
       dragStart = { x: remaining.x, y: remaining.y, px: panX, py: panY };
+      dragSamples = [{ x: remaining.x, y: remaining.y, t: nowMs() }];
       return;
     }
     if (activePointers.size === 0) {
       dragging = false;
+      if (dragSamples.length >= 2) {
+        const first = dragSamples[0];
+        const last = dragSamples[dragSamples.length - 1];
+        const dt = last.t - first.t;
+        if (dt > 0) {
+          startInertia((last.x - first.x) / dt, (last.y - first.y) / dt);
+        }
+      }
+      dragSamples = [];
     }
   }
 
@@ -406,100 +489,19 @@
 </script>
 
 <div class="space-y-3" data-testid="vault-touch-graph-tab" data-graph-cross-count={graphData.crossCount}>
-  <!-- 1. 顶部 4 枚精简滤镜胶囊（全部 >= 48dp 热区，字号 >= 12px） -->
-  <div class="grid grid-cols-4 gap-1 rounded-[14px] p-1" style="background-color: var(--surface-well, var(--bg));">
-    {#each FILTERS as f (f.id)}
-      <button
-        type="button"
-        class="min-h-[48px] rounded-[10px] text-[12px] font-semibold m3-press px-1"
-        style="
-          background-color: {activeFilter === f.id ? 'var(--accent)' : 'transparent'};
-          color: {activeFilter === f.id ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
-        "
-        onclick={() => {
-          activeFilter = f.id;
-          focusedNodeId = null;
-          triggerHaptic("tick");
-        }}
-        data-graph-filter={f.id}
-      >
-        {f.label}
-      </button>
-    {/each}
-  </div>
-
-  <!-- 2. 风险语义分层图例（正常绑定 / SSO 依赖 / 跨档冲突 / 过期风险） -->
-  <div class="flex items-center justify-between gap-2 text-[12px] px-0.5" style="color: var(--ink-secondary);" data-graph-legend>
-    <div class="flex items-center gap-2.5 flex-wrap">
-      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--ink-muted);"></span>
-        正常绑定
-      </span>
-      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--sso);"></span>
-        SSO 依赖
-      </span>
-      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--warn);"></span>
-        跨档冲突
-      </span>
-      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
-        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--err);"></span>
-        过期风险
-      </span>
-    </div>
-  </div>
-
-  <div
-    class="flex items-center justify-between rounded-[var(--mr-card,20px)] px-2.5 py-1"
-    style="background-color: var(--surface);"
-    data-graph-toolbar="true"
-  >
-    <span class="text-[12px] font-medium pl-2 whitespace-nowrap" style="color: var(--ink-secondary);">拖拽平移 · 双指缩放 · 点击聚焦</span>
-    <div class="inline-flex items-center gap-1">
-      <button
-        type="button"
-        class="touch-target rounded-xl text-[16px] font-bold m3-press"
-        style="color: var(--ink);"
-        onclick={() => {
-          zoom = Math.max(MIN_ZOOM, Number((zoom - 0.15).toFixed(2)));
-          triggerHaptic("tick");
-        }}
-        aria-label="缩小图谱"
-      >
-        −
-      </button>
-      <span class="text-[12px] font-semibold mono min-w-[44px] text-center" style="color: var(--ink);">
-        {Math.round(zoom * 100)}%
-      </span>
-      <button
-        type="button"
-        class="touch-target rounded-xl text-[16px] font-bold m3-press"
-        style="color: var(--ink);"
-        onclick={() => {
-          zoom = Math.min(MAX_ZOOM, Number((zoom + 0.15).toFixed(2)));
-          triggerHaptic("tick");
-        }}
-        aria-label="放大图谱"
-      >
-        +
-      </button>
-      <button
-        type="button"
-        class="touch-target rounded-xl px-2.5 text-[12px] font-semibold m3-press"
-        style="color: var(--accent);"
-        onclick={() => {
-          zoom = 1;
-          panX = 0;
-          panY = 0;
-          focusedNodeId = null;
-          triggerHaptic("tick");
-        }}
-      >
-        复位
-      </button>
-    </div>
-  </div>
+  <!-- 1. 单行 ConnectedButtonGroup 滤镜（>= 48dp 热区，字号 >= 12px） -->
+  <ConnectedButtonGroup
+    options={FILTERS}
+    value={activeFilter}
+    onChange={(id) => {
+      activeFilter = id as GraphFilter;
+      focusedNodeId = null;
+      stopInertia();
+      triggerHaptic("tick");
+    }}
+    ariaLabel="图谱脉络滤镜"
+    testId="graph-filter-group"
+  />
 
   <!-- 3. 100% 零遮挡矢量交互画布 -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -524,6 +526,63 @@
     }}
     data-graph-canvas
   >
+    <!-- 画布右上角悬浮紧凑缩放 / 复位微胶囊 -->
+    <div
+      class="absolute top-2 right-2 z-10 flex items-center gap-0.5 rounded-full border px-1 py-0.5"
+      style="background-color: var(--surface-elevated); border-color: var(--hairline); box-shadow: inset 0 1px 0 var(--specular-lip), var(--dock-shadow);"
+      role="group"
+      aria-label="图谱缩放控制"
+      onpointerdown={(e) => e.stopPropagation()}
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.stopPropagation()}
+      data-graph-zoom-capsule
+    >
+      <button
+        type="button"
+        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
+        style="color: var(--ink);"
+        onclick={() => {
+          stopInertia();
+          zoom = Math.max(MIN_ZOOM, Number((zoom - 0.15).toFixed(2)));
+          triggerHaptic("tick");
+        }}
+        aria-label="缩小图谱"
+      >
+        −
+      </button>
+      <span class="text-[11.5px] font-semibold mono min-w-[38px] text-center" style="color: var(--ink);">
+        {Math.round(zoom * 100)}%
+      </span>
+      <button
+        type="button"
+        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
+        style="color: var(--ink);"
+        onclick={() => {
+          stopInertia();
+          zoom = Math.min(MAX_ZOOM, Number((zoom + 0.15).toFixed(2)));
+          triggerHaptic("tick");
+        }}
+        aria-label="放大图谱"
+      >
+        +
+      </button>
+      <button
+        type="button"
+        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full px-2 text-[12px] font-semibold m3-press"
+        style="color: var(--accent);"
+        onclick={() => {
+          stopInertia();
+          zoom = 1;
+          panX = 0;
+          panY = 0;
+          focusedNodeId = null;
+          triggerHaptic("tick");
+        }}
+      >
+        复位
+      </button>
+    </div>
+
     <svg
       width="100%"
       height="100%"
@@ -660,6 +719,28 @@
     </svg>
   </div>
 
+  <!-- 风险语义分层图例（正常绑定 / SSO 依赖 / 跨档冲突 / 过期风险） -->
+  <div class="flex items-center justify-between gap-2 text-[12px] px-0.5" style="color: var(--ink-secondary);" data-graph-legend>
+    <div class="flex items-center gap-2.5 flex-wrap">
+      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--ink-muted);"></span>
+        正常绑定
+      </span>
+      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--sso);"></span>
+        SSO 依赖
+      </span>
+      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--warn);"></span>
+        跨档冲突
+      </span>
+      <span class="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span class="h-1.5 w-3 rounded-full" style="background-color: var(--err);"></span>
+        过期风险
+      </span>
+    </div>
+  </div>
+
   {#if overflowCount > 0}
     <button
       type="button"
@@ -720,7 +801,7 @@
   .vg-mobile-pulse {
     stroke-dasharray: 24 100;
     stroke-dashoffset: 24;
-    animation: m4b-dir-pulse 520ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+    animation: m4b-dir-pulse 360ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
   }
   @keyframes m4b-dir-pulse {
     0% {

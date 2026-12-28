@@ -129,6 +129,31 @@ check(
   "ProfileAssetsSheet.svelte: 仍存在未受条件挂载保护的 .flip-back 区块",
 );
 
+// 6. Wave M2 终态硬断言
+let unicodeCheckCount = 0;
+let selectCount = 0;
+let overflowXHiddenCount = 0;
+for (const file of srcFiles) {
+  const raw = fs.readFileSync(file, "utf8");
+  const stripped = stripComments(raw, path.extname(file));
+  if (raw.includes("\u2713")) unicodeCheckCount += 1;
+  if (new RegExp("<" + "select\\b", "i").test(stripped)) selectCount += 1;
+  if (new RegExp("overflow-x\\s*:\\s*" + "hidden").test(stripped)) overflowXHiddenCount += 1;
+}
+check(unicodeCheckCount === 0, `apps/mobile/src: 发现 ${unicodeCheckCount} 处 Unicode \u2713`);
+check(selectCount === 0, `apps/mobile/src: 发现 ${selectCount} 处 select 下拉框`);
+check(overflowXHiddenCount === 0, `apps/mobile/src: 发现 ${overflowXHiddenCount} 处 overflow-x 禁用隐藏`);
+
+const sizeLimits = [
+  ["src/mobile/register/MobileRegisterSheet.svelte", 14000],
+  ["src/mobile/overview/AccountDetailSheet.svelte", 18000],
+  ["src/mobile/shell/MobileOverlays.svelte", 8000],
+];
+for (const [rel, limit] of sizeLimits) {
+  const bytes = fs.statSync(path.join(mobileRoot, rel)).size;
+  check(bytes < limit, `${rel}: 体量 ${bytes} B 超过上限 ${limit} B`);
+}
+
 if (failures.length > 0) {
   console.error("verify-mobile-ux: FAIL");
   for (const failure of failures) console.error(`  - ${failure}`);

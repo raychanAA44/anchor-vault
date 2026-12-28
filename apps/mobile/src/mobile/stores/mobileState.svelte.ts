@@ -39,7 +39,8 @@ export type MobileSheetId =
   | "qr_scanner"
   | "register_sheet"
   | "mail_reader"
-  | "staging_diff";
+  | "staging_diff"
+  | "r6_capabilities";
 
 export interface RegisterPrefillContext {
   platformId?: string;
@@ -97,6 +98,7 @@ export const mobileState = $state({
   vpnWarningAcknowledged: false,
   actionFanOpen: false,
   r6CapabilitiesSheetOpen: false,
+  graphFocusBarActive: false,
   sheetStack: [] as MobileSheetId[],
   selectedAccountId: null as string | null,
   rebindAccountId: null as string | null,
@@ -241,6 +243,7 @@ export function jumpToVaultByCard(cardId: string): void {
 export function openSheet(id: MobileSheetId): void {
   mobileState.actionFanOpen = false;
   mobileState.sheetStack = [...mobileState.sheetStack.filter((x) => x !== id), id];
+  if (id === "r6_capabilities") mobileState.r6CapabilitiesSheetOpen = true;
   triggerHaptic("tick");
 }
 
@@ -287,6 +290,9 @@ export function closeTopSheet(): boolean {
     if (popped === "quick_add") {
       mobileState.pendingQrScan = null;
     }
+    if (popped === "r6_capabilities") {
+      mobileState.r6CapabilitiesSheetOpen = false;
+    }
     return true;
   }
   return false;
@@ -297,6 +303,7 @@ export function closeAllSheets(): void {
   mobileState.actionFanOpen = false;
   mobileState.pendingQrScan = null;
   mobileState.registerOtpDockActive = false;
+  mobileState.r6CapabilitiesSheetOpen = false;
   sharedOverlayCoordinator.clearAllOverlays();
 }
 
@@ -366,6 +373,7 @@ export function requestMobileLock(): void {
   mobileState.pendingQrScan = null;
   mobileState.registerOtpDockActive = false;
   mobileState.r6CapabilitiesSheetOpen = false;
+  mobileState.graphFocusBarActive = false;
   mobileState.privacyCurtainActive = false;
   mobileState.locked = true;
   appState.locked = true;
