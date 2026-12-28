@@ -539,7 +539,7 @@
     >
       <button
         type="button"
-        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
+        class="min-w-[48px] min-h-[48px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
         style="color: var(--ink);"
         onclick={() => {
           stopInertia();
@@ -555,7 +555,7 @@
       </span>
       <button
         type="button"
-        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
+        class="min-w-[48px] min-h-[48px] inline-flex items-center justify-center rounded-full text-[16px] font-bold m3-press"
         style="color: var(--ink);"
         onclick={() => {
           stopInertia();
@@ -568,7 +568,7 @@
       </button>
       <button
         type="button"
-        class="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full px-2 text-[12px] font-semibold m3-press"
+        class="min-w-[48px] min-h-[48px] inline-flex items-center justify-center rounded-full px-2 text-[12px] font-semibold m3-press"
         style="color: var(--accent);"
         onclick={() => {
           stopInertia();

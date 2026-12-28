@@ -110,7 +110,7 @@
       <div class="px-3" data-toggle-flag-secure>
         <TactileSwitch
           checked={mobileState.flagSecureEnabled}
-          label="防截屏 / 防录屏 (FLAG_SECURE)"
+          label="防截屏 / 防录屏保护"
           description="真机原生生效 · 本地预览可切换"
           onChange={onFlagSecureChange}
           testId="toggle-flag-secure"
