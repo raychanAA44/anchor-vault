@@ -57,6 +57,9 @@ pub enum CodingToolId {
     Codex,
     Cline,
     VscodeCopilot,
+    Goose,
+    OpenClaw,
+    Hermes,
 }
 
 impl CodingToolId {
@@ -69,6 +72,9 @@ impl CodingToolId {
             Self::Codex => "codex",
             Self::Cline => "cline",
             Self::VscodeCopilot => "vscode_copilot",
+            Self::Goose => "goose",
+            Self::OpenClaw => "open_claw",
+            Self::Hermes => "hermes",
         }
     }
 
@@ -81,10 +87,13 @@ impl CodingToolId {
             Self::Codex => "Codex CLI",
             Self::Cline => "Cline",
             Self::VscodeCopilot => "VS Code Copilot",
+            Self::Goose => "Goose",
+            Self::OpenClaw => "OpenClaw",
+            Self::Hermes => "Hermes",
         }
     }
 
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 10] {
         [
             Self::ClaudeCode,
             Self::Cursor,
@@ -93,17 +102,23 @@ impl CodingToolId {
             Self::Codex,
             Self::Cline,
             Self::VscodeCopilot,
+            Self::Goose,
+            Self::OpenClaw,
+            Self::Hermes,
         ]
     }
 
     pub fn protection_tier(self) -> ProtectionTier {
         match self {
-            Self::ClaudeCode | Self::Cursor => ProtectionTier::NativeRuntimeHook,
+            Self::ClaudeCode | Self::Cursor | Self::Codex | Self::Goose => {
+                ProtectionTier::NativeRuntimeHook
+            }
             Self::Windsurf
             | Self::OpenCode
-            | Self::Codex
             | Self::Cline
-            | Self::VscodeCopilot => ProtectionTier::TakeoverAndGuidance,
+            | Self::VscodeCopilot
+            | Self::OpenClaw
+            | Self::Hermes => ProtectionTier::TakeoverAndGuidance,
         }
     }
 
@@ -115,6 +130,7 @@ impl CodingToolId {
         match self.protection_tier() {
             ProtectionTier::NativeRuntimeHook => vec![
                 "native_pre_tool_hook".to_string(),
+                "native_post_tool_hook".to_string(),
                 "config_takeover".to_string(),
                 "dlp_scan".to_string(),
             ],
@@ -198,6 +214,9 @@ impl CodingHostPaths {
                 .join("globalStorage")
                 .join("saoudrizwan.claude-dev"),
             CodingToolId::VscodeCopilot => self.appdata_dir.join("Code").join("User"),
+            CodingToolId::Goose => self.home_dir.join(".config").join("goose"),
+            CodingToolId::OpenClaw => self.home_dir.join(".openclaw"),
+            CodingToolId::Hermes => self.home_dir.join(".hermes"),
         }
     }
 
@@ -229,6 +248,13 @@ impl CodingHostPaths {
                 .join("Code")
                 .join("User")
                 .join("mcp.json"),
+            CodingToolId::Goose => self
+                .home_dir
+                .join(".config")
+                .join("goose")
+                .join("hooks.json"),
+            CodingToolId::OpenClaw => self.home_dir.join(".openclaw").join("hooks.json"),
+            CodingToolId::Hermes => self.home_dir.join(".hermes").join("hooks.json"),
         }
     }
 
@@ -262,7 +288,10 @@ impl CodingHostPaths {
                     .join("opencode.json"),
                 self.home_dir.join(".opencode").join("config.json"),
             ],
-            CodingToolId::Codex => vec![self.home_dir.join(".codex").join("config.json")],
+            CodingToolId::Codex => vec![
+                self.home_dir.join(".codex").join("config.json"),
+                self.home_dir.join(".codex").join("mcp.json"),
+            ],
             CodingToolId::Cline => vec![self
                 .appdata_dir
                 .join("Code")
@@ -274,6 +303,30 @@ impl CodingHostPaths {
             CodingToolId::VscodeCopilot => {
                 vec![self.appdata_dir.join("Code").join("User").join("mcp.json")]
             }
+            CodingToolId::Goose => vec![
+                self.home_dir
+                    .join(".config")
+                    .join("goose")
+                    .join("config.yaml"),
+                self.home_dir
+                    .join(".config")
+                    .join("goose")
+                    .join("mcp.json"),
+                self.home_dir
+                    .join(".config")
+                    .join("goose")
+                    .join("profiles.json"),
+            ],
+            CodingToolId::OpenClaw => vec![
+                self.home_dir.join(".openclaw").join("openclaw.json"),
+                self.home_dir.join(".openclaw").join("mcp.json"),
+                self.home_dir.join(".openclaw").join("config.json"),
+            ],
+            CodingToolId::Hermes => vec![
+                self.home_dir.join(".hermes").join("config.json"),
+                self.home_dir.join(".hermes").join("mcp.json"),
+                self.home_dir.join(".hermes").join("settings.json"),
+            ],
         }
     }
 
@@ -292,6 +345,39 @@ impl CodingHostPaths {
                 "opencode_transcript",
                 self.home_dir.join(".local").join("share").join("opencode"),
             ),
+            (
+                "codex_transcript",
+                self.home_dir.join(".codex").join("sessions"),
+            ),
+            (
+                "codex_transcript",
+                self.home_dir.join(".codex").join("history.jsonl"),
+            ),
+            (
+                "goose_transcript",
+                self.home_dir.join(".config").join("goose").join("sessions"),
+            ),
+            (
+                "goose_transcript",
+                self.home_dir
+                    .join(".local")
+                    .join("share")
+                    .join("goose")
+                    .join("sessions"),
+            ),
+            (
+                "openclaw_transcript",
+                self.home_dir.join(".openclaw").join("sessions"),
+            ),
+            (
+                "openclaw_transcript",
+                self.home_dir.join(".openclaw").join("logs"),
+            ),
+            (
+                "hermes_transcript",
+                self.home_dir.join(".hermes").join("sessions"),
+            ),
+            ("hermes_transcript", self.home_dir.join(".hermes").join("logs")),
             (
                 "powershell_history",
                 self.appdata_dir

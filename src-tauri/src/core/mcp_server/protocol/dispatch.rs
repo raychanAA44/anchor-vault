@@ -2,7 +2,9 @@
 
 use super::*;
 use super::catalog::{effective_client_profile, mcp_catalog_sha256, mcp_tools_catalog};
-use super::tool_handlers::{handle_coding_shield_resolve_env, handle_tools_call};
+use super::tool_handlers::{
+    handle_coding_shield_resolve_env, handle_coding_shield_seal_from_command, handle_tools_call,
+};
 
 /// 双纪元传输适配器（SEP-2575 / SEP-2567）：
 /// - 默认无状态纪元 `2026-07-28`：无需 `initialize` 握手，每笔请求由 `_meta` 携带协议版本与客户端元数据；
@@ -404,12 +406,14 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
             return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
         }
     }
-    // P0-5 · Coding Shield 最小权限专用客户端：仅允许 initialize / ping / server/discover / coding_shield/resolve_env，
-    // 其余方法（tools/list、tools/call、resources/*、prompts/* 等）一律硬拒并记审计。
+    // P0-5 · Coding Shield 最小权限专用客户端：仅允许 initialize / ping / server/discover /
+    // coding_shield/resolve_env / coding_shield/seal_from_command，其余方法（tools/list、tools/call、
+    // resources/*、prompts/* 等）一律硬拒并记审计。
     if method != "initialize"
         && method != "ping"
         && method != "server/discover"
         && method != "coding_shield/resolve_env"
+        && method != "coding_shield/seal_from_command"
     {
         if let Some(client) = session_client.as_ref() {
             if manager.is_coding_shield_only_client(&client.client_id) {
@@ -426,7 +430,7 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
                     &IpcError {
                         code: IpcErrorCode::Forbidden,
                         message: format!(
-                            "Coding Shield 专用客户端仅允许 initialize / ping / server/discover / coding_shield/resolve_env，禁止调用: {method}"
+                            "Coding Shield 专用客户端仅允许 initialize / ping / server/discover / coding_shield/resolve_env / coding_shield/seal_from_command，禁止调用: {method}"
                         ),
                         detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
                     },
@@ -679,6 +683,14 @@ fn dispatch_mcp_jsonrpc_request<P: McpVaultProvider>(
         "coding_shield/resolve_env" => {
             handle_coding_shield_resolve_env(manager, provider, session_client, id, params, now_ms)
         }
+        "coding_shield/seal_from_command" => handle_coding_shield_seal_from_command(
+            manager,
+            provider,
+            session_client,
+            id,
+            params,
+            now_ms,
+        ),
         _ => jsonrpc_err(
             id,
             -32601,

@@ -82,6 +82,9 @@ fn cli_binary_on_path(tool: CodingToolId) -> bool {
         CodingToolId::Codex => &["codex", "codex.exe", "codex.cmd"],
         CodingToolId::Cline => &["cline", "cline.exe", "cline.cmd"],
         CodingToolId::VscodeCopilot => &["code", "code.exe", "code.cmd"],
+        CodingToolId::Goose => &["goose", "goose.exe", "goose.cmd"],
+        CodingToolId::OpenClaw => &["openclaw", "openclaw.exe", "openclaw.cmd"],
+        CodingToolId::Hermes => &["hermes", "hermes.exe", "hermes.cmd"],
     };
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -112,7 +115,14 @@ fn is_tool_installed(paths: &CodingHostPaths, tool: CodingToolId, probe_path: bo
 
 fn hook_entry_has_shield(val: &Value) -> Option<String> {
     let hooks = val.get("hooks")?.as_object()?;
-    for key in ["PreToolUse", "preToolUse"] {
+    for key in [
+        "PreToolUse",
+        "preToolUse",
+        "pre_tool_use",
+        "PostToolUse",
+        "postToolUse",
+        "post_tool_use",
+    ] {
         if let Some(arr) = hooks.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if item
@@ -425,45 +435,74 @@ pub fn install_coding_shield(
     let hooks_obj = hooks_val
         .as_object_mut()
         .ok_or_else(|| IpcError::validation_failed("目标配置 hooks 字段必须是 JSON 对象"))?;
-    let pre_key = match tool {
-        CodingToolId::Cursor => "preToolUse",
-        CodingToolId::ClaudeCode => "PreToolUse",
-        _ => unreachable!(),
-    };
-    let arr_val = hooks_obj
-        .entry(pre_key)
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let arr = arr_val
-        .as_array_mut()
-        .ok_or_else(|| IpcError::validation_failed("目标配置 PreToolUse 字段必须是数组"))?;
 
-    // 移除旧的同标记条目（幂等重装/修复），完整保留用户其他 hooks。
-    arr.retain(|item| {
-        !item
-            .get(SHIELD_MARKER_KEY)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    });
+    fn upsert_shield_entry(
+        hooks_obj: &mut Map<String, Value>,
+        key: &str,
+        entry: Value,
+    ) -> Result<(), IpcError> {
+        let arr_val = hooks_obj
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let arr = arr_val.as_array_mut().ok_or_else(|| {
+            IpcError::validation_failed(format!("目标配置 hooks.{key} 字段必须是数组"))
+        })?;
+        // 移除旧的同标记条目（幂等重装/修复），完整保留用户其他 hooks。
+        arr.retain(|item| {
+            !item
+                .get(SHIELD_MARKER_KEY)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        arr.push(entry);
+        Ok(())
+    }
 
     let guard_cmd = format!("{} --coding-guard", quote_cli_arg(guard_bin_path));
+    let claude_style_entry = |matcher: &str| {
+        json!({
+            SHIELD_MARKER_KEY: true,
+            "matcher": matcher,
+            "onFailure": "block",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": guard_cmd.clone(),
+                    "onFailure": "block"
+                }
+            ]
+        })
+    };
     match tool {
         CodingToolId::Cursor => {
-            arr.push(json!({
+            let flat = json!({
                 SHIELD_MARKER_KEY: true,
-                "command": guard_cmd
-            }));
+                "command": guard_cmd.clone(),
+                "onFailure": "block"
+            });
+            upsert_shield_entry(hooks_obj, "preToolUse", flat.clone())?;
+            upsert_shield_entry(hooks_obj, "postToolUse", flat)?;
         }
-        CodingToolId::ClaudeCode => {
-            arr.push(json!({
+        CodingToolId::ClaudeCode | CodingToolId::Codex => {
+            upsert_shield_entry(
+                hooks_obj,
+                "PreToolUse",
+                claude_style_entry("Read|View|Grep|Glob|Bash|Edit|Write"),
+            )?;
+            upsert_shield_entry(
+                hooks_obj,
+                "PostToolUse",
+                claude_style_entry("Bash|Read|View|Grep|WebFetch|mcp__.*"),
+            )?;
+        }
+        CodingToolId::Goose => {
+            let flat = json!({
                 SHIELD_MARKER_KEY: true,
-                "matcher": "Read|View|Grep|Glob|Bash|Edit|Write",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": guard_cmd
-                    }
-                ]
-            }));
+                "command": guard_cmd.clone(),
+                "onFailure": "block"
+            });
+            upsert_shield_entry(hooks_obj, "pre_tool_use", flat.clone())?;
+            upsert_shield_entry(hooks_obj, "post_tool_use", flat)?;
         }
         _ => unreachable!(),
     }
@@ -721,6 +760,8 @@ pub fn sync_agents_md_guidance_with_bridge(
          - Executable: `{bridge_display}`\n\
          - Direct MCP stdio: `{bridge_cli} --stdio`\n\
          - Secretless env injection: `{bridge_cli} --inject-env <KEY>=av://<entity_id>/password -- <command> [args...]`\n\
+         - Git pre-commit guard: `{bridge_cli} --git-pre-commit` (install once with `{bridge_cli} --install-git-hook`)\n\
+         - Blind-seal command output into review inbox: `{bridge_cli} --seal-from-command --title <TITLE> --field <password|api_key|token|secret> -- <command> [args...]`\n\
          \n\
          ## Managed Vault Bindings\n\
          {pointer_block}\n\

@@ -114,6 +114,86 @@ fn collect_prompt_texts(val: &Value) -> Vec<String> {
     out
 }
 
+fn is_post_tool_use_event(val: &Value) -> bool {
+    for key in ["hook_event_name", "event", "event_name", "type", "hook"] {
+        if let Some(raw) = val.get(key).and_then(|v| v.as_str()) {
+            let norm: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if matches!(norm.as_str(), "posttooluse" | "aftertoolcall" | "aftertooluse") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_event_path(val: &Value) -> Option<String> {
+    let pick = |obj: &Value| -> Option<String> {
+        for key in ["file_path", "path"] {
+            if let Some(raw) = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(raw.to_string());
+            }
+        }
+        None
+    };
+    pick(val).or_else(|| {
+        val.get("tool_input")
+            .or_else(|| val.get("input"))
+            .and_then(pick)
+    })
+}
+
+fn collect_post_tool_output_texts(val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in [
+        "tool_response",
+        "tool_output",
+        "output",
+        "result",
+        "stdout",
+        "stderr",
+        "content",
+    ] {
+        if let Some(v) = val.get(key) {
+            collect_strings_from_value(v, &mut out);
+        }
+    }
+    if out.is_empty() {
+        collect_strings_from_value(val, &mut out);
+    }
+    out
+}
+
+fn post_tool_secret_leak_block_decision(rule_id: &str) -> CodingGuardDecision {
+    CodingGuardDecision {
+        decision: "block".to_string(),
+        blocked: true,
+        reason_code: Some("ANCHOR_VAULT_SECRETLESS_POST_TOOL_LEAK".to_string()),
+        reason: Some(format!(
+            "Anchor Vault 运行态护盾在工具输出流中检测到疑似真实密料（脱敏规则 ID: {rule_id}），已阻止含密输出继续进入模型上下文。请改用 av:// 安全引用指针，或通过 --seal-from-command 盲封收件箱提交待审提案。"
+        )),
+        blocked_target_kind: Some("post_tool_secret_leak".to_string()),
+        remediation: Some(CodingGuardRemediation {
+            message: "请勿将工具输出中的明文 API Key / 私钥 / 带密连接串送入模型上下文；改用 av://<entity_id>/<field> 引用指针，或通过 anchor-mcp-bridge --seal-from-command 盲封进待审箱。".to_string(),
+            suggested_tools: vec![
+                "vault.query".to_string(),
+                "vault.stage".to_string(),
+                "exec.cli".to_string(),
+                "exec.http".to_string(),
+            ],
+            pointer_format: "av://<entity_id>/<field>".to_string(),
+        }),
+    }
+}
+
 fn allow_decision() -> CodingGuardDecision {
     CodingGuardDecision {
         decision: "allow".to_string(),
@@ -218,6 +298,32 @@ pub fn evaluate_coding_guard_event_with_ignore(
                     rules::detect_secret_leaks_in_line(line).into_iter().next()
                 {
                     return prompt_secret_block_decision(rule_id);
+                }
+            }
+        }
+        return allow_decision();
+    }
+
+    if is_post_tool_use_event(&val) {
+        let event_path = extract_event_path(&val);
+        for output_text in collect_post_tool_output_texts(&val) {
+            for line in output_text.lines() {
+                for (rule_id, _matched) in rules::detect_secret_leaks_in_line(line) {
+                    let suppressed = event_path
+                        .as_deref()
+                        .map(|raw| {
+                            let rel = ignore
+                                .base_dir
+                                .as_deref()
+                                .map(|base| AvIgnore::relative_path(base, Path::new(raw)))
+                                .unwrap_or_else(|| raw.replace('\\', "/"));
+                            ignore.is_suppressed(&rel, rule_id)
+                        })
+                        .unwrap_or(false);
+                    if suppressed {
+                        continue;
+                    }
+                    return post_tool_secret_leak_block_decision(rule_id);
                 }
             }
         }
@@ -405,5 +511,75 @@ mod adv19_guard_unit_tests {
             assert!(!decision.blocked, "normal read must stay allowed: {allowed}");
             assert_eq!(decision.decision, "allow");
         }
+    }
+
+    #[test]
+    fn post_tool_use_output_stream_blocks_secret_leaks_without_echo() {
+        let secret = "sk-proj-PostToolUseLeakSecret9988776655";
+        let payloads = [
+            format!(
+                r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":{{"stdout":"{secret}"}}}}"#
+            ),
+            format!(
+                r#"{{"event":"post_tool_use","tool_response":{{"output":"API_KEY={secret}"}}}}"#
+            ),
+            format!(
+                r#"{{"event_name":"postToolUse","tool_output":"key: {secret}"}}"#
+            ),
+            format!(
+                r#"{{"type":"AfterToolUse","result":{{"stdout":"{secret}"}}}}"#
+            ),
+            format!(
+                r#"{{"hook":"after_tool_call","stdout":"{secret}"}}"#
+            ),
+        ];
+        for payload in &payloads {
+            let decision = evaluate_coding_guard_event(payload);
+            assert!(decision.blocked, "post-tool leak must block: {payload}");
+            assert_eq!(decision.decision, "block");
+            assert_eq!(
+                decision.reason_code.as_deref(),
+                Some("ANCHOR_VAULT_SECRETLESS_POST_TOOL_LEAK")
+            );
+            assert_eq!(
+                decision.blocked_target_kind.as_deref(),
+                Some("post_tool_secret_leak")
+            );
+            let serialized = serde_json::to_string(&decision).unwrap();
+            assert!(
+                !serialized.contains(secret),
+                "decision must never echo secret: {serialized}"
+            );
+            assert!(decision.reason.as_deref().unwrap_or("").contains("openai_api_key"));
+        }
+
+        // 干净工具输出保持放行
+        for benign in [
+            r#"{"hook_event_name":"PostToolUse","tool_response":{"stdout":"build ok"}}"#,
+            r#"{"event":"post_tool_use","output":"hello world"}"#,
+        ] {
+            let decision = evaluate_coding_guard_event(benign);
+            assert!(!decision.blocked, "benign post-tool output must allow: {benign}");
+            assert_eq!(decision.decision, "allow");
+        }
+
+        // .avignore 仅可豁免非核心规则 + 对应路径；PEM 核心规则永不可豁免
+        let ignore = AvIgnore::parse("fixtures/ rule:openai_api_key\n");
+        let fixture_payload = format!(
+            r#"{{"event":"PostToolUse","file_path":"fixtures/sample.txt","tool_response":{{"stdout":"{secret}"}}}}"#
+        );
+        let allowed = evaluate_coding_guard_event_with_ignore(fixture_payload.as_str(), &ignore);
+        assert!(!allowed.blocked, "fixture with matching rule exemption must allow");
+
+        let real_payload = format!(
+            r#"{{"event":"PostToolUse","file_path":"src/app.rs","tool_response":{{"stdout":"{secret}"}}}}"#
+        );
+        let blocked = evaluate_coding_guard_event_with_ignore(real_payload.as_str(), &ignore);
+        assert!(blocked.blocked, "non-ignored path must still block");
+
+        let pem_payload = r#"{"event":"PostToolUse","file_path":"fixtures/note.txt","tool_response":{"stdout":"-----BEGIN RSA PRIVATE KEY-----"}}"#;
+        let pem_decision =
+            evaluate_coding_guard_event_with_ignore(pem_payload, &ignore);
+        assert!(pem_decision.blocked, "PEM private key is never suppressible");
     }
 }
