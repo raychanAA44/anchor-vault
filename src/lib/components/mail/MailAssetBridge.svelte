@@ -20,6 +20,7 @@
     recordMotionChannel,
   } from "../../shared-ux/shared-ui";
   import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
+  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
 
@@ -215,7 +216,7 @@
               <span class="mb-title-name">{billingMeta.platformName}</span>
               <span class="mb-sep" aria-hidden="true">·</span>
               <span class="mb-amount f-mono" data-mail-billing-amount>
-                {billingMeta.currency === "CNY" ? "¥" : "$"}{(billingMeta.amountMinor / 100).toFixed(2)}{fmtCycle(billingMeta.cycle)}
+                {formatDisambiguatedCurrency(billingMeta.amountMinor, billingMeta.currency)}{fmtCycle(billingMeta.cycle)}
               </span>
             </div>
             <div class="mb-sub f-mono">

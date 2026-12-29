@@ -7,6 +7,7 @@
   import RecoveryKitBody from "@mobile/vault/RecoveryKitBody.svelte";
   import { vaultStore, getAccountFieldHistory, getAccountSubscription, updateEntityField, upsertSubscription } from "@shared/stores/vaultStore.svelte";
   import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
+  import { formatMajorInput, majorToMinor } from "@shared/vault/billingLedger";
   import { SecretActionPill } from "@anchor/shared-ui";
   import { formatMaskedValue } from "@shared/vault/masking";
   import type { BillingCycle, CurrencyCode } from "@shared/types";
@@ -59,7 +60,7 @@
     draftLogin = account.login_identifier || "";
     draftNote = vaultStore.recoveryNotes[account.id] ?? "";
     if (sub) {
-      subAmountYuan = (sub.amount_minor / 100).toFixed(2);
+      subAmountYuan = formatMajorInput(sub.amount_minor, sub.currency);
       subCycle = sub.cycle;
       subCurrency = sub.currency;
     } else {
@@ -145,7 +146,7 @@
       account_id: account.id,
       platform_id: account.platform_id,
       label: sub?.label ?? account.display_name,
-      amount_minor: Math.round(num * 100),
+      amount_minor: majorToMinor(num, subCurrency),
       currency: subCurrency,
       cycle: subCycle,
       next_renewal_at: sub?.next_renewal_at ?? nextDate,

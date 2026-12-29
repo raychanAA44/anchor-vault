@@ -123,7 +123,59 @@ where
             pre_migration_hook.take(),
         )?;
     }
+    if version >= 12 {
+        normalize_legacy_jpy_subscription_minor_units(db)?;
+    }
     Ok(version)
+}
+
+const META_ISO4217_JPY_MINOR_V1: &str = "iso4217_jpy_minor_v1";
+
+/// GAP-C2 · 存量旧库 `subscriptions` 表 JPY 记录一次性无损折算（128000 -> 1280）。
+///
+/// 以 `_meta('iso4217_jpy_minor_v1') = '1'` 作为幂等哨兵，仅在单次 `BEGIN IMMEDIATE`
+/// 事务内换算并写入哨兵；绝不触碰已采用 ISO-4217 最小单位的 `spend_*` 三表。
+fn normalize_legacy_jpy_subscription_minor_units(db: &mut SqlCipherDb) -> Result<(), DbError> {
+    let marker = db.query_optional_text(
+        "SELECT value FROM _meta WHERE key = 'iso4217_jpy_minor_v1';",
+    )?;
+    if marker.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let has_subscriptions = db.query_i64(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'subscriptions';",
+    )? > 0;
+    db.execute_batch("BEGIN IMMEDIATE;")?;
+    let result = (|| -> Result<(), DbError> {
+        if has_subscriptions {
+            db.conn()
+                .execute(
+                    "UPDATE subscriptions SET amount_minor = (amount_minor + 50) / 100 \
+                     WHERE UPPER(TRIM(currency)) = 'JPY' AND amount_minor > 0;",
+                    [],
+                )
+                .map_err(|err| {
+                    DbError::Migration(format!("折算存量 JPY 订阅最小单位失败: {err}"))
+                })?;
+        }
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, '1');",
+                rusqlite::params![META_ISO4217_JPY_MINOR_V1],
+            )
+            .map_err(|err| DbError::Migration(format!("写入 iso4217_jpy_minor_v1 标记失败: {err}")))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            db.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 fn restore_and_verify_foreign_keys(db: &mut SqlCipherDb) -> Result<(), DbError> {
@@ -1805,6 +1857,107 @@ mod tests {
         assert!(
             db.is_poisoned(),
             "恢复外键失败且替换连接后必须显式标记不可继续使用"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso4217_jpy_minor_v1_migrates_legacy_jpy_once_and_is_idempotent() {
+        let dir = temp_dir("jpy-minor");
+        let path = dir.join("vault.db");
+        let key = [0x4au8; KEY_LEN];
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        db.initialize().unwrap();
+
+        // 模拟旧库：JPY 以 100 倍最小单位存储，USD 与已合标的 spend_bills 不受影响。
+        db.execute_batch(
+            "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, \
+             created_at, updated_at) VALUES ('ent_jpy_acc', 'platform_account', 'YouTube JP', \
+             'normal', '{\"kind\":\"platform_account\"}', 1, 1); \
+             INSERT INTO subscriptions (id, account_id, payment_method_id, cycle, amount_minor, \
+             currency, next_renewal_at, auto_renew, status, source_mail_id) \
+             VALUES ('sub_jpy_legacy', 'ent_jpy_acc', NULL, 'monthly', 128000, 'JPY', NULL, 1, \
+             'active', NULL); \
+             INSERT INTO subscriptions (id, account_id, payment_method_id, cycle, amount_minor, \
+             currency, next_renewal_at, auto_renew, status, source_mail_id) \
+             VALUES ('sub_jpy_trim', 'ent_jpy_acc', NULL, 'yearly', 500099, ' jpy ', NULL, 1, \
+             'active', NULL); \
+             INSERT INTO subscriptions (id, account_id, payment_method_id, cycle, amount_minor, \
+             currency, next_renewal_at, auto_renew, status, source_mail_id) \
+             VALUES ('sub_usd_untouched', 'ent_jpy_acc', NULL, 'monthly', 1234, 'USD', NULL, 1, \
+             'active', NULL); \
+             INSERT INTO spend_requests (id, idempotency_key, actor_id, payment_entity_id, \
+             merchant_name, merchant_origin, amount_minor, currency, recurring_interval, \
+             execution_mode, status, expires_at, created_at, resolved_at) \
+             VALUES ('sreq_jpy', 'idem-jpy', 'tester', NULL, 'YouTube', 'https://youtube.com', \
+             1280, 'JPY', NULL, 'browser_autofill', 'approved', NULL, 1, 2); \
+             INSERT INTO spend_reconciliation_bills (id, spend_request_id, merchant_name, \
+             merchant_origin, amount_minor, currency, status, created_at, reconciled_at) \
+             VALUES ('sbill_jpy', 'sreq_jpy', 'YouTube', 'https://youtube.com', 1280, 'JPY', \
+             'pending_reconciliation', 3, NULL); \
+             DELETE FROM _meta WHERE key = 'iso4217_jpy_minor_v1';",
+        )
+        .unwrap();
+        drop(db);
+
+        // 二次开库：_meta 缺失哨兵触发一次性折算（+50)/100 四舍五入。
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM subscriptions WHERE id = 'sub_jpy_legacy';"
+            )
+            .unwrap(),
+            1280
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM subscriptions WHERE id = 'sub_jpy_trim';"
+            )
+            .unwrap(),
+            5001
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM subscriptions WHERE id = 'sub_usd_untouched';"
+            )
+            .unwrap(),
+            1234
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM spend_reconciliation_bills WHERE id = 'sbill_jpy';"
+            )
+            .unwrap(),
+            1280
+        );
+        assert_eq!(
+            db.query_text(
+                "SELECT value FROM _meta WHERE key = 'iso4217_jpy_minor_v1';"
+            )
+            .unwrap(),
+            "1"
+        );
+
+        drop(db);
+
+        // 第三次开库：哨兵已落盘，幂等保持 1280，不重复除 100。
+        let mut db = SqlCipherDb::open(&path, &key).unwrap();
+        assert_eq!(db.initialize().unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM subscriptions WHERE id = 'sub_jpy_legacy';"
+            )
+            .unwrap(),
+            1280
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT amount_minor FROM subscriptions WHERE id = 'sub_jpy_trim';"
+            )
+            .unwrap(),
+            5001
         );
         drop(db);
         let _ = fs::remove_dir_all(&dir);

@@ -18,6 +18,7 @@
   import BrandLogo from "../shared/BrandLogo.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import LedgerSpendGuardCard from "./LedgerSpendGuardCard.svelte";
+  import SpendReconciliationPanel from "./SpendReconciliationPanel.svelte";
   import { OdometerNumber, StaticNumericTransition } from "../../shared-ux/shared-ui";
 
   let {
@@ -29,6 +30,7 @@
   const zh = $derived(appState.lang === "zh");
   let targetCurrency = $state<CurrencyCode>("CNY");
   let selectedDomain = $state<ServiceDomain | null>(null);
+  let billRefreshToken = $state(0);
 
   const CURRENCIES: CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
 
@@ -475,7 +477,8 @@
   </div>
 
   <!-- WO-UX-D2-01 · Spend Guard 情境归位：账本底沿通栏紧凑条（默认折叠，不打破双列齐平） -->
-  <LedgerSpendGuardCard />
+  <LedgerSpendGuardCard onBillCreated={() => { billRefreshToken += 1; }} />
+  <SpendReconciliationPanel refreshToken={billRefreshToken} />
 
   <span class="vl-sr-only" aria-live="polite">{linkAnnounce}</span>
 </div>

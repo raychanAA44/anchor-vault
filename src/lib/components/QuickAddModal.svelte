@@ -23,6 +23,7 @@
   import { resolvePlatformPolicyDefaults } from "../registry/platformPolicies";
   import { generatePasswordForPlatform, validatePasswordForPlatform } from "../register/password";
   import { formatMaskedValue } from "../vault/masking";
+  import { majorToMinor } from "../vault/billingLedger";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import AnchoredSelect from "./shared/AnchoredSelect.svelte";
   import PaymentCardInput from "./shared/PaymentCardInput.svelte";
@@ -254,7 +255,7 @@
   function handleSave() {
     const name = (selectedSpec?.display_name ?? customName).trim();
     if (!name) return;
-    const amt = Math.round((parseFloat(billingAmountMajor) || 0) * 100);
+    const amt = majorToMinor(parseFloat(billingAmountMajor) || 0, billingCurrency);
     quickAddAccount({
       profile_id: targetProfileId,
       platform_id: selectedSpec?.id ?? name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),

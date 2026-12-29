@@ -19,6 +19,7 @@
   } from "../../register/password";
   import { resolvePlatformPolicyDefaults } from "../../registry/platformPolicies";
   import { formatMaskedValue } from "../../vault/masking";
+  import { majorToMinor, minorToMajor } from "../../vault/billingLedger";
   import type { CurrencyCode, DomainExtraFieldKey, PlatformSpec } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import PaymentCardInput from "../shared/PaymentCardInput.svelte";
@@ -809,10 +810,10 @@
             min="0"
             step="0.01"
             class="f-in f-mono"
-            value={draft.billingAmountMinor ? (draft.billingAmountMinor / 100).toString() : ""}
+            value={draft.billingAmountMinor ? minorToMajor(draft.billingAmountMinor, draft.billingCurrency ?? "USD").toString() : ""}
             oninput={(e) => {
               const v = parseFloat((e.currentTarget as HTMLInputElement).value);
-              onUpdateDraft({ billingAmountMinor: Number.isFinite(v) && v > 0 ? Math.round(v * 100) : undefined });
+              onUpdateDraft({ billingAmountMinor: Number.isFinite(v) && v > 0 ? majorToMinor(v, draft.billingCurrency ?? "USD") : undefined });
             }}
             placeholder="20.00"
           />

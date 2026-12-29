@@ -26,7 +26,8 @@
     showMobileToast,
   } from "@mobile/stores/mobileState.svelte";
   import { copySensitiveToClipboard, syncPhysicsAuditTelemetry, triggerHaptic } from "@mobile/native/androidBridge";
-  import type { MailSanitizedBodyResponse } from "@shared/types";
+  import type { CurrencyCode, MailSanitizedBodyResponse } from "@shared/types";
+  import { formatDisambiguatedCurrency } from "@shared/vault/currencyDisplay";
 
   const isOpen = $derived(mobileState.sheetStack.at(-1) === "mail_reader");
   const isFullShield = $derived(mobileState.maskMode === "full");
@@ -96,7 +97,7 @@
     const out: { label: string; value: string }[] = [];
     if (sig.ticket_numbers?.length) out.push({ label: "工单编号", value: sig.ticket_numbers.join(", ") });
     if (sig.merchant) out.push({ label: "识别商户", value: sig.merchant });
-    if (typeof sig.amount_minor === "number") out.push({ label: "识别金额", value: `${sig.currency ?? "USD"} ${(sig.amount_minor / 100).toFixed(2)}` });
+    if (typeof sig.amount_minor === "number") out.push({ label: "识别金额", value: formatDisambiguatedCurrency(sig.amount_minor, (sig.currency ?? "USD") as CurrencyCode) });
     if (sig.error_codes?.length) out.push({ label: "错误码", value: sig.error_codes.join(", ") });
     return out;
   });
@@ -266,7 +267,7 @@
               style="color: {isBillingSynced ? 'var(--ok)' : 'var(--accent)'};"
               data-mail-billing-amount
             >
-              ${(billingMeta.amountMinor / 100).toFixed(2)}/{formatCycleZh(billingMeta.cycle)}
+              {formatDisambiguatedCurrency(billingMeta.amountMinor, billingMeta.currency)}/{formatCycleZh(billingMeta.cycle)}
             </span>
           </div>
 

@@ -8,6 +8,7 @@ import { appState, registerMaskingModeSyncHandler, setMaskingMode, setSecuritySt
 import { quickAddAccountV6, clearClipboardNowV6, mapV6EssentialItem, mapV6ProfileItem, mapV6SubscriptionItem, mapV6TemplateItem, registerV6CryptoLockedHook, syncMailBillingAndCreateAccountV6, toRustV6MaskingMode, v6ListEssentials, v6ListProfiles, v6ListRegistrationTemplates, v6ListSubscriptions, v6RunSecurityAudit, v6SetCustomFxRates, v6SetMaskingMode, v6UpdateLifecyclePrefs, deriveMailBillingMetadataFromMessage } from "../../ipc/v6Bridge";
 import type { AccountLifecycleStatus, CurrencyCode, ServiceDomain, ServiceSubcategory, PhoneLineType, RegisterFieldKey, RegistrationTemplate, QuickAddAccountRecord, SubscriptionBilling, MailMessage, VaultSecurityStatus, ImportRollbackBatchResponse } from "../../types";
 import type { MailBillingMetadata, V6CapabilityAck, V6EssentialListResponse, V6LifecyclePrefsRequest, V6LifecyclePrefsResponse, V6MaskingModeResponse, V6ProfileListResponse, V6RustMaskingMode, V6SubscriptionListResponse, V6TemplateListResponse } from "../../ipc/v6Bridge";
+import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
 export interface RegistrationDraftInput {
   platformId: string;
   platformName: string;
@@ -439,7 +440,7 @@ export function syncMailBillingToLedger(mailId: string): { undo: () => void; lab
   });
 
   return {
-    label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
+    label: `${meta.platformName} (${formatDisambiguatedCurrency(meta.amountMinor, meta.currency)}/月)`,
     undo,
   };
 }
@@ -581,7 +582,7 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
     account: existingAcc,
     subscription,
     createdAccount,
-    label: `${meta.platformName} ($${(meta.amountMinor / 100).toFixed(2)}/月)`,
+    label: `${meta.platformName} (${formatDisambiguatedCurrency(meta.amountMinor, meta.currency)}/月)`,
     undo,
   };
 }

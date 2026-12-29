@@ -10,6 +10,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mapLegacyCategoryToDomain } from "../registry/categoryTaxonomy";
 import { resolvePlatformByDomainOrName } from "../registry/platformRegistry";
+import { majorToMinor } from "../vault/billingLedger";
 import type {
   AccountLifecycleStatus,
   BiometricStatus,
@@ -922,7 +923,7 @@ function extractRootDomainFromAddress(addr?: string | null): string {
 }
 
 function parseAmountAndCurrencyFromText(text: string): { amountMinor: number; currency: CurrencyCode } | null {
-  const m = text.match(/(?:(US\$|HK\$|USD|CNY|RMB|EUR|JPY|HKD)|([$¥￥€]))\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
+  const m = text.match(/(?:(JP¥|US\$|HK\$|USD|CNY|RMB|EUR|JPY|HKD)|([$¥￥€]))\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
   if (!m) return null;
   const numStr = (m[3] || "").replace(/,/g, "");
   const val = Number.parseFloat(numStr);
@@ -931,9 +932,9 @@ function parseAmountAndCurrencyFromText(text: string): { amountMinor: number; cu
   let currency: CurrencyCode = "USD";
   if (token === "CNY" || token === "RMB" || token === "¥" || token === "￥") currency = "CNY";
   else if (token === "EUR" || token === "€") currency = "EUR";
-  else if (token === "JPY") currency = "JPY";
+  else if (token === "JPY" || token === "JP¥") currency = "JPY";
   else if (token === "HKD" || token === "HK$") currency = "HKD";
-  return { amountMinor: Math.round(val * 100), currency };
+  return { amountMinor: majorToMinor(val, currency), currency };
 }
 
 function inferBillingCycleFromText(text: string): "monthly" | "quarterly" | "yearly" | "one_time" {

@@ -1727,6 +1727,8 @@ pub fn run() {
             commands_ch02::vault_spend_guard_set_limits,
             commands_ch02::vault_spend_guard_submit,
             commands_ch02::vault_spend_guard_resolve,
+            commands_ch02::vault_spend_guard_list_bills,
+            commands_ch02::vault_spend_guard_reconcile_bill,
             commands_ch02::vault_privacy_strip_image_metadata,
             commands_ch02::vault_privacy_apply_watermark,
             commands_ch02::vault_privacy_decode_sd_jwt,

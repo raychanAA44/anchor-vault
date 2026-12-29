@@ -365,17 +365,27 @@ fn extract_links(text: &str) -> Vec<String> {
 }
 
 fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
-    let currency_symbols = [('$', "USD"), ('€', "EUR"), ('£', "GBP"), ('¥', "CNY")];
+    let currency_symbols = [
+        ("JP¥", "JPY"),
+        ("JPY", "JPY"),
+        ("US$", "USD"),
+        ("HK$", "HKD"),
+        ("RMB", "CNY"),
+        ("¥", "CNY"),
+        ("$", "USD"),
+        ("€", "EUR"),
+        ("£", "GBP"),
+    ];
     let mut merchant = None;
     for (symbol, code) in currency_symbols {
         if let Some(position) = text.find(symbol) {
-            let tail = &text[position + symbol.len_utf8()..];
+            let tail = &text[position + symbol.len()..];
             let digits: String = tail
                 .trim_start()
                 .chars()
                 .take_while(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '.')
                 .collect();
-            if let Some(amount) = parse_decimal_minor(&digits) {
+            if let Some(amount) = parse_decimal_minor(&digits, code) {
                 let before = text[..position].trim();
                 if let Some(last_line) = before.lines().last() {
                     let trimmed = last_line.trim_matches(|ch: char| {
@@ -397,7 +407,7 @@ fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
                 .chars()
                 .take_while(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '.')
                 .collect();
-            if let Some(amount) = parse_decimal_minor(&digits) {
+            if let Some(amount) = parse_decimal_minor(&digits, code) {
                 return (Some(amount), Some(code.to_string()), None);
             }
         }
@@ -405,18 +415,36 @@ fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
     (None, None, None)
 }
 
-fn parse_decimal_minor(raw: &str) -> Option<u64> {
+fn parse_decimal_minor(raw: &str, currency: &str) -> Option<u64> {
     let cleaned = raw.trim().replace(',', "");
     if cleaned.is_empty() {
         return None;
     }
+    let digits = crate::core::spend_guard::currency_minor_unit_digits(currency).unwrap_or(2);
     let mut parts = cleaned.splitn(2, '.');
     let major: u64 = parts.next()?.parse().ok()?;
+    if digits == 0 {
+        let frac_digit = parts
+            .next()
+            .and_then(|frac| frac.chars().find(|ch| ch.is_ascii_digit()))
+            .and_then(|ch| ch.to_digit(10))
+            .unwrap_or(0);
+        return Some(if frac_digit >= 5 {
+            major.saturating_add(1)
+        } else {
+            major
+        });
+    }
     let minor_part = parts.next().unwrap_or("0");
-    let minor: u64 = format!("{:0<2}", &minor_part[..minor_part.len().min(2)])
-        .parse()
-        .ok()?;
-    major.checked_mul(100)?.checked_add(minor)
+    let width = digits as usize;
+    let minor: u64 = format!(
+        "{:0<width$}",
+        &minor_part[..minor_part.len().min(width)],
+        width = width
+    )
+    .parse()
+    .ok()?;
+    major.checked_mul(10u64.checked_pow(digits as u32)?)?.checked_add(minor)
 }
 
 pub fn extract_amount_and_currency(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
@@ -562,11 +590,12 @@ fn summarize(
     }
     if let Some(amount) = amount_minor {
         let currency = currency.unwrap_or("");
-        if amount % 100 == 0 {
-            parts.push(format!("{currency} {}.00", amount / 100));
-        } else {
-            parts.push(format!("{currency} {}.{:02}", amount / 100, amount % 100));
-        }
+        let formatted = crate::core::spend_guard::format_amount_minor_to_major(
+            currency,
+            amount as i64,
+        )
+        .unwrap_or_else(|_| format!("{currency} {}.{:02}", amount / 100, amount % 100));
+        parts.push(formatted);
     }
     if parts.is_empty() {
         if email.subject.trim().is_empty() {
@@ -746,6 +775,28 @@ mod tests {
         assert_eq!(
             infer_platform_from_domain("spotify.com"),
             Some("spotify".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_iso4217_jpy_zero_decimal_and_usd_two_decimal() {
+        let (amount, currency, _) = extract_amount("Total JPY 1,280 billed monthly");
+        assert_eq!(amount, Some(1280));
+        assert_eq!(currency.as_deref(), Some("JPY"));
+
+        let (amount, currency, _) = extract_amount("YouTube Premium JP¥1,280");
+        assert_eq!(amount, Some(1280));
+        assert_eq!(currency.as_deref(), Some("JPY"));
+
+        let (amount, currency, _) = extract_amount("Charged USD 12.34 today");
+        assert_eq!(amount, Some(1234));
+        assert_eq!(currency.as_deref(), Some("USD"));
+
+        assert_eq!(parse_decimal_minor("1,280", "JPY"), Some(1280));
+        assert_eq!(parse_decimal_minor("12.34", "USD"), Some(1234));
+        assert_eq!(
+            crate::core::spend_guard::format_amount_minor_to_major("JPY", 1280).unwrap(),
+            "1280"
         );
     }
 }
