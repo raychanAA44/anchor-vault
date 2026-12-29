@@ -373,6 +373,246 @@ pub fn strip_image_metadata(input: &[u8]) -> Result<StripMetadataOutcome, IpcErr
 }
 
 // ---------------------------------------------------------------------------
+// 1.5 位图像素解码（PNG / JPEG / BMP，零字库体积税，统一紧凑 RGBA）
+// ---------------------------------------------------------------------------
+
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 25_000_000;
+
+fn validate_image_dims(width: u32, height: u32, context: &str) -> Result<usize, IpcError> {
+    let pixels = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or_else(|| {
+            validation_error(
+                format!("{context} 尺寸溢出"),
+                "PRIVACY_IMAGE_DIM_EXCEEDED",
+            )
+        })?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIM
+        || height > MAX_IMAGE_DIM
+        || pixels > MAX_IMAGE_PIXELS
+    {
+        return Err(validation_error(
+            format!(
+                "{context} 图像尺寸超限（需 <= {MAX_IMAGE_DIM}×{MAX_IMAGE_DIM} 且 <= {MAX_IMAGE_PIXELS} 像素）"
+            ),
+            "PRIVACY_IMAGE_DIM_EXCEEDED",
+        ));
+    }
+    usize::try_from(pixels * 4)
+        .map_err(|_| validation_error(format!("{context} 像素缓冲区溢出"), "PRIVACY_IMAGE_DIM_EXCEEDED"))
+}
+
+/// 纯 Rust PNG 像素解码（天然仅取像素，剥离全部 eXIf / tEXt / iTXt / zTXt / tIME 元数据）。
+pub fn decode_png_rgba(input: &[u8]) -> Result<(u32, u32, Vec<u8>), IpcError> {
+    if input.len() < 8 || &input[..8] != PNG_SIGNATURE {
+        return Err(validation_error(
+            "非法 PNG 输入（魔数不符）",
+            "PRIVACY_PNG_INVALID",
+        ));
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::STRIP_16
+            | png::Transformations::ALPHA,
+    );
+    decoder.set_ignore_text_chunk(true);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| validation_error(format!("PNG 头解析失败: {err}"), "PRIVACY_PNG_INVALID"))?;
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    let expected = validate_image_dims(width, height, "PNG")?;
+    let buffer_size = reader.output_buffer_size().ok_or_else(|| {
+        validation_error("PNG 输出缓冲区尺寸溢出", "PRIVACY_IMAGE_DIM_EXCEEDED")
+    })?;
+    let mut buf = vec![0u8; buffer_size];
+    let out_info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| validation_error(format!("PNG 像素解码失败: {err}"), "PRIVACY_PNG_INVALID"))?;
+    if out_info.width != width || out_info.height != height {
+        return Err(validation_error(
+            "PNG 输出尺寸与 IHDR 不一致",
+            "PRIVACY_PNG_INVALID",
+        ));
+    }
+    let data = &buf[..out_info.buffer_size()];
+    let mut rgba = vec![0u8; expected];
+    let pixel_count = (width as usize) * (height as usize);
+    match out_info.color_type {
+        png::ColorType::Rgba => {
+            if data.len() < expected {
+                return Err(validation_error("PNG RGBA 数据截断", "PRIVACY_PNG_TRUNCATED"));
+            }
+            rgba.copy_from_slice(&data[..expected]);
+        }
+        png::ColorType::Rgb => {
+            if data.len() < pixel_count * 3 {
+                return Err(validation_error("PNG RGB 数据截断", "PRIVACY_PNG_TRUNCATED"));
+            }
+            for i in 0..pixel_count {
+                rgba[i * 4] = data[i * 3];
+                rgba[i * 4 + 1] = data[i * 3 + 1];
+                rgba[i * 4 + 2] = data[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if data.len() < pixel_count * 2 {
+                return Err(validation_error(
+                    "PNG 灰度透明数据截断",
+                    "PRIVACY_PNG_TRUNCATED",
+                ));
+            }
+            for i in 0..pixel_count {
+                let g = data[i * 2];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = data[i * 2 + 1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            if data.len() < pixel_count {
+                return Err(validation_error(
+                    "PNG 灰度数据截断",
+                    "PRIVACY_PNG_TRUNCATED",
+                ));
+            }
+            for i in 0..pixel_count {
+                let g = data[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::Indexed => {
+            return Err(validation_error(
+                "PNG 调色板展开失败",
+                "PRIVACY_PNG_INVALID",
+            ));
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+#[cfg(windows)]
+fn decode_jpeg_rgba_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), IpcError> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+
+    let co_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = co_hr.0 >= 0;
+    let result = (|| -> Result<(u32, u32, Vec<u8>), IpcError> {
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|err| validation_error(format!("WIC 工厂初始化失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let stream = unsafe { factory.CreateStream() }
+            .map_err(|err| validation_error(format!("WIC 内存流创建失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        unsafe { stream.InitializeFromMemory(bytes) }
+            .map_err(|err| validation_error(format!("WIC 内存流绑定失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let istream: IStream = stream
+            .cast()
+            .map_err(|err| validation_error(format!("WIC 流接口转换失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let decoder = unsafe {
+            factory.CreateDecoderFromStream(
+                &istream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )
+        }
+        .map_err(|err| validation_error(format!("JPEG 解码器创建失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let frame = unsafe { decoder.GetFrame(0) }
+            .map_err(|err| validation_error(format!("JPEG 帧读取失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        unsafe { frame.GetSize(&mut width, &mut height) }
+            .map_err(|err| validation_error(format!("JPEG 尺寸读取失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let expected = validate_image_dims(width, height, "JPEG")?;
+        let converter = unsafe { factory.CreateFormatConverter() }
+            .map_err(|err| validation_error(format!("WIC 格式转换器创建失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let source: IWICBitmapSource = frame
+            .cast()
+            .map_err(|err| validation_error(format!("WIC 源接口转换失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        unsafe {
+            converter.Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .map_err(|err| validation_error(format!("WIC 像素格式转换失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let mut bgra = vec![0u8; expected];
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| validation_error("JPEG 行跨度过大", "PRIVACY_IMAGE_DIM_EXCEEDED"))?;
+        unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut bgra) }
+            .map_err(|err| validation_error(format!("JPEG 像素拷贝失败: {err}"), "PRIVACY_JPEG_DECODE_FAILED"))?;
+        let mut rgba = vec![0u8; expected];
+        for i in 0..(width as usize * height as usize) {
+            rgba[i * 4] = bgra[i * 4 + 2];
+            rgba[i * 4 + 1] = bgra[i * 4 + 1];
+            rgba[i * 4 + 2] = bgra[i * 4];
+            rgba[i * 4 + 3] = bgra[i * 4 + 3];
+        }
+        Ok((width, height, rgba))
+    })();
+    if need_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// 按魔数识别 PNG / JPEG / BMP 并解码为紧凑 RGBA；JPEG 先剥离 EXIF/APPn 再交系统 WIC 解码。
+pub fn decode_image_rgba(input: &[u8]) -> Result<(String, u32, u32, Vec<u8>), IpcError> {
+    if input.len() >= 8 && &input[..8] == PNG_SIGNATURE {
+        let (width, height, rgba) = decode_png_rgba(input)?;
+        return Ok(("png".to_string(), width, height, rgba));
+    }
+    if input.len() >= 2 && &input[..2] == b"BM" {
+        let (width, height, rgba) = decode_bmp_rgba(input)?;
+        return Ok(("bmp".to_string(), width, height, rgba));
+    }
+    if input.len() >= 2 && input[0] == 0xFF && input[1] == 0xD8 {
+        let stripped = strip_jpeg_metadata(input)?;
+        #[cfg(windows)]
+        {
+            let (width, height, rgba) = decode_jpeg_rgba_wic(&stripped.bytes)?;
+            return Ok(("jpeg".to_string(), width, height, rgba));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = stripped;
+            return Err(validation_error(
+                "当前平台不支持原始 JPEG 像素解码，请先转 PNG 帧再合成",
+                "PRIVACY_JPEG_DECODE_UNSUPPORTED_PLATFORM",
+            ));
+        }
+    }
+    Err(validation_error(
+        "不支持的图像格式（仅支持 PNG / JPEG / BMP）",
+        "PRIVACY_UNSUPPORTED_IMAGE_FORMAT",
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // 2. 斜向用途水印 + PNG/BMP/SVG 输出
 // ---------------------------------------------------------------------------
 
@@ -703,6 +943,348 @@ pub fn apply_diagonal_watermark_bmp(
     let (width, height, mut rgba) = decode_bmp_rgba(input_bmp)?;
     let modified_pixels = apply_diagonal_watermark_rgba(width, height, &mut rgba, text)?;
     let bytes = encode_bmp_24_rgba(width, height, &rgba)?;
+    Ok((
+        bytes,
+        WatermarkApplyOutcome {
+            width,
+            height,
+            modified_pixels,
+        },
+    ))
+}
+
+fn composite_overlay_rgba_inner(
+    base_w: u32,
+    base_h: u32,
+    base_rgba: &mut [u8],
+    overlay_w: u32,
+    overlay_h: u32,
+    overlay_rgba: &[u8],
+) -> Result<usize, IpcError> {
+    let expected = validate_image_dims(base_w, base_h, "水印底图")?;
+    if base_rgba.len() != expected {
+        return Err(validation_error(
+            "RGBA 缓冲区长度与宽高不符",
+            "PRIVACY_WATERMARK_BUFFER_INVALID",
+        ));
+    }
+    if overlay_w == 0 || overlay_h == 0 || overlay_w > base_w || overlay_h > base_h {
+        return Err(validation_error(
+            "水印蒙版尺寸非法或大于底图",
+            "PRIVACY_WATERMARK_OVERLAY_DIM_MISMATCH",
+        ));
+    }
+    let overlay_expected = validate_image_dims(overlay_w, overlay_h, "水印蒙版")?;
+    if overlay_rgba.len() != overlay_expected {
+        return Err(validation_error(
+            "水印蒙版 RGBA 缓冲区长度不符",
+            "PRIVACY_WATERMARK_OVERLAY_DIM_MISMATCH",
+        ));
+    }
+    let mut modified = 0usize;
+    for y in 0..base_h {
+        let oy = y % overlay_h;
+        for x in 0..base_w {
+            let ox = x % overlay_w;
+            let o = ((oy as usize) * (overlay_w as usize) + ox as usize) * 4;
+            let oa = overlay_rgba[o + 3] as u32;
+            if oa == 0 {
+                continue;
+            }
+            let b = ((y as usize) * (base_w as usize) + x as usize) * 4;
+            let inv = 255 - oa;
+            let sr = overlay_rgba[o] as u32;
+            let sg = overlay_rgba[o + 1] as u32;
+            let sb = overlay_rgba[o + 2] as u32;
+            let br = base_rgba[b] as u32;
+            let bg = base_rgba[b + 1] as u32;
+            let bb = base_rgba[b + 2] as u32;
+            let ba = base_rgba[b + 3] as u32;
+            let nr = ((sr * oa + br * inv + 127) / 255) as u8;
+            let ng = ((sg * oa + bg * inv + 127) / 255) as u8;
+            let nb = ((sb * oa + bb * inv + 127) / 255) as u8;
+            let na = ((oa * 255 + ba * inv + 127) / 255).min(255) as u8;
+            let changed = nr != base_rgba[b]
+                || ng != base_rgba[b + 1]
+                || nb != base_rgba[b + 2]
+                || na != base_rgba[b + 3];
+            base_rgba[b] = nr;
+            base_rgba[b + 1] = ng;
+            base_rgba[b + 2] = nb;
+            base_rgba[b + 3] = na;
+            if changed {
+                modified += 1;
+            }
+        }
+    }
+    if modified == 0 {
+        return Err(validation_error(
+            "水印蒙版为空，未写入任何像素",
+            "PRIVACY_WATERMARK_OVERLAY_EMPTY",
+        ));
+    }
+    Ok(modified)
+}
+
+/// 将透明水印蒙版 PNG（Porter-Duff Source-Over）不可逆混合到底图 RGBA；蒙版小于底图时平铺对齐。
+pub fn composite_watermark_overlay_rgba(
+    base_w: u32,
+    base_h: u32,
+    base_rgba: &mut [u8],
+    overlay_png: &[u8],
+) -> Result<usize, IpcError> {
+    let (overlay_w, overlay_h, overlay_rgba) = decode_png_rgba(overlay_png)?;
+    composite_overlay_rgba_inner(
+        base_w,
+        base_h,
+        base_rgba,
+        overlay_w,
+        overlay_h,
+        &overlay_rgba,
+    )
+}
+
+#[cfg(windows)]
+fn render_gdi_text_coverage(text: &str, pixel_height: i32) -> Result<(u32, u32, Vec<u8>), IpcError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{COLORREF, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GetTextExtentPoint32W,
+        SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_BOLD, HDC, HFONT, HGDIOBJ,
+        OUT_DEFAULT_PRECIS, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, TRANSPARENT,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(validation_error(
+            "水印文字不得为空",
+            "PRIVACY_WATERMARK_TEXT_REQUIRED",
+        ));
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().collect();
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return Err(validation_error(
+            "GDI 内存 DC 创建失败",
+            "PRIVACY_WATERMARK_RASTERIZE_FAILED",
+        ));
+    }
+    let outcome = (|| -> Result<(u32, u32, Vec<u8>), IpcError> {
+        let mut selected_font: Option<(HFONT, HGDIOBJ)> = None;
+        for face in ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI"] {
+            let face_wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+            let font = unsafe {
+                CreateFontW(
+                    -pixel_height.max(8),
+                    0,
+                    0,
+                    0,
+                    FW_BOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                    PCWSTR(face_wide.as_ptr()),
+                )
+            };
+            if !font.is_invalid() {
+                let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font.0)) };
+                selected_font = Some((font, old_font));
+                break;
+            }
+        }
+        let Some((font, old_font)) = selected_font else {
+            return Err(validation_error(
+                "系统字形创建失败",
+                "PRIVACY_WATERMARK_RASTERIZE_FAILED",
+            ));
+        };
+        let mut size = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(0x00FFFFFF));
+            let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+        }
+        let tile_w = (size.cx.max(16) as u32).saturating_add(8).min(4096);
+        let tile_h = (pixel_height.max(size.cy).max(8) as u32).saturating_add(8);
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: tile_w as i32,
+            biHeight: -(tile_h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = match unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        {
+            Ok(dib) => dib,
+            Err(err) => {
+                unsafe {
+                    SelectObject(hdc, old_font);
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                return Err(validation_error(
+                    format!("GDI 离屏位图创建失败: {err}"),
+                    "PRIVACY_WATERMARK_RASTERIZE_FAILED",
+                ));
+            }
+        };
+        let old_bmp = unsafe { SelectObject(hdc, HGDIOBJ(dib.0)) };
+        unsafe {
+            let _ = TextOutW(hdc, 2, 2, &wide);
+        }
+        let byte_len = (tile_w as usize).saturating_mul(tile_h as usize).saturating_mul(4);
+        let mut coverage = vec![0u8; (tile_w as usize) * (tile_h as usize)];
+        if !bits.is_null() && byte_len > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len) };
+            for i in 0..coverage.len() {
+                let b = raw[i * 4] as u16;
+                let g = raw[i * 4 + 1] as u16;
+                let r = raw[i * 4 + 2] as u16;
+                coverage[i] = ((b + g + r) / 3) as u8;
+            }
+        }
+        unsafe {
+            SelectObject(hdc, old_bmp);
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        Ok((tile_w, tile_h, coverage))
+    })();
+    unsafe {
+        let _ = DeleteDC(hdc as HDC);
+    }
+    outcome
+}
+
+/// 无头 Rust 路径的系统字形中文水印 Alpha 蒙版（Windows GDI 零字库文件；非 Windows 回退 5×7 点阵）。
+#[cfg(windows)]
+fn rasterize_system_cjk_watermark_rgba(
+    width: u32,
+    height: u32,
+    text: &str,
+) -> Result<Vec<u8>, IpcError> {
+    let len = validate_image_dims(width, height, "水印画布")?;
+    let font_px = ((height / 16).clamp(14, 56)) as i32;
+    let (tile_w, tile_h, coverage) = render_gdi_text_coverage(text, font_px)?;
+    let period_w = (tile_w as f64) + 28.0;
+    let period_h = (tile_h as f64) + 24.0;
+    let mut out = vec![0u8; len];
+    for y in 0..height {
+        let yf = f64::from(y);
+        for x in 0..width {
+            let xf = f64::from(x);
+            let u = xf * WATERMARK_ANGLE_COS + yf * WATERMARK_ANGLE_SIN;
+            let v = -xf * WATERMARK_ANGLE_SIN + yf * WATERMARK_ANGLE_COS;
+            let tu = u.rem_euclid(period_w) as u32;
+            let tv = v.rem_euclid(period_h) as u32;
+            if tu >= tile_w || tv >= tile_h {
+                continue;
+            }
+            let cov = coverage[(tv as usize) * (tile_w as usize) + (tu as usize)];
+            if cov == 0 {
+                continue;
+            }
+            let alpha = ((u32::from(cov) * 132) / 255).max(1) as u8;
+            let o = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            out[o] = 34;
+            out[o + 1] = 34;
+            out[o + 2] = 34;
+            out[o + 3] = alpha;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn rasterize_system_cjk_watermark_rgba(
+    width: u32,
+    height: u32,
+    text: &str,
+) -> Result<Vec<u8>, IpcError> {
+    let len = validate_image_dims(width, height, "水印画布")?;
+    if text.trim().is_empty() {
+        return Err(validation_error(
+            "水印文字不得为空",
+            "PRIVACY_WATERMARK_TEXT_REQUIRED",
+        ));
+    }
+    let glyphs = text_glyphs(text);
+    let text_width = (glyphs.len() as i64) * 6 * WATERMARK_SCALE;
+    let tile_w = (text_width + WATERMARK_TILE_GAP_X).max(8);
+    let tile_h = 7 * WATERMARK_SCALE + WATERMARK_TILE_GAP_Y;
+    let mut out = vec![0u8; len];
+    for y in 0..height {
+        let yf = f64::from(y);
+        for x in 0..width {
+            let xf = f64::from(x);
+            let u = xf * WATERMARK_ANGLE_COS + yf * WATERMARK_ANGLE_SIN;
+            let v = -xf * WATERMARK_ANGLE_SIN + yf * WATERMARK_ANGLE_COS;
+            let tu = u.rem_euclid(tile_w as f64) as i64;
+            let tv = v.rem_euclid(tile_h as f64) as i64;
+            if !watermark_text_pixel(&glyphs, tu, tv) {
+                continue;
+            }
+            let o = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            out[o] = 34;
+            out[o + 1] = 34;
+            out[o + 2] = 34;
+            out[o + 3] = 170;
+        }
+    }
+    Ok(out)
+}
+
+/// 对已解码 RGBA 缓冲区按系统字形/点阵写入斜向水印（无蒙版时的无头兜底路径）。
+pub fn apply_watermark_to_rgba(
+    width: u32,
+    height: u32,
+    rgba: &mut [u8],
+    text: &str,
+) -> Result<usize, IpcError> {
+    let expected = validate_image_dims(width, height, "水印底图")?;
+    if rgba.len() != expected {
+        return Err(validation_error(
+            "RGBA 缓冲区长度与宽高不符",
+            "PRIVACY_WATERMARK_BUFFER_INVALID",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let overlay = rasterize_system_cjk_watermark_rgba(width, height, text)?;
+        composite_overlay_rgba_inner(width, height, rgba, width, height, &overlay)
+    }
+    #[cfg(not(windows))]
+    {
+        apply_diagonal_watermark_rgba(width, height, rgba, text)
+    }
+}
+
+/// 统一 PNG / JPEG / BMP 斜向水印入口：优先合成透明蒙版 PNG；缺省则走系统字形/点阵兜底；
+/// 输出恒为无元数据标准 8-bit RGBA PNG。
+pub fn apply_diagonal_watermark_image(
+    input: &[u8],
+    text: &str,
+    overlay_png: Option<&[u8]>,
+) -> Result<(Vec<u8>, WatermarkApplyOutcome), IpcError> {
+    let (_format, width, height, mut rgba) = decode_image_rgba(input)?;
+    let modified_pixels = match overlay_png {
+        Some(overlay) => composite_watermark_overlay_rgba(width, height, &mut rgba, overlay)?,
+        None => apply_watermark_to_rgba(width, height, &mut rgba, text)?,
+    };
+    let bytes = encode_png_rgba(width, height, &rgba)?;
     Ok((
         bytes,
         WatermarkApplyOutcome {
@@ -1143,5 +1725,125 @@ mod tests {
         assert!(!svg.contains("<script"));
         assert!(!svg.contains("href="));
         assert!(!svg.contains("url(http"));
+    }
+
+    #[test]
+    fn png_decode_and_overlay_alpha_composite_are_irreversible() {
+        let mut base = vec![255u8; 40 * 30 * 4];
+        let overlay_png = encode_png_rgba(40, 30, &{
+            let mut ov = vec![0u8; 40 * 30 * 4];
+            for i in 0..(40 * 30) {
+                ov[i * 4] = 20;
+                ov[i * 4 + 1] = 20;
+                ov[i * 4 + 2] = 20;
+                ov[i * 4 + 3] = if i % 7 == 0 { 128 } else { 0 };
+            }
+            ov
+        })
+        .unwrap();
+        let (w, h, mut decoded) = decode_png_rgba(&overlay_png).unwrap();
+        assert_eq!((w, h), (40, 30));
+        assert_eq!(decoded.len(), 40 * 30 * 4);
+        let modified =
+            composite_watermark_overlay_rgba(40, 30, &mut base, &overlay_png).unwrap();
+        assert!(modified > 50, "modified={modified}");
+        assert_ne!(base, vec![255u8; 40 * 30 * 4]);
+
+        // 全透明蒙版必须拒收防绕过
+        let empty_png = encode_png_rgba(4, 4, &vec![0u8; 4 * 4 * 4]).unwrap();
+        let mut tiny = vec![255u8; 4 * 4 * 4];
+        let err = composite_watermark_overlay_rgba(4, 4, &mut tiny, &empty_png).unwrap_err();
+        assert!(err.detail.as_deref().unwrap_or("").contains("PRIVACY_WATERMARK_OVERLAY_EMPTY"));
+        decoded.clear();
+    }
+
+    #[test]
+    fn png_decode_rejects_pixel_bomb_dimensions() {
+        // 手工构造声明 9000×8000 的 IHDR（72M 像素 > 25M 上限），必须在分配前拒收
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&9000u32.to_be_bytes());
+        ihdr.extend_from_slice(&8000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png = Vec::new();
+        png.extend_from_slice(PNG_SIGNATURE);
+        write_png_chunk(&mut png, b"IHDR", &ihdr);
+        write_png_chunk(&mut png, b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        write_png_chunk(&mut png, b"IEND", &[]);
+        let err = decode_png_rgba(&png).unwrap_err();
+        assert!(
+            err.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("PRIVACY_IMAGE_DIM_EXCEEDED"),
+            "detail={:?}",
+            err.detail
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_gdi_cjk_watermark_rasterizes_antialiased_strokes_not_blocks() {
+        let a = rasterize_system_cjk_watermark_rgba(360, 220, "仅供实名核验").unwrap();
+        let b = rasterize_system_cjk_watermark_rgba(360, 220, "他用无效2026").unwrap();
+        let count_a = a.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let count_b = b.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(count_a > 120 && count_a < 360 * 220 / 2, "count_a={count_a}");
+        assert!(count_b > 120 && count_b < 360 * 220 / 2, "count_b={count_b}");
+        let mut levels_a = std::collections::BTreeSet::new();
+        for p in a.chunks_exact(4) {
+            if p[3] > 0 {
+                levels_a.insert(p[3]);
+            }
+        }
+        assert!(
+            levels_a.len() >= 4,
+            "中文抗锯齿灰阶不足（疑似方块字形）: levels={}",
+            levels_a.len()
+        );
+        assert_ne!(a, b, "不同中文水印文字必须产生不同笔画像素");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn jpeg_exif_is_stripped_then_wic_decoded_and_overlaid() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        // 1×1 最小合法 JPEG；再手工插入 APP1 Exif 段验证剥离 + WIC 解码 + 蒙版合成闭环
+        let minimal = STANDARD
+            .decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==")
+            .unwrap();
+        let mut with_exif = Vec::new();
+        with_exif.extend_from_slice(&minimal[..2]);
+        with_exif.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x12]);
+        with_exif.extend_from_slice(b"Exif\0\0GPS-SECRET");
+        with_exif.extend_from_slice(&minimal[2..]);
+        let stripped = strip_jpeg_metadata(&with_exif).unwrap();
+        assert!(stripped.removed_items.iter().any(|item| item.starts_with("APP1")));
+        let (format, w, h, rgba) = decode_image_rgba(&with_exif).unwrap();
+        assert_eq!(format, "jpeg");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba.len(), 4);
+
+        let overlay = encode_png_rgba(1, 1, &[220, 0, 0, 160]).unwrap();
+        let (out_png, outcome) =
+            apply_diagonal_watermark_image(&with_exif, "", Some(&overlay)).unwrap();
+        assert_eq!(&out_png[..8], PNG_SIGNATURE);
+        assert_eq!((outcome.width, outcome.height), (1, 1));
+        assert_eq!(outcome.modified_pixels, 1);
+        let (dw, dh, out_rgba) = decode_png_rgba(&out_png).unwrap();
+        assert_eq!((dw, dh), (1, 1));
+        assert!(out_rgba[0] > 20, "红色蒙版应不可逆混入底图: {out_rgba:?}");
+    }
+
+    #[test]
+    fn unified_png_entry_uses_overlay_or_headless_glyph_fallback() {
+        let base = encode_png_rgba(120, 90, &vec![245u8; 120 * 90 * 4]).unwrap();
+        let (out_no_overlay, outcome) =
+            apply_diagonal_watermark_image(&base, "仅供核验 2026", None).unwrap();
+        assert!(outcome.modified_pixels > 100, "modified={}", outcome.modified_pixels);
+        assert_eq!(&out_no_overlay[..8], PNG_SIGNATURE);
+        let stripped = strip_png_metadata(&out_no_overlay).unwrap();
+        assert!(stripped.removed_items.is_empty(), "输出 PNG 不得含元数据");
+        assert_eq!(stripped.bytes, out_no_overlay);
     }
 }

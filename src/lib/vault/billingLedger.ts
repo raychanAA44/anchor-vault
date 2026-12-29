@@ -17,6 +17,22 @@ import type {
   UpcomingRenewalItem,
 } from "../types";
 
+/** 12 个受支持 ISO-4217 币种（订阅 / 账本 / 邮件提取 / 对账单统一口径）。 */
+export const SUPPORTED_CURRENCIES: readonly CurrencyCode[] = [
+  "CNY",
+  "USD",
+  "JPY",
+  "EUR",
+  "HKD",
+  "GBP",
+  "SGD",
+  "AUD",
+  "CAD",
+  "CHF",
+  "KRW",
+  "TWD",
+];
+
 /** 基准汇率表：1 单位外币折合 CNY（整数分/厘计算前统一换算为 CNY 再折目标币种） */
 const BASE_RATES_TO_CNY: Record<CurrencyCode, number> = {
   CNY: 1,
@@ -24,6 +40,13 @@ const BASE_RATES_TO_CNY: Record<CurrencyCode, number> = {
   JPY: 0.048,
   EUR: 7.85,
   HKD: 0.93,
+  GBP: 9.15,
+  SGD: 5.4,
+  AUD: 4.75,
+  CAD: 5.25,
+  CHF: 8.2,
+  KRW: 0.0052,
+  TWD: 0.225,
 };
 
 let activeRatesToCny: Record<CurrencyCode, number> = { ...BASE_RATES_TO_CNY };
@@ -52,6 +75,20 @@ export function getCurrencyMinorDigits(currency: string): number {
   const code = (currency || "").trim().toUpperCase();
   if (code === "JPY" || code === "KRW" || code === "VND" || code === "CLP" || code === "ISK") {
     return 0;
+  }
+  if (
+    code === "CNY" ||
+    code === "USD" ||
+    code === "EUR" ||
+    code === "HKD" ||
+    code === "GBP" ||
+    code === "SGD" ||
+    code === "AUD" ||
+    code === "CAD" ||
+    code === "CHF" ||
+    code === "TWD"
+  ) {
+    return 2;
   }
   if (code === "KWD" || code === "BHD" || code === "OMR") return 3;
   return 2;
@@ -112,9 +149,16 @@ export function formatMinorCurrency(amountMinor: number, currency: CurrencyCode)
   const sym: Record<CurrencyCode, string> = {
     CNY: "¥",
     USD: "$",
-    JPY: "¥",
+    JPY: "JP¥",
     EUR: "€",
     HKD: "HK$",
+    GBP: "£",
+    SGD: "S$",
+    AUD: "A$",
+    CAD: "C$",
+    CHF: "CHF ",
+    KRW: "₩",
+    TWD: "NT$",
   };
   const digits = getCurrencyMinorDigits(currency);
   const major = minorToMajor(amountMinor, currency);

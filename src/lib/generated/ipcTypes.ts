@@ -2776,6 +2776,7 @@ export interface PrivacyApplyWatermarkRequest {
   width?: number;
   height?: number;
   image_b64?: string;
+  overlay_png_b64?: string;
   output_format: WatermarkOutputFormat;
 }
 
@@ -2817,6 +2818,44 @@ export interface PrivacyDecodeSdJwtResponse {
   key_binding_payload?: JsonValue;
   sd_alg: string;
   signature_checked: boolean;
+}
+
+export interface LedgerParseStatementRequest {
+  content_b64: string;
+  filename?: string;
+  currency_hint?: string;
+}
+
+export interface ParsedStatementTxDto {
+  date: string;
+  amount_minor: number;
+  currency: string;
+  description: string;
+  merchant_normalized: string;
+  fit_id?: string;
+  tx_type?: string;
+  matched_bill_id?: string;
+}
+
+export interface StatementRecurringCandidateDto {
+  merchant: string;
+  amount_minor: number;
+  currency: string;
+  occurrence_count: number;
+  inferred_cycle: string;
+  median_interval_days: number;
+  first_date: string;
+  last_date: string;
+  matched_bill_id?: string;
+}
+
+export interface LedgerParseStatementResponse {
+  format: string;
+  default_currency?: string;
+  transaction_count: number;
+  totals_by_currency: Record<string, number>;
+  transactions: ParsedStatementTxDto[];
+  recurring_candidates: StatementRecurringCandidateDto[];
 }
 
 // ---- Entity type aliases referenced by ipc.rs DTOs ----
@@ -3462,7 +3501,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 237 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 239 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3697,7 +3736,9 @@ export type VaultIpcCommand =
   | "vault_spend_guard_reconcile_bill"
   | "vault_privacy_strip_image_metadata"
   | "vault_privacy_apply_watermark"
+  | "vault_privacy_apply_watermark_bin"
   | "vault_privacy_decode_sd_jwt"
+  | "vault_ledger_parse_statement"
   | "vault_http_acl_upsert"
   | "vault_http_acl_list"
   | "vault_http_acl_delete";
@@ -3936,7 +3977,9 @@ export const VAULT_IPC_COMMANDS = [
   "vault_spend_guard_reconcile_bill",
   "vault_privacy_strip_image_metadata",
   "vault_privacy_apply_watermark",
+  "vault_privacy_apply_watermark_bin",
   "vault_privacy_decode_sd_jwt",
+  "vault_ledger_parse_statement",
   "vault_http_acl_upsert",
   "vault_http_acl_list",
   "vault_http_acl_delete",

@@ -133,6 +133,7 @@ dependencies = [
  "native-tls",
  "p256",
  "pkcs8",
+ "png",
  "quick-xml 0.31.0",
  "rand_core",
  "rsa",

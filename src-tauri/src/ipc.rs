@@ -5554,6 +5554,8 @@ pub struct PrivacyApplyWatermarkRequest {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_png_b64: Option<String>,
     pub output_format: WatermarkOutputFormat,
 }
 
@@ -5608,5 +5610,58 @@ pub struct PrivacyDecodeSdJwtResponse {
     pub key_binding_payload: Option<serde_json::Value>,
     pub sd_alg: String,
     pub signature_checked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerParseStatementRequest {
+    pub content_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsedStatementTxDto {
+    pub date: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub description: String,
+    pub merchant_normalized: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_bill_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatementRecurringCandidateDto {
+    pub merchant: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub occurrence_count: u32,
+    pub inferred_cycle: String,
+    pub median_interval_days: u32,
+    pub first_date: String,
+    pub last_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_bill_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerParseStatementResponse {
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_currency: Option<String>,
+    pub transaction_count: u32,
+    pub totals_by_currency: BTreeMap<String, i64>,
+    pub transactions: Vec<ParsedStatementTxDto>,
+    pub recurring_candidates: Vec<StatementRecurringCandidateDto>,
 }
 

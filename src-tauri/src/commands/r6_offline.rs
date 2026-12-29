@@ -12,9 +12,11 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::core::crypto::{hex_encode, sha256};
-use crate::core::{privacy_toolbox, shamir, share_group, spend_guard, travel_mode};
+use crate::core::{privacy_toolbox, shamir, share_group, spend_guard, statement_import, travel_mode};
 use crate::ipc::{
-    IpcError, IpcErrorCode, PrivacyApplyWatermarkRequest, PrivacyApplyWatermarkResponse,
+    IpcError, IpcErrorCode, LedgerParseStatementRequest, LedgerParseStatementResponse,
+    ParsedStatementTxDto, PrivacyApplyWatermarkRequest, PrivacyApplyWatermarkResponse,
+    StatementRecurringCandidateDto,
     PrivacyDecodeSdJwtRequest, PrivacyDecodeSdJwtResponse, PrivacyStripImageMetadataRequest,
     PrivacyStripImageMetadataResponse, SdJwtDisclosureDto, ShamirRecoverRequest,
     ShamirRecoverResponse, ShamirShareDto, ShamirSplitRequest, ShamirSplitResponse,
@@ -622,11 +624,23 @@ pub fn vault_spend_guard_reconcile_bill(
 // 本地证件隐私工具箱（解锁 + 全防窥硬门控 + 输入字节上限）
 // ---------------------------------------------------------------------------
 
-pub(crate) fn privacy_strip_image_metadata_inner(
-    state: &VaultRuntime,
+fn blocking_image_error(err: tauri::Error) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Internal,
+        format!("后台图像处理任务失败: {err}"),
+    )
+}
+
+fn blocking_statement_error(err: tauri::Error) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Internal,
+        format!("后台对账单解析任务失败: {err}"),
+    )
+}
+
+fn privacy_strip_image_metadata_core(
     request: PrivacyStripImageMetadataRequest,
 ) -> Result<PrivacyStripImageMetadataResponse, IpcError> {
-    require_privacy_toolbox_allowed(state, "vault_privacy_strip_image_metadata")?;
     let input = decode_b64_bounded(&request.image_b64, "image_b64", MAX_PRIVACY_IMAGE_BYTES)?;
     let original_byte_len = input.len() as u64;
     let outcome = privacy_toolbox::strip_image_metadata(&input)?;
@@ -639,19 +653,103 @@ pub(crate) fn privacy_strip_image_metadata_inner(
     })
 }
 
+#[cfg(test)]
+pub(crate) fn privacy_strip_image_metadata_inner(
+    state: &VaultRuntime,
+    request: PrivacyStripImageMetadataRequest,
+) -> Result<PrivacyStripImageMetadataResponse, IpcError> {
+    require_privacy_toolbox_allowed(state, "vault_privacy_strip_image_metadata")?;
+    privacy_strip_image_metadata_core(request)
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_privacy_strip_image_metadata(
+pub async fn vault_privacy_strip_image_metadata(
     state: State<'_, VaultRuntime>,
     request: PrivacyStripImageMetadataRequest,
 ) -> Result<PrivacyStripImageMetadataResponse, IpcError> {
-    privacy_strip_image_metadata_inner(state.inner(), request)
+    require_privacy_toolbox_allowed(state.inner(), "vault_privacy_strip_image_metadata")?;
+    tauri::async_runtime::spawn_blocking(move || privacy_strip_image_metadata_core(request))
+        .await
+        .map_err(blocking_image_error)?
 }
 
-pub(crate) fn privacy_apply_watermark_inner(
-    state: &VaultRuntime,
+const MAX_WATERMARK_CANVAS_PIXELS: u64 = 25_000_000;
+
+fn build_watermarked_request_rgba(
+    request: &PrivacyApplyWatermarkRequest,
+) -> Result<(u32, u32, Vec<u8>, usize), IpcError> {
+    let overlay = match request
+        .overlay_png_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(decode_b64_bounded(
+            raw,
+            "overlay_png_b64",
+            MAX_PRIVACY_IMAGE_BYTES,
+        )?),
+        None => None,
+    };
+    if let Some(image_b64) = request
+        .image_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let input = decode_b64_bounded(image_b64, "image_b64", MAX_PRIVACY_IMAGE_BYTES)?;
+        let (_format, width, height, mut rgba) = privacy_toolbox::decode_image_rgba(&input)?;
+        let modified = match overlay.as_deref() {
+            Some(overlay_png) => {
+                privacy_toolbox::composite_watermark_overlay_rgba(width, height, &mut rgba, overlay_png)?
+            }
+            None => privacy_toolbox::apply_watermark_to_rgba(width, height, &mut rgba, &request.text)?,
+        };
+        return Ok((width, height, rgba, modified));
+    }
+    let width = request
+        .width
+        .unwrap_or(privacy_toolbox::WATERMARK_DEFAULT_WIDTH);
+    let height = request
+        .height
+        .unwrap_or(privacy_toolbox::WATERMARK_DEFAULT_HEIGHT);
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: "水印画布尺寸溢出".to_string(),
+            detail: Some("PRIVACY_WATERMARK_DIM_INVALID".to_string()),
+        })?;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || pixels > MAX_WATERMARK_CANVAS_PIXELS
+    {
+        return Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: "水印画布尺寸非法（需 <= 8192×8192 且 <= 25M 像素）".to_string(),
+            detail: Some("PRIVACY_WATERMARK_DIM_INVALID".to_string()),
+        });
+    }
+    let len = usize::try_from(pixels * 4).map_err(|_| IpcError {
+        code: IpcErrorCode::ValidationFailed,
+        message: "水印画布尺寸溢出".to_string(),
+        detail: Some("PRIVACY_WATERMARK_DIM_INVALID".to_string()),
+    })?;
+    let mut rgba = vec![255u8; len];
+    let modified = match overlay.as_deref() {
+        Some(overlay_png) => {
+            privacy_toolbox::composite_watermark_overlay_rgba(width, height, &mut rgba, overlay_png)?
+        }
+        None => privacy_toolbox::apply_watermark_to_rgba(width, height, &mut rgba, &request.text)?,
+    };
+    Ok((width, height, rgba, modified))
+}
+
+fn privacy_apply_watermark_core(
     request: PrivacyApplyWatermarkRequest,
 ) -> Result<PrivacyApplyWatermarkResponse, IpcError> {
-    require_privacy_toolbox_allowed(state, "vault_privacy_apply_watermark")?;
     match request.output_format {
         WatermarkOutputFormat::Svg => {
             let width = request
@@ -673,39 +771,7 @@ pub(crate) fn privacy_apply_watermark_inner(
             })
         }
         output_format @ (WatermarkOutputFormat::Png | WatermarkOutputFormat::Bmp) => {
-            let (width, height, rgba, modified_pixels) =
-                if let Some(image_b64) = request
-                    .image_b64
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                {
-                    let input = decode_b64_bounded(image_b64, "image_b64", MAX_PRIVACY_IMAGE_BYTES)?;
-                    if !input.starts_with(b"BM") {
-                        return Err(IpcError {
-                            code: IpcErrorCode::ValidationFailed,
-                            message: "仅支持无压缩 BMP 图像作为水印输入".to_string(),
-                            detail: Some("PRIVACY_BMP_UNSUPPORTED".to_string()),
-                        });
-                    }
-                    let (width, height, mut rgba) = privacy_toolbox::decode_bmp_rgba(&input)?;
-                    let modified = privacy_toolbox::apply_diagonal_watermark_rgba(
-                        width,
-                        height,
-                        &mut rgba,
-                        &request.text,
-                    )?;
-                    (width, height, rgba, modified)
-                } else {
-                    let width = request
-                        .width
-                        .unwrap_or(privacy_toolbox::WATERMARK_DEFAULT_WIDTH);
-                    let height = request
-                        .height
-                        .unwrap_or(privacy_toolbox::WATERMARK_DEFAULT_HEIGHT);
-                    let (rgba, modified) =
-                        privacy_toolbox::build_watermarked_canvas_rgba(width, height, &request.text)?;
-                    (width, height, rgba, modified)
-                };
+            let (width, height, rgba, modified_pixels) = build_watermarked_request_rgba(&request)?;
             let bytes = match output_format {
                 WatermarkOutputFormat::Png => {
                     privacy_toolbox::encode_png_rgba(width, height, &rgba)?
@@ -729,12 +795,62 @@ pub(crate) fn privacy_apply_watermark_inner(
     }
 }
 
+fn privacy_apply_watermark_bin_core(
+    request: PrivacyApplyWatermarkRequest,
+) -> Result<Vec<u8>, IpcError> {
+    match request.output_format {
+        WatermarkOutputFormat::Svg => Err(IpcError {
+            code: IpcErrorCode::ValidationFailed,
+            message: "二进制水印输出仅支持 PNG / BMP".to_string(),
+            detail: Some("PRIVACY_BIN_FORMAT_UNSUPPORTED".to_string()),
+        }),
+        output_format => {
+            let (width, height, rgba, _modified_pixels) = build_watermarked_request_rgba(&request)?;
+            match output_format {
+                WatermarkOutputFormat::Png => {
+                    privacy_toolbox::encode_png_rgba(width, height, &rgba)
+                }
+                WatermarkOutputFormat::Bmp => {
+                    privacy_toolbox::encode_bmp_24_rgba(width, height, &rgba)
+                }
+                WatermarkOutputFormat::Svg => unreachable!("svg rejected above"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn privacy_apply_watermark_inner(
+    state: &VaultRuntime,
+    request: PrivacyApplyWatermarkRequest,
+) -> Result<PrivacyApplyWatermarkResponse, IpcError> {
+    require_privacy_toolbox_allowed(state, "vault_privacy_apply_watermark")?;
+    privacy_apply_watermark_core(request)
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn vault_privacy_apply_watermark(
+pub async fn vault_privacy_apply_watermark(
     state: State<'_, VaultRuntime>,
     request: PrivacyApplyWatermarkRequest,
 ) -> Result<PrivacyApplyWatermarkResponse, IpcError> {
-    privacy_apply_watermark_inner(state.inner(), request)
+    require_privacy_toolbox_allowed(state.inner(), "vault_privacy_apply_watermark")?;
+    tauri::async_runtime::spawn_blocking(move || privacy_apply_watermark_core(request))
+        .await
+        .map_err(blocking_image_error)?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_privacy_apply_watermark_bin(
+    state: State<'_, VaultRuntime>,
+    request: PrivacyApplyWatermarkRequest,
+) -> Result<tauri::ipc::Response, IpcError> {
+    require_privacy_toolbox_allowed(state.inner(), "vault_privacy_apply_watermark_bin")?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        privacy_apply_watermark_bin_core(request)
+    })
+    .await
+    .map_err(blocking_image_error)??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 pub(crate) fn privacy_decode_sd_jwt_inner(
@@ -792,6 +908,108 @@ pub fn vault_privacy_decode_sd_jwt(
     privacy_decode_sd_jwt_inner(state.inner(), request)
 }
 
+// ---------------------------------------------------------------------------
+// WO-V26-04 · 纯离线 OFX / CSV 对账单解析（锁屏/全防窥门控 + spawn_blocking）
+// ---------------------------------------------------------------------------
+
+fn collect_pending_bill_refs(
+    state: &VaultRuntime,
+    gate: &spend_guard::SpendGateContext,
+) -> Result<Vec<statement_import::PendingBillRef>, IpcError> {
+    state.with_session(|session| {
+        let outcome =
+            spend_guard::list_reconciliation_bills(&session.db, gate, Some("pending_reconciliation"), 200)?;
+        Ok(outcome
+            .bills
+            .into_iter()
+            .map(|bill| statement_import::PendingBillRef {
+                bill_id: bill.bill_id,
+                merchant_name: bill.merchant_name,
+                amount_minor: bill.amount_minor,
+                currency: bill.currency,
+            })
+            .collect())
+    })
+}
+
+fn ledger_parse_statement_core(
+    request: LedgerParseStatementRequest,
+    pending_bills: Vec<statement_import::PendingBillRef>,
+) -> Result<LedgerParseStatementResponse, IpcError> {
+    let content = decode_b64_bounded(
+        &request.content_b64,
+        "content_b64",
+        statement_import::MAX_STATEMENT_BYTES,
+    )?;
+    let parsed = statement_import::parse_statement_with_bills(
+        &content,
+        &pending_bills,
+        request.currency_hint.as_deref(),
+    )?;
+    let transaction_count = parsed.transactions.len().min(u32::MAX as usize) as u32;
+    Ok(LedgerParseStatementResponse {
+        format: parsed.format,
+        default_currency: parsed.default_currency,
+        transaction_count,
+        totals_by_currency: parsed.totals_by_currency,
+        transactions: parsed
+            .transactions
+            .into_iter()
+            .map(|tx| ParsedStatementTxDto {
+                date: tx.date,
+                amount_minor: tx.amount_minor,
+                currency: tx.currency,
+                description: tx.description,
+                merchant_normalized: tx.merchant_normalized,
+                fit_id: tx.fit_id,
+                tx_type: tx.tx_type,
+                matched_bill_id: tx.matched_bill_id,
+            })
+            .collect(),
+        recurring_candidates: parsed
+            .recurring_candidates
+            .into_iter()
+            .map(|cand| StatementRecurringCandidateDto {
+                merchant: cand.merchant,
+                amount_minor: cand.amount_minor,
+                currency: cand.currency,
+                occurrence_count: cand.occurrence_count,
+                inferred_cycle: cand.inferred_cycle,
+                median_interval_days: cand.median_interval_days,
+                first_date: cand.first_date,
+                last_date: cand.last_date,
+                matched_bill_id: cand.matched_bill_id,
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_parse_statement_inner(
+    state: &VaultRuntime,
+    request: LedgerParseStatementRequest,
+) -> Result<LedgerParseStatementResponse, IpcError> {
+    require_privacy_toolbox_allowed(state, "vault_ledger_parse_statement")?;
+    let gate = current_gate(state);
+    let pending_bills = collect_pending_bill_refs(state, &gate)?;
+    ledger_parse_statement_core(request, pending_bills)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn vault_ledger_parse_statement(
+    state: State<'_, VaultRuntime>,
+    request: LedgerParseStatementRequest,
+) -> Result<LedgerParseStatementResponse, IpcError> {
+    require_privacy_toolbox_allowed(state.inner(), "vault_ledger_parse_statement")?;
+    let gate = current_gate(state.inner());
+    let pending_bills = collect_pending_bill_refs(state.inner(), &gate)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ledger_parse_statement_core(request, pending_bills)
+    })
+    .await
+    .map_err(blocking_statement_error)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +1057,7 @@ mod tests {
                 text: "KYC ONLY".to_string(),
                 output_format: WatermarkOutputFormat::Svg,
                 image_b64: None,
+                overlay_png_b64: None,
                 width: Some(120),
                 height: Some(80),
             },
@@ -875,6 +1094,7 @@ mod tests {
                 text: "KYC ONLY".to_string(),
                 output_format: WatermarkOutputFormat::Svg,
                 image_b64: None,
+                overlay_png_b64: None,
                 width: Some(120),
                 height: Some(80),
             },
@@ -929,12 +1149,124 @@ mod tests {
                 text: "KYC ONLY".to_string(),
                 output_format: WatermarkOutputFormat::Svg,
                 image_b64: None,
+                overlay_png_b64: None,
                 width: Some(120),
                 height: Some(80),
             },
         )
         .expect("svg watermark succeeds when unlocked and balanced");
         assert!(ok_svg.svg.as_deref().unwrap_or("").contains("<svg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watermark_bin_spawn_blocking_and_statement_parse_gates() {
+        let (dir, rt) = temp_runtime("bin_parse", true);
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+        // 1) 二进制水印输出：spawn_blocking 异步路径 + 零 Base64 Response 载荷（PNG 魔数）
+        let base_rgba = vec![240u8; 16 * 12 * 4];
+        let base_png = privacy_toolbox::encode_png_rgba(16, 12, &base_rgba).unwrap();
+        let mut overlay_rgba = vec![0u8; 16 * 12 * 4];
+        for i in 0..(16 * 12) {
+            overlay_rgba[i * 4] = 20;
+            overlay_rgba[i * 4 + 1] = 20;
+            overlay_rgba[i * 4 + 2] = 20;
+            overlay_rgba[i * 4 + 3] = if i % 5 == 0 { 140 } else { 0 };
+        }
+        let overlay_png = privacy_toolbox::encode_png_rgba(16, 12, &overlay_rgba).unwrap();
+        let bin_req = PrivacyApplyWatermarkRequest {
+            text: "仅供核验".to_string(),
+            width: None,
+            height: None,
+            image_b64: Some(BASE64_STD.encode(&base_png)),
+            overlay_png_b64: Some(BASE64_STD.encode(&overlay_png)),
+            output_format: WatermarkOutputFormat::Png,
+        };
+        let bin_bytes = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(
+            move || privacy_apply_watermark_bin_core(bin_req),
+        ))
+        .expect("join")
+        .expect("bin watermark");
+        assert_eq!(&bin_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let (bw, bh, brgba) = privacy_toolbox::decode_png_rgba(&bin_bytes).unwrap();
+        assert_eq!((bw, bh), (16, 12));
+        assert_ne!(brgba, base_rgba, "水印必须不可逆改变像素");
+
+        let svg_bin = privacy_apply_watermark_bin_core(PrivacyApplyWatermarkRequest {
+            text: "KYC".to_string(),
+            width: Some(64),
+            height: Some(48),
+            image_b64: None,
+            overlay_png_b64: None,
+            output_format: WatermarkOutputFormat::Svg,
+        })
+        .expect_err("bin 输出拒绝 SVG");
+        assert_eq!(svg_bin.code, IpcErrorCode::ValidationFailed);
+        assert!(svg_bin
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("PRIVACY_BIN_FORMAT_UNSUPPORTED"));
+
+        // 同步兼容包装仍返回 Base64 PNG
+        let legacy = privacy_apply_watermark_inner(
+            &rt,
+            PrivacyApplyWatermarkRequest {
+                text: "仅供核验".to_string(),
+                width: None,
+                height: None,
+                image_b64: Some(BASE64_STD.encode(&base_png)),
+                overlay_png_b64: Some(BASE64_STD.encode(&overlay_png)),
+                output_format: WatermarkOutputFormat::Png,
+            },
+        )
+        .expect("legacy b64 watermark");
+        assert!(legacy.output_b64.as_deref().unwrap_or("").len() > 32);
+
+        // 2) 锁屏态 & 全防窥态硬拒对账单解析
+        let ofx = "OFXHEADER:100\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD\n\
+<BANKTRANLIST>\n\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260110<TRNAMT>-9.99<FITID>A1<NAME>ACME CLOUD</STMTTRN>\n\
+<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260210<TRNAMT>-9.99<FITID>A2<NAME>ACME CLOUD</STMTTRN>\n\
+</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+        let parse_req = LedgerParseStatementRequest {
+            content_b64: BASE64_STD.encode(ofx.as_bytes()),
+            filename: Some("demo.ofx".to_string()),
+            currency_hint: None,
+        };
+        let (locked_dir, locked_rt) = temp_runtime("parse_locked", false);
+        let locked_err =
+            ledger_parse_statement_inner(&locked_rt, parse_req.clone()).expect_err("locked reject");
+        assert_eq!(locked_err.code, IpcErrorCode::CryptoLocked);
+        let _ = std::fs::remove_dir_all(&locked_dir);
+
+        set_masking_mode_for_test(V6MaskingMode::Full);
+        let masked_err = ledger_parse_statement_inner(&rt, parse_req.clone())
+            .expect_err("full mask reject");
+        assert_eq!(masked_err.code, IpcErrorCode::ValidationFailed);
+        assert!(masked_err
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("PRIVACY_MASK_BLOCKED"));
+
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+        let parsed = ledger_parse_statement_inner(&rt, parse_req.clone()).expect("parse ok");
+        assert_eq!(parsed.format, "ofx");
+        assert_eq!(parsed.transaction_count, 2);
+        assert_eq!(parsed.recurring_candidates.len(), 1);
+        assert_eq!(parsed.recurring_candidates[0].inferred_cycle, "monthly");
+        assert_eq!(parsed.totals_by_currency.get("USD"), Some(&1998));
+
+        // spawn_blocking 异步核心路径
+        let async_parsed = tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(
+            move || ledger_parse_statement_core(parse_req, Vec::new()),
+        ))
+        .expect("join")
+        .expect("async parse");
+        assert_eq!(async_parsed.transaction_count, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

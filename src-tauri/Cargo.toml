@@ -74,6 +74,8 @@ scrypt = "0.11"
 
 # Wave V26-02B · KeePass .kdbx 3.1/4.x 离线解密（全部复用 Cargo.lock 既有传递依赖，零新外部包/零网络）。
 hmac = "0.12"
+# Wave V26-04 · PNG 像素解码（复用 Cargo.lock 既有 png 0.18.1，零字库体积税/零新外部包）。
+png = "0.18"
 chacha20 = "0.9"
 salsa20 = "0.10"
 quick-xml = "0.31"
@@ -92,6 +94,8 @@ windows = { version = "0.62", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",

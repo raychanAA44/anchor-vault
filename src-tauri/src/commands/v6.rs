@@ -531,13 +531,32 @@ fn apply_entity_v6_columns(
     Ok(())
 }
 
-fn validate_currency(raw: &str) -> Result<String, IpcError> {
+const PROFILE_ANCHOR_CURRENCIES: &[&str] = &["CNY", "USD", "JPY", "EUR", "HKD"];
+const SUBSCRIPTION_CURRENCIES: &[&str] = &[
+    "CNY", "USD", "JPY", "EUR", "HKD", "GBP", "SGD", "AUD", "CAD", "CHF", "KRW", "TWD",
+];
+
+/// 档案默认币种严格匹配 `0007_v6_schema.sql` `profiles.default_currency` CHECK 5 锚定币种。
+fn validate_profile_currency(raw: &str) -> Result<String, IpcError> {
     let upper = raw.trim().to_uppercase();
-    match upper.as_str() {
-        "CNY" | "USD" | "JPY" | "EUR" | "HKD" => Ok(upper),
-        _ => Err(IpcError::validation_failed(format!(
-            "不支持的币种: {raw}（仅允许 CNY/USD/JPY/EUR/HKD）"
-        ))),
+    if PROFILE_ANCHOR_CURRENCIES.contains(&upper.as_str()) {
+        Ok(upper)
+    } else {
+        Err(IpcError::validation_failed(format!(
+            "不支持的档案默认币种: {raw}（仅允许 CNY/USD/JPY/EUR/HKD）"
+        )))
+    }
+}
+
+/// 订阅 / 账本 / 对账单统一支持 12 个 ISO-4217 币种（JPY/KRW 0 位小数，其余 2 位）。
+fn validate_subscription_currency(raw: &str) -> Result<String, IpcError> {
+    let upper = raw.trim().to_uppercase();
+    if SUBSCRIPTION_CURRENCIES.contains(&upper.as_str()) {
+        Ok(upper)
+    } else {
+        Err(IpcError::validation_failed(format!(
+            "不支持的订阅币种: {raw}（仅允许 CNY/USD/JPY/EUR/HKD/GBP/SGD/AUD/CAD/CHF/KRW/TWD）"
+        )))
     }
 }
 
@@ -870,7 +889,7 @@ pub(crate) fn upsert_profile_inner(
         ));
     }
     let currency = match request.default_currency.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => validate_currency(raw)?,
+        Some(raw) if !raw.trim().is_empty() => validate_profile_currency(raw)?,
         _ => "CNY".to_string(),
     };
     state.with_session(|session| {
@@ -2138,7 +2157,7 @@ pub(crate) fn upsert_subscription_inner(
         return Err(IpcError::validation_failed("订阅金额 amount_minor 不得为负"));
     }
     let currency = match request.currency.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => validate_currency(raw)?,
+        Some(raw) if !raw.trim().is_empty() => validate_subscription_currency(raw)?,
         _ => "CNY".to_string(),
     };
     let status = match request.status.as_deref() {
@@ -3521,6 +3540,143 @@ mod masking_guard_tests {
         .expect_err("locked vault blocks reveal_secret");
         assert_eq!(reveal_locked.code, IpcErrorCode::CryptoLocked);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_keep_five_anchor_currencies_while_subscriptions_accept_twelve() {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_v6_currency_guard_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let rt = VaultRuntime::open_dev(&dir, VaultKeys::load_or_create_dev(&dir).expect("keys"))
+            .expect("open_dev");
+        set_masking_mode_for_test(V6MaskingMode::Balanced);
+
+        // 1) profiles 默认币种严格守住 5 锚定币种（与 0007 CHECK 约束一致）
+        let bad_profile = upsert_profile_inner(
+            &rt,
+            V6UpsertProfileRequest {
+                display_name: "GBP Profile".to_string(),
+                note: None,
+                id: Some("prof_gbp".to_string()),
+                default_currency: Some("GBP".to_string()),
+                accent_color: None,
+                is_default: None,
+                archived: None,
+            },
+        )
+        .expect_err("profiles.default_currency 必须拒绝 GBP");
+        assert_eq!(bad_profile.code, IpcErrorCode::ValidationFailed);
+        assert!(bad_profile.message.contains("CNY/USD/JPY/EUR/HKD"));
+
+        // 直接落 SQL 亦被 0007 CHECK 约束兜底拦住
+        let db_guard = rt
+            .with_session(|session| {
+                let outcome = session.db.conn().execute(
+                    "INSERT INTO profiles (id, name, is_default, default_currency, ext_fields_json, created_at, updated_at) \
+                     VALUES ('prof_sql_bad', 'Bad', 0, 'GBP', '{}', 1, 1);",
+                    [],
+                );
+                Ok::<bool, IpcError>(outcome.is_err())
+            })
+            .expect("session");
+        assert!(
+            db_guard,
+            "profiles.default_currency DB CHECK 必须拒绝 5 币种之外的值"
+        );
+
+        for code in PROFILE_ANCHOR_CURRENCIES {
+            let ack = upsert_profile_inner(
+                &rt,
+                V6UpsertProfileRequest {
+                    display_name: format!("Profile {code}"),
+                    note: None,
+                    id: Some(format!("prof_{code}")),
+                    default_currency: Some((*code).to_string()),
+                    accent_color: None,
+                    is_default: None,
+                    archived: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("profile currency {code} should pass: {e}"));
+            assert_eq!(ack.entity_id, format!("prof_{code}"));
+        }
+
+        // 2) subscriptions 接受 12 个币种并真实落库
+        for code in SUBSCRIPTION_CURRENCIES {
+            let ack = upsert_subscription_inner(
+                &rt,
+                V6UpsertSubscriptionRequest {
+                    display_name: "Currency Matrix Co".to_string(),
+                    card_ref: None,
+                    id: Some(format!("sub_cur_{code}")),
+                    account_id: None,
+                    payment_method_id: None,
+                    cycle: Some("monthly".to_string()),
+                    amount_minor: Some(100),
+                    currency: Some((*code).to_string()),
+                    next_renewal_at: Some("2027-01-01T00:00:00.000Z".to_string()),
+                    auto_renew: Some(true),
+                    status: Some("active".to_string()),
+                    source_mail_id: None,
+                    note: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("subscription currency {code} should pass: {e}"));
+            assert_eq!(ack.entity_id, format!("sub_cur_{code}"));
+        }
+        let bad_sub = upsert_subscription_inner(
+            &rt,
+            V6UpsertSubscriptionRequest {
+                display_name: "Currency Matrix Co".to_string(),
+                card_ref: None,
+                id: Some("sub_cur_nzd".to_string()),
+                account_id: None,
+                payment_method_id: None,
+                cycle: Some("monthly".to_string()),
+                amount_minor: Some(100),
+                currency: Some("NZD".to_string()),
+                next_renewal_at: None,
+                auto_renew: Some(true),
+                status: Some("active".to_string()),
+                source_mail_id: None,
+                note: None,
+            },
+        )
+        .expect_err("未列入 12 币种的 NZD 必须拒收");
+        assert_eq!(bad_sub.code, IpcErrorCode::ValidationFailed);
+
+        let stored = rt
+            .with_session(|session| {
+                let count: i64 = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(*) FROM subscriptions WHERE id LIKE 'sub_cur_%' AND id != 'sub_cur_nzd';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| IpcError::storage(format!("query count: {e}")))?;
+                let krw: String = session
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT currency FROM subscriptions WHERE id = 'sub_cur_KRW';",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| IpcError::storage(format!("query krw: {e}")))?;
+                Ok::<(i64, String), IpcError>((count, krw))
+            })
+            .expect("query stored subscriptions");
+        assert_eq!(stored.0, 12);
+        assert_eq!(stored.1, "KRW");
+
+        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -45,6 +45,7 @@ pub mod spend_guard;
 pub mod ssh_agent;
 pub mod ssh_workshop;
 pub mod staging;
+pub mod statement_import;
 pub mod storage;
 pub mod sync;
 pub mod totp;
