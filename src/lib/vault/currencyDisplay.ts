@@ -1,4 +1,5 @@
 import type { CurrencyCode } from "../types";
+import { minorToMajor } from "./billingLedger";
 
 const DISAMBIGUATED_SYMBOLS: Record<CurrencyCode, string> = {
   CNY: "¥",
@@ -19,7 +20,7 @@ export function formatDisambiguatedCurrency(
   currency: CurrencyCode,
 ): string {
   const sym = DISAMBIGUATED_SYMBOLS[currency] ?? "¥";
-  const major = amountMinor / 100;
+  const major = minorToMajor(amountMinor, currency);
   if (currency === "JPY") {
     return `${sym}${Math.round(major).toLocaleString("en-US")}`;
   }

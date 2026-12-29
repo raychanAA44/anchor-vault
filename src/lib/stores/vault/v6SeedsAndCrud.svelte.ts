@@ -161,7 +161,7 @@ export function createSeedSubscriptions(): SubscriptionBilling[] {
       service_subcategory: "video",
       label: "YouTube Premium JP",
       cycle: "monthly",
-      amount_minor: 128000,
+      amount_minor: 1280,
       currency: "JPY",
       next_renewal_at: isoDaysFromNow(9),
       auto_renew: true,

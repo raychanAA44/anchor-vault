@@ -22,6 +22,8 @@
   import { registerEscHandler } from "../../stores/navigationStore.svelte";
   import { sharedOverlayCoordinator, EquilibriumSweep } from "../../shared-ux/shared-ui";
   import { PHYSICS_TIMING_MS } from "../../shared-ux/shared-tokens/physics";
+  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
+  import type { CurrencyCode } from "../../types";
 
   const OVERLAY_ID = "spend-signing-sheet";
   const HOLD_MS = PHYSICS_TIMING_MS.holdDesktop;
@@ -340,9 +342,9 @@
               <dd class="f-mono">{masked ? "••••••••" : merchantOrigin || "—"}</dd>
             </div>
             <div class="sss-kv-row">
-              <dt>{zh ? "金额（最小货币单位）" : "Amount (minor units)"}</dt>
+              <dt>{zh ? "金额" : "Amount"}</dt>
               <dd class="f-mono">
-                {masked ? "••••••••" : `${amountMinor} ${currency}`}
+                {masked ? "••••••••" : `${formatDisambiguatedCurrency(amountMinor, currency as CurrencyCode)} · ${amountMinor} ${currency}`}
               </dd>
             </div>
             <div class="sss-kv-row">

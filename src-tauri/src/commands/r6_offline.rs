@@ -21,8 +21,11 @@ use crate::ipc::{
     ShareGroupCreateRequest, ShareGroupCreateResponse, ShareGroupMemberEnvelopeDto,
     ShareGroupMemberInput, ShareGroupRoleDto, ShareGroupRotateKeyRequest,
     ShareGroupRotateKeyResponse, SpendAuthorizationReceiptDto, SpendExecutionModeDto,
-    SpendGuardGetLimitsResponse, SpendGuardLimitsDto, SpendGuardResolveRequest,
+    SpendGuardGetLimitsResponse, SpendGuardLimitsDto, SpendGuardListBillsRequest,
+    SpendGuardListBillsResponse, SpendGuardReconcileBillRequest,
+    SpendGuardReconcileBillResponse, SpendGuardResolveRequest,
     SpendGuardResolveResponse, SpendGuardSetLimitsRequest, SpendGuardSetLimitsResponse,
+    SpendReconcileActionKindDto,
     SpendGuardSubmitRequest, SpendGuardSubmitResponse, SpendReconciliationBillDto,
     SpendRequestDto, SpendResolveDecisionDto, TravelActivateRequest, TravelActivateResponse,
     TravelSetGroupSafeRequest, TravelSetGroupSafeResponse, WatermarkOutputFormat,
@@ -556,6 +559,59 @@ pub fn vault_spend_guard_resolve(
             request: map_spend_request(outcome.request),
             receipt: outcome.receipt.map(map_receipt),
             reconciliation_bill: outcome.reconciliation_bill.map(map_bill),
+            audit_seq: outcome.audit_seq,
+            audit_entry_hash: outcome.audit_entry_hash,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_spend_guard_list_bills(
+    state: State<'_, VaultRuntime>,
+    request: SpendGuardListBillsRequest,
+) -> Result<SpendGuardListBillsResponse, IpcError> {
+    let gate = current_gate(state.inner());
+    let limit = request.limit.map(|value| value as usize).unwrap_or(50);
+    state.with_session(|session| {
+        let outcome = spend_guard::list_reconciliation_bills(
+            &session.db,
+            &gate,
+            request.status_filter.as_deref(),
+            limit,
+        )?;
+        Ok(SpendGuardListBillsResponse {
+            bills: outcome.bills.into_iter().map(map_bill).collect(),
+            pending_count: outcome.pending_count,
+            reconciled_count: outcome.reconciled_count,
+            void_count: outcome.void_count,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vault_spend_guard_reconcile_bill(
+    state: State<'_, VaultRuntime>,
+    request: SpendGuardReconcileBillRequest,
+) -> Result<SpendGuardReconcileBillResponse, IpcError> {
+    let gate = current_gate(state.inner());
+    let now = now_ms();
+    let action = match request.action.kind {
+        SpendReconcileActionKindDto::Reconcile => spend_guard::ReconcileBillAction::Reconcile {
+            account_id: request.action.account_id,
+            cycle: request.action.cycle,
+            payment_method_id: request.action.payment_method_id,
+            create_subscription: request.action.create_subscription,
+        },
+        SpendReconcileActionKindDto::Void => spend_guard::ReconcileBillAction::Void {
+            reason: request.action.reason,
+        },
+    };
+    state.with_session(|session| {
+        let outcome =
+            spend_guard::reconcile_bill(&session.db, &gate, &request.bill_id, action, now)?;
+        Ok(SpendGuardReconcileBillResponse {
+            bill: map_bill(outcome.bill),
+            created_subscription_id: outcome.created_subscription_id,
             audit_seq: outcome.audit_seq,
             audit_entry_hash: outcome.audit_entry_hash,
         })

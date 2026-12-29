@@ -2722,6 +2722,41 @@ export interface SpendGuardResolveResponse {
   audit_entry_hash: string;
 }
 
+export type SpendReconcileActionKindDto = "reconcile" | "void";
+
+export interface SpendReconcileBillActionDto {
+  kind: SpendReconcileActionKindDto;
+  account_id?: string;
+  cycle?: string;
+  payment_method_id?: string;
+  create_subscription: boolean;
+  reason?: string;
+}
+
+export interface SpendGuardListBillsRequest {
+  status_filter?: string;
+  limit?: number;
+}
+
+export interface SpendGuardListBillsResponse {
+  bills: SpendReconciliationBillDto[];
+  pending_count: number;
+  reconciled_count: number;
+  void_count: number;
+}
+
+export interface SpendGuardReconcileBillRequest {
+  bill_id: string;
+  action: SpendReconcileBillActionDto;
+}
+
+export interface SpendGuardReconcileBillResponse {
+  bill: SpendReconciliationBillDto;
+  created_subscription_id?: string;
+  audit_seq: number;
+  audit_entry_hash: string;
+}
+
 export interface PrivacyStripImageMetadataRequest {
   image_b64: string;
 }
@@ -3427,7 +3462,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 235 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 237 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3658,6 +3693,8 @@ export type VaultIpcCommand =
   | "vault_spend_guard_set_limits"
   | "vault_spend_guard_submit"
   | "vault_spend_guard_resolve"
+  | "vault_spend_guard_list_bills"
+  | "vault_spend_guard_reconcile_bill"
   | "vault_privacy_strip_image_metadata"
   | "vault_privacy_apply_watermark"
   | "vault_privacy_decode_sd_jwt"
@@ -3895,6 +3932,8 @@ export const VAULT_IPC_COMMANDS = [
   "vault_spend_guard_set_limits",
   "vault_spend_guard_submit",
   "vault_spend_guard_resolve",
+  "vault_spend_guard_list_bills",
+  "vault_spend_guard_reconcile_bill",
   "vault_privacy_strip_image_metadata",
   "vault_privacy_apply_watermark",
   "vault_privacy_decode_sd_jwt",

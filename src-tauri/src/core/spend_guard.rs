@@ -160,6 +160,40 @@ pub struct SpendResolveOutcome {
     pub audit_entry_hash: String,
 }
 
+const RECONCILE_AUDIT_ACTOR: &str = "ipc_spend_reconcile";
+const BILL_ALREADY_FINALIZED: &str = "BILL_ALREADY_FINALIZED";
+const RECONCILE_SUBSCRIPTION_CURRENCIES: &[&str] = &["CNY", "USD", "JPY", "EUR", "HKD"];
+const RECONCILE_CYCLES: &[&str] = &["monthly", "quarterly", "yearly", "one_time"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileBillAction {
+    Reconcile {
+        account_id: Option<String>,
+        cycle: Option<String>,
+        payment_method_id: Option<String>,
+        create_subscription: bool,
+    },
+    Void {
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendReconciliationListOutcome {
+    pub bills: Vec<SpendReconciliationBill>,
+    pub pending_count: usize,
+    pub reconciled_count: usize,
+    pub void_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendReconcileBillOutcome {
+    pub bill: SpendReconciliationBill,
+    pub created_subscription_id: Option<String>,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
 fn validation_error(message: impl Into<String>, detail: impl Into<String>) -> IpcError {
     IpcError {
         code: IpcErrorCode::ValidationFailed,
@@ -1242,6 +1276,330 @@ pub fn resolve_spend_request(
     }
 }
 
+fn load_bill_conn(
+    conn: &Connection,
+    bill_id: &str,
+) -> Result<Option<SpendReconciliationBill>, IpcError> {
+    conn.query_row(
+        "SELECT id, spend_request_id, merchant_name, merchant_origin, amount_minor, \
+         currency, status, created_at FROM spend_reconciliation_bills WHERE id = ?1;",
+        params![bill_id],
+        |row| {
+            Ok(SpendReconciliationBill {
+                bill_id: row.get(0)?,
+                spend_request_id: row.get(1)?,
+                merchant_name: row.get(2)?,
+                merchant_origin: row.get(3)?,
+                amount_minor: row.get(4)?,
+                currency: row.get(5)?,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| storage_error("读取待核销账单失败", err))
+}
+
+fn map_bill_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SpendReconciliationBill> {
+    Ok(SpendReconciliationBill {
+        bill_id: row.get(0)?,
+        spend_request_id: row.get(1)?,
+        merchant_name: row.get(2)?,
+        merchant_origin: row.get(3)?,
+        amount_minor: row.get(4)?,
+        currency: row.get(5)?,
+        status: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+/// 列出待核销账单草稿（锁屏 / 全防窥硬拒），并按状态返回全量计数。
+pub fn list_reconciliation_bills(
+    db: &SqlCipherDb,
+    gate: &SpendGateContext,
+    status_filter: Option<&str>,
+    limit: usize,
+) -> Result<SpendReconciliationListOutcome, IpcError> {
+    enforce_spend_gate(gate)?;
+    let filter = status_filter.map(str::trim).filter(|value| !value.is_empty());
+    match filter {
+        None | Some("all") | Some("pending_reconciliation") | Some("reconciled") | Some("void") => {}
+        Some(_) => {
+            return Err(validation_error(
+                "账单状态筛选非法",
+                "SPEND_BILL_STATUS_FILTER_INVALID",
+            ));
+        }
+    }
+    let effective_limit = if limit == 0 {
+        50i64
+    } else {
+        limit.clamp(1, 200) as i64
+    };
+    let conn = db.conn();
+    let bills: Vec<SpendReconciliationBill> = match filter {
+        None | Some("all") => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, spend_request_id, merchant_name, merchant_origin, amount_minor, \
+                     currency, status, created_at FROM spend_reconciliation_bills \
+                     ORDER BY CASE status WHEN 'pending_reconciliation' THEN 0 ELSE 1 END, \
+                     created_at DESC LIMIT ?1;",
+                )
+                .map_err(|err| storage_error("准备待核销账单查询失败", err))?;
+            let rows = stmt
+                .query_map(params![effective_limit], map_bill_row)
+                .map_err(|err| storage_error("查询待核销账单失败", err))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| storage_error("读取待核销账单行失败", err))?);
+            }
+            out
+        }
+        Some(status) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, spend_request_id, merchant_name, merchant_origin, amount_minor, \
+                     currency, status, created_at FROM spend_reconciliation_bills \
+                     WHERE status = ?1 \
+                     ORDER BY CASE status WHEN 'pending_reconciliation' THEN 0 ELSE 1 END, \
+                     created_at DESC LIMIT ?2;",
+                )
+                .map_err(|err| storage_error("准备待核销账单查询失败", err))?;
+            let rows = stmt
+                .query_map(params![status, effective_limit], map_bill_row)
+                .map_err(|err| storage_error("查询待核销账单失败", err))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| storage_error("读取待核销账单行失败", err))?);
+            }
+            out
+        }
+    };
+    let mut pending_count = 0usize;
+    let mut reconciled_count = 0usize;
+    let mut void_count = 0usize;
+    {
+        let mut stmt = conn
+            .prepare("SELECT status, COUNT(*) FROM spend_reconciliation_bills GROUP BY status;")
+            .map_err(|err| storage_error("准备待核销账单计数失败", err))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|err| storage_error("查询待核销账单计数失败", err))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| storage_error("读取待核销账单计数行失败", err))?
+        {
+            let status: String = row
+                .get(0)
+                .map_err(|err| storage_error("读取账单状态失败", err))?;
+            let count: i64 = row
+                .get(1)
+                .map_err(|err| storage_error("读取账单计数失败", err))?;
+            let count = count.max(0) as usize;
+            match status.as_str() {
+                "pending_reconciliation" => pending_count = count,
+                "reconciled" => reconciled_count = count,
+                "void" => void_count = count,
+                _ => {}
+            }
+        }
+    }
+    Ok(SpendReconciliationListOutcome {
+        bills,
+        pending_count,
+        reconciled_count,
+        void_count,
+    })
+}
+
+/// 核销 / 作废单条待核销账单：单写事务内原子更新、可选写入订阅账本并追加审计链。
+pub fn reconcile_bill(
+    db: &SqlCipherDb,
+    gate: &SpendGateContext,
+    bill_id: &str,
+    action: ReconcileBillAction,
+    now_ms: i64,
+) -> Result<SpendReconcileBillOutcome, IpcError> {
+    enforce_spend_gate(gate)?;
+    let bill_id = bill_id.trim();
+    if bill_id.is_empty() {
+        return Err(validation_error(
+            "bill_id 不得为空",
+            "SPEND_BILL_ID_INVALID",
+        ));
+    }
+    let conn = db.conn();
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|err| storage_error("开启账单核销事务失败", err))?;
+
+    let outcome = (|| -> Result<SpendReconcileBillOutcome, IpcError> {
+        let existing = load_bill_conn(conn, bill_id)?
+            .ok_or_else(|| IpcError::not_found(format!("待核销账单不存在: {bill_id}")))?;
+        if existing.status != "pending_reconciliation" {
+            return Err(validation_error(
+                format!("待核销账单已终结: {}", existing.status),
+                BILL_ALREADY_FINALIZED,
+            ));
+        }
+        let mut created_subscription_id: Option<String> = None;
+        let mut void_reason: Option<String> = None;
+        let (next_status, action_kind) = match action {
+            ReconcileBillAction::Reconcile {
+                account_id,
+                cycle,
+                payment_method_id,
+                create_subscription,
+            } => {
+                if create_subscription {
+                    let account_id = account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            validation_error(
+                                "核销写入订阅必须选择已纳管账号",
+                                "SPEND_RECONCILE_ACCOUNT_INVALID",
+                            )
+                        })?
+                        .to_string();
+                    let account_exists: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(1) FROM entities WHERE id = ?1;",
+                            params![account_id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|err| storage_error("校验纳管账号存在性失败", err))?;
+                    if account_exists == 0 {
+                        return Err(validation_error(
+                            format!("纳管账号不存在: {account_id}"),
+                            "SPEND_RECONCILE_ACCOUNT_INVALID",
+                        ));
+                    }
+                    let cycle = cycle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| RECONCILE_CYCLES.contains(value))
+                        .ok_or_else(|| {
+                            validation_error("计费周期非法", "SPEND_RECONCILE_CYCLE_INVALID")
+                        })?
+                        .to_string();
+                    let sub_currency = existing.currency.trim().to_ascii_uppercase();
+                    if !RECONCILE_SUBSCRIPTION_CURRENCIES.contains(&sub_currency.as_str()) {
+                        return Err(validation_error(
+                            format!("订阅账本暂不支持币种: {sub_currency}"),
+                            "SPEND_RECONCILE_CURRENCY_UNSUPPORTED",
+                        ));
+                    }
+                    let payment_method_id = match payment_method_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        Some(pm) => {
+                            let pm_exists: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(1) FROM entities WHERE id = ?1;",
+                                    params![pm],
+                                    |row| row.get(0),
+                                )
+                                .map_err(|err| storage_error("校验支付方式存在性失败", err))?;
+                            if pm_exists == 0 {
+                                return Err(validation_error(
+                                    format!("支付方式不存在: {pm}"),
+                                    "SPEND_RECONCILE_PAYMENT_METHOD_INVALID",
+                                ));
+                            }
+                            Some(pm.to_string())
+                        }
+                        None => None,
+                    };
+                    let sub_id = format!("sub_reconcile_{bill_id}");
+                    conn.execute(
+                        "INSERT INTO subscriptions (id, account_id, payment_method_id, cycle, \
+                         amount_minor, currency, next_renewal_at, auto_renew, status, source_mail_id) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 1, 'active', NULL);",
+                        params![
+                            sub_id,
+                            account_id,
+                            payment_method_id,
+                            cycle,
+                            existing.amount_minor,
+                            sub_currency,
+                        ],
+                    )
+                    .map_err(|err| storage_error("核销写入订阅账本失败", err))?;
+                    created_subscription_id = Some(sub_id);
+                }
+                conn.execute(
+                    "UPDATE spend_reconciliation_bills SET status = 'reconciled', \
+                     reconciled_at = ?1 WHERE id = ?2 AND status = 'pending_reconciliation';",
+                    params![now_ms, bill_id],
+                )
+                .map_err(|err| storage_error("更新账单为已核销失败", err))?;
+                ("reconciled", "spend_bill_reconciled")
+            }
+            ReconcileBillAction::Void { reason } => {
+                conn.execute(
+                    "UPDATE spend_reconciliation_bills SET status = 'void', \
+                     reconciled_at = ?1 WHERE id = ?2 AND status = 'pending_reconciliation';",
+                    params![now_ms, bill_id],
+                )
+                .map_err(|err| storage_error("更新账单为已作废失败", err))?;
+                let reason = reason.unwrap_or_default();
+                let trimmed: String = reason.trim().chars().take(200).collect();
+                if !trimmed.is_empty() {
+                    void_reason = Some(trimmed);
+                }
+                ("void", "spend_bill_voided")
+            }
+        };
+        let summary = json!({
+            "bill_id": bill_id,
+            "spend_request_id": existing.spend_request_id,
+            "merchant_name": existing.merchant_name,
+            "merchant_origin": existing.merchant_origin,
+            "amount_minor": existing.amount_minor,
+            "currency": existing.currency,
+            "status": next_status,
+            "reason": void_reason,
+            "created_subscription_id": created_subscription_id.as_deref(),
+            "contains_card_data": false,
+        });
+        let audit_entry = append_audit_event(
+            conn,
+            action_kind,
+            RECONCILE_AUDIT_ACTOR,
+            Some(bill_id),
+            &summary,
+            now_ms,
+        )?;
+        let updated = load_bill_conn(conn, bill_id)?
+            .ok_or_else(|| IpcError::storage("账单核销后回读失败"))?;
+        Ok(SpendReconcileBillOutcome {
+            bill: updated,
+            created_subscription_id,
+            audit_seq: audit_entry.seq,
+            audit_entry_hash: audit_entry.entry_hash,
+        })
+    })();
+
+    match outcome {
+        Ok(value) => {
+            if let Err(err) = conn.execute_batch("COMMIT;") {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(storage_error("提交账单核销事务失败", err));
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,5 +1719,218 @@ mod tests {
         let formatted = format_amount_minor_to_major("USD", beyond_f64).unwrap();
         assert_eq!(formatted, "90071992547409.93");
         assert_eq!(parse_amount_major_to_minor("USD", &formatted).unwrap(), beyond_f64);
+    }
+
+    fn temp_spend_db(tag: &str) -> (std::path::PathBuf, SqlCipherDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-spend-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[0x51u8; 32]).unwrap();
+        db.initialize().unwrap();
+        (dir, db)
+    }
+
+    fn seed_account_entity(db: &SqlCipherDb, id: &str) {
+        db.conn()
+            .execute(
+                "INSERT INTO entities (id, entity_type, display_name, status, attributes_json, \
+                 created_at, updated_at) VALUES (?1, 'platform_account', ?2, 'normal', \
+                 '{\"kind\":\"platform_account\"}', 1, 1);",
+                params![id, id],
+            )
+            .unwrap();
+    }
+
+    fn seed_pending_bill(
+        db: &SqlCipherDb,
+        bill_id: &str,
+        request_id: &str,
+        amount_minor: i64,
+        currency: &str,
+    ) {
+        db.conn()
+            .execute(
+                "INSERT INTO spend_requests (id, idempotency_key, actor_id, payment_entity_id, \
+                 merchant_name, merchant_origin, amount_minor, currency, recurring_interval, \
+                 execution_mode, status, expires_at, created_at, resolved_at) \
+                 VALUES (?1, ?2, 'tester', NULL, 'Shop', 'https://shop.example.com', ?3, ?4, \
+                 NULL, 'browser_autofill', 'approved', NULL, 1000, 2000);",
+                params![request_id, format!("idem-{request_id}"), amount_minor, currency],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO spend_reconciliation_bills (id, spend_request_id, merchant_name, \
+                 merchant_origin, amount_minor, currency, status, created_at, reconciled_at) \
+                 VALUES (?1, ?2, 'Shop', 'https://shop.example.com', ?3, ?4, \
+                 'pending_reconciliation', 3000, NULL);",
+                params![bill_id, request_id, amount_minor, currency],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn reconcile_bill_writes_subscription_and_blocks_replay() {
+        let (dir, db) = temp_spend_db("reconcile");
+        seed_account_entity(&db, "acc_reconcile_1");
+        seed_pending_bill(&db, "sbill_1", "sreq_1", 1280, "JPY");
+
+        let outcome = reconcile_bill(
+            &db,
+            &SpendGateContext::unlocked(),
+            "sbill_1",
+            ReconcileBillAction::Reconcile {
+                account_id: Some("acc_reconcile_1".to_string()),
+                cycle: Some("monthly".to_string()),
+                payment_method_id: None,
+                create_subscription: true,
+            },
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(outcome.bill.status, "reconciled");
+        assert_eq!(
+            outcome.created_subscription_id.as_deref(),
+            Some("sub_reconcile_sbill_1")
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM subscriptions WHERE id = 'sub_reconcile_sbill_1' \
+                 AND account_id = 'acc_reconcile_1' AND amount_minor = 1280 \
+                 AND currency = 'JPY' AND cycle = 'monthly' AND status = 'active';"
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT reconciled_at FROM spend_reconciliation_bills WHERE id = 'sbill_1';"
+            )
+            .unwrap(),
+            5000
+        );
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM audit_chain_events \
+                 WHERE action_kind = 'spend_bill_reconciled' AND target_id = 'sbill_1';"
+            )
+            .unwrap(),
+            1
+        );
+
+        // 防重复核销 / 重复建订阅
+        let replay = reconcile_bill(
+            &db,
+            &SpendGateContext::unlocked(),
+            "sbill_1",
+            ReconcileBillAction::Reconcile {
+                account_id: Some("acc_reconcile_1".to_string()),
+                cycle: Some("monthly".to_string()),
+                payment_method_id: None,
+                create_subscription: true,
+            },
+            6_000,
+        )
+        .unwrap_err();
+        assert_eq!(replay.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(replay.detail.as_deref(), Some(BILL_ALREADY_FINALIZED));
+        assert_eq!(
+            db.query_i64("SELECT COUNT(*) FROM subscriptions;").unwrap(),
+            1
+        );
+
+        let listed = list_reconciliation_bills(
+            &db,
+            &SpendGateContext::unlocked(),
+            Some("reconciled"),
+            50,
+        )
+        .unwrap();
+        assert_eq!(listed.bills.len(), 1);
+        assert_eq!(listed.pending_count, 0);
+        assert_eq!(listed.reconciled_count, 1);
+        assert_eq!(listed.void_count, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_bill_void_counts_and_gates() {
+        let (dir, db) = temp_spend_db("void");
+        seed_pending_bill(&db, "sbill_pending", "sreq_p2", 1999, "USD");
+        seed_pending_bill(&db, "sbill_void", "sreq_p1", 250, "USD");
+
+        let voided = reconcile_bill(
+            &db,
+            &SpendGateContext::unlocked(),
+            "sbill_void",
+            ReconcileBillAction::Void {
+                reason: Some("duplicate charge".to_string()),
+            },
+            7_000,
+        )
+        .unwrap();
+        assert_eq!(voided.bill.status, "void");
+        assert_eq!(voided.created_subscription_id, None);
+        assert_eq!(
+            db.query_i64(
+                "SELECT COUNT(*) FROM audit_chain_events \
+                 WHERE action_kind = 'spend_bill_voided' AND target_id = 'sbill_void';"
+            )
+            .unwrap(),
+            1
+        );
+
+        let all = list_reconciliation_bills(&db, &SpendGateContext::unlocked(), None, 0).unwrap();
+        assert_eq!(all.bills.len(), 2);
+        assert_eq!(all.bills[0].bill_id, "sbill_pending");
+        assert_eq!(all.pending_count, 1);
+        assert_eq!(all.void_count, 1);
+
+        let bad_filter = list_reconciliation_bills(
+            &db,
+            &SpendGateContext::unlocked(),
+            Some("bogus"),
+            50,
+        )
+        .unwrap_err();
+        assert_eq!(bad_filter.code, IpcErrorCode::ValidationFailed);
+
+        let locked = SpendGateContext {
+            vault_locked: true,
+            privacy_mask_full: false,
+        };
+        assert_eq!(
+            list_reconciliation_bills(&db, &locked, None, 50)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::CryptoLocked
+        );
+        let masked = SpendGateContext {
+            vault_locked: false,
+            privacy_mask_full: true,
+        };
+        let masked_err = reconcile_bill(
+            &db,
+            &masked,
+            "sbill_pending",
+            ReconcileBillAction::Void { reason: None },
+            8_000,
+        )
+        .unwrap_err();
+        assert_eq!(masked_err.code, IpcErrorCode::ValidationFailed);
+        assert!(masked_err
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains(SPEND_PRIVACY_MASK_BLOCKED));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

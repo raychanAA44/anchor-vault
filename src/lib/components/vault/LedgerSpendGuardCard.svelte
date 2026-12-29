@@ -21,13 +21,16 @@
   } from "../../generated/ipcTypes";
   import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
   import SpendSigningSheet, { type SpendSheetReceipt } from "../spend/SpendSigningSheet.svelte";
+  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
+  import type { CurrencyCode } from "../../types";
 
   interface Props {
     embedded?: boolean;
     defaultExpanded?: boolean;
+    onBillCreated?: () => void;
   }
 
-  let { embedded = false, defaultExpanded = false }: Props = $props();
+  let { embedded = false, defaultExpanded = false, onBillCreated }: Props = $props();
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -234,6 +237,7 @@
       create_reconciliation_bill: createBill,
     });
     resolveResult = res;
+    if (res.reconciliation_bill) onBillCreated?.();
     if (!res.receipt) {
       throw new Error(zh ? "处置未返回授权回执" : "No authorization receipt returned");
     }
@@ -276,8 +280,8 @@
         {#if fullMask || appState.locked}
           <span>••••••</span>
         {:else if limitsConfigured}
-          <span>{zh ? "单笔" : "Single"} {singleLimit} {currency}</span>
-          <span>{zh ? "日累计" : "Daily"} {dailyLimit} {currency}</span>
+          <span>{zh ? "单笔" : "Single"} {formatDisambiguatedCurrency(singleLimit, currency as CurrencyCode)}</span>
+          <span>{zh ? "日累计" : "Daily"} {formatDisambiguatedCurrency(dailyLimit, currency as CurrencyCode)}</span>
           <span>{zh ? "允许商户" : "Allowed"} {allowedCount}</span>
           <span>{zh ? "禁止商户" : "Blocked"} {blockedCount}</span>
         {:else if limitsLoaded}
@@ -375,12 +379,12 @@
         >{zh ? "原位审单签核" : "In-place signing"}</button>
       </div>
       {#if submitResult}
-        <div class="lsg-meta f-mono">{submitResult.request.id} · {submitResult.request.status} · {submitResult.request.merchant_name} · {submitResult.request.amount_minor} {submitResult.request.currency}</div>
+        <div class="lsg-meta f-mono">{submitResult.request.id} · {submitResult.request.status} · {submitResult.request.merchant_name} · {formatDisambiguatedCurrency(submitResult.request.amount_minor, submitResult.request.currency as CurrencyCode)}</div>
       {/if}
       {#if resolveResult?.receipt}
         <div class="lsg-meta f-mono">
           {zh ? "回执" : "Receipt"} {resolveResult.receipt.receipt_id} · {resolveResult.receipt.merchant_name} ·
-          {resolveResult.receipt.amount_minor} {resolveResult.receipt.currency} ·
+          {formatDisambiguatedCurrency(resolveResult.receipt.amount_minor, resolveResult.receipt.currency as CurrencyCode)} ·
           {zh ? "含卡数据" : "Contains card data"} {resolveResult.receipt.contains_card_data ? "YES" : "NO"}
         </div>
       {/if}

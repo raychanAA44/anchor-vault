@@ -34,6 +34,10 @@ import type {
   ShamirSplitRequest,
   ShamirSplitResponse,
   SpendGuardGetLimitsResponse,
+  SpendGuardListBillsRequest,
+  SpendGuardListBillsResponse,
+  SpendGuardReconcileBillRequest,
+  SpendGuardReconcileBillResponse,
   SpendGuardResolveRequest,
   SpendGuardResolveResponse,
   SpendGuardSetLimitsRequest,
@@ -153,6 +157,20 @@ export async function spendGuardResolve(
 ): Promise<SpendGuardResolveResponse> {
   assertDesktop();
   return invoke<SpendGuardResolveResponse>("vault_spend_guard_resolve", { request });
+}
+
+export async function spendGuardListBills(
+  request: SpendGuardListBillsRequest,
+): Promise<SpendGuardListBillsResponse> {
+  assertDesktop();
+  return invoke<SpendGuardListBillsResponse>("vault_spend_guard_list_bills", { request });
+}
+
+export async function spendGuardReconcileBill(
+  request: SpendGuardReconcileBillRequest,
+): Promise<SpendGuardReconcileBillResponse> {
+  assertDesktop();
+  return invoke<SpendGuardReconcileBillResponse>("vault_spend_guard_reconcile_bill", { request });
 }
 
 // 本地证件隐私工具箱（3 条）

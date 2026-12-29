@@ -14,7 +14,7 @@
     getAccountSubscription,
     upsertSubscription,
   } from "../../stores/vaultStore.svelte";
-  import { formatMinorCurrency } from "../../vault/billingLedger";
+  import { formatMinorCurrency, formatMajorInput, majorToMinor } from "../../vault/billingLedger";
   import VaultIcon from "../VaultIcon.svelte";
   import type { BillingCycle, CurrencyCode, QuickAddAccountRecord } from "../../types";
 
@@ -76,7 +76,7 @@
     if (existing) {
       cycle = existing.cycle;
       currency = existing.currency;
-      amountText = (existing.amount_minor / 100).toFixed(currency === "JPY" ? 0 : 2);
+      amountText = formatMajorInput(existing.amount_minor, currency);
       paymentMethodId = existing.payment_method_id ?? (cardOptions[0]?.id ?? "");
       nextRenewalDate = (existing.next_renewal_at ?? "2026-12-30").slice(0, 10);
       autoRenew = existing.auto_renew;
@@ -97,7 +97,7 @@
       amountError = zh ? "请输入大于 0 的有效金额" : "Enter a valid amount greater than 0";
       return;
     }
-    const amountMinor = Math.round(parsed * 100);
+    const amountMinor = majorToMinor(parsed, currency);
     if (amountMinor <= 0) {
       amountError = zh ? "请输入大于 0 的有效金额" : "Enter a valid amount greater than 0";
       return;

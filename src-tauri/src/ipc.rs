@@ -5462,6 +5462,64 @@ pub struct SpendGuardResolveResponse {
     pub audit_entry_hash: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendReconcileActionKindDto {
+    Reconcile,
+    Void,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendReconcileBillActionDto {
+    pub kind: SpendReconcileActionKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method_id: Option<String>,
+    #[serde(default)]
+    pub create_subscription: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardListBillsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardListBillsResponse {
+    pub bills: Vec<SpendReconciliationBillDto>,
+    pub pending_count: usize,
+    pub reconciled_count: usize,
+    pub void_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardReconcileBillRequest {
+    pub bill_id: String,
+    pub action: SpendReconcileBillActionDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardReconcileBillResponse {
+    pub bill: SpendReconciliationBillDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_subscription_id: Option<String>,
+    pub audit_seq: u64,
+    pub audit_entry_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrivacyStripImageMetadataRequest {

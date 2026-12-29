@@ -47,7 +47,35 @@ export function getExchangeRates(): Record<CurrencyCode, number> {
   return { ...activeRatesToCny };
 }
 
-/** 将整数 minor unit 金额按汇率精确换算为目标币种整数 minor unit */
+/** ISO-4217 最小货币单位小数位（与 Rust `spend_guard::currency_minor_unit_digits` 同构） */
+export function getCurrencyMinorDigits(currency: string): number {
+  const code = (currency || "").trim().toUpperCase();
+  if (code === "JPY" || code === "KRW" || code === "VND" || code === "CLP" || code === "ISK") {
+    return 0;
+  }
+  if (code === "KWD" || code === "BHD" || code === "OMR") return 3;
+  return 2;
+}
+
+export function minorUnitScale(currency: string): number {
+  return 10 ** getCurrencyMinorDigits(currency);
+}
+
+export function majorToMinor(major: number, currency: string): number {
+  if (!Number.isFinite(major)) return 0;
+  return Math.round(major * minorUnitScale(currency));
+}
+
+export function minorToMajor(minor: number, currency: string): number {
+  if (!Number.isFinite(minor)) return 0;
+  return minor / minorUnitScale(currency);
+}
+
+export function formatMajorInput(minor: number, currency: string): string {
+  return minorToMajor(minor, currency).toFixed(getCurrencyMinorDigits(currency));
+}
+
+/** 将整数 minor unit 金额按双端 ISO-4217 小数位精确换算为目标币种整数 minor unit */
 export function convertMinorAmount(
   amountMinor: number,
   from: CurrencyCode,
@@ -57,7 +85,9 @@ export function convertMinorAmount(
   if (from === to) return Math.round(amountMinor);
   const fromRate = activeRatesToCny[from] ?? 1;
   const toRate = activeRatesToCny[to] ?? 1;
-  return Math.round((amountMinor * fromRate) / toRate);
+  const fromMajor = minorToMajor(amountMinor, from);
+  const toMajor = (fromMajor * fromRate) / toRate;
+  return Math.round(toMajor * minorUnitScale(to));
 }
 
 /** 按周期折算月度 minor unit（one_time 归零，不计入周期性月支出） */
@@ -86,11 +116,12 @@ export function formatMinorCurrency(amountMinor: number, currency: CurrencyCode)
     EUR: "€",
     HKD: "HK$",
   };
-  const major = amountMinor / 100;
-  if (currency === "JPY") {
+  const digits = getCurrencyMinorDigits(currency);
+  const major = minorToMajor(amountMinor, currency);
+  if (digits === 0) {
     return `${sym[currency]}${Math.round(major).toLocaleString("en-US")}`;
   }
-  return `${sym[currency]}${major.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${sym[currency]}${major.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
 export interface BillingAccountMeta {
