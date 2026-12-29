@@ -27,6 +27,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+mod blind_seal;
+mod git_hook;
+
 const ENV_CLIENT_ID: &str = "ANCHOR_MCP_CLIENT_ID";
 const ENV_HANDSHAKE_TOKEN: &str = "ANCHOR_MCP_HANDSHAKE_TOKEN";
 const STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -47,6 +50,14 @@ struct BridgeConfig {
     json_output: bool,
     inject_envs: Vec<(String, String)>,
     exec_command: Vec<String>,
+    git_pre_commit: bool,
+    git_hook_install: bool,
+    git_hook_uninstall: bool,
+    repo_dir: Option<String>,
+    seal_from_command: bool,
+    seal_title: Option<String>,
+    seal_field: Option<String>,
+    seal_service: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +94,10 @@ fn print_usage() {
           anchor-mcp-bridge --doctor [--endpoint <pipe-or-socket-path>] [--client-id <id>] [--token-env <ENV_NAME>]\n\
           anchor-mcp-bridge --inject-env <KEY=av://entity_id/field> [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
           anchor-mcp-bridge --coding-guard [--stdio] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>]\n\
-            (PreToolUse + UserPromptSubmit/prompt_submit/prompt-submit; auto-loads .avignore from event cwd/process cwd)\n\
+            (PreToolUse + PostToolUse + UserPromptSubmit; auto-loads .avignore from event cwd/process cwd)\n\
+          anchor-mcp-bridge --git-pre-commit [--repo <dir>] [--json]\n\
+          anchor-mcp-bridge --install-git-hook [--repo <dir>] [--uninstall]\n\
+          anchor-mcp-bridge --seal-from-command --title <TITLE> [--field <password|api_key|token|secret>] [--service <SERVICE>] [--endpoint <pipe>] [--client-id <id>] [--token-env <ENV>] -- <cmd> [args...]\n\
           anchor-mcp-bridge --scan <dir> [--json]\n\
          Environment:\n\
            {ENV_CLIENT_ID}         Whitelisted MCP client ID (overridden by --client-id)\n\
@@ -119,6 +133,14 @@ where
     let mut json_output = false;
     let mut inject_envs: Vec<(String, String)> = Vec::new();
     let mut exec_command: Vec<String> = Vec::new();
+    let mut git_pre_commit = false;
+    let mut git_hook_install = false;
+    let mut git_hook_uninstall = false;
+    let mut repo_dir: Option<String> = None;
+    let mut seal_from_command = false;
+    let mut seal_title: Option<String> = None;
+    let mut seal_field: Option<String> = None;
+    let mut seal_service: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -128,6 +150,46 @@ where
             }
             "--coding-guard" => {
                 coding_guard = true;
+            }
+            "--git-pre-commit" => {
+                git_pre_commit = true;
+            }
+            "--install-git-hook" => {
+                git_hook_install = true;
+            }
+            "--uninstall" => {
+                git_hook_uninstall = true;
+            }
+            "--repo" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --repo".to_string())?;
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    return Err("--repo cannot be empty".to_string());
+                }
+                repo_dir = Some(trimmed.to_string());
+            }
+            "--seal-from-command" => {
+                seal_from_command = true;
+            }
+            "--title" => {
+                seal_title = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --title".to_string())?,
+                );
+            }
+            "--field" => {
+                seal_field = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --field".to_string())?,
+                );
+            }
+            "--service" => {
+                seal_service = Some(
+                    args.next()
+                        .ok_or_else(|| "missing value for --service".to_string())?,
+                );
             }
             "--inject-env" => {
                 let val = args
@@ -214,6 +276,22 @@ where
     if !inject_envs.is_empty() && exec_command.is_empty() {
         return Err("--inject-env requires `-- <command> [args...]`".to_string());
     }
+    if git_hook_uninstall && !git_hook_install {
+        return Err("--uninstall requires --install-git-hook".to_string());
+    }
+    if seal_from_command {
+        if exec_command.is_empty() {
+            return Err("--seal-from-command requires `-- <command> [args...]`".to_string());
+        }
+        let (title, field, service) = blind_seal::normalize_seal_params(
+            seal_title.as_deref(),
+            seal_field.as_deref(),
+            seal_service.as_deref(),
+        )?;
+        seal_title = Some(title);
+        seal_field = Some(field);
+        seal_service = service;
+    }
 
     let resolved_client_id = client_id.or_else(|| env_lookup(ENV_CLIENT_ID));
     let resolved_token = env_lookup(&token_env_name);
@@ -228,6 +306,14 @@ where
         json_output,
         inject_envs,
         exec_command,
+        git_pre_commit,
+        git_hook_install,
+        git_hook_uninstall,
+        repo_dir,
+        seal_from_command,
+        seal_title,
+        seal_field,
+        seal_service,
     }))
 }
 
@@ -1972,6 +2058,20 @@ fn main() -> ExitCode {
         }
     };
 
+    if config.git_pre_commit || config.git_hook_install {
+        return ExitCode::from(git_hook::run_cli(&config));
+    }
+
+    if config.seal_from_command {
+        return match blind_seal::run_blind_seal_cli(&config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("anchor-mcp-bridge: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if config.coding_guard {
         use std::io::Read as _;
         let mut raw = String::new();
@@ -2128,6 +2228,14 @@ mod tests {
             json_output: false,
             inject_envs: Vec::new(),
             exec_command: Vec::new(),
+            git_pre_commit: false,
+            git_hook_install: false,
+            git_hook_uninstall: false,
+            repo_dir: None,
+            seal_from_command: false,
+            seal_title: None,
+            seal_field: None,
+            seal_service: None,
         };
         let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
         assert_eq!(report.client_id, "cursor");
@@ -2166,6 +2274,14 @@ mod tests {
             json_output: false,
             inject_envs: Vec::new(),
             exec_command: Vec::new(),
+            git_pre_commit: false,
+            git_hook_install: false,
+            git_hook_uninstall: false,
+            repo_dir: None,
+            seal_from_command: false,
+            seal_title: None,
+            seal_field: None,
+            seal_service: None,
         };
         let report = execute_doctor_sequence(&mut reader, &mut writer, &cfg).expect("doctor ok");
         assert_eq!(report.client_id, "cursor");
@@ -2345,6 +2461,14 @@ mod tests {
             json_output: false,
             inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_demo/api_key".to_string())],
             exec_command: vec!["git".to_string(), "status".to_string()],
+            git_pre_commit: false,
+            git_hook_install: false,
+            git_hook_uninstall: false,
+            repo_dir: None,
+            seal_from_command: false,
+            seal_title: None,
+            seal_field: None,
+            seal_service: None,
         };
         let (argv, argv_sha, binding_sha) = compute_inject_env_binding_hashes(&cfg).unwrap();
         assert_eq!(argv, vec!["git".to_string(), "status".to_string()]);
@@ -2394,6 +2518,14 @@ mod tests {
             json_output: false,
             inject_envs: vec![("OPENAI_API_KEY".to_string(), "av://ent_1/password".to_string())],
             exec_command: vec!["node".to_string(), "server.js".to_string()],
+            git_pre_commit: false,
+            git_hook_install: false,
+            git_hook_uninstall: false,
+            repo_dir: None,
+            seal_from_command: false,
+            seal_title: None,
+            seal_field: None,
+            seal_service: None,
         };
 
         let ok_frames = concat!(

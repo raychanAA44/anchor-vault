@@ -79,7 +79,7 @@ impl Drop for TestHarness {
 fn adv12_detect_install_guard_block_and_lossless_uninstall() {
     let h = TestHarness::new("adv12");
 
-    // 仅创建 Claude Code 与 Cursor 目录，其余 5 款未安装工具绝不虚报为已安装
+    // 仅创建 Claude Code 与 Cursor 目录，其余 8 款未安装工具绝不虚报为已安装
     let claude_dir = h.host.home_dir.join(".claude");
     let cursor_dir = h.host.home_dir.join(".cursor");
     fs::create_dir_all(&claude_dir).unwrap();
@@ -101,7 +101,7 @@ fn adv12_detect_install_guard_block_and_lossless_uninstall() {
         .runtime
         .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
         .unwrap();
-    assert_eq!(detected.len(), 7);
+    assert_eq!(detected.len(), 10);
     assert!(detected[0].installed && detected[1].installed);
     assert!(detected[2..].iter().all(|t| !t.installed));
     assert_eq!(detected[0].status, ToolProtectionStatus::Unprotected);
@@ -1190,4 +1190,471 @@ fn coding_shield_dlp_avignore_exempts_fixtures_but_not_core_vault_or_pem() {
     let report_json = serde_json::to_string(&report).unwrap();
     assert!(!report_json.contains(fake_openai));
     assert!(!report_json.contains("BEGIN RSA PRIVATE KEY"));
+}
+
+#[test]
+fn v26_03_ten_tools_enumeration_paths_and_tiers() {
+    let h = TestHarness::new("v26-03-tools");
+    let all = CodingToolId::all();
+    assert_eq!(all.len(), 10);
+    let native: Vec<&str> = all
+        .iter()
+        .filter(|t| t.supports_native_hook())
+        .map(|t| t.as_str())
+        .collect();
+    assert_eq!(native, vec!["claude_code", "cursor", "codex", "goose"]);
+    let takeover: Vec<&str> = all
+        .iter()
+        .filter(|t| !t.supports_native_hook())
+        .map(|t| t.as_str())
+        .collect();
+    assert_eq!(
+        takeover,
+        vec![
+            "windsurf",
+            "opencode",
+            "cline",
+            "vscode_copilot",
+            "open_claw",
+            "hermes"
+        ]
+    );
+    assert_eq!(
+        serde_json::to_string(&CodingToolId::OpenClaw).unwrap(),
+        "\"open_claw\""
+    );
+    assert_eq!(
+        h.host.tool_hook_config_path(CodingToolId::Codex),
+        h.host.home_dir.join(".codex").join("hooks.json")
+    );
+    assert_eq!(
+        h.host.tool_hook_config_path(CodingToolId::Goose),
+        h.host
+            .home_dir
+            .join(".config")
+            .join("goose")
+            .join("hooks.json")
+    );
+    assert_eq!(
+        h.host.tool_config_dir(CodingToolId::OpenClaw),
+        h.host.home_dir.join(".openclaw")
+    );
+    assert_eq!(
+        h.host.tool_config_dir(CodingToolId::Hermes),
+        h.host.home_dir.join(".hermes")
+    );
+    let codex_cands = h.host.tool_mcp_config_candidates(CodingToolId::Codex);
+    assert!(codex_cands.contains(&h.host.home_dir.join(".codex").join("config.json")));
+    assert!(codex_cands.contains(&h.host.home_dir.join(".codex").join("mcp.json")));
+    let goose_cands = h.host.tool_mcp_config_candidates(CodingToolId::Goose);
+    assert!(goose_cands.contains(&h.host.home_dir.join(".config").join("goose").join("config.yaml")));
+    assert!(goose_cands.contains(&h.host.home_dir.join(".config").join("goose").join("mcp.json")));
+    let dlp_roots = h.host.dlp_history_roots();
+    for kind in [
+        "codex_transcript",
+        "goose_transcript",
+        "openclaw_transcript",
+        "hermes_transcript",
+    ] {
+        assert!(
+            dlp_roots.iter().any(|(k, _)| *k == kind),
+            "missing DLP root kind {kind}"
+        );
+    }
+}
+
+#[test]
+fn v26_03_claude_onfailure_and_post_tool_use_roundtrip() {
+    let h = TestHarness::new("v26-03-claude");
+    let claude_dir = h.host.home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let settings_path = claude_dir.join("settings.json");
+    let orig = "{\n  \"theme\": \"dark\"\n}\n";
+    fs::write(&settings_path, orig.as_bytes()).unwrap();
+
+    let res = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::ClaudeCode,
+                &h.guard_bin,
+                &h.host,
+                2_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(res.status, ToolProtectionStatus::Protected);
+    let val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    let pre = val["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0]["onFailure"], "block");
+    assert_eq!(pre[0]["hooks"][0]["onFailure"], "block");
+    let post = val["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0]["onFailure"], "block");
+    assert_eq!(post[0]["anchor_vault_shield"], true);
+    assert_eq!(post[0]["matcher"], "Bash|Read|View|Grep|WebFetch|mcp__.*");
+    assert_eq!(post[0]["hooks"][0]["onFailure"], "block");
+
+    // 幂等重装不重复追加
+    let res2 = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::ClaudeCode,
+                &h.guard_bin,
+                &h.host,
+                2_050,
+            )
+        })
+        .unwrap();
+    assert_eq!(res2.status, ToolProtectionStatus::Protected);
+    let val2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(val2["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(val2["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let claude = detected
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::ClaudeCode.as_str())
+        .unwrap();
+    assert_eq!(claude.status, ToolProtectionStatus::Protected);
+    assert!(claude.runtime_hook_active);
+
+    let unres = h
+        .runtime
+        .with_session(|s| {
+            uninstall_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::ClaudeCode,
+                &h.host,
+                2_100,
+            )
+        })
+        .unwrap();
+    assert!(unres.restored_exact_bytes);
+    assert_eq!(fs::read(&settings_path).unwrap(), orig.as_bytes());
+}
+
+#[test]
+fn v26_03_cursor_post_tool_use_and_codex_native_hook_roundtrip() {
+    let h = TestHarness::new("v26-03-cursor-codex");
+    let cursor_dir = h.host.home_dir.join(".cursor");
+    fs::create_dir_all(&cursor_dir).unwrap();
+    let cursor_res = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Cursor,
+                &h.guard_bin,
+                &h.host,
+                3_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(cursor_res.status, ToolProtectionStatus::Protected);
+    let cursor_hooks: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cursor_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(cursor_hooks["version"], 1);
+    let pre = cursor_hooks["hooks"]["preToolUse"].as_array().unwrap();
+    let post = cursor_hooks["hooks"]["postToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(post.len(), 1);
+    assert_eq!(pre[0]["onFailure"], "block");
+    assert_eq!(post[0]["anchor_vault_shield"], true);
+    assert_eq!(post[0]["onFailure"], "block");
+    assert!(post[0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("--coding-guard"));
+    // 幂等重装
+    h.runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Cursor,
+                &h.guard_bin,
+                &h.host,
+                3_050,
+            )
+        })
+        .unwrap();
+    let cursor_hooks2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(cursor_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(cursor_hooks2["hooks"]["preToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(cursor_hooks2["hooks"]["postToolUse"].as_array().unwrap().len(), 1);
+    h.runtime
+        .with_session(|s| {
+            uninstall_coding_shield(s.db.conn(), &s.cold, CodingToolId::Cursor, &h.host, 3_100)
+        })
+        .unwrap();
+    assert!(!cursor_dir.join("hooks.json").exists());
+
+    // Codex 原生 Hook 往返
+    let codex_dir = h.host.home_dir.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_hook_path = codex_dir.join("hooks.json");
+    let codex_orig = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\"matcher\": \"Write\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo user-codex-hook\"}]}\n    ]\n  }\n}\n";
+    fs::write(&codex_hook_path, codex_orig.as_bytes()).unwrap();
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let codex = detected
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Codex.as_str())
+        .unwrap();
+    assert!(codex.supports_native_hook);
+    assert_eq!(codex.protection_tier, ProtectionTier::NativeRuntimeHook);
+
+    let codex_res = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Codex,
+                &h.guard_bin,
+                &h.host,
+                3_200,
+            )
+        })
+        .unwrap();
+    assert_eq!(codex_res.status, ToolProtectionStatus::Protected);
+    let codex_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&codex_hook_path).unwrap()).unwrap();
+    assert_eq!(codex_val["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+    let codex_post = codex_val["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(codex_post.len(), 1);
+    assert_eq!(codex_post[0]["onFailure"], "block");
+    assert_eq!(codex_post[0]["hooks"][0]["onFailure"], "block");
+
+    let detected2 = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let codex2 = detected2
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Codex.as_str())
+        .unwrap();
+    assert_eq!(codex2.status, ToolProtectionStatus::Protected);
+    assert!(codex2.runtime_hook_active);
+
+    let codex_unres = h
+        .runtime
+        .with_session(|s| {
+            uninstall_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Codex,
+                &h.host,
+                3_300,
+            )
+        })
+        .unwrap();
+    assert!(codex_unres.restored_exact_bytes);
+    assert_eq!(fs::read(&codex_hook_path).unwrap(), codex_orig.as_bytes());
+}
+
+#[test]
+fn v26_03_goose_native_hook_openclaw_hermes_takeover_and_dlp() {
+    let h = TestHarness::new("v26-03-goose-openclaw-hermes");
+
+    // 1. Goose 原生 Hook（hooks.pre_tool_use + hooks.post_tool_use）装配/幂等/卸载
+    let goose_dir = h.host.home_dir.join(".config").join("goose");
+    fs::create_dir_all(&goose_dir).unwrap();
+    let goose_yaml = goose_dir.join("config.yaml");
+    fs::write(&goose_yaml, "model: gpt-4o\n").unwrap();
+    let goose_res = h
+        .runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Goose,
+                &h.guard_bin,
+                &h.host,
+                4_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(goose_res.status, ToolProtectionStatus::Protected);
+    let goose_hook_path = goose_dir.join("hooks.json");
+    let goose_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&goose_hook_path).unwrap()).unwrap();
+    let pre = goose_val["hooks"]["pre_tool_use"].as_array().unwrap();
+    let post = goose_val["hooks"]["post_tool_use"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(post.len(), 1);
+    assert_eq!(pre[0]["anchor_vault_shield"], true);
+    assert_eq!(pre[0]["onFailure"], "block");
+    assert_eq!(post[0]["onFailure"], "block");
+    assert!(pre[0]["command"].as_str().unwrap().ends_with("--coding-guard"));
+    h.runtime
+        .with_session(|s| {
+            install_coding_shield(
+                s.db.conn(),
+                &s.cold,
+                CodingToolId::Goose,
+                &h.guard_bin,
+                &h.host,
+                4_050,
+            )
+        })
+        .unwrap();
+    let goose_val2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&goose_hook_path).unwrap()).unwrap();
+    assert_eq!(goose_val2["hooks"]["pre_tool_use"].as_array().unwrap().len(), 1);
+    assert_eq!(goose_val2["hooks"]["post_tool_use"].as_array().unwrap().len(), 1);
+    let detected = h
+        .runtime
+        .with_session(|s| Ok(detect_coding_tools(s.db.conn(), &h.host, false)))
+        .unwrap();
+    let goose = detected
+        .iter()
+        .find(|t| t.tool_id == CodingToolId::Goose.as_str())
+        .unwrap();
+    assert!(goose.supports_native_hook);
+    assert_eq!(goose.protection_tier, ProtectionTier::NativeRuntimeHook);
+    assert!(goose.runtime_hook_active);
+    h.runtime
+        .with_session(|s| {
+            uninstall_coding_shield(s.db.conn(), &s.cold, CodingToolId::Goose, &h.host, 4_100)
+        })
+        .unwrap();
+    assert!(!goose_hook_path.exists());
+    assert_eq!(fs::read_to_string(&goose_yaml).unwrap(), "model: gpt-4o\n");
+
+    // 2. OpenClaw / Hermes 明文配置扫描 + 禁止污染不支持原生 Hook 的配置
+    let openclaw_dir = h.host.home_dir.join(".openclaw");
+    let hermes_dir = h.host.home_dir.join(".hermes");
+    fs::create_dir_all(&openclaw_dir).unwrap();
+    fs::create_dir_all(&hermes_dir).unwrap();
+    let openclaw_secret = "sk-proj-OpenClawConfigSecret9988776655";
+    let hermes_secret = "sk-proj-HermesConfigSecret998877665544";
+    fs::write(
+        openclaw_dir.join("openclaw.json"),
+        format!(
+            "{{\n  \"mcpServers\": {{\n    \"demo\": {{\n      \"command\": \"node\",\n      \"env\": {{ \"OPENAI_API_KEY\": \"{openclaw_secret}\" }}\n    }}\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        hermes_dir.join("config.json"),
+        format!(
+            "{{\n  \"mcp\": {{\n    \"env\": {{ \"OPENAI_API_KEY\": \"{hermes_secret}\" }}\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let findings = h
+        .runtime
+        .with_session(|s| Ok(scan_plaintext_configs(&s.pwd_hmac, &h.host, &[])))
+        .unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.tool_id == CodingToolId::OpenClaw.as_str()),
+        "openclaw plaintext must be detected: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.tool_id == CodingToolId::Hermes.as_str()),
+        "hermes plaintext must be detected: {findings:?}"
+    );
+    let findings_json = serde_json::to_string(&findings).unwrap();
+    assert!(!findings_json.contains(openclaw_secret));
+    assert!(!findings_json.contains(hermes_secret));
+
+    for tool in [CodingToolId::OpenClaw, CodingToolId::Hermes] {
+        let err = h
+            .runtime
+            .with_session(|s| {
+                install_coding_shield(s.db.conn(), &s.cold, tool, &h.guard_bin, &h.host, 4_200)
+            })
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+    }
+    assert!(!openclaw_dir.join("hooks.json").exists());
+    assert!(!hermes_dir.join("hooks.json").exists());
+
+    // 3. DLP 覆盖 codex / goose / openclaw / hermes 只读转写与日志，零明文落盘
+    let codex_secret = "sk-proj-CodexTranscriptSecret9988776655";
+    let goose_secret = "sk-proj-GooseTranscriptSecret9988776655";
+    let dlp_openclaw_secret = "sk-proj-OpenClawLogSecret998877665544";
+    let dlp_hermes_secret = "sk-proj-HermesLogSecret99887766554433";
+    let codex_sessions = h.host.home_dir.join(".codex").join("sessions");
+    fs::create_dir_all(&codex_sessions).unwrap();
+    fs::write(
+        codex_sessions.join("rollout.jsonl"),
+        format!("{{\"role\":\"user\",\"content\":\"{codex_secret}\"}}\n"),
+    )
+    .unwrap();
+    let goose_sessions = goose_dir.join("sessions");
+    fs::create_dir_all(&goose_sessions).unwrap();
+    fs::write(
+        goose_sessions.join("session.jsonl"),
+        format!("{{\"content\":\"{goose_secret}\"}}\n"),
+    )
+    .unwrap();
+    let openclaw_sessions = openclaw_dir.join("sessions");
+    fs::create_dir_all(&openclaw_sessions).unwrap();
+    fs::write(
+        openclaw_sessions.join("chat.jsonl"),
+        format!("{{\"content\":\"{dlp_openclaw_secret}\"}}\n"),
+    )
+    .unwrap();
+    let hermes_logs = hermes_dir.join("logs");
+    fs::create_dir_all(&hermes_logs).unwrap();
+    fs::write(
+        hermes_logs.join("agent.log"),
+        format!("using key {dlp_hermes_secret}\n"),
+    )
+    .unwrap();
+
+    let report = h
+        .runtime
+        .with_session(|s| {
+            scan_transcript_and_shell_dlp(s.db.conn(), &s.cold, &s.pwd_hmac, &h.host, &[])
+        })
+        .unwrap();
+    for kind in [
+        "codex_transcript",
+        "goose_transcript",
+        "openclaw_transcript",
+        "hermes_transcript",
+    ] {
+        assert!(
+            report.findings.iter().any(|f| f.source_kind == kind),
+            "DLP must attribute findings to {kind}: {:?}",
+            report.findings
+        );
+    }
+    let report_json = serde_json::to_string(&report).unwrap();
+    for secret in [
+        codex_secret,
+        goose_secret,
+        dlp_openclaw_secret,
+        dlp_hermes_secret,
+        openclaw_secret,
+        hermes_secret,
+    ] {
+        assert!(
+            !report_json.contains(secret),
+            "DLP report must be zero-plaintext"
+        );
+    }
 }

@@ -1803,3 +1803,271 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                 }),
             )
 }
+
+/// Wave V26-03 · `coding_shield/seal_from_command` 盲封收件箱：
+/// 仅 Coding Shield 最小权限专用客户端可调用；将子进程 stdout 盲封为待审提案（HITL，绝不直写主库），
+/// 审计、响应与回执全链路零明文，仅暴露不可逆 SHA-256 短指纹。
+pub(super) fn handle_coding_shield_seal_from_command<P: McpVaultProvider>(
+    manager: &McpHostManager,
+    provider: &P,
+    session_client: &mut Option<AuthenticatedMcpClient>,
+    id: Value,
+    params: Value,
+    now_ms: i64,
+) -> Value {
+    let Some(client) = session_client.as_ref() else {
+        return jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "请先通过白名单 initialize 握手".to_string(),
+                detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+            },
+        );
+    };
+    if manager.client_profile(&client.client_id).is_none() {
+        return jsonrpc_err(
+            id,
+            -32001,
+            &IpcError {
+                code: IpcErrorCode::Forbidden,
+                message: "客户端已从白名单移除或被吊销".to_string(),
+                detail: Some("MCP_CLIENT_NOT_WHITELISTED".to_string()),
+            },
+        );
+    }
+    if !manager.is_coding_shield_only_client(&client.client_id) {
+        manager.record_audit(
+            now_ms,
+            &client.client_id,
+            "coding_shield/seal_from_command",
+            "blocked",
+            "MCP_PROFILE_FORBIDDEN",
+        );
+        let err = IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: format!(
+                "coding_shield/seal_from_command 仅允许 Coding Shield 最小权限专用客户端: {}",
+                client.client_id
+            ),
+            detail: Some("MCP_PROFILE_FORBIDDEN".to_string()),
+        };
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+
+    let title = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if title.is_empty() || title.chars().count() > 160 {
+        let err = IpcError::invalid_argument("coding_shield/seal_from_command title 必须为 1..=160 字符");
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+    let field = params
+        .get("field")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(field.as_str(), "password" | "api_key" | "token" | "secret") {
+        let err = IpcError::invalid_argument(
+            "coding_shield/seal_from_command field 必须为 password|api_key|token|secret",
+        );
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+    let service = params
+        .get("service")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(svc) = service {
+        if svc.chars().count() > 160 {
+            let err = IpcError::invalid_argument("coding_shield/seal_from_command service 不得超过 160 字符");
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
+    }
+
+    let secret_value = match params.get("secret_value").and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() && raw.len() <= 65_536 => Zeroizing::new(raw.to_string()),
+        _ => {
+            let err = IpcError::invalid_argument(
+                "coding_shield/seal_from_command secret_value 必须非空且不超过 65,536 字节",
+            );
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
+    };
+
+    let Some(argv_arr) = params.get("source_argv").and_then(Value::as_array) else {
+        let err = IpcError::invalid_argument("coding_shield/seal_from_command 缺少 source_argv 数组");
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    };
+    if argv_arr.is_empty() || argv_arr.len() > 129 {
+        let err = IpcError::invalid_argument("source_argv 数量必须在 1..=129 之间");
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+    let mut source_argv: Vec<String> = Vec::with_capacity(argv_arr.len());
+    for item in argv_arr {
+        let Some(text) = item.as_str() else {
+            let err = IpcError::invalid_argument("source_argv 必须为字符串数组");
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        };
+        source_argv.push(text.to_string());
+    }
+    if let Err(prog_err) = anchor_shield_core::validate_allowed_program(&source_argv[0]) {
+        manager.record_audit(
+            now_ms,
+            &client.client_id,
+            "coding_shield/seal_from_command",
+            "blocked",
+            "SHELL_INTERPRETER_FORBIDDEN",
+        );
+        let err = IpcError {
+            code: IpcErrorCode::Forbidden,
+            message: format!("coding_shield/seal_from_command 硬阻断 Shell 解释器: {prog_err}"),
+            detail: Some("SHELL_INTERPRETER_FORBIDDEN".to_string()),
+        };
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+    let argv_sha = match blind_exec::argv_sha256_from_array(&source_argv) {
+        Ok(v) => v,
+        Err(err) => return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err),
+    };
+
+    let request_key = params
+        .get("request_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if request_key.is_empty() || request_key.len() > 128 {
+        let err = IpcError::invalid_argument("request_key 必须为 1..=128 字符");
+        return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+    }
+
+    let fingerprint_full = crate::core::crypto::sha256_hex(secret_value.as_bytes());
+    let fingerprint_prefix: String = fingerprint_full.chars().take(12).collect();
+    let service_label = service.unwrap_or(title);
+    let item_id = format!(
+        "seal_{}",
+        &crate::core::crypto::sha256_hex(
+            format!("{}:{}:{}", client.client_id, request_key, fingerprint_prefix).as_bytes()
+        )[..16]
+    );
+
+    let attributes = json!({
+        "kind": "platform_account",
+        "platform_name": service_label,
+        "service_type": "dev_ops",
+        "handle": title,
+        "password_hint": format!("sealed via --seal-from-command ({fingerprint_prefix})"),
+        "notes": format!(
+            "coding_shield_seal_from_command field={field} fingerprint_prefix={fingerprint_prefix} source_argv_sha256={argv_sha} sealed_secret={}",
+            secret_value.as_str()
+        )
+    });
+    let proposal = json!({
+        "source": "coding_shield",
+        "actor": "system",
+        "action": "create",
+        "payload": {
+            "entity_items": [{
+                "item_id": item_id,
+                "action": "create",
+                "entity_type": "platform_account",
+                "display_name": title,
+                "tags": [
+                    "coding_shield",
+                    "seal_from_command",
+                    format!("field:{field}"),
+                    format!("issuer:{service_label}")
+                ],
+                "attributes": attributes,
+                "field_patches": [],
+                "cold_blob_refs": []
+            }],
+            "edge_items": [],
+            "note": format!("coding_shield_seal_from_command:{field}:{fingerprint_prefix}")
+        }
+    });
+    let stage_args = json!({
+        "source": "coding_shield",
+        "request_key": request_key,
+        "client_id": client.client_id,
+        "proposal": proposal,
+    });
+    let staged = match provider.vault_stage(&stage_args) {
+        Ok(v) => v,
+        Err(err) => {
+            manager.record_audit(
+                now_ms,
+                &client.client_id,
+                "coding_shield/seal_from_command",
+                "blocked",
+                err.detail
+                    .as_deref()
+                    .unwrap_or("STAGE_FAILED"),
+            );
+            return jsonrpc_err(id, map_ipc_error_to_rpc_code(&err), &err);
+        }
+    };
+
+    let proposal_id = staged
+        .get("proposal_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let deduplicated = staged
+        .get("deduplicated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let staged_result = json!({
+        "proposal_id": proposal_id,
+        "status": staged.get("status").cloned().unwrap_or(Value::Null),
+        "source": staged.get("source").cloned().unwrap_or(Value::Null),
+        "action": staged.get("action").cloned().unwrap_or(Value::Null),
+        "deduplicated": deduplicated,
+        "request_key": staged.get("request_key").cloned().unwrap_or(Value::Null),
+    });
+
+    manager.record_audit(
+        now_ms,
+        &client.client_id,
+        "coding_shield/seal_from_command",
+        "ok",
+        &format!(
+            "零明文盲封进待审箱 proposal_id={proposal_id} field={field} fingerprint_prefix={fingerprint_prefix}"
+        ),
+    );
+    append_audit_via_provider(
+        provider,
+        client.profile,
+        &client.client_id,
+        "coding_shield_seal_from_command",
+        None,
+        json!({
+            "proposal_id": proposal_id,
+            "title": title,
+            "field": field,
+            "service": service_label,
+            "fingerprint_prefix": fingerprint_prefix,
+            "source_argv_sha256": argv_sha,
+            "deduplicated": deduplicated,
+            "non_sensitive": true,
+        }),
+        now_ms,
+    );
+
+    jsonrpc_ok(
+        id,
+        json!({
+            "status": "staged_pending_approval",
+            "proposal_id": proposal_id,
+            "title": title,
+            "field": field,
+            "fingerprint_prefix": fingerprint_prefix,
+            "deduplicated": deduplicated,
+            "staged_result": staged_result,
+            "message": "已通过 --seal-from-command 盲封进待审箱（HITL 人工确认后方可入库，零明文回传）",
+        }),
+    )
+}

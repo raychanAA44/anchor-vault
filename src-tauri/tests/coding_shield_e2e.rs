@@ -454,3 +454,370 @@ fn coding_shield_r6b_prompt_submit_avignore_and_rules_e2e() {
     }
     let _ = fs::remove_dir_all(&temp);
 }
+
+const E2E_SEAL_SECRET: &str = "sk-proj-SealFromCommandE2ESecret9988";
+
+fn e2e_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "av-v2603-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn verify_post_tool_use_guard(bridge_bin: &std::path::Path) {
+    use std::fs;
+    let secret = "sk-proj-PostToolUseGuardE2ESecret9988";
+    let blocking_payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_response": { "stdout": format!("API_KEY={secret}") }
+    })
+    .to_string();
+    let out = run_coding_guard_cli(bridge_bin, &blocking_payload, None);
+    assert_eq!(out.status.code(), Some(2), "PostToolUse leak must exit 2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.trim().is_empty(), "stdout must stay empty: {stdout}");
+    assert!(!stderr.contains(secret), "PostToolUse stderr must not echo secret");
+    let json_line = stderr.lines().last().unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(json_line)
+        .unwrap_or_else(|e| panic!("stderr must be JSON ({e}): {stderr}"));
+    assert_eq!(parsed["decision"], "block");
+    assert_eq!(parsed["blocked"], true);
+    assert_eq!(parsed["reason_code"], "ANCHOR_VAULT_SECRETLESS_POST_TOOL_LEAK");
+    assert_eq!(parsed["blocked_target_kind"], "post_tool_secret_leak");
+
+    for event_name in ["post_tool_use", "postToolUse", "AfterToolUse"] {
+        let payload = serde_json::json!({
+            "event": event_name,
+            "output": format!("token {secret}")
+        })
+        .to_string();
+        let out = run_coding_guard_cli(bridge_bin, &payload, None);
+        assert_eq!(out.status.code(), Some(2), "event {event_name} must block");
+    }
+
+    let benign = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_response": { "stdout": "cargo build ok" }
+    })
+    .to_string();
+    let ok_out = run_coding_guard_cli(bridge_bin, &benign, None);
+    assert_eq!(ok_out.status.code(), Some(0), "benign PostToolUse must allow");
+
+    // .avignore 仅豁免对应路径+非核心规则；PEM 核心规则永不可豁免
+    let temp = e2e_temp_dir("posttool-avignore");
+    fs::create_dir_all(temp.join("fixtures")).unwrap();
+    fs::write(temp.join(".avignore"), "fixtures/ rule:openai_api_key\n").unwrap();
+    let fixture_payload = serde_json::json!({
+        "event": "PostToolUse",
+        "file_path": "fixtures/sample.txt",
+        "tool_response": { "stdout": secret }
+    })
+    .to_string();
+    let fixture_out = run_coding_guard_cli(bridge_bin, &fixture_payload, Some(&temp));
+    assert_eq!(
+        fixture_out.status.code(),
+        Some(0),
+        "ignored fixture output must allow: {}",
+        String::from_utf8_lossy(&fixture_out.stderr)
+    );
+    let pem_payload = serde_json::json!({
+        "event": "PostToolUse",
+        "file_path": "fixtures/note.txt",
+        "tool_response": { "stdout": "-----BEGIN RSA PRIVATE KEY-----" }
+    })
+    .to_string();
+    let pem_out = run_coding_guard_cli(bridge_bin, &pem_payload, Some(&temp));
+    assert_eq!(pem_out.status.code(), Some(2), "PEM leak is never suppressible");
+    let _ = fs::remove_dir_all(&temp);
+}
+
+fn init_git_repo(repo: &std::path::Path) {
+    let status = Command::new("git")
+        .arg("init")
+        .arg(repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn git init");
+    assert!(status.success());
+}
+
+fn git_cmd(repo: &std::path::Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn verify_git_pre_commit_and_hook(bridge_bin: &std::path::Path) {
+    use std::fs;
+
+    // 1. 暂存区密料拦截 + .avignore 豁免 + 敏感文件名拦截
+    let repo = e2e_temp_dir("git-precommit");
+    init_git_repo(&repo);
+    fs::write(repo.join(".avignore"), "fixtures/ rule:aws_access_key\n").unwrap();
+    fs::create_dir_all(repo.join("fixtures")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("fixtures/sample.txt"),
+        "AWS=AKIAIOSFODNN7REALKEY\n",
+    )
+    .unwrap();
+    git_cmd(&repo, &["add", ".avignore", "fixtures/sample.txt"]);
+    let clean_out = Command::new(bridge_bin)
+        .arg("--git-pre-commit")
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run bridge --git-pre-commit");
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "avignore fixture must pass pre-commit: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+
+    let secret = "sk-proj-GitE2ESecret9988776655443322";
+    fs::write(repo.join("src/leak.txt"), format!("OPENAI_API_KEY={secret}\n")).unwrap();
+    git_cmd(&repo, &["add", "src/leak.txt"]);
+    let blocked_out = Command::new(bridge_bin)
+        .arg("--git-pre-commit")
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run bridge --git-pre-commit");
+    assert_eq!(blocked_out.status.code(), Some(2), "staged secret must exit 2");
+    let stdout = String::from_utf8_lossy(&blocked_out.stdout);
+    let stderr = String::from_utf8_lossy(&blocked_out.stderr);
+    assert!(!stdout.contains(secret), "pre-commit stdout must be zero-plaintext");
+    assert!(!stderr.contains(secret), "pre-commit stderr must be zero-plaintext");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["findings"][0]["file_path"], "src/leak.txt");
+    assert_eq!(parsed["findings"][0]["rule_id"], "openai_api_key");
+    assert_eq!(parsed["findings"][0]["kind"], "secret_leak");
+
+    // 敏感文件名 .env
+    let repo2 = e2e_temp_dir("git-precommit-env");
+    init_git_repo(&repo2);
+    fs::write(repo2.join(".env"), "DEMO=1\n").unwrap();
+    git_cmd(&repo2, &["add", ".env"]);
+    let env_out = Command::new(bridge_bin)
+        .arg("--git-pre-commit")
+        .arg("--repo")
+        .arg(&repo2)
+        .output()
+        .expect("run bridge --git-pre-commit");
+    assert_eq!(env_out.status.code(), Some(2), "staged .env must exit 2");
+    assert!(
+        String::from_utf8_lossy(&env_out.stderr).contains("sensitive_filename"),
+        "stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+
+    // git 非仓库 Fail-Closed -> exit 1
+    let non_repo = e2e_temp_dir("git-notrepo");
+    let non_repo_out = Command::new(bridge_bin)
+        .arg("--git-pre-commit")
+        .arg("--repo")
+        .arg(&non_repo)
+        .output()
+        .expect("run bridge --git-pre-commit");
+    assert_eq!(non_repo_out.status.code(), Some(1), "non-repo must exit 1");
+
+    // 2. --install-git-hook 幂等围栏与无损卸载
+    let repo3 = e2e_temp_dir("git-hook");
+    init_git_repo(&repo3);
+    let hook_path = repo3.join(".git").join("hooks").join("pre-commit");
+    fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+    let user_script = "#!/bin/sh\necho user-pre-commit\n";
+    fs::write(&hook_path, user_script).unwrap();
+    let install1 = Command::new(bridge_bin)
+        .arg("--install-git-hook")
+        .arg("--repo")
+        .arg(&repo3)
+        .output()
+        .expect("install git hook");
+    assert_eq!(install1.status.code(), Some(0));
+    let installed = fs::read_to_string(&hook_path).unwrap();
+    assert_eq!(
+        installed
+            .matches("# ANCHOR_VAULT_GIT_PRE_COMMIT_BEGIN")
+            .count(),
+        1
+    );
+    assert!(installed.contains("echo user-pre-commit"));
+    assert!(installed.contains("--git-pre-commit"));
+    let install2 = Command::new(bridge_bin)
+        .arg("--install-git-hook")
+        .arg("--repo")
+        .arg(&repo3)
+        .output()
+        .expect("install git hook again");
+    assert_eq!(install2.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&hook_path).unwrap(),
+        installed,
+        "install-git-hook must be idempotent"
+    );
+    let uninstall = Command::new(bridge_bin)
+        .arg("--install-git-hook")
+        .arg("--uninstall")
+        .arg("--repo")
+        .arg(&repo3)
+        .output()
+        .expect("uninstall git hook");
+    assert_eq!(uninstall.status.code(), Some(0));
+    let restored = fs::read_to_string(&hook_path).unwrap();
+    assert!(restored.contains("echo user-pre-commit"));
+    assert!(!restored.contains("# ANCHOR_VAULT_GIT_PRE_COMMIT_BEGIN"));
+
+    for dir in [repo, repo2, non_repo, repo3] {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+fn resolve_python_executable() -> Option<String> {
+    for candidate in ["python", "python3"] {
+        let ok = Command::new(candidate)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn verify_seal_from_command_e2e(bridge_bin: &std::path::Path) {
+    use std::sync::Arc;
+
+    use anchor_vault_lib::mcp_server::protocol::{McpVaultProvider, VaultRuntimeMcpProvider};
+    use anchor_vault_lib::mcp_server::transport::{McpManagerRef, McpTransportServer};
+    use anchor_vault_lib::mcp_server::McpHostManager;
+    use anchor_vault_lib::{VaultKeys, VaultRuntimeForTest};
+
+    let Some(python) = resolve_python_executable() else {
+        panic!("python executable required for --seal-from-command e2e probe");
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = e2e_temp_dir(&format!("seal-{nanos}"));
+    let vault_dir = root.join("vault");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let keys = VaultKeys::load_or_create_dev(&vault_dir).unwrap();
+    let runtime: &'static VaultRuntimeForTest =
+        Box::leak(Box::new(VaultRuntimeForTest::open_dev(&vault_dir, keys).unwrap()));
+    let now_ms = 1_900_000_000_000i64;
+    let mgr: &'static McpHostManager = Box::leak(Box::new(McpHostManager::new()));
+    mgr.set_enabled(true, now_ms);
+    let (_dto, token) = mgr
+        .upsert_coding_shield_client("cursor", &["ent_e2e_seal_dummy".to_string()], now_ms)
+        .unwrap();
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\anchor-vault-mcp-e2e-seal-{}-{nanos}",
+        std::process::id()
+    );
+    #[cfg(not(windows))]
+    let endpoint = format!(
+        "/tmp/anchor-vault-mcp-e2e-seal-{}-{nanos}.sock",
+        std::process::id()
+    );
+    let server = McpTransportServer::new();
+    let provider: Arc<dyn McpVaultProvider + Send + Sync> =
+        Arc::new(VaultRuntimeMcpProvider::new(runtime));
+    let bound = server
+        .start_with_endpoint(endpoint, McpManagerRef::Static(mgr), provider)
+        .expect("start MCP transport for seal e2e");
+
+    let script = format!(
+        "import os,sys; assert 'ANCHOR_MCP_HANDSHAKE_TOKEN' not in os.environ and 'ANCHOR_MCP_CLIENT_ID' not in os.environ; print('{s}'); print('{s}', file=sys.stderr)",
+        s = E2E_SEAL_SECRET
+    );
+    let output = Command::new(bridge_bin)
+        .arg("--seal-from-command")
+        .arg("--title")
+        .arg("Seal E2E Key")
+        .arg("--field")
+        .arg("api_key")
+        .arg("--service")
+        .arg("e2e-service")
+        .arg("--endpoint")
+        .arg(&bound)
+        .arg("--client-id")
+        .arg("coding_shield:cursor")
+        .env("ANCHOR_MCP_HANDSHAKE_TOKEN", token.as_str())
+        .env("ANCHOR_MCP_CLIENT_ID", "leak-must-be-stripped")
+        .arg("--")
+        .arg(&python)
+        .arg("-c")
+        .arg(&script)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run bridge --seal-from-command");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "seal-from-command must exit 0; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains(E2E_SEAL_SECRET),
+        "stdout receipt must be zero-plaintext: {stdout}"
+    );
+    assert!(
+        !stderr.contains(E2E_SEAL_SECRET),
+        "stderr must scrub child stderr secret: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "child stderr secret must be scrubbed with [REDACTED]: {stderr}"
+    );
+    let receipt: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("invalid receipt ({e}): {stdout}"));
+    assert_eq!(receipt["status"], "staged_pending_approval");
+    assert_eq!(receipt["title"], "Seal E2E Key");
+    assert_eq!(receipt["field"], "api_key");
+    assert_eq!(receipt["fingerprint_prefix"].as_str().unwrap().len(), 12);
+    let proposal_id = receipt["proposal_id"].as_str().unwrap().to_string();
+    assert!(!proposal_id.is_empty());
+    assert_eq!(receipt["zero_plaintext"], true);
+
+    drop(server);
+    runtime.lock();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coding_shield_v26_03_post_tool_use_git_hook_and_blind_seal_e2e() {
+    let bridge_bin = resolve_anchor_mcp_bridge_bin();
+    verify_post_tool_use_guard(bridge_bin);
+    verify_git_pre_commit_and_hook(bridge_bin);
+    verify_seal_from_command_e2e(bridge_bin);
+}

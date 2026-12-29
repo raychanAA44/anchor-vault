@@ -4501,3 +4501,211 @@
         runtime.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn coding_shield_seal_from_command_acl_shell_block_idempotency_and_zero_plaintext() {
+        let now_ms = 1_816_400_000_000i64;
+        let (dir, runtime, mgr, _entity_id, mut session) =
+            w1_setup_inject_env_session("v2603_seal_from_command", now_ms);
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let secret = "sk-live-SealFromCommandSecret9988776655";
+
+        // 1. 普通白名单客户端硬拒 MCP_PROFILE_FORBIDDEN 且记审计
+        let (_dto, ordinary_token) = mgr
+            .add_whitelisted_client("ordinary-client", "Ordinary Client", now_ms)
+            .unwrap();
+        let mut ordinary_session = None;
+        let ordinary_init = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ordinary_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "client_id": "ordinary-client", "handshake_token": ordinary_token.as_str() }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert!(ordinary_init.get("error").is_none(), "init={ordinary_init}");
+        let ordinary_call = handle_mcp_jsonrpc_line(
+            &mgr,
+            &provider,
+            &mut ordinary_session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "coding_shield/seal_from_command",
+                "params": {
+                    "title": "Stripe Billing",
+                    "field": "api_key",
+                    "service": "stripe",
+                    "secret_value": secret,
+                    "source_argv": ["git", "status"],
+                    "request_key": "seal_ordinary_forbidden_0001"
+                }
+            })
+            .to_string(),
+            now_ms,
+        );
+        assert_eq!(
+            ordinary_call["error"]["data"]["detail"], "MCP_PROFILE_FORBIDDEN",
+            "ordinary_call={ordinary_call}"
+        );
+        assert!(!ordinary_call.to_string().contains(secret));
+        assert!(mgr.status(false, now_ms).recent_audit.iter().any(|e| {
+            e.client_id == "ordinary-client"
+                && e.action == "coding_shield/seal_from_command"
+                && e.outcome == "blocked"
+                && e.detail == "MCP_PROFILE_FORBIDDEN"
+        }));
+
+        // 2. Shell 解释器 argv[0] 硬阻断，不落任何提案
+        for shell_bin in ["powershell.exe", "cmd.exe", "bash"] {
+            let blocked = handle_mcp_jsonrpc_line(
+                &mgr,
+                &provider,
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "coding_shield/seal_from_command",
+                    "params": {
+                        "title": "Blocked Shell",
+                        "field": "token",
+                        "secret_value": secret,
+                        "source_argv": [shell_bin, "-c", "echo hi"],
+                        "request_key": format!("seal_shell_blocked_{shell_bin}")
+                    }
+                })
+                .to_string(),
+                now_ms,
+            );
+            assert_eq!(
+                blocked["error"]["data"]["detail"], "SHELL_INTERPRETER_FORBIDDEN",
+                "shell={shell_bin} blocked={blocked}"
+            );
+            assert!(!blocked.to_string().contains(secret));
+        }
+        let pending_after_shell = runtime
+            .with_session(|s| {
+                Ok(s.db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(1) FROM staging_proposals WHERE status = 'pending';",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0))
+            })
+            .unwrap();
+        assert_eq!(pending_after_shell, 0, "blocked calls must not stage anything");
+
+        // 3. 合法盲封：落为待审提案 + 零明文回执 + 审计链零明文
+        let seal_frame = |id: i64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "coding_shield/seal_from_command",
+                "params": {
+                    "title": "Stripe Billing",
+                    "field": "api_key",
+                    "service": "stripe",
+                    "secret_value": secret,
+                    "source_argv": ["git", "status"],
+                    "request_key": "seal_v2603_valid_0001"
+                }
+            })
+            .to_string()
+        };
+        let first = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &seal_frame(30), now_ms);
+        assert!(first.get("error").is_none(), "first={first}");
+        let first_result = &first["result"];
+        assert_eq!(first_result["status"], "staged_pending_approval");
+        assert_eq!(first_result["title"], "Stripe Billing");
+        assert_eq!(first_result["field"], "api_key");
+        let proposal_id = first_result["proposal_id"].as_str().unwrap().to_string();
+        assert!(!proposal_id.is_empty());
+        let expected_full = crate::core::crypto::sha256_hex(secret.as_bytes());
+        let expected_prefix: String = expected_full.chars().take(12).collect();
+        assert_eq!(first_result["fingerprint_prefix"], expected_prefix);
+        assert_eq!(first_result["deduplicated"], false);
+        let first_json = first.to_string();
+        assert!(
+            !first_json.contains(secret),
+            "seal response must be zero-plaintext: {first_json}"
+        );
+
+        // 待审箱确实落盘了提案（SQLCipher 加密载荷），且审计链/内存审计零明文
+        let (pending_count, payload_json): (i64, String) = runtime
+            .with_session(|s| {
+                let count = s
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(1) FROM staging_proposals WHERE status = 'pending';",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap();
+                let payload = s
+                    .db
+                    .conn()
+                    .query_row(
+                        "SELECT payload_json FROM staging_proposals WHERE id = ?1;",
+                        rusqlite::params![proposal_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap();
+                Ok((count, payload))
+            })
+            .unwrap();
+        assert_eq!(pending_count, 1);
+        assert!(
+            payload_json.contains(secret),
+            "pending proposal must carry sealed credential value for HITL approval"
+        );
+
+        let audit_rows = runtime
+            .with_session(|s| {
+                crate::core::audit_chain::list_audit_chain_events(s.db.conn(), 50)
+                    .map_err(crate::ipc::IpcError::from)
+            })
+            .unwrap();
+        let audit_json = serde_json::to_string(&audit_rows).unwrap();
+        assert!(!audit_json.contains(secret), "audit chain must be zero-plaintext");
+        assert!(
+            audit_json.contains("coding_shield_seal_from_command"),
+            "audit chain must record coding_shield_seal_from_command"
+        );
+        let status = mgr.status(false, now_ms);
+        assert!(status.recent_audit.iter().any(|e| {
+            e.action == "coding_shield/seal_from_command" && e.outcome == "ok"
+        }));
+        assert!(!serde_json::to_string(&status).unwrap().contains(secret));
+
+        // 4. 相同 request_key 幂等重放：deduplicated=true 且不新建提案
+        let replay =
+            handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &seal_frame(31), now_ms + 1);
+        assert!(replay.get("error").is_none(), "replay={replay}");
+        assert_eq!(replay["result"]["deduplicated"], true);
+        assert_eq!(replay["result"]["proposal_id"], proposal_id);
+        assert!(!replay.to_string().contains(secret));
+        let pending_after_replay = runtime
+            .with_session(|s| {
+                Ok(s.db
+                    .conn()
+                    .query_row(
+                        "SELECT COUNT(1) FROM staging_proposals WHERE status = 'pending';",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0))
+            })
+            .unwrap();
+        assert_eq!(pending_after_replay, 1, "idempotent replay must not duplicate");
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }

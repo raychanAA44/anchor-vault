@@ -5,12 +5,17 @@
 
 pub mod avignore;
 pub mod cleanroom;
+pub mod git_hook;
 pub mod guard_eval;
 pub mod rules;
 
 pub use cleanroom::{
     apply_cleanroom_env, configure_isolated_process_group, scrub_secret_four_encodings,
     validate_allowed_program, JobHandle, FORBIDDEN_SHELL_BASENAMES,
+};
+pub use git_hook::{
+    remove_installed_pre_commit_hook, render_installed_pre_commit_hook, scan_staged_git_diff,
+    GitPreCommitFinding, GitPreCommitReport, GIT_HOOK_BEGIN_MARKER, GIT_HOOK_END_MARKER,
 };
 pub use guard_eval::{
     evaluate_coding_guard_event, evaluate_coding_guard_event_with_ignore, CodingGuardDecision,

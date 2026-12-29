@@ -219,6 +219,12 @@ fn infer_tool_id_from_config_path(config_path: &str) -> CodingToolId {
         CodingToolId::OpenCode
     } else if norm.contains("/.codex/") {
         CodingToolId::Codex
+    } else if norm.contains("/.config/goose/") || norm.contains("/goose/") {
+        CodingToolId::Goose
+    } else if norm.contains("/.openclaw/") {
+        CodingToolId::OpenClaw
+    } else if norm.contains("/.hermes/") {
+        CodingToolId::Hermes
     } else if norm.contains("/code/user/mcp.json")
         || norm.contains("vscode")
         || norm.contains("copilot")
