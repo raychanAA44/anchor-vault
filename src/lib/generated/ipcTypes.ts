@@ -3420,7 +3420,7 @@ export interface UsageEvent {
 
 export type UsageKind = "usage" | "copy" | "private_copy" | "reveal" | "ssh_sign" | "totp_copy" | "otp_copy" | "field_restore" | "export" | "audit" | "system";
 
-// ---- 234 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
+// ---- 235 vault_* IPC commands from src-tauri/src/lib.rs generate_handler! ----
 export type VaultIpcCommand =
   | "vault_initialize_database"
   | "vault_security_status"
@@ -3630,6 +3630,7 @@ export type VaultIpcCommand =
   | "vault_quick_access_copy"
   | "vault_quick_access_totp_preview"
   | "vault_quick_access_set_hotkey"
+  | "vault_quick_access_auto_type"
   | "vault_browser_bridge_status"
   | "vault_browser_bridge_register"
   | "vault_browser_bridge_open_extension_dir"
@@ -3866,6 +3867,7 @@ export const VAULT_IPC_COMMANDS = [
   "vault_quick_access_copy",
   "vault_quick_access_totp_preview",
   "vault_quick_access_set_hotkey",
+  "vault_quick_access_auto_type",
   "vault_browser_bridge_status",
   "vault_browser_bridge_register",
   "vault_browser_bridge_open_extension_dir",

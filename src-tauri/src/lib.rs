@@ -1706,6 +1706,7 @@ pub fn run() {
             commands_ch02::vault_quick_access_copy,
             commands_ch02::vault_quick_access_totp_preview,
             commands_ch02::vault_quick_access_set_hotkey,
+            commands_ch02::vault_quick_access_auto_type,
             commands_ch02::vault_browser_bridge_status,
             commands_ch02::vault_browser_bridge_register,
             commands_ch02::vault_browser_bridge_open_extension_dir,

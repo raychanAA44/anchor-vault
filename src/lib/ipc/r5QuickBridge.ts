@@ -19,6 +19,7 @@ export interface QuickAccessStateDto {
   hotkey_conflict?: string | null;
   masking_mode: string;
   status_message: string;
+  auto_type_available?: boolean;
 }
 
 export interface QuickAccessItemDto {
@@ -48,6 +49,20 @@ export interface QuickAccessTotpPreviewDto {
   masked_code: string;
   remaining_secs: number;
   period_secs: number;
+}
+
+export type QuickAccessAutoTypeMode =
+  | "username"
+  | "password"
+  | "username_tab_password"
+  | "totp";
+
+export interface QuickAccessAutoTypeResultDto {
+  ok: boolean;
+  mode: QuickAccessAutoTypeMode;
+  code: string;
+  message: string;
+  injected_events: number;
 }
 
 export type BrowserBridgeHealthState =
@@ -107,7 +122,7 @@ export interface AgenticAutofillResultDto {
   message: string;
 }
 
-function hasTauriBridgeRuntime(): boolean {
+export function hasTauriBridgeRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
@@ -170,6 +185,27 @@ export async function copyQuickAccessItem(
   return invoke<QuickAccessCopyResultDto>("vault_quick_access_copy", {
     entityId,
     kind,
+  });
+}
+
+export async function autoTypeQuickAccessItem(
+  entityId: string,
+  mode: QuickAccessAutoTypeMode,
+  submitEnter = false,
+): Promise<QuickAccessAutoTypeResultDto> {
+  if (!hasTauriBridgeRuntime()) {
+    return {
+      ok: false,
+      mode,
+      code: "auto_type_unsupported_os",
+      message: "当前为浏览器预览态，不支持桌面自动键入，请改用隐私复制",
+      injected_events: 0,
+    };
+  }
+  return invoke<QuickAccessAutoTypeResultDto>("vault_quick_access_auto_type", {
+    entityId,
+    mode,
+    submitEnter,
   });
 }
 
