@@ -8,16 +8,22 @@
   import {
     extractR6ErrorMessage,
     privacyApplyWatermark,
+    privacyApplyWatermarkBin,
     privacyDecodeSdJwt,
     privacyStripImageMetadata,
     R6_PREVIEW_HINT,
   } from "../../ipc/r6Bridge";
+  import {
+    generateWatermarkOverlayPng,
+    normalizeImageToPng,
+  } from "../../vault/watermarkCanvas";
   import type {
     PrivacyApplyWatermarkResponse,
     PrivacyDecodeSdJwtResponse,
     PrivacyStripImageMetadataResponse,
     WatermarkOutputFormat,
   } from "../../generated/ipcTypes";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import SpendSigningSheet, { type SpendSheetReceipt } from "../spend/SpendSigningSheet.svelte";
 
   interface Props {
@@ -47,8 +53,17 @@
   let watermarkText = $state("");
   let watermarkFormat = $state<WatermarkOutputFormat>("svg");
   let watermarkImageB64 = $state("");
+  let watermarkImageDims = $state<{ width: number; height: number } | null>(null);
   let watermarkResult = $state<PrivacyApplyWatermarkResponse | null>(null);
+  let watermarkPreviewUrl = $state<string | null>(null);
+  let watermarkBinFormat = $state<"png" | "bmp">("png");
+  let watermarkBinSize = $state(0);
   let watermarkFileEl = $state<HTMLInputElement | null>(null);
+  const watermarkFormatOptions = [
+    { value: "svg", label: "SVG" },
+    { value: "png", label: "PNG" },
+    { value: "bmp", label: "BMP" },
+  ];
 
   // 只读 SD-JWT
   let sdToken = $state("");
@@ -56,6 +71,14 @@
 
   // 单调代际号：清零后丢弃在途异步结果，避免关闭/锁屏后回流
   let generation = 0;
+
+  function revokeWatermarkPreview(): void {
+    if (watermarkPreviewUrl) {
+      URL.revokeObjectURL(watermarkPreviewUrl);
+      watermarkPreviewUrl = null;
+    }
+    watermarkBinSize = 0;
+  }
 
   export function clearSensitive(): void {
     generation += 1;
@@ -67,7 +90,10 @@
     watermarkText = "";
     watermarkFormat = "svg";
     watermarkImageB64 = "";
+    watermarkImageDims = null;
     watermarkResult = null;
+    revokeWatermarkPreview();
+    watermarkBinFormat = "png";
     sdToken = "";
     sdResult = null;
     sheetOpen = false;
@@ -118,11 +144,24 @@
     readFileAsB64(file, (b64) => { stripB64 = b64; });
   }
 
-  function loadWatermarkFile(event: Event): void {
+  async function loadWatermarkFile(event: Event): Promise<void> {
     const file = (event.target as HTMLInputElement).files?.[0];
     if (!file || !sensitiveLive) return;
+    const gen = generation;
     watermarkImageB64 = "";
-    readFileAsB64(file, (b64) => { watermarkImageB64 = b64; });
+    watermarkImageDims = null;
+    watermarkResult = null;
+    revokeWatermarkPreview();
+    try {
+      const normalized = await normalizeImageToPng(file);
+      if (gen !== generation || !sensitiveLive) return;
+      watermarkImageB64 = normalized.pngBase64;
+      watermarkImageDims = { width: normalized.width, height: normalized.height };
+    } catch (raw) {
+      if (gen === generation && sensitiveLive) {
+        err = extractR6ErrorMessage(raw, zh ? "底图解码失败，请重试选择 PNG/JPEG/BMP" : "Base image decode failed");
+      }
+    }
   }
 
   async function doStrip(): Promise<void> {
@@ -172,7 +211,8 @@
 
   async function doWatermark(): Promise<void> {
     if (busy || !sensitiveLive) return;
-    if (!watermarkText.trim()) {
+    const text = watermarkText.trim();
+    if (!text) {
       err = zh ? "请输入水印用途文字" : "Enter watermark text";
       return;
     }
@@ -181,16 +221,49 @@
     ok = null;
     const gen = generation;
     try {
-      const res = await privacyApplyWatermark({
-        text: watermarkText.trim(),
-        image_b64: watermarkImageB64 || undefined,
-        output_format: watermarkFormat,
-      });
-      if (gen !== generation || !sensitiveLive) return;
-      watermarkResult = res;
-      ok = zh
-        ? `水印已生成 · ${res.width}×${res.height}`
-        : `Watermark ready · ${res.width}×${res.height}`;
+      if (watermarkFormat === "svg") {
+        const res = await privacyApplyWatermark({
+          text,
+          image_b64: undefined,
+          overlay_png_b64: undefined,
+          width: watermarkImageDims?.width,
+          height: watermarkImageDims?.height,
+          output_format: "svg",
+        });
+        if (gen !== generation || !sensitiveLive) return;
+        revokeWatermarkPreview();
+        watermarkResult = res;
+        ok = zh
+          ? `水印已生成 · ${res.width}×${res.height}`
+          : `Watermark ready · ${res.width}×${res.height}`;
+      } else {
+        const width = watermarkImageDims?.width ?? 800;
+        const height = watermarkImageDims?.height ?? 600;
+        const overlay = await generateWatermarkOverlayPng({ width, height, text });
+        if (gen !== generation || !sensitiveLive) return;
+        const bytes = await privacyApplyWatermarkBin({
+          text,
+          image_b64: watermarkImageB64 || undefined,
+          overlay_png_b64: overlay.pngBase64,
+          width: watermarkImageDims ? undefined : width,
+          height: watermarkImageDims ? undefined : height,
+          output_format: watermarkFormat,
+        });
+        if (gen !== generation || !sensitiveLive) return;
+        revokeWatermarkPreview();
+        watermarkResult = null;
+        watermarkBinFormat = watermarkFormat;
+        const mime = watermarkBinFormat === "bmp" ? "image/bmp" : "image/png";
+        const buffer = bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength,
+        ) as ArrayBuffer;
+        watermarkPreviewUrl = URL.createObjectURL(new Blob([buffer], { type: mime }));
+        watermarkBinSize = bytes.length;
+        ok = zh
+          ? `水印已生成 · ${width}×${height}`
+          : `Watermark ready · ${width}×${height}`;
+      }
     } catch (raw) {
       if (gen === generation && sensitiveLive) {
         err = extractR6ErrorMessage(raw, zh ? "生成失败" : "Generate failed");
@@ -201,6 +274,13 @@
   }
 
   function downloadWatermark(): void {
+    if (watermarkPreviewUrl) {
+      const a = document.createElement("a");
+      a.href = watermarkPreviewUrl;
+      a.download = `watermark.${watermarkBinFormat}`;
+      a.click();
+      return;
+    }
     if (!watermarkResult) return;
     if (watermarkResult.svg) {
       const blob = new Blob([watermarkResult.svg], { type: "image/svg+xml" });
@@ -211,10 +291,6 @@
       a.click();
       URL.revokeObjectURL(url);
       return;
-    }
-    if (watermarkResult.output_b64) {
-      const mime = watermarkResult.format === "bmp" ? "image/bmp" : "image/png";
-      downloadB64(watermarkResult.output_b64, mime, `watermark.${watermarkResult.format}`);
     }
   }
 
@@ -331,30 +407,36 @@
         />
       </label>
       <div class="dpt-row">
-        <select class="dpt-input f-mono dpt-grow" bind:value={watermarkFormat} aria-label={zh ? "输出格式" : "Output format"}>
-          <option value="svg">SVG</option>
-          <option value="png">PNG</option>
-          <option value="bmp">BMP</option>
-        </select>
+        <div class="dpt-select-wrap dpt-grow">
+          <AnchoredSelect
+            options={watermarkFormatOptions}
+            value={watermarkFormat}
+            onchange={(next) => { watermarkFormat = next as WatermarkOutputFormat; }}
+            ariaLabel={zh ? "输出格式" : "Output format"}
+          />
+        </div>
         <input
           bind:this={watermarkFileEl}
           class="dpt-file f-mono dpt-grow"
           type="file"
-          accept="image/bmp"
-          onchange={loadWatermarkFile}
-          aria-label={zh ? "可选底图（仅位图）" : "Optional base image (bitmap only)"}
+          accept="image/png,image/jpeg,image/bmp"
+          onchange={(event) => void loadWatermarkFile(event)}
+          aria-label={zh ? "可选底图（PNG/JPEG/BMP）" : "Optional base image (PNG/JPEG/BMP)"}
         />
       </div>
       <div class="dpt-actions">
         <button type="button" class="btn btn-xs btn-gold" onclick={() => void doWatermark()} disabled={busy || isPreview || !watermarkText.trim()}>
           {zh ? "生成水印" : "Generate watermark"}
         </button>
-        {#if watermarkResult}
+        {#if watermarkResult || watermarkPreviewUrl}
           <button type="button" class="btn btn-xs" onclick={downloadWatermark}>{zh ? "下载水印文件" : "Download watermark"}</button>
         {/if}
       </div>
       {#if watermarkResult?.svg}
         <pre class="dpt-pre f-mono">{watermarkResult.svg}</pre>
+      {:else if watermarkPreviewUrl}
+        <div class="dpt-meta f-mono">{watermarkBinFormat} · {watermarkBinSize} B · {zh ? "二进制直出（零 Base64 膨胀）" : "binary response"}</div>
+        <img class="dpt-preview" src={watermarkPreviewUrl} alt={zh ? "水印预览" : "Watermark preview"} />
       {:else if watermarkResult}
         <div class="dpt-meta f-mono">{watermarkResult.format} · {watermarkResult.width}×{watermarkResult.height} · sha256 {watermarkResult.sha256_hex.slice(0, 12)}…</div>
       {/if}
@@ -606,6 +688,16 @@
     max-height: 180px;
     overflow-y: auto;
     margin: 0;
+  }
+  .dpt-select-wrap {
+    min-width: 92px;
+  }
+  .dpt-preview {
+    display: block;
+    max-width: 100%;
+    max-height: 240px;
+    border: 1px solid var(--l-1);
+    border-radius: 8px;
   }
   @media (prefers-reduced-motion: reduce) {
     .dpt-input,

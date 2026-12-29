@@ -5,7 +5,7 @@
 .DESCRIPTION
   Enforces all non-negotiable GA SSOT invariants:
   1. LATEST_SCHEMA_VERSION == 12
-  2. Single-source IPC typegen check (237/237 zero drift)
+  2. Single-source IPC typegen check (239/239 zero drift)
   3. Exact # ALLOW_V4_NET: count == 11
   4. browser-bridge verify.mjs PASS (< 30 KiB, <= 28,494 B, 0 violations) & version parity (2.5.0)
   5. Dual-end (desktop + mobile) zero `{@html`
@@ -41,7 +41,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "FAIL [2/9]: gen_ipc_types.py --check failed (exit=$LASTEXITCODE)"
     }
-    Write-Output '[2/9] Single-source IPC typegen parity (237/237): PASS'
+    Write-Output '[2/9] Single-source IPC typegen parity (239/239): PASS'
 
     # 3. # ALLOW_V4_NET: == 11
     $rsFiles = Get-ChildItem -Path $repoRoot -Recurse -File -Filter '*.rs' | Where-Object {

@@ -10,7 +10,8 @@
   } from "@shared/stores/vaultStore.svelte";
   import {
     convertMinorAmount,
-        toMonthlyMinor,
+    SUPPORTED_CURRENCIES,
+    toMonthlyMinor,
   } from "@shared/vault/billingLedger";
   import type { BillingCycle, CurrencyCode, ServiceDomain } from "@shared/types";
   import {
@@ -24,7 +25,6 @@
   import { triggerHaptic } from "@mobile/native/androidBridge";
   import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
 
-  const CURRENCIES: CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
   const DOMAIN_COLORS: Record<ServiceDomain, string> = {
     workspace: "#CAA862",
     infrastructure: "#72AEE0",
@@ -173,17 +173,35 @@
       </div>
     </div>
 
-    <!-- 5 币种连续凹槽分段滑槽（ConnectedButtonGroup 零重排圆角形变） -->
-    <div data-ledger-currency-track>
-      <ConnectedButtonGroup
-        options={CURRENCIES.map((cur) => ({ id: cur, label: cur }))}
-        value={currency}
-        onChange={(id) => {
-          mobileState.ledgerCurrency = id as CurrencyCode;
-        }}
-        ariaLabel="账本币种切换"
-        testId="ledger-currency-group"
-      />
+    <!-- 12 币种双行紧凑选币网格（每键 >= 48px 触控热区） -->
+    <div
+      class="grid grid-cols-6 gap-[2px] p-[2px] rounded-[18px] border w-full"
+      style="background-color: var(--surface-well); border-color: var(--hairline);"
+      role="group"
+      aria-label="账本币种切换"
+      data-testid="ledger-currency-group"
+      data-ledger-currency-track
+    >
+      {#each SUPPORTED_CURRENCIES as cur (cur)}
+        {@const selected = currency === cur}
+        <button
+          type="button"
+          class="min-h-[48px] min-w-0 rounded-full flex items-center justify-center text-[12px] font-semibold mono"
+          style="
+            background-color: {selected ? 'var(--accent)' : 'transparent'};
+            color: {selected ? 'var(--accent-ink)' : 'var(--ink-secondary)'};
+            transition:
+              background-color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1)),
+              color var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
+          "
+          aria-pressed={selected}
+          onclick={() => {
+            triggerHaptic("tick");
+            mobileState.ledgerCurrency = cur;
+          }}
+          data-connected-option={cur}
+        >{cur}</button>
+      {/each}
     </div>
   </section>
 

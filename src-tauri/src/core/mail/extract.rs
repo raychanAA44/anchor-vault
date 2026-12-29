@@ -369,9 +369,25 @@ fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
         ("JP¥", "JPY"),
         ("JPY", "JPY"),
         ("US$", "USD"),
+        ("NT$", "TWD"),
         ("HK$", "HKD"),
+        ("S$", "SGD"),
+        ("A$", "AUD"),
+        ("C$", "CAD"),
         ("RMB", "CNY"),
+        ("CNY", "CNY"),
+        ("USD", "USD"),
+        ("EUR", "EUR"),
+        ("GBP", "GBP"),
+        ("SGD", "SGD"),
+        ("AUD", "AUD"),
+        ("CAD", "CAD"),
+        ("CHF", "CHF"),
+        ("KRW", "KRW"),
+        ("TWD", "TWD"),
+        ("HKD", "HKD"),
         ("¥", "CNY"),
+        ("₩", "KRW"),
         ("$", "USD"),
         ("€", "EUR"),
         ("£", "GBP"),
@@ -399,7 +415,9 @@ fn extract_amount(text: &str) -> (Option<u64>, Option<String>, Option<String>) {
             }
         }
     }
-    for code in ["USD", "EUR", "GBP", "CNY", "JPY", "HKD", "SGD"] {
+    for code in [
+        "USD", "EUR", "GBP", "CNY", "JPY", "HKD", "SGD", "AUD", "CAD", "CHF", "KRW", "TWD",
+    ] {
         if let Some(position) = text.find(code) {
             let tail = &text[position + code.len()..];
             let digits: String = tail
@@ -792,7 +810,22 @@ mod tests {
         assert_eq!(amount, Some(1234));
         assert_eq!(currency.as_deref(), Some("USD"));
 
+        for (text, code, expected) in [
+            ("Invoice GBP £9.50 due", "GBP", 950u64),
+            ("Receipt SGD S$18.90", "SGD", 1890),
+            ("Billing AUD A$20.00", "AUD", 2000),
+            ("Invoice CAD C$15.25", "CAD", 1525),
+            ("Charge CHF 12.40", "CHF", 1240),
+            ("Receipt KRW ₩15,000", "KRW", 15000),
+            ("Receipt TWD NT$320", "TWD", 32000),
+        ] {
+            let (amount, currency, _) = extract_amount(text);
+            assert_eq!(amount, Some(expected), "text={text}");
+            assert_eq!(currency.as_deref(), Some(code), "text={text}");
+        }
+
         assert_eq!(parse_decimal_minor("1,280", "JPY"), Some(1280));
+        assert_eq!(parse_decimal_minor("15,000", "KRW"), Some(15000));
         assert_eq!(parse_decimal_minor("12.34", "USD"), Some(1234));
         assert_eq!(
             crate::core::spend_guard::format_amount_minor_to_major("JPY", 1280).unwrap(),

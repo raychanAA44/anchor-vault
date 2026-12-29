@@ -3085,7 +3085,22 @@ export interface SyncConflictEntityIdsResponse {
 
 // === Anchor Vault v0.8 R6.1 (v6.0 Foundation Types) ===
 
-export type CurrencyCode = "CNY" | "USD" | "JPY" | "EUR" | "HKD";
+export type CurrencyCode =
+  | "CNY"
+  | "USD"
+  | "JPY"
+  | "EUR"
+  | "HKD"
+  | "GBP"
+  | "SGD"
+  | "AUD"
+  | "CAD"
+  | "CHF"
+  | "KRW"
+  | "TWD";
+
+/** 档案默认币种 5 锚定集合（严格匹配 `0007_v6_schema.sql` profiles.default_currency CHECK）。 */
+export type ProfileBaseCurrencyCode = "CNY" | "USD" | "JPY" | "EUR" | "HKD";
 
 export type ExtFieldsMap = Record<string, string | number | boolean>;
 

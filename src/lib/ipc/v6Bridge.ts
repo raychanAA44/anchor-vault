@@ -22,6 +22,7 @@ import type {
   MailMessage,
   MailSanitizedBodyResponse,
   MaskingMode,
+  ProfileBaseCurrencyCode,
   ProfileMeta,
   RegisterFieldKey,
   RegistrationTemplate,
@@ -453,10 +454,13 @@ export function mapLifecycleToRiskStatus(status: AccountLifecycleStatus | string
   }
 }
 
+const PROFILE_CURRENCIES: readonly ProfileBaseCurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
+
 export function mapV6ProfileItem(item: V6ProfileItem): ProfileMeta {
-  const validCurrencies: CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
-  const currency = (validCurrencies as string[]).includes(item.default_currency)
-    ? (item.default_currency as CurrencyCode)
+  const currency: ProfileBaseCurrencyCode = (PROFILE_CURRENCIES as readonly string[]).includes(
+    item.default_currency,
+  )
+    ? (item.default_currency as ProfileBaseCurrencyCode)
     : "CNY";
   return {
     id: item.id,
@@ -499,8 +503,7 @@ export function mapV6SubscriptionItem(item: V6SubscriptionItem): SubscriptionBil
   const cycle = (validCycles as readonly string[]).includes(item.cycle)
     ? (item.cycle as SubscriptionBilling["cycle"])
     : "monthly";
-  const validCurrencies: CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
-  const currency = (validCurrencies as string[]).includes(item.currency)
+  const currency = (VALID_CURRENCIES as readonly string[]).includes(item.currency)
     ? (item.currency as CurrencyCode)
     : "CNY";
   const validStatuses = ["active", "paused", "canceled"] as const;
@@ -902,7 +905,20 @@ export interface MailBillingMetadata {
 
 const BILLING_KEYWORD_RE =
   /\b(invoice|receipt|billing|subscription|renewal|charged|payment|plan)\b|账单|发票|续费|扣款|收据/i;
-const VALID_CURRENCIES: readonly CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
+const VALID_CURRENCIES: readonly CurrencyCode[] = [
+  "CNY",
+  "USD",
+  "JPY",
+  "EUR",
+  "HKD",
+  "GBP",
+  "SGD",
+  "AUD",
+  "CAD",
+  "CHF",
+  "KRW",
+  "TWD",
+];
 
 function normalizeBillingCurrency(raw?: string | null): CurrencyCode {
   const upper = (raw || "").trim().toUpperCase();
@@ -923,7 +939,9 @@ function extractRootDomainFromAddress(addr?: string | null): string {
 }
 
 function parseAmountAndCurrencyFromText(text: string): { amountMinor: number; currency: CurrencyCode } | null {
-  const m = text.match(/(?:(JP¥|US\$|HK\$|USD|CNY|RMB|EUR|JPY|HKD)|([$¥￥€]))\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i);
+  const m = text.match(
+    /(?:(JP¥|US\$|NT\$|HK\$|S\$|A\$|C\$|GBP|SGD|AUD|CAD|CHF|KRW|TWD|USD|CNY|RMB|EUR|JPY|HKD)|([$¥￥€£₩]))\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/i,
+  );
   if (!m) return null;
   const numStr = (m[3] || "").replace(/,/g, "");
   const val = Number.parseFloat(numStr);
@@ -934,6 +952,13 @@ function parseAmountAndCurrencyFromText(text: string): { amountMinor: number; cu
   else if (token === "EUR" || token === "€") currency = "EUR";
   else if (token === "JPY" || token === "JP¥") currency = "JPY";
   else if (token === "HKD" || token === "HK$") currency = "HKD";
+  else if (token === "GBP" || token === "£") currency = "GBP";
+  else if (token === "SGD" || token === "S$") currency = "SGD";
+  else if (token === "AUD" || token === "A$") currency = "AUD";
+  else if (token === "CAD" || token === "C$") currency = "CAD";
+  else if (token === "CHF") currency = "CHF";
+  else if (token === "KRW" || token === "₩") currency = "KRW";
+  else if (token === "TWD" || token === "NT$") currency = "TWD";
   return { amountMinor: majorToMinor(val, currency), currency };
 }
 

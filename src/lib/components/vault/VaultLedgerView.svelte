@@ -13,12 +13,15 @@
     createPreviewCardOptions, getScopedLedgerReport, hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     getExchangeRates,
+    SUPPORTED_CURRENCIES,
   } from "../../vault/billingLedger";
   import type { CurrencyCode, ServiceDomain } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import LedgerSpendGuardCard from "./LedgerSpendGuardCard.svelte";
   import SpendReconciliationPanel from "./SpendReconciliationPanel.svelte";
+  import StatementImportPanel from "./StatementImportPanel.svelte";
   import { OdometerNumber, StaticNumericTransition } from "../../shared-ux/shared-ui";
 
   let {
@@ -32,7 +35,7 @@
   let selectedDomain = $state<ServiceDomain | null>(null);
   let billRefreshToken = $state(0);
 
-  const CURRENCIES: CurrencyCode[] = ["CNY", "USD", "JPY", "EUR", "HKD"];
+  const CURRENCY_OPTIONS = SUPPORTED_CURRENCIES.map((c) => ({ value: c, label: c }));
 
   const DOMAIN_COLORS: Record<ServiceDomain, string> = {
     workspace: "#C9A24B",
@@ -209,15 +212,14 @@
     </div>
 
     <div class="vl-curr-box">
-      <div class="vl-curr-pills" role="group" aria-label={zh ? "折算币种" : "Display currency"}>
-        {#each CURRENCIES as c (c)}
-          <button
-            type="button"
-            class="vl-curr-btn f-mono"
-            class:active={targetCurrency === c}
-            onclick={() => { targetCurrency = c; }}
-          >{c}</button>
-        {/each}
+      <div class="vl-curr-select">
+        <AnchoredSelect
+          options={CURRENCY_OPTIONS}
+          value={targetCurrency}
+          onchange={(next) => { targetCurrency = next as CurrencyCode; }}
+          ariaLabel={zh ? "折算币种" : "Display currency"}
+          size="sm"
+        />
       </div>
       <span class="vl-rate-note f-mono">
         {zh ? `本地基准汇率 · 1 USD = ¥${rates.USD.toFixed(2)}` : `Local base FX · 1 USD = ¥${rates.USD.toFixed(2)}`}
@@ -479,6 +481,7 @@
   <!-- WO-UX-D2-01 · Spend Guard 情境归位：账本底沿通栏紧凑条（默认折叠，不打破双列齐平） -->
   <LedgerSpendGuardCard onBillCreated={() => { billRefreshToken += 1; }} />
   <SpendReconciliationPanel refreshToken={billRefreshToken} />
+  <StatementImportPanel />
 
   <span class="vl-sr-only" aria-live="polite">{linkAnnounce}</span>
 </div>
@@ -538,37 +541,8 @@
     align-items: flex-end;
     gap: 6px;
   }
-  .vl-curr-pills {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 3px;
-    border-radius: 9px;
-    background: var(--bg-in);
-    border: none;
-  }
-  :global([data-theme="light"]) .vl-curr-pills {
-    background: #E5DFD2;
-  }
-  .vl-curr-btn {
-    height: 25px;
-    padding: 0 10px;
-    border: none;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--t-2);
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-  .vl-curr-btn:hover:not(.active) {
-    color: var(--t-1);
-    background: var(--hov);
-  }
-  .vl-curr-btn.active {
-    background: var(--gold);
-    color: var(--gold-ink);
+  .vl-curr-select {
+    width: 96px;
   }
   .vl-rate-note {
     font-size: 11px;

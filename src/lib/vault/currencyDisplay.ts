@@ -1,5 +1,5 @@
 import type { CurrencyCode } from "../types";
-import { minorToMajor } from "./billingLedger";
+import { getCurrencyMinorDigits, minorToMajor } from "./billingLedger";
 
 const DISAMBIGUATED_SYMBOLS: Record<CurrencyCode, string> = {
   CNY: "¥",
@@ -7,13 +7,19 @@ const DISAMBIGUATED_SYMBOLS: Record<CurrencyCode, string> = {
   JPY: "JP¥",
   EUR: "€",
   HKD: "HK$",
+  GBP: "£",
+  SGD: "S$",
+  AUD: "A$",
+  CAD: "C$",
+  CHF: "CHF ",
+  KRW: "₩",
+  TWD: "NT$",
 };
 
 /**
  * UI-layer currency formatting with unambiguous symbols:
- * - JPY -> JP¥ (0 decimals, thousands grouped, e.g. JP¥1,280)
- * - HKD -> HK$ (2 decimals, e.g. HK$78.00)
- * - CNY -> ¥, USD -> $, EUR -> €
+ * - JPY / KRW -> 0 decimals, thousands grouped (e.g. JP¥1,280 / ₩15,000)
+ * - other 10 currencies -> 2 decimals (e.g. HK$78.00 / S$18.90)
  */
 export function formatDisambiguatedCurrency(
   amountMinor: number,
@@ -21,8 +27,9 @@ export function formatDisambiguatedCurrency(
 ): string {
   const sym = DISAMBIGUATED_SYMBOLS[currency] ?? "¥";
   const major = minorToMajor(amountMinor, currency);
-  if (currency === "JPY") {
+  const digits = getCurrencyMinorDigits(currency);
+  if (digits === 0) {
     return `${sym}${Math.round(major).toLocaleString("en-US")}`;
   }
-  return `${sym}${major.toFixed(2)}`;
+  return `${sym}${major.toFixed(digits)}`;
 }

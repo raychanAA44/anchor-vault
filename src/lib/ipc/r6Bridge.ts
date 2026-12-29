@@ -12,6 +12,8 @@ import type {
   CxfExportResponse,
   CxfImportRequest,
   CxfImportResponse,
+  LedgerParseStatementRequest,
+  LedgerParseStatementResponse,
   PasskeyCreateRequest,
   PasskeyDeleteRequest,
   PasskeyDeleteResponse,
@@ -188,6 +190,29 @@ export async function privacyApplyWatermark(
 ): Promise<PrivacyApplyWatermarkResponse> {
   assertDesktop();
   return invoke<PrivacyApplyWatermarkResponse>("vault_privacy_apply_watermark", { request });
+}
+
+/** WO-V26-04 · 原始 PNG/BMP 字节流直出（tauri::ipc::Response，零 Base64 膨胀）。 */
+export async function privacyApplyWatermarkBin(
+  request: PrivacyApplyWatermarkRequest,
+): Promise<Uint8Array> {
+  assertDesktop();
+  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+    "vault_privacy_apply_watermark_bin",
+    { request },
+  );
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return new Uint8Array(raw);
+  return new Uint8Array(raw as ArrayBuffer);
+}
+
+/** WO-V26-04 · 纯离线 OFX / QFX / CSV 对账单解析（只读无副作用）。 */
+export async function ledgerParseStatement(
+  request: LedgerParseStatementRequest,
+): Promise<LedgerParseStatementResponse> {
+  assertDesktop();
+  return invoke<LedgerParseStatementResponse>("vault_ledger_parse_statement", { request });
 }
 
 export async function privacyDecodeSdJwt(
