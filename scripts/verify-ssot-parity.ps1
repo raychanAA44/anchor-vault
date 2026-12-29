@@ -7,7 +7,7 @@
   1. LATEST_SCHEMA_VERSION == 12
   2. Single-source IPC typegen check (239/239 zero drift)
   3. Exact # ALLOW_V4_NET: count == 11
-  4. browser-bridge verify.mjs PASS (< 30 KiB, <= 28,494 B, 0 violations) & version parity (2.5.0)
+  4. browser-bridge verify.mjs PASS (< 30 KiB, <= 28,494 B, 0 violations) & version parity (2.6.0)
   5. Dual-end (desktop + mobile) zero `{@html`
   6. Dual-end zero unapproved `navigator.clipboard` (requires CLIPBOARD_NON_SENSITIVE_OK)
   7. Zero banned legacy/fake credential markers in desktop src/
