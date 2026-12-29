@@ -218,12 +218,14 @@ fn render_hook_block(bridge_bin: &Path) -> String {
         "{GIT_HOOK_BEGIN_MARKER}\n\
 # Managed by Anchor Vault Coding Shield — offline staged-secret pre-commit guard.\n\
 ANCHOR_VAULT_BRIDGE={quoted}\n\
-if [ -x \"$ANCHOR_VAULT_BRIDGE\" ] || [ -f \"$ANCHOR_VAULT_BRIDGE\" ]; then\n\
-  \"$ANCHOR_VAULT_BRIDGE\" --git-pre-commit\n\
-  anchor_vault_status=$?\n\
-  if [ \"$anchor_vault_status\" -ne 0 ]; then\n\
-    exit \"$anchor_vault_status\"\n\
-  fi\n\
+if [ ! -f \"$ANCHOR_VAULT_BRIDGE\" ] || [ ! -x \"$ANCHOR_VAULT_BRIDGE\" ]; then\n\
+  echo \"Anchor Vault pre-commit guard binary missing; commit blocked (Fail-Closed). Run --install-git-hook --uninstall to remove.\" >&2\n\
+  exit 2\n\
+fi\n\
+\"$ANCHOR_VAULT_BRIDGE\" --git-pre-commit\n\
+anchor_vault_status=$?\n\
+if [ \"$anchor_vault_status\" -ne 0 ]; then\n\
+  exit \"$anchor_vault_status\"\n\
 fi\n\
 {GIT_HOOK_END_MARKER}\n"
     )
@@ -244,29 +246,36 @@ fn strip_hook_block(existing: &str) -> Option<String> {
 
 /// 幂等拼装 pre-commit 钩子围栏段，无损保留用户原有脚本内容。
 pub fn render_installed_pre_commit_hook(existing: Option<&str>, bridge_bin: &Path) -> String {
-    let block = render_hook_block(bridge_bin);
+    let block_lf = render_hook_block(bridge_bin);
     match existing {
-        Some(raw) if !raw.trim().is_empty() => {
+        Some(raw) if !raw.is_empty() => {
             let base = strip_hook_block(raw).unwrap_or_else(|| raw.to_string());
-            let trimmed = base.trim_end_matches(['\r', '\n']);
-            if trimmed.trim().is_empty() {
-                format!("#!/bin/sh\n\n{block}")
+            let eol = if base.contains("\r\n") { "\r\n" } else { "\n" };
+            let block = if eol == "\r\n" {
+                block_lf.replace('\n', "\r\n")
             } else {
-                format!("{trimmed}\n\n{block}")
+                block_lf
+            };
+            if base.starts_with("#!") {
+                if let Some(nl) = base.find('\n') {
+                    let split = nl + 1;
+                    return format!("{}{}{}", &base[..split], block, &base[split..]);
+                }
+                return format!("{base}\n{block}");
             }
+            format!("{block}{base}")
         }
-        _ => format!("#!/bin/sh\n\n{block}"),
+        _ => format!("#!/bin/sh\n{block_lf}"),
     }
 }
 
-/// 卸载围栏段；若剩余内容为空或仅剩自动生成的 shebang，返回 `None` 供调用方删除文件。
+/// 卸载围栏段；若剩余内容为空或仅剩自动生成的无内容 shebang，返回 `None` 供调用方删除文件。
 pub fn remove_installed_pre_commit_hook(existing: &str) -> Option<String> {
     let stripped = strip_hook_block(existing)?;
-    let trimmed = stripped.trim();
-    if trimmed.is_empty() || trimmed == "#!/bin/sh" {
+    if stripped.is_empty() || stripped == "#!/bin/sh\n" {
         return None;
     }
-    Some(format!("{}\n", stripped.trim_end_matches(['\r', '\n'])))
+    Some(stripped)
 }
 
 #[cfg(test)]
@@ -348,5 +357,41 @@ mod git_hook_tests {
             &render_installed_pre_commit_hook(None, bridge),
         );
         assert!(clean_removed.is_none(), "auto-created hook should be deleted");
+    }
+
+    #[test]
+    fn hook_guard_precedes_user_exit_and_fails_closed_when_bridge_unavailable() {
+        let bridge = Path::new("/opt/anchor/anchor-mcp-bridge");
+        let original = "#!/bin/sh\necho legacy\nexit 0\n";
+        let installed = render_installed_pre_commit_hook(Some(original), bridge);
+        let begin = installed.find(GIT_HOOK_BEGIN_MARKER).expect("begin");
+        let exit_pos = installed.find("exit 0").expect("legacy exit");
+        assert!(begin < exit_pos, "guard fence must run before user body");
+        assert!(installed.contains("commit blocked (Fail-Closed)"));
+        assert!(installed.contains("exit 2"));
+        assert_eq!(
+            remove_installed_pre_commit_hook(&installed).as_deref(),
+            Some(original)
+        );
+    }
+
+    #[test]
+    fn hook_roundtrip_preserves_crlf_and_missing_trailing_newline() {
+        let bridge = Path::new("/opt/anchor/anchor-mcp-bridge");
+        for original in [
+            "#!/bin/sh\r\necho crlf\r\n",
+            "#!/bin/sh\necho no-trailing-newline",
+            "#!/bin/sh\r\necho crlf-no-trailing",
+            "#!/bin/sh\r\n",
+            "echo no-shebang-crlf\r\n",
+            "echo no-shebang-no-newline",
+        ] {
+            let installed = render_installed_pre_commit_hook(Some(original), bridge);
+            let again = render_installed_pre_commit_hook(Some(&installed), bridge);
+            assert_eq!(installed, again, "idempotent for {original:?}");
+            assert!(installed.contains(GIT_HOOK_BEGIN_MARKER));
+            let restored = remove_installed_pre_commit_hook(&installed).expect("restored");
+            assert_eq!(restored, original, "byte-exact roundtrip for {original:?}");
+        }
     }
 }

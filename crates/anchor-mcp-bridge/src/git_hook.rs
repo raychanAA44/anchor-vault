@@ -350,6 +350,13 @@ mod git_hook_cli_tests {
         );
         assert!(installed.contains("echo user-pre-commit"));
         assert!(installed.contains("--git-pre-commit"));
+        assert!(installed.contains("commit blocked (Fail-Closed)"));
+        assert!(installed.contains("exit 2"));
+        let begin_idx = installed
+            .find(anchor_shield_core::GIT_HOOK_BEGIN_MARKER)
+            .expect("begin marker");
+        let user_idx = installed.find("echo user-pre-commit").expect("user body");
+        assert!(begin_idx < user_idx, "guard fence must precede user body");
 
         let second = run_install_git_hook_cli(Some(repo.to_str().unwrap()), false, bridge).unwrap();
         assert_eq!(second.exit_code, 0);

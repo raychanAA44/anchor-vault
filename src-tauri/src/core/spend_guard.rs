@@ -162,7 +162,9 @@ pub struct SpendResolveOutcome {
 
 const RECONCILE_AUDIT_ACTOR: &str = "ipc_spend_reconcile";
 const BILL_ALREADY_FINALIZED: &str = "BILL_ALREADY_FINALIZED";
-const RECONCILE_SUBSCRIPTION_CURRENCIES: &[&str] = &["CNY", "USD", "JPY", "EUR", "HKD"];
+const RECONCILE_SUBSCRIPTION_CURRENCIES: &[&str] = &[
+    "CNY", "USD", "JPY", "EUR", "HKD", "GBP", "SGD", "AUD", "CAD", "CHF", "KRW", "TWD",
+];
 const RECONCILE_CYCLES: &[&str] = &["monthly", "quarterly", "yearly", "one_time"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1857,6 +1859,63 @@ mod tests {
         assert_eq!(listed.reconciled_count, 1);
         assert_eq!(listed.void_count, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_bill_supports_twelve_currencies_and_rejects_unknown() {
+        let currencies = [
+            "CNY", "USD", "JPY", "EUR", "HKD", "GBP", "SGD", "AUD", "CAD", "CHF", "KRW", "TWD",
+        ];
+        for (idx, currency) in currencies.iter().enumerate() {
+            let (dir, db) = temp_spend_db(&format!("reconcile_cur_{idx}"));
+            let acc = format!("acc_cur_{idx}");
+            let bill = format!("sbill_cur_{idx}");
+            let req = format!("sreq_cur_{idx}");
+            seed_account_entity(&db, &acc);
+            seed_pending_bill(&db, &bill, &req, 1200, currency);
+            let outcome = reconcile_bill(
+                &db,
+                &SpendGateContext::unlocked(),
+                &bill,
+                ReconcileBillAction::Reconcile {
+                    account_id: Some(acc.clone()),
+                    cycle: Some("monthly".to_string()),
+                    payment_method_id: None,
+                    create_subscription: true,
+                },
+                5_000,
+            )
+            .unwrap_or_else(|err| panic!("currency={currency} err={err:?}"));
+            assert_eq!(outcome.bill.status, "reconciled", "currency={currency}");
+            let sub_id = format!("sub_reconcile_{bill}");
+            assert_eq!(outcome.created_subscription_id.as_deref(), Some(sub_id.as_str()));
+            let sql = format!(
+                "SELECT COUNT(*) FROM subscriptions WHERE id = '{sub_id}' \
+                 AND account_id = '{acc}' AND currency = '{currency}' AND status = 'active';"
+            );
+            assert_eq!(db.query_i64(&sql).unwrap(), 1, "currency={currency}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let (dir, db) = temp_spend_db("reconcile_cur_bad");
+        seed_account_entity(&db, "acc_bad");
+        seed_pending_bill(&db, "sbill_bad", "sreq_bad", 1200, "XXX");
+        let err = reconcile_bill(
+            &db,
+            &SpendGateContext::unlocked(),
+            "sbill_bad",
+            ReconcileBillAction::Reconcile {
+                account_id: Some("acc_bad".to_string()),
+                cycle: Some("monthly".to_string()),
+                payment_method_id: None,
+                create_subscription: true,
+            },
+            5_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("SPEND_RECONCILE_CURRENCY_UNSUPPORTED"));
+        assert_eq!(db.query_i64("SELECT COUNT(*) FROM subscriptions;").unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

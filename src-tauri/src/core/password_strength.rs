@@ -481,7 +481,17 @@ fn has_repeat(lower: &str) -> bool {
             continue;
         }
         for start in 0..=(chars.len() - unit * 2) {
-            if (0..unit).all(|offset| chars[start + offset] == chars[start + unit + offset]) {
+            let mut repeats = 1usize;
+            while start + repeats * unit + unit <= chars.len()
+                && (0..unit)
+                    .all(|offset| chars[start + offset] == chars[start + repeats * unit + offset])
+            {
+                repeats += 1;
+            }
+            if repeats >= 3 {
+                return true;
+            }
+            if repeats == 2 && unit * 2 * 100 >= chars.len() * 45 {
                 return true;
             }
         }
@@ -894,5 +904,24 @@ mod tests {
         let ok = crate::core::crypto::assess_passphrase("Vault-Master-9!");
         assert!(ok.meets_minimum);
         assert_ne!(ok.level, crate::core::crypto::PassphraseLevel::Weak);
+    }
+
+    #[test]
+    fn strong_passphrase_with_incidental_0101_repeat_is_not_weak() {
+        let analysis = evaluate_passphrase("Str0ng!Vault#Key-0101-XyZ", &[]);
+        assert!(
+            !analysis.patterns.contains(&WeakPattern::Repeat),
+            "patterns={:?}",
+            analysis.patterns
+        );
+        assert!(!analysis.is_weak);
+        assert!(analysis.score >= 3, "score={}", analysis.score);
+
+        for repeated in ["aaaa1234", "abababab", "abcabcabc", "010101"] {
+            assert!(has_repeat(repeated), "expected repeat pattern: {repeated}");
+        }
+        for benign in ["Str0ng!Vault#Key-0101-XyZ", "Abcd0123Efgh4567"] {
+            assert!(!has_repeat(benign), "incidental repeat misclassified: {benign}");
+        }
     }
 }

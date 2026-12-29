@@ -101,7 +101,6 @@
     probeEnvelope,
     lockVault,
     touchActivity,
-    privateCopy,
     requestPasteRegisterPrefill,
     reset as resetVaultStore,
     setActiveMailOtp,
@@ -807,13 +806,13 @@
   }
 
   /** 读取当前活跃被动验证码（零明文）：仅用 store 横幅的 cold_blob 私拷。 */
-  function readActiveOtp(): { coldBlobId: string; mailboxEntityId: string } | null {
+  function readActiveOtp(): { coldBlobId: string; mailboxEntityId: string; messageId: string } | null {
     const otp = vaultStore.activeMailOtp;
     if (!otp) return null;
     if (appState.locked) return null;
     if (typeof otp.expires_at === "number" && otp.expires_at <= Date.now()) return null;
     if (!otp.cold_blob_id || !otp.mailbox_entity_id) return null;
-    return { coldBlobId: otp.cold_blob_id, mailboxEntityId: otp.mailbox_entity_id };
+    return { coldBlobId: otp.cold_blob_id, mailboxEntityId: otp.mailbox_entity_id, messageId: otp.message_id };
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -891,7 +890,7 @@
         const otp = readActiveOtp();
         if (otp) {
           const ctx = appState.page === "mail" ? "mail_hub" : "registration";
-          void privateCopy(
+          void vaultStore.privateCopy(
             {
               cold_blob_id: otp.coldBlobId,
               target_entity_id: otp.mailboxEntityId,
@@ -901,7 +900,15 @@
               context: ctx,
             },
             t("copied"),
-          );
+            { id: `mail:row:${otp.messageId}`, durationMs: 30_000, label: "otp" },
+          ).then((res) => {
+            if (res?.copied !== true) {
+              showToast(appState.lang === "zh" ? "复制失败" : "Copy failed");
+            }
+          }).catch((raw) => {
+            const err = raw as { message?: string };
+            showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+          });
         } else {
           showToast(t("mail_no_otp"));
         }

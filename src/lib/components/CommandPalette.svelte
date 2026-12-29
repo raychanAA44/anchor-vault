@@ -9,7 +9,7 @@
   import { appState, requestVaultLock, showToast } from "../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
   import { isImeComposing } from "../attachments/uxGuards";
-  import { hasTauriRuntime, privateCopy, setVaultSubView } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, vaultStore, setVaultSubView } from "../stores/vaultStore.svelte";
   import {
     openDocumentPrivacyDrawer,
     openDrawer,
@@ -390,7 +390,7 @@
       return;
     }
     try {
-      const res = await privateCopy(
+      const res = await vaultStore.privateCopy(
         {
           cold_blob_id: ref.cold_blob_id,
           target_entity_id: item.assetId,
@@ -400,6 +400,7 @@
           context: "vault",
         },
         t("copied"),
+        { id: `palette:secret:${item.assetId}:${meta?.mainField ?? "password"}`, durationMs: 30_000, label: "secret" },
       );
       if (res) close();
     } catch (raw) {
@@ -422,7 +423,7 @@
         showToast(t("palette_no_totp"));
         return;
       }
-      const res = await privateCopy(
+      const res = await vaultStore.privateCopy(
         {
           cold_blob_id: totpRef.cold_blob_id,
           target_entity_id: item.assetId,
@@ -432,6 +433,7 @@
           context: "vault",
         },
         t("copied"),
+        { id: `palette:totp:${item.assetId}`, durationMs: 30_000, label: "totp" },
       );
       if (res) close();
     } catch (raw) {
@@ -461,18 +463,24 @@
       close();
       return;
     }
-    const res = await privateCopy(
-      {
-        cold_blob_id: cvvRef.cold_blob_id,
-        target_entity_id: item.assetId,
-        target_field: "cvv_ref",
-        action: "private_copy",
-        kind: "private_copy",
-        context: "vault",
-      },
-      appState.lang === "zh" ? "已隐私复制 CVV" : "CVV copied",
-    );
-    if (res) close();
+    try {
+      const res = await vaultStore.privateCopy(
+        {
+          cold_blob_id: cvvRef.cold_blob_id,
+          target_entity_id: item.assetId,
+          target_field: "cvv_ref",
+          action: "private_copy",
+          kind: "private_copy",
+          context: "vault",
+        },
+        appState.lang === "zh" ? "已隐私复制 CVV" : "CVV copied",
+        { id: `palette:cvv:${item.assetId}`, durationMs: 30_000, label: "cvv" },
+      );
+      if (res) close();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   async function copyPlainField(item: Item, label: string): Promise<void> {
@@ -482,11 +490,17 @@
     }
     if (!item.assetId) return;
     const text = item.primaryRef || item.label;
-    const res = await privateCopy(
-      { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
-      label,
-    );
-    if (res) close();
+    try {
+      const res = await vaultStore.privateCopy(
+        { text, target_entity_id: item.assetId, target_field: "display_name", action: "private_copy", context: "vault" },
+        label,
+        { id: `palette:field:${item.assetId}:${label}`, durationMs: 30_000, label },
+      );
+      if (res) close();
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   async function copyAvPointer(item: Item): Promise<void> {
@@ -498,7 +512,7 @@
     const field = item.entityType === "card" ? "secret" : "password";
     const pointer = `av://entity/${item.assetId}/${field}`;
     try {
-      const res = await privateCopy(
+      const res = await vaultStore.privateCopy(
         {
           text: pointer,
           target_entity_id: item.assetId,
@@ -507,6 +521,7 @@
           context: "vault",
         },
         appState.lang === "zh" ? "已复制安全引用指针" : "Safe pointer copied",
+        { id: `palette:pointer:${item.assetId}`, durationMs: 30_000, label: "av_pointer" },
       );
       if (res) close();
     } catch (raw) {

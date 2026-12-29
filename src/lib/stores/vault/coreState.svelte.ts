@@ -10,7 +10,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { normalizeEntityType } from "../../i18n";
 import { mapLegacyCategoryToDomain } from "../../registry/categoryTaxonomy";
 import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
-import { clearClipboardLease } from "../clipboardLease.svelte";
+import { claimClipboardLease, clearClipboardLease } from "../clipboardLease.svelte";
 import { appState, setMaskingMode, setPendingCount, setSecurityStatus, showToast } from "../appState.svelte";
 import { resetNavigationStore } from "../navigationStore.svelte";
 import { clearConsoleStreamStore } from "../consoleStreamStore.svelte";
@@ -873,16 +873,27 @@ class VaultStoreState {
     }
   }
 
-  async privateCopy(request: PrivateCopyRequest, toastLabel?: string): Promise<PrivateCopyResponse | null> {
+  async privateCopy(
+    request: PrivateCopyRequest,
+    toastLabel?: string,
+    lease?: { id: string; durationMs?: number; label?: string },
+  ): Promise<PrivateCopyResponse | null> {
     if (!hasTauriRuntime()) {
       notePreviewEmpty();
       if (request.text) {
+        let previewCopied = false;
         try {
           // CLIPBOARD_NON_SENSITIVE_OK: non-tauri browser preview fallback only (production Tauri routes via vault_private_copy)
-          await navigator.clipboard?.writeText(request.text);
+          const writeText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+          if (writeText) {
+            await writeText(request.text);
+            previewCopied = true;
+          }
         } catch {
-          /* 预览态剪贴板不可用时静默 */
+          /* 预览态剪贴板不可用时静默，但绝不伪造 copied 成功回执 */
         }
+        if (!previewCopied) return null;
+        if (lease) claimClipboardLease(lease.id, lease.durationMs ?? 30_000, lease.label ?? toastLabel ?? "");
         if (toastLabel) showToast(`${toastLabel} · 30s`);
         return { copied: true, sha256: "", ttl_secs: 0 };
       }
@@ -892,15 +903,20 @@ class VaultStoreState {
     try {
       const res = await invokeCommand<PrivateCopyResponse>("vault_private_copy", { request });
       if (epoch !== sessionEpoch) return null;
-      vaultStore.clipboardLastSha256 = res.sha256;
-      startClipboardCountdown(res.ttl_secs);
-      appState.copyPulseTtlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
-      appState.copyPulseSeq += 1;
-      if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
-      if (res.usage_event_id && vaultStore.initialized) {
-        void refreshOverview().catch(() => {});
+      if (res.copied === true) {
+        const leaseMs = res.ttl_secs > 0 ? res.ttl_secs * 1000 : (lease?.durationMs ?? 30_000);
+        if (lease) claimClipboardLease(lease.id, leaseMs, lease.label ?? toastLabel ?? "");
+        vaultStore.clipboardLastSha256 = res.sha256;
+        startClipboardCountdown(res.ttl_secs);
+        appState.copyPulseTtlSecs = res.ttl_secs > 0 ? res.ttl_secs : 30;
+        appState.copyPulseSeq += 1;
+        if (toastLabel) showToast(`${toastLabel} · ${res.ttl_secs}s`);
+        if (res.usage_event_id && vaultStore.initialized) {
+          void refreshOverview().catch(() => {});
+        }
+        return res;
       }
-      return res;
+      return null;
     } catch (raw) {
       const ipcErr = toIpcError(raw);
       vaultStore.error = ipcErr;
@@ -1549,7 +1565,7 @@ export async function bootstrap(): Promise<void> {
           created_at: createdIso,
         });
       } else if (entType === "card") {
-        const last4 = typeof attrs.last4 === "string" ? attrs.last4 : "0000";
+        const last4 = typeof attrs.last4 === "string" ? attrs.last4 : "";
         const expMonth = typeof attrs.expiry_month === "number" ? String(attrs.expiry_month).padStart(2, "0") : "";
         const expYear = typeof attrs.expiry_year === "number" ? String(attrs.expiry_year).slice(-2) : "";
         const brandRaw = String(attrs.brand ?? "").toLowerCase();
