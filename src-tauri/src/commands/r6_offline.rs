@@ -49,6 +49,18 @@ fn decode_b64(text: &str, label: &str) -> Result<Vec<u8>, IpcError> {
     })
 }
 
+fn decode_shamir_share_input(raw: &str) -> Result<shamir::ShamirShare, IpcError> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_argument("Shamir 分片输入不得为空"));
+    }
+    if trimmed.starts_with("AVSH") || trimmed.contains(shamir::PAPER_CARD_HEADER) {
+        return shamir::parse_paper_card(trimmed);
+    }
+    let bytes = decode_b64(trimmed, "shares_b64")?;
+    shamir::decode_share(&bytes)
+}
+
 /// 离线证件隐私工具箱输入载荷硬上限（防止超大 Base64 / Token 引发内存尖峰）。
 pub const MAX_PRIVACY_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PRIVACY_SD_JWT_BYTES: usize = 64 * 1024;
@@ -270,8 +282,7 @@ pub fn vault_shamir_recover(
     super::v6::assert_sensitive_action_allowed(state.inner(), "shamir_recover")?;
     let mut shares = Vec::with_capacity(request.shares_b64.len());
     for raw in &request.shares_b64 {
-        let bytes = decode_b64(raw, "shares_b64")?;
-        shares.push(shamir::decode_share(&bytes)?);
+        shares.push(decode_shamir_share_input(raw)?);
     }
     let secret = shamir::combine_shares(&shares)?;
     let first = shares
@@ -1157,6 +1168,32 @@ mod tests {
         .expect("svg watermark succeeds when unlocked and balanced");
         assert!(ok_svg.svg.as_deref().unwrap_or("").contains("<svg"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shamir_recover_accepts_paper_card_and_base64_and_rejects_invalid() {
+        let secret = (0u8..32).map(|i| i.wrapping_mul(11).wrapping_add(3)).collect::<Vec<_>>();
+        let shares = shamir::split_secret(&secret, 2, 3, "vault_cmd_recover").unwrap();
+        let card_a = shamir::share_to_paper_card(&shares[0]).unwrap();
+        let card_b = shamir::share_to_paper_card(&shares[1]).unwrap();
+        let parsed_a = decode_shamir_share_input(&format!("\u{feff}\n  {card_a}\n\n")).unwrap();
+        let parsed_b = decode_shamir_share_input(&card_b).unwrap();
+        assert_eq!(parsed_a, shares[0]);
+        assert_eq!(parsed_b, shares[1]);
+        let recovered = shamir::combine_shares(&[parsed_a, parsed_b]).unwrap();
+        assert_eq!(&recovered[..], &secret[..]);
+
+        let b64 = BASE64_STD.encode(shamir::encode_share(&shares[2]).unwrap());
+        assert_eq!(decode_shamir_share_input(&b64).unwrap(), shares[2]);
+
+        let err = decode_shamir_share_input("not-valid-base64!!!").unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+        let tampered = card_a.replace("threshold: 2", "threshold: 3");
+        let err = decode_shamir_share_input(&tampered).unwrap_err();
+        assert!(err
+            .detail
+            .unwrap_or_default()
+            .contains("SHAMIR_PAPER_CARD_MISMATCH"));
     }
 
     #[test]

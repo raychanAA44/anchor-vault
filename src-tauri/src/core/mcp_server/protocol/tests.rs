@@ -4709,3 +4709,80 @@
         runtime.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pending_auth_raw_payload_preserves_tail_beyond_256_chars_and_redacts_sensitive_keys() {
+        let dir = temp_vault_dir("pending_raw_payload");
+        let keys = VaultKeys::load_or_create_dev(&dir).unwrap();
+        let runtime = VaultRuntime::open_dev(&dir, keys).unwrap();
+        let _entity_id = seed_platform_account(&runtime, "RawPayloadTarget", "RawSecret-Token-123!");
+        let mgr = McpHostManager::new();
+        let now_ms = 1_780_100_000_000;
+        mgr.set_enabled(true, now_ms);
+        let (_, client_token) = mgr
+            .add_whitelisted_client("cli-agent", "CLI Agent", now_ms)
+            .unwrap();
+        let provider = VaultRuntimeMcpProvider::new(&runtime);
+        let mut session = None;
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "client_id": "cli-agent", "handshake_token": client_token.as_str() }
+        })
+        .to_string();
+        let init_resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &init_req, now_ms);
+        assert!(init_resp.get("result").is_some());
+
+        let tail_marker = "TAIL_MARKER_AFTER_256_CHARS_VISIBLE";
+        let long_summary = format!("{}{}", "A".repeat(300), tail_marker);
+        let req_blind = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "vault.request_blind_handle",
+                "arguments": {
+                    "entity_id": _entity_id,
+                    "secret_kind": "password",
+                    "env_var_name": "AV_RAW_PAYLOAD_TEST",
+                    "allowed_program": "node",
+                    "action_summary": long_summary,
+                    "password": "PlainPasswordShouldNotLeak",
+                    "nested": {
+                        "api_token": "PlainTokenShouldNotLeak",
+                        "safe_note": tail_marker
+                    }
+                }
+            }
+        })
+        .to_string();
+        let resp = handle_mcp_jsonrpc_line(&mgr, &provider, &mut session, &req_blind, now_ms + 1);
+        assert_eq!(
+            resp["result"]["content"][0]["json"]["status"],
+            "pending_approval",
+            "resp={resp}"
+        );
+        let pending = mgr
+            .list_pending_auth(now_ms + 1)
+            .into_iter()
+            .next()
+            .expect("pending auth dto");
+        assert!(
+            !pending.action_summary.contains(tail_marker),
+            "摘要仍须 256 字符截断: {}",
+            pending.action_summary
+        );
+        let raw = pending
+            .raw_payload_json
+            .expect("raw_payload_json must be present");
+        assert!(raw.contains(tail_marker), "raw={raw}");
+        assert!(raw.contains("\"action_summary\""), "raw={raw}");
+        assert!(raw.contains("[REDACTED]"), "raw={raw}");
+        assert!(!raw.contains("PlainPasswordShouldNotLeak"));
+        assert!(!raw.contains("PlainTokenShouldNotLeak"));
+        assert!(!resp.to_string().contains("PlainPasswordShouldNotLeak"));
+
+        runtime.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }

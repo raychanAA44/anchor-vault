@@ -20,7 +20,7 @@
   });
 
   const statusText = $derived.by(() => {
-    if (appState.isPreviewMode) return zh ? "预览" : "Preview";
+    if (appState.isPreviewMode) return zh ? "预览 · LOCAL ONLY" : "Preview · LOCAL ONLY";
     const s = secStatus;
     if (!s) return zh ? "待检" : "Pending";
     if (s.locked) return zh ? "已锁" : "Locked";
@@ -29,7 +29,7 @@
   });
 
   const statusTitle = $derived.by(() => {
-    if (appState.isPreviewMode) return zh ? "预览模式 · 非持久化" : "Preview mode · non-persistent";
+    if (appState.isPreviewMode) return zh ? "预览模式 · LOCAL ONLY · 非持久化" : "Preview mode · LOCAL ONLY · non-persistent";
     const s = secStatus;
     if (!s) return zh ? "本地加密待检" : "Local encryption pending";
     if (s.locked) return zh ? "金库已锁定" : "Vault locked";

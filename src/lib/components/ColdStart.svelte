@@ -66,13 +66,12 @@
   let focusSeq = 0;
   let lastFocusView = "";
 
-  const isMandatorySetup = $derived(
+  let recoveryVerified = $state(false);
+  const isFirstRunSetup = $derived(
     hasTauriRuntime() &&
       (vaultStore.probeStatus?.envelope_status === "uninitialized" ||
-        vaultStore.probeStatus?.envelope_status === "dev_migration_needed") &&
-      !forgedInSession,
+        vaultStore.probeStatus?.envelope_status === "dev_migration_needed"),
   );
-  const canSkipToHome = $derived(!isMandatorySetup);
 
   // ── Step 1：主密码 + 防窥模式 + 生物识别 ─────────────────────
   let master = $state("");
@@ -205,6 +204,16 @@
   let recoveryDrillEnabled = $state(false);
   let recoveryWiped = $state(false);
   const recoveryGateVisible = $derived(recoveryGateOpen && recoveryWords.length > 0);
+  const isMandatorySetup = $derived((isFirstRunSetup || forgedInSession) && !recoveryVerified);
+  const canSkipToHome = $derived(!isMandatorySetup && !recoveryGateVisible);
+  const recoveryCheckPassed = $derived.by(() => {
+    if (!recoveryAck || recoveryWords.length < 24) return false;
+    return VERIFY_INDICES.every((idx) => {
+      const expected = (recoveryWords[idx - 1] ?? "").trim().toLowerCase();
+      const got = (recoveryVerifyInputs[idx] ?? "").trim().toLowerCase();
+      return expected.length > 0 && got === expected;
+    });
+  });
 
   // W2-06：换步 / 恢复短语视图切换后自动移焦步骤主标题，并通过 aria-live 播报进度
   $effect(() => {
@@ -235,7 +244,7 @@
     });
   });
 
-  let kitMode = $state<"pdf" | "manual">("pdf");
+  let kitMode = $state<"pdf" | "manual">("manual");
   let kitPaperSize = $state<EmergencyKitPaperSize>("a4");
   let kitDeferAck = $state(false);
   let kitReauthPassphrase = $state("");
@@ -266,6 +275,9 @@
   }
 
   function wipeRecoveryWords() {
+    const arr = recoveryWords;
+    for (let i = 0; i < arr.length; i++) arr[i] = "";
+    arr.length = 0;
     recoveryWords = [];
     recoveryAck = false;
     recoveryVerifyInputs = { 4: "", 12: "", 21: "" };
@@ -315,6 +327,7 @@
         return;
       }
     }
+    recoveryVerified = true;
     wipeRecoveryWords();
     void confirmEmergencyKitVerified()
       .then((st) => setEmergencyKitStatus(st))
@@ -376,11 +389,15 @@
   }
 
   function enterVaultAfterKit(): void {
-    if (!kitReceipt) return;
+    if (!kitReceipt || !recoveryCheckPassed) return;
+    recoveryVerified = true;
     master = "";
     confirm = "";
     kitReceipt = null;
     wipeRecoveryWords();
+    void confirmEmergencyKitVerified()
+      .then((st) => setEmergencyKitStatus(st))
+      .catch(() => null);
     transitionStep(2);
   }
 
@@ -413,6 +430,8 @@
     confirm = "";
     strengthReport = null;
     forgeError = null;
+    for (let i = 0; i < recoveryWords.length; i++) recoveryWords[i] = "";
+    recoveryWords.length = 0;
     recoveryWords = [];
     recoveryAck = false;
     recoveryVerifyInputs = { 4: "", 12: "", 21: "" };
@@ -444,6 +463,7 @@
     forgeError = null;
     setMaskingMode(chosenMaskMode);
     if (isMandatorySetup) {
+      recoveryVerified = false;
       if (!masterMatches) {
         forgeError = zh ? "请输入至少 8 位主密码并两次一致" : "Enter at least 8 characters and match both fields";
         return;
@@ -578,6 +598,7 @@
   function runPrimaryAction(): void {
     if (!appState.coldStartOpen || appState.locked) return;
     if (recoveryGateVisible) {
+      if (!recoveryCheckPassed) return;
       if (kitMode === "pdf") {
         if (!kitReceipt || !kitDeferAck || kitBusy) return;
         enterVaultAfterKit();
@@ -794,8 +815,8 @@
                   <input type="checkbox" bind:checked={kitDeferAck} />
                   <span>
                     {zh
-                      ? "我已妥善保管急救卡，稍后核验"
-                      : "I saved the emergency kit and will verify later"}
+                      ? "我已妥善保管急救卡，并完成下方 3 词核验"
+                      : "I saved the emergency kit and completed the 3-word check below"}
                   </span>
                 </label>
 
@@ -833,38 +854,38 @@
                     </div>
                   {/each}
                 </div>
-
-                <div class="cs-rec-verify">
-                  <div class="cs-rec-v-title">{zh ? "3 词抽查核验（确认离线抄写准确）" : "3-Word Verification Check"}</div>
-                  <div class="cs-rec-v-row">
-                    {#each VERIFY_INDICES as vIdx (vIdx)}
-                      <label class="cs-rec-v-item">
-                        <span class="f-mono">#{String(vIdx).padStart(2, "0")}</span>
-                        <input
-                          type="text"
-                          class="cs-input f-mono"
-                          data-cs-verify-word={vIdx}
-                          value={recoveryVerifyInputs[vIdx] ?? ""}
-                          oninput={(e) => {
-                            recoveryVerifyInputs = { ...recoveryVerifyInputs, [vIdx]: (e.currentTarget as HTMLInputElement).value };
-                            recoveryVerifyError = null;
-                          }}
-                          placeholder={zh ? `输入第 ${vIdx} 词` : `Word #${vIdx}`}
-                          autocomplete="off"
-                        />
-                      </label>
-                    {/each}
-                  </div>
-                  <label class="cs-rec-ack">
-                    <input type="checkbox" bind:checked={recoveryAck} data-cs-recovery-ack="true" />
-                    <span>{zh ? "我已离线抄写全部 24 个恢复词并妥善封存" : "I have written down all 24 recovery words offline"}</span>
-                  </label>
-                  {#if recoveryVerifyError}
-                    <div class="cs-rec-err">{recoveryVerifyError}</div>
-                  {/if}
-                </div>
               </div>
             {/if}
+
+            <div class="cs-rec-verify">
+              <div class="cs-rec-v-title">{zh ? "3 词抽查核验（确认离线抄写准确）" : "3-Word Verification Check"}</div>
+              <div class="cs-rec-v-row">
+                {#each VERIFY_INDICES as vIdx (vIdx)}
+                  <label class="cs-rec-v-item">
+                    <span class="f-mono">#{String(vIdx).padStart(2, "0")}</span>
+                    <input
+                      type="text"
+                      class="cs-input f-mono"
+                      data-cs-verify-word={vIdx}
+                      value={recoveryVerifyInputs[vIdx] ?? ""}
+                      oninput={(e) => {
+                        recoveryVerifyInputs = { ...recoveryVerifyInputs, [vIdx]: (e.currentTarget as HTMLInputElement).value };
+                        recoveryVerifyError = null;
+                      }}
+                      placeholder={zh ? `输入第 ${vIdx} 词` : `Word #${vIdx}`}
+                      autocomplete="off"
+                    />
+                  </label>
+                {/each}
+              </div>
+              <label class="cs-rec-ack">
+                <input type="checkbox" bind:checked={recoveryAck} data-cs-recovery-ack="true" />
+                <span>{zh ? "我已离线抄写全部 24 个恢复词并妥善封存" : "I have written down all 24 recovery words offline"}</span>
+              </label>
+              {#if recoveryVerifyError}
+                <div class="cs-rec-err">{recoveryVerifyError}</div>
+              {/if}
+            </div>
           </section>
         {:else if step === 1}
           <section class="cs-pane" data-cs-step-pane="1" bind:this={stepPaneEl}>
@@ -1069,8 +1090,8 @@
               <button
                 type="button"
                 class="cs-btn-primary"
-                disabled={!kitReceipt || !kitDeferAck}
-                title={zh ? "保存急救卡后清空内存并继续" : "Enter vault after saving kit"}
+                disabled={!kitReceipt || !kitDeferAck || !recoveryCheckPassed}
+                title={zh ? "完成 3 词抽查核验后清空内存并继续" : "Complete 3-word verification to enter"}
                 onclick={enterVaultAfterKit}
                 bind:this={primaryActionEl}
                 data-cs-primary-action="true"
@@ -1085,7 +1106,8 @@
                 type="button"
                 class="cs-btn-primary"
                 data-cs-recovery-confirm="true"
-                title={zh ? "确认封缄并进入建档" : "Confirm seal and continue to profile"}
+                disabled={!recoveryCheckPassed}
+                title={zh ? "完成 3 词抽查核验后确认封缄" : "Complete 3-word verification to confirm seal"}
                 onclick={confirmRecoveryBackup}
                 bind:this={primaryActionEl}
                 data-cs-primary-action="true"

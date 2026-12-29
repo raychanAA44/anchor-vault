@@ -6,6 +6,7 @@
 <script lang="ts">
   import { appState, showToast } from "../../stores/appState.svelte";
   import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
+  import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import {
     claimClipboardLease,
     clipboardLease,
@@ -123,6 +124,28 @@
     }
   });
 
+  $effect(() => {
+    if (isFullMask) {
+      editingSingleKey = false;
+      singleKeyDraft = "";
+      addingCodes = false;
+      rawCodesInput = "";
+    }
+  });
+
+  $effect(() => {
+    if (!open) return;
+    return registerDirtyGuard("recovery-kit-drawer", zh ? "找回与支持包编辑" : "Recovery kit editor", () => {
+      if (!open || !liveAccount || appState.locked || appState.privacyCurtainActive) return false;
+      return (
+        editingSingleKey ||
+        addingCodes ||
+        rawCodesInput.trim().length > 0 ||
+        noteDraft.trim() !== (vaultStore.recoveryNotes[liveAccount.id] ?? "").trim()
+      );
+    });
+  });
+
   async function copyItem(leaseKey: string, value: string, label: string): Promise<void> {
     if (isFullMask) {
       showToast(zh ? "公共防窥态已拦截明文复制" : "Blocked in privacy mask mode");
@@ -145,7 +168,7 @@
     if (!clean) return "";
     const groups = clean.match(/.{1,4}/g) ?? [clean];
     const joined = groups.join("-");
-    if (isFullMask) return "••••-••••-••••-••••-••••-••••-••••";
+    if (isFullMask) return "•".repeat(28);
     if (appState.maskingMode === "head_tail" && clean.length >= 12) {
       return `${clean.slice(0, 4)}-••••-••••-••••-••••-••••-${clean.slice(-4)}`;
     }
@@ -155,7 +178,7 @@
   function formatSteamRCode(raw: string): string {
     const clean = raw.trim().toUpperCase();
     if (!clean) return "";
-    if (isFullMask) return "R•••••";
+    if (isFullMask) return "•".repeat(8);
     if (appState.maskingMode === "head_tail" && clean.length >= 4) {
       return `${clean.slice(0, 2)}•••${clean.slice(-1)}`;
     }
@@ -163,7 +186,7 @@
   }
 
   function handleSaveSingleKey() {
-    if (!liveAccount) return;
+    if (!liveAccount || isFullMask) return;
     const clean = singleKeyDraft.trim().toUpperCase();
     if (!clean) return;
     updateRecoveryKeySingle(liveAccount.id, clean);
@@ -172,7 +195,7 @@
   }
 
   function handleToggleCode(idx: number) {
-    if (!liveAccount) return;
+    if (!liveAccount || isFullMask) return;
     const res = toggleBackupCodeUsed(liveAccount.id, idx);
     if (res) {
       showToast(
@@ -184,7 +207,7 @@
   }
 
   function handleAddCodes() {
-    if (!liveAccount) return;
+    if (!liveAccount || isFullMask) return;
     const added = addBackupCodes(liveAccount.id, rawCodesInput);
     if (added > 0) {
       rawCodesInput = "";
@@ -210,7 +233,7 @@
   }
 
   function handleSaveNote() {
-    if (!liveAccount) return;
+    if (!liveAccount || isFullMask) return;
     updateRecoveryNote(liveAccount.id, noteDraft.trim());
     showToast(zh ? "已保存权属核验备注" : "Ownership note saved");
   }
@@ -235,6 +258,7 @@
   }
 
   const kycLabel = $derived.by(() => {
+    if (isFullMask) return "•".repeat(14);
     const id = liveAccount?.kyc_identity_id;
     if (!id) return zh ? "未关联实名档案" : "Not linked";
     const real = vaultStore.hydratedIdentities.find((x) => x.id === id);
@@ -321,6 +345,7 @@
                 <input
                   type={isFullMask ? "password" : "text"}
                   class="rk-key-inp f-mono"
+                  disabled={isFullMask}
                   bind:value={singleKeyDraft}
                   placeholder="ABCD-EFGH-IJKL-MNOP-QRST-UVWX-1234"
                   data-rk-key28-input
@@ -329,7 +354,7 @@
                   <button type="button" class="rk-mini-btn" onclick={() => { editingSingleKey = false; }}>
                     {zh ? "取消" : "Cancel"}
                   </button>
-                  <button type="button" class="rk-mini-btn gold" onclick={handleSaveSingleKey} data-rk-key28-save>
+                  <button type="button" class="rk-mini-btn gold" disabled={isFullMask} onclick={handleSaveSingleKey} data-rk-key28-save>
                     {zh ? "保存密钥" : "Save Key"}
                   </button>
                 </div>
@@ -357,6 +382,7 @@
                   <button
                     type="button"
                     class="rk-mini-btn"
+                    disabled={isFullMask}
                     onclick={() => { singleKeyDraft = liveAccount.recovery_key_single ?? ""; editingSingleKey = true; }}
                     data-rk-key28-edit
                   >
@@ -378,14 +404,17 @@
 
             <div class="rk-steam-pin">
               <span class="rk-k">{zh ? "不可改 Account Name（客服首验）" : "Immutable Account Name"}</span>
-              <span class="rk-v f-mono">{liveAccount.original_login_id || liveAccount.login_identifier || "—"}</span>
+              <span class="rk-v f-mono">
+                {isFullMask ? "•".repeat(12) : (liveAccount.original_login_id || liveAccount.login_identifier || "—")}
+              </span>
             </div>
 
             {#if editingSingleKey}
               <div class="rk-key-edit">
                 <input
-                  type="text"
+                  type={isFullMask ? "password" : "text"}
                   class="rk-key-inp f-mono"
+                  disabled={isFullMask}
                   bind:value={singleKeyDraft}
                   placeholder="R12345"
                   data-rk-steam-input
@@ -397,7 +426,7 @@
                   <button type="button" class="rk-mini-btn" onclick={() => { editingSingleKey = false; }}>
                     {zh ? "取消" : "Cancel"}
                   </button>
-                  <button type="button" class="rk-mini-btn gold" disabled={!steamRValid} onclick={handleSaveSingleKey} data-rk-steam-save>
+                  <button type="button" class="rk-mini-btn gold" disabled={!steamRValid || isFullMask} onclick={handleSaveSingleKey} data-rk-steam-save>
                     {zh ? "保存 R 码" : "Save R-Code"}
                   </button>
                 </div>
@@ -424,6 +453,7 @@
                   <button
                     type="button"
                     class="rk-mini-btn"
+                    disabled={isFullMask}
                     onclick={() => { singleKeyDraft = liveAccount.recovery_key_single ?? ""; editingSingleKey = true; }}
                     data-rk-steam-edit
                   >
@@ -468,11 +498,11 @@
                   {zh ? `剩余 ${remainingCodes} / ${Math.max(backupCodes.length, slotTarget)}` : `${remainingCodes} / ${Math.max(backupCodes.length, slotTarget)} left`}
                 </span>
                 {#if backupCodes.length < slotTarget}
-                  <button type="button" class="rk-mini-btn" onclick={() => handleFillSlots(slotTarget)} data-rk-fill-slots>
+                  <button type="button" class="rk-mini-btn" disabled={isFullMask} onclick={() => handleFillSlots(slotTarget)} data-rk-fill-slots>
                     {zh ? `补齐 ${slotTarget} 槽` : `Fill ${slotTarget}`}
                   </button>
                 {/if}
-                <button type="button" class="rk-mini-btn" onclick={() => { addingCodes = !addingCodes; }}>
+                <button type="button" class="rk-mini-btn" disabled={isFullMask} onclick={() => { addingCodes = !addingCodes; }}>
                   <VaultIcon name="plus" size={11} />
                   <span>{zh ? "补充" : "Add"}</span>
                 </button>
@@ -501,11 +531,14 @@
                     <input
                       type="checkbox"
                       checked={item.used}
+                      disabled={isFullMask}
                       onchange={() => handleToggleCode(idx)}
-                      aria-label={zh ? `核销恢复码 ${item.code}` : `Mark ${item.code} used`}
+                      aria-label={isFullMask
+                        ? (zh ? "核销恢复码" : "Mark recovery code used")
+                        : (zh ? `核销恢复码 ${item.code}` : `Mark ${item.code} used`)}
                     />
                     <span class="rk-code-val f-mono">
-                      {isFullMask ? "••••-••••" : item.code}
+                      {isFullMask ? "••••••••" : item.code}
                     </span>
                   </label>
                   <button
@@ -513,8 +546,10 @@
                     class="rk-ico-btn"
                     disabled={isFullMask}
                     class:copied={codeLease}
-                    onclick={() => copyItem(`rk:code:${liveAccount.id}:${idx}`, item.code, item.code)}
-                    aria-label={zh ? `复制恢复码 ${item.code}` : `Copy ${item.code}`}
+                    onclick={() => copyItem(`rk:code:${liveAccount.id}:${idx}`, item.code, zh ? "恢复码" : "Recovery code")}
+                    aria-label={isFullMask
+                      ? (zh ? "复制恢复码" : "Copy recovery code")
+                      : (zh ? `复制恢复码 ${item.code}` : `Copy ${item.code}`)}
                   >
                     <VaultIcon name={codeLease ? "check" : "copy"} size={11} />
                   </button>
@@ -551,7 +586,7 @@
             <div class="rk-kv">
               <span class="rk-k">{zh ? "原始登录名（不可改）" : "Original Login ID"}</span>
               <div class="rk-v-row">
-                <span class="rk-v f-mono">{liveAccount.original_login_id || "—"}</span>
+                <span class="rk-v f-mono">{isFullMask ? "•".repeat(12) : (liveAccount.original_login_id || "—")}</span>
                 {#if liveAccount.original_login_id}
                   <button
                     type="button"
@@ -593,9 +628,13 @@
 
           <div class="rk-note-box">
             <label class="rk-k" for="rk-note-ta">{zh ? "订单 / 扣款卡尾号 / 客服工单备注" : "Order & Support Notes"}</label>
-            <textarea id="rk-note-ta" class="rk-textarea" rows="2" bind:value={noteDraft} placeholder={zh ? "记录首单日期、扣款卡末四位或工单号" : "Record first order date, card last4, or ticket"}></textarea>
+            {#if isFullMask}
+              <div class="rk-textarea f-mono" aria-label={zh ? "核验备注（全防窥已屏蔽）" : "Support notes (masked)"}>{"•".repeat(16)}</div>
+            {:else}
+              <textarea id="rk-note-ta" class="rk-textarea" rows="2" bind:value={noteDraft} placeholder={zh ? "记录首单日期、扣款卡末四位或工单号" : "Record first order date, card last4, or ticket"}></textarea>
+            {/if}
             <div class="rk-note-actions">
-              <button type="button" class="rk-mini-btn" onclick={handleSaveNote}>
+              <button type="button" class="rk-mini-btn" disabled={isFullMask} onclick={handleSaveNote}>
                 <VaultIcon name="check" size={11} />
                 <span>{zh ? "保存备注" : "Save"}</span>
               </button>

@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
   import VaultIcon from "../VaultIcon.svelte";
   import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
@@ -22,7 +23,6 @@
     navigationStore,
     openDrawer,
     closeDrawer,
-    registerEscHandler,
     setMailChannelDraft,
     returnToOrigin,
   } from "../../stores/navigationStore.svelte";
@@ -58,6 +58,7 @@
 
   // 通道抽屉统一接入 navigationStore 互斥槽（严禁存密）
   const drawerOpen = $derived(navigationStore.activeDrawer === "mail_channel");
+  let drawerEl = $state<HTMLElement | null>(null);
   const channels: MailChannelView[] = $derived(vaultStore.mailChannels ?? []);
   const emailEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "email"));
   const proxyEntities = $derived((vaultStore.entities ?? []).filter((e) => e.entity_type === "proxy_node"));
@@ -499,21 +500,19 @@
     drawerMailbox = mailboxId;
   }
 
-  onMount(() => {
-    const unregister = registerEscHandler("mail-channel-drawer", () => {
-      if (!drawerOpen || drawerBusy || oauthBusy) return false;
-      closeDrawerReset();
-      return true;
+  // 顶层 Esc / Focus Trap / 嵌套下拉次序统一由 OverlayCoordinator LIFO 栈管理。
+  $effect(() => {
+    if (!drawerOpen || appState.locked || !drawerEl) return;
+    const tok = sharedOverlayCoordinator.pushOverlay({
+      id: "mail-channel-drawer",
+      containerEl: drawerEl,
+      triggersStageRetreat: true,
+      onRequestClose: () => {
+        if (!drawerBusy && !oauthBusy) closeDrawerReset();
+      },
     });
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape" || appState.locked) return;
-      if (!drawerOpen || drawerBusy || oauthBusy) return;
-      closeDrawerReset();
-    };
-    window.addEventListener("keydown", onKey, true);
     return () => {
-      unregister();
-      window.removeEventListener("keydown", onKey, true);
+      sharedOverlayCoordinator.popOverlay("mail-channel-drawer", tok);
     };
   });
 
@@ -567,13 +566,14 @@
 </script>
 
   {#if drawerOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="drawer-bg" role="presentation" onclick={() => { if (!drawerBusy && !oauthBusy) closeDrawerReset(); }}>
       <div
+        bind:this={drawerEl}
         class="drawer"
         role="dialog"
         aria-label={t("mail_add_title")}
         onclick={(e) => e.stopPropagation()}
-        onkeydown={(e) => { if (e.key === "Escape" && !drawerBusy && !oauthBusy) closeDrawerReset(); }}
         tabindex={-1}
       >
         <div class="drawer-head">

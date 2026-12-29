@@ -610,20 +610,37 @@ pub fn share_to_paper_card(share: &ShamirShare) -> Result<String, IpcError> {
 }
 
 /// 解析纸卡负载并强制校验 CRC32 + SHA-256 与可读字段一致性。
+/// 容错：UTF-8 BOM、CRLF、空行、键大小写、全角冒号以及被换行折行的 share_b64。
 pub fn parse_paper_card(card: &str) -> Result<ShamirShare, IpcError> {
-    let mut fields: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
-    for raw_line in card.lines() {
+    let normalized = card.trim_start_matches('\u{feff}');
+    let mut fields: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    for raw_line in normalized.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line == PAPER_CARD_HEADER {
+        if line.is_empty() || line.eq_ignore_ascii_case(PAPER_CARD_HEADER) {
             continue;
         }
-        let Some((key, value)) = line.split_once(':') else {
+        let line = line.replace('：', ":");
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return Err(shamir_error(
+                    "纸卡负载行格式非法",
+                    "SHAMIR_PAPER_CARD_INVALID",
+                ));
+            }
+            fields.insert(key.clone(), value.trim().to_string());
+            last_key = Some(key);
+        } else if last_key.as_deref() == Some("share_b64") {
+            if let Some(existing) = fields.get_mut("share_b64") {
+                existing.push_str(line.trim());
+            }
+        } else {
             return Err(shamir_error(
                 "纸卡负载行格式非法",
                 "SHAMIR_PAPER_CARD_INVALID",
             ));
-        };
-        fields.insert(key.trim(), value.trim());
+        }
     }
     let encoded_b64 = fields.get("share_b64").ok_or_else(|| {
         shamir_error("纸卡负载缺少 share_b64", "SHAMIR_PAPER_CARD_INVALID")
@@ -652,7 +669,7 @@ pub fn parse_paper_card(card: &str) -> Result<ShamirShare, IpcError> {
     expect_u8("total", share.total)?;
     expect_u8("index", share.index)?;
     if let Some(prefix) = fields.get("vault_prefix") {
-        if *prefix != share.vault_id_prefix {
+        if prefix != &share.vault_id_prefix {
             return Err(shamir_error(
                 "纸卡 vault_prefix 与分片载荷不一致",
                 "SHAMIR_PAPER_CARD_MISMATCH",
@@ -671,7 +688,7 @@ pub fn parse_paper_card(card: &str) -> Result<ShamirShare, IpcError> {
         }
     }
     if let Some(sha_hex) = fields.get("sha256") {
-        if *sha_hex != hex_encode(&share.sha256) {
+        if sha_hex != &hex_encode(&share.sha256) {
             return Err(shamir_error(
                 "纸卡 sha256 与分片载荷不一致",
                 "SHAMIR_PAPER_CARD_MISMATCH",
@@ -789,6 +806,24 @@ mod tests {
         assert_eq!(parsed, shares[1]);
         let recovered = combine_shares(&[shares[0].clone(), parsed]).unwrap();
         assert_eq!(&recovered[..], &secret[..]);
+
+        let mut messy_lines = vec![format!("\u{feff}  {PAPER_CARD_HEADER}  ")];
+        for line in card.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+            let (key, value) = line.split_once(':').expect("paper card field");
+            let key = key.trim().to_ascii_uppercase();
+            let value = value.trim();
+            if key == "SHARE_B64" {
+                let mid = value.len() / 2;
+                let (a, b) = value.split_at(mid);
+                messy_lines.push(format!("{key}：{a}"));
+                messy_lines.push(format!("  {b}  "));
+            } else {
+                messy_lines.push(format!("{key}：{value}"));
+            }
+        }
+        let messy_card = messy_lines.join("\r\n\r\n");
+        let messy_parsed = parse_paper_card(&messy_card).expect("messy paper card tolerant parse");
+        assert_eq!(messy_parsed, shares[1]);
 
         let tampered_card = card.replace("threshold: 2", "threshold: 3");
         let err = parse_paper_card(&tampered_card).unwrap_err();

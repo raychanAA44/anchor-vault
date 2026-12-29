@@ -4205,6 +4205,8 @@ pub struct McpPendingAuthDto {
     pub env_var_name: String,
     pub allowed_program: String,
     pub action_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_payload_json: Option<String>,
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
 }

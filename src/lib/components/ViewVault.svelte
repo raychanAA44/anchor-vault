@@ -4,6 +4,7 @@
      - 右栏：物理翻转卡严格守界 + FocusCardDeck/ServicePassCard 多态通行卡 + CompactTagCluster + VaultInlineEditor + 融合订阅账单 + 历史/找回/归档
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { appState, openQuickAdd, openSshWorkshop, showPrivacyMaskBlockedToast, showToast as showGlobalToast } from "../stores/appState.svelte";
   import { clipboardLease, claimClipboardLease } from "../stores/clipboardLease.svelte";
   import {
@@ -70,6 +71,7 @@
   let searchQuery = $state("");
   let selectedAccountId = $state<string>("acc_gh");
   let selectedBaseItemId = $state<string>(hasTauriRuntime() ? "" : "card_1");
+  let nhiInitialFetched = false;
   let archiveExpanded = $state(false);
   let recoveryOpen = $state(false);
   let recoveryInitialTab = $state<"account" | "sovereign">("account");
@@ -159,9 +161,15 @@
   });
 
   $effect(() => {
-    if (!appState.locked && nhiState.items.length === 0 && !nhiState.loadingLedger) {
-      void refreshNhiLedger();
+    if (appState.locked) {
+      nhiInitialFetched = false;
+      return;
     }
+    if (!hasTauriRuntime() || nhiInitialFetched || nhiState.items.length > 0) return;
+    untrack(() => {
+      nhiInitialFetched = true;
+      void refreshNhiLedger();
+    });
   });
 
   const nhiRiskCount = $derived(
@@ -230,6 +238,17 @@
   const scopedEssentials = $derived(
     vaultStore.essentials.filter((e) => appState.activeProfileId === "all" || e.profile_id === appState.activeProfileId),
   );
+  const scopedProfiles = $derived(
+    vaultStore.profiles.filter((p) => appState.activeProfileId === "all" || p.id === appState.activeProfileId),
+  );
+  const selectedProfile = $derived(
+    scopedProfiles.find((p) => p.id === selectedBaseItemId) ?? scopedProfiles[0] ?? null,
+  );
+  const selectedProfileIdentity = $derived(
+    scopedIdentities.find((i) => i.profile_id === selectedProfile?.id) ??
+      scopedIdentities.find((i) => i.id === selectedBaseItemId) ??
+      null,
+  );
 
   const domainCounts = $derived.by(() => {
     const m = new Map<ServiceDomain, number>();
@@ -284,11 +303,30 @@
   });
 
   const selectedAccount = $derived(
-    visibleAccounts.find((a) => a.id === selectedAccountId) ??
-      vaultStore.quickAccounts.find((a) => a.id === selectedAccountId) ??
-      visibleAccounts[0] ??
-      null,
+    visibleAccounts.find((a) => a.id === selectedAccountId) ?? null,
   );
+
+  $effect(() => {
+    const list = visibleAccounts;
+    if (list.length === 0) {
+      if (selectedAccountId !== "") selectedAccountId = "";
+      return;
+    }
+    if (!list.some((a) => a.id === selectedAccountId)) {
+      selectedAccountId = list[0].id;
+    }
+  });
+
+  $effect(() => {
+    if (activeBucket.kind !== "base" || activeBucket.id !== "profiles") return;
+    if (scopedProfiles.length === 0) {
+      if (selectedBaseItemId !== "") selectedBaseItemId = "";
+      return;
+    }
+    if (!scopedProfiles.some((p) => p.id === selectedBaseItemId)) {
+      selectedBaseItemId = scopedProfiles[0].id;
+    }
+  });
 
   // ⌘K 直达主权容灾分页：消费一次性请求并显式透传 initialTab 至抽屉。
   $effect(() => {
@@ -445,6 +483,7 @@
   function jumpToRelatedPill(pill: RelatedPill) {
     if (pill.kind === "profile") {
       selectBucket({ kind: "base", id: "profiles" });
+      selectedBaseItemId = pill.targetId;
     } else if (pill.kind === "card") {
       activeBucket = { kind: "base", id: "cards" };
       selectedBaseItemId = pill.targetId;
@@ -479,6 +518,7 @@
     filterCardId = null;
     historyOpen = false;
     if (bucket.kind === "base") {
+      if (bucket.id === "profiles" && scopedProfiles[0]) selectedBaseItemId = scopedProfiles[0].id;
       if (bucket.id === "cards" && scopedCards[0]) selectedBaseItemId = scopedCards[0].id;
       if (bucket.id === "contacts" && scopedContacts[0]) selectedBaseItemId = scopedContacts[0].id;
       if (bucket.id === "essentials" && scopedEssentials[0]) selectedBaseItemId = scopedEssentials[0].id;
@@ -586,7 +626,7 @@
           <div class="vv-nav-title">{zh ? "基础资料" : "CORE ASSETS"}</div>
           <button type="button" class="vv-nav-item" class:active={activeBucket.kind === "base" && activeBucket.id === "profiles"} onclick={() => selectBucket({ kind: "base", id: "profiles" })}>
             <span>{zh ? "个人档案" : "Profiles"}</span>
-            <span class="vv-cnt f-mono">{vaultStore.profiles.length}</span>
+            <span class="vv-cnt f-mono">{scopedProfiles.length}</span>
           </button>
           <button type="button" class="vv-nav-item" class:active={activeBucket.kind === "base" && activeBucket.id === "cards"} onclick={() => selectBucket({ kind: "base", id: "cards" })}>
             <span>{zh ? "支付方式" : "Payment Cards"}</span>
@@ -810,8 +850,13 @@
                 </button>
               {/each}
             {:else}
-              {#each vaultStore.profiles as prof (prof.id)}
-                <button type="button" class="vv-row selected">
+              {#each scopedProfiles as prof (prof.id)}
+                <button
+                  type="button"
+                  class="vv-row"
+                  class:selected={selectedBaseItemId === prof.id}
+                  onclick={() => { selectedBaseItemId = prof.id; }}
+                >
                   <VaultIcon name="identity" size={15} />
                   <div class="vv-row-info">
                     <span class="vv-row-name">{prof.name}</span>
@@ -857,7 +902,7 @@
               </div>
             {/if}
           {:else if activeBucket.id === "profiles"}
-            {@const ident = scopedIdentities[0]}
+            {@const ident = selectedProfileIdentity}
             {#if ident}
               <div class="vv-card-box">
                 <IdentityFlipCard
@@ -877,7 +922,7 @@
               <div class="vv-card-box">
                 <IdentityFlipCard
                   entityId="vault:id:preview"
-                  displayName={zh ? "示例档案（预览）" : "Preview Profile"}
+                  displayName={selectedProfile?.name ?? (zh ? "示例档案（预览）" : "Preview Profile")}
                   englishName="PREVIEW HOLDER"
                   regionCode="US"
                   docType={zh ? "护照" : "PASSPORT"}

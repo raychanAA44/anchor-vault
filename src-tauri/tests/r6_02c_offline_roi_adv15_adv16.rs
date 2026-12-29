@@ -436,11 +436,28 @@ fn db23_travel_mode_requires_backup_anchor_and_physically_purges_non_safe_residu
         .detail
         .unwrap_or_default()
         .contains("TRAVEL_BACKUP_ANCHOR_INVALID"));
+    let fake_anchor = "cd".repeat(32);
+    let err = travel_mode::activate_travel_mode(&mut db, &cold, &fake_anchor, "human:alice", NOW_MS)
+        .unwrap_err();
+    assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+    assert!(err
+        .detail
+        .unwrap_or_default()
+        .contains("TRAVEL_BACKUP_ANCHOR_UNVERIFIED"));
     assert_eq!(
         db.query_i64("SELECT COUNT(*) FROM audit_chain_events WHERE action_kind = 'travel_mode_activate';")
             .unwrap(),
         0
     );
+
+    // 登记真实快照记录后，备份锚点才允许通过（大小写不敏感归一化）。
+    db.execute_batch(&format!(
+        "INSERT INTO snapshot_records (id, generation, kind, schema_version, file_name, db_sha256, referenced_blobs_json, envelope_path, size_bytes, created_at) \
+         VALUES ('snap_travel_real', 1, 'manual', 12, 'snap_001.db', '{}', '[]', 'snapshots/snap_001/vault.envelope', 4096, {});",
+        "ab".repeat(32),
+        NOW_MS
+    ))
+    .unwrap();
 
     // 标记安全组（未标记组与实际未分组实体均按 fail-closed 口径清除）。
     travel_mode::set_group_travel_safe(&db, "grp_safe", true, NOW_MS).unwrap();

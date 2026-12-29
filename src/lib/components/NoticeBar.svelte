@@ -29,7 +29,8 @@
   let nowMs = $state(Date.now());
   let busyRequestId = $state<string | null>(null);
   let showRawPayload = $state(false);
-  let rawPayloadDto = $state<McpPendingAuthDto | null>(null);
+  type McpPendingAuthDtoWithRaw = McpPendingAuthDto & { raw_payload_json?: string };
+  let rawPayloadDto = $state<McpPendingAuthDtoWithRaw | null>(null);
   let rawPayloadRequestId = $state<string | null>(null);
   let loadingRawPayload = $state(false);
   let unsubMcp: (() => void) | null = null;
@@ -169,31 +170,39 @@
 
   const rawPayloadText = $derived.by(() => {
     if (!activeMcpAuth) return "";
-    const src =
-      rawPayloadDto && rawPayloadDto.request_id === activeMcpAuth.request_id
-        ? {
-            request_id: rawPayloadDto.request_id,
-            client_id: rawPayloadDto.client_id,
-            client_name: rawPayloadDto.client_name,
-            entity_id: rawPayloadDto.entity_id,
-            target_entity_label: rawPayloadDto.target_entity_label,
-            secret_kind: rawPayloadDto.secret_kind,
-            env_var_name: rawPayloadDto.env_var_name,
-            allowed_program: rawPayloadDto.allowed_program,
-            action_summary: rawPayloadDto.action_summary,
-            created_at_ms: rawPayloadDto.created_at_ms,
-            expires_at_ms: rawPayloadDto.expires_at_ms,
-            remaining_secs: activeMcpSecs,
-          }
-        : {
-            request_id: activeMcpAuth.request_id,
-            client_name: activeMcpAuth.client_name,
-            action_summary: activeMcpAuth.action_summary,
-            target_entity_label: activeMcpAuth.target_entity_label,
-            expires_at_ms: activeMcpAuth.expires_at_ms,
-            remaining_secs: activeMcpSecs,
-          };
-    return JSON.stringify(src, null, 2);
+    const matched = rawPayloadDto && rawPayloadDto.request_id === activeMcpAuth.request_id;
+    const src = matched
+      ? {
+          request_id: rawPayloadDto!.request_id,
+          client_id: rawPayloadDto!.client_id,
+          client_name: rawPayloadDto!.client_name,
+          entity_id: rawPayloadDto!.entity_id,
+          target_entity_label: rawPayloadDto!.target_entity_label,
+          secret_kind: rawPayloadDto!.secret_kind,
+          env_var_name: rawPayloadDto!.env_var_name,
+          allowed_program: rawPayloadDto!.allowed_program,
+          action_summary: rawPayloadDto!.action_summary,
+          created_at_ms: rawPayloadDto!.created_at_ms,
+          expires_at_ms: rawPayloadDto!.expires_at_ms,
+          remaining_secs: activeMcpSecs,
+        }
+      : {
+          request_id: activeMcpAuth.request_id,
+          client_name: activeMcpAuth.client_name,
+          action_summary: activeMcpAuth.action_summary,
+          target_entity_label: activeMcpAuth.target_entity_label,
+          expires_at_ms: activeMcpAuth.expires_at_ms,
+          remaining_secs: activeMcpSecs,
+        };
+    const rawJson = matched ? (rawPayloadDto!.raw_payload_json ?? "").trim() : "";
+    if (!rawJson) return JSON.stringify(src, null, 2);
+    let parsed: unknown = rawJson;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      // 保留原始脱敏文本
+    }
+    return JSON.stringify({ ...src, raw_payload_json: parsed }, null, 2);
   });
 
   async function toggleRawPayload(req: McpAuthRequestedEvent): Promise<void> {
@@ -565,13 +574,13 @@
       class="nb-raw-panel"
       class:stacked={Boolean(appState.notice)}
       role="region"
-      aria-label={zh ? "待审 MCP 请求原始载荷（只读无明文）" : "Pending MCP Auth Raw Payload (Read-only, No Plaintext)"}
+      aria-label={zh ? "待审 MCP 请求原始载荷（只读 · 已脱敏完整参数）" : "Pending MCP Auth Raw Payload (Read-only, Redacted Full Arguments)"}
     >
       <div class="nb-raw-head">
         <span>
           {zh
-            ? "待审请求原始载荷（只读 · 零明文密料 · 请核验客户端/目标程序/环境变量）"
-            : "Pending Auth Raw Payload (Read-only · Zero Plaintext · Verify client, program & env var)"}
+            ? "待审请求原始载荷（只读 · 已脱敏完整参数 · 请核验客户端/目标程序/环境变量）"
+            : "Pending Auth Raw Payload (Read-only · Redacted Full Arguments · Verify client, program & env var)"}
         </span>
         {#if loadingRawPayload}
           <span class="f-mono">{zh ? "同步中..." : "Syncing..."}</span>

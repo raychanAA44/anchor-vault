@@ -5,10 +5,11 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from "svelte";
   import { appState, openSecurityAudit, showToast } from "../stores/appState.svelte";
+  import { sharedOverlayCoordinator } from "../shared-ux/shared-ui";
+  import { registerDirtyGuard } from "../lifecycle/lifecycleGuard";
   import {
     navigationStore,
     closeDrawer,
-    registerEscHandler,
   } from "../stores/navigationStore.svelte";
   import {
     vaultStore,
@@ -242,6 +243,7 @@
   let stepError = $state<string | null>(null);
   let undoSecs = $state(0);
   let undoTimer: ReturnType<typeof setInterval> | null = null;
+  let drawerEl = $state<HTMLElement | null>(null);
   let kdbxPassphrase = $state("");
   let kdbxKeyFilePath = $state("");
   const needsKdbxCredentials = $derived(
@@ -556,14 +558,42 @@
     }
   }
 
-  // Esc 栈生命周期绑定组件挂载，避免 $effect 读写 escStack 触发自激环。
+  // Esc / Focus Trap / 背景 inert 统一由 OverlayCoordinator LIFO 栈管理；脏态接入生命周期守卫。
   onMount(() => {
-    return registerEscHandler("import-wizard", () => {
-      if (appState.locked || navigationStore.activeDrawer !== "import_wizard") return false;
-      clearUndoTimer();
-      closeDrawer(true);
-      return true;
+    const unregDirty = registerDirtyGuard(
+      "import-wizard",
+      zh ? "导入向导弹窗" : "Import wizard",
+      () =>
+        !appState.locked &&
+        navigationStore.activeDrawer === "import_wizard" &&
+        Boolean(
+          filePath.trim() ||
+          kdbxPassphrase.trim() ||
+          kdbxKeyFilePath.trim() ||
+          probeRes ||
+          preview,
+        ),
+    );
+    return () => {
+      unregDirty();
+    };
+  });
+
+  $effect(() => {
+    const open = !appState.locked && navigationStore.activeDrawer === "import_wizard";
+    if (!open || !drawerEl) return;
+    const tok = sharedOverlayCoordinator.pushOverlay({
+      id: "import-wizard",
+      containerEl: drawerEl,
+      triggersStageRetreat: true,
+      onRequestClose: () => {
+        clearUndoTimer();
+        closeDrawer(true);
+      },
     });
+    return () => {
+      sharedOverlayCoordinator.popOverlay("import-wizard", tok);
+    };
   });
 
   // 抽屉开启时按边沿触发刷新历史与分组；关闭时清理倒计时。
@@ -603,7 +633,7 @@
 {#if !appState.locked && navigationStore.activeDrawer === "import_wizard"}
   <div class="drawer-scrim" onclick={() => closeDrawer(true)} aria-hidden="true"></div>
   <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
-  <aside class="drawer import-drawer" role="dialog" aria-modal="false" aria-label={zh ? "导入向导" : "Import wizard"}>
+  <aside bind:this={drawerEl} class="drawer import-drawer" role="dialog" aria-modal="true" tabindex="-1" aria-label={zh ? "导入向导" : "Import wizard"}>
     <header class="iw-head">
       <div class="iw-title">
         <strong>{zh ? "导入向导" : "Import wizard"}</strong>

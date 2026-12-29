@@ -192,11 +192,15 @@ export class OverlayCoordinatorCore {
   private handleKeydown = (event: KeyboardEvent): void => {
     const top = this.stack[this.stack.length - 1];
     if (!top) return;
+    if (event.isComposing) return;
 
     if (event.key === "Escape") {
       if (top.dismissibleByEsc) {
         event.preventDefault();
         event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") {
+          event.stopImmediatePropagation();
+        }
         this.popTopOverlay(true);
       }
       return;

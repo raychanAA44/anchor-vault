@@ -72,6 +72,64 @@ fn sanitize_av_marker_value(raw: &str) -> String {
         .collect()
 }
 
+const MAX_PENDING_AUTH_RAW_PAYLOAD_BYTES: usize = 16 * 1024;
+
+fn redact_pending_auth_raw_payload(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let lower = key.to_ascii_lowercase();
+                let sensitive = SENSITIVE_FIELD_SUBSTRINGS
+                    .iter()
+                    .any(|bad| lower.contains(bad))
+                    || lower.contains("token")
+                    || lower.contains("passphrase")
+                    || lower.contains("authorization")
+                    || lower.contains("cookie");
+                if sensitive {
+                    map.insert(key, Value::String("[REDACTED]".to_string()));
+                } else if let Some(value) = map.get_mut(&key) {
+                    redact_pending_auth_raw_payload(value);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_pending_auth_raw_payload(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_redacted_raw_payload_json(
+    raw: &Value,
+    active_otps: &[Zeroizing<String>],
+) -> String {
+    let mut sanitized = raw.clone();
+    redact_pending_auth_raw_payload(&mut sanitized);
+    let mut serialized =
+        serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| "{}".to_string());
+    let air = airlock::sanitize_outbound(&serialized, active_otps, &[] as &[&str]);
+    if air.redacted_count > 0 || air.blocked_otp {
+        serialized = air.sanitized_text;
+    }
+    let total_bytes = serialized.len();
+    if total_bytes > MAX_PENDING_AUTH_RAW_PAYLOAD_BYTES {
+        let mut cut = MAX_PENDING_AUTH_RAW_PAYLOAD_BYTES;
+        while cut > 0 && !serialized.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        serialized.truncate(cut);
+        serialized.push_str(&format!(
+            "\n...[TRUNCATED: original_bytes={total_bytes}, omitted_bytes={}]",
+            total_bytes.saturating_sub(cut)
+        ));
+    }
+    serialized
+}
+
 /// WO-P0-03 · 为 `vault.request_blind_handle` 的 `action_summary` 注入 NoticeBar 可解析的规范元数据标记
 /// （零新增 DTO 字段 / 零 IPC 漂移）：审批档位、argv SHA-256、scope 与金额主单位。
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +716,9 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                 )?;
                                 let label =
                                     provider.resolve_entity_label_for_blind_handle(entity_id)?;
-                                let pending = manager.enqueue_pending_auth(
+                                let raw_payload_json =
+                                    build_redacted_raw_payload_json(&tool_args, &active_otps);
+                                let pending = manager.enqueue_pending_auth_with_raw_payload(
                                     &client.client_id,
                                     &client.client_name,
                                     entity_id,
@@ -667,6 +727,7 @@ pub(super) fn handle_tools_call<P: McpVaultProvider>(
                                     env_var_name,
                                     allowed_program,
                                     &summary,
+                                    Some(&raw_payload_json),
                                     now_ms,
                                 )?;
                                 provider.on_auth_requested(&pending);
@@ -1681,7 +1742,11 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                             let action_summary = format!(
                                 "{base_summary} [av:tier=session] [av:argv_sha256={computed_argv_sha}] [av:session_scope=inject_env] [av:session_hash={computed_binding_sha}]"
                             );
-                            match manager.enqueue_or_reuse_pending_auth(
+                            let raw_payload_json = build_redacted_raw_payload_json(
+                                &params,
+                                &provider.active_mail_otps(),
+                            );
+                            match manager.enqueue_or_reuse_pending_auth_with_raw_payload(
                                 &client.client_id,
                                 &client.client_name,
                                 &first.entity_id,
@@ -1690,6 +1755,7 @@ pub(super) fn handle_coding_shield_resolve_env<P: McpVaultProvider>(
                                 &env_var_name,
                                 &clean_program,
                                 &action_summary,
+                                Some(&raw_payload_json),
                                 now_ms,
                             ) {
                                 Ok((pending, created)) => {
