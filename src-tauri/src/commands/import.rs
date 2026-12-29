@@ -28,23 +28,35 @@ use super::refresh_index;
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_import_probe_file(
     state: State<'_, VaultRuntime>,
-    request: ImportProbeRequest,
+    mut request: ImportProbeRequest,
 ) -> Result<ImportProbeResponse, IpcError> {
     let data_dir = state.data_dir().to_path_buf();
-    parsers::probe_file(&request.file_path, request.format_hint, &data_dir)
+    let passphrase = request.passphrase.take().map(Zeroizing::new);
+    let key_file_path = request.key_file_path.take().map(Zeroizing::new);
+    parsers::probe_file(
+        &request.file_path,
+        request.format_hint,
+        &data_dir,
+        passphrase.as_ref().map(|value| value.as_str()),
+        key_file_path.as_ref().map(|value| value.as_str()),
+    )
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_import_preview(
     state: State<'_, VaultRuntime>,
-    request: ImportPreviewRequest,
+    mut request: ImportPreviewRequest,
 ) -> Result<ImportPreviewResponse, IpcError> {
     let data_dir = state.data_dir().to_path_buf();
-    let parsed = parsers::parse_import(
+    let passphrase = request.passphrase.take().map(Zeroizing::new);
+    let key_file_path = request.key_file_path.take().map(Zeroizing::new);
+    let parsed = parsers::parse_import_with_credentials(
         &request.file_path,
         request.format,
         &request.column_mappings,
         &data_dir,
+        passphrase.as_ref().map(|value| value.as_str()),
+        key_file_path.as_ref().map(|value| value.as_str()),
     )?;
     state.with_session(|session| {
         let disambiguation =
@@ -56,14 +68,18 @@ pub fn vault_import_preview(
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_import_commit(
     state: State<'_, VaultRuntime>,
-    request: ImportCommitRequest,
+    mut request: ImportCommitRequest,
 ) -> Result<ImportCommitResponse, IpcError> {
     let data_dir = state.data_dir().to_path_buf();
-    let parsed = parsers::parse_import(
+    let passphrase = request.passphrase.take().map(Zeroizing::new);
+    let key_file_path = request.key_file_path.take().map(Zeroizing::new);
+    let parsed = parsers::parse_import_with_credentials(
         &request.file_path,
         request.format,
         &request.column_mappings,
         &data_dir,
+        passphrase.as_ref().map(|value| value.as_str()),
+        key_file_path.as_ref().map(|value| value.as_str()),
     )?;
     state.with_session(|session| {
         let response = commit_rollback::commit_parsed_import(
@@ -677,6 +693,8 @@ fn source_format_from_db(value: &str) -> ImportSourceFormat {
         "onepassword_1pux" => ImportSourceFormat::Onepassword1pux,
         "bitwarden_json" => ImportSourceFormat::BitwardenJson,
         "chrome_csv" => ImportSourceFormat::ChromeCsv,
+        "keepass_kdbx" => ImportSourceFormat::KeepassKdbx,
+        "proton_pass_json" => ImportSourceFormat::ProtonPassJson,
         _ => ImportSourceFormat::Csv,
     }
 }

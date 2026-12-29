@@ -26,7 +26,7 @@ use super::{
     MAX_1PUX_TOTAL_BYTES, MAX_IMPORT_FILE_BYTES, SENSITIVE_MASK,
 };
 
-const JSON_COLUMNS: &[&str] = &[
+pub(crate) const JSON_COLUMNS: &[&str] = &[
     "type",
     "title",
     "url",
@@ -56,10 +56,25 @@ pub fn probe_file(
     file_path: &str,
     hint: Option<ImportSourceFormat>,
     data_dir: &Path,
+    passphrase: Option<&str>,
+    key_file_path: Option<&str>,
 ) -> Result<ImportProbeResponse, IpcError> {
     let path = validate_import_file_path(data_dir, file_path)?;
     let format = detect_format(&path, hint)?;
-    let parsed = parse_validated(&path, format, &[])?;
+    let has_cred = passphrase.map_or(false, |v| !v.is_empty())
+        || key_file_path.map_or(false, |v| !v.trim().is_empty());
+    if format == ImportSourceFormat::KeepassKdbx && !has_cred {
+        return Ok(ImportProbeResponse {
+            detected_format: format,
+            columns: JSON_COLUMNS.iter().map(|v| v.to_string()).collect(),
+            suggested_mappings: json_suggested_mappings(),
+            sample_rows: Vec::new(),
+            total_rows: 0,
+            warnings: vec!["KeePass 数据库已加密，请输入解密口令或选择密钥文件后再继续".to_string()],
+            requires_passphrase: true,
+        });
+    }
+    let parsed = parse_validated(&path, format, &[], passphrase, key_file_path)?;
     Ok(ImportProbeResponse {
         detected_format: parsed.format,
         columns: parsed.columns,
@@ -67,24 +82,28 @@ pub fn probe_file(
         sample_rows: parsed.sample_rows,
         total_rows: parsed.total_rows,
         warnings: parsed.warnings,
+        requires_passphrase: false,
     })
 }
 
 /// 解析入口：安全检查 → 按格式解析 → 行级校验。
-pub fn parse_import(
-    file_path: &str,
-    format: ImportSourceFormat,
-    column_mappings: &[ImportColumnMapping],
-    data_dir: &Path,
-) -> Result<ParsedImport, IpcError> {
+#[allow(dead_code)]
+pub fn parse_import(file_path: &str, format: ImportSourceFormat, column_mappings: &[ImportColumnMapping], data_dir: &Path) -> Result<ParsedImport, IpcError> {
+    parse_import_with_credentials(file_path, format, column_mappings, data_dir, None, None)
+}
+
+/// 带可选解密凭据的解析入口（KeePass `.kdbx` 口令 / 密钥文件）。
+pub fn parse_import_with_credentials(file_path: &str, format: ImportSourceFormat, column_mappings: &[ImportColumnMapping], data_dir: &Path, passphrase: Option<&str>, key_file_path: Option<&str>) -> Result<ParsedImport, IpcError> {
     let path = validate_import_file_path(data_dir, file_path)?;
-    parse_validated(&path, format, column_mappings)
+    parse_validated(&path, format, column_mappings, passphrase, key_file_path)
 }
 
 fn parse_validated(
     path: &Path,
     format: ImportSourceFormat,
     column_mappings: &[ImportColumnMapping],
+    passphrase: Option<&str>,
+    key_file_path: Option<&str>,
 ) -> Result<ParsedImport, IpcError> {
     match format {
         ImportSourceFormat::Csv | ImportSourceFormat::ChromeCsv => {
@@ -92,6 +111,8 @@ fn parse_validated(
         }
         ImportSourceFormat::Onepassword1pux => parse_1pux(path),
         ImportSourceFormat::BitwardenJson => parse_bitwarden(path),
+        ImportSourceFormat::KeepassKdbx => super::kdbx::parse_file(path, passphrase, key_file_path),
+        ImportSourceFormat::ProtonPassJson => super::proton::parse_file(path),
     }
 }
 
@@ -102,17 +123,33 @@ pub fn detect_format(
     if let Some(hint) = hint {
         return Ok(hint);
     }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    if let Ok(mut file) = fs::File::open(path) {
+        let mut magic = [0u8; 8];
+        if file.read_exact(&mut magic).is_ok() && super::kdbx::is_kdbx_magic(&magic) {
+            return Ok(ImportSourceFormat::KeepassKdbx);
+        }
+    }
+    let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
     match extension.as_str() {
+        "kdbx" => Ok(ImportSourceFormat::KeepassKdbx),
         "1pux" => Ok(ImportSourceFormat::Onepassword1pux),
-        "json" => Ok(ImportSourceFormat::BitwardenJson),
+        "json" => {
+            let bytes = fs::read(path).map_err(|err| IpcError::storage(format!("读取导入文件失败: {err}")))?;
+            Ok(if super::proton::looks_like_proton_json(&bytes) { ImportSourceFormat::ProtonPassJson } else { ImportSourceFormat::BitwardenJson })
+        }
+        "zip" => {
+            if super::proton::zip_contains_proton_export(path) {
+                Ok(ImportSourceFormat::ProtonPassJson)
+            } else {
+                Err(IpcError::invalid_argument("无法识别 ZIP 导入格式：仅支持含 data.json 的 Proton Pass 归档"))
+            }
+        }
         "csv" => {
             let text = read_utf8_file(path)?;
             let header = text.lines().next().unwrap_or("");
+            if super::proton::is_proton_csv_header(header) {
+                return Ok(ImportSourceFormat::ProtonPassJson);
+            }
             let normalized = header
                 .split(',')
                 .map(normalize_header)
@@ -125,7 +162,7 @@ pub fn detect_format(
             }
         }
         _ => Err(IpcError::invalid_argument(
-            "无法识别导入格式：请显式指定 format 或使用 .csv/.json/.1pux 扩展名",
+            "无法识别导入格式：请显式指定 format 或使用 .csv/.json/.1pux/.kdbx/.zip 扩展名",
         )),
     }
 }
@@ -785,7 +822,7 @@ fn finalize_draft(
     Ok(record)
 }
 
-fn derive_platform_name(url: &str) -> Option<String> {
+pub(crate) fn derive_platform_name(url: &str) -> Option<String> {
     let normalized = normalize_platform_url(url);
     let host = normalized.split('/').next().unwrap_or("");
     (!host.is_empty()).then(|| host.to_string())
@@ -1486,7 +1523,7 @@ fn bitwarden_preview(
 // JSON 探测样例
 // ---------------------------------------------------------------------------
 
-fn json_suggested_mappings() -> Vec<ImportColumnMapping> {
+pub(crate) fn json_suggested_mappings() -> Vec<ImportColumnMapping> {
     JSON_COLUMNS
         .iter()
         .filter_map(|column| {
@@ -1499,7 +1536,7 @@ fn json_suggested_mappings() -> Vec<ImportColumnMapping> {
         .collect()
 }
 
-fn sample_rows_from_records(records: &[ImportRecord]) -> Vec<ImportSampleRow> {
+pub(crate) fn sample_rows_from_records(records: &[ImportRecord]) -> Vec<ImportSampleRow> {
     records
         .iter()
         .enumerate()
@@ -2002,6 +2039,8 @@ mod tests {
             cluster_policies: BTreeMap::new(),
             row_overrides: BTreeMap::new(),
             excluded_row_numbers: Vec::new(),
+            passphrase: None,
+            key_file_path: None,
         };
         let response = commit_parsed_import(
             &harness.db,

@@ -8,7 +8,9 @@
 
 pub mod commit_rollback;
 pub mod disambiguate;
+pub mod kdbx;
 pub mod parsers;
+pub mod proton;
 
 use std::collections::BTreeMap;
 use std::fs;

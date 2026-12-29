@@ -7,6 +7,12 @@ import type {
   SecurityAuditSignal,
 } from "../types";
 
+import {
+  evaluatePasswordStrength,
+  weakPatternLabelEn,
+  weakPatternLabelZh,
+} from "./passwordStrength";
+
 const auditRules = new Map<string, SecurityAuditRule>();
 
 /** 横向拓展插槽：注册自定义安全体检规则（内置 4 条规则同样经由此接口挂载） */
@@ -24,16 +30,40 @@ export function listRegisteredAuditRules(): string[] {
   return Array.from(auditRules.keys());
 }
 
-function isWeakPassword(pwd: string): boolean {
-  if (pwd.length < 10) return true;
+function weakPasswordVerdict(
+  pwd: string,
+  acc: { display_name?: string; login_identifier?: string; platform_name?: string },
+  zh: boolean,
+): { weak: boolean; detail: string } {
+  const userInputs = [acc.display_name ?? "", acc.login_identifier ?? "", acc.platform_name ?? ""]
+    .map((value) => value.trim())
+    .filter((value) => value !== "");
+  const analysis = evaluatePasswordStrength(pwd, userInputs);
   let classes = 0;
   if (/[a-z]/.test(pwd)) classes += 1;
   if (/[A-Z]/.test(pwd)) classes += 1;
   if (/[0-9]/.test(pwd)) classes += 1;
   if (/[^A-Za-z0-9]/.test(pwd)) classes += 1;
-  if (classes < 3) return true;
-  if (/^(password|123456|qwerty|admin|anchor)/i.test(pwd)) return true;
-  return false;
+  const legacyWeak = pwd.length < 10 || classes < 3;
+  const legacyPrefix = /^(password|123456|qwerty|admin|anchor)/i.test(pwd);
+  const weak = analysis.is_weak || analysis.patterns.length > 0 || legacyWeak || legacyPrefix;
+  if (!weak) return { weak: false, detail: "" };
+  const zhReasons = analysis.patterns.map(weakPatternLabelZh);
+  const enReasons = analysis.patterns.map(weakPatternLabelEn);
+  if (legacyPrefix && zhReasons.length === 0) zhReasons.push("常见弱词前缀");
+  if (legacyPrefix && enReasons.length === 0) enReasons.push("common weak-word prefix");
+  if (zh) {
+    const base = zhReasons.length > 0
+      ? `检测到弱密码特征：${zhReasons.join("、")}`
+      : "长度低于 10 位或字符类别少于 3 类";
+    const suffix = legacyWeak && zhReasons.length > 0 ? "；且长度低于 10 位或字符类别少于 3 类" : "";
+    return { weak: true, detail: `${base}${suffix}，建议使用平台合规强密码替换` };
+  }
+  const base = enReasons.length > 0
+    ? `Weak password signals: ${enReasons.join(", ")}`
+    : "Shorter than 10 chars or fewer than 3 character classes";
+  const suffix = legacyWeak && enReasons.length > 0 ? "; also below 10 chars or fewer than 3 character classes" : "";
+  return { weak: true, detail: `${base}${suffix}; rotate to a strong policy password` };
 }
 
 // 规则 1：弱密码检测
@@ -46,15 +76,14 @@ registerAuditRule({
     for (const acc of ctx.accounts) {
       const pwd = acc.password_value ?? "";
       if (!pwd) continue;
-      if (isWeakPassword(pwd)) {
+      const verdict = weakPasswordVerdict(pwd, acc, zh);
+      if (verdict.weak) {
         items.push({
           id: `audit:weak:${acc.id}`,
           rule_id: "weak-password",
           severity: "high",
           title: zh ? `${acc.display_name} 密码强度不足` : `Weak password on ${acc.display_name}`,
-          detail: zh
-            ? "长度低于 10 位或字符类别少于 3 类，建议使用平台合规强密码替换"
-            : "Shorter than 10 chars or fewer than 3 character classes; rotate to a strong policy password",
+          detail: verdict.detail,
           entity_id: acc.id,
           entity_name: acc.display_name,
           action_label: zh ? "去轮换" : "Rotate",

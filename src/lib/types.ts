@@ -2735,7 +2735,9 @@ export type ImportSourceFormat =
   "csv" |
   "onepassword_1pux" |
   "bitwarden_json" |
-  "chrome_csv";
+  "chrome_csv" |
+  "keepass_kdbx" |
+  "proton_pass_json";
 
 export type ImportTargetField =
   "ignore" |
@@ -2782,6 +2784,8 @@ export interface ImportSampleRow {
 export interface ImportProbeRequest {
   file_path: string;
   format_hint?: ImportSourceFormat;
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportProbeResponse {
@@ -2791,6 +2795,7 @@ export interface ImportProbeResponse {
   sample_rows: ImportSampleRow[];
   total_rows: number;
   warnings: string[];
+  requires_passphrase: boolean;
 }
 
 export interface ImportPreviewRequest {
@@ -2798,6 +2803,8 @@ export interface ImportPreviewRequest {
   format: ImportSourceFormat;
   column_mappings: ImportColumnMapping[];
   default_group_id?: string;
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportEntityBreakdown {
@@ -2891,6 +2898,8 @@ export interface ImportCommitRequest {
   cluster_policies: Record<string, ImportConflictPolicy>;
   row_overrides: Record<string, ImportConflictPolicy>;
   excluded_row_numbers: number[];
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportCommitResponse {
@@ -3341,6 +3350,8 @@ export interface SecurityAuditAccountInput {
   display_name: string;
   platform_id?: string;
   profile_id?: string;
+  login_identifier?: string;
+  platform_name?: string;
   password_value?: string;
   password_hmac?: string;
   linked_payment_profile_id?: string;

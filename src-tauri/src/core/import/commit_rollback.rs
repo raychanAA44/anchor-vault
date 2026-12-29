@@ -1588,6 +1588,8 @@ mod tests {
             cluster_policies: BTreeMap::new(),
             row_overrides: BTreeMap::new(),
             excluded_row_numbers: Vec::new(),
+            passphrase: None,
+            key_file_path: None,
         };
         commit_parsed_import(
             &harness.db,
@@ -1619,6 +1621,8 @@ mod tests {
             format: ImportSourceFormat::Csv,
             column_mappings: Vec::new(),
             default_group_id: None,
+            passphrase: None,
+            key_file_path: None,
         };
         let preview = build_preview(&harness.db, &parsed, &disambiguation, &request).unwrap();
         assert_eq!(preview.valid_rows, 1);
@@ -1779,6 +1783,8 @@ mod tests {
             cluster_policies,
             row_overrides: BTreeMap::new(),
             excluded_row_numbers: Vec::new(),
+            passphrase: None,
+            key_file_path: None,
         };
         let second = commit_parsed_import(
             &harness.db,
