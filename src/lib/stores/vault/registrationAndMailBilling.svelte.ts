@@ -1,7 +1,7 @@
 /** Anchor Vault · 注册防撞车/模板/落库、邮箱账单原子同步与 V6 IPC 列表桥接。 */
 import { hasTauriRuntime, reportV6WriteFailure, sessionEpoch, vaultStore, bootstrap, invokeCommand, doResetStore } from "./coreState.svelte";
 import { createPreviewMailMessages } from "./mailActions.svelte";
-import { upsertSubscription, upsertRegistrationTemplate } from "./v6SeedsAndCrud.svelte";
+import { projectSubscriptionLocal, upsertSubscription, upsertRegistrationTemplate } from "./v6SeedsAndCrud.svelte";
 import { getPlatformSpec, resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
 import { registerNativeClipboardClearHandler } from "../clipboardLease.svelte";
 import { appState, registerMaskingModeSyncHandler, setMaskingMode, setSecurityStatus } from "../appState.svelte";
@@ -415,7 +415,7 @@ export function syncMailBillingToLedger(mailId: string): { undo: () => void; lab
   );
   const accountId = existingAcc?.id ?? `acc_mail_${meta.platformId}`;
 
-  upsertSubscription({
+  const pendingSub: SubscriptionBilling = {
     id: `sub_mail_${meta.platformId}`,
     account_id: accountId,
     platform_id: meta.platformId,
@@ -429,7 +429,12 @@ export function syncMailBillingToLedger(mailId: string): { undo: () => void; lab
     next_renewal_at: meta.nextRenewalAt,
     auto_renew: true,
     status: "active",
-  });
+  };
+  if (hasTauriRuntime()) {
+    projectSubscriptionLocal(pendingSub);
+  } else {
+    upsertSubscription(pendingSub);
+  }
 
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];
@@ -552,7 +557,7 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
     createdAccount = true;
   }
 
-  const subscription = upsertSubscription({
+  const pendingSubscription: SubscriptionBilling = {
     id: `sub_mail_${meta.platformId}`,
     account_id: existingAcc.id,
     platform_id: meta.platformId,
@@ -566,7 +571,10 @@ export function syncMailBillingAndCreateAccount(mailId: string): AtomicMailBilli
     next_renewal_at: meta.nextRenewalAt,
     auto_renew: true,
     status: "active",
-  });
+  };
+  const subscription = hasTauriRuntime()
+    ? projectSubscriptionLocal(pendingSubscription)
+    : upsertSubscription(pendingSubscription);
 
   if (!vaultStore.syncedMailIds.includes(mailId)) {
     vaultStore.syncedMailIds = [...vaultStore.syncedMailIds, mailId];

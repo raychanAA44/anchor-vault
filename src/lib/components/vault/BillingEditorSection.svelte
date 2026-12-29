@@ -14,7 +14,8 @@
     getAccountSubscription,
     upsertSubscription,
   } from "../../stores/vaultStore.svelte";
-  import { formatMinorCurrency, formatMajorInput, majorToMinor } from "../../vault/billingLedger";
+  import { formatMinorCurrency, formatMajorInput, getCurrencyMinorDigits, majorToMinor, SUPPORTED_CURRENCIES } from "../../vault/billingLedger";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import VaultIcon from "../VaultIcon.svelte";
   import type { BillingCycle, CurrencyCode, QuickAddAccountRecord } from "../../types";
 
@@ -56,6 +57,28 @@
         }))
       : createPreviewCardOptions().map((c) => ({ id: c.id, label: c.label })),
   );
+  const currencyOptions = SUPPORTED_CURRENCIES.map((c) => ({ value: c, label: c }));
+  const cycleOptions = $derived([
+    { value: "monthly", label: zh ? "按月 (/月)" : "Monthly" },
+    { value: "quarterly", label: zh ? "按季 (/季)" : "Quarterly" },
+    { value: "yearly", label: zh ? "按年 (/年)" : "Yearly" },
+    { value: "one_time", label: zh ? "买断" : "One-time" },
+  ]);
+  const cardSelectOptions = $derived([
+    { value: "", label: zh ? "未指定扣款卡" : "No card" },
+    ...cardOptions.map((c) => ({ value: c.id, label: c.label })),
+  ]);
+  const amountStep = $derived(getCurrencyMinorDigits(currency) === 0 ? "1" : "0.01");
+
+  function onCurrencyChange(next: string) {
+    const nextCurrency = next as CurrencyCode;
+    const parsed = Number.parseFloat(amountText);
+    currency = nextCurrency;
+    if (Number.isFinite(parsed)) {
+      amountText = formatMajorInput(majorToMinor(parsed, nextCurrency), nextCurrency);
+    }
+    amountError = null;
+  }
 
   $effect(() => {
     void account.id;
@@ -149,32 +172,36 @@
       <div class="be-grid">
         <label class="be-field">
           <span>{zh ? "计费周期" : "Cycle"}</span>
-          <select bind:value={cycle}>
-            <option value="monthly">{zh ? "按月 (/月)" : "Monthly"}</option>
-            <option value="quarterly">{zh ? "按季 (/季)" : "Quarterly"}</option>
-            <option value="yearly">{zh ? "按年 (/年)" : "Yearly"}</option>
-            <option value="one_time">{zh ? "买断" : "One-time"}</option>
-          </select>
+          <AnchoredSelect
+            value={cycle}
+            onchange={(next) => { cycle = next as BillingCycle; }}
+            options={cycleOptions}
+            ariaLabel={zh ? "计费周期" : "Cycle"}
+          />
         </label>
 
         <label class="be-field">
           <span>{zh ? "币种" : "Currency"}</span>
-          <select bind:value={currency}>
-            <option value="USD">USD</option>
-            <option value="CNY">CNY</option>
-            <option value="JPY">JPY</option>
-            <option value="EUR">EUR</option>
-            <option value="HKD">HKD</option>
-          </select>
+          <AnchoredSelect
+            value={currency}
+            onchange={onCurrencyChange}
+            options={currencyOptions}
+            ariaLabel={zh ? "币种" : "Currency"}
+          />
         </label>
 
         <label class="be-field">
           <span>{zh ? "金额" : "Amount"}</span>
           <input
-            type="text"
+            type="number"
+            min="0"
+            step={amountStep}
             class="f-mono"
-            bind:value={amountText}
-            oninput={() => { amountError = null; }}
+            value={amountText}
+            oninput={(event) => {
+              amountText = (event.currentTarget as HTMLInputElement).value;
+              amountError = null;
+            }}
           />
           {#if amountError}
             <span class="be-err" role="alert">{amountError}</span>
@@ -188,12 +215,12 @@
 
         <label class="be-field span-2">
           <span>{zh ? "绑定扣款卡" : "Payment Card"}</span>
-          <select bind:value={paymentMethodId}>
-            <option value="">{zh ? "未指定扣款卡" : "No card"}</option>
-            {#each cardOptions as c (c.id)}
-              <option value={c.id}>{c.label}</option>
-            {/each}
-          </select>
+          <AnchoredSelect
+            value={paymentMethodId}
+            onchange={(next) => { paymentMethodId = next; }}
+            options={cardSelectOptions}
+            ariaLabel={zh ? "绑定扣款卡" : "Payment Card"}
+          />
         </label>
       </div>
 
@@ -363,7 +390,7 @@
     color: var(--err);
     line-height: 1.35;
   }
-  .be-field input, .be-field select {
+  .be-field input {
     padding: 6px 8px;
     border-radius: 7px;
     border: 1px solid var(--l-2);
@@ -371,8 +398,7 @@
     color: var(--t-1);
     font-size: 12px;
   }
-  :global([data-theme="light"]) .be-field input,
-  :global([data-theme="light"]) .be-field select {
+  :global([data-theme="light"]) .be-field input {
     background: #FFFFFF;
     color-scheme: light;
   }

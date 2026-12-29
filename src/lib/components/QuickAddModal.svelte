@@ -23,7 +23,7 @@
   import { resolvePlatformPolicyDefaults } from "../registry/platformPolicies";
   import { generatePasswordForPlatform, validatePasswordForPlatform } from "../register/password";
   import { formatMaskedValue } from "../vault/masking";
-  import { majorToMinor } from "../vault/billingLedger";
+  import { formatMajorInput, getCurrencyMinorDigits, majorToMinor, SUPPORTED_CURRENCIES } from "../vault/billingLedger";
   import BrandLogo from "./shared/BrandLogo.svelte";
   import AnchoredSelect from "./shared/AnchoredSelect.svelte";
   import PaymentCardInput from "./shared/PaymentCardInput.svelte";
@@ -86,6 +86,17 @@
   let billingAmountMajor = $state("20");
   let billingCurrency = $state<CurrencyCode>("USD");
   let originalLoginId = $state("");
+  const billingCurrencyOptions = SUPPORTED_CURRENCIES.map((c) => ({ value: c, label: c }));
+  const billingAmountStep = $derived(getCurrencyMinorDigits(billingCurrency) === 0 ? "1" : "0.01");
+
+  function onBillingCurrencyChange(next: string) {
+    const nextCurrency = next as CurrencyCode;
+    const parsed = Number.parseFloat(billingAmountMajor);
+    billingCurrency = nextCurrency;
+    if (Number.isFinite(parsed)) {
+      billingAmountMajor = formatMajorInput(majorToMinor(parsed, nextCurrency), nextCurrency);
+    }
+  }
 
   const defaultProfile = $derived(
     vaultStore.profiles.find((p) => p.is_default) ?? vaultStore.profiles[0],
@@ -131,7 +142,7 @@
         list.push(e.display_name);
       }
     }
-    if (list.length === 0) {
+    if (list.length === 0 && !hasTauriRuntime()) {
       list.push("ops@us-core.io", "+86 13800138000");
     }
     return list.slice(0, 4);
@@ -228,7 +239,7 @@
     }
     loginIdentifier =
       authMethod === "phone_otp"
-        ? (vaultStore.seedPhones[0]?.number_masked ?? "+86 13800138000")
+        ? (vaultStore.seedPhones[0]?.number_masked ?? (hasTauriRuntime() ? "" : "+86 13800138000"))
         : (profileContacts[0] ?? "");
     passwordValue = authMethod === "password" ? generatePasswordForPlatform(spec.id) : "";
     step = 2;
@@ -529,7 +540,7 @@
                   {/each}
                 </div>
               </div>
-              <input class="qa-input f-mono" type="text" bind:value={loginIdentifier} placeholder="ops@us-core.io" />
+              <input class="qa-input f-mono" type="text" bind:value={loginIdentifier} placeholder="name@example.com" />
             </div>
 
             {#if authMethod === "password"}
@@ -667,17 +678,11 @@
                         class="qa-input-sm f-mono"
                         size="sm"
                         value={billingCurrency}
-                        onchange={(v) => { billingCurrency = v as CurrencyCode; }}
-                        options={[
-                          { value: "CNY", label: "CNY" },
-                          { value: "USD", label: "USD" },
-                          { value: "JPY", label: "JPY" },
-                          { value: "EUR", label: "EUR" },
-                          { value: "HKD", label: "HKD" },
-                        ]}
+                        onchange={onBillingCurrencyChange}
+                        options={billingCurrencyOptions}
                         ariaLabel={zh ? "计费币种" : "Billing currency"}
                       />
-                      <input class="qa-input-sm f-mono" type="number" min="0" step="0.01" bind:value={billingAmountMajor} />
+                      <input class="qa-input-sm f-mono" type="number" min="0" step={billingAmountStep} bind:value={billingAmountMajor} />
                     </div>
                   {/if}
                 </div>

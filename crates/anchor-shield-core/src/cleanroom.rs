@@ -75,13 +75,25 @@ pub fn validate_allowed_program(raw: &str) -> Result<String, ProgramValidationEr
         .unwrap_or(trimmed)
         .trim()
         .to_ascii_lowercase();
-    if basename.is_empty()
+    if basename.contains(':') {
+        return Err(ProgramValidationError::Invalid(
+            "allowed_program must not contain ':' (Windows NTFS ADS variant)".to_string(),
+        ));
+    }
+    let normalized = basename.trim_end_matches(['.', ' ']).to_string();
+    let stem = normalized
+        .strip_suffix(".exe")
+        .or_else(|| normalized.strip_suffix(".cmd"))
+        .or_else(|| normalized.strip_suffix(".bat"))
+        .or_else(|| normalized.strip_suffix(".com"))
+        .unwrap_or(&normalized);
+    if normalized.is_empty()
         || FORBIDDEN_SHELL_BASENAMES
             .iter()
-            .any(|shell| *shell == basename)
+            .any(|shell| *shell == normalized || *shell == stem)
     {
         return Err(ProgramValidationError::ForbiddenShell(format!(
-            "禁止通过 Shell 解释器执行盲句柄: {basename}"
+            "禁止通过 Shell 解释器执行盲句柄: {normalized}"
         )));
     }
     Ok(trimmed.to_string())
@@ -486,5 +498,42 @@ mod cleanroom_tests {
             exited,
             "child process must be terminated immediately when JobHandle is dropped"
         );
+    }
+
+    #[test]
+    fn validate_allowed_program_rejects_trailing_dot_space_and_ads_variants() {
+        for raw in [
+            "cmd.exe.",
+            "C:\\Windows\\System32\\cmd.exe.",
+            "pwsh.exe .",
+            "powershell.exe .",
+            "cmd",
+            "bash.exe.",
+            "CMD.EXE.",
+            "cmd.exe   ",
+            "C:\\Windows\\System32\\cmd.exe.. .",
+            "powershell.com",
+            "pwsh.cmd.",
+            "cmd.bat",
+        ] {
+            let err = validate_allowed_program(raw).expect_err(raw);
+            assert!(
+                matches!(err, ProgramValidationError::ForbiddenShell(_)),
+                "raw={raw} err={err:?}"
+            );
+        }
+        for raw in [
+            "cmd.exe:stream",
+            "C:\\Windows\\System32\\cmd.exe:ads",
+            "cmd.exe::$DATA",
+        ] {
+            let err = validate_allowed_program(raw).expect_err(raw);
+            assert!(
+                matches!(err, ProgramValidationError::Invalid(_)),
+                "raw={raw} err={err:?}"
+            );
+        }
+        assert!(validate_allowed_program("node").is_ok());
+        assert!(validate_allowed_program("git").is_ok());
     }
 }

@@ -364,14 +364,19 @@ export function deleteEssential(id: string): boolean {
   }
   return vaultStore.essentials.length < before;
 }
-export function upsertSubscription(sub: SubscriptionBilling): SubscriptionBilling {
-  const prevSubs = [...vaultStore.subscriptions];
+/** 纯本地内存投影：供原子 RPC / 批量回执路径刷新订阅列表，严禁触发二次 IPC。 */
+export function projectSubscriptionLocal(sub: SubscriptionBilling): SubscriptionBilling {
   const idx = vaultStore.subscriptions.findIndex((s) => s.id === sub.id);
   if (idx >= 0) {
     vaultStore.subscriptions = vaultStore.subscriptions.map((s, i) => (i === idx ? { ...sub } : s));
   } else {
     vaultStore.subscriptions = [{ ...sub }, ...vaultStore.subscriptions];
   }
+  return sub;
+}
+export function upsertSubscription(sub: SubscriptionBilling): SubscriptionBilling {
+  const prevSubs = [...vaultStore.subscriptions];
+  projectSubscriptionLocal(sub);
   if (hasTauriRuntime()) {
     const epoch = sessionEpoch;
     void upsertSubscriptionV6({

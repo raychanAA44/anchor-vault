@@ -3,8 +3,8 @@
 -->
 <script lang="ts">
   import { appState, openQuickAdd, showToast } from "../../stores/appState.svelte";
-  import { clipboardLease, claimClipboardLease } from "../../stores/clipboardLease.svelte";
-  import { privateCopy } from "../../stores/vaultStore.svelte";
+  import { clipboardLease } from "../../stores/clipboardLease.svelte";
+  import { vaultStore } from "../../stores/vaultStore.svelte";
   import { formatMaskedValue } from "../../vault/masking";
   import VaultIcon from "../VaultIcon.svelte";
   import PaymentFlipCard, { type PaymentFieldKey } from "../cards/PaymentFlipCard.svelte";
@@ -57,7 +57,7 @@
     if (appState.maskingMode === "full") {
       return "•••• •••• •••• ••••";
     }
-    return `•••• •••• •••• ${card.tail4}`;
+    return `•••• •••• •••• ${card.tail4 || "—"}`;
   }
 
   const safeIdx = $derived(cards.length > 0 ? Math.min(activeCardIdx, cards.length - 1) : 0);
@@ -66,7 +66,7 @@
     expandedSection = expandedSection === sec ? "none" : sec;
   }
 
-  function handleCardFieldCopy(card: StripCardItem, field: PaymentFieldKey) {
+  async function handleCardFieldCopy(card: StripCardItem, field: PaymentFieldKey) {
     const valMap: Record<PaymentFieldKey, string> = {
       pan: card.tail4,
       exp: card.exp,
@@ -89,24 +89,39 @@
       return;
     }
     const leaseKey = `card:${card.id}:${field}`;
-    void privateCopy(
-      { text: raw, target_entity_id: card.id, target_field: field, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${labelMap[field]} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${labelMap[field]} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    const successLabel = `${zh ? "已复制" : "Copied"} · ${labelMap[field]}`;
+    try {
+      const res = await vaultStore.privateCopy(
+        { text: raw, target_entity_id: card.id, target_field: field, action: "private_copy", context: "overview" },
+        successLabel,
+        { id: leaseKey, durationMs: 30_000, label: labelMap[field] },
+      );
+      if (res?.copied !== true) {
+        showToast(zh ? "复制失败" : "Copy failed");
+      }
+    } catch (raw) {
+      const msg = raw && typeof raw === "object" && "message" in raw ? String((raw as { message: unknown }).message) : "";
+      showToast(msg || (zh ? "复制失败" : "Copy failed"));
+    }
   }
 
-  function copyContact(c: StripContactItem) {
+  async function copyContact(c: StripContactItem) {
     const leaseKey = `strip:contact:${c.id}`;
-    void privateCopy(
-      { text: c.rawValue, target_entity_id: c.id, target_field: c.kind, action: "private_copy", context: "overview" },
-      `${zh ? "已复制" : "Copied"} · ${c.kind === "email" ? (zh ? "邮箱" : "Email") : (zh ? "手机" : "Phone")} · 30s`,
-    ).catch(() => {
-      showToast(`${zh ? "已复制" : "Copied"} · ${c.kind === "email" ? (zh ? "邮箱" : "Email") : (zh ? "手机" : "Phone")} · 30s`);
-    });
-    claimClipboardLease(leaseKey, 30_000);
+    const kindLabel = c.kind === "email" ? (zh ? "邮箱" : "Email") : (zh ? "手机" : "Phone");
+    const successLabel = `${zh ? "已复制" : "Copied"} · ${kindLabel}`;
+    try {
+      const res = await vaultStore.privateCopy(
+        { text: c.rawValue, target_entity_id: c.id, target_field: c.kind, action: "private_copy", context: "overview" },
+        successLabel,
+        { id: leaseKey, durationMs: 30_000, label: kindLabel },
+      );
+      if (res?.copied !== true) {
+        showToast(zh ? "复制失败" : "Copy failed");
+      }
+    } catch (raw) {
+      const msg = raw && typeof raw === "object" && "message" in raw ? String((raw as { message: unknown }).message) : "";
+      showToast(msg || (zh ? "复制失败" : "Copy failed"));
+    }
   }
 </script>
 
@@ -195,7 +210,7 @@
               physicalState={card.physicalState}
               disabled={!isFront}
               onDrawClick={() => { activeCardIdx = idx; }}
-              onCopyField={(field) => handleCardFieldCopy(card, field)}
+              onCopyField={card.tail4 ? (field) => void handleCardFieldCopy(card, field) : undefined}
               leaseKeyFor={(field) => `card:${card.id}:${field}`}
             />
             <div class="pas-card-foot">

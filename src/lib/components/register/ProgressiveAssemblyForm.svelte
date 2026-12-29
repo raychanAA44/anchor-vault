@@ -8,7 +8,6 @@
     createPreviewIdentityOptions,
     hasTauriRuntime,
     vaultStore,
-    privateCopy,
     type RegistrationCollisionItem,
     type RegistrationDraftInput,
   } from "../../stores/vaultStore.svelte";
@@ -19,7 +18,7 @@
   } from "../../register/password";
   import { resolvePlatformPolicyDefaults } from "../../registry/platformPolicies";
   import { formatMaskedValue } from "../../vault/masking";
-  import { majorToMinor, minorToMajor } from "../../vault/billingLedger";
+  import { formatMajorInput, getCurrencyMinorDigits, majorToMinor, SUPPORTED_CURRENCIES } from "../../vault/billingLedger";
   import type { CurrencyCode, DomainExtraFieldKey, PlatformSpec } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import PaymentCardInput from "../shared/PaymentCardInput.svelte";
@@ -56,6 +55,10 @@
 
   const zh = $derived(appState.lang === "zh");
   const isFullMask = $derived(appState.maskingMode === "full" || appState.mask);
+  const billingCurrencyOptions = SUPPORTED_CURRENCIES.map((c) => ({ value: c, label: c }));
+  const billingAmountStep = $derived(
+    getCurrencyMinorDigits(draft.billingCurrency ?? "USD") === 0 ? "1" : "0.01",
+  );
 
   const policy = $derived.by(() => {
     if (!platform) return null;
@@ -341,9 +344,18 @@
 
   async function handleCopyPwd(): Promise<void> {
     if (isFullMask || !draft.passwordValue) return;
-    await privateCopy({ text: draft.passwordValue, context: "vault" }, zh ? "密码已复制 · 30s" : "Copied · 30s").catch(() => {
-      showToast(zh ? "密码已复制 · 30s" : "Copied · 30s");
-    });
+    try {
+      const res = await vaultStore.privateCopy(
+        { text: draft.passwordValue, context: "vault" },
+        zh ? "密码已复制" : "Copied",
+        { id: "register:draft:password", durationMs: 30_000, label: "password" },
+      );
+      if (res?.copied !== true) {
+        showToast(zh ? "复制失败" : "Copy failed");
+      }
+    } catch {
+      showToast(zh ? "复制失败" : "Copy failed");
+    }
   }
 
   function handlePhoneChange(phoneId: string): void {
@@ -797,20 +809,15 @@
             class="f-in"
             value={draft.billingCurrency ?? "USD"}
             onchange={(v) => onUpdateDraft({ billingCurrency: v as CurrencyCode })}
-            options={[
-              { value: "USD", label: "USD" },
-              { value: "CNY", label: "CNY" },
-              { value: "EUR", label: "EUR" },
-              { value: "JPY", label: "JPY" },
-            ]}
+            options={billingCurrencyOptions}
             ariaLabel={zh ? "计费币种" : "Billing currency"}
           />
           <input
             type="number"
             min="0"
-            step="0.01"
+            step={billingAmountStep}
             class="f-in f-mono"
-            value={draft.billingAmountMinor ? minorToMajor(draft.billingAmountMinor, draft.billingCurrency ?? "USD").toString() : ""}
+            value={draft.billingAmountMinor ? formatMajorInput(draft.billingAmountMinor, draft.billingCurrency ?? "USD") : ""}
             oninput={(e) => {
               const v = parseFloat((e.currentTarget as HTMLInputElement).value);
               onUpdateDraft({ billingAmountMinor: Number.isFinite(v) && v > 0 ? majorToMinor(v, draft.billingCurrency ?? "USD") : undefined });

@@ -12,7 +12,6 @@
   import {
     hasTauriRuntime,
     vaultStore,
-    privateCopy,
     createAppealFromMail,
     discoverUnmanagedAccounts,
     fetchMailRemoteImages,
@@ -283,17 +282,26 @@
     }
     const blob = signals?.otp_blob_id;
     if (!blob || !selectedItem) return;
-    await privateCopy(
-      {
-        cold_blob_id: blob,
-        target_entity_id: selectedItem.message.mailbox_entity_id,
-        target_field: "verification_code",
-        action: "totp_copy",
-        kind: "otp_copy",
-        context: "mail_hub",
-      },
-      t("copied"),
-    );
+    try {
+      const res = await vaultStore.privateCopy(
+        {
+          cold_blob_id: blob,
+          target_entity_id: selectedItem.message.mailbox_entity_id,
+          target_field: "verification_code",
+          action: "totp_copy",
+          kind: "otp_copy",
+          context: "mail_hub",
+        },
+        t("copied"),
+        { id: `mail:sig:${selectedItem.message.id}`, durationMs: 30_000, label: "otp" },
+      );
+      if (res?.copied !== true) {
+        showToast(appState.lang === "zh" ? "复制失败" : "Copy failed");
+      }
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   async function copyText(text: string, label: string): Promise<void> {
@@ -302,17 +310,26 @@
       showToast(t("mask_blocked"));
       return;
     }
-    await privateCopy(
-      {
-        text,
-        target_entity_id: selectedItem?.message.mailbox_entity_id,
-        target_field: label === "link" ? "confirm_link" : "ticket_no",
-        action: "field_restore",
-        kind: "field_restore",
-        context: "mail_hub",
-      },
-      t("copied"),
-    );
+    try {
+      const res = await vaultStore.privateCopy(
+        {
+          text,
+          target_entity_id: selectedItem?.message.mailbox_entity_id,
+          target_field: label === "link" ? "confirm_link" : "ticket_no",
+          action: "field_restore",
+          kind: "field_restore",
+          context: "mail_hub",
+        },
+        t("copied"),
+        { id: `mail:field:${selectedItem?.message.id ?? "none"}:${label}`, durationMs: 30_000, label },
+      );
+      if (res?.copied !== true) {
+        showToast(appState.lang === "zh" ? "复制失败" : "Copy failed");
+      }
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   async function appealFromMail(ticket?: string, code?: string): Promise<void> {

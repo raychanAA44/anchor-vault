@@ -80,6 +80,95 @@ fn normalize_currency(raw: &str) -> Option<String> {
     }
 }
 
+fn header_currency_hint(raw: &str) -> Option<String> {
+    let upper = raw.to_ascii_uppercase();
+    let chars: Vec<char> = upper.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if chars[idx].is_ascii_alphabetic() {
+            let start = idx;
+            while idx < chars.len() && chars[idx].is_ascii_alphabetic() {
+                idx += 1;
+            }
+            if idx - start == 3 {
+                let token: String = chars[start..idx].iter().collect();
+                if let Some(code) = normalize_currency(&token) {
+                    return Some(code);
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn detect_header_currency(header_line: &str) -> Option<String> {
+    if let Some(code) = header_currency_hint(header_line) {
+        return Some(code);
+    }
+    amount_cell_currency(header_line, None, true)
+}
+
+fn amount_cell_currency(
+    raw: &str,
+    context_currency: Option<&str>,
+    chinese_header: bool,
+) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    for (symbol, code) in [
+        ("JP¥", "JPY"),
+        ("JP￥", "JPY"),
+        ("HK$", "HKD"),
+        ("HK＄", "HKD"),
+        ("NT$", "TWD"),
+        ("NT＄", "TWD"),
+        ("US$", "USD"),
+        ("US＄", "USD"),
+        ("S$", "SGD"),
+        ("S＄", "SGD"),
+        ("A$", "AUD"),
+        ("A＄", "AUD"),
+        ("C$", "CAD"),
+        ("C＄", "CAD"),
+    ] {
+        if upper.contains(symbol) {
+            return Some(code.to_string());
+        }
+    }
+    if let Some(code) = header_currency_hint(raw) {
+        return Some(code);
+    }
+    if upper.contains('£') {
+        return Some("GBP".to_string());
+    }
+    if upper.contains('€') {
+        return Some("EUR".to_string());
+    }
+    if upper.contains('₩') {
+        return Some("KRW".to_string());
+    }
+    if upper.contains('$') || upper.contains('＄') {
+        return Some("USD".to_string());
+    }
+    if upper.contains('¥') || upper.contains('￥') {
+        if context_currency == Some("JPY") {
+            return Some("JPY".to_string());
+        }
+        if context_currency == Some("CNY") || chinese_header {
+            return Some("CNY".to_string());
+        }
+        return None;
+    }
+    if upper.contains('元') || upper.contains('圆') || upper.contains('圓') {
+        return Some("CNY".to_string());
+    }
+    None
+}
+
 fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -378,6 +467,7 @@ struct CsvColumns {
     fit_id: Option<usize>,
     amount_is_expense: bool,
     amount_is_income: bool,
+    amount_header_currency: Option<String>,
 }
 
 fn parse_csv_header(fields: &[&str]) -> Option<CsvColumns> {
@@ -389,6 +479,7 @@ fn parse_csv_header(fields: &[&str]) -> Option<CsvColumns> {
     let mut fit_id = None;
     let mut amount_is_expense = false;
     let mut amount_is_income = false;
+    let mut amount_header_currency = None;
     for (idx, raw) in fields.iter().enumerate() {
         let h = norm_header(raw);
         if h.is_empty() {
@@ -447,6 +538,7 @@ fn parse_csv_header(fields: &[&str]) -> Option<CsvColumns> {
                 || h.contains("outflow")
                 || h.contains("expense");
             amount_is_income = h.contains("收入") || h.contains("credit");
+            amount_header_currency = header_currency_hint(raw);
             continue;
         }
         if currency.is_none() && (h.contains("币种") || h.contains("currency") || h == "货币") {
@@ -472,6 +564,7 @@ fn parse_csv_header(fields: &[&str]) -> Option<CsvColumns> {
         fit_id,
         amount_is_expense,
         amount_is_income,
+        amount_header_currency,
     })
 }
 
@@ -513,15 +606,11 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
             "STATEMENT_HEADER_NOT_FOUND",
         )
     })?;
-    let header_currency = if header_line.contains('元') {
-        Some("CNY".to_string())
-    } else {
-        None
-    };
-    let fallback_currency = currency_hint
-        .and_then(normalize_currency)
-        .or(header_currency)
-        .unwrap_or_else(|| "CNY".to_string());
+    let header_currency = detect_header_currency(&header_line);
+    let hint_currency = currency_hint.and_then(normalize_currency);
+    let chinese_header = header_line
+        .chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
 
     let mut transactions = Vec::new();
     for fields in records {
@@ -533,8 +622,32 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         let Some(date) = normalize_date(get(Some(columns.date))) else {
             continue;
         };
+        let amount_raw = get(Some(columns.amount));
+        if amount_raw.is_empty() {
+            continue;
+        }
+        let context_currency = columns
+            .amount_header_currency
+            .as_deref()
+            .or(header_currency.as_deref())
+            .or(hint_currency.as_deref());
         let currency = match get(columns.currency) {
-            "" => fallback_currency.clone(),
+            "" => {
+                if let Some(code) = amount_cell_currency(amount_raw, context_currency, chinese_header) {
+                    code
+                } else if let Some(code) = columns.amount_header_currency.clone() {
+                    code
+                } else if let Some(code) = header_currency.clone() {
+                    code
+                } else if let Some(code) = hint_currency.clone() {
+                    code
+                } else {
+                    return Err(stmt_error(
+                        "CSV 未提供币种：请在金额或表头标注币种，或显式选择默认币种",
+                        "STATEMENT_CURRENCY_REQUIRED",
+                    ));
+                }
+            }
             raw => normalize_currency(raw).ok_or_else(|| {
                 stmt_error(
                     format!("CSV 币种不受支持: {raw}"),
@@ -542,10 +655,6 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
                 )
             })?,
         };
-        let amount_raw = get(Some(columns.amount));
-        if amount_raw.is_empty() {
-            continue;
-        }
         let Some(parsed_amount) = parse_signed_amount_minor(amount_raw, &currency) else {
             continue;
         };
@@ -987,5 +1096,73 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("STATEMENT_FORMAT_UNSUPPORTED"));
+    }
+
+    #[test]
+    fn csv_currency_symbols_and_header_iso_codes_are_inferred() {
+        let dollar = "Date,Description,Amount\n2026-01-02,NETFLIX,$15.99\n";
+        let parsed = parse_statement_with_bills(dollar.as_bytes(), &[], None).unwrap();
+        assert_eq!(parsed.transactions[0].currency, "USD");
+        assert_eq!(parsed.transactions[0].amount_minor, 1599);
+
+        for (csv, expected) in [
+            ("Date,Description,Amount\n2026-01-02,Shop,12.34 USD\n", "USD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,JP¥1200\n", "JPY"),
+            ("Date,Description,Amount\n2026-01-02,Shop,HK$12.34\n", "HKD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,S$12.34\n", "SGD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,A$12.34\n", "AUD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,C$12.34\n", "CAD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,NT$120\n", "TWD"),
+            ("Date,Description,Amount\n2026-01-02,Shop,£12.34\n", "GBP"),
+            ("Date,Description,Amount\n2026-01-02,Shop,€12.34\n", "EUR"),
+            ("Date,Description,Amount\n2026-01-02,Shop,₩15000\n", "KRW"),
+            ("Date,Description,Amount\n2026-01-02,Shop,12.34 CHF\n", "CHF"),
+            ("Date,Description,Amount\n2026-01-02,Shop,12.34 RMB\n", "CNY"),
+            ("Date,Description,Amount (USD)\n2026-01-02,Shop,12.34\n", "USD"),
+            ("Date,Description,金额(JPY)\n2026-01-02,Shop,¥1200\n", "JPY"),
+            ("Date,Description,Amount (JP¥)\n2026-01-02,Shop,1200\n", "JPY"),
+            ("交易日期,商户,金额\n2026-01-02,商店,¥1200\n", "CNY"),
+            ("交易日期,商户,金额（元）\n2026-01-02,商店,12.34\n", "CNY"),
+        ] {
+            let parsed = parse_statement_with_bills(csv.as_bytes(), &[], None)
+                .unwrap_or_else(|err| panic!("csv={csv} err={err:?}"));
+            assert_eq!(
+                parsed.transactions[0].currency, expected,
+                "csv={csv} currency={}",
+                parsed.transactions[0].currency
+            );
+        }
+    }
+
+    #[test]
+    fn csv_without_currency_signal_requires_explicit_hint() {
+        let csv = "Date,Description,Amount\n2026-01-02,Shop,12.34\n";
+        let err = parse_statement_with_bills(csv.as_bytes(), &[], None).unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("STATEMENT_CURRENCY_REQUIRED"));
+        let ok = parse_statement_with_bills(csv.as_bytes(), &[], Some("EUR")).unwrap();
+        assert_eq!(ok.transactions[0].currency, "EUR");
+        assert_eq!(ok.transactions[0].amount_minor, 1234);
+
+        let unknown_col = "Date,Description,Amount,Currency\n2026-01-02,Shop,12.34,XXX\n";
+        let err = parse_statement_with_bills(unknown_col.as_bytes(), &[], None).unwrap_err();
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("STATEMENT_CURRENCY_UNSUPPORTED")
+        );
+    }
+
+    #[test]
+    fn csv_ambiguous_yen_symbol_requires_chinese_header_or_hint() {
+        let english_yen = "Date,Description,Amount\n2026-01-02,Shop,¥1200\n";
+        let err = parse_statement_with_bills(english_yen.as_bytes(), &[], None).unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("STATEMENT_CURRENCY_REQUIRED"));
+
+        let jpy = parse_statement_with_bills(english_yen.as_bytes(), &[], Some("JPY")).unwrap();
+        assert_eq!(jpy.transactions[0].currency, "JPY");
+        assert_eq!(jpy.transactions[0].amount_minor, 1200);
+
+        let cny = parse_statement_with_bills(english_yen.as_bytes(), &[], Some("CNY")).unwrap();
+        assert_eq!(cny.transactions[0].currency, "CNY");
+        assert_eq!(cny.transactions[0].amount_minor, 120_000);
     }
 }

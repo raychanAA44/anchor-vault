@@ -7,7 +7,7 @@
   import RecoveryKitBody from "@mobile/vault/RecoveryKitBody.svelte";
   import { vaultStore, getAccountFieldHistory, getAccountSubscription, updateEntityField, upsertSubscription } from "@shared/stores/vaultStore.svelte";
   import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
-  import { formatMajorInput, majorToMinor } from "@shared/vault/billingLedger";
+  import { formatMajorInput, getCurrencyMinorDigits, majorToMinor, SUPPORTED_CURRENCIES } from "@shared/vault/billingLedger";
   import { SecretActionPill } from "@anchor/shared-ui";
   import { formatMaskedValue } from "@shared/vault/masking";
   import type { BillingCycle, CurrencyCode } from "@shared/types";
@@ -16,9 +16,7 @@
   import { copySensitiveToClipboard, triggerHaptic } from "@mobile/native/androidBridge";
 
   type SubView = "overview" | "edit" | "sub_edit" | "rebind" | "recovery";
-  const CURRENCY_OPTS: { id: string; label: string }[] = [
-    { id: "USD", label: "USD" }, { id: "CNY", label: "CNY" }, { id: "EUR", label: "EUR" }, { id: "JPY", label: "JPY" }, { id: "HKD", label: "HKD" },
-  ];
+  const CURRENCY_OPTS: { id: string; label: string }[] = SUPPORTED_CURRENCIES.map((c) => ({ id: c, label: c }));
   const CYCLE_OPTS: { id: string; label: string }[] = [
     { id: "monthly", label: "/月" }, { id: "yearly", label: "/年" }, { id: "quarterly", label: "/季" },
   ];
@@ -53,6 +51,14 @@
   let subAmountYuan = $state("20");
   let subCycle = $state<BillingCycle>("monthly");
   let subCurrency = $state<CurrencyCode>("USD");
+  const subAmountStep = $derived(getCurrencyMinorDigits(subCurrency) === 0 ? "1" : "0.01");
+
+  function setSubCurrency(id: string): void {
+    const next = id as CurrencyCode;
+    const parsed = Number.parseFloat(subAmountYuan);
+    subCurrency = next;
+    if (Number.isFinite(parsed)) subAmountYuan = formatMajorInput(majorToMinor(parsed, next), next);
+  }
 
   function resetDrafts(): void {
     if (!account) return;
@@ -294,12 +300,12 @@ testId="account-detail-sheet"
 {:else if subView === "sub_edit"}
 <div class="space-y-3 rounded-[var(--mr-card,24px)] p-3.5 d-card" data-detail-sub-form>
 <div class="space-y-1.5">
-<label class="d-label" for="ed-sub-amount">订阅金额（元）</label>
-<input id="ed-sub-amount" type="number" step="0.01" bind:value={subAmountYuan} class="d-input text-[13px] mono" data-detail-sub-amount />
+<label class="d-label" for="ed-sub-amount">订阅金额</label>
+<input id="ed-sub-amount" type="number" step={subAmountStep} bind:value={subAmountYuan} class="d-input text-[13px] mono" data-detail-sub-amount />
 </div>
 <div class="space-y-1.5">
 <div class="d-label">币种</div>
-<ConnectedButtonGroup options={CURRENCY_OPTS} value={subCurrency} onChange={(id) => (subCurrency = id as CurrencyCode)} ariaLabel="订阅币种" testId="detail-sub-currency" />
+<ConnectedButtonGroup options={CURRENCY_OPTS} value={subCurrency} onChange={setSubCurrency} ariaLabel="订阅币种" testId="detail-sub-currency" />
 </div>
 <div class="space-y-1.5">
 <div class="d-label">计费周期</div>

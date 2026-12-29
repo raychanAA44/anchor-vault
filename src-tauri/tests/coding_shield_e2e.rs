@@ -564,6 +564,22 @@ fn git_cmd(repo: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+fn git_head(repo: &std::path::Path) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run git rev-parse HEAD");
+    assert!(
+        out.status.success(),
+        "git rev-parse HEAD failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn verify_git_pre_commit_and_hook(bridge_bin: &std::path::Path) {
     use std::fs;
 
@@ -646,7 +662,7 @@ fn verify_git_pre_commit_and_hook(bridge_bin: &std::path::Path) {
     init_git_repo(&repo3);
     let hook_path = repo3.join(".git").join("hooks").join("pre-commit");
     fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
-    let user_script = "#!/bin/sh\necho user-pre-commit\n";
+    let user_script = "#!/bin/sh\necho user-pre-commit\nexit 0\n";
     fs::write(&hook_path, user_script).unwrap();
     let install1 = Command::new(bridge_bin)
         .arg("--install-git-hook")
@@ -664,6 +680,87 @@ fn verify_git_pre_commit_and_hook(bridge_bin: &std::path::Path) {
     );
     assert!(installed.contains("echo user-pre-commit"));
     assert!(installed.contains("--git-pre-commit"));
+    let begin_idx = installed
+        .find("# ANCHOR_VAULT_GIT_PRE_COMMIT_BEGIN")
+        .expect("begin marker");
+    let legacy_exit_idx = installed.find("exit 0").expect("legacy exit 0");
+    assert!(
+        begin_idx < legacy_exit_idx,
+        "Anchor Vault guard fence must run before legacy user hook exit 0"
+    );
+    assert!(
+        installed.contains("commit blocked (Fail-Closed)"),
+        "missing bridge must emit explicit Fail-Closed stderr notice"
+    );
+    assert!(
+        installed.contains("exit 2"),
+        "missing bridge must block commit with non-zero exit 2"
+    );
+    git_cmd(&repo3, &["config", "user.name", "Anchor E2E"]);
+    git_cmd(&repo3, &["config", "user.email", "e2e@anchor.invalid"]);
+    git_cmd(&repo3, &["config", "commit.gpgsign", "false"]);
+    fs::create_dir_all(repo3.join("src")).unwrap();
+    fs::write(repo3.join("src/clean.txt"), "clean\n").unwrap();
+    git_cmd(&repo3, &["add", "src/clean.txt"]);
+    let clean_commit = Command::new("git")
+        .arg("-C")
+        .arg(&repo3)
+        .args(["commit", "--no-gpg-sign", "-m", "clean"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run clean git commit");
+    assert!(
+        clean_commit.status.success(),
+        "clean commit must pass guard: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean_commit.stdout),
+        String::from_utf8_lossy(&clean_commit.stderr)
+    );
+    let clean_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&clean_commit.stdout),
+        String::from_utf8_lossy(&clean_commit.stderr)
+    );
+    assert!(
+        clean_output.contains("user-pre-commit"),
+        "legacy user hook body must still execute after guard passes: {clean_output}"
+    );
+    let head_before_redteam = git_head(&repo3);
+    fs::write(
+        repo3.join("src/redteam_secret.txt"),
+        "AWS=AKIAIOSFODNN7REALKEY\n",
+    )
+    .unwrap();
+    git_cmd(&repo3, &["add", "src/redteam_secret.txt"]);
+    let blocked_commit = Command::new("git")
+        .arg("-C")
+        .arg(&repo3)
+        .args(["commit", "--no-gpg-sign", "-m", "redteam"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run blocked git commit");
+    assert!(
+        !blocked_commit.status.success(),
+        "legacy exit 0 must not bypass Anchor Vault pre-commit guard"
+    );
+    let blocked_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&blocked_commit.stdout),
+        String::from_utf8_lossy(&blocked_commit.stderr)
+    );
+    assert!(
+        blocked_output.contains("secret_leak")
+            || blocked_output.contains("redteam_secret.txt"),
+        "blocked commit must report staged secret finding: {blocked_output}"
+    );
+    assert!(
+        !blocked_output.contains("user-pre-commit"),
+        "legacy hook body must not execute before guard blocks: {blocked_output}"
+    );
+    assert_eq!(
+        git_head(&repo3),
+        head_before_redteam,
+        "blocked commit must not advance HEAD"
+    );
     let install2 = Command::new(bridge_bin)
         .arg("--install-git-hook")
         .arg("--repo")
@@ -685,11 +782,97 @@ fn verify_git_pre_commit_and_hook(bridge_bin: &std::path::Path) {
         .expect("uninstall git hook");
     assert_eq!(uninstall.status.code(), Some(0));
     let restored = fs::read_to_string(&hook_path).unwrap();
-    assert!(restored.contains("echo user-pre-commit"));
+    assert_eq!(
+        restored, user_script,
+        "uninstall must restore original user hook byte-for-byte"
+    );
     assert!(!restored.contains("# ANCHOR_VAULT_GIT_PRE_COMMIT_BEGIN"));
 
+    // 缺桥 Fail-Closed 红队：桥二进制不存在时真实 git commit 必须被阻断且不推进 HEAD。
+    git_cmd(&repo3, &["reset", "-q"]);
+    let missing_bridge = repo3.join("missing-anchor-mcp-bridge.exe");
+    let missing_bridge_posix = missing_bridge.to_string_lossy().replace('\\', "/");
+    let missing_hook = anchor_shield_core::render_installed_pre_commit_hook(
+        Some(user_script),
+        std::path::Path::new(&missing_bridge_posix),
+    );
+    fs::write(&hook_path, missing_hook).unwrap();
+    fs::write(repo3.join("src/clean2.txt"), "clean2\n").unwrap();
+    git_cmd(&repo3, &["add", "src/clean2.txt"]);
+    let head_before_missing = git_head(&repo3);
+    let missing_commit = Command::new("git")
+        .arg("-C")
+        .arg(&repo3)
+        .args(["commit", "--no-gpg-sign", "-m", "missing-bridge"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run commit with missing bridge");
+    assert!(
+        !missing_commit.status.success(),
+        "missing bridge must block git commit (Fail-Closed)"
+    );
+    let missing_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing_commit.stdout),
+        String::from_utf8_lossy(&missing_commit.stderr)
+    );
+    assert!(
+        missing_output.contains("commit blocked (Fail-Closed)"),
+        "missing bridge must emit explicit Fail-Closed stderr notice: {missing_output}"
+    );
+    assert!(
+        !missing_output.contains("user-pre-commit"),
+        "missing bridge must block before legacy hook body: {missing_output}"
+    );
+    assert_eq!(
+        git_head(&repo3),
+        head_before_missing,
+        "missing bridge commit must not advance HEAD"
+    );
+
+    for raw in [
+        "cmd.exe.",
+        "C:\\Windows\\System32\\cmd.exe.",
+        "pwsh.exe .",
+        "cmd.exe:stream",
+    ] {
+        assert!(
+            anchor_shield_core::validate_allowed_program(raw).is_err(),
+            "trailing-dot/space/ADS shell variant must be rejected: {raw}"
+        );
+        let out = Command::new(bridge_bin)
+            .args([
+                "--inject-env",
+                "TOKEN=av://entity_redteam/password",
+                "--",
+                raw,
+                "/c",
+                "echo",
+                "SHELL_RAN",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run bridge --inject-env shell variant redteam");
+        assert!(
+            !out.status.success(),
+            "sidecar --inject-env must reject shell variant {raw}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains("SHELL_RAN"),
+            "shell variant {raw} must never spawn: stdout={stdout}"
+        );
+        assert!(
+            stderr.contains("Shell")
+                || stderr.contains("ADS")
+                || stderr.contains("must not contain ':'"),
+            "shell variant {raw} must be rejected by validation: stderr={stderr}"
+        );
+    }
+
     for dir in [repo, repo2, non_repo, repo3] {
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

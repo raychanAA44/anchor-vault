@@ -23,7 +23,6 @@
     getActiveMailOtp,
     listMailboxAccounts,
     setActiveMailOtp,
-    privateCopy,
     mailOAuthRefresh,
     listProxyNodeDetails,
   } from "../stores/vaultStore.svelte";
@@ -215,17 +214,26 @@
     }
     const ref = item.message.verification_code_ref;
     if (!ref) return;
-    await privateCopy(
-      {
-        cold_blob_id: ref.cold_blob_id,
-        target_entity_id: item.message.mailbox_entity_id,
-        target_field: "verification_code",
-        action: "totp_copy",
-        kind: "otp_copy",
-        context: "mail_hub",
-      },
-      t("copied"),
-    );
+    try {
+      const res = await vaultStore.privateCopy(
+        {
+          cold_blob_id: ref.cold_blob_id,
+          target_entity_id: item.message.mailbox_entity_id,
+          target_field: "verification_code",
+          action: "totp_copy",
+          kind: "otp_copy",
+          context: "mail_hub",
+        },
+        t("copied"),
+        { id: `mail:row:${item.message.id}`, durationMs: 30_000, label: "otp" },
+      );
+      if (res?.copied !== true) {
+        showToast(appState.lang === "zh" ? "复制失败" : "Copy failed");
+      }
+    } catch (raw) {
+      const err = raw as { message?: string };
+      showToast(err?.message ?? (appState.lang === "zh" ? "复制失败" : "Copy failed"));
+    }
   }
 
   function mailboxAddressFor(item: MailMessageListItem | null): string {
