@@ -3555,6 +3555,8 @@ pub enum ImportSourceFormat {
     Onepassword1pux,
     BitwardenJson,
     ChromeCsv,
+    KeepassKdbx,
+    ProtonPassJson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3607,12 +3609,27 @@ pub struct ImportSampleRow {
     pub cells: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportProbeRequest {
     pub file_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_hint: Option<ImportSourceFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_path: Option<String>,
+}
+
+impl std::fmt::Debug for ImportProbeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportProbeRequest")
+            .field("file_path", &self.file_path)
+            .field("format_hint", &self.format_hint)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("key_file_path", &self.key_file_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3628,9 +3645,11 @@ pub struct ImportProbeResponse {
     pub total_rows: u64,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub requires_passphrase: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportPreviewRequest {
     pub file_path: String,
@@ -3639,6 +3658,23 @@ pub struct ImportPreviewRequest {
     pub column_mappings: Vec<ImportColumnMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_path: Option<String>,
+}
+
+impl std::fmt::Debug for ImportPreviewRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportPreviewRequest")
+            .field("file_path", &self.file_path)
+            .field("format", &self.format)
+            .field("column_mappings", &self.column_mappings)
+            .field("default_group_id", &self.default_group_id)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("key_file_path", &self.key_file_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -3755,7 +3791,7 @@ pub struct ImportPreviewResponse {
     pub validation_errors: Vec<ImportRowFailure>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportCommitRequest {
     pub file_path: String,
@@ -3770,6 +3806,26 @@ pub struct ImportCommitRequest {
     pub row_overrides: BTreeMap<String, ImportConflictPolicy>,
     #[serde(default)]
     pub excluded_row_numbers: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file_path: Option<String>,
+}
+
+impl std::fmt::Debug for ImportCommitRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportCommitRequest")
+            .field("file_path", &self.file_path)
+            .field("format", &self.format)
+            .field("column_mappings", &self.column_mappings)
+            .field("default_group_id", &self.default_group_id)
+            .field("cluster_policies", &self.cluster_policies)
+            .field("row_overrides", &self.row_overrides)
+            .field("excluded_row_numbers", &self.excluded_row_numbers)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| "<redacted>"))
+            .field("key_file_path", &self.key_file_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

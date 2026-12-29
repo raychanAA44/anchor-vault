@@ -3483,6 +3483,8 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
     assert_roundtrip(&ImportProbeRequest {
         file_path: "D:\\imports\\sample.1pux".to_string(),
         format_hint: Some(ImportSourceFormat::Onepassword1pux),
+        passphrase: None,
+        key_file_path: None,
     });
     assert_roundtrip(&ImportProbeResponse {
         detected_format: ImportSourceFormat::Onepassword1pux,
@@ -3494,12 +3496,15 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
         }],
         total_rows: 10,
         warnings: vec![],
+        requires_passphrase: false,
     });
     assert_roundtrip(&ImportPreviewRequest {
         file_path: "D:\\imports\\sample.csv".to_string(),
         format: ImportSourceFormat::Csv,
         column_mappings: mappings.clone(),
         default_group_id: Some("grp_primary".to_string()),
+        passphrase: None,
+        key_file_path: None,
     });
     let failure = ImportRowFailure {
         row_number: 3,
@@ -3563,6 +3568,8 @@ fn p3b_contract_freeze_and_0006_schema_parity() {
         cluster_policies,
         row_overrides,
         excluded_row_numbers: vec![9],
+        passphrase: None,
+        key_file_path: None,
     });
     assert_roundtrip(&ImportCommitResponse {
         batch_id: "imp_01".to_string(),

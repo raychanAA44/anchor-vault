@@ -357,6 +357,8 @@ pub fn source_format_key(format: ImportSourceFormat) -> String {
         ImportSourceFormat::Onepassword1pux => "onepassword_1pux".to_string(),
         ImportSourceFormat::BitwardenJson => "bitwarden_json".to_string(),
         ImportSourceFormat::ChromeCsv => "chrome_csv".to_string(),
+        ImportSourceFormat::KeepassKdbx => "keepass_kdbx".to_string(),
+        ImportSourceFormat::ProtonPassJson => "proton_pass_json".to_string(),
     }
 }
 

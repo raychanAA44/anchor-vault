@@ -110,7 +110,14 @@
     };
   });
 
-  const FORMATS: ImportSourceFormat[] = ["csv", "onepassword_1pux", "bitwarden_json", "chrome_csv"];
+  const FORMATS: ImportSourceFormat[] = [
+    "csv",
+    "onepassword_1pux",
+    "bitwarden_json",
+    "chrome_csv",
+    "keepass_kdbx",
+    "proton_pass_json",
+  ];
 
   const TARGET_FIELDS: ImportTargetField[] = [
     "ignore", "entity_type", "display_name", "platform_name", "login_url",
@@ -193,12 +200,16 @@
     if (f === "csv") return zh ? "通用 CSV" : "Generic CSV";
     if (f === "onepassword_1pux") return "1Password (.1pux)";
     if (f === "bitwarden_json") return "Bitwarden (.json)";
+    if (f === "keepass_kdbx") return "KeePass (.kdbx)";
+    if (f === "proton_pass_json") return "Proton Pass (.json / .zip)";
     return "Chrome (.csv)";
   }
 
   function pickFilters(f: ImportSourceFormat): { name: string; extensions: string[] }[] {
     if (f === "onepassword_1pux") return [{ name: "1Password", extensions: ["1pux"] }];
     if (f === "bitwarden_json") return [{ name: "JSON", extensions: ["json"] }];
+    if (f === "keepass_kdbx") return [{ name: "KeePass", extensions: ["kdbx"] }];
+    if (f === "proton_pass_json") return [{ name: "Proton Pass", extensions: ["json", "zip"] }];
     return [{ name: "CSV", extensions: ["csv"] }];
   }
 
@@ -211,6 +222,7 @@
   let view = $state<"wizard" | "history">("wizard");
   let step = $state(1);
   let format = $state<ImportSourceFormat>("csv");
+  let formatTouched = $state(false);
   let filePath = $state("");
   let mappings = $state<ImportColumnMapping[]>([]);
   let probeRes = $state<ImportProbeResponse | null>(null);
@@ -230,6 +242,27 @@
   let stepError = $state<string | null>(null);
   let undoSecs = $state(0);
   let undoTimer: ReturnType<typeof setInterval> | null = null;
+  let kdbxPassphrase = $state("");
+  let kdbxKeyFilePath = $state("");
+  const needsKdbxCredentials = $derived(
+    format === "keepass_kdbx" && (probeRes?.requires_passphrase ?? false),
+  );
+
+  function clearKdbxCredentials(): void {
+    kdbxPassphrase = "";
+    kdbxKeyFilePath = "";
+  }
+
+  function kdbxPassphraseForRequest(): string | undefined {
+    if (format !== "keepass_kdbx" || kdbxPassphrase === "") return undefined;
+    return kdbxPassphrase;
+  }
+
+  function kdbxKeyFileForRequest(): string | undefined {
+    if (format !== "keepass_kdbx") return undefined;
+    const trimmed = kdbxKeyFilePath.trim();
+    return trimmed === "" ? undefined : trimmed;
+  }
 
   const allIgnored = $derived(mappings.length > 0 && mappings.every((m) => m.target_field === "ignore"));
   const clusterGroups = $derived(
@@ -341,8 +374,26 @@
     busy = "probe";
     stepError = null;
     try {
-      const res = await importProbeFile({ file_path: path, format_hint: format });
+      const res = await importProbeFile({
+        file_path: path,
+        format_hint: formatTouched ? format : undefined,
+        passphrase: kdbxPassphraseForRequest(),
+        key_file_path: kdbxKeyFileForRequest(),
+      });
       probeRes = res;
+      if (format !== res.detected_format) {
+        clearKdbxCredentials();
+        format = res.detected_format;
+      }
+      if (res.requires_passphrase) {
+        mappings = [];
+        preview = null;
+        commitRes = null;
+        day1Diagnosis = null;
+        undoResult = null;
+        step = 1;
+        return;
+      }
       mappings = res.suggested_mappings.map((m) => ({ ...m }));
       preview = null;
       commitRes = null;
@@ -372,6 +423,8 @@
         format,
         column_mappings: mappings,
         default_group_id: defaultGroupId || undefined,
+        passphrase: kdbxPassphraseForRequest(),
+        key_file_path: kdbxKeyFileForRequest(),
       });
       preview = res;
       const init: Record<string, ImportConflictPolicy> = {};
@@ -423,6 +476,8 @@
         cluster_policies: clusterPolicies,
         row_overrides: rowOverrides,
         excluded_row_numbers: [...excluded],
+        passphrase: kdbxPassphraseForRequest(),
+        key_file_path: kdbxKeyFileForRequest(),
       });
       commitRes = res;
       day1Diagnosis = null;
@@ -523,6 +578,7 @@
         untrack(() => {
           clearUndoTimer();
           day1Diagnosis = null;
+          clearKdbxCredentials();
         });
       }
       return;
@@ -540,6 +596,7 @@
 
   onDestroy(() => {
     clearUndoTimer();
+    clearKdbxCredentials();
   });
 </script>
 
@@ -638,7 +695,7 @@
             <div class="iw-sec-title">{zh ? "来源格式" : "Source format"}</div>
             <div class="seg iw-formats" role="group" aria-label={zh ? "来源格式" : "Source format"}>
               {#each FORMATS as f (f)}
-                <button class="seg-b" class:on={format === f} onclick={() => { format = f; }}>{formatLabel(f)}</button>
+                <button class="seg-b" class:on={format === f} onclick={() => { formatTouched = true; if (format !== f) { clearKdbxCredentials(); probeRes = null; } format = f; }}>{formatLabel(f)}</button>
               {/each}
             </div>
           </section>
@@ -648,8 +705,22 @@
               <input class="btn btn-xs iw-path" placeholder={zh ? "粘贴或选择文件路径" : "Paste or pick a file path"} bind:value={filePath} aria-label={zh ? "导入文件路径" : "Import file path"} />
               <button class="btn btn-xs" onclick={() => { void pickImportFile(); }}>{zh ? "选择导入文件" : "Pick file"}</button>
             </div>
-            <div class="iw-hint">{zh ? "支持 CSV（.csv）、1Password（.1pux）、Bitwarden（.json）、Chrome（.csv）文件，也可直接粘贴路径。" : "Supports CSV (.csv), 1Password (.1pux), Bitwarden (.json), and Chrome (.csv) files, or paste a file path directly."}</div>
+            <div class="iw-hint">{zh ? "支持 CSV（.csv）、1Password（.1pux）、Bitwarden（.json）、Chrome（.csv）、KeePass（.kdbx）、Proton Pass（.json / .zip / .csv）文件，也可直接粘贴路径。" : "Supports CSV (.csv), 1Password (.1pux), Bitwarden (.json), Chrome (.csv), KeePass (.kdbx), and Proton Pass (.json / .zip / .csv) files, or paste a file path directly."}</div>
           </section>
+          {#if format === "keepass_kdbx"}
+            <section class="iw-sec">
+              <div class="iw-sec-title">{zh ? "KeePass 解密凭据" : "KeePass decryption credentials"}</div>
+              <div class="iw-row">
+                <input class="btn btn-xs iw-path" type="password" autocomplete="off" placeholder={zh ? "数据库解密口令（可选）" : "Database passphrase (optional)"} bind:value={kdbxPassphrase} aria-label={zh ? "KeePass 解密口令" : "KeePass passphrase"} />
+              </div>
+              <div class="iw-row">
+                <input class="btn btn-xs iw-path" placeholder={zh ? "密钥文件路径（可选）" : "Key file path (optional)"} bind:value={kdbxKeyFilePath} aria-label={zh ? "KeePass 密钥文件路径" : "KeePass key file path"} />
+              </div>
+              {#if needsKdbxCredentials}
+                <div class="iw-hint">{zh ? "该 KeePass 数据库已加密：请输入解密口令或提供密钥文件后再次点击下一步。" : "This KeePass database is encrypted: enter a passphrase or key file path, then continue."}</div>
+              {/if}
+            </section>
+          {/if}
           <section class="iw-sec">
             <div class="iw-sec-title">{zh ? "标准模板" : "Standard template"}</div>
             <div class="iw-row">

@@ -33,6 +33,7 @@ pub mod native_bridge;
 pub mod native_messaging;
 pub mod paste_compiler;
 pub mod passkey;
+pub mod password_strength;
 pub mod policy_engine;
 pub mod privacy_toolbox;
 pub mod quick_access;

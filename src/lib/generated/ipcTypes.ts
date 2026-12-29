@@ -1617,7 +1617,7 @@ export interface RevealInFolderResponse {
   canonical_path: string;
 }
 
-export type ImportSourceFormat = "csv" | "onepassword_1pux" | "bitwarden_json" | "chrome_csv";
+export type ImportSourceFormat = "csv" | "onepassword_1pux" | "bitwarden_json" | "chrome_csv" | "keepass_kdbx" | "proton_pass_json";
 
 export type ImportTargetField = "ignore" | "entity_type" | "display_name" | "platform_name" | "login_url" | "username" | "email" | "password" | "totp_secret" | "notes" | "group_name" | "card_brand" | "card_number" | "card_last4" | "card_expiry" | "card_cvv" | "holder_name" | "address_country" | "address_region" | "address_city" | "address_line1" | "address_line2" | "address_postal_code" | "identity_name" | "identity_first_name" | "identity_last_name" | "identity_dob" | "identity_nationality" | "phone_number" | "status_hint";
 
@@ -1634,6 +1634,8 @@ export interface ImportSampleRow {
 export interface ImportProbeRequest {
   file_path: string;
   format_hint?: ImportSourceFormat;
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportProbeResponse {
@@ -1643,6 +1645,7 @@ export interface ImportProbeResponse {
   sample_rows: ImportSampleRow[];
   total_rows: number;
   warnings: string[];
+  requires_passphrase: boolean;
 }
 
 export interface ImportPreviewRequest {
@@ -1650,6 +1653,8 @@ export interface ImportPreviewRequest {
   format: ImportSourceFormat;
   column_mappings: ImportColumnMapping[];
   default_group_id?: string;
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportEntityBreakdown {
@@ -1726,6 +1731,8 @@ export interface ImportCommitRequest {
   cluster_policies: Record<string, ImportConflictPolicy>;
   row_overrides: Record<string, ImportConflictPolicy>;
   excluded_row_numbers: number[];
+  passphrase?: string;
+  key_file_path?: string;
 }
 
 export interface ImportCommitResponse {

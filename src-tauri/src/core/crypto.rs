@@ -502,7 +502,9 @@ pub fn assess_passphrase(passphrase: &str) -> PassphraseAssessment {
         && COMMON_WEAK_WORDS
             .iter()
             .any(|word| normalized == *word || normalized.contains(word));
-    let trivial = single_repeated || common_hit;
+    let analysis = crate::core::password_strength::evaluate_passphrase(passphrase, &[]);
+    let pattern_weak = analysis.is_weak;
+    let trivial = single_repeated || common_hit || pattern_weak;
 
     let meets_minimum =
         length >= MIN_PASSPHRASE_CHARS && char_classes >= MIN_PASSPHRASE_CLASSES && !trivial;
@@ -519,6 +521,13 @@ pub fn assess_passphrase(passphrase: &str) -> PassphraseAssessment {
     } else if common_hit {
         warnings.push("疑似常见弱口令".to_string());
     }
+    if pattern_weak || !analysis.patterns.is_empty() {
+        for warning in analysis.warnings_zh() {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    }
 
     let mut score: i32 = (length as i32 * 4).min(56) + i32::from(char_classes) * 9;
     if length >= 16 {
@@ -529,6 +538,9 @@ pub fn assess_passphrase(passphrase: &str) -> PassphraseAssessment {
     }
     if length < MIN_PASSPHRASE_CHARS {
         score = score.min(40);
+    }
+    if pattern_weak || !analysis.patterns.is_empty() {
+        score = score.min(i32::from(analysis.score) * 20);
     }
     let score = score.clamp(0, 100) as u8;
 
