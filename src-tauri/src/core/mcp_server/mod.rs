@@ -1320,6 +1320,34 @@ impl McpHostManager {
         action_summary: &str,
         now_ms: i64,
     ) -> Result<McpPendingAuthDto, IpcError> {
+        self.enqueue_pending_auth_with_raw_payload(
+            client_id,
+            client_name,
+            entity_id,
+            target_entity_label,
+            secret_kind,
+            env_var_name,
+            allowed_program,
+            action_summary,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_pending_auth_with_raw_payload(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        entity_id: &str,
+        target_entity_label: &str,
+        secret_kind: SecretKind,
+        env_var_name: &str,
+        allowed_program: &str,
+        action_summary: &str,
+        raw_payload_json: Option<&str>,
+        now_ms: i64,
+    ) -> Result<McpPendingAuthDto, IpcError> {
         let (dto, _) = self.enqueue_pending_auth_inner(
             client_id,
             client_name,
@@ -1329,6 +1357,7 @@ impl McpHostManager {
             env_var_name,
             allowed_program,
             action_summary,
+            raw_payload_json,
             now_ms,
             false,
         )?;
@@ -1348,6 +1377,34 @@ impl McpHostManager {
         env_var_name: &str,
         allowed_program: &str,
         action_summary: &str,
+        now_ms: i64,
+    ) -> Result<(McpPendingAuthDto, bool), IpcError> {
+        self.enqueue_or_reuse_pending_auth_with_raw_payload(
+            client_id,
+            client_name,
+            entity_id,
+            target_entity_label,
+            secret_kind,
+            env_var_name,
+            allowed_program,
+            action_summary,
+            None,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_or_reuse_pending_auth_with_raw_payload(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        entity_id: &str,
+        target_entity_label: &str,
+        secret_kind: SecretKind,
+        env_var_name: &str,
+        allowed_program: &str,
+        action_summary: &str,
+        raw_payload_json: Option<&str>,
         now_ms: i64,
     ) -> Result<(McpPendingAuthDto, bool), IpcError> {
         let scope = extract_av_summary_marker(action_summary, "session_scope");
@@ -1373,7 +1430,7 @@ impl McpHostManager {
                 return Ok((existing.clone(), false));
             }
         }
-        let dto = self.enqueue_pending_auth(
+        let dto = self.enqueue_pending_auth_with_raw_payload(
             client_id,
             client_name,
             entity_id,
@@ -1382,6 +1439,7 @@ impl McpHostManager {
             env_var_name,
             allowed_program,
             action_summary,
+            raw_payload_json,
             now_ms,
         )?;
         Ok((dto, true))
@@ -1415,6 +1473,7 @@ impl McpHostManager {
             env_var_name,
             allowed_program,
             action_summary,
+            None,
             now_ms,
             true,
         )?;
@@ -1432,6 +1491,7 @@ impl McpHostManager {
         env_var_name: &str,
         allowed_program: &str,
         action_summary: &str,
+        raw_payload_json: Option<&str>,
         now_ms: i64,
         with_waiter: bool,
     ) -> Result<
@@ -1456,6 +1516,10 @@ impl McpHostManager {
             env_var_name: clean_env,
             allowed_program: clean_program,
             action_summary: action_summary.to_string(),
+            raw_payload_json: raw_payload_json
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(DEFAULT_PENDING_AUTH_TTL_MS),
         };
@@ -1475,7 +1539,7 @@ impl McpHostManager {
                 if with_waiter {
                     self.unregister_auth_waiter(&dto.request_id);
                 }
-                return Err(IpcError::conflict("待授权队列已满，请先处理桌面端挂���请求"));
+                return Err(IpcError::conflict("待授权队列已满，请先处理桌面端挂起请求"));
             }
             guard.insert(dto.request_id.clone(), dto.clone());
         }

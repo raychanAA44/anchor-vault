@@ -45,6 +45,9 @@
 
   let lockScreenRef = $state<{ handleBackKey: () => void } | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
+  const isBrowserPreview = $derived(
+    typeof window === "undefined" || !("__TAURI_INTERNALS__" in window),
+  );
   let backSentinelActive = false;
   let pendingSyntheticBack = 0;
 
@@ -187,6 +190,17 @@
   <div class="sr-only" aria-live="polite" data-physics-live-region>
     {liveAnnouncementText}
   </div>
+
+  {#if isBrowserPreview}
+    <div
+      class="mx-4 mt-2 rounded-xl border px-3 py-2 text-[12px] font-semibold"
+      style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
+      data-mobile-preview-banner="true"
+      role="status"
+    >
+      预览 · LOCAL ONLY · 演示样本
+    </div>
+  {/if}
 
   {#if !mobileState.locked && !mobileState.coldStartActive}
     <div

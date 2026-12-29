@@ -12,7 +12,7 @@
     setTheme,
     togglePrivacyMask,
   } from "../stores/appState.svelte";
-  import { vaultStore } from "../stores/vaultStore.svelte";
+  import { hasTauriRuntime, vaultStore } from "../stores/vaultStore.svelte";
   import { isMac, modCombo } from "../platform";
   import VaultIcon from "./VaultIcon.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
@@ -20,6 +20,7 @@
   import type { Page } from "../stores/appState.svelte";
 
   const zh = $derived(appState.lang === "zh");
+  const isPreviewRuntime = $derived(!hasTauriRuntime());
   let scopeOpen = $state(false);
 
   const navItems = $derived([
@@ -83,6 +84,12 @@
       <span class="brand-ico" aria-hidden="true"><VaultIcon name="vault" size={16} /></span>
       <span>Anchor Vault</span>
     </div>
+
+    {#if isPreviewRuntime}
+      <span class="top-preview-badge f-mono" data-preview-banner="true" role="status">
+        {zh ? "预览 · LOCAL ONLY · 演示数据" : "Preview · LOCAL ONLY · Demo"}
+      </span>
+    {/if}
 
     {#if vaultStore.profiles.length > 1}
       <div class="scope-wrap">
@@ -237,6 +244,14 @@
     font-family: var(--font-serif);
     font-size: 1rem; font-weight: 600; color: var(--t-1);
     letter-spacing: 0.04em; white-space: nowrap;
+  }
+  .top-preview-badge {
+    display: inline-flex; align-items: center;
+    height: 22px; padding: 0 8px;
+    border: 1px solid var(--warn); border-radius: 5px;
+    background: var(--warn); color: var(--gold-ink);
+    font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
+    white-space: nowrap; flex-shrink: 0;
   }
   .brand-ico {
     display: inline-flex; align-items: center; color: var(--gold); flex-shrink: 0;

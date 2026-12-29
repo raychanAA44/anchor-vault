@@ -134,10 +134,31 @@
       err = extractR6ErrorMessage(raw, zh ? "分片失败" : "Split failed");
     } finally { if (seq === runSeq) busy = false; }
   }
+  function splitShareInputs(raw: string): string[] {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    const header = "ANCHOR-VAULT SHAMIR SHARE CARD v1";
+    if (!trimmed.includes(header)) {
+      return trimmed.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    }
+    const parts: string[] = [];
+    let current: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (clean === header && current.some(Boolean)) {
+        parts.push(current.join("\n").trim());
+        current = [];
+      }
+      if (clean || current.length > 0) current.push(clean);
+    }
+    if (current.some(Boolean)) parts.push(current.join("\n").trim());
+    return parts.filter(Boolean);
+  }
+
   async function doRecover(): Promise<void> {
     if (busy || fullMask || appState.locked) return;
-    const lines = recoverText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (lines.length === 0) { err = zh ? "请逐行粘贴分片（每行一份）" : "Paste shares, one per line"; return; }
+    const lines = splitShareInputs(recoverText);
+    if (lines.length === 0) { err = zh ? "请粘贴分片（每行一份 Base64，或直接粘贴 AVSH 纸卡文本）" : "Paste shares (one Base64 per line or AVSH paper card text)"; return; }
     const seq = ++runSeq;
     busy = true; err = null; ok = null; announce = ""; recoverResult = null;
     try {
@@ -292,8 +313,8 @@
           {/each}
         </div>
       {/if}
-      <div class="sr-sub">{zh ? "粘贴 M 份分片离线重组核验" : "Paste M shares to recover offline"}</div>
-      <textarea class="sr-input f-mono" bind:value={recoverText} rows="3" autocomplete="off" spellcheck={false} placeholder={zh ? "每行一份分片文本" : "One share per line"}></textarea>
+      <div class="sr-sub">{zh ? "粘贴 M 份分片离线重组核验（支持 AVSH 纸卡或 Base64）" : "Paste M shares to recover offline (AVSH paper cards or Base64)"}</div>
+      <textarea class="sr-input f-mono" bind:value={recoverText} rows="4" autocomplete="off" spellcheck={false} placeholder={zh ? "每行一份 Base64 分片，或整段粘贴 AVSH 纸卡文本" : "One Base64 share per line, or paste AVSH paper card text"}></textarea>
       <div class="sr-actions">
         <button type="button" class="btn btn-xs btn-gold" disabled={busy || isPreview || !recoverText.trim()} onclick={() => void doRecover()}>{zh ? "离线重组并核验" : "Recover & verify"}</button>
       </div>

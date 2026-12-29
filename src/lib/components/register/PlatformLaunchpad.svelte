@@ -11,6 +11,7 @@
   import type { PlatformSpec, RegistrationTemplate, ServiceDomain } from "../../types";
   import BrandLogo from "../shared/BrandLogo.svelte";
   import AnchoredPopover from "../shared/AnchoredPopover.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import VaultIcon from "../VaultIcon.svelte";
 
   interface Props {
@@ -49,9 +50,17 @@
   let tplPopOpen = $state(false);
 
   const zh = $derived(appState.lang === "zh");
+  const isFullMask = $derived(appState.mask || appState.maskingMode === "full");
+  let reuseSelectValue = $state("");
 
   const activeAccounts = $derived(
     vaultStore.quickAccounts.filter((a) => a.lifecycle_status === "active"),
+  );
+  const reuseSelectOptions = $derived(
+    activeAccounts.map((acc) => ({
+      value: acc.id,
+      label: isFullMask ? "•".repeat(16) : `${acc.display_name} · ${acc.login_identifier ?? ""}`,
+    })),
   );
 
   const usageEvents: PlatformUsageSignal[] = $derived(
@@ -145,15 +154,21 @@
               <button
                 type="button"
                 class="lpc-pop-row"
+                disabled={isFullMask}
                 onclick={() => {
+                  if (isFullMask) return;
                   onReuseAccount(acc.id);
                   reusePopOpen = false;
                 }}
-                data-reg-reuse-item={acc.id}
+                data-reg-reuse-item={isFullMask ? "masked" : acc.id}
               >
-                <BrandLogo platformId={acc.platform_id} domain={acc.domain} name={acc.display_name} size="xs" />
-                <span class="lpc-pop-name">{acc.display_name}</span>
-                <span class="lpc-pop-sub f-mono">{acc.login_identifier || ""}</span>
+                {#if isFullMask}
+                  <span class="f-mono">{"•".repeat(4)}</span>
+                {:else}
+                  <BrandLogo platformId={acc.platform_id} domain={acc.domain} name={acc.display_name} size="xs" />
+                {/if}
+                <span class="lpc-pop-name">{isFullMask ? "•".repeat(8) : acc.display_name}</span>
+                <span class="lpc-pop-sub f-mono">{isFullMask ? "•".repeat(10) : (acc.login_identifier || "")}</span>
               </button>
             {/each}
           </div>
@@ -225,20 +240,22 @@
           <VaultIcon name="copy" size={12} />
           <span>{zh ? "复用旧号" : "Clone"}</span>
         </span>
-        <select
+        <AnchoredSelect
           class="lp-select"
-          onchange={(e) => {
-            const id = (e.currentTarget as HTMLSelectElement).value;
-            if (id) onReuseAccount(id);
+          bind:value={reuseSelectValue}
+          options={reuseSelectOptions}
+          placeholder={zh ? "选择已有账号…" : "Pick account…"}
+          disabled={isFullMask}
+          ariaLabel={zh ? "复用已有账号" : "Clone existing account"}
+          onchange={(id) => {
+            if (isFullMask) return;
+            if (id) {
+              onReuseAccount(id);
+              reuseSelectValue = "";
+            }
           }}
-          aria-label={zh ? "复用已有账号" : "Clone existing account"}
           data-reg-reuse-select
-        >
-          <option value="">{zh ? "选择已有账号…" : "Pick account…"}</option>
-          {#each activeAccounts as acc (acc.id)}
-            <option value={acc.id}>{acc.display_name} · {acc.login_identifier}</option>
-          {/each}
-        </select>
+        />
       </div>
 
       <div class="lp-tpl-strip" aria-label={zh ? "注册模板" : "Registration Templates"}>

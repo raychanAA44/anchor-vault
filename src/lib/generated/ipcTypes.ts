@@ -1968,6 +1968,7 @@ export interface McpPendingAuthDto {
   env_var_name: string;
   allowed_program: string;
   action_summary: string;
+  raw_payload_json?: string;
   created_at_ms: number;
   expires_at_ms: number;
 }

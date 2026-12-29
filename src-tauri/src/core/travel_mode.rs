@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::core::audit_chain::execute_with_audit_before_destroy;
@@ -105,6 +105,56 @@ pub fn normalize_backup_anchor_sha256(raw: &str) -> Result<String, IpcError> {
         ));
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Fail-Closed：备份锚点不仅要形似 64-hex，还必须命中真实登记的 `snapshot_records.db_sha256`
+/// 或 `_meta.last_avbackup_sha256`；未命中的伪造锚点一律拒绝。
+fn verify_backup_anchor_registered(conn: &Connection, anchor: &str) -> Result<(), IpcError> {
+    let snapshot_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'snapshot_records';",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| storage_error("Travel Mode 快照表探测失败", err))?;
+    if snapshot_table > 0 {
+        let hit: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM snapshot_records WHERE lower(trim(db_sha256)) = ?1;",
+                params![anchor],
+                |row| row.get(0),
+            )
+            .map_err(|err| storage_error("Travel Mode 快照锚点核验失败", err))?;
+        if hit > 0 {
+            return Ok(());
+        }
+    }
+    let meta_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_meta';",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| storage_error("Travel Mode 元数据表探测失败", err))?;
+    if meta_table > 0 {
+        let meta_anchor: Option<String> = conn
+            .query_row(
+                "SELECT value FROM _meta WHERE key = 'last_avbackup_sha256';",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| storage_error("Travel Mode 备份锚点元数据查询失败", err))?;
+        if let Some(value) = meta_anchor {
+            if value.trim().eq_ignore_ascii_case(anchor) {
+                return Ok(());
+            }
+        }
+    }
+    Err(validation_error(
+        "加密备份锚点未命中任何已登记快照或 .avbackup 备份锚点",
+        "TRAVEL_BACKUP_ANCHOR_UNVERIFIED",
+    ))
 }
 
 fn validate_actor(actor: &str) -> Result<String, IpcError> {
@@ -308,6 +358,7 @@ pub fn activate_travel_mode(
     let anchor = normalize_backup_anchor_sha256(backup_anchor_sha256)?;
     let actor = validate_actor(actor)?;
     let conn = db.conn();
+    verify_backup_anchor_registered(conn, &anchor)?;
     let mail_cond = mail_purge_where_clause();
 
     let kept_group_count = query_count(conn, "SELECT COUNT(*) FROM groups WHERE travel_safe = 1;")?;
@@ -510,4 +561,74 @@ pub fn activate_travel_mode(
         vacuumed: true,
         wal_checkpoint_truncated: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> (std::path::PathBuf, SqlCipherDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor-vault-travel-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = SqlCipherDb::open(&dir.join("vault.db"), &[0x55u8; 32]).unwrap();
+        assert_eq!(
+            db.initialize().unwrap(),
+            crate::core::storage::sqlcipher::LATEST_SCHEMA_VERSION
+        );
+        (dir, db)
+    }
+
+    #[test]
+    fn travel_backup_anchor_rejects_fake_64_hex_and_accepts_registered_snapshot_or_meta() {
+        let (dir, db) = temp_db("anchor-verify");
+        let real_snapshot_anchor = "ab".repeat(32);
+        let fake_anchor = "cd".repeat(32);
+        let meta_anchor = "ef".repeat(32);
+
+        let err = verify_backup_anchor_registered(db.conn(), &fake_anchor).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+        assert_eq!(err.detail.as_deref(), Some("TRAVEL_BACKUP_ANCHOR_UNVERIFIED"));
+
+        db.execute_batch(&format!(
+            "INSERT INTO snapshot_records (id, generation, kind, schema_version, file_name, db_sha256, referenced_blobs_json, envelope_path, size_bytes, created_at) \
+             VALUES ('snap_travel_anchor', 1, 'manual', 12, 'snap_001.db', '{real_snapshot_anchor}', '[]', 'snapshots/snap_001/vault.envelope', 4096, 100);"
+        ))
+        .unwrap();
+        assert!(verify_backup_anchor_registered(db.conn(), &real_snapshot_anchor).is_ok());
+
+        db.execute_batch(&format!(
+            "INSERT INTO _meta (key, value) VALUES ('last_avbackup_sha256', '{meta_anchor}') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+        ))
+        .unwrap();
+        assert!(verify_backup_anchor_registered(db.conn(), &meta_anchor).is_ok());
+        assert!(verify_backup_anchor_registered(db.conn(), &fake_anchor).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_backup_anchor_enforces_64_hex_case_insensitively() {
+        let err = normalize_backup_anchor_sha256("   ").unwrap_err();
+        assert!(err
+            .detail
+            .unwrap_or_default()
+            .contains("TRAVEL_BACKUP_ANCHOR_REQUIRED"));
+        let err = normalize_backup_anchor_sha256("not-a-sha256").unwrap_err();
+        assert!(err
+            .detail
+            .unwrap_or_default()
+            .contains("TRAVEL_BACKUP_ANCHOR_INVALID"));
+        assert_eq!(
+            normalize_backup_anchor_sha256(&"AB".repeat(32)).unwrap(),
+            "ab".repeat(32)
+        );
+    }
 }

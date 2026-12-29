@@ -5,7 +5,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { appState, togglePrivacyMask } from "../../stores/appState.svelte";
-  import { hasTauriRuntime, vaultStore } from "../../stores/vaultStore.svelte";
+  import { bootstrap, hasTauriRuntime, reset, vaultStore } from "../../stores/vaultStore.svelte";
   import {
     closeTravelShield,
     navigationStore,
@@ -226,6 +226,10 @@
     backupAnchor = "";
     try {
       activateResult = await travelActivate({ backup_anchor_sha256: anchor });
+      reset();
+      if (hasTauriRuntime()) {
+        await bootstrap().catch(() => undefined);
+      }
       ok = zh
         ? `过境瘦身完成 · 保留 ${activateResult.kept_group_count} 组 / 瘦身 ${activateResult.purged_group_count} 组`
         : `Travel slimming done · kept ${activateResult.kept_group_count} groups / purged ${activateResult.purged_group_count}`;
