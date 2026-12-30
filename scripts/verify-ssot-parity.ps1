@@ -6,13 +6,14 @@
   Enforces all non-negotiable GA SSOT invariants:
   1. LATEST_SCHEMA_VERSION == 12
   2. Single-source IPC typegen check (239/239 zero drift)
-  3. Exact # ALLOW_V4_NET: count == 11
-  4. browser-bridge verify.mjs PASS (< 30 KiB, <= 28,494 B, 0 violations) & version parity (2.6.0)
+  3. Exact canonical // # ALLOW_V4_NET: whitelist (11/11 across 9 files) + zero forbidden Rust net crates
+  4. browser-bridge verify.mjs PASS (< 30 KiB, <= 28,494 B, 0 violations) & 4-way version parity (package.json, tauri.conf.json, src-tauri/Cargo.toml, manifest.json)
   5. Dual-end (desktop + mobile) zero `{@html`
   6. Dual-end zero unapproved `navigator.clipboard` (requires CLIPBOARD_NON_SENSITIVE_OK)
   7. Zero banned legacy/fake credential markers in desktop src/
   8. Component size caps (ViewVault <= 59392 B, IdeConsole <= 68000 B, CodingShieldPanel <= 45000 B, ViewRegister <= 22528 B)
   9. Zero orphaned lockfiles (src-tauri/Cargo.lock, package-lock.json)
+  10. Active in-repo doc parity (header version, conflict-free IPC count, zero stale versions, zero deprecated models & zero Unicode checkmarks in src/AGENTS.md)
 #>
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -43,22 +44,66 @@ try {
     }
     Write-Output '[2/10] Single-source IPC typegen parity (239/239): PASS'
 
-    # 3. # ALLOW_V4_NET: == 11
+    # 3. Controlled network egress whitelist: exact canonical comment lines across 9 whitelisted files (11/11) + zero forbidden net crates
+    $allowedNetMap = [ordered]@{
+        'crates/mail-bridge/src/http.rs'              = 1
+        'crates/mail-bridge/src/imap_fetcher.rs'      = 1
+        'crates/mail-bridge/src/socks5.rs'            = 3
+        'src-tauri/src/core/ai_provider/mod.rs'       = 1
+        'src-tauri/src/core/inward_search.rs'         = 1
+        'src-tauri/src/core/mcp_server/http_proxy.rs' = 1
+        'src-tauri/src/core/net_probe.rs'             = 1
+        'src-tauri/src/core/ollama.rs'                = 1
+        'src-tauri/src/core/sync/webdav.rs'           = 1
+    }
     $rsFiles = Get-ChildItem -Path $repoRoot -Recurse -File -Filter '*.rs' | Where-Object {
         $rel = $_.FullName.Substring($repoRoot.Length).Replace('\', '/')
         ($rel -notmatch '/target/') -and ($rel -notmatch '/\.worktrees/') -and ($rel -notmatch '/node_modules/')
     }
     $allowCount = 0
+    $netViolations = [System.Collections.Generic.List[string]]::new()
+    $seenAllowMap = @{}
     foreach ($rf in $rsFiles) {
+        $rel = $rf.FullName.Substring($repoRoot.Length).Replace('\', '/').TrimStart('/')
         $content = [System.IO.File]::ReadAllText($rf.FullName, [System.Text.UTF8Encoding]::new($false))
-        $allowCount += ([regex]::Matches($content, '# ALLOW_V4_NET:')).Count
+        $rawHits = ([regex]::Matches($content, '# ALLOW_V4_NET:')).Count
+        if ($rawHits -eq 0) { continue }
+        $canonicalHits = ([regex]::Matches($content, '(?m)^[ \t]*//[ \t]*# ALLOW_V4_NET:[ \t]*[a-z0-9_]+[ \t]*\r?$')).Count
+        if ($rawHits -ne $canonicalHits) {
+            $netViolations.Add("${rel}:non_canonical_marker(raw=$rawHits,canonical=$canonicalHits)")
+        }
+        if (-not $allowedNetMap.Contains($rel)) {
+            $netViolations.Add("${rel}:unwhitelisted_file(count=$rawHits)")
+        } else {
+            $seenAllowMap[$rel] = $canonicalHits
+            $allowCount += $canonicalHits
+        }
     }
-    if ($allowCount -ne 11) {
-        throw "FAIL [3/10]: Expected # ALLOW_V4_NET: count == 11, got $allowCount"
+    foreach ($kv in $allowedNetMap.GetEnumerator()) {
+        $actual = if ($seenAllowMap.ContainsKey($kv.Key)) { $seenAllowMap[$kv.Key] } else { 0 }
+        if ($actual -ne $kv.Value) {
+            $netViolations.Add("$($kv.Key):expected($($kv.Value))!=actual($actual)")
+        }
     }
-    Write-Output "[3/10] Controlled network egress audit (# ALLOW_V4_NET: == $allowCount): PASS"
+    $cargoManifests = @('Cargo.toml', 'src-tauri/Cargo.toml') + (
+        Get-ChildItem -Path (Join-Path $repoRoot 'crates') -Recurse -File -Filter 'Cargo.toml' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName.Substring($repoRoot.Length).Replace('\', '/').TrimStart('/') }
+    )
+    foreach ($cm in $cargoManifests) {
+        $cmPath = Join-Path $repoRoot $cm
+        if (-not (Test-Path -LiteralPath $cmPath -PathType Leaf)) { continue }
+        $cmText = [System.IO.File]::ReadAllText($cmPath, [System.Text.UTF8Encoding]::new($false))
+        $badDeps = [regex]::Matches($cmText, '(?m)^[ \t]*(reqwest|hyper|ureq|surf|tokio|tokio-tungstenite)[ \t]*=')
+        foreach ($bd in $badDeps) {
+            $netViolations.Add("${cm}:forbidden_net_crate($($bd.Groups[1].Value))")
+        }
+    }
+    if (($allowCount -ne 11) -or ($netViolations.Count -gt 0)) {
+        throw ("FAIL [3/10]: Controlled network egress audit failed (count=$allowCount): " + ($netViolations -join ', '))
+    }
+    Write-Output "[3/10] Controlled network egress audit (11/11 canonical markers across 9 whitelisted files, 0 forbidden net crates): PASS"
 
-    # 4. browser-bridge verify.mjs + 3-way version parity
+    # 4. browser-bridge verify.mjs + 4-way version parity
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if (-not $nodeCmd) { throw 'FAIL [4/10]: node executable not found in PATH' }
     & $nodeCmd.Source (Join-Path $repoRoot 'packages/browser-bridge/scripts/verify.mjs')
@@ -189,12 +234,33 @@ try {
             $docErrors.Add("missing:$relDoc")
             continue
         }
-        $docText = Get-Content -Raw -Encoding UTF8 -LiteralPath $docPath
-        if ($docText -notmatch [regex]::Escape($pkgVer)) {
-            $docErrors.Add("${relDoc}:missing_ver($pkgVer)")
+        $docText = [System.IO.File]::ReadAllText($docPath, [System.Text.UTF8Encoding]::new($false))
+        $headerText = (($docText -split "`r?`n") | Select-Object -First 10) -join "`n"
+        if ($headerText -notmatch [regex]::Escape($pkgVer)) {
+            $docErrors.Add("${relDoc}:header_missing_ver($pkgVer)")
         }
-        if ($docText -notmatch "\b$ipcCount\b") {
+        if ($docText -notmatch "(?<!,)\b$ipcCount\b") {
             $docErrors.Add("${relDoc}:missing_ipc($ipcCount)")
+        }
+        # Reject conflicting stale product versions (2.0.x .. 2.5.x) in active in-repo docs
+        $staleVers = [regex]::Matches($docText, '(?<!\d)v?2\.[0-5]\.\d+(?:-rc\d+)?\b')
+        foreach ($sv in $staleVers) {
+            $docErrors.Add("${relDoc}:stale_ver($($sv.Value))")
+        }
+        # Reject conflicting IPC counts (e.g. 234/234, 235 IPC, 212 条 vault_* IPC)
+        $ipcMatches = [regex]::Matches($docText, '(?<!,)\b(\d{3})(?:/\1)?\s*(?:`?\s*条\s*`?vault_\*`?\s*)?`?\s*IPC\b')
+        foreach ($im in $ipcMatches) {
+            $foundIpc = [int]$im.Groups[1].Value
+            if ($foundIpc -ne $ipcCount) {
+                $docErrors.Add("${relDoc}:conflicting_ipc($foundIpc!=$ipcCount)")
+            }
+        }
+        $ratioIpcMatches = [regex]::Matches($docText, '(?<!,)\b(2[0-9]{2})/\1\b')
+        foreach ($rm in $ratioIpcMatches) {
+            $foundIpc = [int]$rm.Groups[1].Value
+            if ($foundIpc -ne $ipcCount) {
+                $docErrors.Add("${relDoc}:conflicting_ipc_ratio($foundIpc!=$ipcCount)")
+            }
         }
         foreach ($bm in $bannedModels) {
             if ($docText.Contains($bm)) {
@@ -208,7 +274,7 @@ try {
     if ($docErrors.Count -gt 0) {
         throw ('FAIL [10/10]: Active in-repo doc parity failed: ' + ($docErrors -join ', '))
     }
-    Write-Output "[10/10] Active in-repo doc parity (5/5 docs match v$pkgVer & $ipcCount IPC, 0 deprecated models): PASS"
+    Write-Output "[10/10] Active in-repo doc parity (5/5 docs header v$pkgVer, conflict-free $ipcCount IPC, 0 stale versions/models): PASS"
     Write-Output 'SSOT_PARITY_GATE=PASS'
     exit 0
 } finally {
