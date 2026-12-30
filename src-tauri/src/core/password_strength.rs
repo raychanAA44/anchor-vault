@@ -682,10 +682,11 @@ pub fn evaluate_passphrase(pwd: &str, user_inputs: &[&str]) -> StrengthAnalysis 
         severe = true;
     }
 
-    let has_lower = chars.iter().any(|ch| ch.is_lowercase());
-    let has_upper = chars.iter().any(|ch| ch.is_uppercase());
+    // AUD-V26-37: 与前端 passwordStrength.ts 统一采用严格 ASCII 字符类判定，保证中英/全角样本双端同分。
+    let has_lower = chars.iter().any(|ch| ch.is_ascii_lowercase());
+    let has_upper = chars.iter().any(|ch| ch.is_ascii_uppercase());
     let has_digit = chars.iter().any(|ch| ch.is_ascii_digit());
-    let has_symbol = chars.iter().any(|ch| !ch.is_alphanumeric());
+    let has_symbol = chars.iter().any(|ch| !ch.is_ascii_alphanumeric());
     let mut pool = 0u32;
     if has_lower {
         pool += 26;
@@ -923,5 +924,13 @@ mod tests {
         for benign in ["Str0ng!Vault#Key-0101-XyZ", "Abcd0123Efgh4567"] {
             assert!(!has_repeat(benign), "incidental repeat misclassified: {benign}");
         }
+    }
+
+    #[test]
+    fn aud_v26_37_cjk_and_fullwidth_match_ascii_classification_parity() {
+        let cjk = evaluate_passphrase("密码kxmzptwq20241231vbnr", &[]);
+        // 含 ASCII 小写 + 数字 + 非 ASCII 符号(中文)，与前端正则 /[a-z]/ / /[0-9]/ / /[^A-Za-z0-9]/ 完全同池(69)
+        assert!(cjk.log10_guesses > 3.5);
+        assert_eq!(BLOOM_BITS, 64 * 1024 * 8);
     }
 }

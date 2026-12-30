@@ -1,7 +1,7 @@
 /**
  * 纯离线口令强度结构分析（与 Rust `core/password_strength.rs` 同构）。
  *
- * 约束：零依赖、零外联、零 localStorage；弱密 Bloom Filter 常驻 < 32 KiB。
+ * 约束：零依赖、零外联、零 localStorage；弱密 Bloom Filter 与 Rust 同构（64 KiB = 524,288 bits），字符类与 Rust 统一采用 ASCII 口径。
  */
 
 export type WeakPatternKey =
@@ -23,7 +23,7 @@ export interface PasswordStrengthResult {
   suggestions_en: string[];
 }
 
-const BLOOM_BITS = 16 * 1024 * 8; // 16 KiB = 131,072 bits
+const BLOOM_BITS = 64 * 1024 * 8; // 64 KiB = 524,288 bits (aligned with Rust password_strength.rs)
 const BLOOM_HASHES = 7;
 const MASK64 = (1n << 64n) - 1n;
 

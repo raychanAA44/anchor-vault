@@ -5665,5 +5665,11 @@ pub struct LedgerParseStatementResponse {
     pub totals_by_currency: BTreeMap<String, i64>,
     pub transactions: Vec<ParsedStatementTxDto>,
     pub recurring_candidates: Vec<StatementRecurringCandidateDto>,
+    #[serde(default)]
+    pub skipped_duplicates: u32,
+    #[serde(default)]
+    pub skipped_rows: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 

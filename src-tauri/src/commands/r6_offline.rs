@@ -336,7 +336,7 @@ pub fn vault_travel_activate(
             actor,
             now,
         )?;
-        crate::core::native_bridge::on_vault_locked();
+        crate::core::native_bridge::on_travel_mode_activated();
         crate::core::agentic_autofill::on_vault_locked_or_full_mask();
         crate::core::quick_access::on_vault_locked_or_full_mask();
         Ok(TravelActivateResponse {
@@ -992,6 +992,9 @@ fn ledger_parse_statement_core(
                 matched_bill_id: cand.matched_bill_id,
             })
             .collect(),
+        skipped_duplicates: parsed.skipped_duplicates,
+        skipped_rows: parsed.skipped_rows,
+        warnings: parsed.warnings,
     })
 }
 

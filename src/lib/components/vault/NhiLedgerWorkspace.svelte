@@ -225,8 +225,15 @@
         ttl_secs: 30,
       });
       if (!res) {
+        if (hasTauriRuntime()) {
+          showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
+          return;
+        }
         // CLIPBOARD_NON_SENSITIVE_OK: preview fallback for zero-plaintext av_pointer reference
         await navigator.clipboard.writeText(item.av_pointer);
+      } else if (!res.copied) {
+        showToast(zh ? "剪贴板写入失败" : "Clipboard write failed");
+        return;
       }
       claimClipboardLease(`nhi:ptr:${item.id}`, 30_000, zh ? "机器凭据引用" : "NHI reference");
       showToast(zh ? "已复制安全引用标识（不含明文密钥）" : "Copied safe reference (zero plaintext)");

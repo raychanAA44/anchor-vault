@@ -2857,6 +2857,9 @@ export interface LedgerParseStatementResponse {
   totals_by_currency: Record<string, number>;
   transactions: ParsedStatementTxDto[];
   recurring_candidates: StatementRecurringCandidateDto[];
+  skipped_duplicates: number;
+  skipped_rows: number;
+  warnings?: string[];
 }
 
 // ---- Entity type aliases referenced by ipc.rs DTOs ----

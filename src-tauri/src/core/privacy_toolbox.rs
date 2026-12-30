@@ -802,12 +802,7 @@ pub fn build_watermarked_canvas_rgba(
 
 /// 把 RGBA 缓冲区编码为标准 24-bit 无压缩 BMP（BI_RGB，bottom-up）。
 pub fn encode_bmp_24_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, IpcError> {
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(validation_error(
-            "BMP 尺寸非法",
-            "PRIVACY_BMP_INVALID",
-        ));
-    }
+    let _ = validate_image_dims(width, height, "BMP")?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -895,9 +890,7 @@ pub fn decode_bmp_rgba(input: &[u8]) -> Result<(u32, u32, Vec<u8>), IpcError> {
     }
     let width = width_i as u32;
     let height = height_i.unsigned_abs();
-    if width > 16384 || height > 16384 {
-        return Err(validation_error("BMP 尺寸超限", "PRIVACY_BMP_INVALID"));
-    }
+    let _ = validate_image_dims(width, height, "BMP")?;
     let top_down = height_i < 0;
     let bytes_per_pixel = (bit_count / 8) as usize;
     let row_stride = ((width as usize * bytes_per_pixel) + 3) & !3;
@@ -1307,12 +1300,7 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// 纯 Rust RGBA -> 标准 8-bit RGBA PNG 编码（zlib 压缩 + 每块 CRC32）。
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, IpcError> {
-    if width == 0 || height == 0 || width > 8192 || height > 8192 {
-        return Err(validation_error(
-            "PNG 尺寸非法",
-            "PRIVACY_PNG_INVALID",
-        ));
-    }
+    let _ = validate_image_dims(width, height, "PNG")?;
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -1845,5 +1833,25 @@ mod tests {
         let stripped = strip_png_metadata(&out_no_overlay).unwrap();
         assert!(stripped.removed_items.is_empty(), "输出 PNG 不得含元数据");
         assert_eq!(stripped.bytes, out_no_overlay);
+    }
+
+    #[test]
+    fn aud_v26_35_bmp_enforces_unified_8192_and_25m_pixel_cap() {
+        let mut hdr = vec![0u8; 54];
+        hdr[0..2].copy_from_slice(b"BM");
+        hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+        hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&9000i32.to_le_bytes());
+        hdr[22..26].copy_from_slice(&1i32.to_le_bytes());
+        hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+        hdr[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let err = decode_bmp_rgba(&hdr).unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::ValidationFailed);
+
+        // 8192 x 4000 = 32,768,000 > 25,000,000 pixel cap
+        hdr[18..22].copy_from_slice(&8192i32.to_le_bytes());
+        hdr[22..26].copy_from_slice(&4000i32.to_le_bytes());
+        let err2 = decode_bmp_rgba(&hdr).unwrap_err();
+        assert_eq!(err2.code, IpcErrorCode::ValidationFailed);
     }
 }
