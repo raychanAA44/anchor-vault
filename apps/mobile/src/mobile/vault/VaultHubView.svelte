@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getScopedLedgerReport } from "@shared/stores/vaultStore.svelte";
-  import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
+  import { formatDisambiguatedCurrency } from "@shared/vault/currencyDisplay";
   import {
     mobileState,
     setVaultSubTab,

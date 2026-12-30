@@ -260,26 +260,6 @@ input:focus-visible {
   }
 }
 
-/* B. scroll-state 吸顶滚动态微影：零 JS scroll 监听、零重排、零新增模糊 */
-@supports (container-type: scroll-state) {
-  .av-scroll-sticky-host {
-    container-type: scroll-state;
-    position: sticky;
-    top: 0;
-  }
-  .av-scroll-shadow-sticky {
-    box-shadow: 0 1px 0 0 transparent;
-    transition: box-shadow var(--av-t2, 165ms) var(--av-ease-settle, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-  @container scroll-state(stuck: top) {
-    .av-scroll-shadow-sticky {
-      box-shadow: 0 1px 0 0 rgba(0, 0, 0, 0.36);
-    }
-    [data-theme="light"] .av-scroll-shadow-sticky {
-      box-shadow: 0 1px 0 0 rgba(26, 25, 23, 0.10);
-    }
-  }
-}
 
 /* C. prefers-contrast: more 高对比兜底（暖纸 / 墨金双主题，不回退冷白） */
 @media (prefers-contrast: more) {

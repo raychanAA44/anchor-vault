@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { mobileState } from "@mobile/stores/mobileState.svelte";
   import { onDestroy, type Snippet } from "svelte";
   import { sharedOverlayCoordinator } from "@anchor/shared-ui";
   import { triggerHaptic } from "@mobile/native/androidBridge";
@@ -294,7 +295,8 @@
     const vv = typeof window !== "undefined" ? window.visualViewport : null;
     if (!vv) return;
     const updateKbOffset = (): void => {
-      kbOffset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      kbOffset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      mobileState.keyboardInsetPx = kbOffset;
     };
     updateKbOffset();
     vv.addEventListener("resize", updateKbOffset);
@@ -303,6 +305,7 @@
       vv.removeEventListener("resize", updateKbOffset);
       vv.removeEventListener("scroll", updateKbOffset);
       kbOffset = 0;
+      mobileState.keyboardInsetPx = 0;
     };
   });
 
@@ -519,8 +522,8 @@
         --detent-y: {detentY};
         --drag-y: {dragDeltaY}px;
         --kb-offset: {kbOffset}px;
-        height: {mode === 'tray' ? 'auto' : '92dvh'};
-        max-height: 92dvh;
+        height: {mode === 'tray' ? 'auto' : 'min(92dvh, calc(100dvh - var(--kb-offset, 0px) - 12px))'};
+        max-height: min(92dvh, calc(100dvh - var(--kb-offset, 0px) - 12px));
         box-shadow: inset 0 1px 0 var(--specular-lip), var(--card-shadow);
       "
       data-sheet-panel

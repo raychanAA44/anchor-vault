@@ -5,6 +5,7 @@
   import { upsertEssentialAsync } from "../../stores/vault/v6SeedsAndCrud.svelte";
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import type { EssentialCredential, EssentialCredentialKind, WifiSecurityType } from "../../types";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
 
   let {
     open = false,
@@ -229,21 +230,22 @@
               bind:value={ssid}
             />
           </label>
-          <label class="ecp-field">
+          <div class="ecp-field">
             <span class="ecp-label">{zh ? "加密协议" : "Security"}</span>
-            <select
+            <AnchoredSelect
               class="ecp-input"
+              size="sm"
               data-testid="essential-select-security"
+              options={[
+                { value: "WPA", label: "WPA / WPA2 / WPA3" },
+                { value: "WEP", label: "WEP" },
+                { value: "nopass", label: zh ? "无密码" : "Open (nopass)" },
+              ]}
               value={wifiSecurity}
-              onchange={(event) => {
-                wifiSecurity = (event.currentTarget as HTMLSelectElement).value as WifiSecurityType;
-              }}
-            >
-              <option value="WPA">WPA / WPA2 / WPA3</option>
-              <option value="WEP">WEP</option>
-              <option value="nopass">{zh ? "无密码" : "Open (nopass)"}</option>
-            </select>
-          </label>
+              ariaLabel={zh ? "加密协议" : "Security"}
+              onchange={(v) => { wifiSecurity = v as WifiSecurityType; }}
+            />
+          </div>
         {/if}
 
         {#if needsSecret}

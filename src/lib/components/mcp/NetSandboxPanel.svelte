@@ -24,6 +24,7 @@
     type NetProbeStatusDto,
   } from "../../ipc/r4NetBridge";
   import RuleToggleList, { type RuleToggleItem } from "../policy/RuleToggleList.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const fullMaskBlocked = $derived(appState.mask || appState.maskingMode === "full");
@@ -641,16 +642,18 @@
         />
       </div>
       <div class="nsp-form-row">
-        <select
+        <AnchoredSelect
           class="nsp-input f-mono"
+          size="sm"
+          options={[
+            { value: "each", label: zh ? "每请求审批" : "Approve each" },
+            { value: "session", label: zh ? "会话审批" : "Session approval" },
+            { value: "auto_readonly", label: zh ? "只读自动放行" : "Auto readonly" },
+          ]}
           bind:value={aclApproval}
-          aria-label={zh ? "审批档位" : "Approval tier"}
+          ariaLabel={zh ? "审批档位" : "Approval tier"}
           disabled={aclBusy || locked || fullMaskBlocked}
-        >
-          <option value="each">{zh ? "每请求审批" : "Approve each"}</option>
-          <option value="session">{zh ? "会话审批" : "Session approval"}</option>
-          <option value="auto_readonly">{zh ? "只读自动放行" : "Auto readonly"}</option>
-        </select>
+        />
         <button
           type="button"
           class="btn btn-xs btn-gold"

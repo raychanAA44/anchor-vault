@@ -145,17 +145,52 @@ for (const rel of imeGuardedFiles) {
 }
 
 const zeroSelectFiles = [
+  "src/App.svelte",
   "src/lib/components/QuickAddModal.svelte",
+  "src/lib/components/ImportWizard.svelte",
   "src/lib/components/mail/MailChannelDrawer.svelte",
-  "src/lib/components/register/ProgressiveAssemblyForm.svelte",
-  "src/lib/components/mcp/McpHostPanel.svelte",
   "src/lib/components/mail/MailMessagePreview.svelte",
+  "src/lib/components/register/ProgressiveAssemblyForm.svelte",
+  "src/lib/components/register/PlatformLaunchpad.svelte",
+  "src/lib/components/mcp/McpHostPanel.svelte",
+  "src/lib/components/mcp/AiProviderPanel.svelte",
+  "src/lib/components/mcp/NetSandboxPanel.svelte",
+  "src/lib/components/overview/EssentialCreatePopover.svelte",
+  "src/lib/components/settings/SettingsR6PasskeyCxfSection.svelte",
+  "src/lib/components/topbar/TravelShieldPopover.svelte",
+  "src/lib/components/vault/SovereignResilienceTab.svelte",
+  "src/lib/components/vault/SshWorkshopDrawer.svelte",
 ];
 for (const rel of zeroSelectFiles) {
   const stripped = readCode(rel);
   const selectCount = (stripped.match(/<select\b/gi) ?? []).length;
   check(selectCount === 0, `${rel}: 发现 ${selectCount} 处原生 <select>`);
 }
+
+// 2b. M00 光学微光与遮罩渐变白名单门禁（AUD-V26-23）
+const allowedGradientFiles = new Set([
+  "src/lib/components/LockScreen.svelte",
+  "src/lib/shared-ux/shared-ui/primitives/ArtifactSurface.svelte",
+  "src/lib/shared-ux/shared-ui/primitives/EquilibriumSweep.svelte",
+  "src/lib/components/cards/ServicePassCard.svelte",
+]);
+let unauthorizedGradientCount = 0;
+const unauthorizedGradientHits = [];
+for (const file of codeFiles) {
+  const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
+  if (allowedGradientFiles.has(rel)) continue;
+  const raw = fs.readFileSync(file, "utf8");
+  const stripped = stripComments(raw, path.extname(file));
+  const matches = stripped.match(/gradient\s*\(/gi) ?? [];
+  if (matches.length > 0) {
+    unauthorizedGradientCount += matches.length;
+    unauthorizedGradientHits.push(`${rel}(${matches.length})`);
+  }
+}
+check(
+  unauthorizedGradientCount === 0,
+  `src: M00 白名单外发现 ${unauthorizedGradientCount} 处未授权 CSS gradient( (${unauthorizedGradientHits.join(", ")})`,
+);
 
 // 3. 桌面四巨石体量硬帽（防止拆薄成果回弹）
 const sizeLimits = [

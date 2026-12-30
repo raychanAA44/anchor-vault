@@ -110,6 +110,7 @@ export const mobileState = $state({
   registerPrefill: null as RegisterPrefillContext | null,
   pendingQrScan: null as PendingQrScanResult | null,
   registerOtpDockActive: false,
+  keyboardInsetPx: 0,
   liveOtpDismissed: false,
   failedAttempts: 0,
   lockoutUntilMs: 0,
@@ -241,6 +242,7 @@ export function jumpToVaultByCard(cardId: string): void {
 }
 
 export function openSheet(id: MobileSheetId): void {
+  if (mobileState.locked || mobileState.coldStartActive) return;
   mobileState.actionFanOpen = false;
   mobileState.sheetStack = [...mobileState.sheetStack.filter((x) => x !== id), id];
   if (id === "r6_capabilities") mobileState.r6CapabilitiesSheetOpen = true;

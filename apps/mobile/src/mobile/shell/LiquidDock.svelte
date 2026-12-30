@@ -166,8 +166,40 @@
     return undefined;
   });
 
+  function cancelDockGesture(closeFan = false): void {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    pressActive = false;
+    fanHoverId = null;
+    if (closeFan && mobileState.actionFanOpen) {
+      mobileState.actionFanOpen = false;
+    }
+  }
+
+  $effect(() => {
+    if (mobileState.locked || mobileState.sheetStack.length > 0) {
+      cancelDockGesture(true);
+    }
+  });
+
+  $effect(() => {
+    const onBlur = () => cancelDockGesture(true);
+    const onVis = () => { if (document.hidden) cancelDockGesture(true); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") cancelDockGesture(true); };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("keydown", onKey);
+    };
+  });
+
   onDestroy(() => {
-    if (holdTimer) clearTimeout(holdTimer);
+    cancelDockGesture(false);
     if (fanOverlayToken !== null) {
       sharedOverlayCoordinator.popOverlay("dock:action-fan", fanOverlayToken);
       fanOverlayToken = null;

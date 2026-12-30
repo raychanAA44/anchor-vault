@@ -23,7 +23,7 @@
     openSheet,
   } from "@mobile/stores/mobileState.svelte";
   import { triggerHaptic } from "@mobile/native/androidBridge";
-  import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
+  import { formatDisambiguatedCurrency } from "@shared/vault/currencyDisplay";
 
   const DOMAIN_COLORS: Record<ServiceDomain, string> = {
     workspace: "#CAA862",
@@ -175,7 +175,7 @@
 
     <!-- 12 币种双行紧凑选币网格（每键 >= 48px 触控热区） -->
     <div
-      class="grid grid-cols-6 gap-[2px] p-[2px] rounded-[18px] border w-full"
+      class="grid grid-cols-4 sm:grid-cols-6 gap-[2px] p-[2px] rounded-[18px] border w-full"
       style="background-color: var(--surface-well); border-color: var(--hairline);"
       role="group"
       aria-label="账本币种切换"

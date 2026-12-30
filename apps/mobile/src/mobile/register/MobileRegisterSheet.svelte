@@ -4,9 +4,8 @@
   import RegisterStepIdentity from "@mobile/register/RegisterStepIdentity.svelte";
   import RegisterStepAuth from "@mobile/register/RegisterStepAuth.svelte";
   import RegisterStepWaiver from "@mobile/register/RegisterStepWaiver.svelte";
-  import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
+  import MobileRegisterFields, { buildRegisterPreviewProps, formatBlockTitle } from "@mobile/register/MobileRegisterFields.svelte";
   import { onDestroy } from "svelte";
-  import { SecretActionPill } from "@anchor/shared-ui";
   import {
     vaultStore,
     checkRegistrationCollisions,
@@ -122,29 +121,20 @@
 
   const previewProps = $derived.by(() => {
     const card = mobileAssetsStore.cards.find((c) => c.id === paymentMethodId);
-    return {
-      platformId: selectedSpec?.id ?? "custom",
-      platformName: selectedSpec?.display_name ?? "",
-      domain: selectedSpec?.domains[0] ?? "",
-      authLabel: AUTH_PARADIGM_META[paradigm].zh,
+    return buildRegisterPreviewProps({
+      selectedSpec,
+      paradigm,
       profileName: vaultStore.profiles.find((p) => p.id === profileId)?.name ?? "主档案",
       loginIdentifier,
       phoneLabel: selectedPhone?.value ?? "",
       isVoipPhone: selectedPhone?.lineType === "voip",
       cardLabel: card ? `${card.bankName} ${card.tail4}` : "",
-      hasBlockingCollision: blockingCollisions.length > 0 && !waiverConfirmed,
-      blockingReason: blockingCollisions[0]
-        ? formatBlockTitle(blockingCollisions[0].kind, blockingCollisions[0].title_zh)
-        : "",
-      holdProgress: waiverConfirmed ? 1 : 0,
+      blockingFirst: blockingCollisions[0] ?? null,
+      waiverConfirmed,
       maskMode: mobileState.maskMode,
       theme: mobileState.theme,
-      onSwitchPlatform: () => {
-        selectedPlatformId = null;
-        stepDir = "back";
-        step = 1;
-      },
-    };
+      onSwitchPlatform: () => { selectedPlatformId = null; goStep(1, "back"); },
+    });
   });
 
   function goStep(next: 1 | 2 | 3, dir: "forward" | "back"): void {
@@ -246,10 +236,6 @@
     showMobileToast(`已按 2026 政策入库：${created.display_name}`, "success", 2600);
   }
 
-  function formatBlockTitle(kind: string, fallback: string): string {
-    if (kind === "voip_phone_blocked") return "禁止虚拟号 · 需实体 SIM";
-    return fallback.length > 18 ? fallback.slice(0, 18) : fallback;
-  }
 
   onDestroy(() => { passwordValue = ""; showPwd = false; });
   $effect(() => { if (!isOpen || mobileState.locked) { passwordValue = ""; showPwd = false; } });
@@ -268,7 +254,7 @@ onClose={() => {
 mobileState.registerOtpDockActive = false;
 closeTopSheet();
 }}
-onRequestBack={() => { if (step > 1) { stepDir = "back"; step = (step - 1) as 1 | 2 | 3; return true; } return false; }}
+onRequestBack={() => (step > 1 ? (goStep((step - 1) as 1 | 2 | 3, "back"), true) : false)}
 testId="register-sheet"
 >
 <div class="space-y-3 pb-4" data-register-workbench data-register-step={step}>
@@ -332,32 +318,12 @@ formatBlockTitle={formatBlockTitle}
 </div>
 </DetentSheet>
 {#if isOpen && selectedSpec && matchedActiveOtp && matchedActiveOtp.otp_masked_hint}
-<div
-class="fixed left-4 right-4 z-[62] rounded-2xl border px-3 py-1.5 min-h-[48px] flex items-center justify-between gap-2 specular-card"
-style="bottom: calc(16px + var(--safe-bottom)); background-color: var(--surface-elevated); border-color: var(--accent); box-shadow: var(--dock-shadow);"
-data-reg-passive-otp-bar
->
-<div class="flex items-center gap-2 min-w-0">
-<MobileBrandBadge platformId={selectedSpec.id} size="sm" />
-<div class="min-w-0 leading-tight">
-<div class="text-[12px] truncate" style="color: var(--ink-muted);">隔离邮箱实时 OTP · {loginIdentifier}</div>
-<div class="text-[14px] mono font-bold tracking-wider">
-{isFullShield ? "••• •••" : matchedActiveOtp.otp_masked_hint}
-</div>
-</div>
-</div>
-<div class="min-w-[96px] max-w-[116px] shrink-0 flex justify-end" data-reg-passive-otp-copy>
-<SecretActionPill
-leaseId={`reg_otp:${matchedActiveOtp.message.id}`}
-label="复制码"
-maskedText="复制码"
-durationMs={30_000}
-density="touch"
-theme={mobileState.theme}
-privacyLocked={isFullShield}
-onCopy={handleCopyPassiveOtp}
-class="w-full justify-center"
-/>
-</div>
-</div>
+  <MobileRegisterFields
+    platformId={selectedSpec.id}
+    {loginIdentifier}
+    messageId={matchedActiveOtp.message.id}
+    maskedHint={matchedActiveOtp.otp_masked_hint}
+    {isFullShield}
+    onCopy={handleCopyPassiveOtp}
+  />
 {/if}

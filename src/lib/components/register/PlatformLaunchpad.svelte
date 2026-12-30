@@ -353,11 +353,14 @@
           bind:value={customDomain}
           placeholder={zh ? "域名（如 linear.app）" : "Domain (linear.app)"}
         />
-        <select class="lp-select" bind:value={customServiceDomain}>
-          {#each SERVICE_DOMAINS as dom (dom.id)}
-            <option value={dom.id}>{getServiceDomainLabel(dom.id, appState.lang)}</option>
-          {/each}
-        </select>
+        <AnchoredSelect
+          class="lp-select"
+          size="sm"
+          options={SERVICE_DOMAINS.map((dom) => ({ value: dom.id, label: getServiceDomainLabel(dom.id, appState.lang) }))}
+          value={customServiceDomain}
+          onchange={(v) => { customServiceDomain = v as ServiceDomain; }}
+          ariaLabel={zh ? "服务域" : "Service domain"}
+        />
         <button type="button" class="lp-ok-btn" onclick={submitCustom}>
           {zh ? "选定" : "Use"}
         </button>
@@ -547,7 +550,6 @@
     color: var(--t-3);
     white-space: nowrap;
   }
-  .lp-select,
   .lp-in {
     height: 28px;
     padding: 0 9px;
@@ -558,7 +560,6 @@
     font-size: 11.5px;
     outline: none;
   }
-  .lp-select:focus,
   .lp-in:focus {
     border-color: var(--gold);
   }

@@ -22,6 +22,31 @@
   let pointerStartY = 0;
   let pointerDownScrollLeft = 0;
 
+  const EDGE_BACK_ZONE_PX = 24;
+  let edgeBackLocked = $state(false);
+
+  $effect(() => {
+    const el = scrollerEl;
+    if (!el) return;
+    const onTouchStart = (e: TouchEvent): void => {
+      const t0 = e.touches[0];
+      if (!t0) return;
+      const vw = typeof window !== "undefined" ? window.innerWidth : 390;
+      edgeBackLocked = t0.clientX < EDGE_BACK_ZONE_PX || t0.clientX > vw - EDGE_BACK_ZONE_PX;
+    };
+    const onTouchEnd = (): void => {
+      edgeBackLocked = false;
+    };
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  });
+
   function prefersReducedMotion(): boolean {
     return (
       typeof window !== "undefined" &&
@@ -61,6 +86,7 @@
 
 <div
   class="swipe-row"
+  class:is-edge-locked={edgeBackLocked}
   style="margin-left: -{bleed}px; margin-right: -{bleed}px; padding-left: {bleed}px; padding-right: {bleed}px; scroll-padding-inline: {bleed}px;"
   role="group"
   aria-label={ariaLabel}
@@ -91,6 +117,10 @@
     -ms-overflow-style: none;
     overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
+  }
+  .swipe-row.is-edge-locked {
+    overflow-x: clip;
+    touch-action: pan-y;
   }
   .swipe-row::-webkit-scrollbar {
     display: none;

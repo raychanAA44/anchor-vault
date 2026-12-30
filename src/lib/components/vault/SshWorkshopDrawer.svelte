@@ -29,6 +29,7 @@
     SshSignResponse,
   } from "../../types";
   import VaultIcon from "../VaultIcon.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import { sharedOverlayCoordinator } from "../../shared-ux/shared-ui";
 
   const zh = $derived(appState.lang === "zh");
@@ -470,11 +471,13 @@
               {zh ? "暂无已托管 SSH 密钥，请先切换至「无盘生成密钥」。" : "No managed SSH keys yet. Generate one first."}
             </div>
           {:else}
-            <select id="ssh-key-select" bind:value={selectedKeyId}>
-              {#each sshEntities as ent (ent.id)}
-                <option value={ent.id}>{ent.display_name}</option>
-              {/each}
-            </select>
+            <AnchoredSelect
+              id="ssh-key-select"
+              size="sm"
+              options={sshEntities.map((ent) => ({ value: ent.id, label: ent.display_name }))}
+              bind:value={selectedKeyId}
+              ariaLabel={appState.lang === "zh" ? "选择 SSH 密钥" : "Select SSH key"}
+            />
           {/if}
         </div>
 
@@ -647,7 +650,6 @@
     color: var(--t-3);
   }
   .ssh-field input,
-  .ssh-field select,
   .ssh-field textarea {
     border: 1px solid var(--l-1);
     background: var(--bg-in);
@@ -657,7 +659,6 @@
     outline: none;
   }
   .ssh-field input:focus,
-  .ssh-field select:focus,
   .ssh-field textarea:focus {
     border-color: var(--gold);
   }
