@@ -11,6 +11,7 @@
   import { registerDirtyGuard } from "../../lifecycle/lifecycleGuard";
   import { listEntities } from "../../stores/vaultStore.svelte";
   import type { EntitySummary } from "../../types";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import {
     deleteAiProvider,
     isLoopbackAiProvider,
@@ -471,19 +472,22 @@
             placeholder={zh ? "例如 DeepSeek / Local Qwen" : "e.g. DeepSeek / Local Qwen"}
           />
         </label>
-        <label class="aip-field">
+        <div class="aip-field">
           <span>{zh ? "协议" : "Protocol"}</span>
-          <select
+          <AnchoredSelect
             class="aip-input"
+            size="sm"
+            options={[
+              { value: "ollama_native", label: zh ? "本地 Ollama" : "Local Ollama" },
+              { value: "openai_compat", label: zh ? "OpenAI 兼容" : "OpenAI Compatible" },
+              { value: "anthropic", label: "Anthropic" },
+              { value: "gemini", label: "Gemini" },
+            ]}
             value={formProtocol}
-            onchange={(e) => applyProtocolDefaults(e.currentTarget.value as AiProviderProtocol)}
-          >
-            <option value="ollama_native">{zh ? "本地 Ollama" : "Local Ollama"}</option>
-            <option value="openai_compat">{zh ? "OpenAI 兼容" : "OpenAI Compatible"}</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="gemini">Gemini</option>
-          </select>
-        </label>
+            ariaLabel={zh ? "协议" : "Protocol"}
+            onchange={(v) => applyProtocolDefaults(v as AiProviderProtocol)}
+          />
+        </div>
       </div>
 
       <label class="aip-field">
@@ -518,31 +522,49 @@
         </div>
       {/if}
 
-      <label class="aip-field">
+      <div class="aip-field">
         <span>{zh ? "绑定金库凭据（零明文输入）" : "Bound Vault Credential"}</span>
-        <select class="aip-input" bind:value={formCredentialEntityId}>
-          <option value="">{zh ? "无凭据（仅本地回环）" : "None (local loopback only)"}</option>
-          {#each entities as ent (ent.id)}
-            <option value={ent.id}>{ent.display_name} · {entityTypeLabel(ent.entity_type)}</option>
-          {/each}
-        </select>
-      </label>
+        <AnchoredSelect
+          class="aip-input"
+          size="sm"
+          options={[
+            { value: "", label: zh ? "无凭据（仅本地回环）" : "None (local loopback only)" },
+            ...entities.map((ent) => ({ value: ent.id, label: `${ent.display_name} · ${entityTypeLabel(ent.entity_type)}` })),
+          ]}
+          bind:value={formCredentialEntityId}
+          ariaLabel={zh ? "绑定金库凭据" : "Bound Vault Credential"}
+        />
+      </div>
 
       <div class="aip-grid">
-        <label class="aip-field">
+        <div class="aip-field">
           <span>{zh ? "出网代理" : "Proxy Mode"}</span>
-          <select class="aip-input" bind:value={formProxyMode}>
-            <option value="direct">{zh ? "直连" : "Direct"}</option>
-            <option value="http_connect">{zh ? "HTTP 代理" : "HTTP Proxy"}</option>
-          </select>
-        </label>
-        <label class="aip-field">
+          <AnchoredSelect
+            class="aip-input"
+            size="sm"
+            options={[
+              { value: "direct", label: zh ? "直连" : "Direct" },
+              { value: "http_connect", label: zh ? "HTTP 代理" : "HTTP Proxy" },
+            ]}
+            value={formProxyMode}
+            onchange={(v) => { if (v === "direct" || v === "http_connect") formProxyMode = v; }}
+            ariaLabel={zh ? "出网代理" : "Proxy Mode"}
+          />
+        </div>
+        <div class="aip-field">
           <span>{zh ? "同步范围" : "Sync Scope"}</span>
-          <select class="aip-input" bind:value={formSyncScope}>
-            <option value="local_only">{zh ? "仅本机" : "Local only"}</option>
-            <option value="vault_synced">{zh ? "随库同步" : "Vault synced"}</option>
-          </select>
-        </label>
+          <AnchoredSelect
+            class="aip-input"
+            size="sm"
+            options={[
+              { value: "local_only", label: zh ? "仅本机" : "Local only" },
+              { value: "vault_synced", label: zh ? "随库同步" : "Vault synced" },
+            ]}
+            value={formSyncScope}
+            onchange={(v) => { if (v === "local_only" || v === "vault_synced") formSyncScope = v; }}
+            ariaLabel={zh ? "同步范围" : "Sync Scope"}
+          />
+        </div>
       </div>
 
       {#if formProxyMode === "http_connect"}

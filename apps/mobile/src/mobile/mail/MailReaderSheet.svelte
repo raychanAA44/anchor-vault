@@ -37,24 +37,44 @@
   );
 
   let bodyResp = $state<MailSanitizedBodyResponse | null>(null);
+  let bodyLoading = $state(false);
+  let bodyError = $state<string | null>(null);
+  let bodyReqSeq = 0;
   let remoteImgConfirmed = $state(false);
   let rawSourceConfirmed = $state(false);
   let signalsExpanded = $state(false);
   let bridgeEquilibrium = $state(false);
 
+  function loadSanitizedBody(id: string): void {
+    const seq = ++bodyReqSeq;
+    bodyLoading = true;
+    bodyError = null;
+    bodyResp = null;
+    void getMailSanitizedBody(id)
+      .then((res) => {
+        if (seq !== bodyReqSeq || !isOpen || mobileState.selectedMailId !== id) return;
+        bodyResp = res;
+        bodyLoading = false;
+      })
+      .catch(() => {
+        if (seq !== bodyReqSeq || !isOpen || mobileState.selectedMailId !== id) return;
+        bodyLoading = false;
+        bodyError = "正文净化加载失败，请重试";
+      });
+  }
+
   $effect(() => {
     const id = mobileState.selectedMailId;
+    bodyReqSeq += 1;
     remoteImgConfirmed = false;
     rawSourceConfirmed = false;
     signalsExpanded = false;
     bridgeEquilibrium = false;
     bodyResp = null;
+    bodyLoading = false;
+    bodyError = null;
     if (isOpen && id) {
-      void getMailSanitizedBody(id).then((res) => {
-        if (mobileState.selectedMailId === id) {
-          bodyResp = res;
-        }
-      });
+      loadSanitizedBody(id);
     }
   });
 
@@ -365,9 +385,23 @@
         class="rounded-[var(--mr-card,24px)] p-4 space-y-3"
         style="background-color: var(--surface-elevated);"
       >
-        <div class="text-[13px] leading-relaxed whitespace-pre-wrap" style="color: var(--ink);">
-          {bodyResp?.plain_preview || mailItem.message.subject}
-        </div>
+        {#if bodyLoading}
+          <div class="text-[12.5px] py-2" style="color: var(--ink-muted);" role="status">正在离线净化邮件正文…</div>
+        {:else if bodyError}
+          <div class="flex items-center justify-between gap-2 py-1" role="alert">
+            <span class="text-[12.5px]" style="color: var(--danger, #c45d5d);">{bodyError}</span>
+            <button
+              type="button"
+              class="touch-target px-3 rounded-[var(--mr-control,12px)] text-[12px] font-semibold m3-press"
+              style="background-color: var(--surface-pill); color: var(--ink);"
+              onclick={() => { if (mobileState.selectedMailId) loadSanitizedBody(mobileState.selectedMailId); }}
+            >重试</button>
+          </div>
+        {:else}
+          <div class="text-[13px] leading-relaxed whitespace-pre-wrap" style="color: var(--ink);">
+            {bodyResp?.plain_preview || "（该邮件无纯文本正文）"}
+          </div>
+        {/if}
 
         <div class="flex flex-wrap gap-2 pt-2 border-t" style="border-color: var(--hairline);">
           <button
@@ -400,7 +434,7 @@
           <pre
             class="rounded-xl p-2.5 text-[12px] mono overflow-x-auto"
             style="background-color: var(--surface); color: var(--ink-muted);"
-          >{`From: ${senderInfo.address}\nTo: ${senderInfo.to}\nSubject: ${mailItem.message.subject}\nSHA-256: ${bodyResp?.sanitized_html_sha256 ?? "local-sanitized"}`}</pre>
+          >{`From: ${senderInfo.address}\nTo: ${senderInfo.to}\nSubject: ${mailItem.message.subject}\nSHA-256: ${bodyResp?.sanitized_html_sha256 || "未就绪（净化未返回摘要）"}`}</pre>
         {/if}
       </div>
 

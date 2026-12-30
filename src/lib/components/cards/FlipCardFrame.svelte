@@ -514,13 +514,7 @@
     position: absolute;
     inset: 0;
     pointer-events: none;
-    background: repeating-linear-gradient(
-      90deg,
-      rgba(255, 255, 255, 0.012) 0px,
-      rgba(255, 255, 255, 0.012) 1px,
-      transparent 1px,
-      transparent 3px
-    );
+    background: transparent;
   }
   :global([data-theme="light"]) .fc-grain {
     background: none;
@@ -531,12 +525,7 @@
     inset: -35%;
     pointer-events: none;
     opacity: 0;
-    background: radial-gradient(
-      ellipse 46% 36% at 50% 50%,
-      rgba(228, 198, 138, 0.08) 0%,
-      rgba(228, 198, 138, 0.02) 45%,
-      transparent 72%
-    );
+    background: rgba(228, 198, 138, 0.035);
     transform: translate3d(-30%, -30%, 0);
     transition: opacity var(--av-t2, 165ms) ease;
   }
@@ -589,13 +578,7 @@
     inset: 0;
     z-index: 1;
     pointer-events: none;
-    background: repeating-linear-gradient(
-      -45deg,
-      rgba(196, 59, 45, 0.06) 0px,
-      rgba(196, 59, 45, 0.06) 2px,
-      transparent 2px,
-      transparent 10px
-    );
+    background: rgba(196, 59, 45, 0.04);
   }
   .fc-lock-badge {
     position: absolute;

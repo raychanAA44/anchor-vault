@@ -126,6 +126,19 @@
   const overflowCount = $derived(Math.max(0, allScopedAccounts.length - 6));
   const scopedCards = $derived(getScopedCards(mobileState.activeProfileId));
 
+  function badgeInkForBg(hex: string | undefined): string {
+    if (!hex || !/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) return "#FAF7F0";
+    const norm = hex.length === 4
+      ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
+      : hex;
+    const r = parseInt(norm.slice(1, 3), 16) / 255;
+    const g = parseInt(norm.slice(3, 5), 16) / 255;
+    const b = parseInt(norm.slice(5, 7), 16) / 255;
+    const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    return lum > 0.36 ? "#141210" : "#FAF7F0";
+  }
+
   function compactLabel(text: string, maxChars = 18): string {
     return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
   }
@@ -668,7 +681,7 @@
                 x={node.x + 16}
                 y={node.y + node.h / 2 + 4.2}
                 text-anchor="middle"
-                fill="#FAF7F0"
+                fill={badgeInkForBg(node.accentColor)}
                 font-size="12"
                 font-weight="700"
               >

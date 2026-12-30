@@ -12,7 +12,7 @@
   import { resolvePlatformByDomainOrName } from "@shared/registry/platformRegistry";
   import { SecretActionPill, StaticNumericTransition, sharedClipboardLeaseState } from "@anchor/shared-ui";
   import SwipeActionRow from "@mobile/primitives/SwipeActionRow.svelte";
-  import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
+  import { formatDisambiguatedCurrency } from "@shared/vault/currencyDisplay";
   import {
     mobileState,
     openMailReaderSheet,

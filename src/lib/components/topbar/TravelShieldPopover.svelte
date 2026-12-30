@@ -21,6 +21,7 @@
   import type { TravelActivateResponse, TravelSetGroupSafeResponse } from "../../generated/ipcTypes";
   import { PHYSICS_TIMING_MS } from "../../shared-ux/shared-tokens/physics";
   import AnchoredPopover from "../shared/AnchoredPopover.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   import VaultIcon from "../VaultIcon.svelte";
 
   const HOLD_MS = PHYSICS_TIMING_MS.holdDesktop;
@@ -353,27 +354,39 @@
         </p>
 
         {#if groups.length > 0}
-          <label class="tsp-field">
+          <div class="tsp-field">
             <span>{zh ? "分组（名称 · 账号数）" : "Group (name · account count)"}</span>
-            <select class="tsp-input" bind:value={groupId} aria-label={zh ? "选择分组" : "Choose group"}>
-              <option value="">{zh ? "选择分组…" : "Choose a group…"}</option>
-              {#each groups as g (g.id)}
-                <option value={g.id}>
-                  {g.name} · {zh ? `${groupCounts.get(g.id) ?? 0} 个账号` : `${groupCounts.get(g.id) ?? 0} accounts`}
-                </option>
-              {/each}
-            </select>
-          </label>
+            <AnchoredSelect
+              class="tsp-input"
+              size="sm"
+              options={[
+                { value: "", label: zh ? "选择分组…" : "Choose a group…" },
+                ...groups.map((g) => ({
+                  value: g.id,
+                  label: `${g.name} · ${zh ? `${groupCounts.get(g.id) ?? 0} 个账号` : `${groupCounts.get(g.id) ?? 0} accounts`}`,
+                })),
+              ]}
+              bind:value={groupId}
+              ariaLabel={zh ? "选择分组" : "Choose group"}
+            />
+          </div>
         {:else}
           <div class="tsp-hint f-mono" role="status">
             {zh ? "未检测到本地分组；请先在资产库创建分组，或展开下方「高级手动输入」填写分组标识。" : "No local groups detected; create one in Vault or expand Advanced manual input below."}
           </div>
         {/if}
         <div class="tsp-row">
-          <select class="tsp-input f-mono tsp-grow" bind:value={groupSafe} aria-label={zh ? "是否过境安全" : "Travel safe"}>
-            <option value={true}>{zh ? "标记为安全分组" : "Mark travel-safe"}</option>
-            <option value={false}>{zh ? "取消安全标记" : "Remove safe mark"}</option>
-          </select>
+          <AnchoredSelect
+            class="tsp-input f-mono tsp-grow"
+            size="sm"
+            options={[
+              { value: "true", label: zh ? "标记为安全分组" : "Mark travel-safe" },
+              { value: "false", label: zh ? "取消安全标记" : "Remove safe mark" },
+            ]}
+            value={groupSafe ? "true" : "false"}
+            onchange={(v) => { groupSafe = v === "true"; }}
+            ariaLabel={zh ? "是否过境安全" : "Travel safe"}
+          />
           <button
             type="button"
             class="btn btn-xs tsp-act"
@@ -390,17 +403,19 @@
         {/if}
 
         {#if anchorOptions.length > 0}
-          <label class="tsp-field">
+          <div class="tsp-field">
             <span>{zh ? "备份锚点（最新本地加密快照）" : "Backup anchor (latest local snapshot)"}</span>
-            <select class="tsp-input f-mono" bind:value={backupAnchor} aria-label={zh ? "选择备份锚点" : "Choose backup anchor"}>
-              {#if !anchorValid}
-                <option value="">{zh ? "选择最新加密快照…" : "Choose latest encrypted snapshot…"}</option>
-              {/if}
-              {#each anchorOptions as opt (opt.id)}
-                <option value={opt.anchor}>{anchorLabel(opt)}</option>
-              {/each}
-            </select>
-          </label>
+            <AnchoredSelect
+              class="tsp-input f-mono"
+              size="sm"
+              options={[
+                ...(!anchorValid ? [{ value: "", label: zh ? "选择最新加密快照…" : "Choose latest encrypted snapshot…" }] : []),
+                ...anchorOptions.map((opt) => ({ value: opt.anchor, label: anchorLabel(opt) })),
+              ]}
+              bind:value={backupAnchor}
+              ariaLabel={zh ? "选择备份锚点" : "Choose backup anchor"}
+            />
+          </div>
         {:else}
           <div class="tsp-hint f-mono" role="status">
             {zh ? "未检测到本地加密快照：请先前往「设置 → 备份」创建快照并导出 .avbackup，再回来选用锚点。" : "No local encrypted snapshot found: create/export a backup in Settings → Backup first, then pick its anchor here."}
@@ -632,7 +647,7 @@
     gap: 6px;
     align-items: stretch;
   }
-  .tsp-grow {
+  :global(.tsp-grow) {
     flex: 1;
   }
   .tsp-act {

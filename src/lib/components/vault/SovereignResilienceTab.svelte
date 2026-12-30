@@ -8,6 +8,7 @@
   import { PHYSICS_TIMING_MS } from "../../shared-ux/shared-tokens/physics";
   import type { ShamirRecoverResponse, ShamirSplitResponse, ShareGroupCreateResponse, ShareGroupMemberInput, ShareGroupRoleDto, ShareGroupRotateKeyResponse } from "../../generated/ipcTypes";
   import VaultIcon from "../VaultIcon.svelte";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
   interface MemberDraft { memberId: string; role: ShareGroupRoleDto; pubkey: string }
   const HOLD_MS = PHYSICS_TIMING_MS.holdDesktop;
   const ROLES: ShareGroupRoleDto[] = ["owner", "editor", "viewer"];
@@ -337,37 +338,46 @@
         <div class="sr-hint f-mono">{zh ? "尚未检测到本地分组；可在下方「高级手动输入」填写共享组标识与绑定分组。" : "No local groups detected; use Advanced manual input below for share group id and bound group."}</div>
       {/if}
       <div class="sr-row">
-        <label class="sr-field sr-grow">
+        <div class="sr-field sr-grow">
           <span>{zh ? "共享组标识（现存分组名）" : "Share group id (existing group name)"}</span>
-          <select class="sr-input" bind:value={shareGroupId} aria-label={zh ? "共享组标识" : "Share group id"}>
-            <option value="">{zh ? "选择共享组标识…" : "Choose share group id…"}</option>
-            {#each groupShareNames as name (name)}
-              <option value={name}>{name}</option>
-            {/each}
-            {#if shareGroupId && !groupShareNames.includes(shareGroupId)}
-              <option value={shareGroupId}>{shareGroupId}</option>
-            {/if}
-          </select>
-        </label>
-        <label class="sr-field sr-grow">
+          <AnchoredSelect
+            class="sr-input"
+            size="sm"
+            options={[
+              { value: "", label: zh ? "选择共享组标识…" : "Choose share group id…" },
+              ...groupShareNames.map((name) => ({ value: name, label: name })),
+              ...(shareGroupId && !groupShareNames.includes(shareGroupId) ? [{ value: shareGroupId, label: shareGroupId }] : []),
+            ]}
+            bind:value={shareGroupId}
+            ariaLabel={zh ? "共享组标识" : "Share group id"}
+          />
+        </div>
+        <div class="sr-field sr-grow">
           <span>{zh ? "绑定分组（可选）" : "Bound group (optional)"}</span>
-          <select class="sr-input" bind:value={shareGroupTarget} aria-label={zh ? "绑定分组" : "Bound group"}>
-            <option value="">{zh ? "不绑定分组" : "Unbound group"}</option>
-            {#each groups as g (g.id)}
-              <option value={g.id}>{g.name}</option>
-            {/each}
-            {#if shareGroupTarget && !groups.some((g) => g.id === shareGroupTarget)}
-              <option value={shareGroupTarget}>{groupNameById(shareGroupTarget)}</option>
-            {/if}
-          </select>
-        </label>
+          <AnchoredSelect
+            class="sr-input"
+            size="sm"
+            options={[
+              { value: "", label: zh ? "不绑定分组" : "Unbound group" },
+              ...groups.map((g) => ({ value: g.id, label: g.name })),
+              ...(shareGroupTarget && !groups.some((g) => g.id === shareGroupTarget) ? [{ value: shareGroupTarget, label: groupNameById(shareGroupTarget) }] : []),
+            ]}
+            bind:value={shareGroupTarget}
+            ariaLabel={zh ? "绑定分组" : "Bound group"}
+          />
+        </div>
       </div>
       {#each members as member, i (i)}
         <div class="sr-member">
           <input class="sr-input f-mono" bind:value={member.memberId} placeholder={zh ? "成员标识" : "Member id"} autocomplete="off" spellcheck={false} aria-label={zh ? "成员标识" : "Member id"} />
-          <select class="sr-input f-mono" bind:value={member.role} aria-label={zh ? "成员角色" : "Member role"}>
-            {#each ROLES as role (role)}<option value={role}>{roleLabel(role)}</option>{/each}
-          </select>
+          <AnchoredSelect
+            class="sr-input f-mono"
+            size="sm"
+            options={ROLES.map((role) => ({ value: role, label: roleLabel(role) }))}
+            value={member.role}
+            onchange={(v) => { member.role = v as ShareGroupRoleDto; }}
+            ariaLabel={zh ? "成员角色" : "Member role"}
+          />
           <input class="sr-input f-mono sr-grow" bind:value={member.pubkey} placeholder={zh ? "接收方公钥 Base64" : "Recipient public key Base64"} autocomplete="off" spellcheck={false} aria-label={zh ? "接收方公钥" : "Recipient public key"} />
           <button type="button" class="btn btn-xs" onclick={() => removeMember(i)}>{zh ? "移除" : "Remove"}</button>
         </div>

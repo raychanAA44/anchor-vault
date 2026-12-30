@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import MobileBrandBadge from "@mobile/primitives/MobileBrandBadge.svelte";
   import { getPlatformSpec } from "@shared/registry/platformRegistry";
   import { getAccountSubscription } from "@shared/stores/vaultStore.svelte";
-  import { formatDisambiguatedCurrency } from "@mobile/utils/currencyDisplay";
+  import { formatDisambiguatedCurrency } from "@shared/vault/currencyDisplay";
   import type { BillingCycle, QuickAddAccountRecord } from "@shared/types";
   import { maskLoginIdentifier } from "@mobile/stores/mobileAssetsStore.svelte";
   import {
@@ -57,6 +58,8 @@
     startY = e.clientY;
     if (pressTimer) clearTimeout(pressTimer);
     pressTimer = setTimeout(() => {
+      pressTimer = null;
+      if (mobileState.locked || mobileState.maskMode === "full") return;
       longPressed = true;
       triggerHaptic("click");
       openRebindSheet(account.id);
@@ -75,7 +78,28 @@
       clearTimeout(pressTimer);
       pressTimer = null;
     }
+    longPressed = false;
   }
+
+  $effect(() => {
+    if (mobileState.locked || mobileState.maskMode === "full") cancelPress();
+  });
+
+  $effect(() => {
+    const onBlur = () => cancelPress();
+    const onVis = () => { if (document.hidden) cancelPress(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") cancelPress(); };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("keydown", onKey);
+    };
+  });
+
+  onDestroy(() => cancelPress());
 
   function onCardClick(): void {
     if (longPressed) {

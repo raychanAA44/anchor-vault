@@ -18,6 +18,7 @@
   import Toast        from "./lib/components/Toast.svelte";
   import EmptyState   from "./lib/components/EmptyState.svelte";
   import VaultIcon    from "./lib/components/VaultIcon.svelte";
+  import AnchoredSelect from "./lib/components/shared/AnchoredSelect.svelte";
 
   // ---- S6 浮层 ----
   import NoticeBar       from "./lib/components/NoticeBar.svelte";
@@ -1050,18 +1051,24 @@
         <span class="tag paste-prefill-tag" title="{tag.label}: {tag.value}"><span class="paste-prefill-key f-mono">{tag.label}</span><span class="paste-prefill-val">{tag.value}</span></span>
       {/each}
       <label class="paste-target-wrap f-mono paste-meta" for="paste-target-select">{appState.lang === "zh" ? "目标" : "Target"}</label>
-      <select
+      <AnchoredSelect
         id="paste-target-select"
         class="paste-select"
+        size="sm"
+        options={[
+          {
+            value: "new",
+            label: `${appState.lang === "zh" ? "新建提案（新资产）" : "New proposal (new asset)"}${pr.suggested_display_name ? ` · ${pr.suggested_display_name}` : ""}`,
+          },
+          ...pasteCandidates.map((ent) => ({
+            value: ent.id,
+            label: `${ent.display_name} · ${entityTypeLabel(ent.entity_type)} · ${shortEntityId(ent.id)}`,
+          })),
+        ]}
         bind:value={pasteTargetId}
         disabled={pasteCommitting}
-        aria-label={appState.lang === "zh" ? "粘贴目标实体" : "Paste target entity"}
-      >
-        <option value="new">{appState.lang === "zh" ? "新建提案（新资产）" : "New proposal (new asset)"}{pr.suggested_display_name ? ` · ${pr.suggested_display_name}` : ""}</option>
-        {#each pasteCandidates as ent (ent.id)}
-          <option value={ent.id}>{ent.display_name} · {entityTypeLabel(ent.entity_type)} · {shortEntityId(ent.id)}</option>
-        {/each}
-      </select>
+        ariaLabel={appState.lang === "zh" ? "粘贴目标实体" : "Paste target entity"}
+      />
       {#if pasteError}
         <span class="f-mono paste-error" role="alert">{pasteError}</span>
       {/if}
@@ -1219,7 +1226,7 @@
   }
   .paste-meta { font-size: 12px; line-height: 1.45; color: var(--t-4); white-space: nowrap; }
   .paste-bar .btn { min-height: 24px; font-size: 12px; line-height: 1.45; }
-  .paste-select {
+  :global(.paste-select) {
     height: 24px; max-width: 240px;
     background: var(--bg-1); color: var(--t-2);
     border: 1px solid var(--l-2); border-radius: 5px;
@@ -1391,13 +1398,13 @@
     right: 0;
     top: 0;
     height: 3px;
-    background: linear-gradient(90deg, transparent 0%, #caa862 50%, transparent 100%);
+    background: var(--gold, #caa862);
     transform: translate3d(-100%, 0, 0);
     opacity: 0;
     animation: av-privacy-sweep 280ms cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
   }
   :global([data-theme="light"]) .av-privacy-wave::after {
-    background: linear-gradient(90deg, transparent 0%, #73500e 50%, transparent 100%);
+    background: #73500e;
   }
   @keyframes av-privacy-sweep {
     0% { transform: translate3d(-100%, 0, 0); opacity: 0; }

@@ -979,9 +979,7 @@
     overflow: hidden;
     cursor: grab;
     user-select: none;
-    background:
-      radial-gradient(circle at 50% 45%, rgba(201, 162, 75, 0.03) 0%, transparent 65%),
-      var(--bg-0);
+    background: var(--bg-0);
   }
   .vg-stage.grabbing { cursor: grabbing; }
 

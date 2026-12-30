@@ -11,13 +11,15 @@
 
   let { otpDockActive = false }: Props = $props();
 
-  const bottomOffset = $derived(
-    mobileState.graphFocusBarActive
-      ? "calc(164px + var(--safe-bottom))"
+  const bottomOffset = $derived.by(() => {
+    const basePx = mobileState.graphFocusBarActive
+      ? 164
       : otpDockActive || mobileState.registerOtpDockActive
-        ? "calc(154px + var(--safe-bottom))"
-        : "calc(88px + var(--safe-bottom))",
-  );
+        ? 154
+        : 88;
+    const effectivePx = Math.max(basePx, mobileState.keyboardInsetPx + 14);
+    return `calc(${effectivePx}px + var(--safe-bottom))`;
+  });
 
   let dragDy = $state(0);
   let dragging = $state(false);

@@ -52,6 +52,7 @@
   import { entityTypeLabel } from "../i18n";
   import CxfMigrationPanel from "./import/CxfMigrationPanel.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
+  import AnchoredSelect from "./shared/AnchoredSelect.svelte";
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -774,11 +775,14 @@
             {#each mappings as m, i (m.source_column)}
               <div class="iw-map-row">
                 <span class="f-mono iw-col">{m.source_column}</span>
-                <select class="btn btn-xs iw-select" value={m.target_field} aria-label={zh ? `目标字段：${m.source_column}` : `Target field for ${m.source_column}`} onchange={(e) => { mappings[i] = { source_column: mappings[i].source_column, target_field: e.currentTarget.value as ImportTargetField }; }}>
-                  {#each TARGET_FIELDS as f (f)}
-                    <option value={f}>{targetFieldLabel(f)}</option>
-                  {/each}
-                </select>
+                <AnchoredSelect
+                  class="iw-select"
+                  size="sm"
+                  options={TARGET_FIELDS.map((f) => ({ value: f, label: targetFieldLabel(f) }))}
+                  value={m.target_field}
+                  ariaLabel={zh ? `目标字段：${m.source_column}` : `Target field for ${m.source_column}`}
+                  onchange={(v) => { mappings[i] = { source_column: mappings[i].source_column, target_field: v as ImportTargetField }; }}
+                />
                 <span class="f-mono iw-sample">{maskIfSensitive(m.target_field, (probeRes?.sample_rows[0]?.cells ?? {})[m.source_column] ?? "—")}</span>
                 {#if m.target_field === "ignore"}
                   <span class="tag tag-r">{zh ? "未匹配" : "unmapped"}</span>
@@ -827,21 +831,27 @@
                     </button>
                     <span class="iw-summary">{c.summary}</span>
                     {#if c.existing_display_name}<span class="f-mono iw-count">{c.existing_display_name}</span>{/if}
-                    <select class="btn btn-xs iw-select" value={clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `聚类策略：${c.cluster_id}` : `Cluster policy: ${c.cluster_id}`} onchange={(e) => { clusterPolicies = { ...clusterPolicies, [c.cluster_id]: e.currentTarget.value as ImportConflictPolicy }; }}>
-                      {#each ALL_POLICIES as p (p)}
-                        <option value={p}>{policyLabel(p)}</option>
-                      {/each}
-                    </select>
+                    <AnchoredSelect
+                      class="iw-select"
+                      size="sm"
+                      options={ALL_POLICIES.map((p) => ({ value: p, label: policyLabel(p) }))}
+                      value={clusterPolicies[c.cluster_id] ?? c.suggested_policy}
+                      ariaLabel={zh ? `聚类策略：${c.cluster_id}` : `Cluster policy: ${c.cluster_id}`}
+                      onchange={(v) => { clusterPolicies = { ...clusterPolicies, [c.cluster_id]: v as ImportConflictPolicy }; }}
+                    />
                     {#if expandedClusters.includes(c.cluster_id)}
                       <div class="iw-rows">
                         {#each c.row_numbers as rn (rn)}
                           <div class="iw-row">
                             <span class="f-mono iw-count">{zh ? `行 ${rn}` : `row ${rn}`}</span>
-                            <select class="btn btn-xs iw-select" value={rowOverrides[String(rn)] ?? clusterPolicies[c.cluster_id] ?? c.suggested_policy} aria-label={zh ? `行 ${rn} 覆盖策略` : `Row ${rn} override`} onchange={(e) => { rowOverrides = { ...rowOverrides, [String(rn)]: e.currentTarget.value as ImportConflictPolicy }; }}>
-                              {#each ALL_POLICIES as p (p)}
-                                <option value={p}>{policyLabel(p)}</option>
-                              {/each}
-                            </select>
+                            <AnchoredSelect
+                              class="iw-select"
+                              size="sm"
+                              options={ALL_POLICIES.map((p) => ({ value: p, label: policyLabel(p) }))}
+                              value={rowOverrides[String(rn)] ?? clusterPolicies[c.cluster_id] ?? c.suggested_policy}
+                              ariaLabel={zh ? `行 ${rn} 覆盖策略` : `Row ${rn} override`}
+                              onchange={(v) => { rowOverrides = { ...rowOverrides, [String(rn)]: v as ImportConflictPolicy }; }}
+                            />
                           </div>
                         {/each}
                       </div>
@@ -865,12 +875,16 @@
             </div>
             <div class="iw-row">
               <span class="iw-label">{zh ? "默认目标分组" : "Default group"}</span>
-              <select class="btn btn-xs iw-select" bind:value={defaultGroupId} aria-label={zh ? "默认目标分组" : "Default target group"}>
-                <option value="">{zh ? "不指定" : "Unspecified"}</option>
-                {#each vaultStore.groups as g (g.id)}
-                  <option value={g.id}>{g.name}</option>
-                {/each}
-              </select>
+              <AnchoredSelect
+                class="iw-select"
+                size="sm"
+                options={[
+                  { value: "", label: zh ? "不指定" : "Unspecified" },
+                  ...vaultStore.groups.map((g) => ({ value: g.id, label: g.name })),
+                ]}
+                bind:value={defaultGroupId}
+                ariaLabel={zh ? "默认目标分组" : "Default target group"}
+              />
             </div>
           </section>
           <section class="iw-sec">
@@ -1122,7 +1136,7 @@
     padding: 5px 0; border-bottom: 1px solid var(--l-1); min-width: 0;
   }
   .iw-col { font-size: 11.5px; color: var(--t-2); line-height: 1.45; min-width: 90px; overflow-wrap: anywhere; }
-  .iw-select { max-width: 100%; }
+  :global(.iw-select) { max-width: 100%; }
   .iw-sample { font-size: 11.5px; color: var(--t-4); line-height: 1.45; overflow-wrap: anywhere; }
   .iw-cluster { border-top: 1px solid var(--l-1); padding-top: 8px; display: flex; flex-direction: column; gap: 7px; }
   .iw-cluster-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; color: var(--t-1); line-height: 1.45; }

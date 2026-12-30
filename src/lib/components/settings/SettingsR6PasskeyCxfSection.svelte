@@ -6,6 +6,7 @@ import { navigationStore, openImportWizard } from "../../stores/navigationStore.
 import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
 import { extractR6ErrorMessage as r6Err, passkeyCreate, passkeyDelete, passkeyList, passkeySignAssertion, R6_PREVIEW_HINT } from "../../ipc/r6Bridge";
 import type { PasskeyAssertionDto, PasskeyDto } from "../../generated/ipcTypes";
+import AnchoredSelect from "../shared/AnchoredSelect.svelte";
 const zh = $derived(appState.lang === "zh");
 const preview = $derived(!hasTauriRuntime());
 const fullMask = $derived(appState.maskingMode === "full" || appState.mask);
@@ -110,10 +111,14 @@ async function remove(id: string): Promise<void> {
 <input class="in" bind:value={rpName} placeholder="rp_name" />
 <input class="in" bind:value={user} placeholder="user_name" />
 <input class="in" bind:value={eId} placeholder="entity_id" />
-<select class="in" bind:value={alg}>
-<option value={-7}>ES256</option>
-<option value={-8}>Ed25519</option>
-</select>
+<AnchoredSelect
+  class="in"
+  size="sm"
+  options={[{ value: "-7", label: "ES256" }, { value: "-8", label: "Ed25519" }]}
+  value={String(alg)}
+  onchange={(v) => { alg = Number(v); }}
+  ariaLabel="COSE algorithm"
+/>
 <input class="in" bind:value={trans} placeholder="transports (csv)" />
 </div>
 </label>

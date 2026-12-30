@@ -237,7 +237,9 @@
       </main>
     </div>
 
-    <LiquidDock />
+    <div inert={mobileState.sheetStack.length > 0} aria-hidden={mobileState.sheetStack.length > 0 ? "true" : undefined}>
+      <LiquidDock />
+    </div>
     <MobileToast otpDockActive={mobileState.registerOtpDockActive} />
 
     {#if mobileState.privacyRippleSeq > 0}
