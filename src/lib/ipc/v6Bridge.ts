@@ -356,12 +356,14 @@ export interface V6LifecyclePrefsRequest {
   close_action: "tray" | "lock_quit";
   background_blur_shield: boolean;
   lock_on_minimize: boolean;
+sound_enabled?: boolean;
 }
 
 export interface V6LifecyclePrefsResponse {
   close_action: "tray" | "lock_quit";
   background_blur_shield: boolean;
   lock_on_minimize: boolean;
+sound_enabled?: boolean;
 }
 
 /** 兼容 B4 宿主将生命周期 3 开关透出到 vault_security_status 的可选扩展字段 */
@@ -788,7 +790,14 @@ export async function deleteEssentialV6(id: string, reason?: string): Promise<V6
   return v6DeleteEssential(id, reason);
 }
 
-export async function completeQuickSetupV6(request: { display_name: string; secret_ref?: string }): Promise<V6CapabilityAck> {
+export async function completeQuickSetupV6(request: {
+  display_name: string;
+  secret_ref?: string;
+  profile_id?: string;
+  default_currency?: string;
+  primary_contact?: string;
+  masking_mode?: string;
+}): Promise<V6CapabilityAck> {
   if (!hasTauriBridgeRuntime()) return { capability: "prof_main", implemented: true };
   return v6CompleteQuickSetup(request);
 }

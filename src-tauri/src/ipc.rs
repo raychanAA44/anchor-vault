@@ -368,6 +368,8 @@ pub struct VaultSecurityStatus {
     pub background_blur_shield: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_minimize: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

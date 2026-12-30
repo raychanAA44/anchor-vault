@@ -10,6 +10,7 @@
   import { checkPassphraseStrength, getEnvelopeInfo, getSecurityPrefs, privateCopy, hasTauriRuntime, listSnapshots, prepareRotationChallenge, refreshSecurityStatus, rotateMasterKey, updateLifecyclePrefsV6, updateSecurityPrefs, vaultStore } from "../../stores/vaultStore.svelte";
   import type { CheckPassphraseStrengthResponse, SecurityPrefs, VaultRotateMasterKeyResponse } from "../../types";
   import { t } from "../../i18n";
+  import { localizeBackendMessage } from "../../ipc/r6Bridge";
   import { isImeComposing } from "../../attachments/uxGuards";
   import { claimClipboardLease } from "../../stores/clipboardLease.svelte";
   import RecoveryFlipCard, { type RecoveryReauthRequest, type RecoveryReauthResult } from "../cards/RecoveryFlipCard.svelte";
@@ -22,6 +23,53 @@
   let { biometricStatus = $bindable(), auditStatus = $bindable(), activeTab = $bindable(), lockVault }: Props = $props();
   // 生物识别 / 口令轮换本地状态（原父壳下沉）
   let biometricReauthOpen = $state(false), biometricPassphrase = $state(""), biometricBusy = $state(false), biometricError = $state<string | null>(null);
+  let prefBusy = $state(false);
+  async function persistLifecyclePrefs(patch: {
+    closeAction?: "tray" | "lock_quit";
+    backgroundBlurShield?: boolean;
+    lockOnMinimize?: boolean;
+    soundEnabled?: boolean;
+  }): Promise<void> {
+    if (prefBusy) return;
+    const prev = {
+      closeAction: appState.closeAction,
+      backgroundBlurShield: appState.backgroundBlurShield,
+      lockOnMinimize: appState.lockOnMinimize,
+      soundEnabled: appState.soundEnabled,
+    };
+    const next = { ...prev, ...patch };
+    appState.closeAction = next.closeAction;
+    appState.backgroundBlurShield = next.backgroundBlurShield;
+    appState.lockOnMinimize = next.lockOnMinimize;
+    if (patch.soundEnabled !== undefined) setSoundPreference(next.soundEnabled);
+    if (isPreview) return;
+    prefBusy = true;
+    try {
+      await updateLifecyclePrefsV6({
+        close_action: next.closeAction,
+        background_blur_shield: next.backgroundBlurShield,
+        lock_on_minimize: next.lockOnMinimize,
+        sound_enabled: next.soundEnabled,
+      });
+    } catch {
+      appState.closeAction = prev.closeAction;
+      appState.backgroundBlurShield = prev.backgroundBlurShield;
+      appState.lockOnMinimize = prev.lockOnMinimize;
+      if (patch.soundEnabled !== undefined) setSoundPreference(prev.soundEnabled);
+      showToast(appState.lang === "zh" ? "安全偏好写入失败，已恢复原设置" : "Failed to save preference; reverted");
+    } finally {
+      prefBusy = false;
+    }
+  }
+  function formatStrengthLevel(level: string): string {
+    const zh = appState.lang === "zh";
+    if (level === "very_weak") return zh ? "极弱" : "Very weak";
+    if (level === "weak") return zh ? "较弱" : "Weak";
+    if (level === "fair") return zh ? "一般" : "Fair";
+    if (level === "strong") return zh ? "强" : "Strong";
+    if (level === "very_strong") return zh ? "极强" : "Very strong";
+    return zh ? "待评估" : "Pending";
+  }
   let savingPrefs = $state(false), rotationOpen = $state(false), rotCur = $state(""), rotNew = $state(""), rotConfirm = $state("");
   let rotPreSnapshot = $state(true), rotBusy = $state(false), rotPreparing = $state(false), rotationError = $state<string | null>(null);
   let rotationReport = $state<CheckPassphraseStrengthResponse | null>(null), rotAnswers = $state<string[]>(["", "", ""]);
@@ -464,15 +512,8 @@
             class="st-toggle"
             class:on={appState.closeAction === "lock_quit"}
             data-pref-close-action={appState.closeAction}
-            onclick={() => {
-              const nextClose = appState.closeAction === "tray" ? "lock_quit" : "tray";
-              appState.closeAction = nextClose;
-              void updateLifecyclePrefsV6({
-                close_action: nextClose,
-                background_blur_shield: appState.backgroundBlurShield,
-                lock_on_minimize: appState.lockOnMinimize,
-              }).catch(() => {});
-            }}
+            disabled={prefBusy}
+            onclick={() => void persistLifecyclePrefs({ closeAction: appState.closeAction === "tray" ? "lock_quit" : "tray" })}
           >
             {appState.closeAction === "tray"
               ? (appState.lang === "zh" ? "退至托盘" : "Minimize to Tray")
@@ -487,15 +528,8 @@
             class:on={appState.backgroundBlurShield}
             aria-pressed={appState.backgroundBlurShield}
             data-pref-blur-shield={appState.backgroundBlurShield ? "on" : "off"}
-            onclick={() => {
-              const nextShield = !appState.backgroundBlurShield;
-              appState.backgroundBlurShield = nextShield;
-              void updateLifecyclePrefsV6({
-                close_action: appState.closeAction,
-                background_blur_shield: nextShield,
-                lock_on_minimize: appState.lockOnMinimize,
-              }).catch(() => {});
-            }}
+            disabled={prefBusy}
+            onclick={() => void persistLifecyclePrefs({ backgroundBlurShield: !appState.backgroundBlurShield })}
           >
             {appState.backgroundBlurShield ? "ON" : "OFF"}
           </button>
@@ -511,7 +545,8 @@
             class:on={appState.soundEnabled}
             aria-pressed={appState.soundEnabled}
             data-pref-sound-feedback={appState.soundEnabled ? "on" : "off"}
-            onclick={() => { setSoundPreference(!appState.soundEnabled); }}
+            disabled={prefBusy}
+            onclick={() => void persistLifecyclePrefs({ soundEnabled: !appState.soundEnabled })}
           >
             {appState.soundEnabled ? "ON" : "OFF"}
           </button>
@@ -524,15 +559,8 @@
             class:on={appState.lockOnMinimize}
             aria-pressed={appState.lockOnMinimize}
             data-pref-lock-minimize={appState.lockOnMinimize ? "on" : "off"}
-            onclick={() => {
-              const nextMin = !appState.lockOnMinimize;
-              appState.lockOnMinimize = nextMin;
-              void updateLifecyclePrefsV6({
-                close_action: appState.closeAction,
-                background_blur_shield: appState.backgroundBlurShield,
-                lock_on_minimize: nextMin,
-              }).catch(() => {});
-            }}
+            disabled={prefBusy}
+            onclick={() => void persistLifecyclePrefs({ lockOnMinimize: !appState.lockOnMinimize })}
           >
             {appState.lockOnMinimize ? "ON" : "OFF"}
           </button>
@@ -673,12 +701,12 @@
               </label>
               {#if rotNew.length > 0 && rotationReport}
                 <div class="st-hint f-mono">
-                  {appState.lang === "zh" ? "强度" : "Strength"}: {rotationReport.report.level} ({rotationReport.report.score}/100)
+                  {appState.lang === "zh" ? "强度" : "Strength"}: {formatStrengthLevel(rotationReport.report.level)} ({rotationReport.report.score}/100)
                 </div>
                 {#if (rotationReport.report.warnings ?? []).length > 0}
                   <div class="st-warn f-mono">
                     {#each rotationReport.report.warnings ?? [] as w (w)}
-                      <span>{w}</span>
+                      <span>{localizeBackendMessage(w, appState.lang === "zh", "Increase length and avoid common patterns")}</span>
                     {/each}
                   </div>
                 {/if}

@@ -30,6 +30,7 @@
     type QuickAccessTotpPreviewDto,
   } from "../../ipc/r5QuickBridge";
   import CountdownNumber from "../../shared-ux/shared-ui/primitives/CountdownNumber.svelte";
+  import { localizeBackendMessage } from "../../ipc/r6Bridge";
   import { isImeComposing } from "../../attachments/uxGuards";
 
   let qaState = $state<QuickAccessStateDto | null>(null);
@@ -279,7 +280,7 @@
           ? `已自动键入（${res.injected_events} 键）`
           : `Auto-typed (${res.injected_events} keys)`;
       } else {
-        errorText = res.message || (zh ? "自动键入被阻止" : "Auto-Type blocked");
+        errorText = localizeBackendMessage(res.message, zh, zh ? "自动键入被阻止" : "Auto-Type blocked");
       }
     } catch (err) {
       errorText = extractR5QuickErrorMessage(
@@ -335,6 +336,8 @@
   }
 
   function handleWindowKeydown(ev: KeyboardEvent): void {
+    // AUD-V26-25: 严守中文/日文 IME 组合输入态，禁止抢占候选导航与 Esc
+    if (isImeComposing(ev)) return;
     if (ev.key === "Escape") {
       ev.preventDefault();
       void hideQuickAccess(true);

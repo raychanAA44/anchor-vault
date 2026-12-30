@@ -195,7 +195,7 @@ export function deriveDraftFromAccount(accountId: string): Partial<RegistrationD
     profileId: src.profile_id,
     loginIdentifier: src.login_identifier,
     paymentMethodId: src.payment_method_id,
-    authMethod: src.auth_method === "sso" ? "password" : src.auth_method,
+    authMethod: src.auth_method,
     passwordValue: "",
     clonedFromAccountId: src.id,
   };

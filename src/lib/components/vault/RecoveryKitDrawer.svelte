@@ -463,7 +463,25 @@
               </div>
             {/if}
           </section>
-        {:else if policyInfo.artifact === "kyc_appeal" || policyInfo.artifact === "recovery_contact"}
+        {:else if policyInfo.artifact === "recovery_contact"}
+          <!-- 绑定联系方式 / 官方客服申诉找回卡（独立于 KYC 实名卡 · AUD-V26-48） -->
+          <section class="rk-card" data-rk-mode="recovery_contact">
+            <div class="rk-sec-row">
+              <span class="rk-sec-title">{zh ? "绑定联系方式与官方找回" : "Recovery Contact & Support"}</span>
+              <span class="rk-region-pill">{zh ? "邮箱 / 手机 / 客服" : "Contact / Support"}</span>
+            </div>
+            <div class="rk-kv-grid">
+              <div class="rk-kv">
+                <span class="rk-k">{zh ? "登录 / 恢复联系标识" : "Login / Recovery Contact"}</span>
+                <span class="rk-v f-mono">{isFullMask ? "••••••••••••" : (liveAccount.login_identifier || (zh ? "未登记" : "Not set"))}</span>
+              </div>
+              <div class="rk-kv">
+                <span class="rk-k">{zh ? "账号归属地区" : "Account Region"}</span>
+                <span class="rk-v f-mono">{liveAccount.account_region || (zh ? "未标注" : "Unspecified")}</span>
+              </div>
+            </div>
+          </section>
+        {:else if policyInfo.artifact === "kyc_appeal"}
           <!-- 金融 / 实名应用：实名权属核验卡（不再强行堆叠空 2FA 网格） -->
           <section class="rk-card" data-rk-mode="kyc_appeal">
             <div class="rk-sec-row">

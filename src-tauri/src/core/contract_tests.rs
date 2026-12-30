@@ -1445,6 +1445,7 @@ fn p1a_and_p1b_dtos_roundtrip() {
         close_action: None,
         background_blur_shield: None,
         lock_on_minimize: None,
+        sound_enabled: None,
     };
     assert_roundtrip(&security_unlocked);
 

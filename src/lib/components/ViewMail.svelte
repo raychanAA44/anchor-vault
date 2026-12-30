@@ -621,7 +621,7 @@
 
 <style>
   .mail-hub {
-    display: grid; grid-template-columns: 212px minmax(340px, 1fr) minmax(420px, 1.15fr);
+    display: grid; grid-template-columns: 208px minmax(340px, 1fr) minmax(420px, 1.15fr);
     height: 100%; min-height: 0; overflow: hidden;
     background: var(--bg-0); color: var(--t-1);
   }

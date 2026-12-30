@@ -1,6 +1,7 @@
 <!-- Anchor Vault · 主权恢复中枢：Shamir M-of-N 离线分片/重组 + 家庭共享子库建组与前向保密轮换（直连 r6Bridge） -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { navigationStore } from "../../stores/navigationStore.svelte";
   import { appState, showToast } from "../../stores/appState.svelte";
   import { hasTauriRuntime, privateCopy, vaultStore } from "../../stores/vaultStore.svelte";
   import { claimClipboardLease, clipboardLease } from "../../stores/clipboardLease.svelte";
@@ -13,6 +14,22 @@
   const HOLD_MS = PHYSICS_TIMING_MS.holdDesktop;
   const ROLES: ShareGroupRoleDto[] = ["owner", "editor", "viewer"];
   let { active = true }: { active?: boolean } = $props();
+  let srRootEl = $state<HTMLElement | null>(null);
+  $effect(() => {
+    const target = navigationStore.recoveryKitSovereignTarget;
+    if (!active || !srRootEl) return;
+    void tick().then(() => {
+      const idx = target === "share_create" || target === "share_rotate" ? 1 : 0;
+      const secs = srRootEl?.querySelectorAll<HTMLElement>("section");
+      const sec = secs?.[idx];
+      sec?.scrollIntoView({ block: "nearest" });
+      const focusEl =
+        target === "shamir_recover"
+          ? sec?.querySelector<HTMLElement>("textarea")
+          : sec?.querySelector<HTMLElement>("input, button");
+      focusEl?.focus();
+    });
+  });
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
   const fullMask = $derived(appState.maskingMode === "full" || appState.mask);
@@ -270,7 +287,7 @@
   });
   onDestroy(() => { clearAll(); });
 </script>
-<div class="sr-panel" data-sovereign-resilience>
+<div bind:this={srRootEl} class="sr-panel" data-sovereign-resilience>
   {#if isPreview}<div class="sr-note f-mono" role="status">{R6_PREVIEW_HINT}</div>{/if}
   {#if !fullMask && !appState.locked}
     {#if err}<div class="sr-err f-mono" role="alert">{err}</div>{/if}

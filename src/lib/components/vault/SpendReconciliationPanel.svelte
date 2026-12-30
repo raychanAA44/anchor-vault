@@ -278,7 +278,12 @@
   </div>
 
   {#if err}
-    <div class="srp-hint srp-err f-mono" role="alert">{err}</div>
+    <div class="srp-hint srp-err f-mono" style="display:flex;align-items:center;justify-content:space-between;gap:8px;" role="alert">
+      <span>{err}</span>
+      <button type="button" class="srp-pill f-mono" onclick={() => void fetchBills()} disabled={busy || blocked}>
+        {zh ? "重试" : "Retry"}
+      </button>
+    </div>
   {/if}
   {#if ok}
     <div class="srp-hint srp-ok f-mono" role="status">{ok}</div>
@@ -292,8 +297,10 @@
           ? "金库已锁定或处于全防窥，账单已隐藏"
           : "Vault locked or full privacy mask active"}
     </div>
-  {:else if !loaded}
+  {:else if busy && !loaded}
     <div class="srp-empty f-mono">{zh ? "正在读取账单…" : "Loading bills…"}</div>
+  {:else if err && !loaded}
+    <div class="srp-empty f-mono">{zh ? "账单读取失败，请点击上方重试" : "Failed to load bills; use Retry above"}</div>
   {:else if bills.length === 0}
     <div class="srp-empty f-mono">
       {zh ? "当前筛选下暂无账单" : "No bills in this view"}

@@ -916,6 +916,7 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             close_action: None,
             background_blur_shield: None,
             lock_on_minimize: None,
+            sound_enabled: None,
         });
     }
     state.with_session(|session| {
@@ -959,6 +960,17 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             }
             None => (None, None, None),
         };
+        let sound_enabled = session
+            .db
+            .conn()
+            .query_row(
+                "SELECT value FROM _meta WHERE key = 'ui_sound_enabled';",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .or(Some(false));
         Ok(VaultSecurityStatus {
             contract_version: CONTRACT_VERSION.to_string(),
             schema_version: Some(schema_version),
@@ -979,6 +991,7 @@ pub(crate) fn security_status(state: &VaultRuntime) -> Result<VaultSecurityStatu
             close_action,
             background_blur_shield,
             lock_on_minimize,
+            sound_enabled,
         })
     })
 }

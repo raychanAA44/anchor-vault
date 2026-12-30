@@ -2,7 +2,7 @@
      三项纯离线能力：EXIF 元数据擦除 / 斜向防盗水印 / 只读 SD-JWT 解码 + 原位 SpendSigningSheet 核验。
      高敏载荷仅在 active 且未锁屏时挂载；失活 / 锁屏 / 切后台隐藏 / 卸载瞬间清零。 -->
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { appState } from "../../stores/appState.svelte";
   import { hasTauriRuntime } from "../../stores/vaultStore.svelte";
   import {
@@ -29,9 +29,22 @@
   interface Props {
     active?: boolean;
     compact?: boolean;
+    initialTool?: "exif" | "watermark" | "sdjwt";
   }
 
-  let { active = true, compact = false }: Props = $props();
+  let { active = true, compact = false, initialTool = "exif" }: Props = $props();
+  let dptRootEl = $state<HTMLElement | null>(null);
+  $effect(() => {
+    const tool = initialTool;
+    if (!active || !dptRootEl) return;
+    void tick().then(() => {
+      const idx = tool === "watermark" ? 1 : tool === "sdjwt" ? 2 : 0;
+      const cards = dptRootEl?.querySelectorAll<HTMLElement>(".dpt-card");
+      const targetCard = cards?.[idx];
+      targetCard?.scrollIntoView({ block: "nearest" });
+      targetCard?.querySelector<HTMLElement>("input:not([type='file']), textarea, button")?.focus();
+    });
+  });
 
   const zh = $derived(appState.lang === "zh");
   const isPreview = $derived(!hasTauriRuntime());
@@ -345,7 +358,7 @@
   }
 </script>
 
-<div class="dpt-root" class:dpt-compact={compact} data-document-privacy-toolkit="true">
+<div bind:this={dptRootEl} class="dpt-root" class:dpt-compact={compact} data-document-privacy-toolkit="true">
   {#if sensitiveLive}
     {#if compact}
       <div class="dpt-title">{zh ? "本地证件隐私工具箱（纯离线）" : "Local document privacy toolbox (offline)"}</div>

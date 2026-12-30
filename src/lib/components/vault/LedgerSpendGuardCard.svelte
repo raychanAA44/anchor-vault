@@ -102,8 +102,18 @@
         lastFocusSeq = seq;
         expanded = true;
         if (!limitsLoaded && !isPreview) void loadLimits();
+        const target = navigationStore.ledgerSpendGuardTarget;
         void tick().then(() => {
-          if (rootEl) rootEl.scrollIntoView({ block: "nearest" });
+          if (!rootEl) return;
+          rootEl.scrollIntoView({ block: "nearest" });
+          const sel =
+            target === "limits"
+              ? 'input[type="number"]'
+              : target === "resolve"
+                ? '.lsg-actions .lsg-btn-gold'
+                : '.lsg-grid input';
+          const el = rootEl.querySelector<HTMLElement>(sel);
+          el?.focus();
         });
       });
     }

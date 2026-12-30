@@ -81,7 +81,7 @@
     </header>
 
     <div class="dpd-body">
-      <DocumentPrivacyToolkit bind:this={toolkitRef} active={isOpen && !appState.locked} />
+      <DocumentPrivacyToolkit bind:this={toolkitRef} active={isOpen && !appState.locked} initialTool={navigationStore.documentPrivacyTool} />
     </div>
   </div>
 {/if}

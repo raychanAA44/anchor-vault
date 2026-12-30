@@ -1,8 +1,8 @@
-# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.7 · v2.6.0 · `RD-20261229-01` · src/AGENTS.md）
+# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.7 · v2.6.1 · `RD-20261229-01` · src/AGENTS.md）
 
 > 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md (v7.7)`、`M00 · 双端交互物理与感知基线.md (v1.3+)`、`M01_桌面端视觉与UX交互规范.md (v6.2.7)` 与 `M06 (v1.1.4)`。
 >
-> 后端实装水位（`v2.6.0` · `206e2e2`）：`LATEST_SCHEMA_VERSION = 12`（+ `_meta('iso4217_jpy_minor_v1')`）；实装 `vault_*` IPC **`239/239`** 条（单源 `src/lib/generated/ipcTypes.ts` `99,622 B / 3,987 行` + `ipc_typegen_drift` 门禁，含首个 `tauri::ipc::Response` 零 Base64 二进制返回 `vault_privacy_apply_watermark_bin`）；独立侧车 `anchor-mcp-bridge` `917,504 B`（10 工具 Coding Shield + Git `pre-commit` Fail-Closed）；`# ALLOW_V4_NET:` 精确 **`11/11`**；`packages/browser-bridge` **`28,235 B / 28,494 B (MAX_TARGET, 余 259 B) / 30,720 B`**；双端严格守恒真 **`0 {@html`**（Wi-Fi QR 走 `wifiQr.ts` `pathD` 原生 `<svg>`）与 **`0` 处 Unicode 勾选符 (`U+2713`)**（全站勾选/合规图标一律使用内联矢量 `<svg>`）。
+> 后端实装水位（`v2.6.1` · `206e2e2`）：`LATEST_SCHEMA_VERSION = 12`（+ `_meta('iso4217_jpy_minor_v1')`）；实装 `vault_*` IPC **`239/239`** 条（单源 `src/lib/generated/ipcTypes.ts` `99,622 B / 3,987 行` + `ipc_typegen_drift` 门禁，含首个 `tauri::ipc::Response` 零 Base64 二进制返回 `vault_privacy_apply_watermark_bin`）；独立侧车 `anchor-mcp-bridge` `917,504 B`（10 工具 Coding Shield + Git `pre-commit` Fail-Closed）；`# ALLOW_V4_NET:` 精确 **`11/11`**；`packages/browser-bridge` **`28,235 B / 28,494 B (MAX_TARGET, 余 259 B) / 30,720 B`**；双端严格守恒真 **`0 {@html`**（Wi-Fi QR 走 `wifiQr.ts` `pathD` 原生 `<svg>`）与 **`0` 处 Unicode 勾选符 (`U+2713`)**（全站勾选/合规图标一律使用内联矢量 `<svg>`）。
 
 ---
 

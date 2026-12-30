@@ -89,6 +89,7 @@
 
   function openList(): void {
     if (disabled) return;
+    closeFocusOnClose = false;
     updatePanelMetrics();
     const selectedIdx = options.findIndex((opt) => opt.value === value && !opt.disabled);
     activeIndex = selectedIdx >= 0 ? selectedIdx : firstEnabled(0, 1);
@@ -97,6 +98,7 @@
   }
 
   function closeList(focusTrigger: boolean): void {
+    closeFocusOnClose = false;
     if (!open) return;
     open = false;
     activeIndex = -1;
@@ -116,6 +118,7 @@
   }
 
   function choose(next: string): void {
+    closeFocusOnClose = false;
     const changed = next !== value;
     value = next;
     open = false;
@@ -206,7 +209,10 @@
       if (e.key === "Escape") closeFocusOnClose = true;
     };
     window.addEventListener("keydown", onKeyCapture, true);
-    return () => window.removeEventListener("keydown", onKeyCapture, true);
+    return () => {
+      closeFocusOnClose = false;
+      window.removeEventListener("keydown", onKeyCapture, true);
+    };
   });
 </script>
 
