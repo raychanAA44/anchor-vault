@@ -3,7 +3,7 @@
 //! 严守只读边界：本模块只做纯内存解析、周期扣费聚类与待核销账单交叉匹配，
 //! 绝不写 `subscriptions` / `entities` / `spend_reconciliation_bills`；落库由用户确认后经既有 IPC 完成。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,9 @@ pub struct ParsedStatement {
     pub totals_by_currency: BTreeMap<String, i64>,
     pub transactions: Vec<ParsedStatementTx>,
     pub recurring_candidates: Vec<StatementRecurringCandidate>,
+    pub skipped_duplicates: u32,
+    pub skipped_rows: u32,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,14 +365,26 @@ fn parse_ofx(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         .unwrap_or_else(|| "CNY".to_string());
 
     let mut transactions = Vec::new();
-    for block in ofx_transaction_blocks(text) {
+    let mut skipped_rows: u32 = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warn = |msg: String| {
+        skipped_rows = skipped_rows.saturating_add(1);
+        if warnings.len() < 8 {
+            warnings.push(msg);
+        }
+    };
+    for (block_idx, block) in ofx_transaction_blocks(text).into_iter().enumerate() {
+        let pos = block_idx + 1;
         let Some(date_raw) = find_tag_value(block, "DTPOSTED") else {
+            push_warn(format!("OFX #{pos}: 缺少交易日期"));
             continue;
         };
         let Some(date) = normalize_date(&date_raw) else {
+            push_warn(format!("OFX #{pos}: 交易日期无效"));
             continue;
         };
         let Some(amount_raw) = find_tag_value(block, "TRNAMT") else {
+            push_warn(format!("OFX #{pos}: 缺少交易金额"));
             continue;
         };
         let tx_currency = match find_tag_value(block, "CURSYM") {
@@ -382,6 +397,7 @@ fn parse_ofx(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
             None => fallback_currency.clone(),
         };
         let Some(amount_minor) = parse_signed_amount_minor(&amount_raw, &tx_currency) else {
+            push_warn(format!("OFX #{pos}: 交易金额无效"));
             continue;
         };
         let name = find_tag_value(block, "NAME").unwrap_or_default();
@@ -397,6 +413,7 @@ fn parse_ofx(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         }
         let description = description.trim().to_string();
         if description.is_empty() && find_tag_value(block, "FITID").is_none() {
+            push_warn(format!("OFX #{pos}: 缺少摘要与交易编号"));
             continue;
         }
         let merchant_source = if description.is_empty() {
@@ -422,6 +439,9 @@ fn parse_ofx(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         totals_by_currency: BTreeMap::new(),
         transactions,
         recurring_candidates: Vec::new(),
+        skipped_duplicates: 0,
+        skipped_rows,
+        warnings,
     })
 }
 
@@ -613,17 +633,28 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
 
     let mut transactions = Vec::new();
-    for fields in records {
+    let mut skipped_rows: u32 = 0;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warn = |msg: String| {
+        skipped_rows = skipped_rows.saturating_add(1);
+        if warnings.len() < 8 {
+            warnings.push(msg);
+        }
+    };
+    for (row_idx, fields) in records.into_iter().enumerate() {
+        let row_no = row_idx + 2;
         let get = |idx: Option<usize>| -> &str {
             idx.and_then(|i| fields.get(i))
                 .map(|s| s.trim())
                 .unwrap_or("")
         };
         let Some(date) = normalize_date(get(Some(columns.date))) else {
+            push_warn(format!("CSV 第 {row_no} 行: 交易日期无效"));
             continue;
         };
         let amount_raw = get(Some(columns.amount));
         if amount_raw.is_empty() {
+            push_warn(format!("CSV 第 {row_no} 行: 缺少金额"));
             continue;
         }
         let context_currency = columns
@@ -656,6 +687,7 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
             })?,
         };
         let Some(parsed_amount) = parse_signed_amount_minor(amount_raw, &currency) else {
+            push_warn(format!("CSV 第 {row_no} 行: 金额格式无效"));
             continue;
         };
         let direction_raw = get(columns.direction);
@@ -711,6 +743,9 @@ fn parse_csv(text: &str, currency_hint: Option<&str>) -> Result<ParsedStatement,
         totals_by_currency: BTreeMap::new(),
         transactions,
         recurring_candidates: Vec::new(),
+        skipped_duplicates: 0,
+        skipped_rows,
+        warnings,
     })
 }
 
@@ -905,6 +940,22 @@ fn detect_recurring(transactions: &[ParsedStatementTx]) -> Vec<StatementRecurrin
 }
 
 /// 解析对账单字节流（UTF-8 / UTF-8 BOM）并完成待核销账单匹配与周期扣费聚类；纯只读零副作用。
+fn deduplicate_transactions(transactions: &mut Vec<ParsedStatementTx>) -> u32 {
+    let mut seen_fit_ids: HashSet<String> = HashSet::new();
+    let mut skipped: u32 = 0;
+    transactions.retain(|tx| {
+        if let Some(fit) = tx.fit_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let key = format!("{}|{}", tx.currency, fit);
+            if !seen_fit_ids.insert(key) {
+                skipped = skipped.saturating_add(1);
+                return false;
+            }
+        }
+        true
+    });
+    skipped
+}
+
 pub fn parse_statement_with_bills(
     content: &[u8],
     bills: &[PendingBillRef],
@@ -952,6 +1003,10 @@ pub fn parse_statement_with_bills(
             "对账单未解析到任何有效交易记录",
             "STATEMENT_NO_TRANSACTIONS",
         ));
+    }
+    parsed.skipped_duplicates = deduplicate_transactions(&mut parsed.transactions);
+    if parsed.skipped_duplicates > 0 && parsed.warnings.len() < 8 {
+        parsed.warnings.push(format!("已自动去重 {} 笔重复 FITID 交易", parsed.skipped_duplicates));
     }
     match_pending_bills(&mut parsed.transactions, bills);
     parsed.totals_by_currency = compute_totals(&parsed.transactions);
@@ -1164,5 +1219,16 @@ mod tests {
         let cny = parse_statement_with_bills(english_yen.as_bytes(), &[], Some("CNY")).unwrap();
         assert_eq!(cny.transactions[0].currency, "CNY");
         assert_eq!(cny.transactions[0].amount_minor, 120_000);
+    }
+
+    #[test]
+    fn aud_v26_50_51_deduplicates_fit_id_and_reports_skipped_bad_rows() {
+        let ofx = "OFXHEADER:100\n<OFX><CURDEF>USD<BANKTRANLIST><STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260115<TRNAMT>-15.99<FITID>DUP01<NAME>NETFLIX</STMTTRN><STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260115<TRNAMT>-15.99<FITID>DUP01<NAME>NETFLIX</STMTTRN><STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261399<TRNAMT>-9.99<FITID>BAD01<NAME>BROKEN</STMTTRN></BANKTRANLIST></OFX>";
+        let parsed = parse_statement_with_bills(ofx.as_bytes(), &[], None).expect("parse");
+        assert_eq!(parsed.transactions.len(), 1);
+        assert_eq!(parsed.skipped_duplicates, 1);
+        assert_eq!(parsed.skipped_rows, 1);
+        assert!(!parsed.warnings.is_empty());
+        assert_eq!(parsed.totals_by_currency.get("USD"), Some(&1599));
     }
 }

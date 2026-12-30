@@ -23,6 +23,7 @@
   import SpendSigningSheet, { type SpendSheetReceipt } from "../spend/SpendSigningSheet.svelte";
   import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import type { CurrencyCode } from "../../types";
+  import AnchoredSelect from "../shared/AnchoredSelect.svelte";
 
   interface Props {
     embedded?: boolean;
@@ -69,6 +70,10 @@
 
   const allowedCount = $derived(splitOrigins(allowedText).length);
   const blockedCount = $derived(splitOrigins(blockedText).length);
+  const execModeOptions = $derived([
+    { value: "browser_autofill", label: zh ? "浏览器自动填充" : "Browser autofill" },
+    { value: "virtual_card", label: zh ? "虚拟卡" : "Virtual card" },
+  ]);
 
   export function clearReviewState(): void {
     actorId = "";
@@ -86,7 +91,7 @@
   }
 
   $effect(() => {
-    if (appState.locked) clearReviewState();
+    if (appState.locked || fullMask) clearReviewState();
   });
 
   // ⌘K 消费护栏指令直达时自动展开并滚动定位至账本护栏卡（embedded 设置宿主不参与账本定位）
@@ -316,6 +321,7 @@
         <div class="lsg-hint f-mono" role="status">{ok}</div>
       {/if}
 
+      {#if !fullMask}
       <div class="lsg-row">
         <label class="lsg-field lsg-grow">
           <span>{zh ? "单笔限额（最小货币单位）" : "Single limit (minor units)"}</span>
@@ -360,10 +366,14 @@
         <input class="lsg-input f-mono" bind:value={merchantOrigin} placeholder={zh ? "商户来源" : "Merchant origin"} autocomplete="off" spellcheck={false} disabled={blocked} />
         <input class="lsg-input f-mono" type="number" min="0" bind:value={amountMinor} placeholder={zh ? "金额（最小货币单位）" : "Amount (minor units)"} disabled={blocked} />
         <input class="lsg-input f-mono" bind:value={submitCurrency} placeholder={zh ? "币种" : "Currency"} autocomplete="off" spellcheck={false} disabled={blocked} />
-        <select class="lsg-input f-mono" bind:value={execMode} aria-label={zh ? "执行方式" : "Execution mode"} disabled={blocked}>
-          <option value="browser_autofill">{zh ? "浏览器自动填充" : "Browser autofill"}</option>
-          <option value="virtual_card">{zh ? "虚拟卡" : "Virtual card"}</option>
-        </select>
+        <AnchoredSelect
+          options={execModeOptions}
+          value={execMode}
+          onchange={(next) => { if (next === "browser_autofill" || next === "virtual_card") execMode = next; }}
+          ariaLabel={zh ? "执行方式" : "Execution mode"}
+          disabled={blocked}
+          size="sm"
+        />
       </div>
       <label class="lsg-check-inline">
         <input type="checkbox" bind:checked={createBill} disabled={blocked} />
@@ -387,6 +397,7 @@
           {formatDisambiguatedCurrency(resolveResult.receipt.amount_minor, resolveResult.receipt.currency as CurrencyCode)} ·
           {zh ? "含卡数据" : "Contains card data"} {resolveResult.receipt.contains_card_data ? "YES" : "NO"}
         </div>
+      {/if}
       {/if}
     </div>
   {/if}

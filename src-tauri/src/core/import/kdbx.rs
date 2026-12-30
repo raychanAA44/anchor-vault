@@ -378,6 +378,20 @@ fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plaintext: &[u8]) -> Zeroiz
 // KDF / 密钥 / 块流
 // ---------------------------------------------------------------------------
 
+const MAX_KDBX_AES_ROUNDS: u64 = 10_000_000;
+const MAX_KDBX_ARGON2_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_KDBX_ARGON2_ITERATIONS: u64 = 100;
+const MAX_KDBX_ARGON2_PARALLELISM: u32 = 16;
+
+fn validate_aes_kdf_rounds(rounds: u64) -> Result<(), IpcError> {
+    if rounds == 0 || rounds > MAX_KDBX_AES_ROUNDS {
+        return Err(invalid(format!(
+            "KDBX AES-KDF 迭代轮数超出安全上限（1..={MAX_KDBX_AES_ROUNDS}）"
+        )));
+    }
+    Ok(())
+}
+
 fn aes_kdf_transform(
     composite: &[u8; 32],
     seed: &[u8; 32],
@@ -797,6 +811,7 @@ fn parse_kdbx3(
     }
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&transform_seed);
+    validate_aes_kdf_rounds(transform_rounds)?;
     let transformed = aes_kdf_transform(&composite, &seed, transform_rounds);
     let cipher_key = Zeroizing::new(sha256_parts(&[&master_seed[..], &transformed[..]]));
     let mut iv_arr = [0u8; 16];
@@ -976,6 +991,7 @@ fn derive_kdbx4_kdf(
             _ => return Err(invalid("KDBX 4 AES-KDF 缺少或非法种子")),
         };
         let rounds = variant_u64(kdf_params, "R")?;
+        validate_aes_kdf_rounds(rounds)?;
         let mut seed_arr = [0u8; 32];
         seed_arr.copy_from_slice(seed);
         Ok(aes_kdf_transform(composite, &seed_arr, rounds))
@@ -998,8 +1014,21 @@ fn derive_kdbx4_kdf(
             0x13 => Version::V0x13,
             _ => return Err(invalid("不支持的 Argon2 版本")),
         };
-        if memory_bytes < 1024 || memory_bytes % 1024 != 0 {
-            return Err(invalid("KDBX 4 Argon2 内存参数非法"));
+        if parallelism == 0 || parallelism > MAX_KDBX_ARGON2_PARALLELISM {
+            return Err(invalid(format!(
+                "KDBX 4 Argon2 并行度超出安全上限（1..={MAX_KDBX_ARGON2_PARALLELISM}）"
+            )));
+        }
+        if memory_bytes < 1024
+            || memory_bytes % 1024 != 0
+            || memory_bytes > MAX_KDBX_ARGON2_MEMORY_BYTES
+        {
+            return Err(invalid("KDBX 4 Argon2 内存参数非法或超出 512 MiB 安全上限"));
+        }
+        if iterations == 0 || iterations > MAX_KDBX_ARGON2_ITERATIONS {
+            return Err(invalid(format!(
+                "KDBX 4 Argon2 迭代次数超出安全上限（1..={MAX_KDBX_ARGON2_ITERATIONS}）"
+            )));
         }
         let memory_kib = u32::try_from(memory_bytes / 1024)
             .map_err(|_| invalid("KDBX 4 Argon2 内存参数过大"))?;
@@ -2142,5 +2171,33 @@ mod tests {
         let err = parse_file(&path, Some("pass"), None).unwrap_err();
         assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn aud_v26_34_rejects_excessive_kdf_parameters_without_allocating() {
+        let mut aes_params = BTreeMap::new();
+        aes_params.insert("$UUID".to_string(), VariantValue::Bytes(KDF_AES_KDBX4_UUID.to_vec()));
+        aes_params.insert("S".to_string(), VariantValue::Bytes(vec![7u8; 32]));
+        aes_params.insert("R".to_string(), VariantValue::U64(MAX_KDBX_AES_ROUNDS + 1));
+        let err = derive_kdbx4_kdf(&aes_params, &[1u8; 32]).unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::ValidationFailed);
+
+        let mut argon_params = BTreeMap::new();
+        argon_params.insert("$UUID".to_string(), VariantValue::Bytes(KDF_ARGON2ID_UUID.to_vec()));
+        argon_params.insert("S".to_string(), VariantValue::Bytes(vec![9u8; 16]));
+        argon_params.insert("P".to_string(), VariantValue::U32(2));
+        argon_params.insert(
+            "M".to_string(),
+            VariantValue::U64(MAX_KDBX_ARGON2_MEMORY_BYTES + 1024),
+        );
+        argon_params.insert("I".to_string(), VariantValue::U64(2));
+        argon_params.insert("V".to_string(), VariantValue::U32(0x13));
+        let err2 = derive_kdbx4_kdf(&argon_params, &[1u8; 32]).unwrap_err();
+        assert_eq!(err2.code, crate::ipc::IpcErrorCode::ValidationFailed);
+
+        argon_params.insert("M".to_string(), VariantValue::U64(64 * 1024));
+        argon_params.insert("I".to_string(), VariantValue::U64(MAX_KDBX_ARGON2_ITERATIONS + 1));
+        let err3 = derive_kdbx4_kdf(&argon_params, &[1u8; 32]).unwrap_err();
+        assert_eq!(err3.code, crate::ipc::IpcErrorCode::ValidationFailed);
     }
 }

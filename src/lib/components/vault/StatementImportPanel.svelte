@@ -1,4 +1,4 @@
-<!-- WO-V26-04 · 离线对账单解析与周期扣费识别面板 -->
+<!-- WO-V26-04 / WO-V261-P2-A · 离线对账单解析与周期扣费识别面板 -->
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { appState } from "../../stores/appState.svelte";
@@ -12,11 +12,11 @@
     LedgerParseStatementResponse,
     StatementRecurringCandidateDto,
   } from "../../generated/ipcTypes";
-  import { formatDisambiguatedCurrency } from "../../vault/currencyDisplay";
   import { majorToMinor, minorToMajor, SUPPORTED_CURRENCIES } from "../../vault/billingLedger";
   import { bytesToBase64 } from "../../vault/watermarkCanvas";
   import type { BillingCycle, CurrencyCode, SubscriptionBilling } from "../../types";
   import AnchoredSelect from "../shared/AnchoredSelect.svelte";
+  import StatementImportRowList from "./StatementImportRowList.svelte";
 
   const MAX_BYTES = 8 * 1024 * 1024;
   const CYCLES: readonly BillingCycle[] = ["monthly", "quarterly", "yearly", "one_time"];
@@ -62,10 +62,6 @@
       .filter((a) => a.lifecycle_status !== "archived" && a.lifecycle_status !== "deleted_upstream")
       .map((a) => ({ value: a.id, label: a.display_name || a.platform_id || a.id })),
   );
-  const totals = $derived(result ? Object.entries(result.totals_by_currency) : []);
-  const matchedTx = $derived(
-    result ? result.transactions.filter((tx) => Boolean(tx.matched_bill_id)) : [],
-  );
 
   function isSupportedCurrency(code: string): code is CurrencyCode {
     return (SUPPORTED_CURRENCIES as readonly string[]).includes(code);
@@ -80,22 +76,26 @@
     dragOver = false;
   }
 
-  function clearSensitiveState(): void {
+  function clearParsedState(): void {
     result = null;
     fileName = "";
+    lastContentB64 = null;
+    lastFileName = "";
+    formOpen = false;
+    draftError = null;
     err = null;
     ok = null;
+  }
+
+  function clearSensitiveState(): void {
+    clearParsedState();
     busy = false;
-    formOpen = false;
     draftLabel = "";
     draftAmount = "";
     draftCurrency = "USD";
     draftCycle = "monthly";
     draftAccountId = "";
-    draftError = null;
     currencyHint = "";
-    lastContentB64 = null;
-    lastFileName = "";
     resetInput();
   }
 
@@ -106,8 +106,8 @@
 
   async function handleFile(file: File): Promise<void> {
     if (blocked) return;
-    err = null;
-    ok = null;
+    // AUD-V26-33: atomically clear previous parse result & draft before validation
+    clearParsedState();
     if (!/\.(ofx|qfx|csv)$/i.test(file.name)) {
       err = zh ? "仅支持 .ofx / .qfx / .csv 对账单文件" : "Only .ofx / .qfx / .csv statements are supported";
       resetInput();
@@ -119,9 +119,7 @@
       return;
     }
     busy = true;
-    result = null;
     fileName = file.name;
-    formOpen = false;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       lastContentB64 = bytesToBase64(bytes);
@@ -324,74 +322,7 @@
       {/if}
 
       {#if result}
-        <div class="sip-summary f-mono">
-          <span>{fileName}</span>
-          <span>{result.format.toUpperCase()} · {result.transaction_count} {zh ? "笔" : "tx"}</span>
-          {#if result.default_currency}
-            <span>{result.default_currency}</span>
-          {/if}
-          {#each totals as [cur, amt] (cur)}
-            <span>{cur} {formatDisambiguatedCurrency(amt, cur as CurrencyCode)}</span>
-          {/each}
-        </div>
-
-        {#if matchedTx.length > 0}
-          <div class="sip-section-title">{zh ? "命中待核销账单" : "Matched pending bills"}</div>
-          <div class="sip-list">
-            {#each matchedTx as tx (tx.fit_id ?? `${tx.date}|${tx.amount_minor}|${tx.description}`)}
-              <article class="sip-item">
-                <div class="sip-main">
-                  <div class="sip-name">{tx.description || tx.merchant_normalized}</div>
-                  <div class="sip-meta f-mono">{tx.date} · {tx.matched_bill_id}</div>
-                </div>
-                <span class="sip-amt f-mono">
-                  {#if isSupportedCurrency(tx.currency)}
-                    {formatDisambiguatedCurrency(Math.abs(tx.amount_minor), tx.currency)}
-                    {tx.currency}
-                  {:else}
-                    {Math.abs(tx.amount_minor)} {tx.currency || "—"}
-                  {/if}
-                </span>
-              </article>
-            {/each}
-          </div>
-        {/if}
-
-        {#if result.recurring_candidates.length > 0}
-          <div class="sip-section-title">
-            {zh ? `疑似周期扣费 ${result.recurring_candidates.length}` : `Recurring candidates ${result.recurring_candidates.length}`}
-          </div>
-          <div class="sip-list">
-            {#each result.recurring_candidates as cand (`${cand.merchant}|${cand.currency}|${cand.amount_minor}`)}
-              <article class="sip-item">
-                <div class="sip-main">
-                  <div class="sip-name">{cand.merchant}</div>
-                  <div class="sip-meta f-mono">
-                    {cand.inferred_cycle} · {cand.occurrence_count}× · {cand.median_interval_days}d · {cand.first_date} → {cand.last_date}
-                  </div>
-                  {#if cand.matched_bill_id}
-                    <div class="sip-bill f-mono">{zh ? "命中账单" : "Bill"} {cand.matched_bill_id}</div>
-                  {/if}
-                </div>
-                <div class="sip-side">
-                  <span class="sip-amt f-mono">
-                    {#if isSupportedCurrency(cand.currency)}
-                      {formatDisambiguatedCurrency(Math.abs(cand.amount_minor), cand.currency)}
-                    {:else}
-                      {Math.abs(cand.amount_minor)} {cand.currency || "—"}
-                    {/if}
-                  </span>
-                  <button
-                    type="button"
-                    class="sip-btn sip-btn-gold"
-                    onclick={() => { applyCandidate(cand); }}
-                    disabled={busy}
-                  >{zh ? "填入订阅表单" : "Prefill subscription"}</button>
-                </div>
-              </article>
-            {/each}
-          </div>
-        {/if}
+        <StatementImportRowList {zh} {busy} {fileName} {result} onApplyCandidate={applyCandidate} />
 
         {#if formOpen}
           <div class="sip-form">
@@ -454,4 +385,4 @@
   {/if}
 </section>
 
-<style>.sip-card{border:1px solid var(--l-1);border-radius:var(--r-hero,14px);background:var(--bg-1);box-shadow:var(--dark-ridge);padding:10px 18px;display:flex;flex-direction:column;gap:10px;}:global([data-theme="light"]) .sip-card{background:#F6F2EA;border:1px solid rgba(26,25,23,0.08);box-shadow:0 2px 10px rgba(26,25,23,0.035);}.sip-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}.sip-title-col{display:flex;flex-direction:column;gap:2px;min-width:0;}.sip-title{font-size:13px;font-weight:600;color:var(--t-1);}.sip-sub{font-size:11px;color:var(--t-3);}.sip-drop{border:1px solid var(--l-1);border-radius:10px;padding:12px 14px;font-size:12px;color:var(--t-2);background:var(--bg-in);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:border-color 140ms ease,opacity 140ms ease;}.sip-drop.is-over{border-color:var(--gold,#CAA862);opacity:0.9;}.sip-drop:focus-visible{outline:2px solid var(--gold,#CAA862);outline-offset:1px;}.sip-file{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;}.sip-summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--t-2);font-variant-numeric:tabular-nums;}.sip-summary span{padding:2px 8px;border:1px solid var(--l-1);border-radius:6px;white-space:nowrap;}.sip-section-title{font-size:12px;font-weight:600;color:var(--t-2);}.sip-list{display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;}.sip-item{border:1px solid var(--l-1);border-radius:10px;padding:8px 12px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px;background:var(--bg-0,transparent);}.sip-main{min-width:0;display:flex;flex-direction:column;gap:2px;}.sip-name{font-size:13px;font-weight:600;color:var(--t-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}.sip-meta,.sip-bill{font-size:11px;color:var(--t-3);}.sip-bill{color:var(--gold,#CAA862);}.sip-side{display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex-shrink:0;}.sip-amt{font-size:12px;font-weight:600;color:var(--t-1);white-space:nowrap;font-variant-numeric:tabular-nums;}.sip-btn{padding:4px 10px;border-radius:999px;border:1px solid var(--l-1);background:transparent;color:var(--t-2);font-size:11px;cursor:pointer;transition:opacity 120ms ease;white-space:nowrap;}.sip-btn:hover:not(:disabled){opacity:0.82;}.sip-btn:disabled{cursor:not-allowed;opacity:0.5;}.sip-btn-gold{border-color:var(--gold,#CAA862);color:var(--gold,#CAA862);}.sip-empty{font-size:12px;color:var(--t-3);padding:6px 0;}.sip-hint{font-size:11px;padding:4px 8px;border-radius:6px;border:1px solid var(--l-1);}.sip-err{color:var(--err,#C45D5D);}.sip-ok{color:var(--t-2);}.sip-form{border-top:1px solid var(--l-1);padding-top:8px;display:flex;flex-direction:column;gap:8px;}.sip-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}.sip-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--t-3);min-width:0;}.sip-field-wide{grid-column:1 / -1;}.sip-input{height:30px;padding:0 8px;border:1px solid var(--l-1);border-radius:7px;background:var(--bg-in);color:var(--t-1);font-size:12px;}.sip-form-actions{display:flex;gap:8px;flex-wrap:wrap;}.sip-ctx{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t-3);}</style>
+<style>.sip-card{border:1px solid var(--l-1);border-radius:var(--r-hero,14px);background:var(--bg-1);box-shadow:var(--dark-ridge);padding:10px 18px;display:flex;flex-direction:column;gap:10px;}:global([data-theme="light"]) .sip-card{background:#F6F2EA;border:1px solid rgba(26,25,23,0.08);box-shadow:0 2px 10px rgba(26,25,23,0.035);}.sip-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}.sip-title-col{display:flex;flex-direction:column;gap:2px;min-width:0;}.sip-title{font-size:13px;font-weight:600;color:var(--t-1);}.sip-sub{font-size:11px;color:var(--t-3);}.sip-drop{border:1px solid var(--l-1);border-radius:10px;padding:12px 14px;font-size:12px;color:var(--t-2);background:var(--bg-in);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:border-color 140ms ease,opacity 140ms ease;}.sip-drop.is-over{border-color:var(--gold,#CAA862);opacity:0.9;}.sip-drop:focus-visible{outline:2px solid var(--gold,#CAA862);outline-offset:1px;}.sip-file{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;}.sip-btn{padding:4px 10px;border-radius:999px;border:1px solid var(--l-1);background:transparent;color:var(--t-2);font-size:11px;cursor:pointer;transition:opacity 120ms ease;white-space:nowrap;}.sip-btn:hover:not(:disabled){opacity:0.82;}.sip-btn:disabled{cursor:not-allowed;opacity:0.5;}.sip-btn-gold{border-color:var(--gold,#CAA862);color:var(--gold,#CAA862);}.sip-empty{font-size:12px;color:var(--t-3);padding:6px 0;}.sip-hint{font-size:11px;padding:4px 8px;border-radius:6px;border:1px solid var(--l-1);}.sip-err{color:var(--err,#C45D5D);}.sip-ok{color:var(--t-2);}.sip-form{border-top:1px solid var(--l-1);padding-top:8px;display:flex;flex-direction:column;gap:8px;}.sip-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}.sip-field{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--t-3);min-width:0;}.sip-field-wide{grid-column:1 / -1;}.sip-input{height:30px;padding:0 8px;border:1px solid var(--l-1);border-radius:7px;background:var(--bg-in);color:var(--t-1);font-size:12px;}.sip-form-actions{display:flex;gap:8px;flex-wrap:wrap;}.sip-ctx{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t-3);}</style>

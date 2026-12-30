@@ -25,11 +25,24 @@ use crate::runtime::VaultRuntime;
 
 use super::refresh_index;
 
+fn require_import_allowed(state: &VaultRuntime) -> Result<(), IpcError> {
+    state.with_session(|_| Ok(()))?;
+    if crate::commands::v6::current_masking_mode() == crate::commands::v6::V6MaskingMode::Full {
+        return Err(IpcError {
+            code: crate::ipc::IpcErrorCode::ValidationFailed,
+            message: "全防窥模式下禁止读取或解析外部导入文件，请先解除防窥".to_string(),
+            detail: Some("PRIVACY_MASK_BLOCKED".to_string()),
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vault_import_probe_file(
     state: State<'_, VaultRuntime>,
     mut request: ImportProbeRequest,
 ) -> Result<ImportProbeResponse, IpcError> {
+    require_import_allowed(state.inner())?;
     let data_dir = state.data_dir().to_path_buf();
     let passphrase = request.passphrase.take().map(Zeroizing::new);
     let key_file_path = request.key_file_path.take().map(Zeroizing::new);
@@ -47,6 +60,7 @@ pub fn vault_import_preview(
     state: State<'_, VaultRuntime>,
     mut request: ImportPreviewRequest,
 ) -> Result<ImportPreviewResponse, IpcError> {
+    require_import_allowed(state.inner())?;
     let data_dir = state.data_dir().to_path_buf();
     let passphrase = request.passphrase.take().map(Zeroizing::new);
     let key_file_path = request.key_file_path.take().map(Zeroizing::new);
@@ -70,6 +84,7 @@ pub fn vault_import_commit(
     state: State<'_, VaultRuntime>,
     mut request: ImportCommitRequest,
 ) -> Result<ImportCommitResponse, IpcError> {
+    require_import_allowed(state.inner())?;
     let data_dir = state.data_dir().to_path_buf();
     let passphrase = request.passphrase.take().map(Zeroizing::new);
     let key_file_path = request.key_file_path.take().map(Zeroizing::new);
@@ -887,5 +902,28 @@ mod day1_diagnosis_tests {
             .query_row("SELECT COUNT(1) FROM subscriptions;", [], |r| r.get(0))
             .expect("count subscriptions");
         assert_eq!(sub_count, 0, "导入诊断严禁私自写入 subscriptions");
+    }
+
+    #[test]
+    fn aud_v26_36_import_gate_rejects_locked_and_full_mask_before_parsing() {
+        let dir = std::env::temp_dir().join(format!(
+            "anchor_vault_aud_v26_36_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let locked_rt = VaultRuntime::new_locked(&dir, true);
+        let err = require_import_allowed(&locked_rt).unwrap_err();
+        assert_eq!(err.code, crate::ipc::IpcErrorCode::CryptoLocked);
+
+        let keys = crate::VaultKeys::load_or_create_dev(&dir).expect("dev keys");
+        let unlocked_rt = VaultRuntime::open_dev(&dir, keys).expect("open_dev");
+        let prev_mode = crate::commands::v6::current_masking_mode();
+        crate::commands::v6::set_masking_mode_for_test(crate::commands::v6::V6MaskingMode::Full);
+        let full_err = require_import_allowed(&unlocked_rt).unwrap_err();
+        crate::commands::v6::set_masking_mode_for_test(prev_mode);
+        assert_eq!(full_err.code, crate::ipc::IpcErrorCode::ValidationFailed);
+        assert_eq!(full_err.detail.as_deref(), Some("PRIVACY_MASK_BLOCKED"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

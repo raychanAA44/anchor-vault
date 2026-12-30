@@ -87,6 +87,11 @@ pub fn on_vault_locked() {
     crate::core::native_messaging::on_vault_locked_sessions();
 }
 
+/// Travel Mode 激活：即时吊销配对密钥与所有活跃扩展会话 E2E 密钥，驱动长轮询/扩展即刻清零内存授权缓存。
+pub fn on_travel_mode_activated() {
+    on_vault_locked();
+}
+
 /// 读取当前解锁会话有效的 256-bit 配对密钥；锁屏、会话代次变更或未配对一律返回 `None`。
 pub fn load_bridge_pair_secret(runtime: &VaultRuntime) -> Option<Zeroizing<[u8; 32]>> {
     if runtime.is_locked() {

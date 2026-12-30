@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.checked_count, 3);
 
-        // ????? 3 ?????????????? _meta ????? tail_truncated?
+        // 物理删除第 3 条尾行：即使前 2 条链式哈希完好，_meta 尾锚仍须检出 tail_truncated。
         t.db.conn()
             .execute("DELETE FROM audit_chain_events WHERE seq = 3;", [])
             .expect("delete tail row");
@@ -1015,7 +1015,7 @@ mod tests {
             .expect("append");
         }
 
-        // 1) ?????????? verify_audit_chain ??? _meta??????
+        // 1) 清空旧库 _meta 尾锚后，verify_audit_chain 须保持纯只读不写回 _meta 且平滑通过。
         t.db.conn()
             .execute(
                 "DELETE FROM _meta WHERE key IN (?1, ?2);",
@@ -1034,9 +1034,9 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("count anchor rows");
-        assert_eq!(anchor_rows, 0, "verify_audit_chain ????????");
+        assert_eq!(anchor_rows, 0, "verify_audit_chain 不得在只读验链时写回 _meta 尾锚");
 
-        // 2) ?? append ???????????????? tail_truncated
+        // 2) 再次 append 建立新尾锚后若整表被清空，必须硬报 tail_truncated。
         append_audit_event(
             t.db.conn(),
             "secret_rotate",
