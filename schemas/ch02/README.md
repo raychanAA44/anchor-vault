@@ -1,3 +1,6 @@
+<!-- ARCHIVE_REDIRECT_20261229 -->
+> **历史契约归档跳转提示（2026-12-29 · `RD-20261229-01`）**：本文件正文为早期 `v4.4 Phase 1`（`Schema v1/v2`）契约初稿，仅保留 `ADR-001` 架构例外决策留痕。**现行唯一存储与 Schema 实施契约（`Schema v12` + `_meta('iso4217_jpy_minor_v1')`）请一律查阅 [`docs/impl_contracts/M02_存储与Schema实施契约_v1.2.md`](../../docs/impl_contracts/M02_存储与Schema实施契约_v1.2.md)（`v1.7`）**。
+
 # CH-02 数据契约（v4.4 Phase 1）
 
 ## 0. 架构例外记录 ADR-001（已批准）

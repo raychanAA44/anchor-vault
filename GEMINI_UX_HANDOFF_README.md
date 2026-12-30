@@ -1,3 +1,6 @@
+<!-- ARCHIVE_NOTICE_20261229 -->
+> **已归档历史交接包说明（非现行 · 2026-12-29）**：本文件为早期 `v0.7`（`master @ 5ab3df8`）前端 UX 重构交接说明，所引用之 `docs/01_VISUAL_AND_UX_SPEC_V07.md` 已退役，**严禁作为现行开发依据**。当前权威入口请查阅 [AGENTS.md](AGENTS.md)、[src/AGENTS.md](src/AGENTS.md) 与 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md`（`v7.7`）。
+
 # Anchor Vault · 前端 UX 重构打包（交付 Gemini 重塑界面与交互）
 
 ## 一、包内结构（零 node_modules / 零二进制 / 零敏感数据）

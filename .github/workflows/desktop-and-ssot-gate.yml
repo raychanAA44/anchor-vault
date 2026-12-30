@@ -100,4 +100,4 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked -p anchor-mobile-ffi -p mail-bridge -p anchor-shield-core -p anchor-mcp-bridge
           cargo test --locked -p anchor-vault --test ipc_typegen_drift --test ga_s0_01_roundtrip_persistence
-          cargo test --locked -p anchor-vault --lib -- ga_s0_00 ga_s0_01 ipc_02_all_26_commands_registered ipc_09_no_plaintext_sensitive_response
+          cargo test --locked -p anchor-vault --lib -- ga_s0_00 ga_s0_01 import_day1_diagnosis ipc_02_all_26_commands_registered ipc_09_no_plaintext_sensitive_response

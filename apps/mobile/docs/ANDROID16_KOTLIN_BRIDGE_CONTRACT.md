@@ -111,3 +111,16 @@
 - **Rust 静态库接线**：CMake 将 `anchor_mobile_jni.c` 与预编译 `libanchor_mobile_ffi.a`（`crates/anchor-mobile-ffi` 的 `staticlib` 产物）链接为单一 `libanchor_mobile_ffi.so`；可通过 `-DanchorMobileFfiStaticlib=...` / 环境变量 `ANCHOR_MOBILE_FFI_STATICLIB` 或默认 `target/<triple>/release/libanchor_mobile_ffi.a` 自动探测。
 - **宿主机已验证（Windows）**：6 个 Kotlin 主源码对 `platforms/android-36/android.jar` 以 `K2JVMCompiler` 编译 0 errors / 0 warnings；`AnchorCommandRouterContractTest` 纯 JVM 实跑覆盖 11 条命令与反例；NDK r30 `aarch64-linux-android35-clang -c -std=c99 -Wall -Wextra -Werror` 复编 `jni/anchor_mobile_jni.c` 通过。
 - **`UNVERIFIED on Windows host`**：完整 Gradle/AGP 装配、CMake 链接 Rust 静态库、APK 打包签名安装，以及 Android 16 真机/模拟器上的 StrongBox、`BIOMETRIC_STRONG`、`ProgressStyle`、CameraX、`AutofillService` 系统绑定流量。
+
+---
+<!-- ANDROID_CONTRACT_V432_DELTA -->
+## 附录 · v2.6.0（M05 v4.3.2）实装校准与安全边界（2026-12-29 · `206e2e2` · `RD-20261229-01`）
+
+1. **N1 两步登录防明文填密与 `webScheme == null` Fail-Closed（`WO-GA-S0-02` 已合流）**：
+   - `AnchorAutofillService.kt` 已透传 `AutofillFieldKind`（`EXTRA_AUTOFILL_KINDS`）至 `AnchorAutofillUnlockActivity.kt`；
+   - 拆分纯 Kotlin 规划器 `AnchorAutofillFillPlanner`：单栏 `USERNAME` 仅填账号严禁回退密码、`OTHER` 绝不填密；`AnchorAutofillSecurityPolicy.kt` 对全宿主 `webScheme == null` 与明文 `http://` 一律 Fail-Closed 拒填（由 **12 组 JVM 单测** 与远端 `android-16kb-gate.yml` 锁定）。
+2. **`androidBridge.ts` 7 处真实 `invoke` 与 Fail-Closed**：
+   - 已移除无原生插件时的短路 `{ ok: true }` 假成功，全部 11 条 `KOTLIN_PLUGIN_METHODS` 在原生环境下真实走 `invoke(...)`，插件不可用时严格 Fail-Closed；纯浏览器预览态显式标明 `LOCAL ONLY`。
+3. **诚实硬边界**：
+   - `AnchorStrongBoxKeystore.kt::generateKey()` 现阶段保持 `.setUserAuthenticationRequired(false)`（生物识别门控位于 Activity / `BiometricPrompt` 应用层），硬件级 `CryptoObject` 绑定排入 2027-02-01 死线后真机回归窗；
+   - 物理 ARM64 `PAGESIZE=16384`、物理 `StrongBox` 与 120Hz 真机手势继续诚实维持 `UNVERIFIED`。
