@@ -520,16 +520,28 @@
     transitionStep(2);
   }
 
-  function handleComplete() {
-    if (completeExitTimer) return;
-    setMaskingMode(chosenMaskMode);
-    completeQuickSetup({
-      profile_name: profileName.trim() || (zh ? "主档案" : "Primary"),
-      default_currency: currency,
-      primary_contact: primaryContact.trim() || undefined,
-      masking_mode: chosenMaskMode,
-      selected_platform_ids: selectedTileIds,
-    });
+  let completing = $state(false);
+  async function handleComplete(): Promise<void> {
+    if (completeExitTimer || completing) return;
+    completing = true;
+    forgeError = null;
+    try {
+      setMaskingMode(chosenMaskMode);
+      await completeQuickSetup({
+        profile_name: profileName.trim() || (zh ? "主档案" : "Primary"),
+        default_currency: currency,
+        primary_contact: primaryContact.trim() || undefined,
+        masking_mode: chosenMaskMode,
+        selected_platform_ids: selectedTileIds,
+      });
+    } catch (err) {
+      completing = false;
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      forgeError = zh ? `快配写入失败：${msg}` : "Quick setup failed to save; please retry";
+      showToast(forgeError);
+      return;
+    }
+    completing = false;
     wipeSecrets();
     triggerEquilibriumSweep();
     const finishExit = () => {

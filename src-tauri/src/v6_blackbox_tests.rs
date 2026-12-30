@@ -1146,6 +1146,7 @@ fn p0_2_lifecycle_prefs_persist_across_reopen() {
             close_action: "lock_quit".to_string(),
             background_blur_shield: false,
             lock_on_minimize: true,
+            sound_enabled: Some(true),
         },
     )
     .unwrap();

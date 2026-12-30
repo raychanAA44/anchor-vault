@@ -1,11 +1,11 @@
-# Anchor Vault (mm) · 开发宪法（v7.7 · v2.6.0 · Schema v12 · `RD-20261229-01` SSOT）
+# Anchor Vault (mm) · 开发宪法（v7.7 · v2.6.1 · Schema v12 · `RD-20261229-01` SSOT）
 
 > **致所有 Coding Agents**：编写、修改或审查任何代码之前，必须通读并无条件遵守本文件。
 > 唯一权威规格真源（SSOT）位于 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\`（研发总簿 `80-研发/README.md`，现行 **`RD-20261229-01` / `RD08`**），裁决优先级：`SPEC.md (v7.7)` $>$ `ARCHITECTURE.md (v2.7)` $>$ `M00 (v1.3+)` / `M01 (v6.2.7)` / `M02 (v3.5)` / `M04 (v4.5)` / `M05 (v4.3.2)` / `M06 (v1.1.4)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.7` / `M01 IPC v1.9` / `M03-M05 v1.5`，与本仓 `docs/impl_contracts/` 100% 逐字节镜像一致）。
 
 ---
 
-## 一、产品北极星与实装拓扑（`v2.6.0` · `206e2e2`）
+## 一、产品北极星与实装拓扑（`v2.6.1` · `206e2e2`）
 
 **Anchor Vault** 是一款**纯离线优先（Zero Outbound by Default）**、面向个人与开发者的人机共治离线主权身份与凭据控制面。
 - **技术栈与 5 成员 Rust Workspace**：`Tauri 2.0 (Rust)` + `Svelte 5 (Runes)` + `TypeScript Strict` + `Tailwind CSS v4`（`Bits UI` 已物理退役）+ `SQLCipher 4 (WAL + FTS5, LATEST_SCHEMA_VERSION = 12 + _meta('iso4217_jpy_minor_v1'))` + `SHA-256 内容寻址加密冷块（cold/）`。Workspace 5 成员：`src-tauri`（`anchor-vault 2.6.0`）+ `crates/anchor-shield-core`（纯 Rust 零 Tauri/SQLCipher 共享核）+ `crates/anchor-mcp-bridge`（独立超轻侧车 `917,504 B` / 7 标志）+ `crates/mail-bridge`（独立邮件侧车 `2,394,624 B`）+ `crates/anchor-mobile-ffi`（C-ABI v2 `9/9` 导出符号）。

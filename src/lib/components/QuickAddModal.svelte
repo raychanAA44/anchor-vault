@@ -12,7 +12,7 @@
   import { registerDirtyGuard } from "../lifecycle/lifecycleGuard";
   import {
     createPreviewCardOptions,
-    hasTauriRuntime, quickAddAccount, vaultStore } from "../stores/vaultStore.svelte";
+    hasTauriRuntime, quickAddAccountAsync, vaultStore } from "../stores/vaultStore.svelte";
   import {
     SERVICE_DOMAINS,
     getServiceDomainLabel,
@@ -63,6 +63,9 @@
   let step = $state<1 | 2>(1);
   let domainFilter = $state<"all" | ServiceDomain>("all");
   let query = $state("");
+  let showAllPlatforms = $state(false);
+  let saving = $state(false);
+  let saveError = $state<string | null>(null);
 
   // Step 2 form state
   let selectedSpec = $state<PlatformSpec | null>(null);
@@ -110,7 +113,7 @@
     return map;
   });
 
-  const rankedPlatforms = $derived(
+  const allRankedPlatforms = $derived(
     rankPlatformsByActivity({
       domain: domainFilter === "all" ? undefined : domainFilter,
       query,
@@ -120,15 +123,17 @@
         occurred_at: a.last_used_at,
         weight: Math.max(1, Math.min(5, Math.round(a.use_count / 10))),
       })),
-    }).slice(0, 12),
+    }),
+  );
+  const rankedPlatforms = $derived(
+    showAllPlatforms || query.trim().length > 0
+      ? allRankedPlatforms
+      : allRankedPlatforms.slice(0, 12),
   );
 
   const ssoCandidates = $derived(
     vaultStore.quickAccounts.filter(
-      (a) =>
-        a.auth_method !== "sso" &&
-        a.lifecycle_status === "active" &&
-        ["github", "google", "gemini", "apple", "wechat", "microsoft365"].includes(a.platform_id),
+      (a) => a.auth_method !== "sso" && a.lifecycle_status === "active",
     ),
   );
 
@@ -210,6 +215,9 @@
     }
     selectedSpec = null;
     customName = "";
+    showAllPlatforms = false;
+    saving = false;
+    saveError = null;
     step = 1;
   }
 
@@ -233,7 +241,7 @@
     } else if (paradigm === "sso_preferred") {
       authMethod = "sso";
     } else if (paradigm === "passkey_default") {
-      authMethod = "password";
+      authMethod = "passkey";
     } else {
       authMethod = "password";
     }
@@ -263,36 +271,52 @@
     passwordValue = generatePasswordForPlatform(selectedSpec?.id ?? "custom");
   }
 
-  function handleSave() {
+  async function handleSave(): Promise<void> {
+    if (saving) return;
     const name = (selectedSpec?.display_name ?? customName).trim();
     if (!name) return;
+    if (authMethod === "sso" && !ssoParentId) {
+      saveError = zh ? "SSO 授权模式必须选择已存在的父账号" : "Select a parent account for SSO auth";
+      return;
+    }
+    saving = true;
+    saveError = null;
     const amt = majorToMinor(parseFloat(billingAmountMajor) || 0, billingCurrency);
-    quickAddAccount({
-      profile_id: targetProfileId,
-      platform_id: selectedSpec?.id ?? name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      display_name: name,
-      domain: selectedSpec?.domains[0] ?? "",
-      service_domain: selectedSpec?.domain ?? customDomain,
-      service_subcategory: selectedSpec?.subcategory ?? customSub,
-      auth_method: authMethod,
-      auth_provider_account_id: authMethod === "sso" ? ssoParentId : undefined,
-      login_identifier: loginIdentifier,
-      password_value: authMethod === "password" ? passwordValue : undefined,
-      original_login_id: originalLoginId || undefined,
-      payment_method_id: paymentMethodId || undefined,
-      billing:
-        billingEnabled && amt > 0
-          ? {
-              cycle: billingCycle,
-              amount_minor: amt,
-              currency: billingCurrency,
-              auto_renew: true,
-            }
-          : undefined,
-    });
-    const profName = vaultStore.profiles.find((p) => p.id === targetProfileId)?.name ?? "";
-    showToast(zh ? `已保存 ${name} 至 ${profName}` : `Saved ${name} to ${profName}`);
-    closeQuickAdd();
+    try {
+      await quickAddAccountAsync({
+        profile_id: targetProfileId,
+        platform_id: selectedSpec?.id ?? name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        display_name: name,
+        domain: selectedSpec?.domains[0] ?? "",
+        service_domain: selectedSpec?.domain ?? customDomain,
+        service_subcategory: selectedSpec?.subcategory ?? customSub,
+        auth_method: authMethod,
+        auth_provider_account_id: authMethod === "sso" ? ssoParentId : undefined,
+        login_identifier: loginIdentifier,
+        password_value: authMethod === "password" ? passwordValue : undefined,
+        original_login_id: originalLoginId || undefined,
+        payment_method_id: paymentMethodId || undefined,
+        billing:
+          billingEnabled && amt > 0
+            ? {
+                cycle: billingCycle,
+                amount_minor: amt,
+                currency: billingCurrency,
+                auto_renew: true,
+              }
+            : undefined,
+      });
+      const profName = vaultStore.profiles.find((p) => p.id === targetProfileId)?.name ?? "";
+      showToast(zh ? `已保存 ${name} 至 ${profName}` : `Saved ${name} to ${profName}`);
+      closeQuickAdd();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      saveError = zh
+        ? `保存失败：${msg || "请检查金库解锁状态后重试"}`
+        : "Save failed; verify vault is unlocked and retry";
+    } finally {
+      saving = false;
+    }
   }
 
   function jumpToRegister() {
@@ -334,7 +358,7 @@
       role="dialog"
       aria-modal="true"
       tabindex="-1"
-      aria-label={zh ? "3 步极速录入账号" : "Quick Add Account"}
+      aria-label={zh ? "2 步极速录入账号" : "2-Step Quick Add Account"}
     >
       <header class="qa-head">
         <div class="qa-head-l">
@@ -399,6 +423,20 @@
                 </button>
               {/each}
             </div>
+            {#if !query.trim() && allRankedPlatforms.length > 12}
+              <div style="display:flex;justify-content:center;padding-top:6px;">
+                <button
+                  type="button"
+                  class="qa-ghost-btn"
+                  data-qa-toggle-all-platforms
+                  onclick={() => { showAllPlatforms = !showAllPlatforms; }}
+                >
+                  {showAllPlatforms
+                    ? (zh ? "收起至热门 Top 12" : "Show Top 12")
+                    : (zh ? `展开全部 ${allRankedPlatforms.length} 个平台` : `Show all ${allRankedPlatforms.length} platforms`)}
+                </button>
+              </div>
+            {/if}
           {:else if query.trim()}
             <div class="qa-manual-box">
               <BrandLogo name={query.trim()} domain={query.trim()} size="md" />
@@ -702,9 +740,17 @@
             <button type="button" class="qa-ghost-btn" onclick={() => { step = 1; }}>
               {zh ? "上一步" : "Back"}
             </button>
-            <button type="button" class="qa-primary-btn" onclick={handleSave}>
+            {#if saveError}
+              <span class="f-mono" style="font-size:11px;color:var(--err,#c45d5d);" role="alert">{saveError}</span>
+            {/if}
+            <button
+              type="button"
+              class="qa-primary-btn"
+              disabled={saving || (authMethod === "sso" && !ssoParentId)}
+              onclick={() => void handleSave()}
+            >
               <VaultIcon name="check" size={13} />
-              <span>{zh ? "保存到档案" : "Save to Profile"}</span>
+              <span>{saving ? (zh ? "保存中…" : "Saving…") : (zh ? "保存到档案" : "Save to Profile")}</span>
             </button>
           {/if}
         </div>

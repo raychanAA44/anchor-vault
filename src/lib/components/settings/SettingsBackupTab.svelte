@@ -2,7 +2,7 @@
 <script lang="ts">
   import { appState, showToast } from "../../stores/appState.svelte";
   import { closeDrawer, navigationStore, openTravelShield, requestRecoverySovereignFocus } from "../../stores/navigationStore.svelte";
-  import { createSnapshot, exportAvBackup, exportOfflineCapsule, pickFile, saveFile, revealInFolder, hasTauriRuntime, listSnapshots, restoreAvBackup, rollbackSnapshot, vaultStore } from "../../stores/vaultStore.svelte";
+  import { createSnapshot, exportAvBackup, exportOfflineCapsule, pickFile, saveFile, revealInFolder, hasTauriRuntime, listSnapshots, lockVault, restoreAvBackup, rollbackSnapshot, vaultStore } from "../../stores/vaultStore.svelte";
   import type { ExportOfflineCapsuleResponse, ExportAvBackupResponse, RollbackSnapshotResponse } from "../../types";
   import { t } from "../../i18n";
   import DiagnosticExportPanel from "./DiagnosticExportPanel.svelte";
@@ -185,7 +185,7 @@
     }
   }
 
-  async function doRestoreAv(): Promise<void> {
+  export async function doRestoreAv(): Promise<void> {
     if (avResBusy) return;
     if (!avResPath.trim()) {
       avResError = appState.lang === "zh" ? "请输入备份路径" : "Enter backup path";
@@ -389,8 +389,27 @@
           <input type="checkbox" bind:checked={avResConfirm} />
           <span>{appState.lang === "zh" ? "确认替换当前金库" : "Confirm replace vault"}</span>
         </label>
+        <div class="st-hint f-mono" role="note">
+          {appState.lang === "zh"
+            ? "安全边界：覆盖当前主金库需在锁屏态验密执行；点击下方按钮将立即落锁并进入锁屏恢复入口。"
+            : "Safety guard: overwriting the active vault requires locked-state verification. Click below to lock and continue on the Lock Screen."}
+        </div>
         <div class="st-actions">
-          <button class="btn btn-xs btn-gold" onclick={() => void doRestoreAv()} disabled={avResBusy || !avResConfirm}>{avResBusy ? (appState.lang === "zh" ? "还原中" : "Restoring") : (appState.lang === "zh" ? "从备份还原" : "Restore backup")}</button>
+          <button
+            class="btn btn-xs btn-gold"
+            disabled={avResBusy}
+            onclick={() => {
+              avResPass = "";
+              avResPhrase = "";
+              avResError = null;
+              closeDrawer(false);
+              if (hasTauriRuntime()) {
+                void lockVault().catch(() => {});
+              }
+              appState.locked = true;
+              showToast(appState.lang === "zh" ? "已安全落锁，请在锁屏下方选择「从 .avbackup 恢复」" : "Vault locked; choose Restore from .avbackup on the Lock Screen");
+            }}
+          >{appState.lang === "zh" ? "锁定并前往锁屏还原" : "Lock & restore on Lock Screen"}</button>
         </div>
         {#if avResError}
           <div class="st-err f-mono" role="alert">{avResError}</div>

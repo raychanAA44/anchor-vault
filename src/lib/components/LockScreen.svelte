@@ -454,8 +454,8 @@
 
   function handleHudEscape(): void {
     if (mode !== "hud") {
+      clearAllSecrets();
       mode = "hud";
-      errorMsg = null;
       tick().then(() => focusHudInput());
       return;
     }
@@ -681,6 +681,7 @@
     if (!hasTauriRuntime()) {
       failedAttempts = 0;
       errorMsg = null;
+      showToast(zh ? "预览演示模式（非真实加密解锁）" : "Preview demo mode (no cryptographic unlock)");
       await completeUnlockSequence();
       return;
     }

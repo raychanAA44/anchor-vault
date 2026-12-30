@@ -111,30 +111,36 @@
       {/each}
     </div>
   </aside>
-{:else if mode === "otp" && passiveOtp}
-  <div class="reg-otp-dock" role="status" data-reg-passive-otp>
-    <div class="otp-dock-left">
-      <span class="otp-dot" aria-hidden="true"></span>
-      <span class="otp-dock-tag">{zh ? "被动 OTP 捕获" : "Passive OTP"}</span>
-      <BrandLogo domain={passiveOtp.sender} name={passiveOtp.sender} size="xs" />
-      <span class="otp-sender f-mono">{passiveOtp.sender}</span>
-      <span class="otp-hint f-mono">{masked ? "••••••" : passiveOtp.hint}</span>
-      <span class="otp-ttl f-mono">{passiveOtp.ttlSec}s</span>
-    </div>
-    <button
-      type="button"
-      class="otp-copy-btn"
-      class:copied={otpCopied}
-      onclick={() => onCopyPassiveOtp?.()}
-      data-reg-otp-copy
-    >
+{:else if mode === "otp"}
+  <div class="reg-otp-dock" role="status" data-reg-passive-otp data-otp-active={passiveOtp ? "true" : "false"}>
+    {#if passiveOtp}
+      <div class="otp-dock-left">
+        <span class="otp-dot" aria-hidden="true"></span>
+        <span class="otp-dock-tag">{zh ? "被动 OTP 捕获" : "Passive OTP"}</span>
+        <BrandLogo domain={passiveOtp.sender} name={passiveOtp.sender} size="xs" />
+        <span class="otp-sender f-mono">{passiveOtp.sender}</span>
+        <span class="otp-hint f-mono">{masked ? "••••••" : passiveOtp.hint}</span>
+        <span class="otp-ttl f-mono">{passiveOtp.ttlSec}s</span>
+      </div>
+      <button
+        type="button"
+        class="otp-copy-btn"
+        class:copied={otpCopied}
+        onclick={() => onCopyPassiveOtp?.()}
+        data-reg-otp-copy
+      >
       {#if otpCopied}
         <span class="f-mono"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" /></svg> {clipboardRemainingSec}s</span>
       {:else}
         <VaultIcon name="copy" size={12} />
         <span>{zh ? "隐私复制" : "Copy OTP"}</span>
       {/if}
-    </button>
+      </button>
+    {:else}
+      <div class="otp-dock-left">
+        <span class="otp-dock-tag" style="color:var(--t-3);">{zh ? "被动 OTP 槽位就绪 · 等待收件箱验证码" : "Passive OTP dock ready · awaiting inbox code"}</span>
+      </div>
+    {/if}
   </div>
 {/if}
 

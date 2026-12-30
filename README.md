@@ -1,7 +1,7 @@
 # Anchor Vault (`mm`)
 
 > 纯离线优先（Zero Outbound by Default）、人机共治的离线主权数字身份与凭据控制面
-> **现行版本与架构**：`v2.6.0` · `SPEC v7.7` · `Schema v12` · **`239/239`** `vault_*` IPC · `# ALLOW_V4_NET: 11/11` · `RD-20261229-01`（`RD08`）
+> **现行版本与架构**：`v2.6.1` · `SPEC v7.7` · `Schema v12` · **`239/239`** `vault_*` IPC · `# ALLOW_V4_NET: 11/11` · `RD-20261229-01`（`RD08`）
 
 ---
 

@@ -53,6 +53,10 @@
   let panY = $state(0);
   let zoom = $state(1);
   let draggingCanvas = $state(false);
+  let nodeOffsets = $state<Record<string, { dx: number; dy: number }>>({});
+  let draggingNodeId = $state<string | null>(null);
+  let nodeDragMoved = false;
+  let nodeDragStart = { x: 0, y: 0, dx: 0, dy: 0 };
   let dragOrigin = $state({ x: 0, y: 0, startPanX: 0, startPanY: 0 });
   let stageEl = $state<HTMLElement | null>(null);
   let hoveredNodeId = $state<string | null>(null);
@@ -370,7 +374,10 @@
         const count = Math.max(1, counts.get(layer) ?? 1);
         const posX = positions.get(n.id)?.x ?? 0;
         const scale = count > 1 ? Math.min(0.42, 440 / ((count - 1) * 170)) : 0.42;
-        return { ...n, x: colX[layer] ?? 105, y: 280 + posX * scale };
+        const off = nodeOffsets[n.id];
+        const bx = colX[layer] ?? 105;
+        const by = 280 + posX * scale;
+        return off ? { ...n, x: bx + off.dx, y: by + off.dy } : { ...n, x: bx, y: by };
       });
     }
     const positions = computeWellLayout(graphNodes, graphGroups);
@@ -394,7 +401,10 @@
     const mapped = new Map(points.map((p) => [p.id, p]));
     return topology.nodes.map((n) => {
       const p = mapped.get(n.id);
-      return p ? { ...n, x: p.x, y: p.y } : n;
+      const off = nodeOffsets[n.id];
+      const bx = p ? p.x : n.x;
+      const by = p ? p.y : n.y;
+      return off ? { ...n, x: bx + off.dx, y: by + off.dy } : { ...n, x: bx, y: by };
     });
   });
 
@@ -545,37 +555,37 @@
       return `M ${rx} ${s.y} C ${bowX} ${s.y}, ${bowX} ${t.y}, ${rx} ${t.y}`;
     }
 
-    const [left, right] = s.x < t.x ? [s, t] : [t, s];
-    const sx = left.x + 102;
-    const sy = left.y;
-    const tx = right.x - 102;
-    const ty = right.y;
-    const dx = tx - sx;
-
-    const minX = left.x + 120;
-    const maxX = right.x - 120;
+    const forward = s.x <= t.x;
+    const sx = forward ? s.x + 102 : s.x - 102;
+    const sy = s.y;
+    const tx = forward ? t.x - 102 : t.x + 102;
+    const ty = t.y;
+    const dir = forward ? 1 : -1;
+    const minX = Math.min(s.x, t.x) + 112;
+    const maxX = Math.max(s.x, t.x) - 112;
     const middleNodes = layoutedNodes.filter(
       (n) => n.id !== e.source && n.id !== e.target && n.x > minX && n.x < maxX,
     );
 
     if (middleNodes.length > 0) {
-      const topMost = Math.min(...middleNodes.map((n) => n.y - 34));
-      const botMost = Math.max(...middleNodes.map((n) => n.y + 34));
+      const halfH = 34;
+      const topMost = Math.min(...middleNodes.map((n) => n.y - halfH));
+      const botMost = Math.max(...middleNodes.map((n) => n.y + halfH));
       const colLeft = Math.min(...middleNodes.map((n) => n.x)) - 114;
       const colRight = Math.max(...middleNodes.map((n) => n.x)) + 114;
       const avgY = (sy + ty) / 2;
       const midCenter = (topMost + botMost) / 2;
       const edgeIdx = topology.edges.indexOf(e);
-      const laneOffset = (edgeIdx % 3) * 7;
-      const safeY =
-        avgY <= midCenter
-          ? Math.max(10, topMost - 18 - laneOffset)
-          : Math.min(550, botMost + 18 + laneOffset);
-      const enterX = Math.max(sx + 18, colLeft);
-      const exitX = Math.min(tx - 18, colRight);
-      return `M ${sx} ${sy} C ${sx + 24} ${sy}, ${enterX - 18} ${safeY}, ${enterX} ${safeY} L ${exitX} ${safeY} C ${exitX + 18} ${safeY}, ${tx - 24} ${ty}, ${tx} ${ty}`;
+      const laneOffset = (edgeIdx % 3) * 8;
+      // Avoid clamping into bottom card bbox: prefer top lane if bottom lane would exceed canvas
+      const preferTop = avgY <= midCenter || botMost + 24 + laneOffset > WORLD_H - 6;
+      const safeY = preferTop ? topMost - 22 - laneOffset : botMost + 22 + laneOffset;
+      const enterX = forward ? Math.max(sx + 18, colLeft) : Math.min(sx - 18, colRight);
+      const exitX = forward ? Math.min(tx - 18, colRight) : Math.max(tx + 18, colLeft);
+      return `M ${sx} ${sy} C ${sx + 24 * dir} ${sy}, ${enterX - 18 * dir} ${safeY}, ${enterX} ${safeY} L ${exitX} ${safeY} C ${exitX + 18 * dir} ${safeY}, ${tx - 24 * dir} ${ty}, ${tx} ${ty}`;
     }
 
+    const dx = tx - sx;
     const c1x = sx + dx * 0.45;
     const c2x = tx - dx * 0.45;
     return `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ty}, ${tx} ${ty}`;
@@ -629,7 +639,27 @@
     dragOrigin = { x: ev.clientX, y: ev.clientY, startPanX: panX, startPanY: panY };
   }
 
+  function handleNodePointerDown(ev: PointerEvent, nodeId: string) {
+    if (ev.button !== 0) return;
+    ev.stopPropagation();
+    draggingNodeId = nodeId;
+    nodeDragMoved = false;
+    const prev = nodeOffsets[nodeId] ?? { dx: 0, dy: 0 };
+    nodeDragStart = { x: ev.clientX, y: ev.clientY, dx: prev.dx, dy: prev.dy };
+  }
+
   function handleCanvasPointerMove(ev: PointerEvent) {
+    if (draggingNodeId) {
+      const mx = (ev.clientX - nodeDragStart.x) / zoom;
+      const my = (ev.clientY - nodeDragStart.y) / zoom;
+      if (!nodeDragMoved && Math.hypot(ev.clientX - nodeDragStart.x, ev.clientY - nodeDragStart.y) >= 5) {
+        nodeDragMoved = true;
+      }
+      if (nodeDragMoved) {
+        nodeOffsets = { ...nodeOffsets, [draggingNodeId]: { dx: Math.round(nodeDragStart.dx + mx), dy: Math.round(nodeDragStart.dy + my) } };
+      }
+      return;
+    }
     if (draggingCanvas) {
       panX = dragOrigin.startPanX + (ev.clientX - dragOrigin.x);
       panY = dragOrigin.startPanY + (ev.clientY - dragOrigin.y);
@@ -647,6 +677,7 @@
   }
 
   function handleCanvasPointerUp(ev: PointerEvent) {
+    if (draggingNodeId) { draggingNodeId = null; return; }
     if (!draggingCanvas) return;
     const moved = Math.hypot(ev.clientX - dragOrigin.x, ev.clientY - dragOrigin.y);
     draggingCanvas = false;
@@ -809,7 +840,8 @@
           data-node-hovered={hoveredNodeId === n.id ? "true" : "false"}
           style:left={`${n.x}px`}
           style:top={`${n.y}px`}
-          onclick={() => focusNode(n)}
+          onpointerdown={(ev) => handleNodePointerDown(ev, n.id)}
+          onclick={() => { if (nodeDragMoved) { nodeDragMoved = false; return; } focusNode(n); }}
         >
           <div class="vg-node-ic">
             {#if n.kind === "account"}

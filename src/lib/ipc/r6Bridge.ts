@@ -54,6 +54,22 @@ import type {
 
 export const R6_PREVIEW_HINT = "仅桌面客户端可用 · 预览只读";
 
+export function getR6PreviewHint(zh: boolean): string {
+  return zh ? "仅桌面客户端可用 · 预览只读" : "Desktop app required · preview read-only";
+}
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+const SNAKE_RE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/;
+
+export function localizeBackendMessage(raw: string | null | undefined, zh: boolean, fallback: string): string {
+  const clean = (raw ?? "").trim();
+  if (!clean) return fallback;
+  if (!zh && (CJK_RE.test(clean) || SNAKE_RE.test(clean))) {
+    return fallback;
+  }
+  return clean;
+}
+
 function assertDesktop(): void {
   if (!hasTauriRuntime()) throw new Error(R6_PREVIEW_HINT);
 }

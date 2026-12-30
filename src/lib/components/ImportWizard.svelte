@@ -52,6 +52,7 @@
   import { entityTypeLabel } from "../i18n";
   import CxfMigrationPanel from "./import/CxfMigrationPanel.svelte";
   import VernierTabs from "./shared/VernierTabs.svelte";
+  import { localizeBackendMessage } from "../ipc/r6Bridge";
   import AnchoredSelect from "./shared/AnchoredSelect.svelte";
 
   const zh = $derived(appState.lang === "zh");
@@ -203,7 +204,7 @@
     if (f === "onepassword_1pux") return "1Password (.1pux)";
     if (f === "bitwarden_json") return "Bitwarden (.json)";
     if (f === "keepass_kdbx") return "KeePass (.kdbx)";
-    if (f === "proton_pass_json") return "Proton Pass (.json / .zip)";
+    if (f === "proton_pass_json") return "Proton Pass (.json / .zip / .csv)";
     return "Chrome (.csv)";
   }
 
@@ -211,7 +212,7 @@
     if (f === "onepassword_1pux") return [{ name: "1Password", extensions: ["1pux"] }];
     if (f === "bitwarden_json") return [{ name: "JSON", extensions: ["json"] }];
     if (f === "keepass_kdbx") return [{ name: "KeePass", extensions: ["kdbx"] }];
-    if (f === "proton_pass_json") return [{ name: "Proton Pass", extensions: ["json", "zip"] }];
+    if (f === "proton_pass_json") return [{ name: "Proton Pass", extensions: ["json", "zip", "csv"] }];
     return [{ name: "CSV", extensions: ["csv"] }];
   }
 
@@ -284,14 +285,17 @@
   }
 
   function errMsg(raw: unknown): string {
+    const fallback = zh ? "操作失败" : "Operation failed";
     if (raw && typeof raw === "object") {
       const rec = raw as { message?: unknown; code?: unknown };
       if (typeof rec.message === "string" && rec.message.trim() !== "") {
-        return typeof rec.code === "string" && rec.code !== "" ? `${rec.message} · ${rec.code}` : rec.message;
+        return localizeBackendMessage(rec.message, zh, fallback);
       }
     }
-    if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
-    return zh ? "操作失败" : "Operation failed";
+    if (typeof raw === "string" && raw.trim() !== "") {
+      return localizeBackendMessage(raw, zh, fallback);
+    }
+    return fallback;
   }
 
   function maskIfSensitive(field: ImportTargetField, value: string): string {

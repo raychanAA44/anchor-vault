@@ -347,7 +347,10 @@
   const isPureInfraNode = $derived(
     Boolean(
       selectedAccount &&
-        (selectedAccount.service_subcategory === "vps" || selectedAccount.service_subcategory === "proxy"),
+        (selectedAccount.service_subcategory === "cloud_host" ||
+          selectedAccount.service_subcategory === "network_domain" ||
+          selectedAccount.service_subcategory === "vps" ||
+          selectedAccount.service_subcategory === "proxy"),
     ),
   );
 
@@ -647,7 +650,7 @@
           <div class="vv-drag-targets" data-drag-targets="true">
             <div class="vv-drag-hd">{zh ? "松手改绑至档案 / 扣款卡" : "Drop to rebind"}</div>
             <div class="vv-drag-grid">
-              {#each vaultStore.profiles as prof (prof.id)}
+              {#each scopedProfiles as prof (prof.id)}
                 <div
                   class="vv-drop-pill"
                   class:over={hoverDropTarget === `p:${prof.id}`}
@@ -661,7 +664,7 @@
                   <span>{prof.name}</span>
                 </div>
               {/each}
-              {#each scopedCards.slice(0, 2) as c (c.id)}
+              {#each scopedCards as c (c.id)}
                 <div
                   class="vv-drop-pill f-mono"
                   class:over={hoverDropTarget === `c:${c.id}`}

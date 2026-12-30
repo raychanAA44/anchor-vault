@@ -763,6 +763,14 @@ pub struct V6QuickSetupRequest {
     /// 仅接受 cold blob ref；禁传明文口令。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_contact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masking_mode: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
@@ -1240,21 +1248,45 @@ pub fn vault_complete_quick_setup(
             "display_name 不得为空且不得超过 128 字符",
         ));
     }
+    let cur = match _request.default_currency.as_deref().map(str::trim) {
+        Some("USD") => "USD",
+        Some("EUR") => "EUR",
+        Some("HKD") => "HKD",
+        Some("JPY") => "JPY",
+        Some("CNY") | None | Some("") => "CNY",
+        Some(_) => {
+            return Err(IpcError::validation_failed(
+                "default_currency 必须是 CNY/USD/EUR/HKD/JPY",
+            ));
+        }
+    };
     _state.with_session(|session| {
         let conn = session.db.conn();
-        let id = new_id("prf")?;
-        let ts = now_ms().to_string();
-        let ext = match _request.secret_ref.as_deref() {
-            Some(reference) => serde_json::json!({ "secret_ref": reference }).to_string(),
-            None => "{}".to_string(),
+        let id = match _request.profile_id.as_deref().map(str::trim) {
+            Some(pid) if !pid.is_empty() && pid.len() <= 64 => pid.to_string(),
+            _ => new_id("prf")?,
         };
+        let ts = now_ms().to_string();
+        let mut ext_obj = serde_json::Map::new();
+        if let Some(reference) = _request.secret_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            ext_obj.insert("secret_ref".to_string(), serde_json::Value::String(reference.to_string()));
+        }
+        if let Some(contact) = _request.primary_contact.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            ext_obj.insert("primary_contact".to_string(), serde_json::Value::String(contact.to_string()));
+        }
+        let ext = serde_json::Value::Object(ext_obj).to_string();
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| IpcError::storage(format!("quick_setup 事务开启失败: {e}")))?;
+        tx.execute("UPDATE profiles SET is_default = 0 WHERE is_default != 0;", [])
+            .map_err(|e| IpcError::storage(format!("重置旧默认档案标记失败: {e}")))?;
         tx.execute(
             "INSERT INTO profiles (id, name, is_default, default_currency, ext_fields_json, \
-             created_at, updated_at) VALUES (?1, ?2, 1, 'CNY', ?3, ?4, ?4);",
-            params![id, name, ext, ts],
+             created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5) \
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, is_default=1, \
+             default_currency=excluded.default_currency, ext_fields_json=excluded.ext_fields_json, \
+             updated_at=excluded.updated_at;",
+            params![id, name, cur, ext, ts],
         )
         .map_err(|e| IpcError::storage(format!("写入默认档案失败: {e}")))?;
         tx.execute(
@@ -1262,6 +1294,16 @@ pub fn vault_complete_quick_setup(
             params![id],
         )
         .map_err(|e| IpcError::storage(format!("切换活动档案失败: {e}")))?;
+        if let Some(mm) = _request.masking_mode.as_deref().map(str::trim) {
+            if matches!(mm, "off" | "balanced" | "full") {
+                tx.execute(
+                    "INSERT INTO _meta(key, value) VALUES('v6_masking_mode', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    params![mm],
+                )
+                .map_err(|e| IpcError::storage(format!("写入防窥模式失败: {e}")))?;
+            }
+        }
         tx.commit()
             .map_err(|e| IpcError::storage(format!("quick_setup 事务提交失败: {e}")))?;
         Ok(V6CapabilityAck {
@@ -3019,6 +3061,8 @@ pub struct V6LifecyclePrefsRequest {
     pub close_action: String,
     pub background_blur_shield: bool,
     pub lock_on_minimize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3026,6 +3070,8 @@ pub struct V6LifecyclePrefsResponse {
     pub close_action: String,
     pub background_blur_shield: bool,
     pub lock_on_minimize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_enabled: Option<bool>,
 }
 
 pub(crate) fn update_lifecycle_prefs_inner(
@@ -3048,10 +3094,22 @@ pub(crate) fn update_lifecycle_prefs_inner(
                 ],
             )
             .map_err(|e| IpcError::storage(format!("写入生命周期开关失败: {e}")))?;
+        if let Some(sound) = request.sound_enabled {
+            session
+                .db
+                .conn()
+                .execute(
+                    "INSERT INTO _meta(key, value) VALUES('ui_sound_enabled', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    rusqlite::params![if sound { "1" } else { "0" }],
+                )
+                .map_err(|e| IpcError::storage(format!("写入声学偏好失败: {e}")))?;
+        }
         Ok(V6LifecyclePrefsResponse {
             close_action: request.close_action,
             background_blur_shield: request.background_blur_shield,
             lock_on_minimize: request.lock_on_minimize,
+            sound_enabled: request.sound_enabled,
         })
     })
 }

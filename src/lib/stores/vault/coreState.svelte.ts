@@ -11,7 +11,7 @@ import { normalizeEntityType } from "../../i18n";
 import { mapLegacyCategoryToDomain } from "../../registry/categoryTaxonomy";
 import { resolvePlatformByDomainOrName } from "../../registry/platformRegistry";
 import { claimClipboardLease, clearClipboardLease } from "../clipboardLease.svelte";
-import { appState, setMaskingMode, setPendingCount, setSecurityStatus, showToast } from "../appState.svelte";
+import { appState, setMaskingMode, setPendingCount, setSecurityStatus, setSoundPreference, showToast } from "../appState.svelte";
 import { resetNavigationStore } from "../navigationStore.svelte";
 import { clearConsoleStreamStore } from "../consoleStreamStore.svelte";
 import { clearClipboardNowV6, fromRustV6MaskingMode, mapV6EssentialItem, mapV6ProfileItem, mapV6SubscriptionItem, mapV6TemplateItem, toRustV6MaskingMode, v6ListEssentials, v6ListProfiles, v6ListRegistrationTemplates, v6ListSubscriptions, v6SetMaskingMode } from "../../ipc/v6Bridge";
@@ -1654,6 +1654,10 @@ export async function bootstrap(): Promise<void> {
       typeof secExt.background_blur_shield === "boolean" ? secExt.background_blur_shield : true;
     appState.lockOnMinimize =
       typeof secExt.lock_on_minimize === "boolean" ? secExt.lock_on_minimize : false;
+    const soundPref = (secExt as { sound_enabled?: boolean }).sound_enabled;
+    if (typeof soundPref === "boolean") {
+      setSoundPreference(soundPref);
+    }
 
     vaultStore.initialized = true;
     vaultStore.error = null;

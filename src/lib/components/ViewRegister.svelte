@@ -56,7 +56,7 @@
     if (paradigm === "passwordless_code") return "email_otp";
     if (paradigm === "phone_sms_first") return "phone_otp";
     if (paradigm === "sso_preferred") return "sso";
-    if (paradigm === "passkey_default") return "password";
+    if (paradigm === "passkey_default") return "passkey";
     return "password";
   }
 

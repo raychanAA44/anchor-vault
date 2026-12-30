@@ -1,13 +1,13 @@
-# CLAUDE.md · 跨客户端入口（v7.7 · v2.6.0 · Schema v12 · `RD-20261229-01` SSOT 对齐）
+# CLAUDE.md · 跨客户端入口（v7.7 · v2.6.1 · Schema v12 · `RD-20261229-01` SSOT 对齐）
 
 本工作区（`moneymoney` / **Anchor Vault**）的唯一工程与产品入口真源为：
-1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（`v7.7` / `v2.6.0` / `LATEST_SCHEMA_VERSION = 12` / **`239/239`** 条 `vault_*` IPC / 单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` / **`11/11`** `# ALLOW_V4_NET:` / 5 成员 Workspace + 独立侧车 `anchor-mcp-bridge 917,504 B` / `verify-ssot-parity.ps1` `10/10` / IDE MCP 双项目约定）。
+1. [AGENTS.md](AGENTS.md) —— 仓库级开发宪法（`v7.7` / `v2.6.1` / `LATEST_SCHEMA_VERSION = 12` / **`239/239`** 条 `vault_*` IPC / 单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` / **`11/11`** `# ALLOW_V4_NET:` / 5 成员 Workspace + 独立侧车 `anchor-mcp-bridge 917,504 B` / `verify-ssot-parity.ps1` `10/10` / IDE MCP 双项目约定）。
 2. [src/AGENTS.md](src/AGENTS.md) —— 前端 UX 与视觉铁律（`SPEC v7.7` + `M00 v1.3+` + `M01 v6.2.7`：四主导航、0 Emoji、0 `✓`、0 `backdrop-blur`、`AnchoredSelect`、`M00` 微光白名单与 `verify-desktop-ux.mjs`）。
 3. `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\` —— **唯一权威产品与架构规格真源（SSOT）**，裁决顺序：`SPEC.md (v7.7)` $>$ `ARCHITECTURE.md (v2.7)` $>$ `M00 (v1.3+)` / `M01 (v6.2.7)` / `M02 (v3.5)` / `M04 (v4.5)` / `M05 (v4.3.2)` / `M06 (v1.1.4)` $>$ `impl_contracts/`（严格 3/3 封顶：`M02 v1.7` / `M01 IPC v1.9` / `M03–M05 v1.5`，与本仓 `docs/impl_contracts/` 逐字节一致）；研发修订总簿见 `D:\Obsidian\程序开发\moneymoney\80-研发\README.md`（现行 **`RD-20261229-01` / `RD08`**）。
 4. `D:\租界\一号大楼\AVOffice\config\COLLABORATION_RULES.md` —— 多 Agent 协作规则（V2.3+）与当前运行态 `AVOffice/state/CURRENT.md`。
 5. [apps/mobile/README.md](apps/mobile/README.md) —— 移动端单仓与双端原生壳总览（`apps/mobile/`、`android-native/`、`ios-native/`、`crates/anchor-mobile-ffi` C-ABI v2 9 符号、16 KB 门禁与诚实 `UNVERIFIED` 边界）。
 
-> **绝对红线（2026-12-29 现行）**：生产主干为 **`master`（对齐 `origin/master`，现处 `v2.6.0` 外部终验放行与 `v2.6.1` P2 清债窗）**；严禁在主仓直接修改 `master`，一切工单均须基于最新 `master` 开切 `.worktrees/<slice>` 隔离工作树，经全量门禁与独立只读复核后 `--no-ff` 合流并清理工作树。
+> **绝对红线（2026-12-29 现行）**：生产主干为 **`master`（对齐 `origin/master`，现处 `v2.6.1` 外部终验放行与 `v2.6.1` P2 清债窗）**；严禁在主仓直接修改 `master`，一切工单均须基于最新 `master` 开切 `.worktrees/<slice>` 隔离工作树，经全量门禁与独立只读复核后 `--no-ff` 合流并清理工作树。
 
 ---
 

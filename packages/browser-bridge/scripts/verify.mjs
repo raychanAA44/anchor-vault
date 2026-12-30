@@ -828,6 +828,62 @@ async function runHardeningTests() {
   assert.equal(disconnects, d0 + 1, "plaintext sensitive response must be rejected");
   assert.ok(!JSON.stringify(br).includes("P@ssw0rd!"));
   wireHook = null;
+
+  // --- AUD-V26-40: SPA visible login form + offscreen old-step password field must NOT false-positive as hidden trap ---
+  {
+    const contentCode = fs.readFileSync(path.join(pkgRoot, "src/content.js"), "utf8");
+    const formObj = { getBoundingClientRect: () => ({ left: 100, top: 100, right: 420, bottom: 320, width: 320, height: 220 }) };
+    const mkInput = (type, name, rect, style) => ({
+      type, name, id: name, autocomplete: "", placeholder: "", maxLength: 128, disabled: false, readOnly: false,
+      form: formObj,
+      getAttribute: (k) => (k === "type" ? type : k === "aria-label" ? "" : null),
+      getBoundingClientRect: () => rect,
+      __style: style,
+    });
+    const visPass = mkInput("password", "password", { left: 120, top: 180, right: 380, bottom: 216, width: 260, height: 36 }, { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+    const offscreenOldPass = mkInput("password", "old_step_pass", { left: -500, top: 180, right: -240, bottom: 216, width: 260, height: 36 }, { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" });
+    const hiddenTrapPass = mkInput("password", "trap_pass", { left: 120, top: 220, right: 380, bottom: 256, width: 260, height: 36 }, { display: "block", visibility: "visible", opacity: "0", pointerEvents: "auto" });
+
+    const runProbe = (inputs) => {
+      let autoProbe = null;
+      const ctx = createContext({
+        self: { origin: "https://spa.example.com" },
+        top: null,
+        window: { isSecureContext: true },
+        location: { protocol: "https:", href: "https://spa.example.com/login", hostname: "spa.example.com", origin: "https://spa.example.com" },
+        innerWidth: 1280,
+        innerHeight: 800,
+        crypto: { randomUUID: () => "aud40-nonce" },
+        Date,
+        getComputedStyle: (el) => el.__style,
+        document: {
+          querySelectorAll: (sel) => (sel.includes('type="password"') ? inputs.filter((x) => x.type === "password") : inputs),
+          elementsFromPoint: (x, y) => inputs.filter((el) => {
+            const r = el.getBoundingClientRect();
+            return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+          }),
+        },
+        chrome: {
+          runtime: {
+            id: "ext",
+            sendMessage: (msg) => { if (msg?.type === "bridge:content_probe") autoProbe = msg.probe; },
+            onMessage: { addListener: () => {} },
+          },
+        },
+      });
+      ctx.top = ctx.self;
+      runInContext(contentCode, ctx);
+      return autoProbe;
+    };
+
+    const spaProbe = runProbe([visPass, offscreenOldPass]);
+    assert.ok(spaProbe && spaProbe.has_password_field === true, "aud_v26_40_spa_offscreen_step_not_trap: must detect visible password");
+    assert.equal(spaProbe.has_hidden_trap_fields, false, "aud_v26_40_spa_offscreen_step_not_trap: offscreen step must not trigger trap");
+
+    const trapProbe = runProbe([visPass, hiddenTrapPass]);
+    assert.ok(trapProbe && trapProbe.has_hidden_trap_fields === true, "aud_v26_40_spa_offscreen_step_not_trap: in-viewport transparent trap must still be blocked");
+  }
+
 }
 
 runProtocolTests();

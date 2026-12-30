@@ -187,6 +187,7 @@ export interface VaultSecurityStatus {
   close_action?: string;
   background_blur_shield?: boolean;
   lock_on_minimize?: boolean;
+  sound_enabled?: boolean;
 }
 
 export interface DatabaseInitResult {

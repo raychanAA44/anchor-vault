@@ -1,7 +1,7 @@
-# Anchor Vault 安全白皮书与威胁模型（SECURITY.md · v2.6.0）
+# Anchor Vault 安全白皮书与威胁模型（SECURITY.md · v2.6.1）
 
-> **生效基准**：`master`（**`v2.6.0`** · `LATEST_SCHEMA_VERSION = 12` + `_meta('iso4217_jpy_minor_v1')` · **`239/239`** `vault_*` IPC · `# ALLOW_V4_NET: = 11/11` · 对齐 **`RD-20261229-01` / `RD08`**）
-> **权威对齐**：`D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SECURITY_BOUNDARIES_AND_HOST_GATES.md`（`v2.6.0`）
+> **生效基准**：`master`（**`v2.6.1`** · `LATEST_SCHEMA_VERSION = 12` + `_meta('iso4217_jpy_minor_v1')` · **`239/239`** `vault_*` IPC · `# ALLOW_V4_NET: = 11/11` · 对齐 **`RD-20261229-01` / `RD08`**）
+> **权威对齐**：`D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SECURITY_BOUNDARIES_AND_HOST_GATES.md`（`v2.6.1`）
 > **核心定位**：纯离线优先（Zero Outbound by Default）、人机共治的个人数字身份与凭据控制面。
 
 ---

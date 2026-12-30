@@ -827,12 +827,126 @@ export function quickAddAccount(input: QuickAddAccountInput): QuickAddAccountRec
   }
   return rec;
 }
-export function completeQuickSetup(payload: QuickSetupPayload): void {
+export async function quickAddAccountAsync(input: QuickAddAccountInput): Promise<QuickAddAccountRecord> {
+  const now = new Date().toISOString();
+  const spec = getPlatformSpec(input.platform_id) ?? resolvePlatformByDomainOrName(input.display_name);
+  const bridged = mapLegacyCategoryToDomain("platform_account", input.platform_id || input.display_name);
+  const id = `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const pwd = input.auth_method === "sso" ? undefined : input.password_value?.trim() || undefined;
+
+  const rec: QuickAddAccountRecord = {
+    id,
+    profile_id: input.profile_id || vaultStore.profiles[0]?.id || "prof_main",
+    platform_id: spec?.id ?? (input.platform_id || input.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "-")),
+    display_name: input.display_name.trim() || spec?.display_name || "New Account",
+    domain: input.domain?.trim() || spec?.domains[0] || "",
+    service_domain: input.service_domain ?? spec?.domain ?? bridged.service_domain,
+    service_subcategory: input.service_subcategory ?? spec?.subcategory ?? bridged.service_subcategory,
+    auth_method: input.auth_method,
+    auth_provider_account_id: input.auth_method === "sso" ? input.auth_provider_account_id : undefined,
+    login_identifier: input.login_identifier?.trim() || undefined,
+    password_value: hasTauriRuntime() ? undefined : pwd,
+    password_hmac: pwd ? (hasTauriRuntime() ? `sealed:${id}` : `preview_${id}`) : undefined,
+    original_login_id: input.original_login_id?.trim() || undefined,
+    lifecycle_status: "active",
+    backup_codes: input.backup_codes,
+    payment_method_id: input.payment_method_id || undefined,
+    linked_payment_profile_id: input.profile_id || "prof_main",
+    last_used_at: now,
+    use_count: 1,
+    created_at: now,
+  };
+
+  const pendingBilling: SubscriptionBilling | null =
+    input.billing && input.billing.amount_minor > 0
+      ? {
+          id: `sub_${id}`,
+          account_id: id,
+          platform_id: rec.platform_id,
+          label: `${rec.display_name} 订阅`,
+          cycle: input.billing.cycle,
+          amount_minor: input.billing.amount_minor,
+          currency: input.billing.currency,
+          auto_renew: input.billing.auto_renew ?? true,
+          next_renewal_at: new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10),
+          payment_method_id: input.payment_method_id,
+          service_domain: rec.service_domain,
+          service_subcategory: rec.service_subcategory,
+          status: "active",
+        }
+      : null;
+
+  const prevAccounts = vaultStore.quickAccounts;
+  const prevSubs = vaultStore.subscriptions;
+  const epoch = sessionEpoch;
+
+  if (hasTauriRuntime()) {
+    try {
+      const ack = await quickAddAccountV6({
+      display_name: rec.display_name,
+      profile_id: rec.profile_id,
+      platform_id: rec.platform_id,
+      domain: rec.domain || undefined,
+      service_domain: rec.service_domain,
+      service_subcategory: rec.service_subcategory,
+      auth_method: rec.auth_method,
+      auth_provider_account_id: rec.auth_provider_account_id,
+      login_identifier: rec.login_identifier,
+      original_login_id: rec.original_login_id,
+      password_value: pwd,
+      backup_codes: rec.backup_codes?.map((c) => c.code),
+      recovery_key_single: rec.recovery_key_single,
+      payment_method_id: rec.payment_method_id,
+      account_region: rec.account_region,
+      kyc_identity_id: rec.kyc_identity_id,
+      platform_uid: rec.platform_uid,
+      org_workspace_id: rec.org_workspace_id,
+      passkey_device: rec.passkey_device,
+      needs_credentials: rec.needs_credentials,
+    });
+      if (epoch !== sessionEpoch) return rec;
+      const committedId = ack?.entity_id || rec.id;
+      const committedRec: QuickAddAccountRecord = { ...rec, id: committedId };
+      vaultStore.quickAccounts = [committedRec, ...vaultStore.quickAccounts.filter((x) => x.id !== committedId)];
+      if (pendingBilling) {
+        upsertSubscription({ ...pendingBilling, id: `sub_${committedId}`, account_id: committedId });
+      }
+      return committedRec;
+    } catch (err) {
+      if (epoch === sessionEpoch) {
+        vaultStore.quickAccounts = prevAccounts;
+        vaultStore.subscriptions = prevSubs;
+      }
+      throw err;
+    }
+  }
+
+  vaultStore.quickAccounts = [rec, ...vaultStore.quickAccounts];
+  if (pendingBilling) {
+    upsertSubscription(pendingBilling);
+  }
+  return rec;
+}
+
+export async function completeQuickSetup(payload: QuickSetupPayload): Promise<void> {
   const main = vaultStore.profiles.find((p) => p.is_default) ?? vaultStore.profiles[0];
-  const profileId = main?.id ?? "prof_main";
-  upsertProfile({
+  const name = payload.profile_name.trim() || "主档案";
+  let profileId = main?.id ?? "prof_main";
+
+  if (hasTauriRuntime()) {
+    const ack = await completeQuickSetupV6({
+      display_name: name,
+      profile_id: profileId,
+      default_currency: payload.default_currency,
+      primary_contact: payload.primary_contact?.trim() || undefined,
+      masking_mode: payload.masking_mode,
+    });
+    if (ack?.capability) profileId = ack.capability;
+  }
+
+  const nextProf = {
     id: profileId,
-    name: payload.profile_name.trim() || "主档案",
+    name,
     is_default: true,
     default_currency: payload.default_currency,
     accent_color: main?.accent_color ?? "#D4B476",
@@ -840,7 +954,13 @@ export function completeQuickSetup(payload: QuickSetupPayload): void {
       ...(main?.ext_fields ?? {}),
       ...(payload.primary_contact ? { primary_contact: payload.primary_contact.trim() } : {}),
     },
-  });
+  };
+  if (hasTauriRuntime()) {
+    const rest = vaultStore.profiles.filter((p) => p.id !== profileId).map((p) => ({ ...p, is_default: false }));
+    vaultStore.profiles = [nextProf, ...rest];
+  } else {
+    upsertProfile(nextProf);
+  }
 
   for (const pid of payload.selected_platform_ids) {
     const exists = vaultStore.quickAccounts.some(
@@ -849,20 +969,13 @@ export function completeQuickSetup(payload: QuickSetupPayload): void {
     if (exists) continue;
     const spec = getPlatformSpec(pid);
     if (!spec) continue;
-    quickAddAccount({
+    await quickAddAccountAsync({
       profile_id: profileId,
       platform_id: spec.id,
       display_name: spec.display_name,
       domain: spec.domains[0],
       auth_method: spec.auth_methods.includes("phone_otp") && spec.identifier_type === "phone" ? "phone_otp" : "password",
       login_identifier: payload.primary_contact?.trim() || undefined,
-    });
-  }
-  if (hasTauriRuntime()) {
-    void completeQuickSetupV6({
-      display_name: payload.profile_name.trim() || "主档案",
-    }).catch((err) => {
-      reportV6WriteFailure(err);
     });
   }
   vaultStore.initialized = true;
