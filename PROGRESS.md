@@ -1,5 +1,5 @@
-<!-- PROGRESS_REDIRECT_20261224 -->
-> **历史看板归档提示（2026-12-24 · `RD-20261224-02`）**：本文件正文为 2026-12-17（`v1.5 @ 89ad826`）历史阶段快照，仅作沿革留档。最新实时进度与 `master` 基线请一律查阅 **`AVOffice/state/CURRENT.md`**、**`D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\ops\CURRENT_STATE.md`** 与 **`80-研发/README.md`**（现已推进至 `Schema v12` / `234/234` IPC / `v2.5.0 GA` 五步止血收口期）。
+<!-- PROGRESS_REDIRECT_20261229 -->
+> **历史看板归档提示（2026-12-29 · `RD-20261229-01`）**：本文件正文为 2026-12-17（`v1.5 @ 89ad826`）历史阶段快照，仅作沿革留档。最新实时进度与 `master` 基线请一律查阅 **`AVOffice/state/CURRENT.md`**、**`D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\ops\CURRENT_STATE.md`** 与 **`80-研发/README.md`**（现已推进至 **`v2.6.0` @ `206e2e2` / `Schema v12` / `239/239` IPC / `SPEC v7.7` / `897/0/2` 回归**）。
 
 # PROGRESS · Anchor Vault (`mm`) 研发进度看板
 

@@ -7,7 +7,7 @@ Wave R7 起，移动端前端与双端原生桥接壳收编进同一仓库：
 - **共享原生内核（C-ABI v2）**：`crates/anchor-mobile-ffi`（9 个导出符号，C99 头文件为唯一真源）
 - **双端原生壳**：`apps/mobile/android-native/`（Android 16 Kotlin/JNI）与 `apps/mobile/ios-native/`（iOS Swift AutoFill 扩展）
 
-> **诚实边界**：Windows 宿主机仅能执行 C99 头文件语法校验与静态 / XML 检查；Android APK/Gradle 装配、iOS Swift 编译、Xcode 打包与双端真机运行均**未在本机实测**，不得以浏览器预览或静态检查冒充真机 PASS。
+> **诚实边界（2026-12-29 · `v2.6.0` 对齐 `M05 v4.3.2`）**：Android 16 双 ABI Gradle/AGP + CMake 16 KB 联编、`:demo-harness` Release APK（`5,143,079 B`、`zipalign -c -P 16`、5 权限）、`google_apis_ps16k` 无头 AVD（`:autofill TOTAL PSS = 7,228 KB < 10 MiB`）、12 组 JVM 契约/负向单测与远端 `android-16kb-gate.yml` CI **均已验绿 PASS**；**物理 ARM64 16 KB 真机 / 物理 StrongBox / 已录入 `BIOMETRIC_STRONG` 实测（距 2027-02-01 死线余 34 天）以及 iOS Swift 编译 / Xcode / iOS 真机运行仍维持 `UNVERIFIED`**，不得以浏览器预览或模拟器冒充真机 PASS。
 
 ---
 
@@ -39,9 +39,10 @@ Wave R7 起，移动端前端与双端原生桥接壳收编进同一仓库：
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `npm run mobile:dev` | `vite --config apps/mobile/vite.config.ts`（端口 `4175`，`strictPort`） |
-| `npm run mobile:build` | `vite build --config apps/mobile/vite.config.ts`（输出 `apps/mobile/dist/`） |
-| `npm run mobile:check` | `svelte-check --tsconfig ./apps/mobile/tsconfig.json` |
+| `pnpm run mobile:dev` | `vite --config apps/mobile/vite.config.ts`（端口 `4175`，`strictPort`） |
+| `pnpm run mobile:build` | `vite build --config apps/mobile/vite.config.ts`（输出 `apps/mobile/dist/`） |
+| `pnpm run mobile:check` | `svelte-check --tsconfig ./apps/mobile/tsconfig.json` |
+| `pnpm run ux:check:mobile` | `node apps/mobile/scripts/verify-mobile-ux.mjs`（64 档静态红线 + 三巨石体量帽：`MobileOverlays < 8 KB`、`MobileRegisterSheet < 14 KB`、`AccountDetailSheet < 18 KB`） |
 | `pwsh -File scripts/verify-android-16kb.ps1` | Android 16KB 门禁：交叉编译 `anchor-mobile-ffi` 并用 `llvm-readelf -l` 断言 3/3 `PT_LOAD` `Align >= 0x4000`；`llvm-nm -D` 核对 9/9 导出符号（需 NDK r30） |
 | `clang -fsyntax-only -std=c99 -Wall -Wextra -Werror apps/mobile/ios-native/Sources/CAnchorMobileFfi/include/anchor_mobile_ffi_bridge.h` | iOS 桥接头 C99 语法校验（Windows 宿主用 NDK r30 `clang` 实跑 `EXIT=0`；Swift 编译仍需 macOS + Xcode） |
 
@@ -93,8 +94,9 @@ Wave R7 起，移动端前端与双端原生桥接壳收编进同一仓库：
 | :--- | :--- |
 | `apps/mobile/src` 浏览器预览（`vite`） | LOCAL PREVIEW（不冒充原生 PASS） |
 | Android JNI C99 编译 / Kotlin 宿主机类型检查 | 已在 Windows 宿主实跑通过（见 `android-native/README.md`） |
-| Android Gradle 装配 / APK / 真机运行 | UNVERIFIED on Windows host |
+| Android Gradle/CMake 双 ABI 16KB + `:demo-harness` Release APK (`5.14 MB`) + `ps16k` AVD (`7,228 KB`) + 12 组 JVM + 远端 CI | **PASS**（详见 `android-native/README.md`） |
+| Android 16 物理 ARM64 真机 (`PAGESIZE=16384`) / 物理 StrongBox / 120Hz 手势 | **UNVERIFIED (Real Machine Required · 2027-02-01 死线前销账)** |
 | iOS 桥接头 C99 语法 / 静态红线 / XML 校验 | 已在 Windows 宿主实跑通过 |
 | iOS Swift 编译 / Xcode 打包 / 真机 Face ID / AutoFill | UNVERIFIED on Windows host (macOS + Xcode Required) |
 | 全仓 `# ALLOW_V4_NET:` | 11/11（移动端 0 新增） |
-| 桌面端 `npm run check` / `npm run build` / `cargo test --workspace` | 另行由桌面切片在干净宿主机验证 |
+| 桌面端 `pnpm run check` / `pnpm run build` / `cargo test --workspace` | 另行由桌面切片在干净宿主机验证 |

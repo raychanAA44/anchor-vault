@@ -128,3 +128,16 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-android-phase2b.ps1
   - Hardware `StrongBox` (`backendIdentifier == "strongbox"`) key sealing on a physical StrongBox chip;
   - Enrolled Class 3 `BIOMETRIC_STRONG` unlock/cancel dialog and end-to-end tap-through into `AnchorAutofillUnlockActivity` credential delivery;
   - Live in-process CameraX `ImageAnalysis` viewfinder capture (do not route through `MediaStore` or gallery capture intents).
+
+---
+<!-- ANDROID_NATIVE_V260_ALIGN -->
+## v2.6.0 Verification Status Alignment (2026-12-29 · `206e2e2` · `RD-20261229-01`)
+
+- **Verified PASS (Local + Remote CI `android-16kb-gate.yml`)**:
+  - Pure Framework baseline (`android.useAndroidX=false`, `minSdk=28`, `compileSdk=targetSdk=36`, 5 minimal permissions / `0 INTERNET`).
+  - Dual-ABI (`arm64-v8a` + `x86_64`) Gradle 8.13 + AGP 8.10.1 + CMake 3.22.1 + NDK r30 build: `3/3 LOAD Align=0x4000`, `8/8` JNI exports, `:demo-harness` Release APK **`5,143,079 B`** passing `zipalign -c -P 16 -v 4` and `apksigner` v2.
+  - Headless `google_apis_ps16k` AVD runtime: `:autofill` isolated process **`TOTAL PSS = 7,228 KB < 10 MiB`**.
+  - **12/12 JVM contract & negative tests PASS** (including `WO-GA-S0-02` N1 two-step login `AnchorAutofillFillPlanner` / `AutofillFieldKind` and `webScheme == null` Fail-Closed).
+- **Honest `UNVERIFIED` Boundaries (34 days remaining to 2027-02-01 Google Play 16 KB deadline)**:
+  - Physical ARM64 Android 16 hardware `getconf PAGESIZE == 16384`, hardware-backed `StrongBox` sealing, and enrolled `BIOMETRIC_STRONG` end-to-end AutoFill remain `UNVERIFIED (Real Machine Required)`.
+  - `AnchorStrongBoxKeystore.kt` currently sets `.setUserAuthenticationRequired(false)` (application/Activity biometric gate); hardware-bound `BiometricPrompt.CryptoObject` is deferred to `v3.0` post-deadline.

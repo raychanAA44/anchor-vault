@@ -357,3 +357,27 @@ export interface BootState {
 - **锁屏与全防窥 IPC 补洞（`WO-GA-S0-00` · 零 IPC 漂移）**：`r6_offline.rs` 三条 `vault_privacy_*` 命令注入 `State<'_, VaultRuntime>`（Tauri State 参数对前端载荷及 `scripts/gen_ipc_types.py` 透明，精确守恒 `234/234`），强制 `require_unlocked()` + `assert_sensitive_action_allowed()` + 输入上限（图片 `<= 16 MiB`、SD-JWT `<= 64 KiB`）；`vault_set_masking_mode` 锁屏禁放宽；`vault_reveal_in_folder` 与 `vault_browser_bridge_open_extension_dir` 补 `require_unlocked()`（保留 `vault_pick_file`/`vault_pick_folder` 供冷启动恢复向导选路径）。
 - **双端真 `0 {@html` 与 `setSecurityStatus` 锁屏一致化（`WO-GA-S0-01` / `S0-02`）**：不放宽 `0 {@html` 门禁，`ViewOverview.svelte:538` 与 `WifiQrSheet.svelte:44` 直接消费 `wifiQr.ts` 既有 `pathD` / `viewBoxSize` 切原生 `<svg>`；`appState.svelte.ts:setSecurityStatus()` 锁屏分支补全清理剪贴板租约、MCP/NHI 瞬态、导航与 `doResetStore()`；同步修 `App.svelte` 乱码及工单路径 `src/lib/ipc/v6Bridge.ts`。
 - **`gen_ipc_types.py` 覆盖范围说明**：核实当前 `scripts/gen_ipc_types.py` 仅解析 `ipc.rs`、`entities.rs` 与 `lib.rs` 命令名，未自动解析 `commands/v6.rs` 26 条 V6 DTO；`WO-GA-S0-01` 扩展 `V6*Request` 时须手工对齐 `src/lib/ipc/v6Bridge.ts` 并由 `DB-28` 黑盒测试守护，将 V6 DTO + 事件强类型纳入 `gen_ipc_types.py` 排入 `v2.6`。
+
+---
+
+<!-- IC_M01_V18_DELTA -->
+### 9.8 v2.6 零延迟引擎增量：`EntitySummary` 非敏摘要字段（`WO-UX-U2-01` · 零 IPC 数量漂移 · `RD-20261226-01`）
+- **`234/234` `vault_*` 精确守恒 + `Schema v12` 零变更**：`WO-UX-U2-01` 仅在 `src-tauri/src/ipc.rs` 的 `EntitySummary` 末尾以 `#[serde(default)]` 增补两枚向后兼容非敏字段：
+  - `has_totp: bool`：仅表示该实体是否存在非空 TOTP 冷块引用（`totp_secret_ref.cold_blob_id` 非空），严禁返回 TOTP secret / code 明文；
+  - `primary_ref?: string`：非敏主登录标识 / 网址域 / 末 4 位摘要（平台账号 `handle` → `login_url` 域、云账号 `account_id` → `console_url` 域、邮箱 `address`、卡与手机 `••••` 末 4 位、代理 `host[:port]`、SSH 公钥指纹、浏览器档案提示），`skip_serializing_if = "Option::is_none"`。
+- **零 N+1 查询**：`repo::list_entities` 在同一列表 SELECT 中追加 `attributes_json` 列并在 Rust 侧单次解析派生上述两字段，不新增任何 SQL 查询；`src/lib/generated/ipcTypes.ts` 由 `scripts/gen-ipc-types.ps1` 自动重生成（`EntitySummary.has_totp: boolean` / `primary_ref?: string`），`gen-ipc-types.ps1 -Check` 与 `ipc_typegen_drift` 门禁全绿。
+- **旧 JSON 兼容**：`EntitySummary` 保留 `#[serde(deny_unknown_fields)]`，旧响应/旧载荷缺失两字段时按 `has_totp = false`、`primary_ref = None` 反序列化；`CommandPalette.svelte` 单次 `vault_list_entities` 直接消费该摘要，删除 20× `vault_get_entity` 预取瀑布（仅在按需私拷/查详情时单条拉取）。
+
+---
+<!-- IC_M01_V19_DELTA -->
+### 9.9 v2.6.0 全量 IPC 扶正（`239/239`）、`raw_payload_json` 与生成器边界（v1.9 增量 · `master == origin/master @ 206e2e2` · `RD-20261229-01`）
+- **正式扶正 `239/239` 条 `vault_*` 命令（`src-tauri/src/lib.rs:1501-1739` · 较 v2.5.x `234` 净增 5 条 Wave V26 命令，非 `vault_` 前缀 `0` 条）**：
+  1. `vault_quick_access_auto_type`（`WO-V26-02A` · Win32 `PREV_FOREGROUND_HWND` + UIPI 探测 + `SendInput(KEYEVENTF_UNICODE)` 免疫 IME 键入，触发自动锁核与切窗中止）；
+  2. `vault_spend_guard_list_bills`（`WO-V26-01B` · 列出 `spend_reconciliation_bills` 待核销/已核销账单，12 币种 ISO-4217 最小单位）；
+  3. `vault_spend_guard_reconcile_bill`（`WO-V26-01B` + `FIX-B` · 单事务核销账单并写入 12 币种订阅与审计链）；
+  4. `vault_privacy_apply_watermark_bin`（`WO-V26-04` · 首个采用 `spawn_blocking` + 零 Base64 `tauri::ipc::Response` 返回的二进制 IPC，执行零字库税 PNG/JPEG 中文浮水印）；
+  5. `vault_ledger_parse_statement`（`WO-V26-04` + `FIX-B` · 纯离线 OFX/CSV 多币种对账单解析，无币种且无 hint 显式报错拒回退 `CNY`）。
+- **`McpPendingAuthDto.raw_payload_json` 增补与单源 TS 水位（`WO-AUDIT-V26-FIX-A`）**：
+  - `src-tauri/src/ipc.rs` 中 `McpPendingAuthDto` 增补 `#[serde(default, skip_serializing_if = "Option::is_none")] pub raw_payload_json: Option<String>`（后端 16 KiB 脱敏截断），单源生成 `src/lib/generated/ipcTypes.ts` 实测 **`99,622 B / 3,987 行`**，`gen_ipc_types.py --check` 与 `ipc_typegen_drift` 3/0 零漂移。
+- **`gen_ipc_types.py` 已知覆盖缺口挂账（`v2.6.1`）**：
+  - 现行脚本仅扫描 `src-tauri/src/ipc.rs`、`src-tauri/src/core/entities.rs` 与 `src-tauri/src/lib.rs`，**尚未覆盖 `commands/v6.rs` 的 26 条 V6 DTO 与 `vault://*` 事件强类型**；前端 `src/lib/ipc/mcpBridge.ts` 仍保留手写接口副本（致 `NoticeBar.svelte` 暂留局部交叉类型 `McpPendingAuthDtoWithRaw`），排入 `v2.6.1` 统一收口至单源生成。

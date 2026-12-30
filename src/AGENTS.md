@@ -1,29 +1,25 @@
-# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.4 · `RD-20261224-02` · src/AGENTS.md）
+# Anchor Vault · 前端编码 Agent UX 与视觉铁律（v7.7 · v2.6.0 · `RD-20261229-01` · src/AGENTS.md）
 
-> 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md (v7.4)`、`M00 · 双端交互物理与感知基线.md (v1.3)`、`M01_桌面端视觉与UX交互规范.md (v6.2.4)` 与 `M06 (v1.1.3)`。
+> 本文档为最高优先级前端约束。唯一产品与 UX 权威真源为 `D:\Obsidian\程序开发\moneymoney\00-AnchorVault现行真源\SPEC.md (v7.7)`、`M00 · 双端交互物理与感知基线.md (v1.3+)`、`M01_桌面端视觉与UX交互规范.md (v6.2.7)` 与 `M06 (v1.1.4)`。
 >
-> 后端现行水位（WO-R6-03A 收口）：`LATEST_SCHEMA_VERSION = 12`（`0011_passkeys_and_http_acl.sql` + `0012_share_travel_spend_guard.sql` 已实装封板）；实装 `vault_*` IPC **234 条**（234/234 零孤儿，单源 `src/lib/generated/ipcTypes.ts` + `ipc_typegen_drift` 门禁）；Coding Shield **163 条规则** + `.avignore` + `prompt-submit`；`exec.http` 三维 ACL + `http_acl_rules` 持久化（`ADV-20`）；`# ALLOW_V4_NET:` 精确守恒 **`11/11`**；`packages/browser-bridge` 双门禁体量红线 **`28,355 B / 28,494 B (MAX_TARGET, 余 139 B) / 30,720 B`**；双端前端严格守恒真 **`0 {@html`**（Wi-Fi QR 走 `wifiQr.ts` `pathD` 原生 `<svg>`）。
+> 后端实装水位（`v2.6.0` · `206e2e2`）：`LATEST_SCHEMA_VERSION = 12`（+ `_meta('iso4217_jpy_minor_v1')`）；实装 `vault_*` IPC **`239/239`** 条（单源 `src/lib/generated/ipcTypes.ts` `99,622 B / 3,987 行` + `ipc_typegen_drift` 门禁，含首个 `tauri::ipc::Response` 零 Base64 二进制返回 `vault_privacy_apply_watermark_bin`）；独立侧车 `anchor-mcp-bridge` `917,504 B`（10 工具 Coding Shield + Git `pre-commit` Fail-Closed）；`# ALLOW_V4_NET:` 精确 **`11/11`**；`packages/browser-bridge` **`28,235 B / 28,494 B (MAX_TARGET, 余 259 B) / 30,720 B`**；双端严格守恒真 **`0 {@html`**（Wi-Fi QR 走 `wifiQr.ts` `pathD` 原生 `<svg>`）与 **`0` 处 Unicode 勾选符 (`U+2713`)**（全站勾选/合规图标一律使用内联矢量 `<svg>`）。
 
 ---
 
-## 1. 七项顶层前端架构铁律（v7.0）
+## 1. 七项顶层前端架构铁律（v7.7）
 
-1. **顶栏收敛与四主导航（`44px` 锁高，严禁膨胀第 5 主导航）**：左侧单一档案作用域下拉胶囊；居中 4 主导航（**`首页 | 资产[目录·账本·关联] | 注册 | 邮箱`**）；右侧 `⌘K` + **`+ 速录`** + 分级掩码/全防窥（`⌘.`）+ **`1.5px` 线性一键锁定钮（`⌘L / Ctrl+L`）** + 主题/语言切换。Wave R5 新增能力必须无缝嵌入既有骨架：`QuickAccessApp`（独立浮窗，跨窗同步主题/语言）、`CodingShieldPanel`（嵌入 `IdeConsole`）、`NhiLedgerWorkspace` / `NhiRotationDrawer`（嵌入 `资产` 域与审计抽屉）、`NoticeBar`（3 键授权 + Agentic Autofill 审批条）、离线 PDF 急救卡 / 哈希链审计 / 云目录同步（嵌入 `SettingsPanel`）。
-2. **48 平台 2026 政策与动态注册表驱动**：严禁硬编码分类或平台数组；100% 动态消费 `categoryTaxonomy.ts`、`platformRegistry.ts` 与 `platformPolicies.ts`。注册台与 `QuickAddModal` 按 `primary_auth_paradigm` 动态显隐密码框，`RecoveryKitDrawer` 按 `recovery_artifact` 5 态分流，选定平台后注册台顶部自动收折为 `40px` 单行摘要条。
-3. **多态载体分化与具象叠卡聚焦**：物理翻转卡严格守界，普通平台走 `ServicePassCard.svelte`；同平台多号走 `FocusCardDeck.svelte`（`2.5px` 品牌左沿 + 微阴影叠层）；多标签走 `CompactTagCluster.svelte`（常态 `<= 3` 枚 + `+N` 流式展开）。
+1. **顶栏收敛与四主导航（`44px` 锁高，严禁膨胀第 5 主导航）**：左侧单一档案作用域下拉胶囊；居中 4 主导航（**`首页 | 资产[目录·账本·关联] | 注册 | 邮箱`**）；右侧 `⌘K`（单次 `vault_list_entities` 消费 `EntitySummary` 非敏摘要）+ **`+ 速录`** + 分级掩码/全防窥（`⌘.`）+ **`1.5px` 线性一键锁定钮（`⌘L / Ctrl+L`）** + 主题/语言切换。扩展能力无缝嵌入既有骨架：`QuickAccessApp`（含 Win32 Auto-Type）、`CodingShieldPanel`（嵌入 `IdeConsole`）、`SpendReconciliationPanel` / `StatementImportPanel` / `NhiLedgerWorkspace`（嵌入 `资产` 域）、`NoticeBar`（3 键授权 + `16 KiB` 脱敏 `raw_payload_json` 展开）、`SettingsPanel`（14 枚现行 `data-section`，`r6-resilience` 已退役归位 `RecoveryKitDrawer`）。
+2. **48 平台 2026 政策与 12 币种动态底座**：严禁硬编码分类、平台或币种数组；100% 动态消费 `categoryTaxonomy.ts`、`platformRegistry.ts`、`platformPolicies.ts` 与 12 币种 `SUPPORTED_CURRENCIES`（ISO-4217 小数位步进，`JPY`/`KRW` 为 0 位）；`ColdStart.svelte` 强制完成离线抄写确认与 3 词全对抽查并原地清零数组，生产态禁止注入 `"0000"` 或演示邮箱/手机号。
+3. **多态载体分化、IME 守卫与 Top-Layer 下拉**：物理翻转卡严格守界，普通平台走 `ServicePassCard.svelte`；同平台多号走 `FocusCardDeck.svelte`；多标签走 `CompactTagCluster.svelte`；高频输入统一挂接 Svelte 5 `{@attach}` `imeSafeEnter` 守卫（防中文 IME 选字误提交）；下拉菜单优先采用零依赖 Top-Layer `shared/AnchoredSelect.svelte`（持续清零原生 `<select>`）。
 4. **视觉平衡、去重框与零阅读负担**：
-   - 首页主体收束于 `max-width: 980px`；账本单卡负荷左移至环图下方实现左右底沿齐平（高差 `<= 80px`）；邮箱三栏锁为 `208px / minmax(340px, 1fr) / minmax(420px, 1.15fr)`；
-   - 严禁常驻虚线拖拽框、全宽虚线账单框、表单中部常驻多芯片灰框墙（收进 `AnchoredPopover`）与 `规则信号 · 0` 占位；
-   - 全站 Toast 固定右下角安全区，自动避让注册台 `36px` OTP 条与展开态 `IdeConsole`（`>= 14px` 净空）；
-   - 文案极简：全站用 **`备注`**（禁 `运维备注`）、无代理标 **`IMAP · 无代理`**、密码区仅留「密码 / 生成 / ✓ 合规」、撞车告警单行 `<= 18` 字。
-5. **分级掩码与全站单一事实源**：所有高敏展示经 `masking.ts` 输出（卡面仅露末四位；`full` 态回正全部翻转卡、遮罩 MCP 活跃租约/外部 L2 模型/政策覆写并强锁表单密码框为 `type="password"`，仅保留锁屏与紧急「全部吊销」）；摘要读数与下钻列表严格消费同一派生数组。
+   - 严禁常驻虚线框（仅放行 `App.svelte` 拖拽激活态 `.av-drop-card`）、重黑框套重黑框与 `规则信号 · 0` 占位；
+   - 全站 Toast 固定右下角安全区，自动避让注册台 `36px` OTP 条与展开态 `IdeConsole`；
+   - 文案极简：全站用 **`备注`**（禁 `运维备注`）、无代理标 **`IMAP · 无代理`**、密码区仅留「密码 / 生成 / 内联 SVG 合规徽标」、撞车告警单行 `<= 18` 字。
+5. **分级掩码、单租约剪贴板与全站单一事实源**：所有高敏展示经 `masking.ts` 输出（卡面仅露末四位；`full` 全防窥态纯圆点屏蔽且禁用复制/编辑，`RecoveryKitDrawer` / `PlatformLaunchpad` / `Settings` 无明文外泄）；全站敏感复制唯一经 Rust `vault_private_copy` 并在真实成功后再登记 `clipboardLease`；纯浏览器预览态显式标明 `预览 / LOCAL ONLY`。
 6. **全生命周期横切面与 M00 共享原语强制挂接**：
-   - 新增敏感 Store 数组 → 必入 `vaultStore.svelte.ts` `doResetStore()`；
-   - 新增顶层模态/抽屉 → 必接入 `OverlayCoordinator` 与 `App.svelte` `closeTopmost()` `Esc` 优先退栈；
-   - 新增带未保存输入的表单/编辑器 → 必调 `lifecycleGuard.ts` `registerDirtyGuard()`；
-   - 触发锁定 → 必调唯一 `requestVaultLock()`，严禁私写局部锁定逻辑；
-   - 高危/数值/卡片交互优先复用 `src/lib/shared-ux/` 原语（`ArtifactSurface` / `SecretActionPill` / `OdometerNumber` / `CountdownNumber` / `StaticNumericTransition` / `EquilibriumSweep`）。
-7. **双主题 WCAG AA 与视觉语义色宪法**：深渊墨金（Dark）与报纸×安德森日间版（Light）正文对比度 `>= 4.5:1`，严禁在任何抽屉或面板硬编码暗色 RGB（统一走 `var(--bg-*)` / `var(--t-*)` / `var(--l-*)`）；图谱正常边暖灰/古铜、SSO 冷钢蓝虚线、朱砂红 `--err` 独占风险/过期/冲突/VoIP 阻断。
+   - 新增敏感 Store 数组 → 必入 `doResetStore()`；新增顶层模态/抽屉 → 必接入 `OverlayCoordinator` 与 `closeTopmost()` `Esc` 退栈；新增可编辑表单 → 必调 `registerDirtyGuard()`；触发锁定 → 必调唯一 `requestVaultLock()`；
+   - 物理交互优先复用 `src/lib/shared-ux/` 原语（`ArtifactSurface` / `SecretActionPill` / `OdometerNumber` / `CountdownNumber` / `EquilibriumSweep`）与 17 点 CSS `linear()` 真弹簧。
+7. **双主题 WCAG AA 与 `M00` 光学微光白名单**：深渊墨金（Dark）与报纸×安德森日间版（Light）正文对比度 `>= 4.5:1`，OKLCH 色阶 + 暖陶 `--warn`，`0 var(--muted)`；仅放行 `M00` 宪法授权的 12 处光学微光/扫光原语（`ArtifactSurface` / `EquilibriumSweep` / `ServicePassCard`）与 2 处遮罩（`LockScreen`），严禁新增业务装饰渐变与 `backdrop-blur`。
 
 ---
 
@@ -31,16 +27,17 @@
 
 | 绝对禁止（NEVER） | 强制替代方案（MUST USE） |
 | :--- | :--- |
-| Unicode Emoji、外链图片/CDN 图标、`snake_case` UI 文案 | `1.5px` 线性 SVG + 纯本地内联 `BrandLogo.svelte`（48 平台 + FNV-1a 降级） |
-| `transition: all`、`animate-pulse`、`backdrop-blur`、高饱和霓虹渐变 | 仅动画化 `transform` / `opacity`；切后台防窥用零模糊纯色幕布 |
-| 以瘦身为名删减既有核心能力或继续堆积巨石单文件 | 模块化拆分子组件/子 Store（严守 `ViewVault < 58 KB`、`ViewRegister <= 22 KB`；`RD-R6-01` 拆薄 `vaultStore.svelte.ts` / `SettingsPanel.svelte` / `ViewMail.svelte` / `IdeConsole.svelte`） |
+| Unicode Emoji、Unicode 勾选符、外链图片/CDN 图标、`snake_case` UI 文案 | `1.5px` 线性内联 SVG + 纯本地 `BrandLogo.svelte`（48 平台 + FNV-1a 降级） |
+| `transition: all`、`animate-pulse`、`backdrop-blur`、`var(--muted)`、未授权业务渐变 | 仅动画化 `transform` / `opacity` 与 `linear()` 弹簧；切后台防窥用零模糊纯色幕布 |
+| 以瘦身为名删减既有能力或堆胖受护组件 | 模块化拆分子组件/子 Store（硬帽：`ViewVault <= 59,392 B`、`IdeConsole <= 68,000 B`、`CodingShieldPanel <= 45,000 B`、`ViewRegister <= 22,528 B`；`StatementImportPanel` 软目标 `<= 18,000 B`） |
 | 列表主列文字被价格挤压折行 | 主列 `minmax(0, 1fr)` 单行省略，右侧价格/周期槽 `white-space: nowrap` + `tabular-nums` |
-| 前端 `fetch` / `WebSocket` / `localStorage` 存业务数据 | 一律走 Tauri `vault_*` IPC（234 条实装，单源 `src/lib/generated/ipcTypes.ts`）；纯浏览器预览显式标明 `预览 / LOCAL ONLY` |
+| 前端 `fetch` / `WebSocket` / `localStorage` / `{@html` / 裸调 `navigator.clipboard` | 一律走 Tauri `vault_*` IPC（`239/239` 单源 `ipcTypes.ts`）与 `vault_private_copy` |
 
 ---
 
 ## 3. Svelte 5 提交前强制自检
 
 - [ ] 100% Svelte 5 Runes（`$state` / `$derived` / `$effect`），零 Svelte 4 `$:` 语法。
-- [ ] `pnpm run check` 严格输出 `svelte-check found 0 errors and 0 warnings`；`pnpm run build` 无错产出。
-- [ ] 真机 `1440×900` & `1280×800` 双主题实截核验：0 横向溢出、0 控制台报错、0 常驻虚线框、0 明文 16 位正面卡号、`L1–L8` 全生命周期剧本全绿；未真机实测面板诚实标 `UNVERIFIED`。
+- [ ] `pnpm run ux:check:desktop`（`scripts/verify-desktop-ux.mjs`）与 `pnpm run ux:check:mobile` 全绿 PASS。
+- [ ] `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-ssot-parity.ps1` `10/10` PASS。
+- [ ] `pnpm run check` 与 `pnpm run mobile:check` 严格 `0 errors and 0 warnings`；`pnpm run build` 与 `pnpm run mobile:build` 无错产出；未在真机实测项诚实标 `UNVERIFIED`。

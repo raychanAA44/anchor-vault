@@ -825,3 +825,12 @@ CREATE TABLE IF NOT EXISTS verifiable_credentials (
 - **`N2` `share_group.rs` X-Wing 主槽位解封闭环（`WO-GA-S0-00`）**：`validate_envelope_header()` 必须匹配 `KEM_ALG_XWING_MLKEM768_X25519` 并对携带的 `pqc_kem_ciphertext_b64` 校验 `XWING_CT_LEN = 1120 B`，补全主槽位 `wrap -> unwrap` 往返单测。
 - **`N3` `audit_chain.rs` `_meta` 尾锚防截断（`WO-GA-S0-00` · 落实 `DB-19`）**：`append_audit_event()` 同事务更新 `_meta` 尾锚（`seq` + `entry_hash`）；`verify_audit_chain()` 保持纯只读不写 `_meta` 且对无尾锚历史库平滑兼容，一旦尾锚存在且表被清空或尾行回退即返回 `status = "broken"`, `reason_code = "tail_truncated"` 并经开库总线推送 `vault://audit-integrity-alert`（新增删尾行与清空表双单测）。
 - **`S2` `vault_set_masking_mode` 锁屏保护与 `_meta` 持久化（`WO-GA-S0-00`）**：锁屏态禁止将 `V6MaskingMode` 放宽为 `Balanced`/`Off`（仅允许收紧至 `Full`），偏好同步落 `_meta`（零 Schema 迁移）。
+
+---
+<!-- IC_M02_V17_DELTA -->
+### 8.8 v2.6.0 `essentials` 冷块、JPY 幂等迁移、12 币种核销与真锚点校验（v1.7 增量 · `master == origin/master @ 206e2e2` · `RD-20261229-01`）
+- **零 DDL 升级守恒 `LATEST_SCHEMA_VERSION = 12`**：全部 Wave V26 与 `FIX-A/B` 变更未引入 `0013_*.sql`；历史 `JPY` 最小单位统一通过 `_meta('iso4217_jpy_minor_v1')` 单次幂等迁移标记完成，零破坏既有库。
+- **`essentials` 冷块契约（`WO-GA-S0-06`）**：`essentials.secret_value_enc` 统一采用 `cold:<64-hex>` 冷块指针落 `.avcb`，并正式纳入 `collect_live_cold_blob_ids()` GC 根集防误回收。
+- **`spend_reconciliation_bills` 12 币种单事务核销与离线解析（`WO-V26-01B` / `04` / `FIX-B`）**：`RECONCILE_SUBSCRIPTION_CURRENCIES` 覆盖全量 12 币种并按 ISO-4217 `minor_digits` 校验；`statement_import.rs` 支持 OFX 与多币种符号/表头 CSV 解析，禁止无币种静默回退 `CNY`；邮件「入库并记账」由后端单事务原子落库，Undo 后 DB 与 UI 订阅零残留。
+- **Travel Mode 真实备选锚点与 Shamir 纸卡（`WO-AUDIT-V26-FIX-A`）**：`travel_mode.rs::verify_backup_anchor_registered` 前置校验 `snapshot_records.db_sha256`（`lower(trim(...))`）或 `_meta.last_avbackup_sha256`，未命中 Fail-Closed 返回 `ValidationFailed` / `TRAVEL_BACKUP_ANCHOR_UNVERIFIED`；Shamir 完整支持纸卡与 Base64 还原。
+- **离线导入与口令引擎硬化挂账（`v2.6.1`）**：`password_strength.rs` 已修正 `has_repeat` 强密误判（`897/0/2` 复绿）；`import/kdbx.rs` 不可信文件 KDF 轮数/内存硬上限与 header HMAC 前置（`AUD-V26-34`）、`commands/import.rs` `probe`/`preview` 前置锁校（`AUD-V26-36`）及双端 64 KiB Bloom 统一（`AUD-V26-37/38`）挂账 `v2.6.1`。

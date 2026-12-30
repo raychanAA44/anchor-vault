@@ -1,3 +1,6 @@
+<!-- ARCHIVE_NOTICE_20261229 -->
+> **已归档历史交接记录（非现行 · 2026-12-29）**：本文件为早期 `v0.5` 阶段留档，内含已退役旧路由与视觉草稿，**严禁作为现行开发依据**。现行权威入口见 [AGENTS.md](../AGENTS.md)、[src/AGENTS.md](../src/AGENTS.md) 与 [docs/impl_contracts/](impl_contracts/)。
+
 # Anchor Vault (`mm`) · V0.5（Phase 3 收官）交接文档
 
 > **交接日期**：2026-12-07  
