@@ -80,6 +80,7 @@ class HarnessMainActivity : Activity() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -112,6 +113,25 @@ class HarnessMainActivity : Activity() {
         }
         val scroll = ScrollView(this).apply { addView(outputView) }
         root.addView(scroll)
+        actionBar?.hide()
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout() or
+                        android.view.WindowInsets.Type.ime(),
+                )
+                view.setPadding(bars.left + 24, bars.top + 36, bars.right + 24, bars.bottom + 24)
+            } else {
+                view.setPadding(
+                    insets.systemWindowInsetLeft + 24,
+                    insets.systemWindowInsetTop + 36,
+                    insets.systemWindowInsetRight + 24,
+                    insets.systemWindowInsetBottom + 24,
+                )
+            }
+            insets
+        }
         setContentView(root)
     }
 

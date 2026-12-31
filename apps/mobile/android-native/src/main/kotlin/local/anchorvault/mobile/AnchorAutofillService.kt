@@ -195,9 +195,12 @@ class AnchorAutofillService : AutofillService() {
         autofillKinds: ArrayList<String>,
     ): Dataset {
         val context: Context = applicationContext
-        val presentation = RemoteViews(context.packageName, android.R.layout.simple_list_item_2)
-        presentation.setTextViewText(android.R.id.text1, candidate.displayName)
-        presentation.setTextViewText(android.R.id.text2, candidate.domain)
+        // simple_list_item_1 root is a @RemoteView-whitelisted TextView inflatable by system_server FillUi.
+        val presentation = RemoteViews(context.packageName, android.R.layout.simple_list_item_1)
+        presentation.setTextViewText(
+            android.R.id.text1,
+            if (candidate.domain.isBlank()) candidate.displayName else "${candidate.displayName} · ${candidate.domain}",
+        )
         val handoff = Intent(context, AnchorAutofillUnlockActivity::class.java)
             .setAction(AUTH_HANDOFF_ACTION)
             .putExtra(EXTRA_ENTITY_ID, candidate.entityId)

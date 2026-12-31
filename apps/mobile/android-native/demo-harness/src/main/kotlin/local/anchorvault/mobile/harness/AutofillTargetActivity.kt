@@ -2,6 +2,7 @@ package local.anchorvault.mobile.harness
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
@@ -42,6 +43,7 @@ class AutofillTargetActivity : Activity() {
     private lateinit var statusView: TextView
     private var autofillCallback: AutofillManager.AutofillCallback? = null
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -87,6 +89,25 @@ class AutofillTargetActivity : Activity() {
             text = "Request Autofill"
             setOnClickListener { triggerAutofillRequest() }
         })
+        actionBar?.hide()
+        root.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    android.view.WindowInsets.Type.systemBars() or
+                        android.view.WindowInsets.Type.displayCutout() or
+                        android.view.WindowInsets.Type.ime(),
+                )
+                view.setPadding(bars.left + 24, bars.top + 36, bars.right + 24, bars.bottom + 24)
+            } else {
+                view.setPadding(
+                    insets.systemWindowInsetLeft + 24,
+                    insets.systemWindowInsetTop + 36,
+                    insets.systemWindowInsetRight + 24,
+                    insets.systemWindowInsetBottom + 24,
+                )
+            }
+            insets
+        }
         setContentView(root)
 
         val afm = getSystemService(AutofillManager::class.java)
