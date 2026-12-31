@@ -187,9 +187,13 @@ class AnchorAutofillUnlockActivity : Activity() {
     private fun buildSingleDataset(
         assignments: List<AnchorAutofillFillPlanner.FillAssignment<AutofillId>>,
     ): Dataset {
-        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_2)
-        presentation.setTextViewText(android.R.id.text1, "Anchor Vault")
-        presentation.setTextViewText(android.R.id.text2, pendingDomain ?: "")
+        // simple_list_item_1 root is a @RemoteView-whitelisted TextView inflatable by system_server FillUi.
+        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
+        val domain = pendingDomain
+        presentation.setTextViewText(
+            android.R.id.text1,
+            if (domain.isNullOrBlank()) "Anchor Vault" else "Anchor Vault · $domain",
+        )
         val presentations = Presentations.Builder()
             .setDialogPresentation(presentation)
             .setMenuPresentation(presentation)

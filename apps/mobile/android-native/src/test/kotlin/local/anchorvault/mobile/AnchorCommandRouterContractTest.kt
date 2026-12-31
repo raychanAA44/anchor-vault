@@ -2,6 +2,7 @@ package local.anchorvault.mobile
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Base64
 
 private var passedCases = 0
@@ -854,6 +855,29 @@ private fun testAutofillN1TwoStepPlannerAndNullSchemeFailClosed() {
     pass("N1 AnchorAutofillFillPlanner two-step & null webScheme fail-closed")
 }
 
+private fun locateAndroidNativeSource(relative: String): File {
+    var dir: File? = File("").absoluteFile
+    while (dir != null) {
+        val direct = File(dir, relative)
+        if (direct.isFile) return direct
+        val nested = File(dir, "apps/mobile/android-native/$relative")
+        if (nested.isFile) return nested
+        dir = dir.parentFile
+    }
+    throw AssertionError("FillUi regression: cannot locate $relative from ${File("").absolutePath}")
+}
+
+private fun testFillUiNoTwoLineListItemRemoteViews() {
+    for (name in listOf("AnchorAutofillService.kt", "AnchorAutofillUnlockActivity.kt")) {
+        val source = locateAndroidNativeSource("src/main/kotlin/local/anchorvault/mobile/$name").readText()
+        check(!source.contains("simple_list_item_2"), "$name must not use simple_list_item_2 (TwoLineListItem is not FillUi-inflatable)")
+        check(!source.contains("TwoLineListItem"), "$name comment/code must not reference TwoLineListItem layout")
+        check(source.contains("simple_list_item_1"), "$name must use simple_list_item_1 for RemoteViews presentation")
+        check(!source.contains("android.R.id.text2"), "$name must not write android.R.id.text2 (absent in simple_list_item_1)")
+    }
+    pass("FillUi regression: RemoteViews sources free of simple_list_item_2/TwoLineListItem")
+}
+
 fun main() {
     testBiometric()
     testFlagSecure()
@@ -867,5 +891,6 @@ fun main() {
     testAllCommandsAndFailClosed()
     testAutofillAdv21SecurityPolicy()
     testAutofillN1TwoStepPlannerAndNullSchemeFailClosed()
+    testFillUiNoTwoLineListItemRemoteViews()
     println("ALL_ROUTER_CONTRACT_TESTS_PASSED cases=$passedCases")
 }
